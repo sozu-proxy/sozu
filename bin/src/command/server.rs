@@ -65,7 +65,10 @@ use crate::{
         },
         upgrade::{UpgradeData, upgrade_main},
     },
-    util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
+    util::{
+        UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path,
+        kill_and_reap_child,
+    },
     worker::{WorkerError, fork_main_into_worker},
 };
 
@@ -418,9 +421,11 @@ pub enum TaskSnapshotError {
     )]
     OldWorkerRestoreInFlight,
     #[error(
-        "a batched worker listener handoff owns a live snapshot or received descriptors and cannot be handed over"
+        "a worker listener handoff is in flight or needs SCM reconciliation before main upgrade"
     )]
     ListenerHandoffInFlight,
+    #[error("an in-flight worker listener handoff is missing its dispatch-time manifest")]
+    MissingListenerHandoffManifest,
     #[error("test-only task {0} cannot be upgraded")]
     #[cfg_attr(not(test), allow(dead_code))]
     UnsupportedTestTask(&'static str),
@@ -447,7 +452,7 @@ impl TaskSnapshot {
     ) -> Result<Box<dyn GatheringTask>, TaskSnapshotError> {
         match self {
             Self::Request(snapshot) => (*snapshot).restore(timing),
-            Self::UpgradeWorker(snapshot) => Ok(snapshot.restore()),
+            Self::UpgradeWorker(snapshot) => snapshot.restore(),
         }
     }
 }
@@ -2122,6 +2127,15 @@ impl CommandHub {
             warn!("Got a response for an unknown task: {}", response);
             return;
         };
+        if parse_scatter_request_id(&response.id)
+            .is_none_or(|(expected_worker, ..)| expected_worker != worker_id)
+        {
+            warn!(
+                "Ignoring response for route {} from unexpected worker {}",
+                response.id, worker_id
+            );
+            return;
+        }
 
         // sozu#1313: a task scattered during THIS event-loop iteration is
         // still parked in `Server::queued_tasks` — it only migrates into
@@ -2947,10 +2961,10 @@ impl Server {
 
     /// register a worker session in the server, return the mutable worker session
     ///
-    /// Takes over the duty to close the descriptor of `scm_socket`, which
-    /// `ScmSocket` does not close on drop: the session closes it with the
-    /// worker (`WorkerSession::close_descriptors`), and so does this function
-    /// when it fails before a session exists.
+    /// Takes ownership of the unreaped child PID and the SCM descriptor.
+    /// The session takes over both on success. On failure this function
+    /// closes the SCM descriptor and kills and reaps the child.
+    /// A PID of zero represents a test session without a child.
     pub fn register_worker(
         &mut self,
         worker_id: WorkerId,
@@ -2978,6 +2992,9 @@ impl Server {
                     worker_id,
                     IoError::last_os_error()
                 );
+            }
+            if pid > 0 {
+                kill_and_reap_child(pid, "unregistered worker");
             }
             return Err(error);
         }
@@ -3401,8 +3418,8 @@ impl Server {
     /// Wait, without blocking, for the processes of the worker sessions the
     /// main removed ([`Self::unreaped_workers`]). A process that has not
     /// ended yet stays listed for the next sweep; one that is gone is
-    /// forgotten, whether it was reaped now or `ECHILD` says nobody is left to
-    /// wait for (a `SIGCHLD` that is ignored reaps on its own).
+    /// forgotten, whether it was reaped now or `ECHILD` says there is no
+    /// waitable child (for instance, a worker inherited across a main upgrade).
     fn reap_removed_workers(&mut self) {
         self.unreaped_workers.retain(|pid| {
             // `waitpid(0)` and `waitpid(-1)` wait for any child, so a pid
@@ -3635,6 +3652,14 @@ impl CommandHub {
                 "upgrade client token {} is not live",
                 upgrade_client_token.0
             )));
+        }
+        if self
+            .server
+            .workers
+            .values()
+            .any(|worker| worker.listener_handoff_recovery.is_some())
+        {
+            return Err(TaskSnapshotError::ListenerHandoffInFlight.into());
         }
 
         let mut unique_fds = HashSet::new();
@@ -4038,6 +4063,67 @@ mod tests {
     }
 
     #[test]
+    fn candidate_preparation_refuses_legacy_listener_task_without_manifest() {
+        for queued in [false, true] {
+            let mut hub = create_test_hub();
+            hub.server.config.command_buffer_size = DEFAULT_COMMAND_BUFFER_SIZE;
+            hub.server.config.max_command_buffer_size = DEFAULT_MAX_COMMAND_BUFFER_SIZE;
+            let (peer, accepted) = std::os::unix::net::UnixStream::pair().expect("client pair");
+            accepted.set_nonblocking(true).expect("nonblocking client");
+            hub.register_client(UnixStream::from_std(accepted));
+            let client_token = *hub.clients.keys().next().expect("upgrade client");
+
+            let mut wire =
+                serde_json::to_value(hub.generate_upgrade_data(client_token).expect("snapshot"))
+                    .expect("serialize snapshot");
+            let task_map = if queued { "queued_tasks" } else { "tasks" };
+            let task_id = hub.server.next_task_id;
+            wire["snapshot"]["next_task_id"] = (task_id + 1).into();
+            wire["snapshot"][task_map][task_id.to_string()] = serde_json::json!({
+                "job": {
+                    "UpgradeWorker": {
+                        "client_token": client_token.0,
+                        "progress": {
+                            "RequestingListenSockets": {
+                                "old_worker_token": client_token.0 + 1,
+                                "old_worker_id": 7
+                            }
+                        },
+                        "ok": usize::from(queued),
+                        "errors": 0,
+                        "responses": [],
+                        "expected_responses": 1
+                    }
+                },
+                "deadline": { "remaining_nanos": null }
+            });
+
+            let listener_fd = nix::unistd::dup(&hub.server.unix_listener)
+                .expect("duplicate inherited command listener");
+            let client_fd = nix::unistd::dup(&hub.clients[&client_token].channel.sock)
+                .expect("duplicate inherited client channel");
+            wire["snapshot"]["command_socket_fd"] = listener_fd.into_raw_fd().into();
+            wire["snapshot"]["clients"][0]["channel_fd"] = client_fd.as_raw_fd().into();
+            let data = serde_json::from_value(wire).expect("legacy task snapshot deserializes");
+
+            match CommandHub::prepare_from_upgrade_data(data, None) {
+                Err(HubError::RestoreTask(TaskSnapshotError::MissingListenerHandoffManifest)) => {
+                    // Task restoration precedes adoption of the client channel.
+                    drop(client_fd);
+                }
+                Ok(paused) => {
+                    // On success the paused hub owns the duplicate.
+                    let _ = client_fd.into_raw_fd();
+                    drop(paused);
+                    panic!("candidate prepared a legacy listener task in {task_map}");
+                }
+                Err(error) => panic!("unexpected refusal for {task_map}: {error}"),
+            }
+            drop(peer);
+        }
+    }
+
+    #[test]
     fn legacy_upgrade_preserves_stopping_worker_with_fresh_token_and_tick() {
         // No bind is needed: this test only exercises descriptor ownership and
         // mio registration, and some sandboxes forbid filesystem socket binds.
@@ -4373,7 +4459,8 @@ mod tests {
                 "progress": {
                     "RequestingListenSockets": {
                         "old_worker_token": old_worker_token.0,
-                        "old_worker_id": 7
+                        "old_worker_id": 7,
+                        "manifest": [[], [], [], []]
                     }
                 },
                 "ok": 1,
@@ -5246,6 +5333,301 @@ mod tests {
         );
     }
 
+    fn listener_handoff_test_worker(
+        hub: &mut CommandHub,
+    ) -> (
+        Channel<WorkerResponse, WorkerRequest>,
+        OwnedFd,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (main_sock, worker_sock) = UnixStream::pair().expect("worker command pair");
+        let (scm_main, scm_peer) = std::os::unix::net::UnixStream::pair().expect("worker SCM pair");
+        let scm_owner = OwnedFd::from(scm_main);
+        hub.server
+            .register_worker(
+                7,
+                0,
+                Channel::new(main_sock, 4096, 65536),
+                ScmSocket::new(scm_owner.as_raw_fd()).expect("main SCM socket"),
+            )
+            .expect("register the old worker")
+            .run_state = RunState::Running;
+        hub.server.next_worker_id = 8;
+        (Channel::new(worker_sock, 4096, 65536), scm_owner, scm_peer)
+    }
+
+    fn next_listener_handoff_order(
+        hub: &mut CommandHub,
+        worker_side: &mut Channel<WorkerResponse, WorkerRequest>,
+    ) -> WorkerRequest {
+        let mut requests = drain_worker_requests(&mut hub.server, worker_side);
+        assert_eq!(
+            requests.len(),
+            1,
+            "expected exactly one order: {requests:?}"
+        );
+        requests.pop().expect("one worker order")
+    }
+
+    #[test]
+    fn listener_handoff_reconciliation_drains_late_batch_before_switching_modes() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let keep = add_active_http_listener(&mut hub, 10_000);
+        let stale = add_active_http_listener(&mut hub, 10_001);
+        for port in 10_002..10_201 {
+            add_active_http_listener(&mut hub, port);
+        }
+
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let prepare = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.handle_worker_response(7, status_answer(&prepare.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let batch = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            batch.content.request_type,
+            Some(RequestType::ListenerHandoff(handoff)) if handoff.batch == Some(0)
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        hub.server
+            .state
+            .http_listeners
+            .retain(|key, _| *key == keep.into());
+
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(
+            matches!(barrier.content.request_type, Some(RequestType::Status(_))),
+            "retry must fence the timed-out batch before choosing legacy; got {barrier:?}"
+        );
+        let (fd, mut payload_peer) =
+            std::os::unix::net::UnixStream::pair().expect("stale payload FD");
+        payload_peer
+            .set_nonblocking(true)
+            .expect("nonblocking payload peer");
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(stale.into(), fd.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("the timed-out batch writes after the retry starts");
+        drop(fd);
+        hub.handle_worker_response(7, status_answer(&batch.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert!(drain_worker_requests(&mut hub.server, &mut worker_side).is_empty());
+        assert_eq!(
+            payload_peer.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock,
+            "the late batch still owns its FD"
+        );
+
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let legacy = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            legacy.content.request_type,
+            Some(RequestType::ReturnListenSockets(_))
+        ));
+        // A concurrent test can fork with a copy of the FD before its exec.
+        // Require EOF after those transient copies close as well.
+        wait_for_eof(&mut payload_peer, "the discarded batch payload")
+            .expect("the stale FD must close");
+    }
+
+    #[test]
+    fn listener_handoff_reconciliation_blocks_main_transfer_after_batch_deadline() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, _scm_peer) = listener_handoff_test_worker(&mut hub);
+        for port in 10_000..10_201 {
+            add_active_http_listener(&mut hub, port);
+        }
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let prepare = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.handle_worker_response(7, status_answer(&prepare.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+
+        assert!(
+            matches!(
+                hub.generate_upgrade_data(client_token),
+                Err(HubError::RestoreTask(
+                    TaskSnapshotError::ListenerHandoffInFlight
+                ))
+            ),
+            "main upgrade must refuse an SCM endpoint with an unreconciled batch"
+        );
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let status = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            status.content.request_type,
+            Some(RequestType::Status(_))
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        assert!(drain_worker_requests(&mut hub.server, &mut worker_side).is_empty());
+        assert_eq!(hub.live_task_count(), 0);
+        assert!(hub.generate_upgrade_data(client_token).is_err());
+    }
+
+    fn assert_rejected_listener_closed(mut queued_peer: std::net::TcpStream) {
+        queued_peer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound the wait for the rejected listener to close");
+        match queued_peer.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            result => {
+                panic!("queued connection was not closed after listener rejection: {result:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn listener_handoff_reconciliation_rejects_a_wrong_legacy_manifest() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let original = std::net::TcpListener::bind("127.0.0.1:0").expect("original listener");
+        let expected = add_active_http_listener(&mut hub, original.local_addr().unwrap().port());
+        let wrong = std::net::TcpListener::bind("127.0.0.1:0").expect("wrong listener");
+        let wrong_address = wrong.local_addr().unwrap();
+        let queued_peer = std::net::TcpStream::connect(wrong_address).expect("queue connection");
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let legacy = next_listener_handoff_order(&mut hub, &mut worker_side);
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![(wrong_address.into(), wrong.as_raw_fd())],
+                ..Listeners::default()
+            })
+            .expect("old worker sends a same-size but different manifest");
+        drop(wrong);
+        hub.handle_worker_response(7, status_answer(&legacy.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        assert_eq!(
+            hub.server.next_worker_id, 8,
+            "wrong manifest reached replacement launch"
+        );
+        assert_rejected_listener_closed(queued_peer);
+        let restore = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            restore.content.request_type,
+            Some(RequestType::ActivateListener(activate)) if activate.address == expected
+        ));
+    }
+
+    #[test]
+    fn listener_handoff_reconciliation_rejects_trailing_batch_data() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound = listener.local_addr().unwrap();
+        let queued_peer = std::net::TcpStream::connect(bound).expect("queue connection");
+        let key = add_active_http_listener(&mut hub, bound.port()).into();
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let legacy = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let barrier = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            barrier.content.request_type,
+            Some(RequestType::Status(_))
+        ));
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .unwrap()
+            .send_listener_batches(
+                &Listeners {
+                    http: vec![(key, listener.as_raw_fd())],
+                    ..Listeners::default()
+                },
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .expect("a complete matching batch followed by its terminator");
+        drop(listener);
+        hub.handle_worker_response(7, status_answer(&legacy.id, ResponseStatus::Ok));
+        hub.handle_worker_response(7, status_answer(&barrier.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        assert_eq!(
+            hub.server.next_worker_id, 8,
+            "a batch reached legacy replacement launch"
+        );
+        assert_rejected_listener_closed(queued_peer);
+        let restore = next_listener_handoff_order(&mut hub, &mut worker_side);
+        assert!(matches!(
+            restore.content.request_type,
+            Some(RequestType::ActivateListener(_))
+        ));
+    }
+
+    #[test]
+    fn listener_handoff_reconciliation_recovers_a_late_legacy_return() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm_owner, scm_peer) = listener_handoff_test_worker(&mut hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("old listener");
+        let address = add_active_http_listener(&mut hub, listener.local_addr().unwrap().port());
+        let removed = std::net::TcpListener::bind("127.0.0.1:0").expect("removed listener");
+        let removed_address =
+            add_active_http_listener(&mut hub, removed.local_addr().unwrap().port());
+        let added = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a distinct address");
+        upgrade_worker_7_answer(&mut hub, client_token, &mut client_peer);
+        let legacy = next_listener_handoff_order(&mut hub, &mut worker_side);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(61));
+        let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+        assert!(
+            matches!(orders.as_slice(), [order] if matches!(order.content.request_type, Some(RequestType::Status(_)))),
+            "legacy deadline must order a barrier before deciding who owns the listeners; got {orders:?}"
+        );
+        hub.server
+            .state
+            .http_listeners
+            .remove(&removed_address.into())
+            .unwrap();
+        add_active_http_listener(&mut hub, added.local_addr().unwrap().port());
+        drop(added);
+        ScmSocket::new(scm_peer.as_raw_fd())
+            .expect("worker SCM socket")
+            .send_listeners(&Listeners {
+                http: vec![
+                    (address.into(), listener.as_raw_fd()),
+                    (removed_address.into(), removed.as_raw_fd()),
+                ],
+                ..Listeners::default()
+            })
+            .expect("the old worker relinquishes its listener after the deadline");
+        drop(listener);
+        drop(removed);
+        hub.handle_worker_response(7, status_answer(&legacy.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(
+            hub.server.next_worker_id, 8,
+            "late ACK cannot replace the Status barrier"
+        );
+        assert!(matches!(
+            hub.generate_upgrade_data(client_token),
+            Err(HubError::RestoreTask(
+                TaskSnapshotError::ListenerHandoffInFlight
+            ))
+        ));
+        hub.handle_worker_response(7, status_answer(&orders[0].id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        assert_eq!(
+            hub.server.next_worker_id, 9,
+            "late listeners must reach replacement launch"
+        );
+    }
+
     /// Send `upgrade --worker 7` for the client `token`, and return the last
     /// answer it got.
     fn upgrade_worker_7_answer(
@@ -5351,7 +5733,8 @@ mod tests {
                 "progress": {
                     "RequestingListenSockets": {
                         "old_worker_token": old_token.0,
-                        "old_worker_id": 7
+                        "old_worker_id": 7,
+                        "manifest": [[], [], [], []]
                     }
                 },
                 "ok": 0,
@@ -5789,16 +6172,12 @@ mod tests {
         );
     }
 
-    /// `register_worker` takes over the duty to close the SCM socket, which
-    /// `ScmSocket` does not close on drop. When it fails before the session
-    /// exists, nobody else will: the descriptor used to stay open in the main
-    /// process for good.
-    ///
     /// The command channel's stream is registered beforehand, so registering
-    /// it again fails with `EEXIST`.
-    #[test]
-    fn a_failed_worker_registration_closes_the_scm_socket() {
-        let mut server = create_test_server();
+    /// it again fails with `AlreadyExists`.
+    fn fail_worker_registration(
+        server: &mut Server,
+        pid: pid_t,
+    ) -> (Result<(), ServerError>, std::os::unix::net::UnixStream) {
         let (mut main_sock, _worker_sock) =
             UnixStream::pair().expect("could not create a socket pair");
         server
@@ -5807,7 +6186,7 @@ mod tests {
             .register(&mut main_sock, Token(usize::MAX - 1), Interest::READABLE)
             .expect("could not register the stream beforehand");
         let channel: Channel<WorkerRequest, WorkerResponse> = Channel::new(main_sock, 4096, 65536);
-        let (scm_main, mut scm_peer) =
+        let (scm_main, scm_peer) =
             std::os::unix::net::UnixStream::pair().expect("could not create an scm pair");
         scm_peer
             .set_nonblocking(true)
@@ -5815,7 +6194,18 @@ mod tests {
         let scm_socket =
             ScmSocket::new(scm_main.into_raw_fd()).expect("could not create scm socket");
 
-        let registered = server.register_worker(1, 0, channel, scm_socket);
+        let registered = server
+            .register_worker(1, pid, channel, scm_socket)
+            .map(|_| ());
+        (registered, scm_peer)
+    }
+
+    /// The SCM socket has no `Drop`, so registration must close it when no
+    /// session was made to own it.
+    #[test]
+    fn a_failed_worker_registration_closes_the_scm_socket() {
+        let mut server = create_test_server();
+        let (registered, mut scm_peer) = fail_worker_registration(&mut server, 0);
         assert!(
             matches!(registered, Err(ServerError::RegisterChannel(_))),
             "registering a stream twice must fail"
@@ -5824,6 +6214,85 @@ mod tests {
 
         let scm_eof = wait_for_eof(&mut scm_peer, "the SCM socket of the failed registration");
         assert!(scm_eof.is_ok(), "{scm_eof:?}");
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[test]
+    fn a_failed_worker_registration_reaps_the_child() {
+        use std::process::{Command, Stdio};
+
+        use nix::{
+            sys::{
+                signal::signal,
+                wait::{Id, waitid},
+            },
+            unistd::{ForkResult, fork},
+        };
+
+        const ISOLATED: &str = "SOZU_TEST_REGISTRATION_REAP";
+        if std::env::var_os(ISOLATED).is_none() {
+            let mut child = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "command::server::tests::a_failed_worker_registration_reaps_the_child",
+                ])
+                .env(ISOLATED, "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start isolated registration test");
+            let mut stdout = String::new();
+            child
+                .stdout
+                .take()
+                .expect("piped test output")
+                .read_to_string(&mut stdout)
+                .expect("read isolated test output");
+            let passed = match child.wait() {
+                Ok(status) => status.success(),
+                // If this harness inherited SIG_IGN, the kernel can reap the
+                // subprocess. In that case its test summary is the verdict.
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => true,
+                Err(error) => panic!("wait for isolated registration test: {error}"),
+            };
+            assert!(
+                passed && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        // SAFETY: this subprocess runs only this test and owns the disposition.
+        unsafe { signal(Signal::SIGCHLD, SigHandler::SigIgn) }.expect("ignore SIGCHLD");
+        crate::util::ensure_waitable_children().expect("make the stand-in worker waitable");
+
+        let mut server = create_test_server();
+        // SAFETY: the child calls only the async-signal-safe `_exit`.
+        let pid = match unsafe { fork() }.expect("could not fork the stand-in worker") {
+            ForkResult::Parent { child } => child,
+            // SAFETY: `_exit` takes no pointer and never returns.
+            ForkResult::Child => unsafe { libc::_exit(0) },
+        };
+        // Wait for exit while leaving the child waitable. This also checks
+        // that SIGCHLD did not cause the kernel to reap it automatically.
+        assert_eq!(
+            waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT),
+            Ok(WaitStatus::Exited(pid, 0))
+        );
+
+        let (registered, _scm_peer) = fail_worker_registration(&mut server, pid.as_raw());
+        // On regression this probe collects the zombie before failing.
+        let status = waitpid(pid, Some(WaitPidFlag::WNOHANG));
+        assert!(
+            matches!(registered, Err(ServerError::RegisterChannel(ref error))
+                if error.kind() == ErrorKind::AlreadyExists),
+            "the duplicate channel must fail mio registration: {registered:?}"
+        );
+        assert!(server.workers.is_empty(), "no session was made");
+        assert_eq!(
+            status,
+            Err(Errno::ECHILD),
+            "failed registration left a waitable child"
+        );
     }
 
     /// Regression (sozu#1430): the command-socket client channel is sized at
@@ -6981,6 +7450,51 @@ mod tests {
             (0, 1, 1),
             "the unqueueable request must be accounted as exactly one failure"
         );
+    }
+
+    #[test]
+    fn only_the_destination_worker_can_answer_a_scattered_request() {
+        let mut hub = create_test_hub();
+        let (mut destination, _destination_scm) =
+            register_ready_test_worker(&mut hub.server, 0, 4096, 65536);
+        let (_other, _other_scm) = register_ready_test_worker(&mut hub.server, 1, 4096, 65536);
+        let seen = std::rc::Rc::new(std::cell::Cell::new((0, 0, 0)));
+        let task_id = hub.server.new_task(
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: seen.clone(),
+            }),
+            Timeout::None,
+        );
+        hub.server
+            .scatter_on(RequestType::Status(Status {}).into(), task_id, 0, Some(0));
+        let requests = drain_worker_requests(&mut hub.server, &mut destination);
+        assert_eq!(requests.len(), 1);
+        let id = &requests[0].id;
+
+        hub.handle_worker_response(1, status_answer(id, ResponseStatus::Failure));
+        assert_eq!(
+            hub.server.in_flight.get(id),
+            Some(&task_id),
+            "a response from a different worker must leave the route in flight"
+        );
+        assert!(
+            !hub.server
+                .queued_tasks
+                .get_mut(&task_id)
+                .expect("the task must still be queued")
+                .job
+                .get_gatherer()
+                .has_finished(),
+            "a different worker must not advance the task"
+        );
+
+        hub.handle_worker_response(0, status_answer(id, ResponseStatus::Ok));
+        assert!(!hub.server.in_flight.contains_key(id));
+        let mut task = hub.server.queued_tasks.remove(&task_id).expect("the task");
+        assert!(task.job.get_gatherer().has_finished());
+        hub.handle_finishing_task(task_id, task, false);
+        assert_eq!(seen.get(), (1, 0, 1));
     }
 
     /// Regression (sozu#1313): closing a worker must only fail the requests

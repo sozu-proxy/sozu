@@ -1487,6 +1487,8 @@ pub enum ServerError {
         msg: String,
         scm_err: ScmSocketError,
     },
+    #[error("could not apply initial request {request_id}: {message}")]
+    InitialStateReplay { request_id: String, message: String },
     #[error("could not read the initial message of the main process: {0}")]
     ReadInitialMessage(ChannelError),
     #[error("could not answer the initial message of the main process: {0}")]
@@ -2003,17 +2005,13 @@ impl Server {
         info!("received listeners: {:?}", listeners);
         server.scm_listeners = Some(listeners);
 
-        // initialize the worker with the state we got from a file
-        if let Some(state) = initial_state {
-            for request in state.requests {
-                trace!("generating initial config request: {:#?}", request);
-                server.notify_proxys(request);
+        if let Some(state) = initial_state
+            && let Err(error) = server.replay_initial_state(state)
+        {
+            if let Some(listeners) = server.scm_listeners.take() {
+                listeners.close();
             }
-
-            // do not send back answers to the initialization messages
-            QUEUE.with(|queue| {
-                (*queue.borrow_mut()).clear();
-            });
+            return Err(error);
         }
 
         server.report_unclaimed_inherited_sockets();
@@ -2028,6 +2026,32 @@ impl Server {
         }
 
         Ok(server)
+    }
+
+    fn replay_initial_state(&mut self, state: InitialState) -> Result<(), ServerError> {
+        // The queue belongs to the thread and can hold replies from a previous server.
+        QUEUE.with(|queue| queue.borrow_mut().clear());
+
+        for request in state.requests {
+            trace!("generating initial config request: {:#?}", request);
+            let dispatch = self.notify_proxys_inner(request, true);
+            // Initial orders are internal. Consume their replies here, before
+            // any other order or the readiness handshake can run.
+            let failure = QUEUE.with(|queue| {
+                queue
+                    .borrow_mut()
+                    .drain(..)
+                    .find(WorkerResponse::is_failure)
+            });
+            dispatch?;
+            if let Some(response) = failure {
+                return Err(ServerError::InitialStateReplay {
+                    request_id: response.id,
+                    message: response.message,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Answer the main process on the blocking channel until its `Status`
@@ -3375,7 +3399,16 @@ impl Server {
         self.notify_proxys(message);
     }
 
-    pub fn notify_proxys(&mut self, mut request: WorkerRequest) {
+    pub fn notify_proxys(&mut self, request: WorkerRequest) {
+        // Dispatch errors only propagate during initial replay.
+        let _ = self.notify_proxys_inner(request, false);
+    }
+
+    fn notify_proxys_inner(
+        &mut self,
+        mut request: WorkerRequest,
+        initial_replay: bool,
+    ) -> Result<(), ServerError> {
         if matches!(
             request.content.request_type.as_ref(),
             Some(
@@ -3408,13 +3441,13 @@ impl Server {
                 request.id,
                 "SetProtectedHealthCheck is not a worker order",
             ));
-            return;
+            return Ok(());
         }
         if let Some(request_type) = request.content.request_type.as_mut()
             && let Some(response) = self.handle_protected_health_check(&request.id, request_type)
         {
             push_queue(response);
-            return;
+            return Ok(());
         }
 
         // A health check `port` and a `unix_path` backend never share a
@@ -3432,7 +3465,7 @@ impl Server {
             })
         {
             push_queue(worker_response_error(request.id, reason));
-            return;
+            return Ok(());
         }
 
         // Read before the dispatch below: `ConfigState::remove_cluster`
@@ -3455,6 +3488,12 @@ impl Server {
             .and_then(|request_type| self.config_state.rollback_for(request_type));
         let mut rollback = None;
         if let Err(e) = self.config_state.dispatch(&request.content) {
+            if initial_replay {
+                return Err(ServerError::InitialStateReplay {
+                    request_id: request.id,
+                    message: e.to_string(),
+                });
+            }
             if self
                 .config_state
                 .removed_with_its_cluster(&request.content, &e)
@@ -3466,7 +3505,7 @@ impl Server {
                 // on a missing route.
                 debug!("{} already removed with its cluster: {}", request.id, e);
                 push_queue(WorkerResponse::ok(request.id));
-                return;
+                return Ok(());
             }
             if is_frontend_removal(&request.content)
                 && matches!(e, StateError::NotFound { .. } | StateError::NoChange)
@@ -3484,7 +3523,7 @@ impl Server {
                     request.id,
                     format!("Could not execute order on config state: {e}"),
                 ));
-                return;
+                return Ok(());
             }
             if matches!(e, StateError::ClusterNotFound { .. }) {
                 // A backend belongs to its cluster
@@ -3496,7 +3535,7 @@ impl Server {
                     request.id,
                     format!("Could not execute order on config state: {e}"),
                 ));
-                return;
+                return Ok(());
             }
             error!("Could not execute order on config state: {}", e);
         } else {
@@ -3518,7 +3557,7 @@ impl Server {
                     && let Err(reason) = sozu_command::config::validate_health_check_config(hc)
                 {
                     push_queue(worker_response_error(req_id, reason));
-                    return;
+                    return Ok(());
                 }
                 // Same mirror for the shuffle-sharding knobs (#524): a worker
                 // never arms a shard the master would have refused.
@@ -3528,14 +3567,14 @@ impl Server {
                     cluster.shard_mode,
                 ) {
                     push_queue(worker_response_error(req_id, reason));
-                    return;
+                    return Ok(());
                 }
                 if let Some(Err(reason)) = cluster
                     .max_connection_attempts
                     .map(sozu_command::config::validate_max_connection_attempts)
                 {
                     push_queue(worker_response_error(req_id, reason));
-                    return;
+                    return Ok(());
                 }
                 self.protected_health_check
                     .forget_cluster(&cluster.cluster_id);
@@ -3568,28 +3607,28 @@ impl Server {
                 if let Err(reason) = sozu_command::config::validate_health_check_config(&set.config)
                 {
                     push_queue(worker_response_error(req_id, reason));
-                    return;
+                    return Ok(());
                 }
                 self.protected_health_check.forget_cluster(&set.cluster_id);
                 self.backends
                     .borrow_mut()
                     .set_health_check_config(&set.cluster_id, Some(set.config.to_owned()));
                 push_queue(WorkerResponse::ok(req_id));
-                return;
+                return Ok(());
             }
             Some(RequestType::RemoveHealthCheck(ref cluster_id)) => {
                 self.remove_health_check_state(cluster_id);
                 push_queue(WorkerResponse::ok(req_id));
-                return;
+                return Ok(());
             }
             Some(RequestType::AddBackend(ref backend))
             | Some(RequestType::AddUnixBackend(ref backend)) => {
                 push_queue(self.add_backend(&req_id, backend));
-                return;
+                return Ok(());
             }
             Some(RequestType::RemoveBackend(ref remove_backend)) => {
                 push_queue(self.remove_backend(&req_id, remove_backend));
-                return;
+                return Ok(());
             }
             _ => {}
         };
@@ -3734,6 +3773,7 @@ impl Server {
             }
             _other_request => {}
         };
+        Ok(())
     }
 
     /// Queue a proxy response and restore the worker's persisted view when a
@@ -4338,7 +4378,7 @@ impl Server {
                             &address,
                             "HTTP",
                         );
-                        None
+                        return WorkerResponse::ok(req_id);
                     }
                     // Left in the SCM table on purpose: a later `AddListener` +
                     // `ActivateListener` for this address can still adopt it.
@@ -4348,7 +4388,7 @@ impl Server {
                 let activated_token = self.http.borrow_mut().activate_listener(&address, listener);
                 match activated_token {
                     Ok(token) => {
-                        self.accept(ListenToken(token.0), Protocol::HTTPListen);
+                        self.ready(token, Ready::READABLE);
                         WorkerResponse::ok(req_id)
                     }
                     Err(activate_error) => worker_response_error(
@@ -4376,7 +4416,7 @@ impl Server {
                             &address,
                             "HTTPS",
                         );
-                        None
+                        return WorkerResponse::ok(req_id);
                     }
                     // Left in the SCM table on purpose: a later `AddListener` +
                     // `ActivateListener` for this address can still adopt it.
@@ -4389,7 +4429,7 @@ impl Server {
                     .activate_listener(&address, listener);
                 match activated_token {
                     Ok(token) => {
-                        self.accept(ListenToken(token.0), Protocol::HTTPSListen);
+                        self.ready(token, Ready::READABLE);
                         WorkerResponse::ok(req_id)
                     }
                     Err(activate_error) => worker_response_error(
@@ -4417,7 +4457,7 @@ impl Server {
                             &address,
                             "TCP",
                         );
-                        None
+                        return WorkerResponse::ok(req_id);
                     }
                     // Left in the SCM table on purpose: a later `AddListener` +
                     // `ActivateListener` for this address can still adopt it.
@@ -4427,7 +4467,7 @@ impl Server {
                 let listener_token = self.tcp.borrow_mut().activate_listener(&address, listener);
                 match listener_token {
                     Ok(token) => {
-                        self.accept(ListenToken(token.0), Protocol::TCPListen);
+                        self.ready(token, Ready::READABLE);
                         WorkerResponse::ok(req_id)
                     }
                     Err(activate_error) => worker_response_error(
@@ -5157,9 +5197,7 @@ impl Server {
                     // on a quiet listener. Keep it armed instead, for the
                     // deferred pass of a later turn, paused for
                     // `ACCEPT_RETRY_DELAY` so a failure that persists cannot
-                    // spin the loop or flood the log. The token is armed here
-                    // and not only by `ready()` because the activation arms
-                    // reach this point without it.
+                    // spin the loop or flood the log.
                     self.accept_ready.insert(token);
                     // `get_or_insert`: a failure that lands while a pause is
                     // pending must not push its end back, or arrivals failing
@@ -7089,6 +7127,108 @@ mod listener_lifecycle_tests {
             ResponseStatus::Ok as i32,
             "activating a {proxy:?} listener must succeed: {response:?}"
         );
+    }
+
+    fn check_stream_activation_backlog(repeat: bool, can_accept: bool) {
+        use std::os::fd::IntoRawFd;
+
+        for proxy in [ListenerType::Http, ListenerType::Https, ListenerType::Tcp] {
+            let mut server = bare_server();
+            let listener = crate::socket::server_bind("127.0.0.1:0".parse().unwrap(), None)
+                .expect("could not bind the test listener");
+            let address: SocketAddress = listener.local_addr().unwrap().into();
+            let key = address.into();
+            let (added, protocol) = match proxy {
+                ListenerType::Http => (
+                    server.notify_add_http_listener(
+                        "add",
+                        ListenerBuilder::new_http(address).to_http(None).unwrap(),
+                    ),
+                    Protocol::HTTPListen,
+                ),
+                ListenerType::Https => (
+                    server.notify_add_https_listener(
+                        "add",
+                        ListenerBuilder::new_https(address).to_tls(None).unwrap(),
+                    ),
+                    Protocol::HTTPSListen,
+                ),
+                ListenerType::Tcp => (
+                    server.notify_add_tcp_listener(
+                        "add",
+                        ListenerBuilder::new_tcp(address).to_tcp(None).unwrap(),
+                    ),
+                    Protocol::TCPListen,
+                ),
+                ListenerType::Udp => unreachable!(),
+            };
+            assert_eq!(added.status, ResponseStatus::Ok as i32, "{added:?}");
+
+            let inherited = server.scm_listeners.as_mut().unwrap();
+            let sockets = match proxy {
+                ListenerType::Http => &mut inherited.http,
+                ListenerType::Https => &mut inherited.tls,
+                ListenerType::Tcp => &mut inherited.tcp,
+                ListenerType::Udp => unreachable!(),
+            };
+            sockets.push((address.into(), listener.into_raw_fd()));
+
+            if repeat {
+                activate(&mut server, address, proxy);
+            }
+            let client = std::net::TcpStream::connect(SocketAddr::from(address)).unwrap();
+            server.sessions.borrow_mut().can_accept = can_accept;
+
+            activate(&mut server, address, proxy);
+
+            assert!(
+                server.accept_queue.is_empty(),
+                "{proxy:?} activation drained a queued client (repeat={repeat}, can_accept={can_accept})"
+            );
+            if repeat {
+                assert!(
+                    server.accept_ready.is_empty(),
+                    "{proxy:?} replay armed an accept"
+                );
+                let token = match proxy {
+                    ListenerType::Http => server.http.borrow().listener_token(&key),
+                    ListenerType::Https => server.https.borrow().listener_token(&key),
+                    ListenerType::Tcp => server.tcp.borrow().listener_token(&key),
+                    ListenerType::Udp => unreachable!(),
+                }
+                .expect("the active listener must own a token");
+                server.ready(token, Ready::READABLE);
+            }
+            if !can_accept {
+                assert_eq!(server.accept_ready.len(), 1, "{proxy:?} must be parked");
+                assert!(
+                    server.accept_queue.is_empty(),
+                    "{proxy:?} accepted while paused"
+                );
+                server.sessions.borrow_mut().can_accept = true;
+                server.handle_remaining_readiness();
+            }
+            let [(_, _, accepted_protocol, _, peer)] = server.accept_queue.make_contiguous() else {
+                panic!("{proxy:?} must accept exactly one queued client");
+            };
+            assert_eq!(*accepted_protocol, protocol);
+            assert_eq!(*peer, client.local_addr().unwrap());
+        }
+    }
+
+    #[test]
+    fn stream_activation_replay_leaves_clients_in_the_backlog() {
+        check_stream_activation_backlog(true, false);
+    }
+
+    #[test]
+    fn stream_activation_replay_with_capacity_leaves_clients_in_the_backlog() {
+        check_stream_activation_backlog(true, true);
+    }
+
+    #[test]
+    fn stream_activation_with_backpressure_defers_backlog_drain() {
+        check_stream_activation_backlog(false, false);
     }
 
     fn deactivate(server: &mut Server, address: SocketAddress, proxy: ListenerType) {
@@ -12271,6 +12411,116 @@ mod initial_protected_bootstrap_tests {
             panic!("a closed channel must not release the constructor");
         };
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn initial_replay_ignores_stale_failure() {
+        push_queue(WorkerResponse::error("previous-worker", "stale failure"));
+
+        let (_server, _, answers) = bootstrap(vec![status("st")]);
+
+        assert_eq!(answers, vec![WorkerResponse::ok("st")]);
+        assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+    }
+
+    #[test]
+    fn failed_initial_dispatch_without_proxy_response_prevents_readiness() {
+        let (result, mut peer) = replay_before_status(InitialState {
+            requests: vec![WorkerRequest {
+                id: "empty-order".to_owned(),
+                content: Default::default(),
+            }],
+        });
+
+        let Err(error) = result else {
+            panic!("the worker started despite a failed initial dispatch");
+        };
+        let ServerError::InitialStateReplay {
+            request_id,
+            message,
+        } = error
+        else {
+            panic!("expected an initial replay error, got {error}");
+        };
+        assert_eq!(request_id, "empty-order");
+        assert_eq!(message, StateError::EmptyRequest.to_string());
+        assert!(peer.read_message_blocking_timeout(Some(DEADLINE)).is_err());
+        assert!(QUEUE.with(|queue| queue.borrow().is_empty()));
+    }
+
+    fn replay_before_status(
+        initial_state: InitialState,
+    ) -> (
+        Result<Server, ServerError>,
+        Channel<WorkerRequest, WorkerResponse>,
+    ) {
+        let ServerParts {
+            event_loop,
+            sessions,
+            pool,
+            backends,
+            server_scm_socket,
+            server_config,
+            ..
+        } = prebuild_server(16, 16384, true).expect("could not prebuild a test server");
+        let (mut peer, proxy_channel) =
+            Channel::generate(1000, 10000).expect("could not generate a test channel");
+        peer.write_message(&status("st"))
+            .expect("the peer must queue the Status");
+
+        let result = Server::new(
+            event_loop,
+            proxy_channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            None,
+            None,
+            server_config,
+            Some(initial_state),
+            true,
+        );
+        (result, peer)
+    }
+
+    #[test]
+    fn failed_initial_listener_activation_prevents_readiness() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("test must reserve a port without SO_REUSEPORT");
+        let address = occupied.local_addr().expect("reserved address").into();
+        let listener = sozu_command::config::ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("valid HTTP listener config");
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&RequestType::AddHttpListener(listener).into())
+            .expect("state must accept the listener");
+        state
+            .dispatch(
+                &RequestType::ActivateListener(ActivateListener {
+                    interface: None,
+                    address,
+                    proxy: ListenerType::Http.into(),
+                    from_scm: false,
+                })
+                .into(),
+            )
+            .expect("state must mark the listener active");
+        let (result, mut peer) = replay_before_status(state.produce_initial_state());
+        if let Ok(response) = peer.read_message_blocking_timeout(Some(DEADLINE)) {
+            assert_ne!(response.status, ResponseStatus::Ok as i32, "{response:?}");
+        }
+        let Err(error) = result else {
+            panic!("the worker started despite a failed initial listener activation");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Could not activate HTTP listener"),
+            "{error}"
+        );
     }
 
     #[test]

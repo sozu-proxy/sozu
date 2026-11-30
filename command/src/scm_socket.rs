@@ -15,10 +15,11 @@ use std::{
         net::UnixStream as StdUnixStream,
     },
     ptr,
+    time::Instant,
 };
 
 use mio::net::{TcpListener, UdpSocket};
-use nix::sys::socket;
+use nix::{errno::Errno, sys::socket};
 use prost::{DecodeError, Message};
 
 use crate::{
@@ -60,8 +61,12 @@ pub enum ScmSocketError {
     },
     #[error("could not send message for SCM socket: {0}")]
     Send(String),
+    #[error("deadline expired while forwarding SCM listener batches")]
+    SendTimeout,
     #[error("could not receive message for SCM socket: {0}")]
     Receive(String),
+    #[error("could not receive message for SCM socket: {0}")]
+    ReceiveIo(#[source] std::io::Error),
     #[error("invalid char set: {0}")]
     InvalidCharSet(String),
     #[error("Could not deserialize utf8 string into listeners: {0}")]
@@ -227,12 +232,86 @@ impl ScmSocket {
         self.send_msg_and_fds(&batch.message, &batch.file_descriptors)
     }
 
-    /// Send a listener table as bounded SCM frames followed by an empty frame.
-    pub fn send_listener_batches(&self, listeners: &Listeners) -> Result<(), ScmSocketError> {
-        for batch in listeners.clone().into_batches()? {
-            self.send_listeners(&batch)?;
+    /// Send a listener table and its empty terminal frame before one deadline.
+    /// The caller must close the stream on error because a partial frame may
+    /// already have been sent.
+    pub fn send_listener_batches(
+        &self,
+        listeners: &Listeners,
+        deadline: Instant,
+    ) -> Result<(), ScmSocketError> {
+        let batches = listeners.clone().into_batches()?;
+        for batch in batches
+            .into_iter()
+            .chain(std::iter::once(Listeners::default()))
+        {
+            let batch = build_listener_batch(&batch)?;
+            self.send_listener_batch_until(&batch, deadline)?;
         }
-        self.send_listeners(&Listeners::default())
+        Ok(())
+    }
+
+    fn send_listener_batch_until(
+        &self,
+        batch: &ListenerBatch,
+        deadline: Instant,
+    ) -> Result<(), ScmSocketError> {
+        let flags =
+            socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL);
+        let mut offset = 0;
+        while offset < batch.message.len() {
+            if Instant::now() >= deadline {
+                return Err(ScmSocketError::SendTimeout);
+            }
+
+            // An SCM_RIGHTS message is delivered with the first bytes. A
+            // short write leaves only the remaining payload bytes to send.
+            let fds = if offset == 0 {
+                batch.file_descriptors.as_slice()
+            } else {
+                &[]
+            };
+            match self.try_send_msg_and_fds(&batch.message[offset..], fds, flags) {
+                Ok(0) => {
+                    return Err(ScmSocketError::SendIncomplete {
+                        sent: offset,
+                        expected: batch.message.len(),
+                    });
+                }
+                Ok(sent) => offset += sent,
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => self.wait_for_listener_write(deadline)?,
+                Err(error) => return Err(ScmSocketError::Send(error.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for_listener_write(&self, deadline: Instant) -> Result<(), ScmSocketError> {
+        let mut descriptor = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ScmSocketError::SendTimeout);
+            }
+            // Round nanoseconds up to milliseconds so a positive remainder
+            // never turns into a busy poll. Recheck after a capped wait.
+            let timeout_ms =
+                i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+            // SAFETY: `descriptor` is one initialized pollfd, exclusively
+            // borrowed by poll for the duration of this call.
+            match Errno::result(unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) }) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                // Retry sendmsg on readiness or a peer close. It reports
+                // the actual socket error if the peer has gone away.
+                Ok(_) => return Ok(()),
+                Err(error) => return Err(ScmSocketError::Send(error.to_string())),
+            }
+        }
     }
 
     /// Receive and parse listeners (socket addresses and file descriptors) via an scm socket
@@ -532,14 +611,16 @@ impl ScmSocket {
         Ok((message, received_fds))
     }
 
-    /// Best-effort removal of every listener-transfer byte currently pending.
+    /// Remove every listener-transfer byte currently pending, through EAGAIN or EOF.
     ///
     /// Callers use this only after a command-channel barrier proves that no
     /// current transfer can still write to the SCM stream. A Unix stream does
     /// not preserve `sendmsg` record boundaries, so one nonblocking receive
     /// could leave the tail of a stale frame to corrupt the next transfer.
     /// Every delivered descriptor is immediately closed by `OwnedFd` drop.
-    pub fn discard_pending_listener_transfer(&self) {
+    /// Returns whether any data was discarded.
+    pub fn discard_pending_listener_transfer(&self) -> Result<bool, ScmSocketError> {
+        let mut discarded = false;
         loop {
             let mut message = [0; DISCARD_READ_SIZE];
             let mut control = AlignedControlBuffer {
@@ -549,9 +630,15 @@ impl ScmSocket {
             match self.receive_msg_and_fds_with_control(&mut message, &mut control.bytes, true) {
                 // The owning receive dropped the delivered descriptors, but
                 // bytes from the same send can still be waiting in the stream.
-                Err(ScmSocketError::ReceiveTruncated { .. }) => {}
-                Ok((0, _)) | Err(_) => return,
-                Ok((_received, _received_fds)) => {}
+                Err(ScmSocketError::ReceiveTruncated { .. }) => discarded = true,
+                Ok((0, _)) => return Ok(discarded),
+                Err(ScmSocketError::ReceiveIo(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return Ok(discarded);
+                }
+                Err(error) => return Err(error),
+                Ok((_received, _received_fds)) => discarded = true,
             }
         }
     }
@@ -559,29 +646,14 @@ impl ScmSocket {
     /// Sends message and file descriptors separately. The file descriptors are summed up
     /// in a ControlMessage.
     fn send_msg_and_fds(&self, message: &[u8], fds: &[RawFd]) -> Result<(), ScmSocketError> {
-        let iov = [IoSlice::new(message)];
         let flags = if self.blocking {
             socket::MsgFlags::empty()
         } else {
             socket::MsgFlags::MSG_DONTWAIT
         };
 
-        if fds.is_empty() {
-            debug!("{} send empty", self.fd);
-            let sent = socket::sendmsg::<()>(self.fd, &iov, &[], flags, None)
-                .map_err(|error| ScmSocketError::Send(error.to_string()))?;
-            if sent != message.len() {
-                return Err(ScmSocketError::SendIncomplete {
-                    sent,
-                    expected: message.len(),
-                });
-            }
-            return Ok(());
-        };
-
-        let control_message = [socket::ControlMessage::ScmRights(fds)];
-        debug!("{} send with data", self.fd);
-        let sent = socket::sendmsg::<()>(self.fd, &iov, &control_message, flags, None)
+        let sent = self
+            .try_send_msg_and_fds(message, fds, flags)
             .map_err(|error| ScmSocketError::Send(error.to_string()))?;
         if sent != message.len() {
             return Err(ScmSocketError::SendIncomplete {
@@ -590,6 +662,23 @@ impl ScmSocket {
             });
         }
         Ok(())
+    }
+
+    fn try_send_msg_and_fds(
+        &self,
+        message: &[u8],
+        fds: &[RawFd],
+        flags: socket::MsgFlags,
+    ) -> Result<usize, Errno> {
+        let iov = [IoSlice::new(message)];
+        if fds.is_empty() {
+            debug!("{} send empty", self.fd);
+            socket::sendmsg::<()>(self.fd, &iov, &[], flags, None)
+        } else {
+            debug!("{} send with data", self.fd);
+            let control_message = [socket::ControlMessage::ScmRights(fds)];
+            socket::sendmsg::<()>(self.fd, &iov, &control_message, flags, None)
+        }
     }
 
     /// Parse the message and receives file descriptors separately via the ControlMessage
@@ -660,7 +749,7 @@ impl ScmSocket {
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(ScmSocketError::Receive(error.to_string()));
+            return Err(ScmSocketError::ReceiveIo(error));
         };
 
         let received_fds = own_scm_rights(&header)?;
@@ -1064,10 +1153,12 @@ fn parse_addresses(addresses: &[String]) -> Result<Vec<ListenerKey>, ScmSocketEr
 mod tests {
 
     use std::{
-        io::Write,
+        io::{Read, Write},
         net::SocketAddr,
         os::unix::{net::UnixStream, prelude::AsRawFd},
         str::FromStr,
+        thread,
+        time::Duration,
     };
 
     use mio::net::UnixStream as MioUnixStream;
@@ -1538,7 +1629,9 @@ mod tests {
         drop(first_reader);
         drop(second_reader);
 
-        receiver.discard_pending_listener_transfer();
+        receiver
+            .discard_pending_listener_transfer()
+            .expect("drain through EAGAIN");
 
         for writer in [&mut first_writer, &mut second_writer] {
             assert_eq!(
@@ -1614,31 +1707,176 @@ mod tests {
 
     #[test]
     fn sends_and_receives_multiple_listener_batches_without_stream_overread() {
-        let (stream_1, stream_2) =
-            MioUnixStream::pair().expect("Could not create a pair of mio unix streams");
-        let sender = ScmSocket::new(stream_1.into_raw_fd()).expect("Could not create scm socket");
-        let receiver = ScmSocket::new(stream_2.into_raw_fd()).expect("Could not create scm socket");
+        let (stream_1, stream_2) = UnixStream::pair().expect("create SCM stream pair");
+        #[cfg(target_os = "linux")]
+        socket::setsockopt(&stream_1, socket::sockopt::SndBuf, &1024)
+            .expect("use a small send buffer to exercise short writes and backpressure");
+        let sender = ScmSocket::new(stream_1.as_raw_fd()).expect("create SCM sender");
         let payload = UnixStream::pair().expect("Could not create payload unix streams");
-        let address = socket_addr_from_str("127.0.0.1:8080");
+        let address = socket_addr_from_str("[2001:db8:1234:5678:9abc:def0:1234:5678]:8080");
         let listeners = Listeners {
             tcp: (0..=MAX_FDS_OUT)
-                .map(|_| (address.into(), payload.0.as_raw_fd()))
+                .map(|index| {
+                    let mut key = address;
+                    key.set_port(address.port() + u16::try_from(index).unwrap());
+                    (key.into(), payload.0.as_raw_fd())
+                })
                 .collect(),
             ..Default::default()
         };
 
-        sender
-            .send_listener_batches(&listeners)
-            .expect("all listener batches and the terminal marker are sent");
+        let receiver = thread::spawn(move || {
+            let receiver = ScmSocket::new(stream_2.as_raw_fd()).expect("create SCM receiver");
+            receiver.receive_listener_batches()
+        });
+        let sent =
+            sender.send_listener_batches(&listeners, Instant::now() + Duration::from_secs(5));
+        drop(stream_1);
         let received = receiver
-            .receive_listener_batches()
+            .join()
+            .expect("receiver thread did not panic")
             .expect("all listener batches are received");
+        sent.expect("all listener batches and the terminal marker are sent");
 
         assert_eq!(received.tcp.len(), listeners.tcp.len());
+        assert!(
+            received
+                .tcp
+                .iter()
+                .map(|(key, _)| key)
+                .eq(listeners.tcp.iter().map(|(key, _)| key))
+        );
         assert!(received.http.is_empty());
         assert!(received.tls.is_empty());
         assert!(received.udp.is_empty());
         received.close();
+    }
+
+    #[test]
+    fn listener_batch_forwarding_respects_an_expired_deadline_on_a_writable_socket() {
+        let (stream, mut peer) = UnixStream::pair().expect("create SCM stream pair");
+        let sender = ScmSocket::new(stream.as_raw_fd()).expect("create SCM sender");
+        let sent = sender.send_listener_batches(&Listeners::default(), Instant::now());
+
+        assert!(matches!(sent, Err(ScmSocketError::SendTimeout)), "{sent:?}");
+        peer.set_nonblocking(true).expect("probe without blocking");
+        let error = peer
+            .read(&mut [0])
+            .expect_err("an expired transfer must leave even its terminal marker unsent");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fill_listener_send_buffer(sender: &ScmSocket, listeners: &Listeners) {
+        let batch = build_listener_batch(listeners).expect("encode a valid listener batch");
+        let send = || {
+            sender.try_send_msg_and_fds(
+                &batch.message,
+                &batch.file_descriptors,
+                socket::MsgFlags::MSG_DONTWAIT,
+            )
+        };
+        assert_eq!(
+            send(),
+            Ok(batch.message.len()),
+            "the frame fits on an empty socket"
+        );
+        for _ in 0..128 {
+            match send() {
+                Ok(written) => assert_eq!(written, batch.message.len()),
+                Err(Errno::EAGAIN) => return,
+                Err(error) => panic!("expected EAGAIN on a full send buffer, got {error}"),
+            }
+        }
+        panic!("the small send buffer did not fill");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_batch_forwarding_times_out_under_backpressure() {
+        let (stream, peer) = UnixStream::pair().expect("create SCM stream pair");
+        socket::setsockopt(&stream, socket::sockopt::SndBuf, &1024)
+            .expect("use a small send buffer");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("bound the test even if the send regresses to blocking");
+        let sender = ScmSocket::new(stream.as_raw_fd()).expect("create SCM sender");
+        let (listener, _listener_peer) =
+            UnixStream::pair().expect("create a descriptor to transfer");
+        let listeners = Listeners {
+            tcp: vec![(
+                socket_addr_from_str("127.0.0.1:8080").into(),
+                listener.as_raw_fd(),
+            )],
+            ..Default::default()
+        };
+        fill_listener_send_buffer(&sender, &listeners);
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(100);
+        let sent = sender.send_listener_batches(&listeners, started + budget);
+        let elapsed = started.elapsed();
+        drop(peer);
+
+        assert!(matches!(sent, Err(ScmSocketError::SendTimeout)), "{sent:?}");
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_batch_forwarding_wakes_when_a_stalled_peer_closes() {
+        let (stream, peer) = UnixStream::pair().expect("create SCM stream pair");
+        socket::setsockopt(&stream, socket::sockopt::SndBuf, &1024)
+            .expect("use a small send buffer");
+        let listeners = Listeners::default();
+        let sender = ScmSocket::new(stream.as_raw_fd()).expect("create SCM sender");
+        fill_listener_send_buffer(&sender, &listeners);
+
+        let (started, starting) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let forwarding = thread::spawn(move || {
+            let _stream = stream;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            started.send(()).expect("announce the forwarding attempt");
+            let sent = sender.send_listener_batches(&listeners, deadline);
+            finished.send(sent).expect("report the forwarding result");
+        });
+
+        starting
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sender starts");
+        assert!(
+            matches!(
+                result.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "forwarding must remain pending while the peer is open"
+        );
+        drop(peer);
+        let sent = result
+            .recv_timeout(Duration::from_secs(1))
+            .expect("peer close wakes the sender");
+        forwarding.join().expect("sender thread did not panic");
+        assert!(
+            matches!(sent, Err(ScmSocketError::Send(ref error)) if *error == Errno::EPIPE.to_string() || *error == Errno::ECONNRESET.to_string()),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn listener_batch_forwarding_reports_a_closed_peer() {
+        let (stream, peer) = UnixStream::pair().expect("create SCM stream pair");
+        let sender = ScmSocket::new(stream.as_raw_fd()).expect("create SCM sender");
+        drop(peer);
+
+        let sent = sender.send_listener_batches(
+            &Listeners::default(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(sent, Err(ScmSocketError::Send(_))), "{sent:?}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::{
         process::CommandExt,
     },
     process::Command,
+    time::{Duration, Instant},
 };
 
 use libc::pid_t;
@@ -70,6 +71,8 @@ pub enum WorkerError {
     SendConfig(ChannelError),
     #[error("could not send listeners to the new worker: {0}")]
     SendListeners(ScmSocketError),
+    #[error("could not reset SIGCHLD before forking a worker: {0}")]
+    ResetSigchld(Errno),
     #[error("unix fork failed: {0}")]
     Fork(Errno),
     #[error("Could not set the worker-to-main channel to {state}: {channel_err}")]
@@ -454,6 +457,7 @@ pub fn fork_main_into_worker(
         error!("Could not block the main-to-worker channel: {}", e);
     }
 
+    util::ensure_waitable_children().map_err(WorkerError::ResetSigchld)?;
     info!("launching worker {}", worker_id);
     debug!("executable path is {}", executable_path);
 
@@ -464,6 +468,10 @@ pub fn fork_main_into_worker(
     // when `exec` fails, to one log line, a log flush and `_exit`.
     match unsafe { fork().map_err(WorkerError::Fork)? } {
         ForkResult::Parent { child: worker_pid } => {
+            // Let the child's exit close its peers, even during launch.
+            drop(worker_to_main);
+            drop(worker_to_main_scm);
+
             // A successful `fork()` returns the child's pid in the parent
             // branch, which is always strictly positive (0 is the child
             // branch, < 0 never reaches here — `fork` would have returned
@@ -492,7 +500,7 @@ pub fn fork_main_into_worker(
             if let Some(OwnedListeners(listeners)) = &listeners {
                 info!("sending listeners to new worker: {:?}", listeners);
                 let sent = if batched_listeners {
-                    main_to_worker_scm.send_listener_batches(listeners)
+                    forward_listener_batches(&main_to_worker_scm, listeners, config.worker_timeout)
                 } else {
                     main_to_worker_scm.send_listeners(listeners)
                 };
@@ -584,11 +592,83 @@ pub fn fork_main_into_worker(
     }
 }
 
+fn forward_listener_batches(
+    socket: &ScmSocket,
+    listeners: &Listeners,
+    worker_timeout: u32,
+) -> Result<(), ScmSocketError> {
+    let deadline = Instant::now() + Duration::from_secs(u64::from(worker_timeout.max(1)));
+    socket.send_listener_batches(listeners, deadline)
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn zero_worker_timeout_allows_batched_listener_forwarding() {
+        let (sender, receiver) = UnixStream::pair().expect("create SCM pair");
+        let sender = OwnedScmSocket(ScmSocket::new(sender.into_raw_fd()).expect("create sender"));
+        let receiver =
+            OwnedScmSocket(ScmSocket::new(receiver.into_raw_fd()).expect("create receiver"));
+
+        forward_listener_batches(&sender, &Listeners::default(), 0)
+            .expect("zero worker timeout still allows forwarding the terminator");
+        drop(sender);
+        assert!(
+            receiver
+                .receive_listener_batch()
+                .expect("receive terminator")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn worker_fork_retains_exit_status_with_ignored_sigchld() {
+        const ISOLATED: &str = "SOZU_TEST_IGNORED_SIGCHLD";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "worker::tests::worker_fork_retains_exit_status_with_ignored_sigchld",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .expect("run isolated SIGCHLD test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use nix::{
+            sys::wait::{WaitStatus, waitpid},
+            unistd::Pid,
+        };
+
+        // SAFETY: this subprocess runs only this test and owns the disposition.
+        unsafe { signal(Signal::SIGCHLD, SigHandler::SigIgn) }.expect("ignore SIGCHLD");
+        let (pid, _channel, scm) = fork_main_into_worker(
+            "worker\0id",
+            &sendable_config(),
+            "/nonexistent/sozu".to_owned(),
+            &ConfigState::new(),
+            None,
+            false,
+        )
+        .expect("fork the worker");
+        let _scm = OwnedScmSocket(scm);
+        let pid = Pid::from_raw(pid);
+
+        // The NUL forces exec to fail. A blocking wait distinguishes a
+        // retained exit status from auto-reaping without timing assumptions.
+        assert_eq!(waitpid(pid, None), Ok(WaitStatus::Exited(pid, 1)));
+    }
 
     /// Exit status the test gives a process that came back out of
     /// `fork_main_into_worker` with a `SpawnChild` error, which only the

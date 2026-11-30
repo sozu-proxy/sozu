@@ -488,6 +488,9 @@ pub struct NewMain {
 /// with [`send_upgrade_transfer`] over `transfer`, a socket pair of its own
 /// whose other end is the candidate's `--upgrade-fd`. Every endpoint this
 /// function created and does not return is closed on every path.
+///
+/// The caller establishes the SIGCHLD disposition before the protocol probe,
+/// so the replacement PID stays reserved until the old main waits or exits.
 pub fn fork_main_into_new_main(
     executable_path: String,
     upgrade_data: &UpgradeData,

@@ -69,7 +69,13 @@ sockets with their kernel queues intact. Each SCM message is limited to 200
 descriptors and a 4096-byte encoded manifest. With a new main and worker,
 larger sets are transferred in batches while the old worker keeps listening.
 The old worker releases its sockets after the main has received and validated
-all batches.
+all batches. The main then has one `worker_timeout` (at least one second) to
+forward the whole listener set to the replacement. If forwarding fails, the main
+terminates the replacement and asks the original worker to rebind and activate
+its listeners. Forwarding runs in the supervisor's control loop. While a
+replacement stays connected without reading, management requests and timeouts
+wait for that deadline; existing workers continue serving. The default
+`worker_timeout` is ten seconds, and a larger setting lengthens that pause.
 
 The single-message path remains compatible with older workers. An older
 worker with a larger listener set keeps serving when a new main cannot

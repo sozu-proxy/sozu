@@ -12,7 +12,7 @@ use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, fcntl},
     sys::{
-        signal::{Signal, kill},
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
         wait::waitpid,
     },
     unistd::{AccessFlags, Pid, access},
@@ -55,7 +55,21 @@ pub enum UtilError {
     GetConfigFilePath,
 }
 
+/// Establish the supervisor's child-waiting policy before spawning a child.
+pub(crate) fn ensure_waitable_children() -> Result<(), Errno> {
+    // Both explicit SIG_IGN and SA_NOCLDWAIT allow the kernel to auto-reap.
+    let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // SAFETY: the action is initialized and Sōzu owns its supervisor's
+    // SIGCHLD disposition. The event loop collects child status with waitpid.
+    unsafe { sigaction(Signal::SIGCHLD, &action) }?;
+    Ok(())
+}
+
 /// Kill and synchronously reap a child that cannot be handed to the event loop.
+///
+/// The supervisor must have made the child waitable before spawning it and
+/// must own its wait status exclusively until this call. This keeps the PID
+/// reserved even if the child exits before the signal is sent.
 ///
 /// Once a forked replacement fails before registration, no `WorkerSession`
 /// exists to own its PID. Closing its channels makes it exit, but only an

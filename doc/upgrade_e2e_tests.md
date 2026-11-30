@@ -16,16 +16,32 @@ never promoted to a `#[test]`. The root cause was twofold:
    received no routing configuration during upgrade.
 
 2. `Worker::upgrade()` passed the full state (with listeners marked active) to
-   `start_new_worker`. The worker processes initial state **before** receiving
-   SCM listeners, so `ActivateListener` fell back to `server_bind()` instead of
-   using the passed file descriptors.
+   `start_new_worker`. At the time, the worker replayed state before receiving
+   SCM listeners, so `ActivateListener` fell back to `server_bind()`.
+
+## Worker readiness in production
+
+The replacement receives inherited listener sockets before replaying its
+initial state. That state includes activation orders for active listeners.
+A configuration dispatch error or a failure response from an initial order
+blocks the startup handshake. The replacement exits before
+acknowledging `Status` and reports the failed request ID and reason. The
+supervisor treats the closed command channel as a readiness failure, aborts
+the upgrade before sending `SoftStop` to the old worker, and asks it to
+reactivate the listeners surrendered during handoff. The upgrade reports
+whether the old worker confirmed it was listening again.
+
+The current handoff transfers ownership of the original listener sockets.
+Rollback can require the old worker to bind fresh sockets. Pending TCP
+connections and queued UDP datagrams can be lost when the original sockets
+close, and new traffic can be interrupted until reactivation succeeds.
 
 ## How the upgrade works in the e2e framework
 
 The e2e framework runs workers as **threads** (not processes), communicating
 over `UnixStream` pairs for commands and `ScmSocket` for file descriptor
-passing. The `Worker::upgrade()` method in `e2e/src/sozu/worker.rs` reproduces
-the real upgrade flow:
+passing. The harness has its own sequence in `Worker::upgrade()`
+(`e2e/src/sozu/worker.rs`).
 
 ```
 1. Send ReturnListenSockets to old worker

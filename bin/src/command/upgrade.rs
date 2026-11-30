@@ -1,18 +1,21 @@
 use std::{
     collections::{HashMap, VecDeque},
+    os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd},
     time::{Duration, Instant},
 };
 
 use libc::pid_t;
 use mio::Token;
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, Type};
 use sozu_command_lib::{
     config::Config,
+    listener_key::ListenerKey,
     proto::command::{
-        Event, ListenerHandoff, ResponseStatus, ReturnListenSockets, RunState, SoftStop,
+        Event, ListenerHandoff, ResponseStatus, ReturnListenSockets, RunState, SoftStop, Status,
         WorkerResponse, request::RequestType,
     },
-    scm_socket::{Listeners, ScmSocketError, validate_listener_batch},
+    scm_socket::{Listeners, validate_listener_batch},
     sd_notify,
     state::ConfigState,
 };
@@ -25,7 +28,10 @@ use crate::{
             RequestId, Server, ServerState, SessionId, TaskContainerSnapshot, TaskId, TaskSnapshot,
             TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId, judge_initial_status,
         },
-        sessions::{ClientSession, ClientSessionSnapshot, OptionalClient, WorkerSessionSnapshot},
+        sessions::{
+            ClientSession, ClientSessionSnapshot, ListenerHandoffRecovery, OptionalClient,
+            WorkerSessionSnapshot,
+        },
     },
     upgrade::{
         UpgradePayload, fork_main_into_new_main, probe_main_upgrade_candidate,
@@ -40,6 +46,12 @@ enum UpgradeWorkerProgress {
     /// 1. request listeners from the old worker
     /// 2. store listeners to pass them to new worker,
     RequestingListenSockets {
+        old_worker_token: Token,
+        old_worker_id: WorkerId,
+        manifest: Option<ListenerManifest>,
+    },
+    /// Wait for a fresh Status ordered after the unresolved handoff.
+    ReconcilingListenerHandoff {
         old_worker_token: Token,
         old_worker_id: WorkerId,
     },
@@ -98,6 +110,8 @@ enum UpgradeWorkerProgressSnapshot {
     RequestingListenSockets {
         old_worker_token: usize,
         old_worker_id: WorkerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest: Option<ListenerManifest>,
     },
     StopOldActivateNew {
         old_worker_id: WorkerId,
@@ -117,14 +131,21 @@ pub(crate) struct UpgradeWorkerTaskSnapshot {
 }
 
 impl UpgradeWorkerTaskSnapshot {
-    pub(crate) fn restore(self) -> Box<dyn GatheringTask> {
+    pub(crate) fn restore(self) -> Result<Box<dyn GatheringTask>, TaskSnapshotError> {
         let progress = match self.progress {
+            // Only the dispatching main can prove which sockets were returned.
+            // Refuse during preparation so it can finish the handoff itself.
+            UpgradeWorkerProgressSnapshot::RequestingListenSockets { manifest: None, .. } => {
+                return Err(TaskSnapshotError::MissingListenerHandoffManifest);
+            }
             UpgradeWorkerProgressSnapshot::RequestingListenSockets {
                 old_worker_token,
                 old_worker_id,
+                manifest,
             } => UpgradeWorkerProgress::RequestingListenSockets {
                 old_worker_token: Token(old_worker_token),
                 old_worker_id,
+                manifest,
             },
             UpgradeWorkerProgressSnapshot::StopOldActivateNew {
                 old_worker_id,
@@ -134,14 +155,14 @@ impl UpgradeWorkerTaskSnapshot {
                 new_worker_id,
             },
         };
-        Box::new(UpgradeWorkerTask {
+        Ok(Box::new(UpgradeWorkerTask {
             client_token: Token(self.client_token),
             progress,
             ok: self.ok,
             errors: self.errors,
             responses: self.responses,
             expected_responses: self.expected_responses,
-        })
+        }))
     }
 }
 
@@ -231,37 +252,38 @@ fn active_listener_manifest(state: &ConfigState) -> Listeners {
     }
 }
 
-fn validate_worker_listener_handoff(state: &ConfigState) -> Result<(), ScmSocketError> {
-    validate_listener_batch(&active_listener_manifest(state))
-}
+pub(crate) type ListenerManifest = [Vec<ListenerKey>; 4];
 
-fn validate_batched_listener_manifest(
-    state: &ConfigState,
-    listeners: &Listeners,
-) -> Result<(), String> {
-    let expected = active_listener_manifest(state);
-    let sorted_keys = |entries: &[(sozu_command_lib::listener_key::ListenerKey, i32)]| {
+fn listener_manifest(listeners: &Listeners) -> ListenerManifest {
+    [
+        &listeners.http,
+        &listeners.tls,
+        &listeners.tcp,
+        &listeners.udp,
+    ]
+    .map(|entries| {
         let mut keys = entries
             .iter()
-            .map(|(key, _)| key.clone())
+            .map(|(key, _)| key.to_owned())
             .collect::<Vec<_>>();
         keys.sort_unstable();
         keys
-    };
+    })
+}
 
-    let expected_manifest = [
-        sorted_keys(&expected.http),
-        sorted_keys(&expected.tls),
-        sorted_keys(&expected.tcp),
-        sorted_keys(&expected.udp),
-    ];
-    let received_manifest = [
-        sorted_keys(&listeners.http),
-        sorted_keys(&listeners.tls),
-        sorted_keys(&listeners.tcp),
-        sorted_keys(&listeners.udp),
-    ];
-    if expected_manifest == received_manifest {
+fn validate_listener_manifest(state: &ConfigState, listeners: &Listeners) -> Result<(), String> {
+    validate_manifest(
+        &listener_manifest(&active_listener_manifest(state)),
+        listeners,
+    )
+}
+
+fn validate_manifest(
+    expected_manifest: &ListenerManifest,
+    listeners: &Listeners,
+) -> Result<(), String> {
+    let received_manifest = listener_manifest(listeners);
+    if *expected_manifest == received_manifest {
         return Ok(());
     }
 
@@ -276,6 +298,93 @@ fn validate_batched_listener_manifest(
         received_manifest[2].len(),
         received_manifest[3].len(),
     ))
+}
+
+/// Verify the kernel socket before selecting any entries from the legacy frame.
+fn legacy_socket_matches(key: &ListenerKey, fd: RawFd, udp: bool) -> std::io::Result<bool> {
+    // SAFETY: the staged SCM frame owns this descriptor throughout validation.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let socket = SockRef::from(&fd);
+    let Some(address) = socket.local_addr()?.as_socket() else {
+        return Ok(false);
+    };
+    // The configured address carries IP and port. Check the interface
+    // separately, including when the kernel reports an IPv6 scope ID.
+    let expected_port = key.address.port();
+    let expected_type = if udp { Type::DGRAM } else { Type::STREAM };
+    if address.ip() != key.address.ip()
+        || address.port() == 0
+        || (expected_port != 0 && address.port() != expected_port)
+        || socket.r#type()? != expected_type
+        || (!udp && !nix::sys::socket::getsockopt(&fd, nix::sys::socket::sockopt::AcceptConn)?)
+    {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let expected_protocol = if udp {
+            socket2::Protocol::UDP
+        } else {
+            socket2::Protocol::TCP
+        };
+        Ok(socket.protocol()? == Some(expected_protocol)
+            && socket.device()?.as_deref() == key.interface.as_deref().map(str::as_bytes))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(key.interface.is_none())
+}
+
+fn reconcile_legacy_listeners(
+    mut staged: StagedListeners,
+    requested: Option<&ListenerManifest>,
+    current: &ListenerManifest,
+) -> Result<Listeners, String> {
+    let listeners = staged.as_listeners();
+    let requested = requested
+        .ok_or_else(|| "legacy listener request has no dispatch-time manifest".to_owned())?;
+    validate_manifest(requested, listeners)?;
+
+    for (entries, udp) in [
+        (&listeners.http, false),
+        (&listeners.tls, false),
+        (&listeners.tcp, false),
+        (&listeners.udp, true),
+    ] {
+        for (key, fd) in entries {
+            match legacy_socket_matches(key, *fd, udp) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!("legacy listener descriptor does not match {key}"));
+                }
+                Err(error) => {
+                    return Err(format!("could not verify legacy listener {key}: {error}"));
+                }
+            }
+        }
+    }
+
+    let listeners = staged.0.as_mut().expect("the legacy frame is staged");
+    for (entries, active) in [
+        &mut listeners.http,
+        &mut listeners.tls,
+        &mut listeners.tcp,
+        &mut listeners.udp,
+    ]
+    .into_iter()
+    .zip(current)
+    {
+        entries.retain(|(key, fd)| {
+            if active.binary_search(key).is_ok() {
+                return true;
+            }
+            // SAFETY: this entry owns the received descriptor. Removing the
+            // entry transfers ownership to OwnedFd, which closes it here.
+            drop(unsafe { OwnedFd::from_raw_fd(*fd) });
+            false
+        });
+    }
+    Ok(staged.into_listeners())
 }
 
 fn listener_count(listeners: &Listeners) -> usize {
@@ -322,8 +431,8 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
         AuditExtras::default(),
     );
 
-    let old_worker_token = match server.get_active_worker_by_id(old_worker_id) {
-        Some(session) => session.token,
+    let worker = match server.get_active_worker_by_id(old_worker_id) {
+        Some(session) => session,
         None => {
             client.finish_failure(format!(
                 "Worker {old_worker_id} does not exist, or is stopping / stopped"
@@ -341,24 +450,94 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
         return;
     }
 
-    if validate_worker_listener_handoff(&server.state).is_err() {
-        let transfer_id = format!("worker-{old_worker_id}-task-{}", server.peek_next_task_id());
-        client.return_processing(format!(
-            "Preparing a batched listener handoff from worker {old_worker_id}"
-        ));
-        server.scatter(
-            RequestType::ListenerHandoff(ListenerHandoff {
-                transfer_id: transfer_id.clone(),
-                batch: None,
-                prepare: Some(true),
-            })
-            .into(),
-            Box::new(UpgradeWorkerTask {
-                client_token: client.token,
-                progress: UpgradeWorkerProgress::PreparingListenerHandoff {
+    let old_worker = (worker.token, old_worker_id);
+    let client_token = client.token;
+    if worker.listener_handoff_recovery.is_some() {
+        UpgradeWorkerTask::reconcile_listener_handoff(
+            client_token,
+            server,
+            &mut Some(client),
+            old_worker,
+        );
+    } else {
+        UpgradeWorkerTask::start_listener_handoff(
+            client_token,
+            server,
+            &mut Some(client),
+            old_worker,
+        );
+    }
+}
+
+impl UpgradeWorkerTask {
+    fn start_listener_handoff(
+        client_token: Token,
+        server: &mut Server,
+        client: &mut OptionalClient,
+        (old_worker_token, old_worker_id): (Token, WorkerId),
+    ) {
+        let active = active_listener_manifest(&server.state);
+        let (request, progress) = if validate_listener_batch(&active).is_err() {
+            let transfer_id = format!("worker-{old_worker_id}-task-{}", server.peek_next_task_id());
+            client.return_processing(format!(
+                "Preparing a batched listener handoff from worker {old_worker_id}"
+            ));
+            (
+                RequestType::ListenerHandoff(ListenerHandoff {
+                    transfer_id: transfer_id.clone(),
+                    batch: None,
+                    prepare: Some(true),
+                }),
+                UpgradeWorkerProgress::PreparingListenerHandoff {
                     old_worker_token,
                     old_worker_id,
                     transfer_id,
+                },
+            )
+        } else {
+            client.return_processing(format!(
+                "Requesting listen sockets from worker {old_worker_id}"
+            ));
+            (
+                RequestType::ReturnListenSockets(ReturnListenSockets {}),
+                UpgradeWorkerProgress::RequestingListenSockets {
+                    old_worker_token,
+                    old_worker_id,
+                    manifest: Some(listener_manifest(&active)),
+                },
+            )
+        };
+        server.scatter(
+            request.into(),
+            Box::new(UpgradeWorkerTask {
+                client_token,
+                progress,
+                ok: 0,
+                errors: 0,
+                responses: Vec::new(),
+                expected_responses: 0,
+            }),
+            Timeout::Default,
+            Some(old_worker_id),
+        );
+    }
+
+    fn reconcile_listener_handoff(
+        client_token: Token,
+        server: &mut Server,
+        client: &mut OptionalClient,
+        (old_worker_token, old_worker_id): (Token, WorkerId),
+    ) {
+        client.return_processing(format!(
+            "Waiting for worker {old_worker_id} to finish its previous listener handoff"
+        ));
+        server.scatter(
+            RequestType::Status(Status {}).into(),
+            Box::new(UpgradeWorkerTask {
+                client_token,
+                progress: UpgradeWorkerProgress::ReconcilingListenerHandoff {
+                    old_worker_token,
+                    old_worker_id,
                 },
                 ok: 0,
                 errors: 0,
@@ -368,31 +547,8 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
             Timeout::Default,
             Some(old_worker_id),
         );
-        return;
     }
 
-    client.return_processing(format!(
-        "Requesting listen sockets from worker {old_worker_id}"
-    ));
-    server.scatter(
-        RequestType::ReturnListenSockets(ReturnListenSockets {}).into(),
-        Box::new(UpgradeWorkerTask {
-            client_token: client.token,
-            progress: UpgradeWorkerProgress::RequestingListenSockets {
-                old_worker_token,
-                old_worker_id,
-            },
-            ok: 0,
-            errors: 0,
-            responses: Vec::new(),
-            expected_responses: 0,
-        }),
-        Timeout::Default,
-        Some(old_worker_id),
-    );
-}
-
-impl UpgradeWorkerTask {
     fn request_listener_batch(
         client_token: Token,
         server: &mut Server,
@@ -489,13 +645,14 @@ impl UpgradeWorkerTask {
                     return;
                 }
             };
-            if let Err(error) = old_worker.scm_socket.set_blocking(false) {
-                client.finish_failure(format!(
-                    "Could not make listener batch {batch} receive nonblocking for worker {old_worker_id}: {error}"
-                ));
-                return;
+            let received = old_worker
+                .scm_socket
+                .set_blocking(false)
+                .and_then(|()| old_worker.scm_socket.receive_listener_batch());
+            if received.is_err() {
+                old_worker.listener_handoff_recovery = Some(ListenerHandoffRecovery::Discard);
             }
-            old_worker.scm_socket.receive_listener_batch()
+            received
         };
 
         let received = match received {
@@ -509,8 +666,7 @@ impl UpgradeWorkerTask {
         };
 
         if received.is_empty() {
-            if let Err(error) =
-                validate_batched_listener_manifest(&server.state, listeners.as_listeners())
+            if let Err(error) = validate_listener_manifest(&server.state, listeners.as_listeners())
             {
                 client.finish_failure(format!(
                     "Could not commit listener handoff from worker {old_worker_id}: {error}; the old worker keeps serving"
@@ -560,31 +716,29 @@ impl UpgradeWorkerTask {
         );
     }
 
-    fn launch_batched_replacement(
+    fn launch_replacement(
         client_token: Token,
         server: &mut Server,
         client: &mut OptionalClient,
-        old_worker_token: Token,
-        old_worker_id: WorkerId,
-        listeners: StagedListeners,
+        (old_worker_token, old_worker_id): (Token, WorkerId),
+        listeners: Listeners,
+        batched: bool,
     ) {
-        if let Err(error) =
-            validate_batched_listener_manifest(&server.state, listeners.as_listeners())
-        {
+        if batched && let Err(error) = validate_listener_manifest(&server.state, &listeners) {
+            listeners.close();
             return Self::abort_keeping_old_worker(
                 client_token,
                 server,
                 client,
                 old_worker_id,
                 format!(
-                    "Could not launch the replacement after committing worker {old_worker_id}'s listener handoff: {error}"
+                    "Could not launch the replacement after worker {old_worker_id}'s listener handoff: {error}"
                 ),
             );
         }
 
-        let listeners = listeners.into_listeners();
         let (new_worker_id, _) =
-            match server.launch_worker_awaiting_status(Some(listeners), true, |new_worker_id| {
+            match server.launch_worker_awaiting_status(Some(listeners), batched, |new_worker_id| {
                 Box::new(UpgradeWorkerTask {
                     client_token,
                     progress: UpgradeWorkerProgress::AwaitingReadiness {
@@ -613,83 +767,50 @@ impl UpgradeWorkerTask {
     }
 
     fn receive_listen_sockets(
-        self,
+        client_token: Token,
         server: &mut Server,
         client: &mut OptionalClient,
-        old_worker_token: Token,
-        old_worker_id: WorkerId,
+        old_worker: (Token, WorkerId),
+        requested: Option<&ListenerManifest>,
     ) {
-        let client_token = self.client_token;
-        let old_worker = match server.workers.get_mut(&old_worker_token) {
-            Some(old_worker) => old_worker,
+        let (old_worker_token, old_worker_id) = old_worker;
+        let worker = match server.workers.get_mut(&old_worker_token) {
+            Some(worker) => worker,
             None => {
                 client.finish_failure(format!("Worker {old_worker_id} died while upgrading, it should be restarted automatically"));
                 return;
             }
         };
-        let old_worker_id = old_worker.id;
 
-        // From here on the old worker has answered `ReturnListenSockets`: it
-        // no longer holds any listening socket, so every way out that does not
-        // reach a ready replacement must make it listen again.
-        match old_worker.scm_socket.set_blocking(true) {
-            Ok(_) => {}
-            Err(error) => {
-                Self::abort_keeping_old_worker(
-                    client_token,
-                    server,
-                    client,
-                    old_worker_id,
-                    format!("Could not set SCM sockets to blocking: {error:?}"),
-                );
-                return;
-            }
-        }
-
-        let listeners = match old_worker.scm_socket.receive_listeners() {
-            Ok(listeners) => listeners,
-            Err(_) => {
-                Self::abort_keeping_old_worker(
-                    client_token,
-                    server,
-                    client,
-                    old_worker_id,
-                    "Could not upgrade worker: did not get back listeners from the old worker"
-                        .to_owned(),
-                );
-                return;
-            }
+        // The legacy ACK or the later Status orders the entire send before
+        // this read. A late legacy return can hold the only listening copies.
+        let received = worker
+            .scm_socket
+            .set_blocking(false)
+            .and_then(|()| worker.scm_socket.receive_listener_batch());
+        let received = received.map(|listeners| StagedListeners(Some(listeners)));
+        let reconciled = match worker.discard_listener_transfer() {
+            Ok(false) => received
+                .map_err(|error| error.to_string())
+                .and_then(|staged| {
+                    let current = listener_manifest(&active_listener_manifest(&server.state));
+                    reconcile_legacy_listeners(staged, requested, &current)
+                }),
+            Ok(true) => Err("unexpected trailing data on the legacy listener endpoint".to_owned()),
+            Err(error) => Err(format!("could not drain the SCM endpoint: {error}")),
         };
-
-        // The old worker stays `Running` until the new one has proven it is
-        // ready (`AwaitingReadiness`); it holds no listening socket meanwhile.
-        let (new_worker_id, _) =
-            match server.launch_worker_awaiting_status(Some(listeners), false, |new_worker_id| {
-                Box::new(UpgradeWorkerTask {
-                    client_token,
-                    progress: UpgradeWorkerProgress::AwaitingReadiness {
-                        old_worker_token,
-                        old_worker_id,
-                        new_worker_id,
-                    },
-                    ok: 0,
-                    errors: 0,
-                    responses: Vec::new(),
-                    expected_responses: 0,
-                })
-            }) {
-                Ok(launched) => launched,
-                Err(worker_err) => {
-                    return Self::abort_keeping_old_worker(
-                        client_token,
-                        server,
-                        client,
-                        old_worker_id,
-                        format!("could not launch new worker: {worker_err}"),
-                    );
-                }
-            };
-        client.return_processing(format!("Launched a new worker with id {new_worker_id}"));
+        match reconciled {
+            Ok(listeners) => {
+                Self::launch_replacement(client_token, server, client, old_worker, listeners, false)
+            }
+            Err(error) => Self::abort_keeping_old_worker(
+                client_token,
+                server,
+                client,
+                old_worker_id,
+                format!("Could not recover listen sockets from worker {old_worker_id}: {error}"),
+            ),
+        }
     }
 
     /// End an upgrade that cannot reach a ready replacement, after phase one.
@@ -818,6 +939,7 @@ pub(crate) fn requesting_listen_sockets_task(
         progress: UpgradeWorkerProgress::RequestingListenSockets {
             old_worker_token,
             old_worker_id,
+            manifest: None,
         },
         ok: 0,
         errors: 0,
@@ -866,7 +988,8 @@ impl GatheringTask for UpgradeWorkerTask {
             UpgradeWorkerProgress::RestoringOldWorker { .. } => {
                 return Err(TaskSnapshotError::OldWorkerRestoreInFlight);
             }
-            UpgradeWorkerProgress::PreparingListenerHandoff { .. }
+            UpgradeWorkerProgress::ReconcilingListenerHandoff { .. }
+            | UpgradeWorkerProgress::PreparingListenerHandoff { .. }
             | UpgradeWorkerProgress::RequestingListenerBatch { .. }
             | UpgradeWorkerProgress::CommittingListenerHandoff { .. } => {
                 return Err(TaskSnapshotError::ListenerHandoffInFlight);
@@ -874,9 +997,11 @@ impl GatheringTask for UpgradeWorkerTask {
             UpgradeWorkerProgress::RequestingListenSockets {
                 old_worker_token,
                 old_worker_id,
+                ref manifest,
             } => UpgradeWorkerProgressSnapshot::RequestingListenSockets {
                 old_worker_token: old_worker_token.0,
                 old_worker_id,
+                manifest: manifest.to_owned(),
             },
             UpgradeWorkerProgress::StopOldActivateNew {
                 old_worker_id,
@@ -899,6 +1024,9 @@ impl GatheringTask for UpgradeWorkerTask {
     fn retained_worker_token(&self) -> Option<Token> {
         match self.progress {
             UpgradeWorkerProgress::RequestingListenSockets {
+                old_worker_token, ..
+            }
+            | UpgradeWorkerProgress::ReconcilingListenerHandoff {
                 old_worker_token, ..
             }
             | UpgradeWorkerProgress::PreparingListenerHandoff {
@@ -924,6 +1052,7 @@ impl GatheringTask for UpgradeWorkerTask {
     fn upgrading_worker_id(&self) -> Option<WorkerId> {
         match self.progress {
             UpgradeWorkerProgress::RequestingListenSockets { old_worker_id, .. }
+            | UpgradeWorkerProgress::ReconcilingListenerHandoff { old_worker_id, .. }
             | UpgradeWorkerProgress::PreparingListenerHandoff { old_worker_id, .. }
             | UpgradeWorkerProgress::RequestingListenerBatch { old_worker_id, .. }
             | UpgradeWorkerProgress::CommittingListenerHandoff { old_worker_id, .. }
@@ -941,6 +1070,7 @@ impl GatheringTask for UpgradeWorkerTask {
         match self.progress {
             UpgradeWorkerProgress::AwaitingReadiness { new_worker_id, .. } => vec![new_worker_id],
             UpgradeWorkerProgress::RequestingListenSockets { .. }
+            | UpgradeWorkerProgress::ReconcilingListenerHandoff { .. }
             | UpgradeWorkerProgress::PreparingListenerHandoff { .. }
             | UpgradeWorkerProgress::RequestingListenerBatch { .. }
             | UpgradeWorkerProgress::CommittingListenerHandoff { .. }
@@ -959,35 +1089,99 @@ impl GatheringTask for UpgradeWorkerTask {
             UpgradeWorkerProgress::RequestingListenSockets {
                 old_worker_token,
                 old_worker_id,
+                manifest,
             } => {
                 if self.ok == 1 {
-                    self.receive_listen_sockets(server, client, old_worker_token, old_worker_id);
-                } else {
-                    let abort = format!(
-                        "Could not get listen sockets from old worker:{:?}",
-                        self.responses
+                    Self::receive_listen_sockets(
+                        self.client_token,
+                        server,
+                        client,
+                        (old_worker_token, old_worker_id),
+                        manifest.as_ref(),
                     );
-                    if timed_out || self.responses.is_empty() {
-                        // No reply is indeterminate: the worker may still be
-                        // inside the hand-off, so sending activation requests
-                        // concurrently could race that transition.
-                        client.finish_failure(abort);
-                    } else {
-                        if let Some(worker) = server.workers.get(&old_worker_token) {
-                            worker.scm_socket.discard_pending_listener_transfer();
-                        }
-                        // A negative reply is terminal. New workers retain
-                        // their sockets on every failure; legacy workers could
-                        // answer only after a destructive send failure. The
-                        // idempotent activations both confirm the former and
-                        // restore the latter before the client is answered.
-                        Self::abort_keeping_old_worker(
+                    return;
+                }
+                let mut abort = format!(
+                    "Could not get listen sockets from worker {old_worker_id}: {:?}",
+                    self.responses
+                );
+                if let Some(worker) = server.workers.get_mut(&old_worker_token) {
+                    if timed_out {
+                        worker.listener_handoff_recovery =
+                            Some(ListenerHandoffRecovery::ReceiveLegacy(manifest));
+                        Self::reconcile_listener_handoff(
                             self.client_token,
                             server,
                             client,
-                            old_worker_id,
-                            abort,
+                            (old_worker_token, old_worker_id),
                         );
+                        return;
+                    }
+                    if let Err(error) = worker.discard_listener_transfer() {
+                        abort.push_str(&format!("; could not drain its SCM endpoint: {error}"));
+                    }
+                }
+                // Older workers could detach their listeners even when the send failed.
+                Self::abort_keeping_old_worker(
+                    self.client_token,
+                    server,
+                    client,
+                    old_worker_id,
+                    abort,
+                );
+            }
+            UpgradeWorkerProgress::ReconcilingListenerHandoff {
+                old_worker_token,
+                old_worker_id,
+            } => {
+                if self.ok != 1 {
+                    let reason = if timed_out {
+                        "timeout"
+                    } else {
+                        "barrier failed"
+                    };
+                    client.finish_failure(format!(
+                        "Could not reconcile the listener handoff from worker {old_worker_id}: {reason}; {:?}",
+                        self.responses
+                    ));
+                    return;
+                }
+                let Some(worker) = server
+                    .workers
+                    .get_mut(&old_worker_token)
+                    .filter(|worker| worker.is_active())
+                else {
+                    client.finish_failure(format!(
+                        "Worker {old_worker_id} stopped during listener handoff reconciliation"
+                    ));
+                    return;
+                };
+                let old_worker = (old_worker_token, old_worker_id);
+                // Status is ordered behind the old send on the worker's
+                // command channel. Only now may we read or drain its SCM data.
+                match worker.listener_handoff_recovery.take() {
+                    Some(ListenerHandoffRecovery::ReceiveLegacy(manifest)) => {
+                        Self::receive_listen_sockets(
+                            self.client_token,
+                            server,
+                            client,
+                            old_worker,
+                            manifest.as_ref(),
+                        );
+                    }
+                    Some(ListenerHandoffRecovery::Discard) => {
+                        if let Err(error) = worker.discard_listener_transfer() {
+                            client.finish_failure(format!(
+                                "Could not drain the SCM endpoint of worker {old_worker_id}: {error}"
+                            ));
+                            return;
+                        }
+                        Self::start_listener_handoff(self.client_token, server, client, old_worker);
+                    }
+                    None => {
+                        client.finish_failure(format!(
+                            "Worker {old_worker_id} has no listener handoff to reconcile"
+                        ));
                     }
                 }
             }
@@ -1005,7 +1199,7 @@ impl GatheringTask for UpgradeWorkerTask {
                     return;
                 }
 
-                let Some(worker) = server.workers.get(&old_worker_token) else {
+                let Some(worker) = server.workers.get_mut(&old_worker_token) else {
                     client.finish_failure(format!(
                         "Worker {old_worker_id} died after preparing listener handoff {transfer_id}"
                     ));
@@ -1013,7 +1207,12 @@ impl GatheringTask for UpgradeWorkerTask {
                 };
                 // The prepare ACK is a command-channel barrier: a frame now
                 // pending can only belong to a timed-out earlier attempt.
-                worker.scm_socket.discard_pending_listener_transfer();
+                if let Err(error) = worker.discard_listener_transfer() {
+                    client.finish_failure(format!(
+                        "Could not drain the SCM endpoint of worker {old_worker_id}: {error}"
+                    ));
+                    return;
+                }
                 Self::request_listener_batch(
                     self.client_token,
                     server,
@@ -1044,11 +1243,8 @@ impl GatheringTask for UpgradeWorkerTask {
                     return;
                 }
 
-                if !timed_out
-                    && !self.responses.is_empty()
-                    && let Some(worker) = server.workers.get(&old_worker_token)
-                {
-                    worker.scm_socket.discard_pending_listener_transfer();
+                if let Some(worker) = server.workers.get_mut(&old_worker_token) {
+                    worker.listener_handoff_recovery = Some(ListenerHandoffRecovery::Discard);
                 }
                 client.finish_failure(format!(
                     "Could not receive listener batch {batch} for handoff {transfer_id} from worker {old_worker_id}: {}{:?}; the old worker keeps serving",
@@ -1063,13 +1259,13 @@ impl GatheringTask for UpgradeWorkerTask {
                 listeners,
             } => {
                 if self.ok == 1 {
-                    Self::launch_batched_replacement(
+                    Self::launch_replacement(
                         self.client_token,
                         server,
                         client,
-                        old_worker_token,
-                        old_worker_id,
-                        listeners,
+                        (old_worker_token, old_worker_id),
+                        listeners.into_listeners(),
+                        true,
                     );
                     return;
                 }
@@ -1264,6 +1460,7 @@ impl Gatherer for UpgradeWorkerTask {
                 self.ok += 1;
                 match self.progress {
                     UpgradeWorkerProgress::RequestingListenSockets { .. }
+                    | UpgradeWorkerProgress::ReconcilingListenerHandoff { .. }
                     | UpgradeWorkerProgress::PreparingListenerHandoff { .. }
                     | UpgradeWorkerProgress::RequestingListenerBatch { .. }
                     | UpgradeWorkerProgress::CommittingListenerHandoff { .. }
@@ -1626,6 +1823,12 @@ fn time_left(deadline: Instant) -> Option<Duration> {
 }
 
 pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
+    // The protocol probe and the replacement main both need waitable status.
+    if let Err(error) = util::ensure_waitable_children() {
+        hub.fail_upgrade(client_token, format!("could not reset SIGCHLD: {error}"));
+        return;
+    }
+
     // A candidate that cannot receive protocol 3 is refused here, before any
     // descriptor, key, journal or Hub state changes: there is no fallback to an
     // older transport, since a partial frame in a channel buffer may already
@@ -1811,7 +2014,8 @@ pub(crate) mod tests {
         LegacyUpgradeData, StagedListeners, UPGRADE_PROTOCOL_V2, UpgradeCounts, UpgradeData,
         UpgradeHandshake, UpgradeServerState, UpgradeSnapshot, UpgradeStage, UpgradeWorkerProgress,
         UpgradeWorkerTask, active_listener_manifest, commit_and_wait_for_activation,
-        validate_batched_listener_manifest, validate_prepared, validate_worker_listener_handoff,
+        listener_manifest, reconcile_legacy_listeners, validate_listener_manifest,
+        validate_prepared,
     };
     use crate::command::{
         server::{
@@ -1821,7 +2025,11 @@ pub(crate) mod tests {
         sessions::ClientSession,
     };
     use sozu_command_lib::channel::Channel;
-    use sozu_command_lib::{config::Config, scm_socket::Listeners, state::ConfigState};
+    use sozu_command_lib::{
+        config::Config,
+        scm_socket::{Listeners, validate_listener_batch},
+        state::ConfigState,
+    };
     use sozu_command_lib::{
         proto::command::{
             HttpListenerConfig, Request, Response, ResponseStatus, RunState, WorkerResponse,
@@ -1950,7 +2158,7 @@ pub(crate) mod tests {
                 .insert(listener.listener_key(), listener);
         }
 
-        validate_worker_listener_handoff(&state)
+        validate_listener_batch(&active_listener_manifest(&state))
             .expect("200 active listeners fit the legacy descriptor envelope");
 
         state
@@ -1960,9 +2168,128 @@ pub(crate) mod tests {
             .expect("one listener starts inactive")
             .active = true;
         assert!(
-            validate_worker_listener_handoff(&state).is_err(),
+            validate_listener_batch(&active_listener_manifest(&state)).is_err(),
             "201 active listeners must be refused before a legacy worker is asked to hand them off"
         );
+    }
+
+    #[test]
+    fn legacy_reconciliation_forwards_original_tcp_and_udp_queues() {
+        use std::{
+            net::{TcpListener, TcpStream, UdpSocket},
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::net::UnixStream,
+            },
+        };
+
+        use sozu_command_lib::scm_socket::ScmSocket;
+
+        let retained = TcpListener::bind("127.0.0.1:0").unwrap();
+        retained.set_nonblocking(true).unwrap();
+        let retained_addr = super::ListenerKey::from(retained.local_addr().unwrap());
+        let queued = TcpStream::connect(retained.local_addr().unwrap()).unwrap();
+
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let udp_addr = super::ListenerKey::from(udp.local_addr().unwrap());
+        let udp_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = b"queued before handoff";
+        udp_client
+            .send_to(payload, udp.local_addr().unwrap())
+            .unwrap();
+
+        let removed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let removed_addr = removed.local_addr().unwrap();
+        let added = TcpListener::bind("127.0.0.1:0").unwrap();
+        let added_addr = added.local_addr().unwrap();
+
+        let returned = Listeners {
+            http: vec![
+                (retained_addr.to_owned(), retained.as_raw_fd()),
+                (removed_addr.into(), removed.as_raw_fd()),
+            ],
+            udp: vec![(udp_addr.to_owned(), udp.as_raw_fd())],
+            ..Listeners::default()
+        };
+        let requested = listener_manifest(&returned);
+        let (old_worker, main) = UnixStream::pair().unwrap();
+        let old_scm = ScmSocket::new(old_worker.as_raw_fd()).unwrap();
+        let main_scm = ScmSocket::new(main.as_raw_fd()).unwrap();
+        old_scm.send_listeners(&returned).unwrap();
+        drop((retained, removed, udp));
+
+        let mut current = [
+            vec![retained_addr.to_owned(), added_addr.into()],
+            vec![],
+            vec![],
+            vec![udp_addr.to_owned()],
+        ];
+        current[0].sort_unstable();
+        let staged = StagedListeners(Some(main_scm.receive_listener_batch().unwrap()));
+        let filtered = StagedListeners(Some(
+            reconcile_legacy_listeners(staged, Some(&requested), &current).unwrap(),
+        ));
+
+        // Use the same batched SCM transport as replacement worker bootstrap.
+        let (main, replacement) = UnixStream::pair().unwrap();
+        let main_scm = ScmSocket::new(main.as_raw_fd()).unwrap();
+        let replacement_scm = ScmSocket::new(replacement.as_raw_fd()).unwrap();
+        main_scm
+            .send_listener_batches(
+                filtered.as_listeners(),
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+        drop(filtered);
+        let mut received =
+            StagedListeners(Some(replacement_scm.receive_listener_batches().unwrap()));
+        assert_eq!(received.as_listeners().http.len(), 1);
+        assert_eq!(received.as_listeners().udp.len(), 1);
+
+        let received = received.0.as_mut().unwrap();
+        let tcp_fd = received.get_http(&retained_addr).unwrap();
+        let udp_fd = received.get_udp(&udp_addr).unwrap();
+        // SAFETY: get_http and get_udp removed ownership from the staged frame.
+        let listener = unsafe { TcpListener::from_raw_fd(tcp_fd) };
+        let udp = unsafe { UdpSocket::from_raw_fd(udp_fd) };
+        let (_, peer) = listener.accept().expect("original TCP queue survived SCM");
+        assert_eq!(peer, queued.local_addr().unwrap());
+        let mut buffer = [0; 64];
+        let (size, peer) = udp
+            .recv_from(&mut buffer)
+            .expect("original UDP queue survived SCM");
+        assert_eq!(&buffer[..size], payload);
+        assert_eq!(peer, udp_client.local_addr().unwrap());
+
+        TcpListener::bind(removed_addr).expect("the removed listening descriptor was closed");
+        drop(added);
+        TcpListener::bind(added_addr).expect("the newly active address can bind normally");
+    }
+
+    #[test]
+    fn legacy_reconciliation_rejects_unproven_or_mislabeled_descriptors() {
+        use std::net::{TcpListener, UdpSocket};
+
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind(tcp.local_addr().unwrap()).unwrap();
+        let key = super::ListenerKey::from(tcp.local_addr().unwrap());
+        let requested = [vec![key], vec![], vec![], vec![]];
+        for (fd, original) in [
+            (tcp.try_clone().unwrap().into_raw_fd(), None),
+            (other.into_raw_fd(), Some(&requested)),
+            (udp.into_raw_fd(), Some(&requested)),
+        ] {
+            let returned = Listeners {
+                http: vec![(requested[0][0].to_owned(), fd)],
+                ..Listeners::default()
+            };
+            assert!(
+                reconcile_legacy_listeners(StagedListeners(Some(returned)), original, &requested)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1979,12 +2306,12 @@ pub(crate) mod tests {
             .insert(listener.listener_key(), listener);
 
         let mut received = active_listener_manifest(&state);
-        validate_batched_listener_manifest(&state, &received)
+        validate_listener_manifest(&state, &received)
             .expect("the exact active listener manifest must be accepted");
         let entry = received.http.pop().expect("one HTTP listener");
         received.tcp.push(entry);
         assert!(
-            validate_batched_listener_manifest(&state, &received).is_err(),
+            validate_listener_manifest(&state, &received).is_err(),
             "moving the same key and FD count to another protocol must be rejected"
         );
     }
@@ -2129,6 +2456,12 @@ pub(crate) mod tests {
                 progress: UpgradeWorkerProgress::RequestingListenSockets {
                     old_worker_token: Token(8),
                     old_worker_id: 9,
+                    manifest: Some([
+                        vec!["127.0.0.1:8080".parse().unwrap()],
+                        vec![],
+                        vec![],
+                        vec![],
+                    ]),
                 },
                 ok: 1,
                 errors: 0,
@@ -2338,6 +2671,7 @@ pub(crate) mod tests {
             UpgradeWorkerProgress::RequestingListenSockets {
                 old_worker_token: Token(2),
                 old_worker_id: 11,
+                manifest: None,
             },
             UpgradeWorkerProgress::RestoringOldWorker {
                 old_worker_id: 11,

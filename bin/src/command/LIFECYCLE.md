@@ -34,9 +34,11 @@ Entry point: `begin_main_process` (`bin/src/command/mod.rs`), called from `main`
    `ScmSocket` for FD passing. The forked child is a copy of the whole
    supervisor, so it never returns into the caller: it `exec`s the worker
    binary or, when that fails, logs the error and ends with `_exit(1)`. The
-   supervisor sees that worker's channel close, answers its in-flight requests
-   with synthetic failures (§1.2), and, with `worker_automatic_restart` (the
-   default), forks a replacement (`Server::workers_to_spawn`).
+   supervisor drops its copies of the worker-side command and SCM endpoints
+   immediately after `fork`. It sees that worker's channel close, answers its
+   in-flight requests with synthetic failures (§1.2), and, with
+   `worker_automatic_restart` (the default), forks a replacement
+   (`Server::workers_to_spawn`).
 
    A launch can also fail in the supervisor, before or after the fork: the
    state file, the socket pairs, `fork` itself, the configuration sent to the
@@ -44,12 +46,15 @@ Entry point: `begin_main_process` (`bin/src/command/mod.rs`), called from `main`
    open in the supervisor. `ScmSocket` and `Listeners` carry raw descriptors
    and have no `Drop`, so `fork_main_into_worker` owns both through guards
    that close them on every error return (the listeners on success too, once
-   the worker has its own copies), and `Server::register_worker` closes the
-   SCM socket when the registration fails before a session exists. A failure
-   after `fork` but before registration also kills and synchronously reaps the
-   unregistered child; closing its channels alone would make it exit but leave
-   a zombie whose PID the event loop never received. After a
-   failed automatic launch the round ends and the next one waits
+   the worker has its own copies). Before every worker fork, the supervisor
+   restores the default `SIGCHLD` disposition with no `SA_NOCLDWAIT` flag.
+   An exited child keeps its PID reserved until the supervisor waits for it,
+   even if Sōzu inherited explicit `SIGCHLD` ignore from its launcher.
+   The fork path owns the child PID while it sends the bootstrap data.
+   `Server::register_worker` takes over the PID and SCM socket, passing both
+   to the worker session only on success. If registration fails, it closes
+   the SCM socket and kills and synchronously reaps the child before returning.
+   After a failed automatic launch the round ends and the next one waits
    `SPAWN_RETRY_INTERVAL` (one second, `Server::paced_workers_to_spawn`):
    the failure is resource exhaustion, so retrying at once only repeats it
    with a state file written and synced per attempt. During that delay the
@@ -163,10 +168,12 @@ the service manager's `SIGKILL` ended the stop. When the deadline passes the
 loop logs a warning, closes the remaining clients and returns; the poll
 timeout is capped at the time left, since no readiness announces the deadline.
 
-Hot upgrades are dispatched from `upgrade::upgrade_main`
-(`bin/src/upgrade.rs::fork_main_into_new_main`) and
-re-enter the new master via the same `begin_main_process` path with
-serialized state passed in over the upgrade channel.
+For a main upgrade, `upgrade::upgrade_main` (`bin/src/command/upgrade.rs`)
+restores default `SIGCHLD` handling before spawning the protocol probe.
+The same disposition keeps the replacement supervisor's PID reserved
+through a pre-commit abort, when the old supervisor kills and reaps it.
+The replacement enters through `begin_new_main_process` (`bin/src/upgrade.rs`)
+and receives serialized state over the upgrade channel.
 
 ---
 
@@ -404,9 +411,13 @@ deadline as a failure. A request that can never be delivered on a worker channel
 (`Server::scatter_on`) and every request still in flight on a worker that
 closes (`CommandHub::fail_in_flight_requests_of_worker`) are accounted as
 synthetic `Failure`s, so `ok + errors` always reaches
-`expected_responses`; a terminal answer retires its `in_flight` entry
-immediately, so a worker that answers and then dies is not re-counted as a
-rejection. A replay that `load_state` abandons on a state-file parse error is
+`expected_responses`. For a routed response, `CommandHub::handle_worker_response`
+checks that the sending worker session matches the destination worker encoded
+in the registered request ID by `Server::scatter_on_matching` (both in
+`bin/src/command/server.rs`). Only a matching response reaches the task.
+A matching terminal answer retires its `in_flight` entry immediately, so
+a worker that answers and then dies is not re-counted as a rejection.
+A replay that `load_state` abandons on a state-file parse error is
 cancelled with `Server::cancel_task`, which retires the task's `in_flight`
 routes together with the task and keeps every other task's (sozu#1827): a
 late answer or a worker closing then finds no route for it. A bulk sender that fills a worker's back buffer past
@@ -513,23 +524,40 @@ the end. The supervisor owns the received duplicates, validates them against
 its active listener set, then asks the old worker to commit. The old worker
 validates its snapshot before it detaches the originals. A batch failure
 before commit drops the received copies while the old worker keeps listening.
-The first acknowledged prepare also provides a boundary for discarding a
-single pending batch from an earlier attempt. The supervisor retains
-ownership of the collected descriptors until launch, so a main upgrade is
-refused while this transaction is in flight. The child worker receives bounded frames
-through the empty terminator before it replays its initial state.
+If a batch may have left bytes on the worker's SCM endpoint, the supervisor
+marks that endpoint for reconciliation. Before retrying, it sends a correlated
+`Status` on the same ordered command channel. Acknowledgment proves that the
+previous send completed. The supervisor drains all pending bytes and closes
+the received duplicates before selecting the next handoff mode, including when
+the active listener set now fits in one frame. An unanswered barrier ends the
+attempt at its deadline and leaves the endpoint marked. Main upgrade refuses to
+transfer a marked endpoint or an in-flight batched transaction. The child
+worker receives bounded frames through the empty terminator before replaying
+its initial state. The supervisor uses one monotonic deadline based on
+`worker_timeout`, with a one-second minimum, to forward the entire table,
+including the terminator.
+It waits for SCM write readiness within the remaining time when the child is
+still draining earlier frames. This deadline starts before the first send,
+independently of the later `AwaitingReadiness` deadline. A forwarding failure
+kills and reaps the unregistered child and closes the supervisor's listener
+copies before restoration starts.
+Forwarding runs synchronously inside the supervisor's event loop, so other
+control-plane commands and task deadlines wait for this forwarding deadline
+when the child remains connected without reading. Existing workers continue
+serving during that wait.
 
-Between the two phases the old worker stays `Running` but holds no listening
-socket after the legacy return or the batched commit. The supervisor closes
-its own copies once the replacement has them,
-or once the launch has failed (`fork_main_into_worker` closes them on every
-error return): a copy left open would keep the supervisor listening on sockets
+Between the two phases the old worker stays `Running` after relinquishing
+the transferred sockets. The supervisor closes its own copies once the
+replacement has them or once the launch has failed (`fork_main_into_worker`
+closes them on every error return): a copy left open would keep the supervisor listening on sockets
 it never accepts on, so with one worker new connections would complete the
 handshake and hang, and with several `SO_REUSEPORT` would still hash a share of
 them there until the supervisor exited.
-The second phase starts only when the replacement answers its initial `Status`
-with `Ok` (`AwaitingReadiness`). A failed legacy receive, a failed launch,
-or a replacement that times out or fails bootstrap ends the upgrade through
+The supervisor checks the complete legacy frame against its active listener
+manifest before launching a replacement. The second phase starts only when
+the replacement answers its initial `Status` with `Ok` (`AwaitingReadiness`).
+A failed legacy receive or manifest check, a failed launch, or a replacement
+that times out or fails bootstrap ends the upgrade through
 `UpgradeWorkerTask::abort_keeping_old_worker`: a replacement that reached
 `AwaitingReadiness` is fenced first, and the old worker is sent an
 `ActivateListener` for every listener the state
@@ -541,12 +569,30 @@ activation was answered `Ok`; a rejected or unanswered activation is named
 instead, and a worker that is already stopping or stopped is not asked. With no
 active listener the answer is immediate. While the restoration is in flight
 the task cannot be handed over to a new main process
-(`TaskSnapshotError::OldWorkerRestoreInFlight`), as for the readiness wait. An
-old worker that never answers the first `ReturnListenSockets` is not covered:
-that answer is indeterminate and the upgrade fails as before. A worker that
-explicitly rejects the request is instead sent every idempotent activation and
-must confirm them before the failure says it keeps serving; this both confirms
-a current worker retained its sockets and repairs a legacy destructive failure.
+(`TaskSnapshotError::OldWorkerRestoreInFlight`), as for the readiness wait. If
+`ReturnListenSockets` times out, the supervisor sends one ordered `Status`
+before reading the SCM endpoint. If the barrier itself fails, the endpoint
+stays marked and an explicit worker upgrade retry can reconcile it. The
+supervisor does not issue another `ReturnListenSockets` while the previous
+return is unresolved.
+
+After a successful legacy acknowledgment or ordered `Status` reply, the
+supervisor receives exactly one legacy frame and requires the complete protocol
+and listener-key manifest captured when it dispatched the return request.
+It verifies the socket descriptors against those keys and rejects trailing
+SCM data. From a valid frame it forwards the original descriptors and kernel
+queues for listeners that are still active in the same protocol group, closes
+the other descriptors, and lets newly active listeners bind through ordinary
+activation. A missing, incomplete, or mismatched return triggers the same
+restoration path, as does an explicit rejection.
+
+An in-flight legacy task can cross a main upgrade with its dispatch manifest
+in the task snapshot. If either the active or queued task map contains an
+in-flight legacy task without a dispatch manifest, the candidate refuses the
+snapshot before sending `PREPARED`. The old main retains its tasks and worker
+SCM channels and can finish the original socket handoff. Retry the main
+upgrade after the worker upgrade finishes. An explicitly empty manifest is
+valid for a worker with no listeners at dispatch.
 
 Only one `upgrade --worker` runs per worker at a time. A worker keeps a single
 pending shutdown id, and the old worker stays `Running` until the replacement

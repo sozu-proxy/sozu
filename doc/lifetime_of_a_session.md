@@ -180,8 +180,17 @@ the proxies keep the token inside the listener and hand the very same one back
 out of a later `activate-listener`. A slot released on deactivation would leave
 the reactivated socket registered under a token the slab no longer knows, and
 `Server::ready` silently drops an event whose token has no slab entry.
-`Server::reserve_listen_token` (`lib/src/server.rs`) holds this invariant. UDP
-is the one protocol that replaces the placeholder with a real session
+`Server::reserve_listen_token` (`lib/src/server.rs`) holds this invariant.
+
+In `Server::notify_activate_listener` (`lib/src/server.rs`), a repeated activation
+of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
+socket's backlog to normal readiness handling. A newly activated stream
+listener runs through `Server::ready` (`lib/src/server.rs`) immediately to drain
+any backlog when capacity is available. While accepts are paused, that path
+parks the listener token so the event loop can drain the backlog when accepts
+resume.
+
+UDP is the one protocol that replaces the placeholder with a real session
 (`UdpListenerSession`), and its activation arm installs that session only when
 none is installed already (the proxy's `listener_sessions` map is the record),
 because `load_state` re-emits one `activate-listener` per active listener on

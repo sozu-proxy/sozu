@@ -630,7 +630,18 @@ pub struct WorkerSession {
     pub(crate) process_stop_proven: bool,
     /// meant to send listeners to the worker upon start
     pub scm_socket: ScmSocket,
+    /// A prior upgrade can still leave data on this endpoint. The supervisor
+    /// must reconcile it before another handoff or a main upgrade.
+    pub(crate) listener_handoff_recovery: Option<ListenerHandoffRecovery>,
     pub token: Token,
+}
+
+#[derive(Debug)]
+pub(crate) enum ListenerHandoffRecovery {
+    /// Stale batch copies or an unusable legacy frame can be discarded.
+    Discard,
+    /// A late legacy return may hold the only copies of the listening sockets.
+    ReceiveLegacy(Option<super::upgrade::ListenerManifest>),
 }
 
 /// Serializable state needed to continue one worker session after main upgrade.
@@ -768,6 +779,7 @@ impl PausedWorkerSession {
             run_state: self.run_state,
             process_stop_proven: false,
             scm_socket,
+            listener_handoff_recovery: None,
             token: self.token,
         })
     }
@@ -797,6 +809,14 @@ fn is_transient_overflow(error: &ChannelError) -> bool {
 }
 
 impl WorkerSession {
+    /// Drain only after a command reply orders all outstanding SCM sends.
+    pub(crate) fn discard_listener_transfer(&mut self) -> Result<bool, ScmSocketError> {
+        self.listener_handoff_recovery = Some(ListenerHandoffRecovery::Discard);
+        let discarded = self.scm_socket.discard_pending_listener_transfer()?;
+        self.listener_handoff_recovery = None;
+        Ok(discarded)
+    }
+
     /// Close both descriptors when a terminal session has no remaining task or
     /// response correlation. `ScmSocket` deliberately borrows its raw
     /// descriptor, so dropping the session alone closes only the command
@@ -833,6 +853,7 @@ impl WorkerSession {
             run_state: RunState::NotAnswering,
             process_stop_proven: false,
             scm_socket,
+            listener_handoff_recovery: None,
             token,
         }
     }
