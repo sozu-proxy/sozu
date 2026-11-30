@@ -42,6 +42,7 @@ use std::{
 };
 
 use sozu_command_lib::{
+    config::Config,
     proto::command::{
         HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMode,
         HttpStatusRange, ProtectedHealthCheckOrder, ProtectedHealthCheckPhase, QueryMetricsOptions,
@@ -59,8 +60,9 @@ use crate::{
     http_utils::http_request,
     mock::{
         aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend, client::Client,
-        h2_backend::H2Backend,
+        h2_backend::H2Backend, udp_backend::UdpBackend, udp_client::UdpClient,
     },
+    port_registry::bind_std_listener,
     sozu::worker::Worker,
     tests::{
         State, repeat_until_error_or, setup_async_test,
@@ -530,6 +532,170 @@ fn test_health_check_legacy_config_marks_404_backend_down() {
         ),
         State::Success
     );
+}
+
+/// Use a TCP companion port to health-check UDP backends that still answer
+/// datagrams. The status must gate new flows without moving an existing one.
+#[test]
+fn test_udp_http_health_check() {
+    let front = create_unbound_local_address();
+    let backend_a = create_unbound_local_address();
+    let mut backend_b = create_unbound_local_address();
+    // The probe port is shared by the backends, so each needs its own IP.
+    backend_b.set_ip([127, 0, 0, 2].into());
+    let probe_a = create_local_address();
+    let probe_b = SocketAddr::new(backend_b.ip(), probe_a.port());
+    let probes = [probe_a, probe_b].map(|address| {
+        let listener = bind_std_listener(address, "HTTP health probe");
+        listener
+            .set_nonblocking(true)
+            .expect("could not make the probe listener nonblocking");
+        listener
+    });
+    let backends = [
+        UdpBackend::bind("A", backend_a, 1).spawn(),
+        UdpBackend::bind("B", backend_b, 1).spawn(),
+    ];
+
+    let directory = tempfile::tempdir().expect("create the configuration directory");
+    let config_path = directory.path().join("config.toml");
+    let port = probe_a.port();
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+activate_listeners = true
+
+[[listeners]]
+protocol = "udp"
+address = "{front}"
+front_timeout = 60
+back_timeout = 60
+
+[clusters.cluster_0]
+protocol = "tcp"
+load_balancing = "ROUND_ROBIN"
+frontends = [{{ address = "{front}" }}]
+backends = [{{ address = "{backend_a}", backend_id = "A" }}, {{ address = "{backend_b}", backend_id = "B" }}]
+
+[clusters.cluster_0.health_check]
+mode = "HTTP"
+uri = "/livez"
+port = {port}
+interval = 1
+timeout = 5
+healthy_threshold = 2
+unhealthy_threshold = 2
+"#
+        ),
+    )
+    .expect("write the UDP configuration");
+    let config = Config::load_from_path(config_path.to_str().expect("UTF-8 configuration path"))
+        .expect("load the UDP configuration with an HTTP health check");
+    let (server_config, listeners, state) = Worker::empty_config();
+    let mut worker =
+        Worker::start_new_worker_owned("UDP-HTTP-HEALTH-CHECK", server_config, listeners, state);
+    for request in config
+        .generate_config_messages()
+        .expect("generate UDP configuration requests")
+    {
+        worker.send_proxy_request(request.content);
+    }
+    worker.read_to_last();
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const DOWN: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let probe_round = |worker: &mut Worker, statuses: [&[u8]; 2], expected: [i64; 4]| {
+        for (listener, status) in probes.iter().zip(statuses) {
+            let mut stream = accept_probe(listener);
+            let request = read_probe_request(&mut stream);
+            assert!(
+                request.starts_with(b"GET /livez HTTP/1.1\r\n"),
+                "expected an HTTP probe on the companion port, got {request:?}"
+            );
+            stream
+                .write_all(status)
+                .expect("write the HTTP probe status");
+        }
+        assert_eq!(
+            wait_for_health_counters(worker, |[success, failure, _, _]| {
+                success + failure >= expected[0] + expected[1]
+            }),
+            expected,
+            "unexpected HTTP probe results (success, failure, down, up)"
+        );
+    };
+
+    probe_round(&mut worker, [OK, OK], [2, 0, 0, 0]);
+
+    // Keep every client socket bound so each new flow uses a distinct source
+    // port, even while the proxy retains the earlier flows.
+    let clients: Vec<_> = (0..12)
+        .map(|i| UdpClient::new(format!("UDP-HTTP-HEALTH-{i}"), front))
+        .collect();
+    let reply = |client: &UdpClient| {
+        client.send(b"echo");
+        client
+            .recv_string(Duration::from_secs(2))
+            .unwrap_or_else(|| panic!("{} received no UDP reply", client.name))
+    };
+    let mut clients = clients.chunks_exact(2);
+    let first = clients.next().expect("initial client pair");
+    let mut initial = [reply(&first[0]), reply(&first[1])];
+    let held = if initial[0] == "B:echo" {
+        &first[0]
+    } else {
+        &first[1]
+    };
+    initial.sort();
+    let both = ["A:echo", "B:echo"];
+    let only_a = ["A:echo", "A:echo"];
+
+    let mut fresh = || {
+        let clients = clients.next().expect("fresh client pair");
+        let mut replies = [reply(&clients[0]), reply(&clients[1])];
+        replies.sort();
+        replies
+    };
+
+    assert_eq!(initial, both, "each backend is initially eligible");
+    probe_round(&mut worker, [OK, DOWN], [3, 1, 0, 0]);
+    assert_eq!(fresh(), both, "one failure is below the down threshold");
+    probe_round(&mut worker, [OK, DOWN], [4, 2, 1, 0]);
+    assert_eq!(fresh(), only_a, "new flows skip the unhealthy backend");
+    assert_eq!(reply(held), "B:echo", "the live flow stays pinned");
+
+    let update = HealthCheckConfig {
+        port: Some(u32::from(port)),
+        interval: 2,
+        timeout: 5,
+        healthy_threshold: 2,
+        unhealthy_threshold: 2,
+        ..fast_health_check(HealthCheckMode::Http)
+    };
+    let response = set_health_check(&mut worker, update);
+    assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
+    assert_eq!(reply(held), "B:echo", "the probe update preserves the flow");
+
+    probe_round(&mut worker, [OK, OK], [6, 2, 1, 0]);
+    assert_eq!(fresh(), only_a, "one success is below the up threshold");
+    probe_round(&mut worker, [OK, OK], [8, 2, 1, 1]);
+    assert_eq!(fresh(), both, "the recovered backend receives new flows");
+
+    probe_round(&mut worker, [DOWN, DOWN], [8, 4, 1, 1]);
+    probe_round(&mut worker, [DOWN, DOWN], [8, 6, 3, 1]);
+    assert_eq!(
+        fresh(),
+        both,
+        "new flows fail open when both backends are down"
+    );
+
+    worker.hard_stop();
+    assert!(worker.wait_for_server_stop(), "UDP worker did not stop");
+    for backend in backends {
+        backend.stop();
+    }
 }
 
 /// A probe snapshots the policy at launch. A later `SetHealthCheck` is

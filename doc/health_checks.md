@@ -236,9 +236,11 @@ value.
 
 In TOML, `mode` is written in upper case, `"HTTP"` or `"TCP"`, and the
 spelling is case-sensitive like every other protocol enum key (`shard_mode`,
-`udp.health.mode`); the CLI takes `--mode http|tcp`. Do not confuse it with the
-UDP cluster health check, whose `[clusters.<id>.udp.health] mode` takes
-`"TCP_PROBE"`, `"UDP_PROBE"` or `"HEALTH_OFF"`.
+`udp.health.mode`). The CLI takes `--mode http|tcp`. A UDP cluster can use
+`[clusters.<id>.health_check]` to probe a companion HTTP endpoint over TCP.
+For the example and the effect on UDP flows, see
+[UDP clusters](./configure.md#udp-clusters). The `[clusters.<id>.udp.health]`
+block takes `"TCP_PROBE"`, `"UDP_PROBE"` or `"HEALTH_OFF"` for its `mode`.
 
 In `HTTP` mode the probe wire format follows the cluster's `http2` flag. Setting
 `[clusters.<id>] http2 = true` switches both the data-plane backend connection
@@ -370,14 +372,12 @@ cluster again without a health check
 (`sozu cluster add` on the existing id) has the same effect. The protected
 header values held for the cluster are dropped with the health check.
 
-A UDP cluster with an active `[clusters.<id>.udp.health]` block is the
-exception to the reset: its health lives in `udp.health`, so it carries no
-`health_check` of its own, and its prober keeps running when the HTTP/TCP check
-is removed or the cluster is added again, such as by a configuration reload that
-changes it. The worker leaves the state of its backends to that prober: a backend
-it marked DOWN stays DOWN until `rise` successful probes mark it UP again. A
-`udp.health` block whose `mode` is `HEALTH_OFF`, or no block at all, leaves no
-prober, and the reset applies.
+A UDP cluster with an active `[clusters.<id>.udp.health]` block keeps the same
+backend health state when its HTTP/TCP health check is removed. The
+`udp.health` prober continues updating that state, so a backend marked DOWN
+stays DOWN until `rise` successful probes mark it UP again. If `udp.health` is
+absent or its `mode` is `HEALTH_OFF`, removing the HTTP/TCP check resets
+backend health.
 
 ## Custom request headers
 

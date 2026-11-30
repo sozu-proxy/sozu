@@ -1895,6 +1895,29 @@ separate from the TCP/HTTP connection counters.
 max_connections_per_ip = 64       # concurrent flows per source address
 ```
 
+For a UDP service with a companion HTTP health endpoint, configure
+`[clusters.<id>.health_check]` with `mode = "HTTP"`. Sōzu sends a GET over TCP
+to each backend IP. Set `port` if the companion endpoint uses a different
+port number from the UDP service. Omit `[clusters.<id>.udp.health]` or set its
+`mode` to `"HEALTH_OFF"` so that the HTTP probe alone determines backend
+health. Both probers write to the same health state when enabled together.
+
+```toml
+[clusters.dns.health_check]
+mode = "HTTP"
+uri = "/livez"
+port = 8080
+healthy_threshold = 2
+unhealthy_threshold = 3
+```
+
+The HTTP status controls eligibility for new flows. Once a backend reaches the
+failure threshold, new flows skip it until it reaches the recovery threshold.
+Existing flows keep their selected backend until the flow ends, including across
+changes to the HTTP probe configuration. If all backends in the cluster are
+marked unhealthy, selection for new flows fails open. See
+[Health Checks](./health_checks.md) for probe options and thresholds.
+
 The `[clusters.<id>.udp.health]` sub-block configures active backend health
 checks, bound to the endpoint:
 
@@ -1916,10 +1939,10 @@ even if a backend with the same id and address was added in the meantime: the
 re-added backend starts with a fresh health state.
 
 Adding a cluster that already exists, as a configuration reload that changes it
-does, keeps the prober running and does not reset the health of its backends: one
-marked down stays down until `rise` successful probes mark it up. Only a cluster
-with no `udp.health` block, or with `mode = "HEALTH_OFF"`, is reset to healthy,
-because nothing probes it any more.
+does, keeps an enabled `udp.health` prober running and preserves backend health.
+A backend it marked down stays down until `rise` successful probes mark it up
+when it is the only active prober. When a configuration reload leaves neither
+`health_check` nor an enabled `udp.health` block, backend health resets.
 
 A complete DNS cluster, with HRW affinity, single-reply flows, PROXY v2 to the
 backend, and a TCP-probe health check:
