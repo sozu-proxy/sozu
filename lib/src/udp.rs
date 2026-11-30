@@ -773,6 +773,10 @@ impl UdpProxy {
         self.listener_sessions.contains_key(&token)
     }
 
+    pub(crate) fn listener_session_tokens(&self) -> Vec<Token> {
+        self.listener_sessions.keys().copied().collect()
+    }
+
     /// The slab token reserved for the listener at `address`, if this proxy
     /// holds one.
     ///

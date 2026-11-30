@@ -565,6 +565,11 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
         }
     }
 
+    /// Maximum framed message size and buffer capacity for this channel.
+    pub fn max_buffer_size(&self) -> usize {
+        self.max_buffer_size
+    }
+
     /// Capture every userspace byte and scheduling bit needed to continue this
     /// channel after a main-process upgrade.
     pub fn snapshot(&self) -> ChannelSnapshot {

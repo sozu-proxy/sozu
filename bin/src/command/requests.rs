@@ -52,9 +52,9 @@ use sozu_lib::{
 use crate::command::{
     rollback::{RollbackTicket, Unwind},
     server::{
-        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, MessageClient, Server,
-        ServerState, TaskRestoreTiming, TaskSnapshot, TaskSnapshotError, TaskSnapshotTiming,
-        Timeout, WorkerId, parse_scatter_request_id,
+        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, MessageClient, PendingStop,
+        REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, TaskRestoreTiming, TaskSnapshot,
+        TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId, parse_scatter_request_id,
     },
     sessions::{ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv},
     upgrade::upgrade_worker,
@@ -370,6 +370,7 @@ impl RequestTaskSnapshot {
                 client_token: client_token.map(Token),
                 gatherer,
                 hardness,
+                exit_check: None,
             }),
         })
     }
@@ -663,8 +664,7 @@ impl Server {
             return ClientRequestOutcome::UpgradeMain;
         }
 
-        // A protected health check change in flight owns its cluster: no
-        // direct order may rewrite it, and no bulk replay may race it.
+        // Reject changes to state owned by an in-flight operation before dispatch.
         if super::protected::refuse_while_busy(self, client, &request_type) {
             return ClientRequestOutcome::Continue;
         }
@@ -5767,6 +5767,13 @@ struct StopTask {
     pub client_token: Option<Token>,
     pub gatherer: DefaultGatherer,
     pub hardness: bool,
+    exit_check: Option<StopExitCheck>,
+}
+
+#[derive(Debug)]
+struct StopExitCheck {
+    deadline: Instant,
+    workers_timed_out: bool,
 }
 
 /// stop the main process and workers, true for hard stop
@@ -5783,50 +5790,88 @@ fn stop(server: &mut Server, client: &mut ClientSession, hardness: bool) {
         AuditExtras::default(),
     );
 
-    if hardness {
-        client.return_processing("Performing hard stop...");
-    } else {
-        client.return_processing("Performing soft stop...");
+    if server.run_state == ServerState::Stopping {
+        client.queue_stop_response(
+            ResponseStatus::Ok,
+            "The main process is already stopping",
+            "Main is stopping.",
+            1,
+        );
+        return;
     }
-    begin_stop(server, Some(client.token), hardness);
+
+    if !begin_stop(server, Some(client.token), hardness) {
+        client.channel.readiness = sozu_command_lib::ready::Ready::ERROR;
+        return;
+    }
+    let progress = if hardness {
+        "Performing hard stop..."
+    } else {
+        "Performing soft stop..."
+    };
+    client.queue_stop_response(ResponseStatus::Processing, progress, "", 1);
 }
 
 /// Open the shutdown sequence: fan `SoftStop` or `HardStop` out to the workers,
-/// then stop the main process once they answered. Shared by the `SoftStop` /
-/// `HardStop` verbs and by `SIGTERM` (`CommandHub::on_sigterm`), which has no
-/// client to answer.
-pub(super) fn begin_stop(server: &mut Server, client_token: Option<Token>, hardness: bool) {
+/// then confirm exit of any retained handoff child before stopping the main.
+/// Shared by the `SoftStop` / `HardStop` verbs and by `SIGTERM`
+/// (`CommandHub::on_sigterm`), which has no client to answer.
+/// Returns false if this client's outstanding request count is exhausted.
+pub(super) fn begin_stop(server: &mut Server, client_token: Option<Token>, hardness: bool) -> bool {
+    debug_assert_ne!(server.run_state, ServerState::Stopping);
+    if let Some(stop) = server.pending_stop.as_mut() {
+        if let Some(token) = client_token {
+            let count = stop.clients.entry(token).or_default();
+            let Some(total) = count.checked_add(1) else {
+                error!(
+                    "pending stop request count exhausted for client token {:?}",
+                    token
+                );
+                return false;
+            };
+            *count = total;
+        }
+        if stop.hard || !hardness {
+            return true;
+        }
+    }
+
     let task = Box::new(StopTask {
         client_token,
         gatherer: DefaultGatherer::default(),
         hardness,
+        exit_check: None,
     });
 
+    // The state transfers control of retained replacements from upgrades to
+    // shutdown before any stop order is queued.
     server.run_state = ServerState::WorkersStopping;
-    // POSTCONDITION: the stop request has opened the shutdown sequence. The
-    // matching `StopTask::on_finish` will later advance to `Stopping`. We do
-    // NOT assert the prior state was `Running` — an operator may legitimately
-    // re-issue stop while a soft-stop is already draining.
-    debug_assert_eq!(
-        server.run_state,
-        ServerState::WorkersStopping,
-        "stop() must move the master into WorkersStopping before fan-out"
-    );
-    if hardness {
-        server.scatter(
-            RequestType::HardStop(HardStop {}).into(),
-            task,
-            Timeout::Default,
-            None,
-        );
+    let (request, timeout) = if hardness {
+        (RequestType::HardStop(HardStop {}), Timeout::Default)
     } else {
-        server.scatter(
-            RequestType::SoftStop(SoftStop {}).into(),
-            task,
-            Timeout::None,
-            None,
-        );
+        (RequestType::SoftStop(SoftStop {}), Timeout::None)
+    };
+    let task_id = server.new_task(task, timeout);
+    if let Some(stop) = server.pending_stop.as_mut() {
+        // The Hub retires the soft task and its routes before another sweep.
+        // Its clients and recorded failures belong to the shared attempt.
+        debug_assert!(hardness && !stop.hard && stop.superseded.is_none());
+        stop.superseded = Some(stop.task_id);
+        stop.task_id = task_id;
+        stop.hard = true;
+    } else {
+        server.pending_stop = Some(PendingStop {
+            task_id,
+            hard: hardness,
+            clients: client_token.into_iter().map(|token| (token, 1)).collect(),
+            failed_workers: Default::default(),
+            forced_exits: Default::default(),
+            superseded: None,
+            outcome: None,
+        });
     }
+    server.scatter_on(request.into(), task_id, 0, None);
+    true
 }
 
 impl GatheringTask for StopTask {
@@ -5835,10 +5880,13 @@ impl GatheringTask for StopTask {
     }
 
     fn get_gatherer(&mut self) -> &mut dyn Gatherer {
-        &mut self.gatherer
+        self
     }
 
     fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+        if self.exit_check.is_some() {
+            return Err(TaskSnapshotError::ListenerHandoffInFlight);
+        }
         Ok(TaskSnapshot::Request(Box::new(RequestTaskSnapshot::Stop {
             client_token: self.client_token.map(|token| token.0),
             gatherer: self.gatherer.clone(),
@@ -5847,39 +5895,153 @@ impl GatheringTask for StopTask {
     }
 
     fn on_finish(
-        self: Box<Self>,
+        mut self: Box<Self>,
         server: &mut Server,
-        client: &mut OptionalClient,
+        _client: &mut OptionalClient,
         timed_out: bool,
     ) {
-        // PRECONDITION: a StopTask is only created by `stop()`, which moves
-        // the master to `WorkersStopping` BEFORE scattering. The server must
-        // therefore never still be `Running` when a stop task finishes —
-        // that would mean the run-state transition that brackets shutdown
-        // was skipped. (`Stopping` is also acceptable: a prior stop task may
-        // already have advanced it.)
-        debug_assert_ne!(
-            server.run_state,
-            ServerState::Running,
-            "StopTask::on_finish must observe a shutdown run-state, never Running"
-        );
-        if timed_out && self.hardness {
-            client.finish_failure(format!(
-                "Workers take too long to stop ({} ok, {} errors), stopping the main process to sever the link",
-                self.gatherer.ok, self.gatherer.errors
-            ));
+        debug_assert_eq!(server.run_state, ServerState::WorkersStopping);
+        let mut stop = server
+            .pending_stop
+            .take()
+            .expect("stop task owns the pending stop");
+        debug_assert_eq!(stop.hard, self.hardness);
+        let now = Instant::now();
+        let starting_exit_check = self.exit_check.is_none();
+        let exit_check = self.exit_check.take().unwrap_or_else(|| StopExitCheck {
+            deadline: now + Duration::from_secs(u64::from(server.config.worker_timeout.max(1))),
+            workers_timed_out: timed_out,
+        });
+        let remaining = exit_check.deadline.saturating_duration_since(now);
+        if !server.listener_handoff_replacements.is_empty() {
+            if self.hardness && timed_out && starting_exit_check {
+                server.disconnect_unanswered_workers(&self.gatherer.responses);
+            }
+            let replacements: Vec<_> = server
+                .listener_handoff_replacements
+                .iter()
+                .map(|(&source, replacement)| (source, replacement.worker_id))
+                .collect();
+            let mut unconfirmed = Vec::new();
+            for (source, worker_id) in replacements {
+                let acknowledged = self.gatherer.responses.iter().any(|(id, response)| {
+                    *id == worker_id
+                        && ResponseStatus::try_from(response.status) == Ok(ResponseStatus::Ok)
+                });
+                let retry_kill = self.hardness && !acknowledged;
+                if server.replacement_has_exited(worker_id, retry_kill) {
+                    server.listener_handoff_replacements.remove(&source);
+                    if !acknowledged
+                        && server
+                            .workers
+                            .values()
+                            .any(|worker| worker.id == worker_id && worker.exit_was_killed)
+                    {
+                        stop.forced_exits.insert(worker_id);
+                        if !self.hardness {
+                            stop.failed_workers.insert(worker_id);
+                        }
+                    }
+                } else {
+                    unconfirmed.push(worker_id);
+                }
+            }
+            if !unconfirmed.is_empty() {
+                if !remaining.is_zero() {
+                    self.exit_check = Some(exit_check);
+                    stop.task_id =
+                        server.new_task(self, Timeout::Custom(remaining.min(REAP_POLL_INTERVAL)));
+                } else {
+                    unconfirmed.sort_unstable();
+                    stop.outcome = Some(StopOutcome {
+                        stop_main: false,
+                        result: Err(format!(
+                            "Shutdown could not confirm exit of replacement worker(s) {unconfirmed:?}. The main process remains up. Retry a hard stop to reconcile"
+                        )),
+                    });
+                }
+                server.pending_stop = Some(stop);
+                return;
+            }
         }
-        server.run_state = ServerState::Stopping;
-        // POSTCONDITION: shutdown is now committed.
-        debug_assert_eq!(
-            server.run_state,
-            ServerState::Stopping,
-            "StopTask::on_finish must leave the master in the Stopping state"
-        );
-        client.finish_ok(format!(
-            "Successfully closed {} workers, {} errors, stopping the main process...",
-            self.gatherer.ok, self.gatherer.errors
-        ));
+        debug_assert!(server.listener_handoff_replacements.is_empty());
+        if server.observe_unconfirmed_stopped_workers() && !remaining.is_zero() {
+            self.exit_check = Some(exit_check);
+            stop.task_id =
+                server.new_task(self, Timeout::Custom(remaining.min(REAP_POLL_INTERVAL)));
+            server.pending_stop = Some(stop);
+            return;
+        }
+        let timed_out = self.hardness && exit_check.workers_timed_out;
+        let failed = timed_out || !stop.failed_workers.is_empty();
+        let message = if timed_out {
+            format!(
+                "Hard stop timed out ({} acknowledged, {} failed). The main is stopping.",
+                self.gatherer.ok,
+                stop.failed_workers.len(),
+            )
+        } else if failed {
+            format!(
+                "Worker stops: {} acknowledged, {} failed. The main is stopping.",
+                self.gatherer.ok,
+                stop.failed_workers.len(),
+            )
+        } else {
+            format!(
+                "Successfully closed {} workers, 0 errors, stopping the main process...",
+                self.gatherer.ok,
+            )
+        };
+        stop.outcome = Some(StopOutcome {
+            stop_main: true,
+            result: if failed { Err(message) } else { Ok(message) },
+        });
+        server.pending_stop = Some(stop);
+    }
+}
+
+impl Gatherer for StopTask {
+    fn inc_expected_responses(&mut self, count: usize) {
+        self.gatherer.inc_expected_responses(count);
+    }
+
+    fn has_finished(&self) -> bool {
+        // A continuation wakes on its timer even when every route is retired.
+        self.exit_check.is_none() && self.gatherer.has_finished()
+    }
+
+    fn on_message(
+        &mut self,
+        server: &mut Server,
+        client: &mut OptionalClient,
+        worker_id: WorkerId,
+        message: WorkerResponse,
+    ) {
+        match ResponseStatus::try_from(message.status) {
+            Ok(ResponseStatus::Failure) => {
+                // Record the result before the task or its routes can be
+                // superseded. Only the gatherer counts replies for this fan-out.
+                if let Some(stop) = server.pending_stop.as_mut() {
+                    stop.failed_workers.insert(worker_id);
+                }
+            }
+            Ok(ResponseStatus::Processing) => {
+                if let Some(client) = client {
+                    client.queue_stop_response(
+                        ResponseStatus::Processing,
+                        &format!(
+                            "Worker {} is processing {}. {}",
+                            worker_id, message.id, message.message
+                        ),
+                        "Worker stop in progress.",
+                        1,
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.gatherer.on_message(server, client, worker_id, message);
     }
 }
 
@@ -8975,6 +9137,7 @@ mod upgrade_task_snapshot_tests {
                     client_token: Some(Token(18)),
                     gatherer: DefaultGatherer::default(),
                     hardness: true,
+                    exit_check: None,
                 }),
             ),
         ];

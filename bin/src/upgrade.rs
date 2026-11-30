@@ -25,12 +25,13 @@ use libc::pid_t;
 use mio::net::UnixStream;
 use nix::{
     errno::Errno,
-    unistd::{ForkResult, fork},
+    unistd::{ForkResult, Pid, fork, getppid},
 };
 use serde_json::Error as SerdeError;
 use sozu_command_lib::{
     channel::{Channel, ChannelError},
     logging::{LogError, setup_logging_with_config},
+    scm_socket::{MAX_FDS_OUT, ScmSocket, ScmSocketError},
     sd_notify,
     secret::{PROTECTED_TRANSFER_MAX_BYTES, ProtectedTransfer, TransferError, Zeroize, Zeroizing},
 };
@@ -75,6 +76,8 @@ pub enum UpgradeError {
     TransferDeadline,
     #[error("main-upgrade transfer: socket failure: {0}")]
     TransferIo(IoError),
+    #[error("main-upgrade transfer: could not receive worker exit handles: {0}")]
+    TransferHandles(ScmSocketError),
     #[error(
         "main-upgrade transfer: malformed upgrade snapshot ({category:?} at line {line} column {column})"
     )]
@@ -118,12 +121,16 @@ pub enum UpgradeError {
     ProbeTimeout(Duration),
     #[error("unsupported main-upgrade protocol {0}")]
     UnsupportedProtocol(u16),
+    #[error("unexpected pre-commit main-upgrade stage {0:?}")]
+    UnexpectedPreCommit(UpgradeStage),
     #[error(
         "legacy main upgrade is unavailable while NOTIFY_SOCKET is set; use a controlled restart for this systemd service"
     )]
     LegacyUpgradeUnderSystemd,
     #[cfg(not(target_os = "linux"))]
-    #[error("legacy main upgrade requires Linux pidfd support")]
+    #[error(
+        "legacy main upgrade requires Linux pidfd support; arrange a controlled service restart"
+    )]
     LegacyUpgradeUnsupportedPlatform,
     #[error("legacy main upgrade cannot follow invalid parent pid {0}")]
     InvalidLegacyParent(pid_t),
@@ -183,7 +190,7 @@ pub fn probe_main_upgrade_candidate(executable_path: &str) -> Result<(), Upgrade
 //   handoff budget   u64      milliseconds left of the old main's deadline
 //   snapshot length  u64      JSON `UpgradeData`, at most TRANSFER_MAX_SNAPSHOT_BYTES
 //   protected length u64      `ProtectedTransfer`, at most PROTECTED_TRANSFER_MAX_BYTES
-//   snapshot bytes, protected bytes, then end-of-file
+//   snapshot bytes (with optional SCM_RIGHTS), protected bytes, then end-of-file
 //
 // The sender half-closes after the payload, so the receiver tells the end of
 // the frame from trailing bytes. Every read and write is bounded by one
@@ -342,9 +349,10 @@ fn read_exact_before(
 pub fn send_upgrade_transfer(
     socket: &mut StdUnixStream,
     payload: &mut UpgradePayload,
+    exit_handles: &[RawFd],
     deadline: Instant,
 ) -> Result<(), UpgradeError> {
-    let result = write_frame(socket, payload, deadline);
+    let result = write_frame(socket, payload, exit_handles, deadline);
     // Wipe at once: both buffers hold secret-bearing bytes.
     let UpgradePayload {
         snapshot,
@@ -362,6 +370,7 @@ fn zeroize_in_place(buffer: &mut Zeroizing<Vec<u8>>) {
 fn write_frame(
     socket: &StdUnixStream,
     payload: &UpgradePayload,
+    exit_handles: &[RawFd],
     deadline: Instant,
 ) -> Result<(), UpgradeError> {
     let budget = time_before(deadline)?;
@@ -375,7 +384,34 @@ fn write_frame(
     header.extend_from_slice(&length(payload.snapshot.len())?.to_be_bytes());
     header.extend_from_slice(&length(payload.protected.len())?.to_be_bytes());
     write_before(socket, &header, deadline)?;
-    write_before(socket, &payload.snapshot, deadline)?;
+    let scm = ScmSocket {
+        fd: socket.as_raw_fd(),
+        blocking: true,
+    };
+    let batches = exit_handles.chunks(MAX_FDS_OUT);
+    let prefix_len = batches.len();
+    // One snapshot byte per batch, so a short write cannot duplicate handles.
+    // Older candidates consume the same bytes and discard the ancillary data.
+    // Their PREPARED omits the validated handle count required for COMMIT.
+    for (offset, batch) in batches.enumerate() {
+        let byte = payload
+            .snapshot
+            .get(offset..=offset)
+            .ok_or(UpgradeError::TransferTooLarge("worker exit handle table"))?;
+        loop {
+            socket
+                .set_write_timeout(Some(time_before(deadline)?))
+                .map_err(UpgradeError::TransferIo)?;
+            let flags = nix::sys::socket::MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL);
+            match scm.try_send_msg_and_fds(byte, batch, flags) {
+                Ok(1) => break,
+                Ok(_) => return Err(UpgradeError::TransferIo(ErrorKind::WriteZero.into())),
+                Err(Errno::EINTR | Errno::EAGAIN) => {}
+                Err(error) => return Err(UpgradeError::TransferIo(error.into())),
+            }
+        }
+    }
+    write_before(socket, &payload.snapshot[prefix_len..], deadline)?;
     write_before(socket, &payload.protected, deadline)?;
     socket
         .shutdown(std::net::Shutdown::Write)
@@ -386,6 +422,7 @@ fn write_frame(
 pub(crate) struct ReceivedTransfer {
     pub(crate) upgrade_data: UpgradeData,
     pub(crate) protected: ProtectedTransfer,
+    pub(crate) exit_handles: Vec<OwnedFd>,
     pub(crate) deadline: Instant,
 }
 
@@ -433,7 +470,28 @@ pub(crate) fn receive_upgrade_transfer(
 
     let deadline = started + budget;
     let mut snapshot = Zeroizing::new(vec![0u8; snapshot_len]);
-    read_exact_before(socket, &mut snapshot, deadline)?;
+    let scm = ScmSocket {
+        fd: socket.as_raw_fd(),
+        blocking: true,
+    };
+    let mut exit_handles = Vec::new();
+    let mut remaining = snapshot.as_mut_slice();
+    while !remaining.is_empty() {
+        socket
+            .set_read_timeout(Some(time_before(deadline)?))
+            .map_err(UpgradeError::TransferIo)?;
+        let chunk_len = remaining.len().min(TRANSFER_CHUNK);
+        match scm.receive_msg_and_fds(&mut remaining[..chunk_len]) {
+            Ok((0, _)) => return Err(UpgradeError::TransferTruncated),
+            Ok((read, received)) => {
+                remaining = &mut remaining[read..];
+                exit_handles.extend(received);
+            }
+            Err(ScmSocketError::ReceiveIo(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => return Err(UpgradeError::TransferHandles(error)),
+        }
+    }
     let mut protected_bytes = Zeroizing::new(vec![0u8; protected_len]);
     read_exact_before(socket, &mut protected_bytes, deadline)?;
 
@@ -466,6 +524,7 @@ pub(crate) fn receive_upgrade_transfer(
     Ok(ReceivedTransfer {
         upgrade_data,
         protected,
+        exit_handles,
         deadline,
     })
 }
@@ -634,27 +693,114 @@ pub fn begin_new_main_process(
     command_buffer_size: u64,
     max_command_buffer_size: u64,
 ) -> Result<(), UpgradeError> {
-    match upgrade_protocol {
-        Some(UPGRADE_PROTOCOL_V3) => begin_v3_main_process(
-            new_to_old_channel_fd,
-            upgrade_file_fd,
-            command_buffer_size,
-            max_command_buffer_size,
-        ),
-        Some(UPGRADE_PROTOCOL_V2) => begin_v2_main_process(
-            new_to_old_channel_fd,
-            upgrade_file_fd,
-            command_buffer_size,
-            max_command_buffer_size,
-        ),
-        None => begin_legacy_main_process(
+    let Some(protocol) = upgrade_protocol else {
+        return begin_legacy_main_process(
             new_to_old_channel_fd,
             upgrade_file_fd,
             command_buffer_size,
             max_command_buffer_size,
             std::env::var_os("NOTIFY_SOCKET").is_some(),
+        );
+    };
+    if !matches!(protocol, UPGRADE_PROTOCOL_V2 | UPGRADE_PROTOCOL_V3) {
+        return Err(UpgradeError::UnsupportedProtocol(protocol));
+    }
+
+    let aborting_parent = autoreaping_upgrade_parent(new_to_old_channel_fd);
+    let descriptors = validate_transaction_descriptors(new_to_old_channel_fd, upgrade_file_fd);
+    if descriptors.is_err() && aborting_parent.is_some() {
+        // The protocol handlers have not taken ownership yet.
+        shutdown_refused_upgrade_sockets(new_to_old_channel_fd, upgrade_file_fd);
+    }
+    let result = descriptors.and_then(|()| match protocol {
+        UPGRADE_PROTOCOL_V3 => begin_v3_main_process(
+            new_to_old_channel_fd,
+            upgrade_file_fd,
+            command_buffer_size,
+            max_command_buffer_size,
         ),
-        Some(protocol) => Err(UpgradeError::UnsupportedProtocol(protocol)),
+        _ => begin_v2_main_process(
+            new_to_old_channel_fd,
+            upgrade_file_fd,
+            command_buffer_size,
+            max_command_buffer_size,
+        ),
+    });
+    if let (Some(parent), Err(error)) = (aborting_parent, &result) {
+        eprintln!("{error}");
+        // The protocol handlers dropped the confirmation and transfer
+        // descriptors on return, so the source can already start rollback.
+        wait_for_historical_upgrade_abort(parent);
+    }
+    result
+}
+
+fn validate_transaction_descriptors(
+    confirmation: RawFd,
+    transfer: RawFd,
+) -> Result<(), UpgradeError> {
+    validate_inherited_fd("upgrade confirmation channel", confirmation)?;
+    validate_inherited_fd("upgrade transfer descriptor", transfer)?;
+    if confirmation == transfer {
+        return Err(UpgradeError::InvalidInheritedDescriptor {
+            name: "upgrade transfer descriptor",
+            fd: transfer,
+        });
+    }
+    Ok(())
+}
+
+/// The historical v2/v3 senders leave a launcher's explicit SIGCHLD ignore
+/// in place. That disposition survives exec. Current senders reset it first.
+pub(crate) fn autoreaping_upgrade_parent(confirmation: RawFd) -> Option<Pid> {
+    let current_parent = getppid();
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: the new action is null (query only) and the result is writable.
+    let result = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) };
+    if result == 0 {
+        // SAFETY: on success sigaction initialized the complete result.
+        let action = unsafe { action.assume_init() };
+        if action.sa_sigaction != libc::SIG_IGN {
+            return None;
+        }
+    }
+
+    // The historical Linux sender created the confirmation socketpair before
+    // forking. Its peer credentials still identify the creator if it died
+    // before this exec reached Rust and we already have a different parent.
+    #[cfg(target_os = "linux")]
+    if validate_inherited_fd("upgrade confirmation channel", confirmation).is_ok() {
+        use std::os::fd::BorrowedFd;
+
+        use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+        // SAFETY: this is an open, inherited fd in the single-threaded child.
+        let socket = unsafe { BorrowedFd::borrow_raw(confirmation) };
+        if let Ok(credential) = getsockopt(&socket, PeerCredentials) {
+            return Some(Pid::from_raw(credential.pid()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = confirmation;
+
+    Some(current_parent)
+}
+
+pub(crate) fn shutdown_refused_upgrade_sockets(confirmation: RawFd, transfer: RawFd) {
+    // SAFETY: shutdown only affects these freshly inherited descriptors.
+    // For a v2 transfer file or an invalid fd it fails without side effects.
+    unsafe {
+        libc::shutdown(confirmation, libc::SHUT_WR);
+        libc::shutdown(transfer, libc::SHUT_RD);
+    }
+}
+
+/// A v2/v3 historical sender aborts with a numeric SIGKILL before waitpid.
+/// Its EOF can precede that kill. If it auto-reaps, only staying alive keeps
+/// our PID reserved. Reparenting proves the original sender can no longer
+/// issue its abort. An audited sender's own handshake timeout bounds rollback.
+pub(crate) fn wait_for_historical_upgrade_abort(parent: Pid) {
+    while getppid() == parent {
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -664,25 +810,6 @@ fn begin_v2_main_process(
     command_buffer_size: u64,
     max_command_buffer_size: u64,
 ) -> Result<(), UpgradeError> {
-    // Both descriptors were handed to us across the re-exec by the old master
-    // (`fork_main_into_new_main`), each derived from a live `as_raw_fd()`: they
-    // are valid (>= 0) and reference two distinct kernel objects (the
-    // confirmation channel vs. the upgrade-state file). Aliasing them would be
-    // an fd-bookkeeping bug on the handoff side. (Stays a `debug_assert!`: a
-    // genuinely bad descriptor surfaces as a returned channel / read error.)
-    debug_assert!(
-        new_to_old_channel_fd >= 0,
-        "inherited new-main-to-old-main channel fd must be a valid descriptor"
-    );
-    debug_assert!(
-        upgrade_file_fd >= 0,
-        "inherited upgrade-state file fd must be a valid descriptor"
-    );
-    debug_assert!(
-        new_to_old_channel_fd != upgrade_file_fd,
-        "the confirmation channel and upgrade-state file must be two distinct fds"
-    );
-
     let mut fork_confirmation_channel: Channel<UpgradeHandshake, UpgradeHandshake> = Channel::new(
         // SAFETY: `new_to_old_channel_fd` was just inherited from the
         // pre-exec parent process via the `--fd` CLI argument. It is a valid
@@ -694,10 +821,9 @@ fn begin_v2_main_process(
         max_command_buffer_size,
     );
 
-    // DISCUSS: should we propagate the error instead of printing it?
-    if let Err(e) = fork_confirmation_channel.blocking() {
-        error!("Could not block the fork confirmation channel: {}", e);
-    }
+    fork_confirmation_channel
+        .blocking()
+        .map_err(UpgradeError::BlockChannel)?;
 
     println!("reading upgrade data from file");
 
@@ -714,22 +840,6 @@ fn begin_v2_main_process(
     // read, or every worker this main forks inherits it.
     drop(upgrade_file);
 
-    // This is the read side of the write->read round-trip started in
-    // `fork_main_into_new_main`: the old master wrote a non-empty serialized
-    // `UpgradeData` object. The recovered payload must therefore be non-empty
-    // and start with the JSON object delimiter. An empty/truncated read means
-    // the fd handoff or the file rewind was botched — a malformed payload
-    // still surfaces as a returned `SerdeReadError` below, this only flags the
-    // logic bug earlier and loudly.
-    debug_assert!(
-        !content.is_empty(),
-        "recovered upgrade state must not be empty (write->read round-trip)"
-    );
-    debug_assert!(
-        content.trim_start().starts_with('{'),
-        "recovered upgrade state must be a serialized JSON object"
-    );
-
     let upgrade_data: UpgradeData =
         serde_json::from_str(&content).map_err(UpgradeError::SerdeReadError)?;
 
@@ -737,6 +847,7 @@ fn begin_v2_main_process(
         fork_confirmation_channel,
         upgrade_data,
         None,
+        Vec::new(),
         UPGRADE_PROTOCOL_V2,
         None,
     )
@@ -751,14 +862,6 @@ fn begin_v3_main_process(
     max_command_buffer_size: u64,
 ) -> Result<(), UpgradeError> {
     let started = Instant::now();
-    validate_inherited_fd("upgrade confirmation channel", new_to_old_channel_fd)?;
-    validate_inherited_fd("upgrade transfer socket", transfer_fd)?;
-    if new_to_old_channel_fd == transfer_fd {
-        return Err(UpgradeError::InvalidInheritedDescriptor {
-            name: "upgrade transfer socket",
-            fd: transfer_fd,
-        });
-    }
     // SAFETY: both descriptors were inherited from the old main, validated
     // above and are distinct; each has no other owner in this fresh process.
     let mut fork_confirmation_channel: Channel<UpgradeHandshake, UpgradeHandshake> = Channel::new(
@@ -769,9 +872,9 @@ fn begin_v3_main_process(
     // SAFETY: as above; ownership moves to the stream, which closes the socket
     // once the frame is read, so no later fork inherits it.
     let transfer = unsafe { StdUnixStream::from_raw_fd(transfer_fd) };
-    if let Err(e) = fork_confirmation_channel.blocking() {
-        error!("Could not block the fork confirmation channel: {}", e);
-    }
+    fork_confirmation_channel
+        .blocking()
+        .map_err(UpgradeError::BlockChannel)?;
 
     println!("reading upgrade data from the transfer socket");
     let received = receive_upgrade_transfer(&transfer, started)?;
@@ -781,6 +884,7 @@ fn begin_v3_main_process(
         fork_confirmation_channel,
         received.upgrade_data,
         Some(received.protected),
+        received.exit_handles,
         UPGRADE_PROTOCOL_V3,
         Some(received.deadline),
     )
@@ -793,20 +897,30 @@ fn prepare_and_activate_main(
     mut fork_confirmation_channel: Channel<UpgradeHandshake, UpgradeHandshake>,
     upgrade_data: UpgradeData,
     protected: Option<ProtectedTransfer>,
+    exit_handles: Vec<OwnedFd>,
     protocol: u16,
     deadline: Option<Instant>,
 ) -> Result<(), UpgradeError> {
     let config = upgrade_data.snapshot().config.clone();
     let upgrade_client_token = mio::Token(upgrade_data.snapshot().upgrade_client_token);
     let upgrade_counts = upgrade_data.counts();
+    let worker_exit_handle_count = exit_handles.len() as u64;
 
     println!("Setting up logging");
 
     setup_logging_with_config(&config, "MAIN").map_err(UpgradeError::SetupLogging)?;
     util::setup_metrics(&config).map_err(UpgradeError::SetupMetrics)?;
 
-    let mut paused_hub = CommandHub::prepare_from_upgrade_data(upgrade_data, protected)
-        .map_err(UpgradeError::CreateHub)?;
+    let mut paused_hub =
+        CommandHub::prepare_from_upgrade_data(upgrade_data, protected, exit_handles)
+            .inspect_err(|error| {
+                if matches!(error, HubError::MissingWorkerExitHandles) {
+                    // An older sender sees EOF and can reap us before the
+                    // binary entry point has a chance to report the error.
+                    eprintln!("{error}");
+                }
+            })
+            .map_err(UpgradeError::CreateHub)?;
 
     // Every fallible preparation runs here, before PREPARED, where a failure
     // still makes the old main roll back and keep serving. After COMMIT the
@@ -826,7 +940,11 @@ fn prepare_and_activate_main(
     let pid_file = util::open_pid_file(&config).map_err(UpgradeError::WritePidFile)?;
 
     fork_confirmation_channel
-        .write_message(&UpgradeHandshake::prepared(upgrade_counts, protocol))
+        .write_message(&UpgradeHandshake::prepared(
+            upgrade_counts,
+            protocol,
+            worker_exit_handle_count,
+        ))
         .map_err(|channel_err| UpgradeError::SendConfirmation {
             result: "prepared".to_string(),
             channel_err,
@@ -843,10 +961,7 @@ fn prepare_and_activate_main(
         Ok(message)
             if message.stage() == UpgradeStage::Commit
                 && message.protocol == u32::from(protocol) => {}
-        Ok(message) => {
-            error!("unexpected pre-commit main-upgrade message: {:?}", message);
-            return Ok(());
-        }
+        Ok(message) => return Err(UpgradeError::UnexpectedPreCommit(message.stage())),
         Err(channel_err) => {
             return Err(UpgradeError::SendConfirmation {
                 result: "waiting for commit".to_string(),
@@ -1010,7 +1125,11 @@ fn begin_legacy_linux_main_process(
         send_legacy_confirmation(&mut confirmation_channel, false, "rejection")?;
         return Err(UpgradeError::InvalidLegacyParent(parent_pid));
     }
-    let parent_pidfd = open_pidfd(parent_pid)?;
+    let parent_pidfd =
+        util::open_pidfd(parent_pid).map_err(|error| UpgradeError::OpenLegacyParentPidfd {
+            pid: parent_pid,
+            error,
+        })?;
     let observed_parent = unsafe { libc::getppid() };
     if observed_parent != parent_pid {
         send_legacy_confirmation(&mut confirmation_channel, false, "rejection")?;
@@ -1040,6 +1159,12 @@ fn begin_legacy_linux_main_process(
 
     let upgrade_data: LegacyUpgradeData =
         serde_json::from_str(&content).map_err(UpgradeError::SerdeReadError)?;
+    if !upgrade_data.workers.is_empty() {
+        let error = HubError::MissingWorkerExitHandles;
+        eprintln!("{error}");
+        send_legacy_confirmation(&mut confirmation_channel, false, "rejection")?;
+        return Err(UpgradeError::CreateHub(error));
+    }
     let config = upgrade_data.config.clone();
 
     println!("Setting up logging");
@@ -1092,21 +1217,6 @@ fn begin_legacy_linux_main_process(
     command_hub.run();
     info!("main process stopped");
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: pid_t) -> Result<OwnedFd, UpgradeError> {
-    // SAFETY: pidfd_open takes an integer pid and zero flags and returns a new
-    // descriptor owned by the caller on success.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(UpgradeError::OpenLegacyParentPidfd {
-            pid,
-            error: IoError::last_os_error(),
-        });
-    }
-    // SAFETY: the successful syscall returned a fresh owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 #[cfg(target_os = "linux")]
@@ -1183,14 +1293,16 @@ mod tests {
 
     use sozu_command_lib::channel::Channel;
 
+    #[cfg(target_os = "linux")]
+    use super::wait_for_parent_exit;
     use super::{
         TRANSFER_FRAME_VERSION, TRANSFER_MAGIC, UpgradeError, UpgradePayload,
         begin_legacy_main_process, begin_new_main_process, receive_upgrade_transfer,
         send_upgrade_transfer,
     };
-    #[cfg(target_os = "linux")]
-    use super::{open_pidfd, wait_for_parent_exit};
     use crate::command::upgrade::{UpgradeHandshake, tests::sample_upgrade_data};
+    #[cfg(target_os = "linux")]
+    use crate::util::open_pidfd;
     use sozu_command_lib::{
         proto::command::{HealthCheckHeader, HealthCheckHeaderValue},
         secret::{
@@ -1503,7 +1615,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let writer = thread::spawn(move || {
-            let result = send_upgrade_transfer(&mut sender, &mut payload, deadline);
+            let result = send_upgrade_transfer(&mut sender, &mut payload, &[], deadline);
             (result, payload)
         });
         let received = receive_upgrade_transfer(&receiver, Instant::now())
@@ -1568,6 +1680,7 @@ mod tests {
         let result = send_upgrade_transfer(
             &mut sender,
             &mut payload,
+            &[],
             Instant::now() + Duration::from_secs(20),
         );
         peer.join().expect("the peer thread");
@@ -1586,6 +1699,39 @@ mod tests {
         let Handoff { transfer, .. } = handoff(0, 0, 0);
         let payload = UpgradePayload::encode(&sample_upgrade_data(), &transfer).expect("encode");
         (payload.snapshot.to_vec(), payload.protected.to_vec())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejected_v3_snapshot_releases_all_received_descriptors() {
+        let Handoff { transfer, .. } = handoff(0, 0, 0);
+        let mut payload =
+            UpgradePayload::encode(&sample_upgrade_data(), &transfer).expect("encode");
+        payload.snapshot[0] = b'!';
+
+        let handle = open_pidfd(nix::unistd::getpid().as_raw()).expect("open pidfd");
+        let (witness, sent_endpoint) = StdUnixStream::pair().expect("witness pair");
+        // Cross a batch boundary. The last received descriptor keeps the
+        // witness from reading EOF if it leaks on the failure path.
+        let mut handles = vec![handle.as_raw_fd(); sozu_command_lib::scm_socket::MAX_FDS_OUT];
+        handles.push(sent_endpoint.as_raw_fd());
+        let (mut sender, receiver) = StdUnixStream::pair().expect("transfer pair");
+        send_upgrade_transfer(
+            &mut sender,
+            &mut payload,
+            &handles,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("send complete frame");
+        drop(sent_endpoint);
+        assert!(matches!(
+            receive_upgrade_transfer(&receiver, Instant::now()),
+            Err(UpgradeError::MalformedSnapshot { .. })
+        ));
+        witness
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set witness timeout");
+        assert_eq!((&witness).read(&mut [0]).expect("witness EOF"), 0);
     }
 
     fn frame(snapshot_len: u64, protected_len: u64, body: &[&[u8]]) -> Vec<u8> {

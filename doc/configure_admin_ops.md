@@ -263,9 +263,7 @@ skipped frame. That length can never be satisfied — the frame would not fit
 a buffer bounded by the cap however much more is read — and the bytes
 behind the header cannot be assumed to begin a fresh frame, so re-framing
 on them would decode peer-chosen bytes as a command. The supervisor
-therefore logs the rejection and marks the channel errored;
-`ClientSession::ready` / `WorkerSession::ready` then drop the session, and
-nothing is re-synchronised on that stream.
+therefore logs the rejection and closes the errored command link.
 
 Read that log line as a configuration report, not as an attack report. The
 two ends of a channel take their ceiling from their own configuration, so a
@@ -282,12 +280,19 @@ none was. Closing is still the only correct exit for the end that can
 neither complete nor re-sync the frame, but the repair is to reconcile the
 two values, and the log line names both keys so an operator can.
 
-When the dropped peer is a worker, the supervisor does not merely close the
-channel: `handle_worker_close` calls `close_worker`, which sends the worker
-process `SIGKILL`. The worker observes nothing — `SIGKILL` cannot be caught
-— and a replacement is spawned on a later tick when
-`worker_automatic_restart` is enabled; with that setting off the worker is
-simply gone.
+When the peer is a worker, the supervisor also removes it from command
+routing. The supervisor attempts `SIGKILL` for a child it owns. With
+`worker_automatic_restart` enabled, the slot becomes available for
+replacement after the supervisor observes exit. Sending SIGKILL or closing
+the command channel keeps the slot occupied until a terminal wait status or
+pidfd readiness confirms exit. If exit cannot be observed, recover through
+the service supervisor.
+
+If a shutdown reply would exceed the command-channel ceiling, the
+supervisor keeps its status and sends a compact message. Even when multiple
+shutdown requests share one connection, each accepted request gets its own
+terminal frame through the bounded reply queue. Read the supervisor log for
+worker IDs and exit diagnostics that did not fit in the reply.
 
 Before sozu-proxy/sozu#1428 none of that happened: the oversized header was
 left at the head of the read buffer, the error was discarded without a log,

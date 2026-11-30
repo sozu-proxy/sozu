@@ -40,20 +40,18 @@ prepare and activate:
 sozu -c config.toml -t 30000 upgrade
 ```
 
-Main-upgrade protocol v3, which 2.3.2 writes, transfers the command socket
-clients, worker sessions, active and queued commands, worker-response
-correlations, buffered IPC data and their existing monotonic deadlines to the
-replacement main, as protocol v2 of 2.3.1 did, and adds the protected
-health-check state (see
-[Hot upgrade protocols and compatibility](#hot-upgrade-protocols-and-compatibility)).
-Commands are continued from their saved state; they are not replayed. The
-initiating CLI keeps its original connection and waits for one terminal response
-from the new main.
+Main-upgrade protocol v3 transfers command clients, worker sessions, active and
+queued commands, worker-response correlations, buffered IPC data, existing
+monotonic deadlines and protected health-check state. Commands continue from
+their saved state. The initiating CLI keeps its original connection and waits
+for one terminal response from the new main.
 
-The running main first probes the installed candidate. If the candidate does
-not support the protocol the running main writes, the upgrade is rejected before
-the current main gives up ownership. A running 2.2.1 main uses a separate legacy
-import path described below; it cannot transfer pending control commands.
+The running main probes the installed candidate before starting the handoff.
+The current main must hold a Linux pidfd for each worker whose exit has
+yet to be confirmed. The candidate validates the transferred handles before
+the old main commits. A worker record retained for a pending task or reply
+can transfer without a pidfd once its process exit is confirmed. See
+[Hot upgrade protocols and compatibility](#hot-upgrade-protocols-and-compatibility).
 
 Before the handoff commits, a candidate failure is rolled back: the candidate
 is reaped and the old main resumes. Once commit transmission starts, ownership
@@ -62,121 +60,130 @@ two processes executing or delivering the same command; recover with the
 service manager. Signal the service unit during an upgrade instead of sending a
 signal to a PID captured before the upgrade.
 
+If an inherited worker's command channel closes, the new main removes it
+from command routing and retains it in `ListWorkers` as `Stopped`. Its
+slot stays occupied and fleet-wide changes and further main upgrades are
+refused until the main confirms the process has exited. On Linux, a process
+handle transferred by the old main allows the replacement to confirm exit
+and restore worker capacity when automatic restart is enabled. If a
+replacement confirms activation after the source channel closed, the upgrade
+reply names the serving replacement and reports the unconfirmed source.
+If the worker stays alive without its command channel, use the service
+supervisor for a controlled restart or instance replacement when normal
+shutdown cannot confirm exit. The saved PID is for reporting only.
+
 ### Worker upgrades with many listeners
 
 A hot worker upgrade transfers active HTTP, HTTPS, TCP and UDP listening
 sockets with their kernel queues intact. Each SCM message is limited to 200
 descriptors and a 4096-byte encoded manifest. With a new main and worker,
 larger sets are transferred in batches while the old worker keeps listening.
-The old worker releases its sockets after the main has received and validated
-all batches. The main then has one `worker_timeout` (at least one second) to
-forward the whole listener set to the replacement. If forwarding fails, the main
-terminates the replacement and asks the original worker to rebind and activate
-its listeners. Forwarding runs in the supervisor's control loop. While a
-replacement stays connected without reading, management requests and timeouts
-wait for that deadline; existing workers continue serving. The default
-`worker_timeout` is ten seconds, and a larger setting lengthens that pause.
+The old worker pauses ingress after the main has validated all batches, and
+keeps the original sockets open. The replacement initially holds the same
+sockets with ingress paused. It starts reading after its configuration replay
+and readiness check succeed. The old worker drains after the replacement
+confirms activation.
+
+The main has one `worker_timeout` (at least one second) for the whole
+forwarding step. It resumes sending when the replacement's SCM socket
+becomes writable. Management requests and their deadlines continue to be
+processed during backpressure. The default `worker_timeout` is ten seconds.
+
+A lost source commit reply or a replacement failure before activation can
+resume the original sockets and any traffic still queued on them. When forwarding setup fails
+and the main cannot signal the registered replacement, it ends the SCM
+stream. If the write shutdown fails, it closes its endpoint so a replacement
+waiting for listeners can exit. The main confirms exit of the registered
+replacement before asking the old worker to resume. If the activation reply
+is missing, the main retries the same activation once and keeps the source
+paused. If that retry cannot confirm activation, the upgrade returns an
+error and retains the replacement, which may already be serving. A worker
+command that exceeds the command buffer limit fails individually. If the
+replacement loses its command connection, the main disconnects it so the
+worker can exit on EOF. The main waits for confirmed exit before resuming
+the source. Retry `sozu upgrade --worker` with the source worker ID to
+reconcile activation, exit or source resume. The main can still verify its exit
+after the source has gone. Traffic already read by a replacement cannot be
+transferred back, and kernel queue limits still apply while ingress is paused.
+A confirmed cutover can also return an error reporting an unfinished source
+drain after one worker timeout. The replacement continues serving while the
+source drains.
+
+From the start of a reversible batched handoff, the main rejects listener
+adds, updates, removals, activations and deactivations, as well as saved-state
+loads and configuration reloads. Retry these commands after the replacement
+confirms activation and the old worker begins draining, after the old worker
+confirms it resumed, or after the main confirms replacement exit when the
+source is gone. If the replacement may have activated and the main cannot
+include it in command fan-out, the main refuses configuration changes,
+`CloseSessions` and `SetMetricDetail` before sending them to any worker.
+Read-only commands and the handoff retry remain available while the main is
+running. A main upgrade must wait for the handoff to be resolved.
 
 The single-message path remains compatible with older workers. An older
 worker with a larger listener set keeps serving when a new main cannot
-prepare a batched handoff. Use a controlled instance replacement or restart
+prepare a reversible batched handoff. Use a controlled instance replacement or restart
 to install the new worker on that first transition.
 
-### First hot upgrade from 2.2.1
+A single-message replacement can serve before the main receives its readiness
+reply. If readiness fails, the main confirms that exact child exited before
+asking the old worker to bind again. While the child may still serve outside
+command fan-out, the same configuration and runtime command refusals apply.
+Retry `sozu upgrade --worker` with the original worker ID to continue
+recovery. During shutdown, the main retains the child and waits for its exit.
 
-The replacement accepts the flat snapshot sent by release `2.2.1`
-(`cd023104fab02084f948a93364315944748d74cd`) on Linux with `pidfd_open`
-support (Linux 5.3 or later, permitted by the service's syscall policy).
-It refuses a parent with PID 1: exiting a PID-namespace init would also kill
-the replacement and workers. Containers must use a supervisor that survives
-the old main, or use their normal container replacement procedure.
-The first transition requires an idle control plane:
+<a id="first-hot-upgrade-from-221"></a>
 
-1. Suspend every producer of administrative commands, including controllers,
-   health/status polling and event subscriptions. Let outstanding operations
-   finish and close their command connections. Data-plane traffic may continue.
-2. Install the replacement at the running main's executable path and run the
-   **replacement CLI** with `sozu -c config.toml -t 30000 upgrade`. Keep the
-   existing configuration until the main and all workers have upgraded.
-3. Check the command's exit status, the published main PID, worker status and
-   traffic. Resume controllers with fresh command connections only after
-   verifying the result. Enable new features after all workers are replaced.
+### First transition from 2.2.1
 
-The legacy snapshot contains configuration, routing state, counters and worker
-descriptors, but no client buffers, tasks or response correlations. The receiver
-cannot prove that the old control plane is idle; the operator must establish
-this precondition. Legacy worker-channel buffers are also absent: an asynchronous
-worker event partially read by the old main can still be lost or leave its
-channel out of frame. This bridge retains that v1 limitation; it does not offer
-v2's lossless control-channel guarantee, even with administrative clients idle.
-Worker upgrade failures must be investigated before the rollout is declared
-complete. Use a controlled restart when that legacy limitation is unacceptable.
-The old main returns its success response before it exits.
-The replacement waits for that actual process to exit before using the shared
-sockets, including the worker SCM channels. If this takes longer than
-`worker_timeout`, it logs a diagnostic and keeps waiting without touching the
-sockets or killing the old main. A CLI timeout is therefore an ambiguous result:
-inspect the processes and logs before deciding on recovery or another upgrade.
-
-**systemd limitation:** the legacy import refuses before acknowledgement when
-`NOTIFY_SOCKET` is present. The shipped `Type=notify`/`NotifyAccess=main` units
-can stop the service when the old main exits before accepting the new main's
-identity. Use a controlled service restart for this first transition under
-these units; unsetting `NOTIFY_SOCKET` is not a safe workaround. A hot transition
-under systemd needs a separately verified supervision handoff. Other process
-supervisors must also allow the replacement to outlive the original main.
-
-A refusal leaves the old main serving, but 2.2.1 has already advanced its boot
-generation and emitted a successful main-upgrade audit entry before asking the
-replacement. Neither that entry nor the old main's first success response
-proves that the replacement activated; verify its PID and worker results.
-
-`sozu upgrade` upgrades the main and then all active workers, skipping workers
-already draining or stopped. A worker failure makes the command exit nonzero
-after collecting all worker results. This is a partial upgrade, not a rollback
-of the main: inspect the reported worker IDs and retry or recover those workers.
+Use a controlled restart or rolling instance replacement for the first
+transition from 2.2.1. Follow the
+[restart procedure](#hot-upgrade-protocols-and-compatibility).
 
 ### Hot upgrade protocols and compatibility
 
-The handoff a running main sends to its replacement comes in three forms, and
-the replacement is the process that has to understand it:
+- **Legacy** (2.2.1) uses a flat, unmarked snapshot. For a running fleet, the
+  replacement replies `false` before restoring the Hub. The legacy main can
+  log a successful audit and advance its boot generation before receiving
+  that reply. Check the CLI result and published PID.
+- **Protocol v2** (2.3.1) uses a file and carries no worker pidfds. A
+  replacement refuses a handoff with workers before it sends `PREPARED`.
+- **Protocol v3** (since 2.3.2) uses a dedicated Unix socket and a bounded
+  frame. Published releases 2.3.2–2.3.6 lack worker pidfd transfer and
+  acknowledgement. A v3 sender with pidfds passes them in snapshot order
+  with `SCM_RIGHTS`. The receiver must explicitly acknowledge the validated
+  handle count in `PREPARED` when workers are present, including zero for a
+  snapshot consisting only of stopped records with confirmed exit.
 
-- **Legacy** (2.2.1): a flat snapshot with no protocol marker. A 2.3.2
-  replacement reads it, under the idle-control-plane preconditions above.
-- **Protocol v2** (written by 2.3.1): a 2.3.2 replacement reads it with its
-  retained v2 reader.
-- **Protocol v3** (written by 2.3.2): a 2.3.2 replacement reads it. A 2.3.2 main
-  writes v3 only and never falls back to a v2 handoff, so a 2.3.1 replacement
-  cannot read what it sends.
+Live handoffs with workers need Linux pidfds, including permission to call
+`pidfd_open` and `waitid(P_PIDFD)` (Linux 5.4 or later). A failed pidfd
+acquisition leaves the current main able to supervise its own child. Main
+handoff is refused while a worker still needs a pidfd and has none, or an
+outstanding stop remains unconfirmed. Sending a signal alone leaves exit
+unconfirmed. Workers can continue serving after a pre-commit refusal.
 
-An absent protocol marker always means the 2.2.1 legacy form. Release 2.3.1 has
-no protected health-check headers, so a v2 or legacy handoff holds none.
+For a running fleet migrating from 2.2.1 or 2.3.1–2.3.6, a rollback to those
+versions, or a deployment that cannot transfer pidfds, use a controlled service
+restart or a rolling replacement of instances. Drain the affected instance if
+it serves traffic, persist the current routing state, and start the replacement
+from compatible configuration and saved state. Reprovision the exact ordered
+protected headers for restored health checks as described in
+[Cold restart and protected health-check headers](#cold-restart-and-protected-health-check-headers).
+Verify each worker, the expected traffic and any authenticated probes before
+returning the instance to service. Under systemd, use the service unit and
+keep its notify supervision configured. Follow the
+[protected health-check rollback procedure](health_checks.md#upgrades-and-rollback)
+before downgrading to a version without protected headers.
 
-Protocol v3 transfers the protected health-check state of the main process: the
-key that fingerprints header values and its epoch, and the values held in memory.
-A 2.3.2 writer sends the complete possibly-sensitive snapshot over a dedicated
-Unix socket as one bounded frame: no tempfile and no memfd, and it never falls
-back to the v2 file transport. A 2.3.2 reader still accepts the v2 file input of
-2.3.1 and the unmarked 2.2.1 legacy input. The fingerprints stay valid and the
-probes keep their headers across the upgrade. The replacement does not read the `value_file` paths or standard input
-again to compensate for the handoff. The key and the values live in the memory
-of the running main, and a change to protected headers still in flight when you
-upgrade must finish first: the main refuses the upgrade while a change fence or
-an unresolved version exists.
+A supported v3 handoff preserves the fingerprint key and epoch together with
+the protected health-check values held in memory. The replacement does not
+reread `value_file` paths or standard input. Wait for any in-flight protected
+header change to finish before retrying a refused upgrade.
 
-What this means in practice:
-
-- Finish and verify the 2.3.2 upgrade (main and every worker) before enabling
-  `--header-file`; see
-  [health_checks.md § Upgrades and rollback](./health_checks.md#upgrades-and-rollback).
-- `sozu upgrade` is not a rollback to 2.3.1 once 2.3.2 runs: a 2.3.1 main cannot
-  consume a v3 handoff, and a rollback is not transparent. Use a controlled
-  restart from the configuration and saved state, after setting the protected
-  health checks again without `--header-file` (or removing them) and removing
-  their `headers` tables from the configuration file. A 2.3.1 peer ignores the
-  unknown protobuf `headers` field and would probe without the headers, and the
-  2.3.1 TOML parser does not understand the tables, so a configuration that
-  still holds them fails to load.
+`sozu upgrade` upgrades the main and then all active workers, skipping workers
+already draining or stopped. A worker failure makes the command exit nonzero
+after collecting all worker results. Inspect the reported worker IDs and
+recover those workers while the new main continues serving.
 
 ### Cold restart and protected health-check headers
 
@@ -282,8 +289,30 @@ This will make systemd take notice of it, and now you can start the service with
 `sozu shutdown`: the workers stop accepting, finish their sessions, flush their logs and exit, then the
 main process exits. A second `SIGTERM` while the workers still drain turns it into a hard stop, the
 same as `sozu shutdown --hard`. A soft stop waits for sessions to end, and systemd bounds that wait:
-once `TimeoutStopSec` (90 s by default) expires, it sends `SIGKILL` to the whole unit. Once the workers
-are gone, the main process still sends each command client the responses it was owed, but waits for
+once `TimeoutStopSec` (90 s by default) expires, it sends `SIGKILL` to the whole unit.
+
+Shutdown takes over replacements retained by worker upgrades. A replacement
+that may be serving, including a legacy single-frame replacement, receives
+the stop if its command channel is usable. A child retained after failed
+batched listener setup goes straight to process exit verification, even if
+its command socket is open. After serving workers finish draining, or once
+the hard-stop orders settle or reach their deadline, the main waits up to
+one `worker_timeout` (at least one second) to confirm each retained child's
+exit. If exit remains unconfirmed, the command reports the worker ID and
+the main keeps ownership of the child. A first `SIGTERM` logs the same
+failure when there is no waiting client. `sozu shutdown --hard` can retry
+reconciliation.
+
+Shutdown also reports failure and keeps the main up when a `Stopped`
+worker still has an unconfirmed exit. This can follow a failed termination
+request to a child or a lost command link to an inherited worker. The failure
+names the affected workers. Retry after the main has reaped an owned child.
+On Linux a transferred worker pidfd can also confirm exit after a main
+upgrade. Retry once the main has observed it. When the main has no way to
+verify exit, use a controlled service restart through its supervisor.
+
+Once the workers are gone, the main process still sends each command client
+the responses it was owed, but waits for
 them at most one `worker_timeout` (10 s by default): a client that holds unread bytes after that is
 closed with a warning and the main process exits.
 

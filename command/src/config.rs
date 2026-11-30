@@ -6184,6 +6184,7 @@ impl From<&Config> for ServerConfig {
             splice_pipe_capacity_bytes: config.splice_pipe_capacity_bytes,
             max_connection_attempts: Some(config.max_connection_attempts),
             listener_scm_batches: None,
+            paused_listener_transfer: None,
         };
 
         // POST: the worker-facing config preserves the buffer-pool invariant

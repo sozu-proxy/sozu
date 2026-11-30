@@ -21,13 +21,15 @@ use prost::Message;
 use rusty_ulid::Ulid;
 use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
-    channel::{Channel, ChannelError, ChannelSnapshot, ChannelSnapshotError, PausedChannel},
+    channel::{
+        Channel, ChannelError, ChannelSnapshot, ChannelSnapshotError, PausedChannel, delimiter_size,
+    },
     proto::command::{
         Request, Response, ResponseContent, ResponseStatus, RunState, WorkerInfo, WorkerRequest,
         WorkerResponse,
     },
     ready::Ready,
-    scm_socket::{ScmSocket, ScmSocketError},
+    scm_socket::{Listeners, ScmSocket, ScmSocketError},
 };
 
 use crate::command::{
@@ -156,6 +158,9 @@ impl PausedClientSession {
             actor_user: self.actor_user,
             socket_path: self.socket_path,
             connect_ts: self.connect_ts,
+            deferred_responses: VecDeque::new(),
+            deferred_response_bytes: 0,
+            read_again: false,
         }
     }
 }
@@ -202,6 +207,13 @@ pub struct ClientSession {
     /// in the 30s before the incident"). Stored as `SystemTime` so it
     /// survives across the formatting boundary.
     pub connect_ts: SystemTime,
+    /// Responses behind the channel's back buffer, in delivery order. Adjacent
+    /// identical responses share one allocation and carry a repeat count.
+    /// Main upgrade waits until these responses have entered the back buffer.
+    deferred_responses: VecDeque<(Response, usize)>,
+    deferred_response_bytes: usize,
+    /// A successful read can leave work in userspace without a new mio edge.
+    read_again: bool,
 }
 
 /// The return type of the ready method
@@ -213,8 +225,7 @@ pub enum ClientResult {
     CloseSession,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UpgradeResponseQueue {
+enum ResponseWrite {
     Queued,
     Backpressured,
     Fatal,
@@ -243,11 +254,16 @@ impl ClientSession {
             actor_user,
             socket_path,
             connect_ts: SystemTime::now(),
+            deferred_responses: VecDeque::new(),
+            deferred_response_bytes: 0,
+            read_again: false,
         }
     }
 
     /// Capture this session without changing descriptor flags or performing I/O.
+    /// The Hub checks that all replies have reached the channel before capture.
     pub fn snapshot(&self) -> ClientSessionSnapshot {
+        debug_assert!(!self.has_deferred_responses());
         ClientSessionSnapshot {
             version: SESSION_SNAPSHOT_VERSION,
             channel_fd: self.channel.fd(),
@@ -264,32 +280,133 @@ impl ClientSession {
             connect_ts: self.connect_ts,
             requires_post_commit_tick: self.channel.front_buf.available_data() > 0
                 || self.channel.back_buf.available_data() > 0
-                || wants_to_tick(&self.channel),
+                || self.wants_to_tick(),
         }
     }
 
-    /// Queue the one terminal `UpgradeMain` response without losing it when
-    /// the inherited client back buffer is temporarily full. Only the new
-    /// main calls this, after COMMIT.
-    pub(crate) fn try_queue_upgrade_response(
+    /// Preserve the stop status even when the detailed message cannot fit.
+    /// Use the encoded size so the ceiling covers both protobuf and framing.
+    pub(super) fn queue_stop_response(
         &mut self,
-        response: &Response,
-    ) -> UpgradeResponseQueue {
-        match self.channel.write_message(response) {
-            Ok(()) => {
-                self.channel.interest.insert(Ready::WRITABLE);
-                UpgradeResponseQueue::Queued
-            }
-            Err(error) if is_transient_overflow(&error) => {
-                self.channel.interest.insert(Ready::WRITABLE);
-                UpgradeResponseQueue::Backpressured
-            }
-            Err(error) => {
-                error!("could not queue terminal main-upgrade response: {}", error);
-                self.channel.readiness = Ready::ERROR;
-                UpgradeResponseQueue::Fatal
+        status: ResponseStatus,
+        message: &str,
+        fallback: &str,
+        count: usize,
+    ) {
+        let mut response = Response {
+            status: status.into(),
+            message: message.to_owned(),
+            content: None,
+        };
+        let max = self.channel.max_buffer_size();
+        if response.encoded_len() + delimiter_size() > max {
+            response.message = fallback.to_owned();
+            if response.encoded_len() + delimiter_size() > max {
+                response.message.clear();
             }
         }
+        self.queue_response(response, count);
+    }
+
+    /// Append after all earlier responses. The back buffer is the fast path.
+    /// The overflow budget holds the equivalent of two full frames, charging
+    /// identical consecutive replies once so a shared stop can finish in order.
+    pub(super) fn queue_response(&mut self, response: Response, mut count: usize) -> bool {
+        debug_assert!(count > 0);
+        if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
+            return false;
+        }
+        if self.deferred_responses.is_empty() {
+            match self.write_responses(&response, &mut count) {
+                ResponseWrite::Queued => return true,
+                ResponseWrite::Fatal => return false,
+                ResponseWrite::Backpressured => {}
+            }
+        }
+
+        let frame_len = response.encoded_len() + delimiter_size();
+        let max = self.channel.max_buffer_size();
+        if frame_len > max {
+            error!(
+                "could not queue response for client {}: {}-byte frame exceeds {}-byte ceiling",
+                self.id, frame_len, max
+            );
+            self.channel.readiness = Ready::ERROR;
+            return false;
+        }
+        if let Some((last, pending)) = self.deferred_responses.back_mut()
+            && *last == response
+        {
+            let Some(total) = pending.checked_add(count) else {
+                error!("deferred response count exhausted for client {}", self.id);
+                self.channel.readiness = Ready::ERROR;
+                return false;
+            };
+            *pending = total;
+        } else if let Some(total) = self
+            .deferred_response_bytes
+            .checked_add(frame_len)
+            .filter(|&total| total <= max.saturating_mul(2))
+        {
+            self.deferred_responses.push_back((response, count));
+            self.deferred_response_bytes = total;
+        } else {
+            error!("deferred response buffer exhausted for client {}", self.id);
+            self.channel.readiness = Ready::ERROR;
+            return false;
+        }
+        debug_assert!(self.channel.back_buf.available_data() > 0);
+        debug_assert!(self.channel.interest.is_writable());
+        true
+    }
+
+    fn write_responses(&mut self, response: &Response, count: &mut usize) -> ResponseWrite {
+        while *count > 0 {
+            match self.channel.write_message(response) {
+                Ok(()) => {
+                    debug_assert!(self.channel.interest.is_writable());
+                    *count -= 1;
+                }
+                Err(error) if is_transient_overflow(&error) => {
+                    return ResponseWrite::Backpressured;
+                }
+                Err(error) => {
+                    error!("could not queue response for client {}: {}", self.id, error);
+                    self.channel.readiness = Ready::ERROR;
+                    return ResponseWrite::Fatal;
+                }
+            }
+        }
+        ResponseWrite::Queued
+    }
+
+    fn fill_deferred_responses(&mut self) {
+        while let Some((response, mut count)) = self.deferred_responses.pop_front() {
+            match self.write_responses(&response, &mut count) {
+                ResponseWrite::Queued => {
+                    self.deferred_response_bytes -= response.encoded_len() + delimiter_size();
+                }
+                ResponseWrite::Backpressured => {
+                    debug_assert!(self.channel.back_buf.available_data() > 0);
+                    self.deferred_responses.push_front((response, count));
+                    return;
+                }
+                ResponseWrite::Fatal => {
+                    self.deferred_responses.clear();
+                    self.deferred_response_bytes = 0;
+                    return;
+                }
+            }
+        }
+        debug_assert_eq!(self.deferred_response_bytes, 0);
+    }
+
+    pub(super) fn has_deferred_responses(&self) -> bool {
+        !self.deferred_responses.is_empty()
+    }
+
+    pub(super) fn has_unflushed_responses(&self) -> bool {
+        self.channel.back_buf.available_data() > 0 || self.has_deferred_responses()
     }
 
     /// Rebuild a client around the descriptor received by the new main.
@@ -371,23 +488,15 @@ impl ClientSession {
 
     /// queue a response for the client (the event loop does the send)
     fn send(&mut self, response: Response) {
-        if let Err(e) = self.channel.write_message(&response) {
-            error!("error writing on channel: {}", e);
-            self.channel.readiness = Ready::ERROR;
-            return;
-        }
-        self.channel.interest.insert(Ready::WRITABLE);
-        // POST-CONDITION: a successfully queued response arms WRITABLE so the
-        // event loop flushes it to the client; without this interest the
-        // response would sit unsent in the back buffer.
-        debug_assert!(
-            self.channel.interest.is_writable(),
-            "send must arm WRITABLE interest so the queued response gets flushed"
-        );
+        self.queue_response(response, 1);
     }
 
     pub fn update_readiness(&mut self, events: Ready) {
         self.channel.handle_events(events);
+    }
+
+    pub(super) fn wants_to_tick(&self) -> bool {
+        self.read_again || wants_to_tick(&self.channel)
     }
 
     /// drive the channel read and write
@@ -398,15 +507,25 @@ impl ClientSession {
 
         let status = self.channel.writable();
         trace!("client writable: {:?}", status);
-        let mut requests = extract_messages(&mut self.channel);
-        match requests.pop() {
-            Some(request) => {
-                if !requests.is_empty() {
-                    error!("more than one request at a time");
-                }
-                ClientResult::NewRequest(request)
-            }
-            None => ClientResult::NothingToDo,
+        if status.is_ok_and(|written| written > 0) {
+            self.fill_deferred_responses();
+        }
+        if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
+            return ClientResult::CloseSession;
+        }
+        // Dispatch one request per tick. Leave additional frames in the
+        // bounded channel buffer, including across main upgrade.
+        let request = extract_next_message(&mut self.channel);
+        self.read_again = request.is_some()
+            && (self.channel.front_buf.available_data() > 0
+                || self.channel.readiness.is_readable());
+        if let Some(request) = request {
+            // A read at the capacity ceiling clears this interest. Decoding a
+            // frame permits another read using the same kernel readiness edge.
+            self.channel.interest.insert(Ready::READABLE);
+            ClientResult::NewRequest(request)
+        } else {
+            ClientResult::NothingToDo
         }
     }
 }
@@ -623,15 +742,21 @@ pub struct WorkerSession {
     pending: VecDeque<WorkerRequest>,
     pub pid: pid_t,
     pub run_state: RunState,
-    /// Whether this very session got a delivered `SIGKILL` or an `ESRCH`, so
-    /// that its process is proven unable to act. `Stopped` alone proves
-    /// nothing: a kill that failed also leaves the session `Stopped`. Never
-    /// carried across a main upgrade, so a restored session is unproven.
+    /// Exit was observed through the child's wait status or its pidfd.
     pub(crate) process_stop_proven: bool,
-    /// meant to send listeners to the worker upon start
-    pub scm_socket: ScmSocket,
-    /// A prior upgrade can still leave data on this endpoint. The supervisor
-    /// must reconcile it before another handoff or a main upgrade.
+    /// A local SIGKILL succeeded and its asynchronous exit is still pending.
+    /// This belongs to the supervisor that owns the child's wait status.
+    pub(super) kill_requested: bool,
+    /// The child's terminal wait status identified SIGKILL.
+    pub(super) exit_was_killed: bool,
+    /// Linux pidfd for this exact process, opened while it was a waitable
+    /// child and carried across main upgrades. Independent of the saved PID.
+    pub(crate) exit_handle: Option<OwnedFd>,
+    /// The supervisor owns this endpoint. Failed forwarding setup can close
+    /// it while the session still owns a child that must be reaped.
+    pub(crate) scm_socket: Option<ScmSocket>,
+    /// A prior upgrade can leave data on this endpoint or owe this source a
+    /// resume. Reconcile it before another handoff or a main upgrade.
     pub(crate) listener_handoff_recovery: Option<ListenerHandoffRecovery>,
     pub token: Token,
 }
@@ -642,6 +767,8 @@ pub(crate) enum ListenerHandoffRecovery {
     Discard,
     /// A late legacy return may hold the only copies of the listening sockets.
     ReceiveLegacy(Option<super::upgrade::ListenerManifest>),
+    /// The source still owes a resume acknowledgement for this transfer.
+    Resume(String),
 }
 
 /// Serializable state needed to continue one worker session after main upgrade.
@@ -654,6 +781,10 @@ pub struct WorkerSessionSnapshot {
     pending: VecDeque<WorkerRequest>,
     pid: pid_t,
     run_state: RunState,
+    #[serde(default)]
+    process_stop_proven: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_exit_handle: bool,
     scm_fd: RawFd,
     token: usize,
     requires_post_commit_tick: bool,
@@ -670,6 +801,18 @@ impl WorkerSessionSnapshot {
         self.scm_fd
     }
 
+    pub(crate) fn has_exit_handle(&self) -> bool {
+        self.has_exit_handle
+    }
+
+    pub(crate) fn needs_exit_handle(&self) -> bool {
+        !(self.run_state == RunState::Stopped && self.process_stop_proven)
+    }
+
+    pub(crate) fn token(&self) -> Token {
+        Token(self.token)
+    }
+
     pub fn buffered_bytes(&self) -> usize {
         self.channel.buffered_bytes()
     }
@@ -681,8 +824,8 @@ impl WorkerSessionSnapshot {
 
 /// Restored worker state that owns received descriptors but cannot perform I/O.
 ///
-/// Dropping this wrapper before COMMIT closes both the mio channel and the
-/// received SCM descriptor. Only `resume` turns the latter into a `ScmSocket`.
+/// Dropping the paused worker before COMMIT closes its channel, SCM socket
+/// and exit handle. Only activation turns the SCM descriptor into a socket.
 enum PausedWorkerChannel {
     Snapshot(PausedChannel<WorkerRequest, WorkerResponse>),
     Legacy(Channel<WorkerRequest, WorkerResponse>),
@@ -723,6 +866,8 @@ pub struct PausedWorkerSession {
     pending: VecDeque<WorkerRequest>,
     pid: pid_t,
     run_state: RunState,
+    process_stop_proven: bool,
+    pub(crate) exit_handle: Option<OwnedFd>,
     scm_fd: OwnedFd,
     token: Token,
     requires_post_commit_tick: bool,
@@ -777,8 +922,11 @@ impl PausedWorkerSession {
             pending: self.pending,
             pid: self.pid,
             run_state: self.run_state,
-            process_stop_proven: false,
-            scm_socket,
+            process_stop_proven: self.process_stop_proven,
+            kill_requested: false,
+            exit_was_killed: false,
+            exit_handle: self.exit_handle,
+            scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
             token: self.token,
         })
@@ -809,30 +957,51 @@ fn is_transient_overflow(error: &ChannelError) -> bool {
 }
 
 impl WorkerSession {
+    pub(crate) fn scm_fd(&self) -> Option<RawFd> {
+        self.scm_socket.as_ref().map(ScmSocket::raw_fd)
+    }
+
+    fn listener_scm_socket(&mut self) -> Result<&mut ScmSocket, ScmSocketError> {
+        self.scm_socket
+            .as_mut()
+            .ok_or_else(|| ScmSocketError::ReceiveIo(io::ErrorKind::NotConnected.into()))
+    }
+
+    pub(crate) fn receive_listener_batch(&mut self) -> Result<Listeners, ScmSocketError> {
+        let socket = self.listener_scm_socket()?;
+        socket.set_blocking(false)?;
+        socket.receive_listener_batch()
+    }
+
     /// Drain only after a command reply orders all outstanding SCM sends.
     pub(crate) fn discard_listener_transfer(&mut self) -> Result<bool, ScmSocketError> {
         self.listener_handoff_recovery = Some(ListenerHandoffRecovery::Discard);
-        let discarded = self.scm_socket.discard_pending_listener_transfer()?;
+        let discarded = self
+            .listener_scm_socket()?
+            .discard_pending_listener_transfer()?;
         self.listener_handoff_recovery = None;
         Ok(discarded)
     }
 
-    /// Close both descriptors when a terminal session has no remaining task or
-    /// response correlation. `ScmSocket` deliberately borrows its raw
-    /// descriptor, so dropping the session alone closes only the command
-    /// channel.
-    pub(crate) fn close_descriptors(self) -> io::Result<()> {
-        let scm_fd = self.scm_socket.raw_fd();
-        drop(self);
-        // SAFETY: the Hub owns this descriptor and removes the sole
-        // WorkerSession that names it before this call. A worker this main
-        // forked got it from `fork_main_into_worker`, which released it with
-        // `into_raw_fd`; a restored one owns it after COMMIT.
-        if unsafe { libc::close(scm_fd) } == 0 {
+    /// Retire the SCM endpoint without consuming the child's session.
+    pub(crate) fn close_scm_socket(&mut self) -> io::Result<()> {
+        let Some(socket) = self.scm_socket.take() else {
+            return Ok(());
+        };
+        // SAFETY: the session is the sole owner of this descriptor. Taking
+        // the socket removes its raw fd before close can release the number.
+        // Never retry close, since that number may already have been reused.
+        if unsafe { libc::close(socket.raw_fd()) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Drop the command channel and close any SCM endpoint still owned by
+    /// this terminal session.
+    pub(crate) fn close_descriptors(mut self) -> io::Result<()> {
+        self.close_scm_socket()
     }
 
     pub fn new(
@@ -852,7 +1021,10 @@ impl WorkerSession {
             // when the correlated initial `Status` is answered `Ok`.
             run_state: RunState::NotAnswering,
             process_stop_proven: false,
-            scm_socket,
+            kill_requested: false,
+            exit_was_killed: false,
+            exit_handle: None,
+            scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
             token,
         }
@@ -868,7 +1040,11 @@ impl WorkerSession {
             pending: self.pending.iter().cloned().collect(),
             pid: self.pid,
             run_state: self.run_state,
-            scm_fd: self.scm_socket.raw_fd(),
+            process_stop_proven: self.exit_is_confirmed(),
+            has_exit_handle: self.exit_handle.is_some() && !self.exit_is_confirmed(),
+            scm_fd: self
+                .scm_fd()
+                .expect("only sessions with an SCM descriptor are snapshotted"),
             token: self.token.0,
             requires_post_commit_tick: self.channel.front_buf.available_data() > 0
                 || self.channel.back_buf.available_data() > 0
@@ -907,6 +1083,7 @@ impl WorkerSession {
                 error: io::Error::last_os_error().to_string(),
             });
         }
+        let process_stop_proven = !snapshot.needs_exit_handle();
         let channel = Channel::restore_paused(
             sock,
             snapshot.channel,
@@ -920,6 +1097,8 @@ impl WorkerSession {
             pending: snapshot.pending,
             pid: snapshot.pid,
             run_state: snapshot.run_state,
+            process_stop_proven,
+            exit_handle: None,
             scm_fd: received_scm_fd,
             token: Token(snapshot.token),
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
@@ -982,6 +1161,8 @@ impl WorkerSession {
             pending: VecDeque::new(),
             pid: worker.pid,
             run_state: worker.run_state,
+            process_stop_proven: false,
+            exit_handle: None,
             scm_fd: received_scm_fd,
             token,
             requires_post_commit_tick: true,
@@ -993,13 +1174,14 @@ impl WorkerSession {
     ///
     /// sozu#1313, two halves:
     ///
-    /// - a HARD channel error used to be logged and forgotten while the caller
-    ///   still counted the worker in `expected_responses`, so a request that
+    /// - a request that cannot be queued used to be logged and forgotten while
+    ///   the caller still counted the worker in `expected_responses`, so a request that
     ///   never left the master left its task waiting for an answer that could
     ///   not come — with `Timeout::None` (the bulk replay paths), forever. It
     ///   is returned now, so
     ///   [`crate::command::server::Server::scatter_on`] can account the
-    ///   (entry, worker) pair as a `Failure`.
+    ///   (entry, worker) pair as a `Failure`. An oversized frame is refused
+    ///   before any socket write, so the channel and other routes stay usable.
     /// - a back buffer at `max_buffer_size` is NOT an error: the request is
     ///   parked in `Self::pending` and returns `Ok`, because it IS accepted
     ///   for delivery. Raising the ceiling would only move the cliff (it exists
@@ -1009,21 +1191,34 @@ impl WorkerSession {
     ///   deadline this fix arms could not even be observed.
     pub fn send(&mut self, request: &WorkerRequest) -> Result<(), ChannelError> {
         trace!("Sending to worker: {:?}", request);
-        // Ordering: once one request is parked, every later one is parked too,
-        // so the worker applies the replay in the order the master scattered it.
-        if !self.pending.is_empty() {
-            self.pending.push_back(request.clone());
-            self.channel.interest.insert(Ready::WRITABLE);
-            return Ok(());
-        }
-        match self.channel.write_message(request) {
+        // Once a request is parked, later frame-sized requests join the FIFO
+        // so the worker applies the replay in scatter order.
+        let queued = if self.pending.is_empty() {
+            self.channel.write_message(request)
+        } else {
+            let message_len = request.encoded_len() + delimiter_size();
+            let max = self.channel.max_buffer_size();
+            if message_len > max {
+                Err(ChannelError::MessageTooLarge {
+                    message_len,
+                    capacity: self.channel.back_buf.capacity(),
+                    max,
+                })
+            } else {
+                self.pending.push_back(request.clone());
+                Ok(())
+            }
+        };
+        match queued {
             Ok(()) => {}
             Err(e) if is_transient_overflow(&e) => {
                 self.pending.push_back(request.clone());
             }
             Err(e) => {
                 error!("Could not send request to worker {}: {}", self.id, e);
-                self.channel.readiness = Ready::ERROR;
+                if !matches!(e, ChannelError::MessageTooLarge { .. }) {
+                    self.channel.readiness = Ready::ERROR;
+                }
                 return Err(e);
             }
         }
@@ -1044,10 +1239,10 @@ impl WorkerSession {
     ///
     /// Stops at the first request that no longer fits (the buffer is full
     /// again) and keeps WRITABLE armed, so the next writability event resumes
-    /// exactly where this one stopped. A hard channel error marks the session
-    /// for closing; the requests still parked here are in `Server::in_flight`
-    /// and are answered by `CommandHub::fail_in_flight_requests_of_worker`.
-    fn flush_pending(&mut self) {
+    /// exactly where this one stopped. An oversized request restored from an
+    /// older supervisor fails its own route. A channel error closes the session
+    /// and fails all remaining routes through `CommandHub::fail_in_flight_requests_of_worker`.
+    fn flush_pending(&mut self, failures: &mut Vec<WorkerResponse>) {
         while let Some(request) = self.pending.pop_front() {
             match self.channel.write_message(&request) {
                 Ok(()) => {}
@@ -1060,6 +1255,13 @@ impl WorkerSession {
                         "Could not send a parked request to worker {}: {}",
                         self.id, e
                     );
+                    if matches!(e, ChannelError::MessageTooLarge { .. }) {
+                        failures.push(WorkerResponse::error(
+                            request.id,
+                            format!("could not queue the request on worker {}", self.id),
+                        ));
+                        continue;
+                    }
                     self.pending.push_front(request);
                     self.channel.readiness = Ready::ERROR;
                     break;
@@ -1087,8 +1289,10 @@ impl WorkerSession {
     pub fn ready(&mut self) -> WorkerResult {
         let status = self.channel.writable();
         trace!("Worker writable: {:?}", status);
-        self.flush_pending();
-        let responses = extract_messages(&mut self.channel);
+        let mut failures = Vec::new();
+        self.flush_pending(&mut failures);
+        let mut responses = extract_messages(&mut self.channel);
+        responses.append(&mut failures);
         if !responses.is_empty() {
             return WorkerResult::NewResponses(responses);
         }
@@ -1118,6 +1322,15 @@ impl WorkerSession {
     pub fn is_active(&self) -> bool {
         self.run_state != RunState::Stopping && self.run_state != RunState::Stopped
     }
+
+    pub(super) fn stop_is_unconfirmed(&self) -> bool {
+        self.run_state == RunState::Stopped && !self.process_stop_proven
+    }
+
+    pub(super) fn exit_is_confirmed(&self) -> bool {
+        debug_assert!(!self.process_stop_proven || !self.kill_requested);
+        self.run_state == RunState::Stopped && self.process_stop_proven
+    }
 }
 
 /// read and parse messages (Requests or Responses) from the channel
@@ -1126,15 +1339,20 @@ where
     Tx: Debug + Default + Message,
     Rx: Debug + Default + Message,
 {
-    let mut messages = Vec::new();
+    std::iter::from_fn(|| extract_next_message(channel)).collect()
+}
+
+fn extract_next_message<Tx, Rx>(channel: &mut Channel<Tx, Rx>) -> Option<Rx>
+where
+    Tx: Debug + Default + Message,
+    Rx: Debug + Default + Message,
+{
     // Spin guard for the compaction retry below. A compaction frees space
     // without consuming anything, so "it freed space" cannot be trusted as
     // progress on its own — a parser that consumes nothing conserves bytes
-    // trivially (sozu-proxy/sozu#1436). At most ONE compaction retry is
-    // granted between two delivered messages; it is reset on every `Ok`, so
-    // the loop can only keep going by either delivering a message or growing
-    // capacity, and capacity is capped at `max_buffer_size`. Both bounds are
-    // finite and independent of anything the peer chooses.
+    // trivially (sozu-proxy/sozu#1436). A retry requires consumed bytes,
+    // capacity growth within the channel ceiling, or a single compaction
+    // since bytes were last consumed. A successful decode ends the loop.
     let mut retried_after_compaction = false;
     loop {
         let status = channel.readable();
@@ -1144,10 +1362,7 @@ where
         let old_pending = channel.front_buf.available_data();
         let message = channel.read_message();
         match message {
-            Ok(message) => {
-                messages.push(message);
-                retried_after_compaction = false;
-            }
+            Ok(message) => return Some(message),
             Err(_) => {
                 let new_capacity = channel.front_buf.capacity();
                 let new_space = channel.front_buf.available_space();
@@ -1220,7 +1435,7 @@ where
                     retried_after_compaction = true;
                     continue;
                 }
-                return messages;
+                return None;
             }
         }
     }
@@ -1245,7 +1460,7 @@ mod tests {
 
     use mio::{Poll, Token};
     use sozu_command_lib::{
-        channel::Channel,
+        channel::{Channel, ChannelError},
         proto::command::{
             Request, Response, ResponseStatus, RunState, SoftStop, WorkerRequest, WorkerResponse,
             request::RequestType,
@@ -1256,8 +1471,8 @@ mod tests {
 
     use super::{
         ClientResult, ClientSession, LegacySerializedWorkerSession, SessionSnapshotError,
-        UpgradeResponseQueue, WorkerSession, extract_messages, sanitize_for_audit,
-        sanitize_for_audit_kv, wants_to_tick,
+        WorkerResult, WorkerSession, extract_messages, sanitize_for_audit, sanitize_for_audit_kv,
+        wants_to_tick,
     };
     use crate::command::server::PeerCred;
 
@@ -1556,10 +1771,9 @@ mod tests {
     /// buffered -- lands on the compaction path with 8 bytes still in the
     /// socket.
     ///
-    /// Both frames arrive in one tick, so `ready`'s `requests.pop()` returns the
-    /// second and logs "more than one request at a time" over the first. That
-    /// pipelining loss is pre-existing `ready` behaviour, unrelated to this fix;
-    /// what this test pins is that the second frame is delivered at all.
+    /// The first tick delivers the empty request and schedules the second
+    /// tick without a new socket event. The second still has to compact and
+    /// refill in the same tick to deliver the rest of the frame.
     #[test]
     fn client_session_completes_a_compacted_frame_without_another_peer_write() {
         let capacity = 64u64;
@@ -1625,6 +1839,14 @@ mod tests {
 
         client.update_readiness(Ready::READABLE);
 
+        assert!(
+            matches!(client.ready(), ClientResult::NewRequest(request) if request == Request::default()),
+            "the first frame must arrive before the compacted frame"
+        );
+        assert!(
+            client.wants_to_tick(),
+            "the next read needs a synthetic tick"
+        );
         match client.ready() {
             ClientResult::NewRequest(request) => assert_eq!(
                 request, expected,
@@ -1645,12 +1867,9 @@ mod tests {
             "the whole 72-byte write must have been drained"
         );
 
-        // And this is why the drain loop, not `wants_to_tick`, had to be the
-        // fix: nothing re-schedules a session that is merely readable.
         assert!(
-            !wants_to_tick(&client.channel),
-            "no queued response, no hup, no error: had the drain stopped early \
-             the session would never have been ticked again"
+            matches!(client.ready(), ClientResult::NothingToDo) && !client.wants_to_tick(),
+            "the drain must stop once the channel has no more requests"
         );
     }
 
@@ -1677,22 +1896,12 @@ mod tests {
             message: "upgrade-complete".repeat(24),
             content: None,
         };
-        client
-            .channel
-            .write_message(&existing)
-            .expect("existing response should fit by itself");
+        assert!(client.queue_response(existing.to_owned(), 1));
+        assert!(client.queue_response(terminal.to_owned(), 1));
+        assert!(client.has_deferred_responses());
 
-        assert_eq!(
-            client.try_queue_upgrade_response(&terminal),
-            UpgradeResponseQueue::Backpressured,
-            "terminal response must remain pending instead of poisoning the client channel"
-        );
-
-        client.channel.handle_events(Ready::WRITABLE);
-        client
-            .channel
-            .run()
-            .expect("existing response should flush");
+        client.update_readiness(Ready::WRITABLE);
+        assert!(matches!(client.ready(), ClientResult::NothingToDo));
         peer.handle_events(Ready::READABLE);
         peer.run().expect("existing response should buffer");
         assert_eq!(
@@ -1701,15 +1910,9 @@ mod tests {
             existing
         );
 
-        assert_eq!(
-            client.try_queue_upgrade_response(&terminal),
-            UpgradeResponseQueue::Queued
-        );
-        client.channel.handle_events(Ready::WRITABLE);
-        client
-            .channel
-            .run()
-            .expect("terminal response should flush");
+        assert!(!client.has_deferred_responses());
+        assert!(client.wants_to_tick());
+        assert!(matches!(client.ready(), ClientResult::NothingToDo));
         peer.handle_events(Ready::READABLE);
         peer.run().expect("terminal response should buffer");
         assert_eq!(
@@ -1837,6 +2040,48 @@ mod tests {
             id: id.to_owned(),
             content: Request::default(),
         }
+    }
+
+    #[test]
+    fn oversized_worker_order_leaves_other_parked_orders_intact() {
+        let (channel, mut peer) = Channel::generate_nonblocking(64, 512).unwrap();
+        let (scm, _scm_peer) = StdUnixStream::pair().unwrap();
+        let mut worker = WorkerSession::new(
+            channel,
+            17,
+            0,
+            Token(91),
+            ScmSocket::new(scm.as_raw_fd()).unwrap(),
+        );
+        worker.pending.push_back(worker_request("first"));
+        let oversized = worker_request(&"x".repeat(worker.channel.max_buffer_size()));
+        assert!(matches!(
+            worker.send(&oversized),
+            Err(ChannelError::MessageTooLarge { .. })
+        ));
+        assert_eq!(worker.pending.len(), 1);
+
+        // A snapshot produced before admission checked the parked FIFO can
+        // contain this order. Exercise the same queue the restore hands back.
+        worker.pending.push_back(oversized.clone());
+        worker.send(&worker_request("second")).unwrap();
+        worker.update_readiness(Ready::WRITABLE);
+        let WorkerResult::NewResponses(failures) = worker.ready() else {
+            panic!("the restored order must fail its own response route");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].id, oversized.id);
+        assert_eq!(failures[0].status(), ResponseStatus::Failure);
+        assert!(matches!(worker.ready(), WorkerResult::NothingToDo));
+        peer.handle_events(Ready::READABLE);
+        let orders = extract_messages(&mut peer);
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| order.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
     }
 
     fn fd_is_nonblocking(fd: std::os::fd::RawFd) -> bool {
@@ -2089,7 +2334,7 @@ mod tests {
         assert_eq!(restored.pid, 4242);
         assert_eq!(restored.run_state, RunState::Stopping);
         assert_eq!(restored.token, Token(91));
-        assert_eq!(restored.scm_socket.raw_fd(), received_scm_fd);
+        assert_eq!(restored.scm_fd(), Some(received_scm_fd));
         assert_eq!(restored.channel.front_buf.data(), expected_front);
         assert_eq!(restored.channel.back_buf.data(), expected_back);
         assert_eq!(

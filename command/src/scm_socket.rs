@@ -8,6 +8,7 @@
 //! `TcpListener::from_raw_fd` so the FD is closed by drop.
 
 use std::{
+    collections::VecDeque,
     io::IoSlice,
     mem::{self, MaybeUninit},
     os::unix::{
@@ -54,6 +55,8 @@ struct AlignedControlBuffer {
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScmSocketError {
+    #[error("listener ingress is paused for a reversible handoff")]
+    ListenerIngressPaused,
     #[error("could not set the blocking status of the unix stream to {blocking}: {error}")]
     SetBlocking {
         blocking: bool,
@@ -109,6 +112,74 @@ pub enum ScmSocketError {
 struct ListenerBatch {
     message: Vec<u8>,
     file_descriptors: Vec<RawFd>,
+}
+
+/// Cursor for an outgoing listener table and its terminal frame. The caller
+/// must keep the source descriptors open until the cursor finishes or is dropped.
+pub struct ListenerBatchSend {
+    frames: VecDeque<ListenerBatch>,
+    offset: usize,
+}
+
+pub enum ListenerBatchProgress {
+    /// At least one send remains and the caller can retry without waiting.
+    Pending,
+    /// Wait for another writable notification before retrying.
+    Blocked,
+    Complete,
+}
+
+impl ListenerBatchSend {
+    pub fn new(listeners: &Listeners) -> Result<Self, ScmSocketError> {
+        let frames = listeners
+            .clone()
+            .into_batches()?
+            .iter()
+            .chain(std::iter::once(&Listeners::default()))
+            .map(build_listener_batch)
+            .collect::<Result<_, _>>()?;
+        Ok(Self { frames, offset: 0 })
+    }
+
+    /// Attempt one nonblocking send. On failure the caller must discard the
+    /// stream because the receiver may already hold a partial listener table.
+    pub fn advance(&mut self, socket: &ScmSocket) -> Result<ListenerBatchProgress, ScmSocketError> {
+        let Some(frame) = self.frames.front() else {
+            return Ok(ListenerBatchProgress::Complete);
+        };
+        debug_assert!(self.offset < frame.message.len());
+        let flags =
+            socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL);
+        // SCM_RIGHTS travels with the first bytes of a stream write.
+        // A short write must never send its descriptors a second time.
+        let fds = if self.offset == 0 {
+            frame.file_descriptors.as_slice()
+        } else {
+            &[]
+        };
+        match socket.try_send_msg_and_fds(&frame.message[self.offset..], fds, flags) {
+            Ok(0) => Err(ScmSocketError::SendIncomplete {
+                sent: self.offset,
+                expected: frame.message.len(),
+            }),
+            Ok(sent) => {
+                self.offset += sent;
+                debug_assert!(self.offset <= frame.message.len());
+                if self.offset == frame.message.len() {
+                    self.frames.pop_front();
+                    self.offset = 0;
+                }
+                Ok(if self.frames.is_empty() {
+                    ListenerBatchProgress::Complete
+                } else {
+                    ListenerBatchProgress::Pending
+                })
+            }
+            Err(Errno::EINTR) => Ok(ListenerBatchProgress::Pending),
+            Err(Errno::EAGAIN) => Ok(ListenerBatchProgress::Blocked),
+            Err(error) => Err(ScmSocketError::Send(error.to_string())),
+        }
+    }
 }
 
 fn build_listener_batch(listeners: &Listeners) -> Result<ListenerBatch, ScmSocketError> {
@@ -240,51 +311,17 @@ impl ScmSocket {
         listeners: &Listeners,
         deadline: Instant,
     ) -> Result<(), ScmSocketError> {
-        let batches = listeners.clone().into_batches()?;
-        for batch in batches
-            .into_iter()
-            .chain(std::iter::once(Listeners::default()))
-        {
-            let batch = build_listener_batch(&batch)?;
-            self.send_listener_batch_until(&batch, deadline)?;
-        }
-        Ok(())
-    }
-
-    fn send_listener_batch_until(
-        &self,
-        batch: &ListenerBatch,
-        deadline: Instant,
-    ) -> Result<(), ScmSocketError> {
-        let flags =
-            socket::MsgFlags::MSG_DONTWAIT | socket::MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL);
-        let mut offset = 0;
-        while offset < batch.message.len() {
+        let mut sender = ListenerBatchSend::new(listeners)?;
+        loop {
             if Instant::now() >= deadline {
                 return Err(ScmSocketError::SendTimeout);
             }
-
-            // An SCM_RIGHTS message is delivered with the first bytes. A
-            // short write leaves only the remaining payload bytes to send.
-            let fds = if offset == 0 {
-                batch.file_descriptors.as_slice()
-            } else {
-                &[]
-            };
-            match self.try_send_msg_and_fds(&batch.message[offset..], fds, flags) {
-                Ok(0) => {
-                    return Err(ScmSocketError::SendIncomplete {
-                        sent: offset,
-                        expected: batch.message.len(),
-                    });
-                }
-                Ok(sent) => offset += sent,
-                Err(Errno::EINTR) => continue,
-                Err(Errno::EAGAIN) => self.wait_for_listener_write(deadline)?,
-                Err(error) => return Err(ScmSocketError::Send(error.to_string())),
+            match sender.advance(self)? {
+                ListenerBatchProgress::Complete => return Ok(()),
+                ListenerBatchProgress::Pending => {}
+                ListenerBatchProgress::Blocked => self.wait_for_listener_write(deadline)?,
             }
         }
-        Ok(())
     }
 
     fn wait_for_listener_write(&self, deadline: Instant) -> Result<(), ScmSocketError> {
@@ -664,7 +701,9 @@ impl ScmSocket {
         Ok(())
     }
 
-    fn try_send_msg_and_fds(
+    /// Send some bytes and attach descriptors to the first byte sent.
+    /// On a short write, the caller must send the remaining bytes without FDs.
+    pub fn try_send_msg_and_fds(
         &self,
         message: &[u8],
         fds: &[RawFd],
@@ -681,8 +720,9 @@ impl ScmSocket {
         }
     }
 
-    /// Parse the message and receives file descriptors separately via the ControlMessage
-    fn receive_msg_and_fds(
+    /// Read some bytes and take ownership of their close-on-exec descriptors.
+    /// If ancillary data is truncated, close every descriptor received.
+    pub fn receive_msg_and_fds(
         &self,
         message: &mut [u8],
     ) -> Result<(usize, Vec<OwnedFd>), ScmSocketError> {

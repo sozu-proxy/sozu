@@ -1671,6 +1671,10 @@ pub struct Server {
     /// descriptors: until commit, every original listener stays registered
     /// in its proxy and continues serving.
     listener_handoff: Option<ListenerHandoffTransfer>,
+    /// A committed source or bootstrapping replacement retains its sockets
+    /// and poll registrations, but does not read listener ingress.
+    paused_listener_transfer: Option<String>,
+    rearm_udp_ingress: bool,
     scm_listeners: Option<Listeners>,
     scm: ScmSocket,
     sessions: Rc<RefCell<SessionManager>>,
@@ -1697,6 +1701,7 @@ pub struct Server {
 
 struct ListenerHandoffTransfer {
     transfer_id: String,
+    reversible: bool,
     /// Canonically ordered `(ListenerKey, RawFd)` tables. Including the raw
     /// descriptor detects a same-key socket replacement; invalidating the
     /// transfer on every listener order closes the descriptor-reuse ABA gap.
@@ -1943,6 +1948,8 @@ impl Server {
             poll_timeout: Some(Duration::from_millis(1000)), // TODO: make it configurable?
             poll,
             listener_handoff: None,
+            paused_listener_transfer: server_config.paused_listener_transfer.to_owned(),
+            rearm_udp_ingress: false,
             scm_listeners: None,
             scm,
             sessions,
@@ -1961,9 +1968,11 @@ impl Server {
         // Take the retiring worker's listening sockets BEFORE applying the
         // initial state, because that state is what adopts them.
         //
-        // `fork_main_into_worker` (`bin/src/worker.rs`) sends the descriptors
-        // over the SCM socket right after the fork — before the main process
-        // sends the initial `Status` request — and
+        // The supervisor delivers the descriptors over SCM before it sends
+        // the initial `Status` request. `fork_main_into_worker`
+        // (`bin/src/worker.rs`) sends the single frame. For batched upgrades,
+        // `CommandHub::advance_listener_forwards` (`bin/src/command/server.rs`)
+        // sends the frames and terminator while the command FIFO is parked.
         // `ConfigState::produce_initial_state` carries one `ActivateListener`
         // per active listener. Receiving them afterwards left `scm_listeners`
         // empty for the whole initial state, so every `ActivateListener` took
@@ -1973,11 +1982,9 @@ impl Server {
         // `activate()` — discarding the accept backlog (TCP/HTTP/HTTPS) and
         // the receive buffer (UDP) the hand-off exists to preserve (sozu#1342).
         //
-        // Blocking here is the same blocking read as before, only earlier: the
-        // sole production caller of `fork_main_into_worker`,
-        // `CommandServer::launch_new_worker`, always passes `Some(listeners)`,
-        // so a fresh start receives an empty manifest immediately and every
-        // listener binds its own socket exactly as it always did.
+        // This read blocks the starting worker only. A cold worker receives
+        // one empty manifest and binds each configured listener during
+        // activation.
         info!("will try to receive listeners");
         server
             .scm
@@ -4866,16 +4873,15 @@ impl Server {
         request_id: &str,
         handoff: &ListenerHandoff,
     ) -> WorkerResponse {
-        let result = match (handoff.prepare, handoff.batch) {
-            (Some(true), None) => self.prepare_listener_handoff(&handoff.transfer_id),
-            (None, Some(batch)) => {
-                self.send_listener_handoff_batch(&handoff.transfer_id, batch as usize)
+        let transfer_id = &handoff.transfer_id;
+        let result = match (handoff.prepare, handoff.batch, handoff.resume()) {
+            (Some(legacy), None, false) => self.prepare_listener_handoff(transfer_id, !legacy),
+            (Some(false), None, true) => self.resume_listener_ingress(transfer_id),
+            (None, Some(batch), false) => {
+                self.send_listener_handoff_batch(transfer_id, batch as usize)
             }
-            (None, None) => self.commit_listener_handoff(&handoff.transfer_id),
-            _ => Err(
-                "listener handoff must carry exactly one operation: prepare=true, a batch, or commit"
-                    .to_owned(),
-            ),
+            (None, None, false) => self.commit_listener_handoff(transfer_id),
+            _ => Err("invalid listener handoff operation".to_owned()),
         };
 
         match result {
@@ -4884,7 +4890,16 @@ impl Server {
         }
     }
 
-    fn prepare_listener_handoff(&mut self, transfer_id: &str) -> Result<(), String> {
+    fn prepare_listener_handoff(
+        &mut self,
+        transfer_id: &str,
+        reversible: bool,
+    ) -> Result<(), String> {
+        if self.paused_listener_transfer.is_some() || self.shutting_down.is_some() {
+            return Err(
+                "cannot prepare a handoff while listener ingress is paused or stopping".to_owned(),
+            );
+        }
         let listeners = self.active_listener_fds();
         let snapshot = Self::canonical_listener_fds(listeners.clone());
         let batches = listeners
@@ -4893,6 +4908,7 @@ impl Server {
 
         self.listener_handoff = Some(ListenerHandoffTransfer {
             transfer_id: transfer_id.to_owned(),
+            reversible,
             snapshot,
             batches,
             next_batch: 0,
@@ -5000,10 +5016,39 @@ impl Server {
             return Err("active listeners changed after listener handoff prepare".to_owned());
         }
 
-        // Every validation above is read-only. Only a fully correlated,
-        // complete and still-current transfer reaches the detach point.
-        self.detach_listener_sockets(&expected);
+        // The single-threaded event loop pauses all listener ingress before
+        // it can acknowledge commit. Socket identity, queues and UDP flows
+        // stay in place until rollback or SoftStop.
+        if transfer.reversible {
+            self.paused_listener_transfer = Some(transfer_id.to_owned());
+        } else {
+            self.detach_listener_sockets(&expected);
+        }
         self.listener_handoff = None;
+        Ok(())
+    }
+
+    fn resume_listener_ingress(&mut self, transfer_id: &str) -> Result<(), String> {
+        if self.shutting_down.is_some() {
+            return Err("cannot resume ingress on a stopping worker".to_owned());
+        }
+        if self
+            .paused_listener_transfer
+            .as_deref()
+            .is_some_and(|id| id != transfer_id)
+            || self
+                .listener_handoff
+                .as_ref()
+                .is_some_and(|transfer| transfer.transfer_id != transfer_id)
+        {
+            return Err("listener handoff transfer id mismatch".to_owned());
+        }
+        // Also handles rollback when commit was rejected or never delivered,
+        // and retry after the acknowledgement of a successful resume was lost.
+        self.listener_handoff = None;
+        if self.paused_listener_transfer.take().is_some() {
+            self.rearm_udp_ingress = true;
+        }
         Ok(())
     }
 
@@ -5073,6 +5118,9 @@ impl Server {
 
     /// Send all socket addresses and file descriptors of all proxies, via the scm socket
     pub fn return_listen_sockets(&mut self) -> Result<(), ScmSocketError> {
+        if self.paused_listener_transfer.is_some() {
+            return Err(ScmSocketError::ListenerIngressPaused);
+        }
         self.cancel_listener_handoff("legacy ReturnListenSockets order");
         // SCM_RIGHTS duplicates the descriptors. Keep the originals registered
         // until the transfer succeeds so a refusal leaves this worker serving.
@@ -5108,6 +5156,9 @@ impl Server {
     }
 
     pub fn accept(&mut self, token: ListenToken, protocol: Protocol) {
+        if self.paused_listener_transfer.is_some() {
+            return;
+        }
         // Per-protocol counter key. Keeping the namespace static (3 keys +
         // aggregate) is a deliberate cardinality cap: per-listener-address
         // labelling would require runtime `Box::leak` because `incr!` takes
@@ -5410,7 +5461,7 @@ impl Server {
         self.ready(token, events);
     }
 
-    pub fn ready(&mut self, token: Token, events: Ready) {
+    pub fn ready(&mut self, token: Token, mut events: Ready) {
         trace!("PROXY\t{:?} got events: {:?}", token, events);
 
         let session_token = token.0;
@@ -5456,7 +5507,15 @@ impl Server {
                 _ => {}
             }
 
-            let session = self.sessions.borrow_mut().slab[session_token].clone();
+            let session = self.sessions.borrow().slab[session_token].clone();
+            if self.paused_listener_transfer.is_some()
+                && protocol == Protocol::UDPListen
+                && token == session.borrow().frontend_token()
+            {
+                // Keep UDP egress and upstream flow traffic running. Only
+                // recv_from on the shared listener is forbidden.
+                events.remove(Ready::READABLE);
+            }
             session.borrow_mut().update_readiness(token, events);
             if session.borrow_mut().ready(session.clone()) {
                 debug!(
@@ -5503,6 +5562,17 @@ impl Server {
     }
 
     pub fn handle_remaining_readiness(&mut self) {
+        if self.paused_listener_transfer.is_some() {
+            return;
+        }
+        if std::mem::take(&mut self.rearm_udp_ingress) {
+            // In edge-triggered mode a packet already queued while paused
+            // may never generate a fresh READABLE event.
+            let listeners = self.udp.borrow().listener_session_tokens();
+            for token in listeners {
+                self.ready(token, Ready::READABLE);
+            }
+        }
         // The gate that `check_limits` closed while no counted session is
         // alive has no `decr` left to reopen it; look at it before the guard
         // below, which would otherwise keep the listeners parked behind it
@@ -6017,6 +6087,7 @@ mod accept_ready_tests {
                 transfer_id: transfer_id.to_owned(),
                 batch,
                 prepare,
+                resume: None,
             },
         )
     }
@@ -6116,6 +6187,99 @@ mod accept_ready_tests {
         assert!(
             server.tcp.borrow().listener_fds().is_empty(),
             "commit must detach every original listener"
+        );
+    }
+
+    #[test]
+    fn reversible_listener_handoff_preserves_queued_ingress() {
+        let (mut server, tcp_token, tcp_address) = server_with_tcp_listener();
+        let udp_address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let udp = ListenerBuilder::new_udp(udp_address)
+            .to_udp(None)
+            .expect("UDP listener config");
+        assert!(!server.notify_add_udp_listener("add-udp", udp).is_failure());
+        let activate = |address, proxy: ListenerType| ActivateListener {
+            interface: None,
+            address,
+            proxy: proxy as i32,
+            from_scm: false,
+        };
+        assert!(
+            !server
+                .notify_activate_listener("activate-udp", &activate(udp_address, ListenerType::Udp))
+                .is_failure()
+        );
+        let (sender, receiver) = UnixStream::pair().expect("SCM pair");
+        server.scm = ScmSocket::new(sender.as_raw_fd()).expect("sender SCM");
+        let receiver = ScmSocket::new(receiver.as_raw_fd()).expect("receiver SCM");
+        let transfer = "reversible-transfer";
+        assert!(!handoff_request(&mut server, "prepare", transfer, None, Some(false)).is_failure());
+        for batch in 0..=1 {
+            assert!(
+                !handoff_request(&mut server, "batch", transfer, Some(batch), None).is_failure()
+            );
+            receiver.receive_listeners().expect("SCM batch").close();
+        }
+
+        let tcp_client = std::net::TcpStream::connect(SocketAddr::from(tcp_address))
+            .expect("queue a TCP connection");
+        let datagram_sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("datagram sender");
+        let payload = b"queue for the original listener";
+        datagram_sender
+            .send_to(payload, SocketAddr::from(udp_address))
+            .expect("queue a datagram");
+        // Simulate commit delivery with a lost acknowledgement. All staged
+        // copies have been closed, as on a failed launch.
+        assert!(!handoff_request(&mut server, "commit", transfer, None, None).is_failure());
+        server.ready(tcp_token, Ready::READABLE);
+        server.handle_remaining_readiness();
+        assert!(
+            server.accept_queue.is_empty(),
+            "paused worker accepted a connection"
+        );
+        let udp_token = server.udp.borrow().listener_session_tokens()[0];
+        server.ready(udp_token, Ready::READABLE);
+        let resume = |transfer_id: &str| ListenerHandoff {
+            transfer_id: transfer_id.to_owned(),
+            batch: None,
+            prepare: Some(false),
+            resume: Some(true),
+        };
+        assert!(
+            server
+                .handle_listener_handoff("stale-resume", &resume("another-transfer"))
+                .is_failure()
+        );
+        assert!(
+            !server
+                .handle_listener_handoff("resume", &resume(transfer))
+                .is_failure()
+        );
+        assert!(
+            !server
+                .handle_listener_handoff("retry-resume", &resume(transfer))
+                .is_failure()
+        );
+
+        let udp = server
+            .udp
+            .borrow_mut()
+            .give_back_listeners()
+            .pop()
+            .expect("UDP restored")
+            .1;
+        let mut received = [0; 64];
+        let udp_result = udp.recv_from(&mut received).map(|(n, _)| &received[..n]);
+        server.handle_remaining_readiness();
+        let tcp_preserved = server.accept_queue.iter().any(|(_, _, _, _, peer)| {
+            *peer == tcp_client.local_addr().expect("TCP client address")
+        });
+        assert!(
+            tcp_preserved
+                && udp_result
+                    .as_ref()
+                    .is_ok_and(|received| *received == payload),
+            "rollback lost queued ingress: TCP preserved={tcp_preserved}, UDP={udp_result:?}"
         );
     }
 
@@ -10622,6 +10786,99 @@ mod scm_listener_handoff_tests {
         socket::{server_bind, udp_bind},
         testing::{ServerParts, prebuild_server, provide_port},
     };
+
+    #[test]
+    fn replacement_listener_handoff_waits_to_read_its_inherited_queues() {
+        let ServerParts {
+            event_loop,
+            sessions,
+            pool,
+            backends,
+            client_scm_socket,
+            server_scm_socket,
+            mut server_config,
+            ..
+        } = prebuild_server(16, 16384, false).expect("prebuild replacement");
+        let (_command, proxy_channel) =
+            Channel::generate(1000, 10000).expect("replacement command channel");
+        let [http, https, tcp, udp] =
+            std::array::from_fn(|_| SocketAddress::new_v4(127, 0, 0, 1, provide_port()));
+        let tcp_socket = server_bind(tcp.into(), None).expect("source TCP socket");
+        let udp_socket = udp_bind(udp.into(), None).expect("source UDP socket");
+        let tcp_client = StdTcpStream::connect(SocketAddr::from(tcp)).expect("queued TCP connect");
+        let udp_client = StdUdpSocket::bind("127.0.0.1:0").expect("UDP client");
+        udp_client
+            .send_to(QUEUED_DATAGRAM, SocketAddr::from(udp))
+            .expect("queued datagram");
+
+        let listeners = Listeners {
+            tcp: vec![(tcp.into(), tcp_socket.as_raw_fd())],
+            udp: vec![(udp.into(), udp_socket.as_raw_fd())],
+            ..Listeners::default()
+        };
+        client_scm_socket
+            .send_listeners(&listeners)
+            .expect("copy listeners");
+        client_scm_socket
+            .send_listeners(&Listeners::default())
+            .expect("SCM terminator");
+        let transfer_id = "replacement-test";
+        server_config.listener_scm_batches = Some(true);
+        server_config.paused_listener_transfer = Some(transfer_id.to_owned());
+        let mut replacement = Server::new(
+            event_loop,
+            proxy_channel,
+            server_scm_socket,
+            sessions,
+            pool,
+            backends,
+            None,
+            None,
+            None,
+            server_config,
+            Some(state_with_four_active_listeners(http, https, tcp, udp).produce_initial_state()),
+            false,
+        )
+        .expect("replay replacement state");
+        let udp_token = replacement.udp.borrow().listener_session_tokens()[0];
+        replacement.ready(udp_token, Ready::READABLE);
+        replacement.handle_remaining_readiness();
+        let mut contents = [0; 64];
+        let queued = udp_socket
+            .peek_from(&mut contents)
+            .map(|(n, _)| &contents[..n]);
+        assert!(
+            replacement.accept_queue.is_empty()
+                && queued.as_ref().is_ok_and(|bytes| *bytes == QUEUED_DATAGRAM),
+            "replacement consumed traffic before authorization: TCP accepted={}, UDP={queued:?}",
+            replacement.accept_queue.len()
+        );
+
+        let response = replacement.handle_listener_handoff(
+            "activate",
+            &ListenerHandoff {
+                transfer_id: transfer_id.to_owned(),
+                batch: None,
+                prepare: Some(false),
+                resume: Some(true),
+            },
+        );
+        assert!(!response.is_failure(), "{response:?}");
+        // No new poll edge or inbound packet is required to read either queue.
+        replacement.handle_remaining_readiness();
+        let [(_, _, Protocol::TCPListen, _, peer)] = replacement.accept_queue.make_contiguous()
+        else {
+            panic!("expected one inherited TCP connection");
+        };
+        assert_eq!(*peer, tcp_client.local_addr().expect("TCP client address"));
+        assert_eq!(
+            udp_socket
+                .peek_from(&mut contents)
+                .expect_err("UDP queue was drained")
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+    }
 
     /// A `ConfigState` holding one ACTIVE listener per protocol, i.e. what the
     /// main process carries into `produce_initial_state` for a worker upgrade.

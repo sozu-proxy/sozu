@@ -336,11 +336,50 @@ Then shutdown gracefully sozu:
 sozu --config /etc/sozu/config.toml shutdown
 ```
 
-A soft shutdown returns once every worker has finished its in-flight requests and prints the
-final result, however long the drain lasts: it does not apply `--timeout` or
-`ctl_command_timeout`. `shutdown --hard` does not wait for the requests and keeps the timeout.
+A successful soft shutdown reports that workers acknowledged their drain.
+A worker stop request that fails or loses its reply makes the command fail,
+even if the main can proceed with shutdown. Shutdown diagnostics report exits
+proven by a SIGKILL wait status separately from acknowledgements. A soft
+shutdown can wait indefinitely for the drain. `shutdown --hard` skips the
+drain and applies the timeout.
 The commands that apply the timeout wait `--timeout` milliseconds, or `ctl_command_timeout` when
 the flag is absent, and `0` disables that timeout.
+
+Overlapping shutdown requests share the active result. A hard shutdown, or a
+second `SIGTERM` during drain, escalates a soft shutdown and applies the hard
+deadline. Fleet shutdown cancels unfinished worker upgrades and sends each
+upgrade client a failure identifying the interrupted worker.
+Worker stop failures recorded before escalation remain part of the shared
+result. A hard-stop retry after a terminal failure starts a new attempt.
+
+The main queues one terminal reply per accepted shutdown request, even when
+several share a command connection. If the response buffer fills, it retries as
+the client reads. On the same connection, a retried stop's progress reply
+follows any earlier queued failure replies. Once the main is ready to exit,
+this flush has a single `worker_timeout` deadline (at least one second), after
+which the main closes any remaining command connections.
+If the full shutdown message would exceed `max_command_buffer_size`, the
+reply keeps its status and uses a shorter message, or empty text on the
+smallest channels. The supervisor log records the full failure details.
+
+Custom command-socket clients should wait for a terminal reply before sending
+another command, as the CLI does. The server dispatches complete requests in
+receive order. Reply frames carry no request ID, and asynchronous commands
+can complete in a different order. The main logs and closes a connection if a
+reply exceeds `max_command_buffer_size` or its deferred reply queue exceeds
+twice that size, counting identical consecutive replies once. If a main
+upgrade reports deferred client replies, let the affected connection drain
+and retry the upgrade.
+
+After the worker drain, a replacement retained after failed
+batched listener setup goes straight to process exit verification, even with
+an open command socket. If its exit is still unconfirmed after one
+`worker_timeout` (at least one second), shutdown logs the replacement's
+worker ID and keeps the main up. `shutdown --hard` can retry against the same
+child. An ordinary stopped worker also holds shutdown open until the main
+observes exit, up to the same exit-check deadline when there is a waitable
+child or a pidfd. If any exit remains unresolved, the supervisor logs the
+worker IDs and the main stays up.
 
 Restart sozu and restore its state:
 

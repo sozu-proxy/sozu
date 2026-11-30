@@ -41,10 +41,17 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{Request, Response, ResponseStatus, UpgradeMain, request::RequestType},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{TcpListener, TcpStream},
-    os::unix::process::CommandExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -227,6 +234,136 @@ fn stop(config_path: &Path, pid_file: &Path) {
     while Instant::now() < deadline && main.is_some_and(|pid| !is_gone(pid)) {
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn upgrade_main_only(socket_path: &Path) -> Response {
+    let mut channel: Channel<Request, Response> = Channel::from_path(
+        socket_path.to_str().expect("UTF-8 command socket"),
+        4096,
+        65536,
+    )
+    .expect("connect to main");
+    channel.blocking().expect("blocking command channel");
+    channel
+        .write_message(&RequestType::UpgradeMain(UpgradeMain {}).into())
+        .expect("send UpgradeMain");
+    loop {
+        let response = channel
+            .read_message_blocking_timeout(Some(Duration::from_secs(10)))
+            .expect("read UpgradeMain response");
+        if response.status != ResponseStatus::Processing as i32 {
+            return response;
+        }
+    }
+}
+
+#[test]
+#[ignore = "process-level: exercises repeated main handoffs and a real worker crash"]
+fn inherited_worker_exit_restores_capacity_after_main_handoff() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_path = temp.path().join("config.toml");
+    let socket_path = temp.path().join("sozu.sock");
+    let pid_file = temp.path().join("sozu.pid");
+    let config = format!(
+        r#"
+command_socket = "{socket}"
+pid_file_path = "{pid_file}"
+worker_count = 1
+worker_automatic_restart = true
+handle_process_affinity = false
+log_level = "info"
+log_target = "stdout"
+"#,
+        socket = socket_path.display(),
+        pid_file = pid_file.display(),
+    );
+    std::fs::write(&config_path, config).expect("write config");
+    let _guard = ProcessGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sozu start"),
+    );
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    let worker = loop {
+        if let [worker] = running_workers(&config_path).as_slice() {
+            break *worker;
+        }
+        assert!(Instant::now() < ready_by, "original worker never ran");
+        thread::sleep(Duration::from_millis(50));
+    };
+    // The original main still owns its live child in our private process
+    // group. Hold its identity across the upgrade, independently of Sōzu.
+    // SAFETY: pidfd_open takes a pid and flags and returns a fresh fd on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, worker as libc::pid_t, 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: successful pidfd_open returned this descriptor to the test.
+    let worker_handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+
+    for attempt in 0..2 {
+        let old_main = main_pid(&pid_file).expect("old main pid");
+        if attempt == 1 {
+            // Force the next candidate to abort after receiving the snapshot.
+            let saved_pid = temp.path().join("saved.pid");
+            std::fs::rename(&pid_file, &saved_pid).expect("move pid file");
+            std::fs::create_dir(&pid_file).expect("block candidate pid file");
+            let refused = upgrade_main_only(&socket_path);
+            std::fs::remove_dir(&pid_file).expect("unblock candidate pid file");
+            std::fs::rename(&saved_pid, &pid_file).expect("restore pid file");
+            assert_eq!(
+                refused.status,
+                ResponseStatus::Failure as i32,
+                "{refused:?}"
+            );
+            assert_eq!(main_pid(&pid_file), Some(old_main));
+            assert_eq!(running_workers(&config_path), [worker]);
+        }
+        let upgraded = upgrade_main_only(&socket_path);
+        assert_eq!(upgraded.status, ResponseStatus::Ok as i32, "{upgraded:?}");
+        assert_ne!(main_pid(&pid_file), Some(old_main));
+        assert_eq!(running_workers(&config_path), [worker]);
+    }
+
+    // SAFETY: the test owns the original worker's pidfd and sends SIGKILL
+    // to that process alone, with no siginfo and zero flags.
+    let signal = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            worker_handle.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(
+        signal,
+        0,
+        "pidfd_send_signal: {}",
+        std::io::Error::last_os_error()
+    );
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = running_workers(&config_path);
+        if let [replacement] = running.as_slice()
+            && *replacement != worker
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "actual inherited worker exit did not restore capacity: exited={}, running={running:?}",
+            is_gone(worker)
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let upgraded = upgrade_main_only(&socket_path);
+    assert_eq!(upgraded.status, ResponseStatus::Ok as i32, "{upgraded:?}");
+    assert!(
+        sozu(&config_path, &["shutdown"]).status.success(),
+        "the recovered fleet must shut down after another main handoff"
+    );
 }
 
 #[test]

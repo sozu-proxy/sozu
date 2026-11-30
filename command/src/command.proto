@@ -369,8 +369,13 @@ message ListenerHandoff {
     // A batch index sends one SCM frame. After the last batch, the next
     // index sends an empty frame. Omitting both action fields commits.
     optional uint32 batch = 2;
-    // Prepare snapshots live sockets without sending a frame or detaching.
+    // Both forms snapshot live sockets without sending a frame. True keeps
+    // the historical detach-on-commit behavior. False opts in to a reversible
+    // ingress pause. Older batching workers reject false before any transfer.
     optional bool prepare = 3;
+    // With prepare=false, reopen ingress for this transfer. The old worker
+    // uses this to roll back and the replacement uses it to start serving.
+    optional bool resume = 4;
 }
 message CountRequests {}
 message QueryMaxConnectionsPerIp {}
@@ -2552,6 +2557,9 @@ message ServerConfig {
     // Internal bootstrap mode, selected by the worker's CLI at exec.
     // A batched receiver waits for the terminal empty frame before replay.
     optional bool listener_scm_batches = 30 [default = false];
+    // Internal replacement bootstrap. Open ingress only on the matching
+    // ListenerHandoff resume order, after initial replay and Status succeed.
+    optional string paused_listener_transfer = 31;
 }
 
 enum ProtobufAccessLogFormat {

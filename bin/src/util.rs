@@ -22,6 +22,21 @@ use sozu_lib::metrics::{self, MetricError};
 
 use crate::{cli, command};
 
+/// Open a close-on-exec handle for a process whose identity the caller owns.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_pidfd(pid: pid_t) -> Result<std::os::fd::OwnedFd, IoError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // SAFETY: pidfd_open takes an integer pid and zero flags and returns a
+    // fresh descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(IoError::last_os_error());
+    }
+    // SAFETY: the successful syscall transferred ownership to the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum UtilError {
     #[error("could not get flags (F_GETFD) on file descriptor {0}: {1}")]

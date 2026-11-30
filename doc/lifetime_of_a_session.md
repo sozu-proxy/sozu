@@ -1152,6 +1152,22 @@ lifecycle, the `HardStop` / `SoftStop` arms of
 sessions never emit audit-log lines; to answer "where did this 502 come from",
 read the per-cluster metrics and the protocol logs.
 
+A reversible batched worker upgrade keeps the same listening sockets open
+in the old worker after commit. `Server::accept` parks TCP accepts and
+`Server::ready` suppresses UDP listener reads while the transfer is paused.
+The UDP session can still handle upstream replies and writable events.
+The replacement uses the same pause during configuration replay. The main
+authorizes replacement ingress after readiness. If the acknowledgement is
+missing, the main retries the same resume while leaving the source paused.
+TCP sessions and UDP flows that the replacement already owns stay with it.
+The main resumes the source only after confirming replacement exit. It
+refuses listener changes and bulk configuration replay while the handoff
+owns the sockets. When a replacement may have activated and can no longer
+receive commands, the main holds all configuration changes until it confirms
+exit. The gate stays in force if the source exits first. Resume retries
+parked TCP readiness and rearms UDP reads because queued datagrams may
+have arrived while their readable edge was suppressed.
+
 ## 14. Where to look in the code
 
 | Concern | Files |

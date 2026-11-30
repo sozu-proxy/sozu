@@ -8,10 +8,11 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::{self, Debug},
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{Error as IoError, ErrorKind, Read, Write},
+    net::Shutdown,
     ops::{Deref, DerefMut},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
@@ -26,11 +27,13 @@ use libc::pid_t;
 use mio::{
     Events, Interest, Poll, Token,
     net::{UnixListener, UnixStream},
+    unix::SourceFd,
 };
 use nix::{
     errno::Errno,
     sys::{
         signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
+        socket::{Shutdown as SocketShutdown, shutdown},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::Pid,
@@ -44,7 +47,7 @@ use sozu_command_lib::{
         WorkerRequest, WorkerResponse, request::RequestType, response_content::ContentType,
     },
     ready::Ready,
-    scm_socket::{Listeners, ScmSocket},
+    scm_socket::{ListenerBatchProgress, ListenerBatchSend, Listeners, ScmSocket, ScmSocketError},
     secret::ProtectedTransfer,
     state::ConfigState,
 };
@@ -52,7 +55,8 @@ use sozu_command_lib::{
 use sozu_lib::metrics::names;
 
 use super::upgrade::{
-    LegacyUpgradeData, UpgradeDataError, UpgradeServerState, UpgradeSnapshot, monotonic_nanos,
+    LegacyUpgradeData, ListenerHandoffReplacement, UpgradeDataError, UpgradeServerState,
+    UpgradeSnapshot, monotonic_nanos,
 };
 use crate::{
     command::{
@@ -60,8 +64,9 @@ use crate::{
         requests::{AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop},
         rollback::{RollbackLedger, RollbackTicket},
         sessions::{
-            ClientResult, ClientSession, OptionalClient, PausedClientSession, PausedWorkerSession,
-            SessionSnapshotError, UpgradeResponseQueue, WorkerResult, WorkerSession, wants_to_tick,
+            ClientResult, ClientSession, ListenerHandoffRecovery, OptionalClient,
+            PausedClientSession, PausedWorkerSession, SessionSnapshotError, WorkerResult,
+            WorkerSession, wants_to_tick,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
@@ -69,7 +74,7 @@ use crate::{
         UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path,
         kill_and_reap_child,
     },
-    worker::{WorkerError, fork_main_into_worker},
+    worker::{ListenerBootstrap, OwnedListeners, WorkerError, fork_main_into_worker},
 };
 
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
@@ -77,10 +82,11 @@ use crate::{
 /// top of the range never collides with a session.
 const SIGTERM_TOKEN: Token = Token(usize::MAX);
 
-/// Longest the event loop blocks in `poll` while a removed worker's process
-/// is still to be waited for ([`Server::reap_removed_workers`]): a `SIGKILL`
-/// takes the process down a moment later and nothing wakes the loop then.
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Longest the event loop waits between nonblocking exit checks for stopped
+/// workers. The poll registry does not monitor process exits.
+pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(super) const UNCONFIRMED_WORKER_EXIT: &str = "worker exit is unconfirmed; wait for exit confirmation or arrange a controlled service restart";
 
 /// How long automatic worker restart waits after a launch failed before it
 /// tries again ([`Server::paced_workers_to_spawn`]). A launch fails on resource
@@ -321,11 +327,8 @@ pub(crate) trait GatheringTask: Debug {
         None
     }
 
-    /// Workers this task may still have to stop by id
-    /// (`Server::fence_worker`), which proves a worker stopped from its
-    /// session: none of their sessions is removed while the task lives, even
-    /// when no route of it names them any more (a worker that died between
-    /// two steps takes no further order).
+    /// Worker sessions whose exit evidence must outlive this task.
+    /// The collector keeps them even after their final response route retires.
     fn retained_worker_ids(&self) -> Vec<WorkerId> {
         Vec::new()
     }
@@ -335,6 +338,11 @@ pub(crate) trait GatheringTask: Debug {
     /// of that worker is admitted ([`Server::worker_upgrade_in_flight`]).
     fn upgrading_worker_id(&self) -> Option<WorkerId> {
         None
+    }
+
+    /// This task owns the listener set for a reversible worker handoff.
+    fn holds_listener_set(&self) -> bool {
+        false
     }
 
     /// This is called once every worker has answered
@@ -673,6 +681,10 @@ pub enum HubError {
     InvalidUpgradeData(#[from] UpgradeDataError),
     #[error("invalid main-upgrade snapshot: {0}")]
     InvalidUpgradeSnapshot(String),
+    #[error(
+        "main upgrade requires Linux worker exit handles for workers without confirmed exit; arrange a controlled service restart"
+    )]
+    MissingWorkerExitHandles,
     #[error("could not restore a command session: {0}")]
     RestoreSession(#[from] SessionSnapshotError),
     #[error("could not snapshot or restore a command task: {0}")]
@@ -706,12 +718,6 @@ pub struct CommandHub {
     /// work at the snapshot boundary. Mio cannot rediscover userspace bytes,
     /// so each token is ticked once immediately after COMMIT.
     restored_session_ticks: HashSet<Token>,
-    /// Terminal response owned by the new main but not yet admitted to the
-    /// initiating client's inherited back buffer.
-    pending_upgrade_completion: Option<(Token, Response)>,
-    /// Worker sessions inherited across this main handoff. Terminal entries
-    /// are collected once no restored task or live route can still use them.
-    restored_worker_tokens: HashSet<Token>,
     /// Cold start only: the systemd `READY=1` is still owed. Armed by
     /// [`CommandHub::arm_cold_ready`] once the initial workers and the static
     /// and saved configuration are queued, disarmed by the one announcement.
@@ -839,6 +845,7 @@ impl PausedCommandHub {
         for worker in self.workers.drain(..) {
             self.server.workers.insert(worker.token(), worker.resume()?);
         }
+        self.server.restored_worker_tokens = self.restored_worker_tokens;
         self.server.update_counts();
         Ok(CommandHub {
             server: self.server,
@@ -847,8 +854,6 @@ impl PausedCommandHub {
             command_socket_path: self.command_socket_path,
             sigterm_receiver: self.sigterm_receiver,
             restored_session_ticks: self.restored_session_ticks,
-            pending_upgrade_completion: None,
-            restored_worker_tokens: self.restored_worker_tokens,
             cold_ready_pending: false,
         })
     }
@@ -910,55 +915,24 @@ impl CommandHub {
                 token.0
             ))
         })?;
-        match client.try_queue_upgrade_response(&response) {
-            UpgradeResponseQueue::Queued => Ok(()),
-            UpgradeResponseQueue::Backpressured => {
-                self.pending_upgrade_completion = Some((token, response));
-                self.restored_session_ticks.insert(token);
-                Ok(())
-            }
-            UpgradeResponseQueue::Fatal => Err(HubError::InvalidUpgradeSnapshot(
+        if client.queue_response(response, 1) {
+            Ok(())
+        } else {
+            Err(HubError::InvalidUpgradeSnapshot(
                 "could not queue the terminal main-upgrade response".to_owned(),
-            )),
+            ))
         }
     }
 
-    fn retry_pending_upgrade_completion(&mut self) {
-        let Some((token, response)) = self.pending_upgrade_completion.take() else {
-            return;
-        };
-        let Some(client) = self.clients.get_mut(&token) else {
-            error!(
-                "initiating client {} disconnected before its main-upgrade response was queued",
-                token.0
-            );
-            return;
-        };
-        match client.try_queue_upgrade_response(&response) {
-            UpgradeResponseQueue::Queued => {}
-            UpgradeResponseQueue::Backpressured => {
-                self.pending_upgrade_completion = Some((token, response));
-            }
-            UpgradeResponseQueue::Fatal => {}
-        }
-    }
-
-    /// Remove every `Stopped` worker session that nothing refers to any more,
-    /// close its two descriptors, and wait for the process of a worker this
-    /// main forked. The method keeps the name it had when it served restored
-    /// sessions only.
+    /// Remove unreferenced `Stopped` worker sessions with process proof,
+    /// and close their descriptors.
     ///
     /// A session is collected once no task retains its token or its worker
     /// (`GatheringTask::retained_worker_token`, `retained_worker_ids`: a task
     /// that may still stop the worker by id proves it from the session, see
-    /// [`Server::fence_worker`]) and no live route names its worker:
-    /// - a restored one (`restored_worker_tokens`, inherited across a main
-    ///   upgrade) at once, and its historical PID is never signalled or
-    ///   waited for, since the process is no child of this main;
-    /// - one this main forked only once its own `SIGKILL` (or an `ESRCH`)
-    ///   proved the process unable to act (`WorkerSession::process_stop_proven`).
-    ///   A session whose kill failed is never collected: its process may
-    ///   still act and holds its bootstrap slot.
+    /// [`Server::fence_worker`]), no live route names its worker, and
+    /// `WorkerSession::exit_is_confirmed` proves process exit.
+    /// A restored session's historical PID is only for reporting.
     ///
     /// Without this a worker death (a crash, an `upgrade --worker`, a fence)
     /// kept two descriptors, two command buffers, its parked queue and a
@@ -966,7 +940,6 @@ impl CommandHub {
     /// `worker_automatic_restart` added one more of each per restart.
     pub(crate) fn collect_unreferenced_restored_stopped_workers(&mut self) {
         self.collect_stopped_worker_sessions();
-        self.server.reap_removed_workers();
     }
 
     fn collect_stopped_worker_sessions(&mut self) {
@@ -1007,6 +980,18 @@ impl CommandHub {
             .values()
             .chain(self.server.queued_tasks.values())
             .flat_map(|task| task.job.retained_worker_ids())
+            .chain(
+                self.server
+                    .listener_handoff_replacements
+                    .values()
+                    .map(|replacement| replacement.worker_id),
+            )
+            .chain(
+                self.server
+                    .pending_stop
+                    .iter()
+                    .flat_map(|stop| stop.failed_workers.iter().copied()),
+            )
             .collect::<HashSet<_>>();
         let collect = self
             .restored_worker_tokens
@@ -1023,18 +1008,17 @@ impl CommandHub {
             .into_iter()
             .filter(|token| {
                 self.server.workers.get(token).is_none_or(|worker| {
-                    worker.run_state == RunState::Stopped
+                    worker.exit_is_confirmed()
+                        && !self.server.listener_forwards.contains_key(token)
                         && !retained_worker_tokens.contains(token)
                         && !workers_with_live_routes.contains(&worker.id)
                         && !retained_worker_ids.contains(&worker.id)
-                        && (self.restored_worker_tokens.contains(token)
-                            || worker.process_stop_proven)
                 })
             })
             .collect::<Vec<_>>();
 
         for token in collect {
-            let restored = self.restored_worker_tokens.remove(&token);
+            self.restored_worker_tokens.remove(&token);
             self.restored_session_ticks.remove(&token);
             let Some(mut worker) = self.server.workers.remove(&token) else {
                 continue;
@@ -1046,11 +1030,6 @@ impl CommandHub {
                 );
             }
             let worker_id = worker.id;
-            if !restored {
-                // The `SIGKILL` is asynchronous: the process may not be a
-                // zombie yet, so it is waited for until it is.
-                self.server.unreaped_workers.push(worker.pid);
-            }
             if let Err(error) = worker.close_descriptors() {
                 warn!(
                     "could not close stopped worker {} SCM descriptor: {}",
@@ -1066,12 +1045,45 @@ impl CommandHub {
     /// tasks pass through the same callback path as pre-upgrade active tasks
     /// without replaying their original request.
     pub(crate) fn finish_ready_tasks(&mut self, now: Instant) {
+        if let Some(task_id) = self
+            .server
+            .pending_stop
+            .as_mut()
+            .and_then(|stop| stop.superseded.take())
+        {
+            self.tasks.remove(&task_id);
+            self.server.cancel_task(task_id);
+        }
         let mut tasks = std::mem::take(&mut self.tasks);
         let mut queued_tasks = std::mem::take(&mut self.server.queued_tasks);
+        let stopping_workers = self.server.run_state == ServerState::WorkersStopping;
         self.tasks = tasks
             .drain()
             .chain(queued_tasks.drain())
             .filter_map(|(task_id, mut task)| {
+                // Fleet shutdown owns the workers and retained replacements.
+                // Its stop can replace the upgrade's source stop on the worker.
+                if stopping_workers && let Some(worker_id) = task.job.upgrading_worker_id() {
+                    self.server.cancel_task(task_id);
+                    let message =
+                        format!("Upgrade of worker {worker_id} interrupted by supervisor shutdown");
+                    error!("{}", message);
+                    if let Some(client) = task
+                        .job
+                        .client_token()
+                        .and_then(|token| self.clients.get_mut(&token))
+                    {
+                        client.queue_response(
+                            Response {
+                                status: ResponseStatus::Failure.into(),
+                                message,
+                                content: None,
+                            },
+                            1,
+                        );
+                    }
+                    return None;
+                }
                 if task.job.get_gatherer().has_finished() {
                     self.handle_finishing_task(task_id, task, false);
                     return None;
@@ -1085,6 +1097,7 @@ impl CommandHub {
                 Some((task_id, task))
             })
             .collect();
+        self.finish_stop();
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
         // of them names it, so a task that ended however it ended frees it.
@@ -1094,6 +1107,83 @@ impl CommandHub {
             .chain(self.server.queued_tasks.values())
             .filter_map(|task| task.job.upgrading_worker_id())
             .collect();
+        self.server.active_listener_handoff = self
+            .tasks
+            .values()
+            .any(|task| task.job.holds_listener_set());
+    }
+
+    fn finish_stop(&mut self) {
+        let Some(mut stop) = self
+            .server
+            .pending_stop
+            .take_if(|stop| stop.outcome.is_some())
+        else {
+            return;
+        };
+        let mut outcome = stop.outcome.expect("finished stop has an outcome");
+        if outcome.stop_main {
+            // Decide after the whole task sweep, which can fence more workers
+            // even after the stop task has proposed its outcome.
+            self.server.observe_unconfirmed_stopped_workers();
+            let mut unconfirmed: Vec<_> = self
+                .server
+                .unresolved_stopped_workers()
+                .map(|worker| worker.id)
+                .collect();
+            if !unconfirmed.is_empty() {
+                unconfirmed.sort_unstable();
+                outcome = StopOutcome {
+                    stop_main: false,
+                    result: Err(format!(
+                        "Shutdown could not confirm exit of workers {unconfirmed:?}. The main process remains up. Retry a hard stop after exit is confirmed or arrange a controlled service restart"
+                    )),
+                };
+            }
+        }
+        let StopOutcome { stop_main, result } = outcome;
+        stop.forced_exits.extend(
+            self.server
+                .workers
+                .values()
+                .filter(|worker| worker.exit_was_killed && stop.failed_workers.contains(&worker.id))
+                .map(|worker| worker.id),
+        );
+        let (status, mut message, fallback) = match result {
+            Ok(message) => (ResponseStatus::Ok, message, "Main is stopping."),
+            Err(message) if stop_main => (
+                ResponseStatus::Failure,
+                message,
+                "Stop failed. Main is stopping. See logs.",
+            ),
+            Err(message) => (
+                ResponseStatus::Failure,
+                message,
+                "Stop failed. Main remains up. See logs.",
+            ),
+        };
+        if !stop.forced_exits.is_empty() {
+            message.push_str(&format!(
+                " Confirmed exit after SIGKILL for worker(s) {:?}.",
+                stop.forced_exits
+            ));
+        }
+        match status {
+            ResponseStatus::Failure if !stop.failed_workers.is_empty() => {
+                error!("{} Failed worker IDs: {:?}.", message, stop.failed_workers);
+            }
+            ResponseStatus::Failure => error!("{}", message),
+            _ if !stop.forced_exits.is_empty() => warn!("{}", message),
+            _ => info!("{}", message),
+        }
+        for (token, count) in stop.clients {
+            if let Some(client) = self.clients.get_mut(&token) {
+                client.queue_stop_response(status, &message, fallback, count);
+            }
+        }
+        if stop_main {
+            self.server.run_state = ServerState::Stopping;
+        }
     }
 
     /// Owe systemd the cold-start `READY=1`, to be announced by
@@ -1154,8 +1244,6 @@ impl CommandHub {
             command_socket_path,
             sigterm_receiver: None,
             restored_session_ticks: HashSet::new(),
-            pending_upgrade_completion: None,
-            restored_worker_tokens: HashSet::new(),
             cold_ready_pending: false,
         })
     }
@@ -1348,6 +1436,22 @@ impl CommandHub {
         self.tasks.len() + self.server.queued_tasks.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_test_replacement_fence(&mut self, source: WorkerId) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self
+            .server
+            .listener_handoff_replacements
+            .contains_key(&source)
+        {
+            let now = Instant::now();
+            assert!(now < deadline, "the replacement fence did not finish");
+            let delay = self.next_poll_timeout(now).expect("fence deadline");
+            std::thread::sleep(delay.max(Duration::from_millis(1)));
+            self.finish_ready_tasks(Instant::now());
+        }
+    }
+
     /// The token of the only registered client, for tests that drive one.
     #[cfg(test)]
     pub(crate) fn only_client_token(&self) -> Token {
@@ -1526,6 +1630,30 @@ impl CommandHub {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn validate_worker_exit_handle(handle: &OwnedFd) -> Result<(), HubError> {
+        // Linux checks the descriptor type before checking for a waitable
+        // child. ECHILD is expected for an inherited worker or a reaped child.
+        // SAFETY: `handle` keeps the fd open. The Linux syscall accepts null
+        // output pointers. WNOHANG avoids blocking and WNOWAIT preserves status.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PIDFD,
+                handle.as_raw_fd(),
+                std::ptr::null_mut::<libc::siginfo_t>(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                std::ptr::null_mut::<libc::rusage>(),
+            )
+        };
+        match Errno::result(result) {
+            Ok(_) | Err(Errno::ECHILD) => Ok(()),
+            Err(error) => Err(HubError::InvalidUpgradeSnapshot(format!(
+                "could not validate received worker exit descriptor with waitid(P_PIDFD): {error}"
+            ))),
+        }
+    }
+
     /// Recreate and register the command Hub without consuming any data.
     ///
     /// The returned wrapper deliberately exposes no event loop or sessions.
@@ -1539,6 +1667,7 @@ impl CommandHub {
     pub fn prepare_from_upgrade_data(
         upgrade_data: UpgradeData,
         protected: Option<ProtectedTransfer>,
+        exit_handles: Vec<OwnedFd>,
     ) -> Result<PausedCommandHub, HubError> {
         let UpgradeSnapshot {
             command_socket_fd,
@@ -1561,6 +1690,33 @@ impl CommandHub {
             boot_generation,
         } = upgrade_data.into_snapshot()?;
 
+        if workers.iter().any(|worker| {
+            worker.needs_exit_handle() && (!cfg!(target_os = "linux") || !worker.has_exit_handle())
+        }) {
+            return Err(HubError::MissingWorkerExitHandles);
+        }
+        if workers
+            .iter()
+            .any(|worker| !worker.needs_exit_handle() && worker.has_exit_handle())
+        {
+            return Err(HubError::InvalidUpgradeSnapshot(
+                "a stopped worker with confirmed exit must omit its exit handle".to_owned(),
+            ));
+        }
+        let expected_exit_handles = workers
+            .iter()
+            .filter(|worker| worker.has_exit_handle())
+            .count();
+        if exit_handles.len() != expected_exit_handles {
+            return Err(HubError::InvalidUpgradeSnapshot(format!(
+                "expected {expected_exit_handles} worker exit handles, received {}",
+                exit_handles.len()
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        for handle in &exit_handles {
+            Self::validate_worker_exit_handle(handle)?;
+        }
         let restored_monotonic_nanos = monotonic_nanos()?;
         let handoff_nanos = restored_monotonic_nanos
             .checked_sub(captured_monotonic_nanos)
@@ -1590,7 +1746,7 @@ impl CommandHub {
                 })?;
         let worker_initial_buffer_size = command_buffer_size;
 
-        let mut inherited_fds = HashSet::new();
+        let mut inherited_fds: HashSet<_> = exit_handles.iter().map(AsRawFd::as_raw_fd).collect();
         let mut add_fd = |kind: &str, fd: i32| -> Result<(), HubError> {
             if fd < 0 {
                 return Err(HubError::InvalidUpgradeSnapshot(format!(
@@ -1710,9 +1866,15 @@ impl CommandHub {
         }
 
         let mut paused_workers = Vec::with_capacity(workers.len());
+        let mut exit_handles = exit_handles.into_iter();
         for snapshot in workers {
             let channel_fd = snapshot.channel_fd();
             let scm_fd = snapshot.scm_fd();
+            let exit_handle = snapshot.has_exit_handle().then(|| {
+                exit_handles
+                    .next()
+                    .expect("exit handle count was validated before restoration")
+            });
             // SAFETY: both inherited descriptors passed the uniqueness check
             // and become owned by the paused wrapper until activation/drop.
             let stream = unsafe { UnixStream::from_raw_fd(channel_fd) };
@@ -1724,6 +1886,7 @@ impl CommandHub {
                 worker_initial_buffer_size,
                 max_command_buffer_size,
             )?;
+            session.exit_handle = exit_handle;
             session.register(server.poll.registry()).map_err(|error| {
                 HubError::RegisterRestoredSession {
                     kind: "worker",
@@ -1857,11 +2020,11 @@ impl CommandHub {
         let mut stopping_flush_deadline: Option<Instant> = None;
 
         loop {
-            self.retry_pending_upgrade_completion();
-            let run_state = self.run_state;
             let now = Instant::now();
 
             self.finish_ready_tasks(now);
+            let run_state = self.run_state;
+            let forward_finished = self.advance_listener_forwards();
             // The completion of a task raises its audit event here, outside
             // any request handler (`GatheringTask::on_finish` runs only from
             // this sweep): serve the subscribers now, since no later client
@@ -1869,26 +2032,25 @@ impl CommandHub {
             self.flush_pending_audit_events();
             self.announce_cold_ready();
 
-            // A Stopped worker can still hold an SCM socket needed by
-            // UpgradeWorker phase one, or a buffered response with a live
-            // route. Once both correlations disappear, it has no owner left:
-            // remove it, close both of its descriptors and wait for its
-            // process. A restored one is never signalled or waited for, its
-            // historical PID being no child of this main.
+            // Confirm exit of stopped workers via child wait status or a
+            // transferred pidfd. The collector also waits for tasks and
+            // response routes to release a session before removing it.
+            let waiting_for_exit = self.server.observe_unconfirmed_stopped_workers();
             self.collect_unreferenced_restored_stopped_workers();
 
             let mut poll_timeout = self.next_poll_timeout(now);
-            // A killed worker is a zombie only once the kernel has torn its
-            // process down, which no event of this loop announces: look again
-            // soon rather than at the next unrelated event.
-            if !self.unreaped_workers.is_empty() {
+            // Process exit does not raise a mio event. Check again soon
+            // while a wait status or pidfd readiness is pending.
+            if waiting_for_exit {
                 poll_timeout = Some(poll_timeout.map_or(REAP_POLL_INTERVAL, |timeout| {
                     timeout.min(REAP_POLL_INTERVAL)
                 }));
             }
 
             if self.run_state == ServerState::Stopping {
-                // The flush of a client that holds unflushed bytes ends at a
+                debug_assert!(self.server.listener_handoff_replacements.is_empty());
+                debug_assert!(self.server.pending_stop.is_none());
+                // The flush of a client that holds unflushed responses ends at a
                 // deadline dated when this loop first sees `Stopping`: a peer
                 // that stopped reading with a full socket buffer raises no
                 // event and no retry, and the workers are gone, so nothing
@@ -1901,20 +2063,19 @@ impl CommandHub {
                     let stuck = self
                         .clients
                         .values()
-                        .filter(|s| s.channel.back_buf.available_data() > 0)
+                        .filter(|s| s.has_unflushed_responses())
                         .count();
                     if stuck > 0 {
                         warn!(
-                            "stopping: closing {} client(s) still holding unflushed bytes \
+                            "stopping: closing {} client(s) still holding unflushed responses \
                              after the flush deadline",
                             stuck
                         );
                     }
                 }
-                // when closing, close all ClientSession which are not transfering data,
-                // and every one once the flush deadline has passed
+                // Close idle clients and all remaining clients at the deadline.
                 self.clients
-                    .retain(|_, s| !flush_expired && s.channel.back_buf.available_data() > 0);
+                    .retain(|_, s| !flush_expired && s.has_unflushed_responses());
                 // when all ClientSession are closed, the CommandServer stops
                 if self.clients.is_empty() {
                     return self.server.upgrading;
@@ -1928,13 +2089,18 @@ impl CommandHub {
 
             let mut tick_tokens = std::mem::take(&mut self.restored_session_ticks);
             tick_tokens.extend(
-                self.clients.iter().filter_map(|(token, session)| {
-                    wants_to_tick(&session.channel).then_some(*token)
-                }),
+                self.clients
+                    .iter()
+                    .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
             );
             tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
-                (session.run_state != RunState::Stopped && wants_to_tick(&session.channel))
-                    .then_some(*token)
+                let has_working_shutdown_channel =
+                    self.server.shutdown_replacement(session.id).is_some()
+                        && Server::command_channel_open(session);
+                ((session.run_state != RunState::Stopped || has_working_shutdown_channel)
+                    && !self.server.listener_forwards.contains_key(token)
+                    && wants_to_tick(&session.channel))
+                .then_some(*token)
             }));
             let sessions_to_tick = tick_tokens
                 .into_iter()
@@ -1950,10 +2116,7 @@ impl CommandHub {
             }
 
             // if we have sessions to tick or workers to spawn, we don't want to block on poll
-            if !sessions_to_tick.is_empty()
-                || workers_to_spawn > 0
-                || self.pending_upgrade_completion.is_some()
-            {
+            if !sessions_to_tick.is_empty() || workers_to_spawn > 0 || forward_finished {
                 poll_timeout = Some(Duration::default());
             }
 
@@ -2009,26 +2172,53 @@ impl CommandHub {
                                     debug!("closing client {:?}", client);
                                     self.event_subscribers.remove(&token);
                                     self.clients.remove(&token);
+                                    if let Some(stop) = self.server.pending_stop.as_mut() {
+                                        stop.clients.remove(&token);
+                                    }
                                 }
                             }
-                        } else if let Some(worker) = self.workers.get_mut(&token) {
+                        } else if let Some(worker) = self.server.workers.get_mut(&token) {
                             if run_state == ServerState::Stopping {
                                 // do not read responses from workers when stopping
                                 continue;
                             }
                             worker.update_readiness(ready);
+                            if self.server.listener_forwards.contains_key(&token) {
+                                // Save the readiness edge while the FIFO is parked.
+                                continue;
+                            }
                             let worker_id = worker.id;
-                            match worker.ready() {
+                            let result = worker.ready();
+                            let channel_closed = !Server::command_channel_open(worker);
+                            match result {
                                 WorkerResult::NothingToDo => {}
                                 WorkerResult::NewResponses(responses) => {
                                     for response in responses {
                                         self.handle_worker_response(worker_id, response);
+                                    }
+                                    // Process EOF before a task sweep can act on an
+                                    // activation reply drained in the same event.
+                                    if channel_closed
+                                        && (self.server.shutdown_replacement(worker_id).is_some()
+                                            || self
+                                                .server
+                                                .replacement_needs_exit_on_channel_close(worker_id))
+                                    {
+                                        self.on_worker_channel_closed(&token, worker_id);
                                     }
                                 }
                                 WorkerResult::CloseSession => {
                                     self.on_worker_channel_closed(&token, worker_id);
                                 }
                             }
+                        } else if let Some(forward) = self
+                            .server
+                            .listener_forwards
+                            .values_mut()
+                            .find(|forward| forward.scm_token == token)
+                        {
+                            // A peer close also wakes sendmsg to report its error.
+                            forward.writable = true;
                         }
                         if upgrade_requested {
                             upgrade_main(self, token);
@@ -2044,12 +2234,13 @@ impl CommandHub {
         }
     }
 
-    /// A worker channel reported `CloseSession`: kill the worker and answer
-    /// every request still in flight on it with a synthetic failure.
+    /// A worker channel reported `CloseSession`: retire the channel and answer
+    /// every request still in flight on it with a synthetic failure. Shutdown
+    /// waits for the exit of a retained replacement that may have activated.
     ///
     /// The failures are NOT gated on the worker's run state. A worker that is
     /// already `Stopped` when its channel closes is the usual case after a
-    /// fence (`Server::fence_worker`, which kills the process and marks the
+    /// fence (`Server::fence_worker`, which can kill an owned child and marks the
     /// session `Stopped` without touching the routes it still owes): the
     /// readiness check of a `NotAnswering` worker that was also sent a
     /// `SoftStop` fences it, and only its close, which arrives afterwards,
@@ -2064,12 +2255,102 @@ impl CommandHub {
     /// `CloseSession` again on the next poll, but a synthetic `Failure` is a
     /// terminal answer, so
     /// `handle_worker_response` retires its route, and a `Stopped` worker is
-    /// never sent a request that would register another (`Server::scatter_on`,
-    /// `Server::scatter_to` and `Server::queue_initial_status` skip it). The
-    /// second call finds no route and counts nothing.
+    /// never sent another request after its channel closes. The second call
+    /// finds no route and counts nothing.
     pub(crate) fn on_worker_channel_closed(&mut self, token: &Token, worker_id: WorkerId) {
         self.handle_worker_close(token);
         self.fail_in_flight_requests_of_worker(worker_id);
+    }
+
+    /// Run one bounded send per writable transfer, then return to command
+    /// dispatch. A successful short write stays runnable; EAGAIN waits for mio.
+    fn advance_listener_forwards(&mut self) -> bool {
+        let now = Instant::now();
+        let running = self.server.run_state == ServerState::Running;
+        let mut finished = Vec::new();
+        let server = &mut self.server;
+        server.listener_forwards.retain(|worker_token, forward| {
+            // Session collection retains workers until this registration is gone.
+            let worker = &server.workers[worker_token];
+            let scm_socket = worker
+                .scm_socket
+                .as_ref()
+                .expect("scheduled listener forwarding has an open SCM endpoint");
+            let result = if now >= forward.deadline {
+                Err(ScmSocketError::SendTimeout)
+            } else if !running
+                || worker.run_state != RunState::NotAnswering
+                || worker.channel.readiness.is_hup()
+                || worker.channel.readiness.is_error()
+            {
+                Err(ScmSocketError::Send(
+                    "replacement stopped during startup".to_owned(),
+                ))
+            } else if forward.writable {
+                forward.send.advance(scm_socket)
+            } else {
+                return true;
+            };
+            match result {
+                Ok(ListenerBatchProgress::Pending) => return true,
+                Ok(ListenerBatchProgress::Blocked) => {
+                    forward.writable = false;
+                    return true;
+                }
+                Ok(ListenerBatchProgress::Complete) => {}
+                Err(ref error) => {
+                    warn!(
+                        "worker {}: could not forward listeners: {}",
+                        worker.id, error
+                    )
+                }
+            }
+            if let Err(error) = server
+                .poll
+                .registry()
+                .deregister(&mut SourceFd(&scm_socket.raw_fd()))
+            {
+                warn!(
+                    "worker {}: could not deregister SCM forwarding: {}",
+                    worker.id, error
+                );
+            }
+            finished.push((*worker_token, worker.id, forward.initialization, result));
+            false
+        });
+
+        let any_finished = !finished.is_empty();
+        for (token, worker_id, task_id, result) in finished {
+            match result {
+                Ok(_) => {
+                    let deadline = self.server.deadline(Timeout::Default);
+                    if let Some(task) = self
+                        .tasks
+                        .get_mut(&task_id)
+                        .or_else(|| self.server.queued_tasks.get_mut(&task_id))
+                    {
+                        task.timeout = deadline;
+                    }
+                }
+                Err(error) => {
+                    // Let the initialization finalizer fence the replacement
+                    // before failing the other orders queued on its FIFO.
+                    if let Some(task) = self
+                        .tasks
+                        .remove(&task_id)
+                        .or_else(|| self.server.queued_tasks.remove(&task_id))
+                    {
+                        self.handle_finishing_task(
+                            task_id,
+                            task,
+                            matches!(error, ScmSocketError::SendTimeout),
+                        );
+                    }
+                    self.on_worker_channel_closed(&token, worker_id);
+                }
+            }
+        }
+        any_finished
     }
 
     /// How long the event loop may block in `poll` before a task deadline
@@ -2083,7 +2364,17 @@ impl CommandHub {
     fn next_poll_timeout(&self, now: Instant) -> Option<Duration> {
         self.tasks
             .values()
+            // A finish callback can queue a fence check without sending a
+            // command. Its deadline must wake the loop by itself.
+            .chain(self.server.queued_tasks.values())
             .filter_map(|task| task.timeout)
+            .chain(self.server.listener_forwards.values().map(|forward| {
+                if forward.writable {
+                    now
+                } else {
+                    forward.deadline
+                }
+            }))
             .min()
             .map(|deadline| deadline.saturating_duration_since(now))
     }
@@ -2288,6 +2579,35 @@ pub enum ServerState {
     Stopping,
 }
 
+/// One shutdown attempt owns requests and failure evidence across escalation.
+pub(super) struct PendingStop {
+    pub(super) task_id: TaskId,
+    pub(super) hard: bool,
+    pub(super) clients: HashMap<Token, usize>,
+    /// Failed worker stops retain their exit evidence until the shared attempt
+    /// settles, even if the soft stop task is superseded.
+    pub(super) failed_workers: BTreeSet<WorkerId>,
+    pub(super) forced_exits: BTreeSet<WorkerId>,
+    pub(super) superseded: Option<TaskId>,
+    pub(super) outcome: Option<StopOutcome>,
+}
+
+pub(super) struct StopOutcome {
+    pub(super) stop_main: bool,
+    pub(super) result: Result<String, String>,
+}
+
+/// The cursor borrows raw FD numbers from `_listeners`, whose drop closes
+/// the supervisor copies on every outcome.
+struct ListenerForward {
+    send: ListenerBatchSend,
+    _listeners: OwnedListeners,
+    scm_token: Token,
+    initialization: TaskId,
+    deadline: Instant,
+    writable: bool,
+}
+
 /// Manages workers
 /// Functions as an executer for tasks that have two steps:
 /// - scatter to workers
@@ -2333,10 +2653,13 @@ pub struct Server {
     poll: Poll,
     /// all tasks created in one tick, to be propagated to the Hub at each tick
     queued_tasks: HashMap<TaskId, TaskContainer>,
+    listener_forwards: HashMap<Token, ListenerForward>,
     /// contains all business logic of Sōzu (frontends, backends, routing, etc.)
     pub state: ConfigState,
     /// used to shut down gracefully
     pub run_state: ServerState,
+    /// Shutdown is local to this main and is never handed over by an upgrade.
+    pub(super) pending_stop: Option<PendingStop>,
     /// `true` when the run_state transitioned through `upgrade_main`
     /// (binary hand-off to a forked child master) instead of a
     /// graceful `SoftStop` / `HardStop`. The bin entry-point reads
@@ -2352,6 +2675,8 @@ pub struct Server {
     /// The workers perform the whole business of proxying and must be
     /// synchronized at all times.
     pub workers: HashMap<Token, WorkerSession>,
+    /// Inherited sessions cannot be signalled or reaped by their historical PID.
+    restored_worker_tokens: HashSet<Token>,
     /// Protected health-check values and the change in flight per cluster. Not
     /// part of `state`, of any task snapshot or of the upgrade data.
     pub(crate) protected: super::protected::ProtectedRuntime,
@@ -2380,6 +2705,14 @@ pub struct Server {
     /// [`Self::worker_upgrade_in_flight`], which adds the tasks queued since.
     /// Never part of a snapshot.
     upgrading_workers: HashSet<WorkerId>,
+    /// Derived from active tasks by `CommandHub::finish_ready_tasks`.
+    /// Queued tasks and unresolved rollback are checked at admission.
+    active_listener_handoff: bool,
+    /// Replacement awaiting readiness, activation ACK or confirmed
+    /// exit, by source worker ID. Retains the replacement even after the source
+    /// and the fencing task are collected. During shutdown the stop task owns
+    /// exit reconciliation. Never part of an upgrade snapshot.
+    pub(crate) listener_handoff_replacements: HashMap<WorkerId, ListenerHandoffReplacement>,
     /// Workers being given the confirmed protected health check values
     /// (`protected::begin_worker_bootstrap`), and those whose fence did not
     /// prove their process gone. A worker listed here accepts the exact
@@ -2387,19 +2720,10 @@ pub struct Server {
     /// `Running` or its process is proven stopped. Removed only by a
     /// successful `NotAnswering` -> `Running` promotion
     /// ([`Self::mark_worker_ready`]) or by a proven termination
-    /// ([`Self::close_worker`]): a `Stopped` routing state, an unconfirmed
+    /// ([`Self::release_worker_fences`]): a `Stopped` routing state, an unconfirmed
     /// kill or the end of the bootstrap task leave it held, and a main upgrade
     /// is refused while it is not empty. Never part of a snapshot.
     pub(crate) bootstrapping_workers: HashSet<WorkerId>,
-    /// Processes of worker sessions removed after their `SIGKILL`
-    /// ([`CommandHub::collect_unreferenced_restored_stopped_workers`]) that
-    /// this main, their parent, has not waited for yet: the kernel keeps each
-    /// one as a zombie until it does. Drained by
-    /// [`Self::reap_removed_workers`] on every sweep, and the event loop does
-    /// not block longer than [`REAP_POLL_INTERVAL`] while it is not empty.
-    /// Never holds a restored worker, which is no child of this main. Never
-    /// part of a snapshot: the zombies belong to this process alone.
-    unreaped_workers: Vec<pid_t>,
     /// When automatic restart may launch a worker again after a launch failed
     /// ([`Self::automatic_worker_spawn_with`]); cleared by the next launch that
     /// succeeds. Past its instant it holds nothing back. Never part of a
@@ -2600,17 +2924,21 @@ impl Server {
             boot_generation: 0,
             poll,
             queued_tasks: HashMap::new(),
+            listener_forwards: HashMap::new(),
             state: ConfigState::new(),
             run_state: ServerState::Running,
+            pending_stop: None,
             upgrading: false,
             unix_listener,
             workers: HashMap::new(),
+            restored_worker_tokens: HashSet::new(),
             protected: Default::default(),
             rollbacks: RollbackLedger::default(),
             startup_workers: HashSet::new(),
             upgrading_workers: HashSet::new(),
+            active_listener_handoff: false,
+            listener_handoff_replacements: HashMap::new(),
             bootstrapping_workers: HashSet::new(),
-            unreaped_workers: Vec::new(),
             spawn_retry_at: None,
         })
     }
@@ -2722,7 +3050,7 @@ impl Server {
         &mut self,
         listeners: Option<Listeners>,
     ) -> Result<&mut WorkerSession, ServerError> {
-        let (_, token) = self.launch_worker_awaiting_status(listeners, false, |id| {
+        let (_, token) = self.launch_worker_awaiting_status(listeners, None, |id| {
             Box::new(WorkerReadinessTask::new(id))
         })?;
         self.workers
@@ -2736,20 +3064,32 @@ impl Server {
     ///
     /// The task decides what the answer means; it must promote the session
     /// through [`Self::mark_worker_ready`] on an exact `Ok` only.
+    /// A reversible handoff whose forwarding setup fails retains its
+    /// registered child under the source worker ID until it is reaped.
     pub(crate) fn launch_worker_awaiting_status(
         &mut self,
         listeners: Option<Listeners>,
-        batched_listeners: bool,
+        paused_listener_handoff: Option<(WorkerId, &str)>,
         make_task: impl FnOnce(WorkerId) -> Box<dyn GatheringTask>,
     ) -> Result<(WorkerId, Token), ServerError> {
         let worker_id = self.next_worker_id();
+        let listeners = listeners.unwrap_or_default();
+        let (listeners, forwarding) = match paused_listener_handoff {
+            Some((source, transfer_id)) => {
+                (None, Some((OwnedListeners(listeners), source, transfer_id)))
+            }
+            None => (Some(listeners), None),
+        };
         let (worker_pid, main_to_worker_channel, main_to_worker_scm) = fork_main_into_worker(
             &worker_id.to_string(),
             &self.config,
             self.executable_path.clone(),
             &self.state,
-            Some(listeners.unwrap_or_default()),
-            batched_listeners,
+            listeners,
+            ListenerBootstrap {
+                paused_transfer: paused_listener_handoff.map(|(_, transfer_id)| transfer_id),
+                ..ListenerBootstrap::default()
+            },
         )
         .map_err(ServerError::ForkMain)?;
 
@@ -2762,8 +3102,104 @@ impl Server {
             )?
             .token;
 
-        self.begin_worker_initialization(worker_id, make_task(worker_id));
+        self.start_worker_initialization(token, forwarding, make_task(worker_id))?;
         Ok((worker_id, token))
+    }
+
+    fn start_worker_initialization(
+        &mut self,
+        token: Token,
+        forwarding: Option<(OwnedListeners, WorkerId, &str)>,
+        job: Box<dyn GatheringTask>,
+    ) -> Result<(), ServerError> {
+        self.start_worker_initialization_with_shutdown(token, forwarding, job, |fd| {
+            shutdown(fd, SocketShutdown::Write)
+        })
+    }
+
+    fn start_worker_initialization_with_shutdown(
+        &mut self,
+        token: Token,
+        forwarding: Option<(OwnedListeners, WorkerId, &str)>,
+        job: Box<dyn GatheringTask>,
+        shutdown_write: impl FnOnce(i32) -> Result<(), Errno>,
+    ) -> Result<(), ServerError> {
+        let worker_id = self.workers[&token].id;
+        let Some((listeners, source, transfer_id)) = forwarding else {
+            self.begin_worker_initialization(worker_id, job);
+            return Ok(());
+        };
+
+        let deadline =
+            Instant::now() + Duration::from_secs(u64::from(self.config.worker_timeout.max(1)));
+        let scm_token = self.next_session_token();
+        let scm_fd = self.workers[&token]
+            .scm_fd()
+            .expect("a newly registered worker has an open SCM endpoint");
+        let register_forward = || {
+            let send = ListenerBatchSend::new(&listeners.0)
+                .map_err(WorkerError::SendListeners)
+                .map_err(ServerError::ForkMain)?;
+            self.poll
+                .registry()
+                .register(&mut SourceFd(&scm_fd), scm_token, Interest::WRITABLE)
+                .map_err(ServerError::RegisterChannel)?;
+            Ok(send)
+        };
+        let send = match register_forward() {
+            Ok(send) => send,
+            Err(error) => {
+                self.retain_listener_handoff_replacement(source, worker_id, transfer_id.to_owned());
+                // EOF lets a child waiting for the first batch fail startup
+                // even if SIGKILL was refused. The fence still requires waitpid.
+                if !self.fence_worker(worker_id)
+                    && let Err(shutdown_error) = shutdown_write(scm_fd)
+                {
+                    if shutdown_error != Errno::ENOTCONN {
+                        warn!(
+                            "worker {}: SCM write shutdown failed, closing the endpoint: {}",
+                            worker_id, shutdown_error
+                        );
+                    }
+                    let worker = self
+                        .workers
+                        .get_mut(&token)
+                        .expect("the failed setup still owns its worker session");
+                    if let Err(close_error) = worker.close_scm_socket() {
+                        warn!(
+                            "worker {}: could not close failed SCM endpoint: {}",
+                            worker_id, close_error
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
+        // Queue startup now so later orders cannot overtake it or miss the
+        // state snapshot. Arm its separate deadline after the terminal frame.
+        let Some(initialization) = self.begin_worker_initialization(worker_id, job) else {
+            if let Err(error) = self.poll.registry().deregister(&mut SourceFd(&scm_fd)) {
+                warn!(
+                    "worker {}: could not deregister SCM forwarding: {}",
+                    worker_id, error
+                );
+            }
+            return Ok(());
+        };
+        self.rearm_task_timeout(initialization, Timeout::None);
+        let previous = self.listener_forwards.insert(
+            token,
+            ListenerForward {
+                send,
+                _listeners: listeners,
+                scm_token,
+                initialization,
+                deadline,
+                writable: true,
+            },
+        );
+        debug_assert!(previous.is_none(), "a replacement has one listener stream");
+        Ok(())
     }
 
     /// The post-fork half of [`Self::launch_worker_awaiting_status`] for the
@@ -2779,14 +3215,16 @@ impl Server {
         &mut self,
         worker_id: WorkerId,
         job: Box<dyn GatheringTask>,
-    ) {
+    ) -> Option<TaskId> {
         match self.protected.bootstrap_plan(&self.state) {
             Ok(None) => {
                 self.startup_workers.insert(worker_id);
-                self.queue_initial_status(worker_id, job);
+                Some(self.queue_initial_status(worker_id, job))
             }
             Ok(Some(plan)) => super::protected::begin_worker_bootstrap(self, worker_id, plan, job),
-            Err(_) => super::protected::refuse_worker_bootstrap(self, worker_id, job),
+            Err(_) => Some(super::protected::refuse_worker_bootstrap(
+                self, worker_id, job,
+            )),
         }
     }
 
@@ -2796,7 +3234,7 @@ impl Server {
         &mut self,
         worker_id: WorkerId,
         job: Box<dyn GatheringTask>,
-    ) {
+    ) -> TaskId {
         let task_id = self.new_task(job, Timeout::Default);
         // The only request an initializing worker is asked: a send failure is
         // accounted by `scatter_on_matching` as a synthetic `Failure` for the
@@ -2807,6 +3245,7 @@ impl Server {
             0,
             &|worker| worker.id == worker_id && worker.run_state == RunState::NotAnswering,
         );
+        task_id
     }
 
     /// Promote `worker_id` from `NotAnswering` to `Running`. `true` only when a
@@ -2842,16 +3281,11 @@ impl Server {
             .any(|worker| self.bootstrapping_workers.contains(&worker.id))
     }
 
-    /// How many `Stopped` sessions still hold an unresolved bootstrap: their
-    /// process may act, so their slot is not refilled.
-    fn unresolved_stopped_workers(&self) -> usize {
+    /// Stopped sessions whose processes may still be serving.
+    pub(super) fn unresolved_stopped_workers(&self) -> impl Iterator<Item = &WorkerSession> {
         self.workers
             .values()
-            .filter(|worker| {
-                worker.run_state == RunState::Stopped
-                    && self.bootstrapping_workers.contains(&worker.id)
-            })
-            .count()
+            .filter(|worker| worker.stop_is_unconfirmed())
     }
 
     /// count backends and frontends in the cache, update gauge metrics
@@ -2959,6 +3393,66 @@ impl Server {
                 .any(|task| task.job.upgrading_worker_id() == Some(id))
     }
 
+    pub(crate) fn listener_handoff_holds_listener_set(&self) -> bool {
+        self.active_listener_handoff
+            || self
+                .listener_handoff_replacements
+                .values()
+                .any(|replacement| replacement.transfer_id.is_some())
+            || self
+                .queued_tasks
+                .values()
+                .any(|task| task.job.holds_listener_set())
+            || self.workers.values().any(|worker| {
+                matches!(
+                    worker.listener_handoff_recovery,
+                    Some(ListenerHandoffRecovery::Resume(_))
+                )
+            })
+    }
+
+    /// Fleet-wide changes must reach every replacement that may be serving.
+    /// Single-frame replacements start with ingress enabled. Batched ones
+    /// can serve once their resume order is queued.
+    pub(crate) fn listener_handoff_has_fanout_gap(&self) -> bool {
+        self.listener_handoff_replacements
+            .values()
+            .filter(|replacement| replacement.may_be_serving())
+            .any(|replacement| {
+                !self.workers.values().any(|worker| {
+                    worker.id == replacement.worker_id
+                        && Self::receives_broadcast(worker, &self.startup_workers)
+                        && Self::command_channel_open(worker)
+                })
+            })
+    }
+
+    pub(crate) fn retain_listener_handoff_replacement(
+        &mut self,
+        source: WorkerId,
+        worker_id: WorkerId,
+        transfer_id: impl Into<Option<String>>,
+    ) {
+        let previous = self.listener_handoff_replacements.insert(
+            source,
+            ListenerHandoffReplacement {
+                worker_id,
+                transfer_id: transfer_id.into(),
+                activation_requested: false,
+            },
+        );
+        debug_assert!(previous.is_none(), "one replacement per source worker");
+    }
+
+    fn shutdown_replacement(&self, worker_id: WorkerId) -> Option<&ListenerHandoffReplacement> {
+        if self.run_state != ServerState::WorkersStopping {
+            return None;
+        }
+        self.listener_handoff_replacements
+            .values()
+            .find(|replacement| replacement.worker_id == worker_id)
+    }
+
     /// register a worker session in the server, return the mutable worker session
     ///
     /// Takes ownership of the unreaped child PID and the SCM descriptor.
@@ -2998,10 +3492,28 @@ impl Server {
             }
             return Err(error);
         }
-        self.workers.insert(
-            token,
-            WorkerSession::new(channel, worker_id, pid, token, scm_socket),
-        );
+        let mut worker = WorkerSession::new(channel, worker_id, pid, token, scm_socket);
+        #[cfg(target_os = "linux")]
+        let exit_handle = if pid > 0 {
+            // Registration follows fork with SIGCHLD waitable. This main has
+            // not waited on the child, so the PID still names that process.
+            match crate::util::open_pidfd(pid) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    warn!(
+                        "could not open exit handle for worker {}: {}",
+                        worker_id, error
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let exit_handle = None;
+        worker.exit_handle = exit_handle;
+        self.workers.insert(token, worker);
         // INVARIANT: exactly one worker session was added, and it is the one
         // keyed by `token` carrying the id/pid we just registered. This is the
         // bookkeeping anchor every later lookup (`scatter_on`, `close_worker`,
@@ -3091,10 +3603,13 @@ impl Server {
     /// Scatter `request` to `target`, or to every worker that may take an
     /// ordinary order.
     ///
-    /// Untargeted, a `NotAnswering` worker is left out: it has not proven it
-    /// answers. The exceptions are a stop order, which must reach every child,
-    /// and a cold-start worker (`startup_workers`). A targeted request keeps
-    /// reaching any worker that is not `Stopped`.
+    /// Stop orders and cold-start broadcasts (`startup_workers`) can reach
+    /// `NotAnswering` workers. A fleet stop includes
+    /// stopped replacements with usable command channels if they may still
+    /// serve. Stopped, never-activated batched replacements go straight to
+    /// the process exit check in `StopTask::on_finish`
+    /// (`bin/src/command/requests.rs`). A targeted request keeps reaching any
+    /// worker that is not `Stopped`.
     pub fn scatter_on(
         &mut self,
         request: Request,
@@ -3107,29 +3622,55 @@ impl Server {
             Some(RequestType::SoftStop(_) | RequestType::HardStop(_))
         );
         let startup_workers = self.startup_workers.clone();
+        let shutdown_replacements =
+            if is_stop && target.is_none() && self.run_state == ServerState::WorkersStopping {
+                self.listener_handoff_replacements
+                    .values()
+                    .map(|replacement| (replacement.worker_id, replacement.may_be_serving()))
+                    .collect::<HashMap<_, _>>()
+            } else {
+                HashMap::new()
+            };
         self.scatter_on_matching(request, task_id, request_id, &|worker| match target {
             Some(id) => id == worker.id && worker.run_state != RunState::Stopped,
-            None => match worker.run_state {
-                RunState::Running | RunState::Stopping => true,
-                RunState::NotAnswering => is_stop || startup_workers.contains(&worker.id),
-                RunState::Stopped => false,
+            None if is_stop => match shutdown_replacements.get(&worker.id) {
+                Some(&may_be_serving) => {
+                    (may_be_serving || worker.run_state != RunState::Stopped)
+                        && !worker.exit_is_confirmed()
+                        && Self::command_channel_open(worker)
+                }
+                None => worker.run_state != RunState::Stopped,
             },
+            None => Self::receives_broadcast(worker, &startup_workers),
         });
     }
 
-    /// Scatter one request to exactly these workers (a stopped one is skipped,
-    /// as everywhere): the fixed target set of a multi-phase order.
+    fn receives_broadcast(worker: &WorkerSession, startup_workers: &HashSet<WorkerId>) -> bool {
+        match worker.run_state {
+            RunState::Running | RunState::Stopping => true,
+            RunState::NotAnswering => startup_workers.contains(&worker.id),
+            RunState::Stopped => false,
+        }
+    }
+
+    pub(super) fn command_channel_open(worker: &WorkerSession) -> bool {
+        let readiness = worker.channel.readiness;
+        !readiness.is_hup() && !readiness.is_error()
+    }
+
+    /// Scatter a multi-phase order to its fixed set of non-stopped workers.
     pub(crate) fn scatter_to(
         &mut self,
         request: Request,
         job: Box<dyn GatheringTask>,
         timeout: Timeout,
         workers: &[WorkerId],
-    ) {
+    ) -> TaskId {
         let task_id = self.new_task(job, timeout);
         self.scatter_on_matching(request, task_id, 0, &|worker| {
             workers.contains(&worker.id) && worker.run_state != RunState::Stopped
         });
+        task_id
     }
 
     /// Whether `worker_id` is registered and not stopped: a worker a request
@@ -3146,13 +3687,20 @@ impl Server {
     ///
     /// `true` only when the process of every session of `worker_id` is proven
     /// unable to act ([`WorkerTermination::is_proven`]); a worker that is not
-    /// registered, or whose `SIGKILL` failed, is not fenced. The sessions of
+    /// registered, or whose exit has yet to be observed, is not proven
+    /// stopped. The sessions of
     /// dead workers are removed by
     /// [`CommandHub::collect_unreferenced_restored_stopped_workers`], never
     /// while a task that may call this keeps its worker
     /// (`GatheringTask::retained_worker_ids`).
     #[must_use]
     pub(crate) fn fence_worker(&mut self, worker_id: WorkerId) -> bool {
+        if self
+            .shutdown_replacement(worker_id)
+            .is_some_and(ListenerHandoffReplacement::may_be_serving)
+        {
+            return false;
+        }
         let tokens: Vec<Token> = self
             .workers
             .iter()
@@ -3164,6 +3712,144 @@ impl Server {
             fenced &= self.close_worker(&token).is_proven();
         }
         fenced
+    }
+
+    /// Retained handoff replacements are children of this main. Reap the
+    /// exact child before reopening ingress or finishing shutdown. A fence or
+    /// a hard stop may retry a kill only while the child is still waitable.
+    pub(crate) fn replacement_has_exited(&mut self, worker_id: WorkerId, retry_kill: bool) -> bool {
+        let shutdown_owns_worker = self.shutdown_replacement(worker_id).is_some();
+        let Some(worker) = self
+            .workers
+            .values_mut()
+            .find(|worker| worker.id == worker_id)
+        else {
+            return false;
+        };
+        if self.restored_worker_tokens.contains(&worker.token)
+            || (worker.run_state != RunState::Stopped && !shutdown_owns_worker)
+        {
+            return false;
+        }
+        if !worker.exit_is_confirmed() && !Self::observe_owned_worker_exit(worker, retry_kill) {
+            return false;
+        }
+        self.startup_workers.remove(&worker_id);
+        self.release_worker_fences(worker_id);
+        true
+    }
+
+    /// Check unconfirmed stops. Reversible replacements keep exclusive
+    /// ownership of their child's wait status.
+    /// Return whether an exit observation still needs to be retried.
+    pub(super) fn observe_unconfirmed_stopped_workers(&mut self) -> bool {
+        let mut waiting = false;
+        let mut exited_workers = Vec::new();
+        for worker in self.workers.values_mut().filter(|worker| {
+            worker.stop_is_unconfirmed()
+                && !self
+                    .listener_handoff_replacements
+                    .values()
+                    .any(|replacement| replacement.worker_id == worker.id)
+        }) {
+            let inherited = self.restored_worker_tokens.contains(&worker.token);
+            let exited = if inherited {
+                Self::observe_worker_pidfd_exit(worker)
+            } else {
+                Self::observe_owned_worker_exit(worker, false)
+            };
+            if exited {
+                exited_workers.push(worker.id);
+            } else {
+                waiting |= worker.exit_handle.is_some() || (!inherited && worker.pid > 0);
+            }
+        }
+        for worker_id in exited_workers {
+            self.release_worker_fences(worker_id);
+        }
+        waiting
+    }
+
+    fn release_worker_fences(&mut self, worker_id: WorkerId) {
+        self.bootstrapping_workers.remove(&worker_id);
+        self.protected.reconcile_worker_exit(worker_id);
+    }
+
+    /// Observe local children through waitpid so exit proof also consumes the
+    /// wait status. Fall back to the original pidfd if wait ownership was lost.
+    fn observe_owned_worker_exit(worker: &mut WorkerSession, retry_kill: bool) -> bool {
+        (worker.pid > 0 && Self::try_reap_worker(worker, retry_kill))
+            || (worker.pid == 0 && Self::observe_worker_pidfd_exit(worker))
+    }
+
+    fn observe_worker_pidfd_exit(worker: &mut WorkerSession) -> bool {
+        let Some(handle) = worker.exit_handle.as_ref() else {
+            return false;
+        };
+        let mut event = libc::pollfd {
+            fd: handle.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll only borrows this one initialized entry and the
+        // session-owned pidfd remains open throughout the zero-timeout call.
+        let result = unsafe { libc::poll(&mut event, 1, 0) };
+        if result == 1 && event.revents & libc::POLLIN != 0 {
+            worker.process_stop_proven = true;
+            worker.kill_requested = false;
+            worker.exit_handle = None;
+            worker.run_state = RunState::Stopped;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `worker` must be a child whose wait status this main alone owns.
+    fn try_reap_worker(worker: &mut WorkerSession, retry_kill: bool) -> bool {
+        debug_assert!(worker.pid > 0);
+        debug_assert!(!worker.process_stop_proven);
+        let killed = match waitpid(Pid::from_raw(worker.pid), Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(..)) => false,
+            Ok(WaitStatus::Signaled(_, signal, _)) => signal == Signal::SIGKILL,
+            Ok(WaitStatus::StillAlive) if retry_kill && !worker.kill_requested => {
+                // The recovery record and the live task retain this session.
+                // This single-threaded supervisor owns the wait status, so
+                // even if the child exits now, its PID cannot be reused
+                // between waitpid and kill.
+                match kill_worker_process(worker.pid) {
+                    Ok(()) => {
+                        worker.kill_requested = true;
+                        worker.run_state = RunState::Stopped;
+                    }
+                    Err(error) => debug!(
+                        "could not terminate replacement worker {} (pid {}): {}",
+                        worker.id, worker.pid, error
+                    ),
+                }
+                return false;
+            }
+            Err(Errno::ECHILD) => {
+                // There is no exit proof. Retire this PID so another check
+                // cannot mistake a later child with the same PID for this one.
+                warn!(
+                    "lost waitable identity of worker {} (pid {})",
+                    worker.id, worker.pid
+                );
+                worker.pid = 0;
+                return false;
+            }
+            _ => return false,
+        };
+        // The terminal wait consumed the child status. The PID can now be
+        // reassigned, so retire it before another task sees the session.
+        worker.pid = 0;
+        worker.process_stop_proven = true;
+        worker.kill_requested = false;
+        worker.exit_was_killed = killed;
+        worker.exit_handle = None;
+        worker.run_state = RunState::Stopped;
+        true
     }
 
     fn scatter_on_matching(
@@ -3266,12 +3952,11 @@ impl Server {
         self.queued_tasks.insert(task_id, container);
     }
 
-    /// Drop a task that is still queued, together with every worker response
-    /// route it registered.
+    /// Drop a task that is still queued, together with its worker response
+    /// routes. Also retire the routes of a task removed by the Hub.
     ///
-    /// The task must not have migrated into `CommandHub::tasks` yet: its only
-    /// caller, `load_state`'s parse-error branch, cancels within the same
-    /// event-loop iteration as the scatter.
+    /// An active task must already have been removed from `CommandHub::tasks`.
+    /// `load_state` cancels its queued task in the same tick as the scatter.
     ///
     /// sozu#1827: the routes used to stay in `in_flight`. A late worker answer
     /// or a worker closing then resolved to the cancelled task, found no task,
@@ -3309,39 +3994,108 @@ impl Server {
         }
     }
 
-    /// Called when the main cannot communicate anymore with a worker (it's channel closed)
-    /// Calls Self::close_worker which makes sure the worker is killed to prevent it from
-    /// going rogue if it wasn't the case
-    pub fn handle_worker_close(&mut self, token: &Token) {
-        match self.workers.get(token) {
-            Some(worker) => {
-                info!("closing session of worker {}", worker.id);
-                trace!("closing worker session {:?}", worker);
-            }
-            None => {
-                error!("No worker exists with token {:?}", token);
-                return;
-            }
-        };
+    fn replacement_needs_exit_on_channel_close(&self, worker_id: WorkerId) -> bool {
+        self.listener_handoff_replacements
+            .values()
+            .any(|replacement| {
+                replacement.worker_id == worker_id
+                    && (replacement.activation_may_have_run()
+                        || (self.run_state == ServerState::WorkersStopping
+                            && replacement.may_be_serving()))
+            })
+    }
 
-        self.close_worker(token);
+    /// A closed command channel normally fences its worker. A retained
+    /// replacement that may be serving sees EOF and stays tracked until exit.
+    pub fn handle_worker_close(&mut self, token: &Token) {
+        let Some(worker) = self.workers.get(token) else {
+            error!("No worker exists with token {:?}", token);
+            return;
+        };
+        let worker_id = worker.id;
+        info!("closing session of worker {}", worker_id);
+        trace!("closing worker session {:?}", worker);
+
+        if self.replacement_needs_exit_on_channel_close(worker_id) {
+            self.startup_workers.remove(&worker_id);
+        } else if self.close_worker(token).is_proven() {
+            return;
+        }
+        let worker = self
+            .workers
+            .get_mut(token)
+            .expect("the stopped session is retained");
+        // Main can see EOF after a peer half-close while the worker can still
+        // read. End that direction too so the worker can exit on command EOF.
+        if let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
+            debug!(
+                "could not close the command link of worker {}: {}",
+                worker.id, error
+            );
+        }
+        worker.run_state = RunState::Stopped;
+        worker.channel.interest = Ready::EMPTY;
+        worker.channel.readiness = Ready::HUP;
+    }
+
+    /// At the ordinary hard-stop deadline, sever unanswered command links
+    /// even if the main must stay up to verify a retained child's exit.
+    pub(crate) fn disconnect_unanswered_workers(
+        &mut self,
+        responses: &[(WorkerId, WorkerResponse)],
+    ) {
+        for worker in self
+            .workers
+            .values_mut()
+            .filter(|worker| worker.run_state != RunState::Stopped)
+        {
+            let is_replacement = self
+                .listener_handoff_replacements
+                .values()
+                .any(|replacement| replacement.worker_id == worker.id);
+            let answered = responses.iter().any(|(id, response)| {
+                *id == worker.id
+                    && matches!(
+                        ResponseStatus::try_from(response.status),
+                        Ok(ResponseStatus::Ok | ResponseStatus::Failure)
+                    )
+            });
+            if is_replacement || answered {
+                continue;
+            }
+            if let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
+                warn!(
+                    "could not close the command link of worker {}: {}",
+                    worker.id, error
+                );
+            }
+            worker.channel.readiness.insert(Ready::HUP);
+        }
     }
 
     /// returns how many workers should be started to reach config count
     ///
     /// A `NotAnswering` child is alive for this count (`WorkerSession::is_active`):
     /// a worker still awaiting its readiness answer is not replaced a second
-    /// time. Only a fenced (`Stopped`) one leaves a slot to refill, and not one
-    /// whose process was never proven gone and whose bootstrap is unresolved
-    /// (`bootstrapping_workers`): it may still act, so it keeps its slot.
+    /// time. A `Stopped` session with unconfirmed termination also occupies
+    /// its slot, since its process can still act. A protected bootstrap
+    /// occupies its slot until its own completion path releases it.
     pub fn workers_to_spawn(&self) -> u16 {
         if self.config.worker_automatic_restart && self.run_state == ServerState::Running {
-            let unresolved = u16::try_from(self.unresolved_stopped_workers()).unwrap_or(u16::MAX);
+            let occupied = self
+                .workers
+                .values()
+                .filter(|worker| {
+                    worker.is_active()
+                        || worker.stop_is_unconfirmed()
+                        || (worker.run_state == RunState::Stopped
+                            && self.bootstrapping_workers.contains(&worker.id))
+                })
+                .count();
             let missing = self
                 .config
                 .worker_count
-                .saturating_sub(self.alive_workers() as u16)
-                .saturating_sub(unresolved);
+                .saturating_sub(u16::try_from(occupied).unwrap_or(u16::MAX));
             // A worker that cannot be given the confirmed protected values
             // (a change in flight, a fence, state that does not match them)
             // would diverge from main: none is forked until they can.
@@ -3373,12 +4127,12 @@ impl Server {
     /// spawn brand new workers
     pub fn automatic_worker_spawn(&mut self, count: u16) {
         self.automatic_worker_spawn_with(count, |server| {
-            // A restarted worker is `NotAnswering`, hence counted by
-            // `alive_workers`, until its `Status` is answered. Its
+            // A restarted worker is `NotAnswering`, hence occupies a slot
+            // until its `Status` is answered. Its
             // initialization admits it to the orders queued after that
             // `Status`, or gives it the confirmed protected values first.
             server
-                .launch_worker_awaiting_status(None, false, |id| {
+                .launch_worker_awaiting_status(None, None, |id| {
                     Box::new(WorkerReadinessTask::new(id))
                 })
                 .map(|_| ())
@@ -3415,43 +4169,6 @@ impl Server {
         }
     }
 
-    /// Wait, without blocking, for the processes of the worker sessions the
-    /// main removed ([`Self::unreaped_workers`]). A process that has not
-    /// ended yet stays listed for the next sweep; one that is gone is
-    /// forgotten, whether it was reaped now or `ECHILD` says there is no
-    /// waitable child (for instance, a worker inherited across a main upgrade).
-    fn reap_removed_workers(&mut self) {
-        self.unreaped_workers.retain(|pid| {
-            // `waitpid(0)` and `waitpid(-1)` wait for any child, so a pid
-            // that is not strictly positive is never waited for.
-            if *pid <= 0 {
-                return false;
-            }
-            match waitpid(Pid::from_raw(*pid), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => true,
-                Ok(status) => {
-                    debug!("worker process {} was reaped: {:?}", pid, status);
-                    false
-                }
-                Err(Errno::ECHILD) => {
-                    debug!("worker process {} has no waitable status left", pid);
-                    false
-                }
-                Err(errno) => {
-                    warn!("could not wait for worker process {}: {}", pid, errno);
-                    false
-                }
-            }
-        });
-    }
-
-    fn alive_workers(&self) -> usize {
-        self.workers
-            .values()
-            .filter(|worker| worker.is_active())
-            .count()
-    }
-
     /// kill the worker process
     ///
     /// The bootstrap membership of the worker survives a termination that is
@@ -3473,24 +4190,34 @@ impl Server {
             }
         };
 
-        let termination = if worker.run_state == RunState::Stopped {
-            // The saved pid may name another process by now: never signal it,
-            // and never read `Stopped` as a proof of death.
-            if worker.process_stop_proven {
+        // A routing state change cannot undo process proof. The pidfd is the
+        // only exit observation available for an inherited process.
+        let termination = if worker.exit_is_confirmed() {
+            WorkerTermination::AlreadyGone
+        } else if self.restored_worker_tokens.contains(token) {
+            if Self::observe_worker_pidfd_exit(worker) {
                 WorkerTermination::AlreadyGone
             } else {
+                if worker.run_state != RunState::Stopped && worker.exit_handle.is_none() {
+                    warn!(
+                        "worker {} was inherited without a process handle and its termination is unconfirmed; use a controlled restart",
+                        worker.id
+                    );
+                }
                 WorkerTermination::StoppedUnproven
             }
+        } else if worker.kill_requested {
+            WorkerTermination::KillRequested
+        } else if worker.run_state == RunState::Stopped {
+            WorkerTermination::StoppedUnproven
         } else {
             match terminate(worker.pid) {
                 Ok(()) => {
-                    info!("Worker {} was successfully killed", worker.id);
-                    worker.process_stop_proven = true;
-                    WorkerTermination::Killed
+                    info!("Sent SIGKILL to worker {}", worker.id);
+                    worker.kill_requested = true;
+                    WorkerTermination::KillRequested
                 }
-                Err(Errno::ESRCH) => {
-                    info!("worker {} was already dead", worker.id);
-                    worker.process_stop_proven = true;
+                Err(Errno::ESRCH) if Self::observe_owned_worker_exit(worker, false) => {
                     WorkerTermination::AlreadyGone
                 }
                 Err(errno) => {
@@ -3508,10 +4235,10 @@ impl Server {
         // `Stopped` is routing state, not a proof of death: only a proven
         // termination resolves the bootstrap barrier.
         if termination.is_proven() {
-            self.bootstrapping_workers.remove(&closed_id);
+            self.release_worker_fences(closed_id);
         }
         // POST-CONDITION: a closed worker is terminal — `Stopped` excludes it
-        // from `is_active`/`alive_workers`/`scatter_on` targeting, so no later
+        // from `is_active`/`scatter_on` targeting, so no later
         // request can be fanned out to a killed process.
         debug_assert_eq!(
             self.workers.get(token).map(|w| w.run_state),
@@ -3530,14 +4257,13 @@ impl Server {
 }
 
 /// How `Server::close_worker` left the process of a worker. The session is
-/// `Stopped` and receives no further order whatever the outcome; only
-/// `Killed` and `AlreadyGone` prove that the process cannot act any more.
+/// `Stopped` and receives no ordinary orders whatever the outcome. Only
+/// `AlreadyGone` confirms process exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerTermination {
-    /// `SIGKILL` was delivered.
-    Killed,
-    /// The process no longer existed, or this very session earlier got a
-    /// delivered `SIGKILL` or an `ESRCH`.
+    /// `SIGKILL` was delivered and exit has yet to be observed.
+    KillRequested,
+    /// Exit was observed by waitpid or pidfd.
     AlreadyGone,
     /// `SIGKILL` could not be delivered: the process may still be running.
     Unconfirmed(Errno),
@@ -3552,7 +4278,7 @@ pub enum WorkerTermination {
 impl WorkerTermination {
     /// Whether the worker process is known to be unable to act any more.
     pub fn is_proven(self) -> bool {
-        matches!(self, Self::Killed | Self::AlreadyGone)
+        matches!(self, Self::AlreadyGone)
     }
 }
 
@@ -3560,7 +4286,16 @@ impl WorkerTermination {
 /// names a process group (`0`, `-n`) or every process (`-1`) to `kill(2)`, so
 /// it is refused without signalling anything.
 fn kill_worker_process(pid: pid_t) -> Result<(), Errno> {
+    #[cfg(test)]
+    if DENIED_WORKER_KILL.with(|denied| denied.get() == Some(pid)) {
+        return Err(Errno::EPERM);
+    }
     kill(signal_target(pid)?, Signal::SIGKILL)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DENIED_WORKER_KILL: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
 }
 
 fn signal_target(pid: pid_t) -> Result<Pid, Errno> {
@@ -3595,7 +4330,7 @@ impl CommandHub {
                 self.server
                     .workers
                     .values()
-                    .flat_map(|worker| [worker.channel.fd(), worker.scm_socket.raw_fd()]),
+                    .flat_map(|worker| std::iter::once(worker.channel.fd()).chain(worker.scm_fd())),
             )
             .collect()
     }
@@ -3642,9 +4377,13 @@ impl CommandHub {
                 "main upgrade requires a Running, unfenced command Hub".to_owned(),
             ));
         }
-        if self.pending_upgrade_completion.is_some() {
+        if self
+            .clients
+            .values()
+            .any(ClientSession::has_deferred_responses)
+        {
             return Err(HubError::InvalidUpgradeSnapshot(
-                "previous main-upgrade response is still backpressured".to_owned(),
+                "a command client still has deferred responses; let it drain and retry".to_owned(),
             ));
         }
         if !self.clients.contains_key(&upgrade_client_token) {
@@ -3653,11 +4392,10 @@ impl CommandHub {
                 upgrade_client_token.0
             )));
         }
-        if self
-            .server
-            .workers
-            .values()
-            .any(|worker| worker.listener_handoff_recovery.is_some())
+        if !self.server.listener_forwards.is_empty()
+            || self.server.workers.values().any(|worker| {
+                worker.listener_handoff_recovery.is_some() || worker.scm_fd().is_none()
+            })
         {
             return Err(TaskSnapshotError::ListenerHandoffInFlight.into());
         }
@@ -3690,6 +4428,11 @@ impl CommandHub {
             .iter()
             .map(|(id, task)| task.snapshot(timing).map(|task| (*id, task)))
             .collect::<Result<HashMap<_, _>, _>>()?;
+        // Active fence tasks refuse their own snapshot above. A fence can
+        // outlive its task and source session, so check its owner as well.
+        if !self.server.listener_handoff_replacements.is_empty() {
+            return Err(TaskSnapshotError::ListenerHandoffInFlight.into());
+        }
         if tasks
             .values()
             .chain(queued_tasks.values())
@@ -3717,6 +4460,11 @@ impl CommandHub {
             return Err(HubError::InvalidUpgradeSnapshot(
                 "a worker bootstrap is unresolved: reconciliation or controlled restart required"
                     .to_owned(),
+            ));
+        }
+        if self.server.unresolved_stopped_workers().next().is_some() {
+            return Err(HubError::InvalidUpgradeSnapshot(
+                UNCONFIRMED_WORKER_EXIT.to_owned(),
             ));
         }
         let boot_generation = self.server.boot_generation.checked_add(1).ok_or_else(|| {
@@ -3915,7 +4663,10 @@ impl Debug for Server {
 mod tests {
     use super::*;
     use sozu_command_lib::{
-        config::{Config, DEFAULT_COMMAND_BUFFER_SIZE, DEFAULT_MAX_COMMAND_BUFFER_SIZE},
+        config::{
+            Config, DEFAULT_COMMAND_BUFFER_SIZE, DEFAULT_MAX_COMMAND_BUFFER_SIZE,
+            DEFAULT_WORKER_TIMEOUT,
+        },
         proto::command::{
             AddBackend, CertificateSummary, CertificatesByAddress, ClientAuthMode, Cluster,
             HttpsListenerConfig, ListOfCertificatesByAddress, RequestHttpFrontend,
@@ -3984,8 +4735,16 @@ mod tests {
     }
 
     fn register_observable_client(hub: &mut CommandHub) -> (Token, Channel<Request, Response>) {
+        register_observable_client_with_limit(hub, 65536)
+    }
+
+    fn register_observable_client_with_limit(
+        hub: &mut CommandHub,
+        limit: u64,
+    ) -> (Token, Channel<Request, Response>) {
         let (mut channel, peer): (Channel<Response, Request>, Channel<Request, Response>) =
-            Channel::generate_nonblocking(4096, 65536).expect("could not generate client channels");
+            Channel::generate_nonblocking(4096.min(limit), limit)
+                .expect("could not generate client channels");
         let token = hub.server.next_session_token();
         let id = hub.server.next_client_id();
         hub.server
@@ -4016,6 +4775,220 @@ mod tests {
         client.channel.run().expect("client response should flush");
         peer.handle_events(Ready::READABLE);
         peer.run().expect("peer should buffer client responses");
+    }
+
+    #[test]
+    fn main_upgrade_refuses_outgoing_worker_without_exit_handle() {
+        let mut hub = create_test_hub();
+        let (token, mut client) = register_observable_client(&mut hub);
+        // No supported Linux PID can equal i32::MAX, so pidfd_open fails
+        // deterministically. On other platforms no handle is acquired.
+        let (channel, _peer) =
+            Channel::generate_nonblocking(4096, 65536).expect("worker command pair");
+        let (scm, _scm_peer) = std::os::unix::net::UnixStream::pair().expect("worker SCM pair");
+        let scm_socket = ScmSocket::new(scm.as_raw_fd()).expect("worker SCM socket");
+        let worker_id = hub.server.next_worker_id();
+        hub.server
+            .register_worker(worker_id, i32::MAX, channel, scm_socket)
+            .expect("child registration remains available when a pidfd cannot be opened");
+        assert!(
+            hub.server
+                .workers
+                .values()
+                .all(|worker| worker.exit_handle.is_none())
+        );
+
+        let dir = tempfile::tempdir().expect("directory for the candidate path");
+        hub.server.executable_path = dir
+            .path()
+            .join("absent-candidate")
+            .to_string_lossy()
+            .into_owned();
+        upgrade_main(&mut hub, token);
+        flush_client_responses(&mut hub, token, &mut client);
+        let failure = client.read_message().expect("main upgrade refusal");
+        assert_eq!(failure.status, ResponseStatus::Failure as i32);
+        assert!(
+            failure.message.contains("worker exit handles"),
+            "{failure:?}"
+        );
+        assert!(failure.message.contains("controlled"), "{failure:?}");
+        assert_eq!(hub.server.run_state, ServerState::Running);
+        assert!(!hub.server.upgrading);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stopped_worker_without_handle_passes_the_sender_gate() {
+        let mut hub = create_test_hub();
+        let (token, mut client) = register_observable_client(&mut hub);
+        let mut worker = register_dying_worker(&mut hub);
+        worker.child.0.kill().expect("terminate test worker");
+        worker.child.0.wait().expect("observe test worker exit");
+        let session = hub.server.workers.get_mut(&worker.token).expect("worker");
+        session.run_state = RunState::Stopped;
+        assert!(Server::observe_worker_pidfd_exit(session));
+        let dir = tempfile::tempdir().expect("candidate directory");
+        hub.server.executable_path = dir.path().join("absent").display().to_string();
+
+        upgrade_main(&mut hub, token);
+        flush_client_responses(&mut hub, token, &mut client);
+        let failure = client.read_message().expect("upgrade refusal");
+        assert_eq!(failure.status, ResponseStatus::Failure as i32);
+        assert!(failure.message.contains("protocol probe"), "{failure:?}");
+        hub.restored_worker_tokens.insert(worker.token);
+        hub.collect_unreferenced_restored_stopped_workers();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_retained_stopped_worker_restores_routes(previous_handle: bool) {
+        use std::os::fd::{AsFd, BorrowedFd};
+
+        let mut hub = create_test_hub();
+        hub.server.config.command_buffer_size = 4096;
+        hub.server.config.max_command_buffer_size = 65536;
+        let accepted = std::os::unix::net::UnixStream::pair().expect("client pair");
+        accepted
+            .1
+            .set_nonblocking(true)
+            .expect("nonblocking client");
+        hub.register_client(UnixStream::from_std(accepted.1));
+        let client_token = *hub.clients.keys().next().expect("upgrade client");
+        let worker_id = hub.server.next_worker_id();
+        let mut worker = register_waitable_worker(&mut hub, worker_id);
+        let session = hub.server.workers.get_mut(&worker.token).expect("worker");
+        session.run_state = RunState::Running;
+        hub.server.handle_client_request(
+            hub.clients.get_mut(&client_token).expect("client"),
+            RequestType::Status(Status {}).into(),
+        );
+        let (route, task) = hub
+            .server
+            .in_flight
+            .iter()
+            .next()
+            .map(|(route, task)| (route.to_owned(), *task))
+            .expect("status task owns a worker route");
+
+        worker.child.0.kill().expect("terminate stand-in");
+        worker.child.0.wait().expect("observe test worker exit");
+        let session = hub.server.workers.get_mut(&worker.token).expect("worker");
+        session.run_state = RunState::Stopped;
+        if previous_handle {
+            assert!(session.exit_handle.is_some());
+            session.process_stop_proven = true;
+        } else {
+            assert!(Server::observe_worker_pidfd_exit(session));
+        }
+        hub.restored_worker_tokens.insert(worker.token);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&worker.token));
+        let data = hub
+            .generate_upgrade_data(client_token)
+            .expect("snapshot hub");
+        let mut wire = serde_json::to_value(data).expect("encode snapshot");
+        assert_eq!(
+            wire["snapshot"]["workers"][0]["has_exit_handle"],
+            serde_json::Value::Null
+        );
+        // This restore stays in-process. Create close-on-exec copies
+        // atomically so a parallel test's child cannot keep them after exec.
+        let listener = hub
+            .server
+            .unix_listener
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("duplicate listener");
+        let client = hub.clients[&client_token]
+            .channel
+            .sock
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("duplicate client channel");
+        let session = &hub.server.workers[&worker.token];
+        let channel = session
+            .channel
+            .sock
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("duplicate worker channel");
+        // SAFETY: the old session owns the SCM descriptor throughout the clone.
+        let scm = unsafe { BorrowedFd::borrow_raw(session.scm_fd().expect("worker SCM")) }
+            .try_clone_to_owned()
+            .expect("duplicate worker SCM");
+        wire["snapshot"]["command_socket_fd"] = listener.as_raw_fd().into();
+        wire["snapshot"]["clients"][0]["channel_fd"] = client.as_raw_fd().into();
+        wire["snapshot"]["workers"][0]["channel_fd"] = channel.as_raw_fd().into();
+        wire["snapshot"]["workers"][0]["scm_fd"] = scm.as_raw_fd().into();
+        let data = serde_json::from_value(wire).expect("decode snapshot");
+        for fd in [listener, client, channel, scm] {
+            let _ = fd.into_raw_fd();
+        }
+
+        let mut restored = CommandHub::prepare_from_upgrade_data(data, None, Vec::new())
+            .expect("stopped record requires no exit handle")
+            .activate()
+            .expect("activate snapshot");
+        assert_eq!(restored.server.in_flight.get(&route), Some(&task));
+        assert!(restored.server.workers[&worker.token].process_stop_proven);
+        assert!(restored.server.workers[&worker.token].exit_handle.is_none());
+        restored.collect_unreferenced_restored_stopped_workers();
+        assert!(restored.server.workers.contains_key(&worker.token));
+
+        for hub in [&mut hub, &mut restored] {
+            hub.fail_in_flight_requests_of_worker(worker_id);
+            hub.finish_ready_tasks(Instant::now());
+            hub.collect_unreferenced_restored_stopped_workers();
+            assert!(!hub.server.in_flight.contains_key(&route));
+            assert!(!hub.server.workers.contains_key(&worker.token));
+            assert_eq!(hub.live_task_count(), 0);
+        }
+        assert!(wait_for_eof(&mut worker.channel_peer.sock, "stopped worker channel").is_ok());
+        assert!(wait_for_eof(&mut worker.scm_peer, "stopped worker SCM").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stopped_worker_after_pidfd_poll_restores_routes() {
+        assert_retained_stopped_worker_restores_routes(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_stopped_worker_with_an_exit_handle_restores_routes() {
+        assert_retained_stopped_worker_restores_routes(true);
+    }
+
+    #[test]
+    fn a_successful_kill_request_is_not_serialized_as_a_proven_worker_exit() {
+        let mut hub = create_test_hub();
+        let (client, _peer) = register_observable_client(&mut hub);
+        let mut worker = register_dying_worker(&mut hub);
+        assert_eq!(
+            hub.server.close_worker_with(&worker.token, |_| Ok(())),
+            WorkerTermination::KillRequested
+        );
+        let session = &hub.server.workers[&worker.token];
+        let wire = serde_json::to_value(session.snapshot()).expect("serialize stopped worker");
+        assert_eq!(wire["process_stop_proven"], false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(wire["has_exit_handle"], true);
+        let assert_refused = |hub: &CommandHub| {
+            assert!(matches!(
+                hub.generate_upgrade_data(client),
+                Err(HubError::InvalidUpgradeSnapshot(reason)) if reason == UNCONFIRMED_WORKER_EXIT
+            ));
+        };
+        assert_refused(&hub);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&worker.token));
+        assert_refused(&hub);
+
+        worker.child.0.kill().expect("terminate stand-in");
+        observe_owned_exit(&mut hub, worker.token);
+        hub.collect_unreferenced_restored_stopped_workers();
+        hub.generate_upgrade_data(client)
+            .expect("observed exit allows snapshot");
     }
 
     /// `register_client` clamps a client channel's initial capacity to
@@ -4051,8 +5024,8 @@ mod tests {
             // by the snapshot; the old Hub must not close them as well.
             std::mem::forget(hub);
 
-            let paused =
-                CommandHub::prepare_from_upgrade_data(data, None).unwrap_or_else(|error| {
+            let paused = CommandHub::prepare_from_upgrade_data(data, None, Vec::new())
+                .unwrap_or_else(|error| {
                     panic!(
                         "max_command_buffer_size={max_command_buffer_size}: a clamped client \
                      channel must restore, got {error}"
@@ -4106,7 +5079,7 @@ mod tests {
             wire["snapshot"]["clients"][0]["channel_fd"] = client_fd.as_raw_fd().into();
             let data = serde_json::from_value(wire).expect("legacy task snapshot deserializes");
 
-            match CommandHub::prepare_from_upgrade_data(data, None) {
+            match CommandHub::prepare_from_upgrade_data(data, None, Vec::new()) {
                 Err(HubError::RestoreTask(TaskSnapshotError::MissingListenerHandoffManifest)) => {
                     // Task restoration precedes adoption of the client channel.
                     drop(client_fd);
@@ -4664,6 +5637,373 @@ mod tests {
         }
     }
 
+    struct LegacyReplacementFixture {
+        hub: CommandHub,
+        source_peer: Channel<WorkerResponse, WorkerRequest>,
+        _source_scm: OwnedFd,
+        replacement_token: Token,
+        child: Pid,
+    }
+
+    impl Drop for LegacyReplacementFixture {
+        fn drop(&mut self) {
+            let recorded_pid = self
+                .hub
+                .server
+                .workers
+                .get(&self.replacement_token)
+                .map(|worker| worker.pid);
+            if recorded_pid == Some(self.child.as_raw())
+                && waitpid(self.child, Some(WaitPidFlag::WNOHANG)) == Ok(WaitStatus::StillAlive)
+            {
+                kill_and_reap_child(self.child.as_raw(), "test replacement");
+            }
+        }
+    }
+
+    impl LegacyReplacementFixture {
+        fn timed_out() -> Self {
+            use sozu_command_lib::config::{ConfigBuilder, FileConfig};
+
+            let mut hub = create_test_hub();
+            hub.server.config = ConfigBuilder::new(
+                FileConfig {
+                    max_connections: Some(16),
+                    min_buffers: Some(4),
+                    max_buffers: Some(32),
+                    worker_timeout: Some(1),
+                    ..Default::default()
+                },
+                "",
+            )
+            .into_config()
+            .expect("worker config");
+
+            let dir = tempfile::tempdir().expect("worker wrapper directory");
+            let wrapper = dir.path().join("worker");
+            let executable = std::env::current_exe().expect("test executable");
+            let executable = executable.to_string_lossy().replace('\'', "'\"'\"'");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexport SOZU_TEST_LEGACY_WORKER_ARGS=\"$*\"\nexec '{executable}' --exact {}\n",
+                    concat!(module_path!(), "::legacy_replacement_denies_incomplete_fanout")
+                        .split_once("::")
+                        .expect("libtest module path")
+                        .1,
+                ),
+            )
+            .expect("write worker wrapper");
+            std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
+                .expect("make worker wrapper executable");
+            hub.server.executable_path = wrapper.to_string_lossy().into_owned();
+            let (upgrade_client, _upgrade_peer) = register_observable_client(&mut hub);
+            let (mut source_peer, source_scm, scm_peer) = listener_handoff_test_worker(&mut hub);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("source listener");
+            listener
+                .set_nonblocking(true)
+                .expect("worker listener is nonblocking");
+            let socket_address = listener.local_addr().expect("source address");
+            let address = add_active_http_listener(&mut hub, socket_address.port());
+
+            let (server, client) = hub.get_client_mut(&upgrade_client).expect("upgrade client");
+            server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+            let order = next_listener_handoff_order(&mut hub, &mut source_peer);
+            assert!(matches!(
+                order.content.request_type,
+                Some(RequestType::ReturnListenSockets(_))
+            ));
+            ScmSocket::new(scm_peer.as_raw_fd())
+                .expect("source SCM")
+                .send_listeners(&Listeners {
+                    http: vec![(address.into(), listener.as_raw_fd())],
+                    ..Default::default()
+                })
+                .expect("transfer the source's only listener");
+            drop(listener);
+            hub.handle_worker_response(7, status_answer(&order.id, ResponseStatus::Ok));
+            hub.finish_ready_tasks(Instant::now());
+            let replacement = hub
+                .server
+                .get_active_worker_by_id(8)
+                .expect("launched child");
+            let mut fixture = Self {
+                replacement_token: replacement.token,
+                child: Pid::from_raw(replacement.pid),
+                hub,
+                source_peer,
+                _source_scm: source_scm,
+            };
+
+            let status = fixture.read_child_reply();
+            assert_eq!(status.status(), ResponseStatus::Ok, "{status:?}");
+            assert!(status.id.starts_with("8-") && status.id.ends_with("-0"));
+            let probe = || {
+                let timeout = Duration::from_secs(3);
+                let mut probe = std::net::TcpStream::connect_timeout(&socket_address, timeout)
+                    .expect("connect to the inherited listener");
+                probe
+                    .set_read_timeout(Some(timeout))
+                    .expect("probe timeout");
+                probe
+                    .write_all(b"GET / HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+                    .expect("send request to replacement");
+                let mut response = String::new();
+                probe.read_to_string(&mut response).expect("HTTP response");
+                assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+            };
+            probe();
+            DENIED_WORKER_KILL.with(|denied| denied.set(Some(fixture.child.as_raw())));
+            // The real child returned Status and served HTTP. Hold its reply
+            // out of dispatch until the supervisor's readiness deadline passes.
+            fixture
+                .hub
+                .finish_ready_tasks(Instant::now() + Duration::from_secs(2));
+            assert_eq!(
+                worker_state(&fixture.hub.server, 8),
+                Some(RunState::Stopped)
+            );
+            assert!(!fixture.hub.server.workers[&fixture.replacement_token].process_stop_proven);
+            fixture.hub.handle_worker_response(8, status);
+            probe();
+            fixture
+        }
+
+        fn read_child_reply(&mut self) -> WorkerResponse {
+            read_replacement_reply(&mut self.hub, self.replacement_token)
+        }
+
+        fn end_child(child: Pid) {
+            assert_eq!(
+                waitpid(child, Some(WaitPidFlag::WNOHANG)),
+                Ok(WaitStatus::StillAlive)
+            );
+            kill(child, Signal::SIGKILL).expect("end the test child's wait");
+        }
+    }
+
+    fn read_replacement_reply(hub: &mut CommandHub, token: Token) -> WorkerResponse {
+        let child = hub.server.workers.get_mut(&token).expect("replacement");
+        child.update_readiness(Ready::WRITABLE);
+        if child.channel.back_buf.available_data() > 0 {
+            child.channel.writable().expect("flush the child order");
+        }
+        // Bounded read on the test driver only. No reply is routed until
+        // the test explicitly hands it to the supervisor.
+        child.channel.blocking().expect("blocking test read");
+        let reply = child
+            .channel
+            .read_message_blocking_timeout(Some(Duration::from_secs(3)));
+        child
+            .channel
+            .nonblocking()
+            .expect("restore nonblocking I/O");
+        reply.expect("real child acknowledgement")
+    }
+
+    #[test]
+    fn legacy_replacement_denies_incomplete_fanout() {
+        use clap::Parser;
+        use sozu_command_lib::proto::command::{CloseSessions, MetricDetail, SetMetricDetail};
+
+        if let Ok(args) = std::env::var("SOZU_TEST_LEGACY_WORKER_ARGS") {
+            let args = crate::cli::Args::parse_from(
+                std::iter::once("sozu").chain(args.split_ascii_whitespace()),
+            );
+            let crate::cli::SubCmd::Worker {
+                id,
+                fd,
+                scm,
+                configuration_state_fd,
+                command_buffer_size,
+                max_command_buffer_size,
+                listener_scm_batches,
+                paused_listener_transfer,
+            } = args.cmd
+            else {
+                panic!("only the worker entry point is used");
+            };
+            assert!(!listener_scm_batches && paused_listener_transfer.is_none());
+            // SAFETY: the worker wrapper inherited this open command fd from
+            // the supervisor. Keep a separate owner through the worker call.
+            let command = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+                .try_clone_to_owned()
+                .expect("duplicate the inherited command socket");
+            crate::worker::begin_worker_process(
+                fd,
+                scm,
+                configuration_state_fd,
+                id,
+                command_buffer_size,
+                max_command_buffer_size.unwrap_or(DEFAULT_MAX_COMMAND_BUFFER_SIZE),
+                ListenerBootstrap::default(),
+            )
+            .expect("run headerless replacement");
+            // A concurrent test fork may hold another copy of this endpoint.
+            // Send EOF explicitly after the real stop acknowledgement, then
+            // hold process exit so the supervisor must still check waitpid.
+            std::os::unix::net::UnixStream::from(command)
+                .shutdown(Shutdown::Both)
+                .expect("close the stopped worker's command stream");
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let mut fixture = LegacyReplacementFixture::timed_out();
+        let hub = &mut fixture.hub;
+        let (token, mut peer) = register_observable_client(hub);
+        for request in [
+            RequestType::SetMaxConnectionsPerIp(37),
+            RequestType::CloseSessions(CloseSessions {
+                cluster_id: "service".to_owned(),
+                ..Default::default()
+            }),
+            RequestType::SetMetricDetail(SetMetricDetail {
+                client_id: "dashboard".to_owned(),
+                detail: Some(MetricDetail::DetailBackend.into()),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            }),
+            RequestType::UpgradeWorker(8),
+        ] {
+            let (server, client) = hub.get_client_mut(&token).unwrap();
+            server.handle_client_request(client, request.to_owned().into());
+            flush_client_responses(hub, token, &mut peer);
+            let reply = peer.read_message().expect("admission response");
+            assert_eq!(
+                reply.status(),
+                ResponseStatus::Failure,
+                "{request:?}: {reply:?}"
+            );
+            assert!(reply.message.contains("replacement worker"), "{reply:?}");
+            assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Some(delay) = hub.next_poll_timeout(Instant::now()) {
+            assert!(Instant::now() < deadline, "the failed fence must answer");
+            std::thread::sleep(delay.max(Duration::from_millis(1)));
+            hub.finish_ready_tasks(Instant::now());
+        }
+        assert_eq!(hub.live_task_count(), 0);
+        assert!(matches!(
+            hub.generate_upgrade_data(token),
+            Err(HubError::RestoreTask(
+                TaskSnapshotError::ListenerHandoffInFlight
+            ))
+        ));
+        assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+
+        let (server, client) = hub.get_client_mut(&token).unwrap();
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        assert!(hub.server.worker_upgrade_in_flight(7));
+        assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+
+        LegacyReplacementFixture::end_child(fixture.child);
+        hub.wait_for_test_replacement_fence(7);
+        assert_eq!(hub.server.workers[&fixture.replacement_token].pid, 0);
+        let restore = next_listener_handoff_order(hub, &mut fixture.source_peer);
+        assert!(matches!(
+            restore.content.request_type,
+            Some(RequestType::ActivateListener(_))
+        ));
+        hub.handle_worker_response(7, status_answer(&restore.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert!(!hub.server.listener_handoff_has_fanout_gap());
+
+        let (server, client) = hub.get_client_mut(&token).unwrap();
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        assert!(matches!(
+            next_listener_handoff_order(hub, &mut fixture.source_peer)
+                .content
+                .request_type,
+            Some(RequestType::ReturnListenSockets(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_replacement_shutdown_waits_for_the_exact_child_exit() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        assert_legacy_replacement_shutdown_waits_for_exit(RequestType::HardStop(HardStop {}));
+    }
+
+    #[test]
+    fn legacy_replacement_soft_stop_waits_for_the_exact_child_exit() {
+        assert_legacy_replacement_shutdown_waits_for_exit(RequestType::SoftStop(SoftStop {}));
+    }
+
+    fn assert_legacy_replacement_shutdown_waits_for_exit(stop: RequestType) {
+        let mut fixture = LegacyReplacementFixture::timed_out();
+        let (token, mut peer) = register_observable_client(&mut fixture.hub);
+        let (server, client) = fixture.hub.get_client_mut(&token).unwrap();
+        server.handle_client_request(client, stop.to_owned().into());
+        let source_stop = drain_worker_requests(&mut fixture.hub.server, &mut fixture.source_peer)
+            .into_iter()
+            .find(|order| order.content.request_type.as_ref() == Some(&stop))
+            .expect("stop is sent to the source");
+        fixture
+            .hub
+            .handle_worker_response(7, status_answer(&source_stop.id, ResponseStatus::Ok));
+        fixture.hub.finish_ready_tasks(Instant::now());
+        assert_eq!(
+            fixture.hub.server.run_state,
+            ServerState::WorkersStopping,
+            "shutdown cannot finish while the omitted child still serves"
+        );
+        let mut progress_count = 1;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut child_stop = fixture.read_child_reply();
+        while child_stop.status() == ResponseStatus::Processing {
+            assert!(matches!(stop, RequestType::SoftStop(_)));
+            assert!(Instant::now() < deadline, "soft stop owes a terminal reply");
+            let request_id = child_stop.id.to_owned();
+            fixture.hub.handle_worker_response(8, child_stop);
+            progress_count += 1;
+            child_stop = fixture.read_child_reply();
+            assert_eq!(child_stop.id, request_id);
+        }
+        assert_eq!(child_stop.status(), ResponseStatus::Ok);
+        fixture.hub.handle_worker_response(8, child_stop);
+        let child_channel = &mut fixture
+            .hub
+            .server
+            .workers
+            .get_mut(&fixture.replacement_token)
+            .unwrap()
+            .channel;
+        wait_for_eof(&mut child_channel.sock, "replacement command channel")
+            .expect("real command EOF");
+        fixture
+            .hub
+            .on_worker_channel_closed(&fixture.replacement_token, 8);
+        fixture.hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(&mut fixture.hub, token, &mut peer);
+        let replies = crate::command::sessions::extract_messages(&mut peer);
+        assert_eq!(
+            replies.iter().map(Response::status).collect::<Vec<_>>(),
+            vec![ResponseStatus::Processing; progress_count],
+            "a stop ACK and command EOF are insufficient"
+        );
+        assert_eq!(fixture.hub.server.run_state, ServerState::WorkersStopping);
+
+        LegacyReplacementFixture::end_child(fixture.child);
+        assert_eq!(
+            next_stop_response(&mut fixture.hub, token, &mut peer).status(),
+            ResponseStatus::Ok
+        );
+        assert_eq!(fixture.hub.server.run_state, ServerState::Stopping);
+        assert_eq!(
+            fixture.hub.server.workers[&fixture.replacement_token].pid,
+            0
+        );
+        assert_eq!(
+            waitpid(fixture.child, Some(WaitPidFlag::WNOHANG)),
+            Err(Errno::ECHILD)
+        );
+    }
+
     /// `upgrade --worker` at its readiness stage: worker 7 serves (a positive
     /// owned child), worker 8 is the `NotAnswering` replacement (another owned
     /// child, so a fence has a real target), worker 9 is an unrelated
@@ -4719,8 +6059,9 @@ mod tests {
             }
         }
 
+        hub.server.retain_listener_handoff_replacement(7, 8, None);
         let task_id = hub.server.new_task(
-            crate::command::upgrade::awaiting_readiness_task(client_token, old_token, 7, 8),
+            crate::command::upgrade::awaiting_readiness_task(client_token, old_token, 7, 8, None),
             Timeout::Default,
         );
         hub.server.scatter_on_matching(
@@ -4759,13 +6100,15 @@ mod tests {
         /// terminated, the old worker still serves and was never told to
         /// stop, and the client got exactly one terminal failure.
         fn assert_refused(&mut self) {
-            // bounded and nonblocking: an unfenced replacement fails here
-            // at once, the `OwnedChild` guards reap both children on unwind
-            let new_status = self
-                .new_child
-                .observe_exit(1_000_000)
-                .expect("the fenced replacement must have exited");
-            assert!(!new_status.success(), "the replacement was killed");
+            self.hub.wait_for_test_replacement_fence(7);
+            assert_eq!(
+                waitpid(
+                    Pid::from_raw(self.new_child.0.id() as pid_t),
+                    Some(WaitPidFlag::WNOHANG)
+                ),
+                Err(Errno::ECHILD),
+                "the supervisor reaped the fenced replacement"
+            );
             assert_eq!(worker_state(&self.hub.server, 8), Some(RunState::Stopped));
             assert_eq!(
                 self.hub.server.workers[&self.old_token].run_state,
@@ -4868,6 +6211,7 @@ mod tests {
             RunState::Running
         );
 
+        fixture.hub.wait_for_test_replacement_fence(7);
         let to_old = drain_worker_requests(&mut fixture.hub.server, &mut fixture.old_side);
         let reactivated = to_old.iter().any(|request| {
             matches!(
@@ -4915,6 +6259,7 @@ mod tests {
 
     /// The `ActivateListener` requests the old worker (worker 7) was sent.
     fn reactivation_requests(fixture: &mut UpgradeReadinessFixture) -> Vec<WorkerRequest> {
+        fixture.hub.wait_for_test_replacement_fence(7);
         drain_worker_requests(&mut fixture.hub.server, &mut fixture.old_side)
             .into_iter()
             .filter(|request| {
@@ -5067,6 +6412,7 @@ mod tests {
             .handle_worker_response(8, status_answer(&id, ResponseStatus::Failure));
         fixture.hub.finish_ready_tasks(Instant::now());
 
+        fixture.hub.wait_for_test_replacement_fence(7);
         assert!(
             drain_worker_requests(&mut fixture.hub.server, &mut fixture.old_side).is_empty(),
             "a draining worker must not be told to listen again"
@@ -5122,7 +6468,7 @@ mod tests {
             .handle_worker_response(7, status_answer(&request_id, ResponseStatus::Ok));
         fixture.hub.finish_ready_tasks(Instant::now());
 
-        let requests = reactivation_requests(&mut fixture);
+        let requests = drain_worker_requests(&mut fixture.hub.server, &mut fixture.old_side);
         assert!(
             requests.iter().any(|request| matches!(
                 &request.content.request_type,
@@ -5265,7 +6611,7 @@ mod tests {
     ///
     /// TO SEE THIS RED: make `upgrade_worker` always send
     /// `ReturnListenSockets`; the first request assertion observes the legacy
-    /// destructive handoff instead of `ListenerHandoff { prepare: true }`.
+    /// destructive handoff instead of a reversible prepare.
     #[test]
     fn oversized_worker_upgrade_prepares_then_requests_one_listener_batch() {
         let mut hub = create_test_hub();
@@ -5283,7 +6629,9 @@ mod tests {
             .iter()
             .find_map(|request| match &request.content.request_type {
                 Some(RequestType::ListenerHandoff(handoff))
-                    if handoff.prepare == Some(true) && handoff.batch.is_none() =>
+                    if handoff.prepare == Some(false)
+                        && !handoff.resume()
+                        && handoff.batch.is_none() =>
                 {
                     Some((request.id.clone(), handoff.transfer_id.clone()))
                 }
@@ -5915,6 +7263,1080 @@ mod tests {
         assert!(fixture.new_child.0.try_wait().expect("try_wait").is_none());
     }
 
+    #[test]
+    fn reversible_handoff_refuses_listener_changes_until_replacement_activation() {
+        use sozu_command_lib::proto::command::{ActivateListener, ListListeners, ListenerType};
+
+        let hub = &mut create_test_hub();
+        hub.server.config.worker_timeout = 30;
+        let (upgrade_client, _upgrade_peer) = register_observable_client(hub);
+        let (mut old_peer, _old_scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (ref mut new_peer, _new_scm) = register_test_worker(&mut hub.server, 8, 4096, 65536);
+        let old_token = hub.server.get_active_worker_by_id(7).expect("source").token;
+        let (client_token, mut client_peer) = register_observable_client(hub);
+        let address = add_active_http_listener(hub, 10_000);
+        let key = address.to_owned().into();
+        hub.server
+            .state
+            .http_listeners
+            .get_mut(&key)
+            .unwrap()
+            .active = false;
+        let activate = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        hub.server
+            .retain_listener_handoff_replacement(7, 8, "transfer".to_owned());
+        let job = crate::command::upgrade::awaiting_readiness_task(
+            upgrade_client,
+            old_token,
+            7,
+            8,
+            Some("transfer".to_owned()),
+        );
+        hub.server.begin_worker_initialization(8, job);
+        let initial_status = next_listener_handoff_order(hub, new_peer);
+        assert!(matches!(
+            initial_status.content.request_type,
+            Some(RequestType::Status(_))
+        ));
+        hub.handle_worker_response(8, status_answer(&initial_status.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        let resume = next_listener_handoff_order(hub, new_peer);
+        assert!(matches!(
+            resume.content.request_type,
+            Some(RequestType::ListenerHandoff(handoff)) if handoff.resume()
+        ));
+
+        let temp = tempfile::tempdir().expect("temporary configuration directory");
+        let unopened = temp.path().join("unopened").display().to_string();
+        for active in [false, true] {
+            if active {
+                hub.finish_ready_tasks(Instant::now());
+            }
+            for request in [
+                activate.clone(),
+                RequestType::LoadState(unopened.clone()),
+                RequestType::ReloadConfiguration(unopened.clone()),
+            ] {
+                let (server, client) = hub.get_client_mut(&client_token).expect("client");
+                server.handle_client_request(client, request.clone().into());
+                let worker_orders = drain_worker_requests(&mut hub.server, new_peer);
+                assert!(
+                    worker_orders.is_empty(),
+                    "a paused replacement received a listener mutation: {worker_orders:?}"
+                );
+                assert!(!hub.server.state.http_listeners[&key].active);
+                flush_client_responses(hub, client_token, &mut client_peer);
+                let response = client_peer.read_message().expect("immediate busy response");
+                assert_eq!(response.status, ResponseStatus::Failure as i32);
+                assert!(
+                    response.message.contains("listener handoff"),
+                    "{request:?}: {response:?}"
+                );
+            }
+            assert!(matches!(
+                hub.generate_upgrade_data(client_token),
+                Err(HubError::RestoreTask(
+                    TaskSnapshotError::WorkerReadinessInFlight
+                ))
+            ));
+        }
+
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::ListListeners(ListListeners {}).into());
+        flush_client_responses(hub, client_token, &mut client_peer);
+        assert_eq!(
+            client_peer.read_message().unwrap().status,
+            ResponseStatus::Ok as i32
+        );
+
+        let safe = RequestType::SetMaxConnectionsPerIp(37);
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, safe.clone().into());
+        for (id, peer) in [(8, &mut *new_peer), (7, &mut old_peer)] {
+            let order = next_listener_handoff_order(hub, peer);
+            assert_eq!(order.content.request_type, Some(safe.clone()));
+            hub.handle_worker_response(id, status_answer(&order.id, ResponseStatus::Ok));
+        }
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, client_token, &mut client_peer);
+        assert_eq!(
+            client_peer.read_message().unwrap().status,
+            ResponseStatus::Processing as i32
+        );
+        assert_eq!(
+            client_peer.read_message().unwrap().status,
+            ResponseStatus::Ok as i32
+        );
+
+        hub.handle_worker_response(8, status_answer(&resume.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopping));
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, activate.clone().into());
+        assert_eq!(
+            next_listener_handoff_order(hub, new_peer)
+                .content
+                .request_type,
+            Some(activate),
+            "listener activation is admitted while the source drains"
+        );
+        assert!(hub.server.state.http_listeners[&key].active);
+    }
+
+    fn start_unacknowledged_replacement_activation(
+        hub: &mut CommandHub,
+        client_token: Token,
+        (source_id, replacement_id): (WorkerId, WorkerId),
+        replacement_peer: &mut Channel<WorkerResponse, WorkerRequest>,
+    ) -> WorkerRequest {
+        let source_token = hub.server.get_active_worker_by_id(source_id).unwrap().token;
+        let transfer_id = "test-recovery".to_owned();
+        hub.server.retain_listener_handoff_replacement(
+            source_id,
+            replacement_id,
+            transfer_id.to_owned(),
+        );
+        let job = crate::command::upgrade::awaiting_readiness_task(
+            client_token,
+            source_token,
+            source_id,
+            replacement_id,
+            Some(transfer_id),
+        );
+        hub.server.begin_worker_initialization(replacement_id, job);
+        let initial_status = next_listener_handoff_order(hub, replacement_peer);
+        assert!(matches!(
+            initial_status.content.request_type,
+            Some(RequestType::Status(_))
+        ));
+        hub.handle_worker_response(
+            replacement_id,
+            status_answer(&initial_status.id, ResponseStatus::Ok),
+        );
+        hub.finish_ready_tasks(Instant::now());
+        let activate = next_listener_handoff_order(hub, replacement_peer);
+        assert!(
+            matches!(&activate.content.request_type, Some(RequestType::ListenerHandoff(handoff)) if handoff.resume())
+        );
+        activate
+    }
+
+    #[test]
+    fn reversible_activation_timeout_preserves_consumed_tcp_and_udp() {
+        reversible_activation_with_live_replacement(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reversible_activation_half_close_recovers_after_live_replacement_exits() {
+        reversible_activation_with_live_replacement(true);
+    }
+
+    fn reversible_activation_with_live_replacement(half_close: bool) {
+        use clap::Parser;
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        use sozu_command_lib::{
+            config::{ConfigBuilder, FileConfig, ListenerBuilder},
+            proto::command::{
+                ActivateListener, AddBackend, Cluster, ListenerType, LoadBalancingParams,
+                RequestTcpFrontend, RequestUdpFrontend,
+            },
+        };
+
+        if let Ok(args) = std::env::var("SOZU_TEST_PAUSED_WORKER_ARGS") {
+            let args = crate::cli::Args::parse_from(
+                std::iter::once("sozu").chain(args.split_ascii_whitespace()),
+            );
+            let crate::cli::SubCmd::Worker {
+                id,
+                fd,
+                scm,
+                configuration_state_fd,
+                command_buffer_size,
+                max_command_buffer_size,
+                listener_scm_batches,
+                paused_listener_transfer,
+            } = args.cmd
+            else {
+                panic!("only the worker entry point is used");
+            };
+            assert!(paused_listener_transfer.is_some());
+            crate::worker::begin_worker_process(
+                fd,
+                scm,
+                configuration_state_fd,
+                id,
+                command_buffer_size,
+                max_command_buffer_size.unwrap_or(DEFAULT_MAX_COMMAND_BUFFER_SIZE),
+                ListenerBootstrap {
+                    batched: listener_scm_batches,
+                    paused_transfer: paused_listener_transfer.as_deref(),
+                },
+            )
+            .expect("run replacement worker");
+            return;
+        }
+
+        let mut hub = create_test_hub();
+        hub.server.config = ConfigBuilder::new(
+            FileConfig {
+                max_connections: Some(16),
+                min_buffers: Some(4),
+                max_buffers: Some(32),
+                worker_timeout: Some(1),
+                ..Default::default()
+            },
+            "",
+        )
+        .into_config()
+        .expect("worker configuration");
+        let dir = tempfile::tempdir().expect("worker wrapper directory");
+        let wrapper = dir.path().join("worker");
+        let executable = std::env::current_exe().unwrap();
+        let executable = executable.to_string_lossy().replace('\'', "'\"'\"'");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport SOZU_TEST_PAUSED_WORKER_ARGS=\"$*\"\nexec '{executable}' --exact {}\n",
+                concat!(module_path!(), "::reversible_activation_timeout_preserves_consumed_tcp_and_udp")
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755)).unwrap();
+        hub.server.executable_path = wrapper.to_string_lossy().into_owned();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp_backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp_backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        udp.set_nonblocking(true).unwrap();
+        tcp_backend.set_nonblocking(true).unwrap();
+        let tcp_address = tcp.local_addr().unwrap();
+        let udp_address = udp.local_addr().unwrap();
+        for (cluster, address, backend, proxy, add, frontend) in [
+            (
+                "tcp",
+                tcp_address,
+                tcp_backend.local_addr().unwrap(),
+                ListenerType::Tcp,
+                RequestType::AddTcpListener(
+                    ListenerBuilder::new_tcp(tcp_address.into())
+                        .to_tcp(None)
+                        .unwrap(),
+                ),
+                RequestType::AddTcpFrontend(RequestTcpFrontend {
+                    cluster_id: "tcp".to_owned(),
+                    address: tcp_address.into(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "udp",
+                udp_address,
+                udp_backend.local_addr().unwrap(),
+                ListenerType::Udp,
+                RequestType::AddUdpListener(
+                    ListenerBuilder::new_udp(udp_address.into())
+                        .to_udp(None)
+                        .unwrap(),
+                ),
+                RequestType::AddUdpFrontend(RequestUdpFrontend {
+                    cluster_id: "udp".to_owned(),
+                    address: udp_address.into(),
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            for request in [
+                add,
+                RequestType::ActivateListener(ActivateListener {
+                    address: address.into(),
+                    proxy: proxy.into(),
+                    ..Default::default()
+                }),
+                RequestType::AddCluster(Cluster {
+                    cluster_id: cluster.to_owned(),
+                    ..Default::default()
+                }),
+                frontend,
+                RequestType::AddBackend(AddBackend {
+                    cluster_id: cluster.to_owned(),
+                    backend_id: "test".to_owned(),
+                    address: backend.into(),
+                    load_balancing_parameters: Some(LoadBalancingParams::default()),
+                    ..Default::default()
+                }),
+            ] {
+                hub.server
+                    .state
+                    .dispatch(&request.into())
+                    .expect("configure the traffic path");
+            }
+        }
+
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (source_peer, source_scm, _scm_peer) = listener_handoff_test_worker(&mut hub);
+        let source_token = hub.server.get_active_worker_by_id(7).unwrap().token;
+        let transfer = "paused-replacement";
+        let (replacement_id, replacement_token) = hub
+            .server
+            .launch_worker_awaiting_status(
+                Some(Listeners {
+                    tcp: vec![(tcp_address.into(), tcp.try_clone().unwrap().into_raw_fd())],
+                    udp: vec![(udp_address.into(), udp.try_clone().unwrap().into_raw_fd())],
+                    ..Default::default()
+                }),
+                Some((7, transfer)),
+                |id| {
+                    crate::command::upgrade::awaiting_readiness_task(
+                        client_token,
+                        source_token,
+                        7,
+                        id,
+                        Some(transfer.to_owned()),
+                    )
+                },
+            )
+            .expect("launch the paused replacement");
+        hub.server
+            .retain_listener_handoff_replacement(7, replacement_id, transfer.to_owned());
+        let mut fixture = LegacyReplacementFixture {
+            child: Pid::from_raw(hub.server.workers[&replacement_token].pid),
+            hub,
+            source_peer,
+            _source_scm: source_scm,
+            replacement_token,
+        };
+        for _ in 0..2 {
+            fixture.hub.advance_listener_forwards();
+        }
+        assert!(fixture.hub.server.listener_forwards.is_empty());
+        let hub = &mut fixture.hub;
+        let timeout = Duration::from_secs(3);
+        let mut tcp_client = TcpStream::connect_timeout(&tcp_address, timeout).unwrap();
+        tcp_client.set_read_timeout(Some(timeout)).unwrap();
+        tcp_client.write_all(b"queued").unwrap();
+        let udp_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_client.set_read_timeout(Some(timeout)).unwrap();
+        udp_backend.set_read_timeout(Some(timeout)).unwrap();
+        udp_client.send_to(b"queued datagram", udp_address).unwrap();
+
+        let status = read_replacement_reply(hub, replacement_token);
+        assert_eq!(status.status(), ResponseStatus::Ok);
+        assert_eq!(
+            tcp_backend.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let mut bytes = [0; 32];
+        assert_eq!(
+            udp.peek_from(&mut bytes).unwrap().0,
+            b"queued datagram".len()
+        );
+        hub.handle_worker_response(replacement_id, status);
+        hub.finish_ready_tasks(Instant::now());
+        let lost_ack = read_replacement_reply(hub, replacement_token);
+        assert_eq!(lost_ack.status(), ResponseStatus::Ok);
+
+        let mut tcp_back = {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match tcp_backend.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "TCP connection did not reach its backend"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(err) => panic!("TCP backend accept: {err}"),
+                }
+            }
+        };
+        tcp_back.set_read_timeout(Some(timeout)).unwrap();
+        tcp_back.read_exact(&mut bytes[..6]).unwrap();
+        assert_eq!(&bytes[..6], b"queued");
+        let (len, upstream) = udp_backend
+            .recv_from(&mut bytes)
+            .expect("replacement forwarded UDP");
+        assert_eq!(&bytes[..len], b"queued datagram");
+        assert_eq!(
+            udp.peek_from(&mut bytes).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        if half_close {
+            let (mutation_token, mut mutation_peer) = register_observable_client(hub);
+            let worker = hub.server.workers.get_mut(&replacement_token).unwrap();
+            let endpoint_paths = [worker.channel.fd(), worker.scm_fd().unwrap()]
+                .map(|fd| format!("/proc/self/fd/{fd}"));
+            let endpoint_links = endpoint_paths
+                .each_ref()
+                .map(|path| std::fs::read_link(path).expect("open replacement descriptor"));
+            // Close only the response direction. The replacement can still read its
+            // command socket, so it keeps serving until main closes the other direction.
+            worker.channel.sock.shutdown(Shutdown::Read).unwrap();
+            tcp_back.write_all(b"still live").unwrap();
+            tcp_client.read_exact(&mut bytes[..10]).unwrap();
+            assert_eq!(&bytes[..10], b"still live");
+            worker.update_readiness(Ready::READABLE);
+            assert!(matches!(worker.ready(), WorkerResult::CloseSession));
+            hub.on_worker_channel_closed(&replacement_token, replacement_id);
+            assert!(!hub.server.workers[&replacement_token].process_stop_proven);
+            assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+
+            let mutation = RequestType::SetMaxConnectionsPerIp(37);
+            let (server, client) = hub.get_client_mut(&mutation_token).unwrap();
+            server.handle_client_request(client, mutation.to_owned().into());
+            flush_client_responses(hub, mutation_token, &mut mutation_peer);
+            let refusal = mutation_peer
+                .read_message()
+                .expect("fleet mutation refusal");
+            assert_eq!(refusal.status(), ResponseStatus::Failure);
+            assert!(
+                refusal.message.contains("replacement worker"),
+                "{refusal:?}"
+            );
+
+            hub.finish_ready_tasks(Instant::now());
+            hub.wait_for_test_replacement_fence(7);
+            assert_eq!(hub.server.workers[&replacement_token].pid, 0);
+            assert_eq!(
+                waitpid(fixture.child, Some(WaitPidFlag::WNOHANG)),
+                Err(Errno::ECHILD),
+                "main must reap the exact replacement before resuming the source"
+            );
+            assert_eq!(
+                tcp_backend.accept().unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                udp.peek_from(&mut bytes).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            let resume = next_listener_handoff_order(hub, &mut fixture.source_peer);
+            assert!(matches!(
+                resume.content.request_type,
+                Some(RequestType::ListenerHandoff(handoff))
+                    if handoff.resume() && handoff.transfer_id == transfer
+            ));
+            hub.collect_unreferenced_restored_stopped_workers();
+            assert!(!hub.server.workers.contains_key(&replacement_token));
+            for (path, link) in endpoint_paths.iter().zip(endpoint_links) {
+                assert_ne!(
+                    std::fs::read_link(path).ok(),
+                    Some(link),
+                    "{path} still open"
+                );
+            }
+            assert!(hub.server.listener_handoff_holds_listener_set());
+            hub.handle_worker_response(7, status_answer(&resume.id, ResponseStatus::Ok));
+            hub.finish_ready_tasks(Instant::now());
+            assert!(!hub.server.listener_handoff_holds_listener_set());
+            flush_client_responses(hub, client_token, &mut client_peer);
+            let replies = crate::command::sessions::extract_messages(&mut client_peer);
+            assert_eq!(replies.last().unwrap().status(), ResponseStatus::Failure);
+
+            let (server, client) = hub.get_client_mut(&mutation_token).unwrap();
+            server.handle_client_request(client, mutation.to_owned().into());
+            assert_eq!(
+                next_listener_handoff_order(hub, &mut fixture.source_peer)
+                    .content
+                    .request_type,
+                Some(mutation),
+                "the surviving source accepts mutations after recovery"
+            );
+            return;
+        }
+
+        let worker = hub.server.workers.get_mut(&replacement_token).unwrap();
+        let unrelated = WorkerRequest {
+            id: "x".repeat(worker.channel.max_buffer_size()),
+            content: RequestType::Status(Status {}).into(),
+        };
+        assert!(matches!(
+            worker.send(&unrelated),
+            Err(sozu_command_lib::channel::ChannelError::MessageTooLarge { .. })
+        ));
+        assert!(
+            Server::command_channel_open(worker),
+            "an oversized local request must leave the activation channel usable"
+        );
+
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(2));
+        assert_ne!(
+            worker_state(&hub.server, replacement_id),
+            Some(RunState::Stopped),
+            "an absent activation reply fenced the replacement that owns the TCP session and UDP flow"
+        );
+        assert!(drain_worker_requests(&mut hub.server, &mut fixture.source_peer).is_empty());
+        tcp_back.write_all(b"tcp reply").unwrap();
+        tcp_client.read_exact(&mut bytes[..9]).unwrap();
+        assert_eq!(&bytes[..9], b"tcp reply");
+        udp_backend.send_to(b"udp reply", upstream).unwrap();
+        let (len, origin) = udp_client.recv_from(&mut bytes).unwrap();
+        assert_eq!(origin, udp_address);
+        assert_eq!(&bytes[..len], b"udp reply");
+
+        let retry_ack = read_replacement_reply(hub, replacement_token);
+        assert_eq!(retry_ack.status(), ResponseStatus::Ok);
+        assert_ne!(
+            retry_ack.id, lost_ack.id,
+            "the retry has its own response route"
+        );
+        hub.handle_worker_response(replacement_id, retry_ack);
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(
+            worker_state(&hub.server, replacement_id),
+            Some(RunState::Running)
+        );
+        let stop = next_listener_handoff_order(hub, &mut fixture.source_peer);
+        assert!(matches!(
+            stop.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+        hub.handle_worker_response(7, status_answer(&stop.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(hub, client_token, &mut client_peer);
+        let replies = crate::command::sessions::extract_messages(&mut client_peer);
+        assert_eq!(replies.last().unwrap().status(), ResponseStatus::Ok);
+        assert!(hub.server.listener_handoff_replacements.is_empty());
+    }
+
+    #[test]
+    fn reversible_activation_unconfirmed_retains_ownership_after_client_deadline() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 1;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut source, _source_scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (mut replacement, _replacement_scm) =
+            register_test_worker(&mut hub.server, 8, 4096, 65536);
+        let activate = start_unacknowledged_replacement_activation(
+            &mut hub,
+            client_token,
+            (7, 8),
+            &mut replacement,
+        );
+        let expired = || Instant::now() + Duration::from_secs(2);
+
+        hub.finish_ready_tasks(expired());
+        let retry = next_listener_handoff_order(&mut hub, &mut replacement);
+        assert_eq!(retry.content, activate.content);
+        hub.handle_worker_response(8, status_answer(&activate.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(expired());
+        assert_eq!(hub.live_task_count(), 0);
+        assert!(hub.server.in_flight.is_empty());
+        assert!(hub.server.listener_handoff_replacements[&7].activation_requested);
+        assert!(drain_worker_requests(&mut hub.server, &mut source).is_empty());
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        let replies = crate::command::sessions::extract_messages(&mut client_peer);
+        assert_eq!(replies.last().unwrap().status(), ResponseStatus::Failure);
+        assert!(
+            replies
+                .last()
+                .unwrap()
+                .message
+                .contains("source worker 7 stays paused")
+        );
+
+        let (server, client) = hub.get_client_mut(&client_token).unwrap();
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        let retry = next_listener_handoff_order(&mut hub, &mut replacement);
+        assert_eq!(retry.content, activate.content);
+        hub.handle_worker_response(8, status_answer(&retry.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+        let stop = next_listener_handoff_order(&mut hub, &mut source);
+        assert!(matches!(
+            stop.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+        hub.finish_ready_tasks(expired());
+        assert_eq!(hub.live_task_count(), 0);
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopping));
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        let replies = crate::command::sessions::extract_messages(&mut client_peer);
+        assert_eq!(replies.last().unwrap().status(), ResponseStatus::Failure);
+        assert!(
+            replies
+                .last()
+                .unwrap()
+                .message
+                .contains("confirmed listener activation")
+        );
+    }
+
+    #[test]
+    fn reversible_activation_rejection_fences_but_disconnect_waits_for_exit() {
+        for rejected in [true, false] {
+            let mut hub = create_test_hub();
+            let (client_token, _client_peer) = register_observable_client(&mut hub);
+            let (mut source, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let mut replacement = register_waitable_worker(&mut hub, 8);
+            hub.server
+                .workers
+                .get_mut(&replacement.token)
+                .unwrap()
+                .run_state = RunState::NotAnswering;
+            let activate = start_unacknowledged_replacement_activation(
+                &mut hub,
+                client_token,
+                (7, 8),
+                &mut replacement.channel_peer,
+            );
+            if rejected {
+                hub.handle_worker_response(8, status_answer(&activate.id, ResponseStatus::Failure));
+                hub.finish_ready_tasks(Instant::now());
+                assert!(hub.server.workers[&replacement.token].kill_requested);
+                assert!(hub.server.workers[&replacement.token].stop_is_unconfirmed());
+            } else {
+                // Give the supervisor a channel close with a live, waitable
+                // replacement. Only the test terminates it.
+                hub.on_worker_channel_closed(&replacement.token, 8);
+                hub.finish_ready_tasks(Instant::now());
+                assert!(!hub.server.workers[&replacement.token].process_stop_proven);
+                assert!(replacement.child.0.try_wait().unwrap().is_none());
+                assert!(drain_worker_requests(&mut hub.server, &mut source).is_empty());
+                replacement.child.0.kill().unwrap();
+            }
+            hub.wait_for_test_replacement_fence(7);
+            assert_eq!(hub.server.workers[&replacement.token].pid, 0);
+            let resume = next_listener_handoff_order(&mut hub, &mut source);
+            assert!(matches!(
+                resume.content.request_type,
+                Some(RequestType::ListenerHandoff(handoff)) if handoff.resume()
+            ));
+        }
+    }
+
+    fn restored_shutdown_source(
+        hub: &mut CommandHub,
+    ) -> (Token, Channel<WorkerResponse, WorkerRequest>) {
+        let (peer, scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let token = hub.server.get_active_worker_by_id(7).expect("source").token;
+        let mut source = hub.server.workers.remove(&token).expect("source session");
+        hub.server
+            .poll
+            .registry()
+            .deregister(&mut source.channel)
+            .unwrap();
+        source.pid = 4242;
+        let snapshot = source.snapshot();
+        let mut paused =
+            WorkerSession::restore_paused(source.channel.sock, scm.into(), snapshot, 4096, 65536)
+                .expect("pause restored source");
+        paused
+            .register(hub.server.poll.registry())
+            .expect("register restored source");
+        hub.server
+            .workers
+            .insert(token, paused.resume().expect("resume restored source"));
+        hub.restored_worker_tokens.insert(token);
+        (token, peer)
+    }
+
+    fn observe_restored_source_eof(hub: &mut CommandHub, token: Token) {
+        let source = hub.server.workers.get_mut(&token).expect("source session");
+        wait_for_eof(&mut source.channel.sock, "restored source").expect("real source EOF");
+        source.update_readiness(Ready::READABLE);
+        assert!(matches!(source.ready(), WorkerResult::CloseSession));
+    }
+
+    #[test]
+    fn shutdown_lifecycle_running_restored_source_eof_does_not_signal_saved_pid() {
+        let mut hub = create_test_hub();
+        let (source, peer) = restored_shutdown_source(&mut hub);
+        drop(peer);
+        observe_restored_source_eof(&mut hub, source);
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Running));
+
+        let mut signalled = Vec::new();
+        let result = hub.server.close_worker_with(&source, |pid| {
+            signalled.push(pid);
+            Ok(())
+        });
+        assert!(
+            signalled.is_empty(),
+            "EOF signalled historical PIDs: {signalled:?}"
+        );
+        assert!(
+            !result.is_proven(),
+            "EOF is not process-exit proof: {result:?}"
+        );
+        assert!(!hub.server.fence_worker(7));
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopped));
+    }
+
+    #[test]
+    fn shutdown_lifecycle_delayed_activation_does_not_revive_stopped_source() {
+        let mut hub = create_test_hub();
+        let (source, source_peer) = restored_shutdown_source(&mut hub);
+        let (client, mut client_peer) = register_observable_client(&mut hub);
+        let (mut replacement_peer, _scm) = register_test_worker(&mut hub.server, 8, 4096, 65536);
+        start_unacknowledged_replacement_activation(
+            &mut hub,
+            client,
+            (7, 8),
+            &mut replacement_peer,
+        );
+        let activation = hub
+            .in_flight
+            .keys()
+            .next()
+            .expect("activation route")
+            .to_owned();
+
+        drop(source_peer);
+        observe_restored_source_eof(&mut hub, source);
+        // An external reaper can release a PID before the ACK is processed.
+        hub.server.close_worker_with(&source, |_| Err(Errno::ESRCH));
+        hub.on_worker_channel_closed(&source, 7);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopped));
+
+        hub.handle_worker_response(8, status_answer(&activation, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopped));
+        assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+        assert!(hub.in_flight.is_empty(), "there must be no SoftStop route");
+        let result = hub
+            .server
+            .close_worker_with(&source, |_| panic!("historical PID signalled"));
+        assert!(!result.is_proven());
+
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(&mut hub, client, &mut client_peer);
+        let terminal: Vec<_> = crate::command::sessions::extract_messages(&mut client_peer)
+            .into_iter()
+            .filter(|response| response.status() != ResponseStatus::Processing)
+            .collect();
+        let [response] = terminal.as_slice() else {
+            panic!("expected one terminal reply: {terminal:?}");
+        };
+        assert_eq!(response.status(), ResponseStatus::Failure);
+        assert!(
+            response.message.contains("old worker 7") && response.message.contains("unconfirmed"),
+            "{response:?}"
+        );
+        assert!(
+            response.message.contains("new worker 8 is serving"),
+            "{response:?}"
+        );
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopped));
+        assert!(hub.server.workers[&source].stop_is_unconfirmed());
+    }
+
+    #[test]
+    fn shutdown_lifecycle_fleet_stop_answers_pending_worker_upgrade() {
+        for (promote, restore) in [(false, false), (true, false), (true, true)] {
+            let mut hub = create_test_hub();
+            // Keep the normal worker deadline while exercising fleet takeover.
+            hub.server.config.worker_timeout = DEFAULT_WORKER_TIMEOUT;
+            let (mut source, _source_scm) =
+                register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let (mut replacement, _replacement_scm) =
+                register_test_worker(&mut hub.server, 8, 4096, 65536);
+            let (client, mut upgrade_peer) = register_observable_client(&mut hub);
+            start_unacknowledged_replacement_activation(&mut hub, client, (7, 8), &mut replacement);
+            let activation = hub
+                .in_flight
+                .keys()
+                .next()
+                .expect("activation route")
+                .to_owned();
+            let timing = TaskSnapshotTiming::now();
+            hub.handle_worker_response(8, status_answer(&activation, ResponseStatus::Ok));
+            hub.finish_ready_tasks(timing.now);
+            assert_eq!(worker_state(&hub.server, 7), Some(RunState::Stopping));
+            assert_eq!(worker_state(&hub.server, 8), Some(RunState::Running));
+            assert!(hub.server.listener_handoff_replacements.is_empty());
+
+            let upgrade_stop = next_listener_handoff_order(&mut hub, &mut source);
+            assert!(matches!(
+                upgrade_stop.content.request_type,
+                Some(RequestType::SoftStop(_))
+            ));
+            let task_id = hub.in_flight[&upgrade_stop.id];
+            assert!(hub.server.queued_tasks.contains_key(&task_id));
+            if promote {
+                // Advance task ownership without advancing the test clock.
+                hub.finish_ready_tasks(timing.now);
+                assert!(hub.tasks.contains_key(&task_id));
+            }
+            if restore {
+                let snapshot = hub.tasks[&task_id]
+                    .snapshot(timing)
+                    .expect("snapshot drain task");
+                let wire = serde_json::to_vec(&snapshot).expect("encode drain task");
+                let snapshot: TaskContainerSnapshot =
+                    serde_json::from_slice(&wire).expect("decode drain task");
+                let restored = snapshot
+                    .restore(TaskRestoreTiming {
+                        now: timing.now,
+                        handoff_elapsed: Duration::ZERO,
+                    })
+                    .expect("restore drain task");
+                hub.tasks.insert(task_id, restored);
+            }
+            flush_client_responses(&mut hub, client, &mut upgrade_peer);
+            let progress = crate::command::sessions::extract_messages(&mut upgrade_peer);
+            assert!(!progress.is_empty());
+            assert!(
+                progress
+                    .iter()
+                    .all(|reply| reply.status() == ResponseStatus::Processing)
+            );
+
+            let mut fleet_peer = submit_stop(&mut hub, RequestType::SoftStop(SoftStop {}));
+            let source_stop = next_listener_handoff_order(&mut hub, &mut source);
+            let replacement_stop = next_listener_handoff_order(&mut hub, &mut replacement);
+            assert_ne!(source_stop.id, upgrade_stop.id);
+            for (id, stop) in [(7, source_stop), (8, replacement_stop)] {
+                assert!(matches!(
+                    stop.content.request_type,
+                    Some(RequestType::SoftStop(_))
+                ));
+                hub.handle_worker_response(id, status_answer(&stop.id, ResponseStatus::Ok));
+            }
+            // The source only answers the fleet stop and its channel remains open.
+            assert!(!hub.run());
+            assert_stop_reply_before_eof(&mut fleet_peer, &[ResponseStatus::Ok]);
+            assert_stop_reply_before_eof(&mut upgrade_peer, &[ResponseStatus::Failure]);
+            assert!(!hub.tasks.contains_key(&task_id));
+            assert!(!hub.server.queued_tasks.contains_key(&task_id));
+            assert!(hub.in_flight.is_empty());
+            hub.handle_worker_response(7, status_answer(&upgrade_stop.id, ResponseStatus::Ok));
+            hub.finish_ready_tasks(Instant::now());
+            assert!(hub.tasks.is_empty() && hub.server.queued_tasks.is_empty());
+            assert!(hub.in_flight.is_empty());
+        }
+    }
+
+    #[test]
+    fn reversible_recovery_refuses_configuration_when_activation_exit_is_unconfirmed() {
+        use sozu_command_lib::proto::command::ListListeners;
+
+        let mut hub = create_test_hub();
+        let (upgrade_client, _upgrade_peer) = register_observable_client(&mut hub);
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut source_peer, _source_scm) =
+            register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (mut replacement_peer, _replacement_scm) =
+            register_test_worker(&mut hub.server, 8, 4096, 65536);
+        let replacement_token = hub.server.get_active_worker_by_id(8).unwrap().token;
+        let frontend = RequestHttpFrontend {
+            address: add_active_http_listener(&mut hub, 10_000),
+            hostname: "route.example".to_owned(),
+            path: PathRule::prefix("/".to_owned()),
+            position: RulePosition::Tree.into(),
+            ..Default::default()
+        };
+        hub.server
+            .state
+            .dispatch(&RequestType::AddHttpFrontend(frontend.to_owned()).into())
+            .unwrap();
+
+        start_unacknowledged_replacement_activation(
+            &mut hub,
+            upgrade_client,
+            (7, 8),
+            &mut replacement_peer,
+        );
+        assert!(!hub.server.worker_bootstrap_in_flight());
+        assert_eq!(
+            hub.server
+                .close_worker_with(&replacement_token, |_| Err(Errno::EPERM)),
+            WorkerTermination::Unconfirmed(Errno::EPERM)
+        );
+        hub.fail_in_flight_requests_of_worker(8);
+
+        // Client and worker events can be in the same poll batch, before the
+        // activation task schedules the replacement fence on the next sweep.
+        for sweep in [false, true] {
+            if sweep {
+                hub.finish_ready_tasks(Instant::now());
+            }
+            for request in [
+                RequestType::RemoveHttpFrontend(frontend.to_owned()),
+                RequestType::SetMaxConnectionsPerIp(37),
+                RequestType::UpgradeWorker(8),
+            ] {
+                let (server, client) = hub.get_client_mut(&client_token).unwrap();
+                server.handle_client_request(client, request.to_owned().into());
+                let source_orders = drain_worker_requests(&mut hub.server, &mut source_peer);
+                assert!(
+                    source_orders.is_empty(),
+                    "{request:?} reached only the source: {source_orders:?}"
+                );
+                assert_eq!(hub.server.state.count_frontends(), 1);
+                flush_client_responses(&mut hub, client_token, &mut client_peer);
+                let response = client_peer.read_message().expect("immediate busy response");
+                assert_eq!(response.status, ResponseStatus::Failure as i32);
+                assert!(
+                    response.message.contains("replacement worker"),
+                    "{response:?}"
+                );
+            }
+        }
+
+        let (server, client) = hub.get_client_mut(&client_token).unwrap();
+        server.handle_client_request(client, RequestType::ListListeners(ListListeners {}).into());
+        flush_client_responses(&mut hub, client_token, &mut client_peer);
+        assert_eq!(
+            client_peer.read_message().unwrap().status,
+            ResponseStatus::Ok as i32
+        );
+    }
+
+    fn assert_reversible_operation_coverage(request: RequestType) {
+        let mut observed = Vec::new();
+        for (name, protected, stopped, activation_requested) in [
+            ("headerless with an unconfirmed kill", false, true, true),
+            ("protected with an unconfirmed kill", true, true, true),
+            (
+                "protected and awaiting the activation reply",
+                true,
+                false,
+                true,
+            ),
+            (
+                "headerless and awaiting the activation reply",
+                false,
+                false,
+                true,
+            ),
+            ("protected while still paused", true, false, false),
+        ] {
+            let mut hub = create_test_hub();
+            hub.server.config.worker_timeout = 10;
+            let (upgrade_client, _upgrade_peer) = register_observable_client(&mut hub);
+            let (client_token, mut client_peer) = register_observable_client(&mut hub);
+            let (mut source_peer, _source_scm) =
+                register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let (mut replacement_peer, _replacement_scm) =
+                register_test_worker(&mut hub.server, 8, 4096, 65536);
+            let replacement_token = hub
+                .server
+                .get_active_worker_by_id(8)
+                .expect("replacement")
+                .token;
+            if activation_requested {
+                start_unacknowledged_replacement_activation(
+                    &mut hub,
+                    upgrade_client,
+                    (7, 8),
+                    &mut replacement_peer,
+                );
+            } else {
+                hub.server
+                    .retain_listener_handoff_replacement(7, 8, "paused".to_owned());
+            }
+            if protected {
+                // Model the membership after the protected initialization
+                // handshake, which uses a targeted Status and no startup membership.
+                hub.server.startup_workers.remove(&8);
+                hub.server.bootstrapping_workers.insert(8);
+            }
+            if stopped {
+                assert_eq!(
+                    hub.server
+                        .close_worker_with(&replacement_token, |_| Err(Errno::EPERM)),
+                    WorkerTermination::Unconfirmed(Errno::EPERM)
+                );
+                hub.fail_in_flight_requests_of_worker(8);
+            }
+
+            let state_before = hub.server.state.hash_state();
+            let (server, client) = hub.get_client_mut(&client_token).expect("client");
+            server.handle_client_request(client, request.to_owned().into());
+            let mut targets = Vec::new();
+            for (id, peer) in [(7, &mut source_peer), (8, &mut replacement_peer)] {
+                for order in drain_worker_requests(&mut hub.server, peer) {
+                    assert_eq!(
+                        std::mem::discriminant(&order.content.request_type.expect("order")),
+                        std::mem::discriminant(&request)
+                    );
+                    targets.push(id);
+                    hub.handle_worker_response(id, status_answer(&order.id, ResponseStatus::Ok));
+                }
+            }
+            hub.finish_ready_tasks(Instant::now());
+            flush_client_responses(&mut hub, client_token, &mut client_peer);
+            let responses = crate::command::sessions::extract_messages(&mut client_peer);
+            assert_eq!(hub.server.state.hash_state(), state_before);
+            observed.push((
+                name,
+                targets,
+                responses
+                    .iter()
+                    .map(|reply| reply.status())
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        let refused = vec![ResponseStatus::Failure];
+        let completed = vec![ResponseStatus::Processing, ResponseStatus::Ok];
+        assert_eq!(
+            observed,
+            [
+                (
+                    "headerless with an unconfirmed kill",
+                    vec![],
+                    refused.to_owned()
+                ),
+                (
+                    "protected with an unconfirmed kill",
+                    vec![],
+                    refused.to_owned()
+                ),
+                (
+                    "protected and awaiting the activation reply",
+                    vec![],
+                    refused
+                ),
+                (
+                    "headerless and awaiting the activation reply",
+                    vec![7, 8],
+                    completed.to_owned()
+                ),
+                ("protected while still paused", vec![7], completed),
+            ],
+            "{request:?} must refuse before dispatch if a potentially serving replacement would be omitted"
+        );
+    }
+
+    #[test]
+    fn reversible_ops_close_sessions_requires_complete_fanout() {
+        use sozu_command_lib::proto::command::CloseSessions;
+        assert_reversible_operation_coverage(RequestType::CloseSessions(CloseSessions {
+            cluster_id: "service".to_owned(),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn reversible_ops_metric_detail_requires_complete_fanout() {
+        use sozu_command_lib::proto::command::{MetricDetail, SetMetricDetail};
+        assert_reversible_operation_coverage(RequestType::SetMetricDetail(SetMetricDetail {
+            client_id: "dashboard".to_owned(),
+            detail: Some(MetricDetail::DetailBackend.into()),
+            ttl_seconds: Some(60),
+            ..Default::default()
+        }));
+    }
+
     fn cold_ready_notifications() -> usize {
         crate::command::requests::READY_NOTIFICATIONS.with(|count| count.get())
     }
@@ -6086,23 +8508,37 @@ mod tests {
 
     #[test]
     fn a_not_answering_worker_counts_toward_workers_to_spawn() {
-        let mut server = create_test_server();
+        let mut hub = create_test_hub();
+        let server = &mut hub.server;
         server.config.worker_automatic_restart = true;
         server.config.worker_count = 1;
         assert_eq!(server.workers_to_spawn(), 1);
 
-        let (_side, _scm) = register_test_worker(&mut server, 1, 4096, 65536);
-        assert_eq!(worker_state(&server, 1), Some(RunState::NotAnswering));
+        let worker = register_waitable_worker(&mut hub, 1);
+        let server = &mut hub.server;
+        server.workers.get_mut(&worker.token).unwrap().run_state = RunState::NotAnswering;
+        assert_eq!(worker_state(server, 1), Some(RunState::NotAnswering));
         assert_eq!(
             server.workers_to_spawn(),
             0,
             "a worker awaiting its readiness answer is not replaced a second time"
         );
 
-        for worker in server.workers.values_mut() {
-            worker.run_state = RunState::Stopped;
-        }
-        assert_eq!(server.workers_to_spawn(), 1, "a fenced worker is refilled");
+        assert_eq!(
+            server.close_worker(&worker.token),
+            WorkerTermination::KillRequested
+        );
+        assert_eq!(
+            server.workers_to_spawn(),
+            0,
+            "a signalled worker keeps its slot"
+        );
+        observe_owned_exit(&mut hub, worker.token);
+        assert_eq!(
+            hub.server.workers_to_spawn(),
+            1,
+            "a reaped worker is refilled"
+        );
     }
 
     /// A launch that fails (resource exhaustion in `fork`, the descriptor
@@ -6685,26 +9121,101 @@ mod tests {
         registered
     }
 
+    #[test]
+    fn replacement_fence_requires_process_exit_after_signal_delivery() {
+        let mut server = create_test_server();
+        let (_peer, _scm) = register_test_worker(&mut server, 3, 4096, 65536);
+        let token = *server
+            .workers
+            .keys()
+            .next()
+            .expect("registered replacement");
+        let mut child = OwnedChild(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn waitable replacement"),
+        );
+        let pid = child.0.id() as pid_t;
+        server.workers.get_mut(&token).expect("replacement").pid = pid;
+        // Model successful signal delivery while the child is still alive.
+        assert_eq!(
+            server.close_worker_with(&token, |_| Ok(())),
+            WorkerTermination::KillRequested,
+        );
+        let early_fence = server.replacement_has_exited(3, true);
+        child.0.kill().expect("terminate test replacement");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reaped = loop {
+            if server.replacement_has_exited(3, true) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let cleanup = child.0.wait();
+        assert!(reaped, "the replacement's exit must be observed");
+        assert_eq!(
+            cleanup
+                .expect_err("the supervisor already reaped the child")
+                .raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(!early_fence, "signal delivery must not prove exit");
+        assert_eq!(
+            server.workers[&token].pid, 0,
+            "PID must never be reaped again"
+        );
+    }
+
+    #[test]
+    fn replacement_fence_retires_a_pid_when_waitable_identity_is_lost() {
+        let mut server = create_test_server();
+        let (_peer, _scm) = register_test_worker(&mut server, 3, 4096, 65536);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn test replacement");
+        let pid = child.id() as pid_t;
+        child.wait().expect("reap outside the supervisor");
+        let replacement = server.workers.values_mut().next().expect("replacement");
+        replacement.pid = pid;
+        replacement.run_state = RunState::Stopped;
+
+        assert!(
+            !server.replacement_has_exited(3, true),
+            "ECHILD proves no exit"
+        );
+        assert_eq!(server.workers.values().next().expect("replacement").pid, 0);
+        assert!(
+            !server.replacement_has_exited(3, true),
+            "the retired PID cannot be retried"
+        );
+    }
+
     /// `close_worker` reports whether the process is proven unable to act: a
-    /// failed `SIGKILL` other than `ESRCH` must not read as a stopped worker,
-    /// while the session stays out of every later fan-out.
+    /// signal result alone cannot prove exit, while the routing fence applies
+    /// regardless of the outcome.
     #[test]
     fn close_worker_classifies_the_kill_outcome() {
         for (outcome, expected) in [
-            (Ok(()), WorkerTermination::Killed),
-            (Err(Errno::ESRCH), WorkerTermination::AlreadyGone),
+            (Ok(()), WorkerTermination::KillRequested),
+            (
+                Err(Errno::ESRCH),
+                WorkerTermination::Unconfirmed(Errno::ESRCH),
+            ),
             (
                 Err(Errno::EPERM),
                 WorkerTermination::Unconfirmed(Errno::EPERM),
             ),
         ] {
-            let mut server = create_test_server();
-            let (_worker_side, _scm_owner) = register_test_worker(&mut server, 3, 4096, 65536);
-            let token = *server.workers.keys().next().expect("a registered worker");
-            server.workers.get_mut(&token).expect("worker").pid = 4242;
+            let mut hub = create_test_hub();
+            let worker = register_waitable_worker(&mut hub, 3);
+            let server = &mut hub.server;
             let mut signalled = Vec::new();
 
-            let termination = server.close_worker_with(&token, |pid| {
+            let termination = server.close_worker_with(&worker.token, |pid| {
                 signalled.push(pid);
                 outcome
             });
@@ -6712,14 +9223,11 @@ mod tests {
             assert_eq!(termination, expected);
             assert_eq!(
                 signalled,
-                vec![4242],
+                vec![worker.pid as pid_t],
                 "exactly the worker's pid is signalled"
             );
-            assert_eq!(
-                termination.is_proven(),
-                !matches!(expected, WorkerTermination::Unconfirmed(_))
-            );
-            assert_eq!(server.workers[&token].run_state, RunState::Stopped);
+            assert!(!termination.is_proven());
+            assert!(server.workers[&worker.token].stop_is_unconfirmed());
         }
         let mut server = create_test_server();
         assert_eq!(
@@ -6777,8 +9285,10 @@ mod tests {
 
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
     }
 
@@ -6921,20 +9431,34 @@ mod tests {
         hub.server
             .register_worker(7, 0, main_side, scm_socket)
             .expect("test worker should register");
-        let token = hub
-            .server
+        let token = *hub.server.workers.keys().next().expect("registered worker");
+        // This descriptor-only snapshot fixture models an already-reaped worker.
+        let worker = hub.server.workers.get_mut(&token).unwrap();
+        worker.run_state = RunState::Stopped;
+        worker.process_stop_proven = true;
+        let mut worker = hub.server.workers.remove(&token).expect("worker session");
+        hub.server
+            .poll
+            .registry()
+            .deregister(&mut worker.channel)
+            .unwrap();
+        let wire = serde_json::to_vec(&worker.snapshot()).expect("encode worker snapshot");
+        let snapshot = serde_json::from_slice(&wire).expect("decode worker snapshot");
+        let mut paused = WorkerSession::restore_paused(
+            worker.channel.sock,
+            scm_owner.into(),
+            snapshot,
+            4096,
+            65536,
+        )
+        .expect("pause worker snapshot");
+        paused
+            .register(hub.server.poll.registry())
+            .expect("register restored worker");
+        hub.server
             .workers
-            .iter_mut()
-            .find_map(|(token, worker)| {
-                (worker.id == 7).then(|| {
-                    worker.run_state = RunState::Stopped;
-                    *token
-                })
-            })
-            .expect("test worker should be registered");
-        // ScmSocket borrows this descriptor; transfer ownership to the Hub so
-        // the test can observe its peer closing without a competing owner.
-        let _scm_fd = scm_owner.into_raw_fd();
+            .insert(token, paused.resume().expect("resume restored worker"));
+        assert!(hub.server.workers[&token].process_stop_proven);
         hub.restored_worker_tokens.insert(token);
         hub.restored_session_ticks.insert(token);
         hub.tasks.insert(
@@ -6962,6 +9486,7 @@ mod tests {
         assert!(!hub.server.workers.contains_key(&token));
         assert!(!hub.restored_worker_tokens.contains(&token));
         assert!(!hub.restored_session_ticks.contains(&token));
+
         // A concurrent fork may retain CLOEXEC descriptors until its exec.
         // Observe both endpoint identities before asserting either result;
         // the bound still fails on a durable duplicate instead of accepting
@@ -7042,6 +9567,250 @@ mod tests {
                 server.run_state = ServerState::Stopping;
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn listener_forward_fixture(
+        hub: &mut CommandHub,
+        count: u16,
+    ) -> (
+        Token,
+        OwnedListeners,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+        Channel<WorkerResponse, WorkerRequest>,
+    ) {
+        use std::net::{Ipv6Addr, SocketAddr};
+
+        let (replacement_command, replacement_command_peer) =
+            UnixStream::pair().expect("replacement command pair");
+        let (sender, replacement_scm) =
+            std::os::unix::net::UnixStream::pair().expect("replacement SCM pair");
+        nix::sys::socket::setsockopt(&sender, nix::sys::socket::sockopt::SndBuf, &1024)
+            .expect("use a small SCM send buffer");
+        let scm = ScmSocket::new(sender.as_raw_fd()).expect("replacement SCM socket");
+        let token = hub
+            .server
+            .register_worker(8, 0, Channel::new(replacement_command, 4096, 65536), scm)
+            .expect("register replacement")
+            .token;
+
+        let listener = std::net::TcpListener::bind("[::1]:0").expect("listen on an ephemeral port");
+        let listeners = OwnedListeners(Listeners {
+            tcp: (1..=count)
+                .map(|port| {
+                    (
+                        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port).into(),
+                        listener
+                            .try_clone()
+                            .expect("clone listener FD")
+                            .into_raw_fd(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+        (
+            token,
+            listeners,
+            sender,
+            replacement_scm,
+            Channel::new(replacement_command_peer, 4096, 65536),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_listener_forward_does_not_delay_unrelated_status_timeout() {
+        #[derive(Debug)]
+        struct StartForward {
+            gatherer: DefaultGatherer,
+            worker: Token,
+            listeners: OwnedListeners,
+        }
+
+        impl GatheringTask for StartForward {
+            fn client_token(&self) -> Option<Token> {
+                None
+            }
+
+            fn get_gatherer(&mut self) -> &mut dyn Gatherer {
+                &mut self.gatherer
+            }
+
+            fn snapshot(
+                &self,
+                _timing: TaskSnapshotTiming,
+            ) -> Result<TaskSnapshot, TaskSnapshotError> {
+                Err(TaskSnapshotError::UnsupportedTestTask("StartForward"))
+            }
+
+            fn on_finish(
+                self: Box<Self>,
+                server: &mut Server,
+                _client: &mut OptionalClient,
+                _timed_out: bool,
+            ) {
+                let worker_id = server.workers[&self.worker].id;
+                let _ = server.start_worker_initialization(
+                    self.worker,
+                    Some((self.listeners, 7, "stalled-forward")),
+                    Box::new(WorkerReadinessTask::new(worker_id)),
+                );
+            }
+        }
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 3;
+        let (_status_peer, _status_scm) =
+            register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (token, listeners, _sender, replacement_scm, _replacement_command_peer) =
+            listener_forward_fixture(&mut hub, 800);
+        let sent_at = Instant::now();
+        let finished_at = std::rc::Rc::new(std::cell::Cell::new(None));
+        hub.server.new_task(
+            Box::new(StartForward {
+                gatherer: DefaultGatherer::default(),
+                worker: token,
+                listeners,
+            }),
+            Timeout::None,
+        );
+        hub.server.scatter(
+            RequestType::Status(Status {}).into(),
+            Box::new(TimeoutProbeTask {
+                gatherer: DefaultGatherer::default(),
+                finished_at: finished_at.clone(),
+                stop_server: true,
+            }),
+            Timeout::Custom(Duration::from_millis(100)),
+            Some(7),
+        );
+
+        assert!(
+            !hub.run(),
+            "the unrelated Status deadline stops the test loop"
+        );
+        let elapsed = finished_at.get().expect("Status timed out") - sent_at;
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the unrelated Status timeout was delayed by stalled SCM forwarding: {elapsed:?}"
+        );
+        // The replacement remained connected and unread through the probe.
+        drop(replacement_scm);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_forward_resumes_after_backpressure_and_releases_startup_fifo() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 3;
+        let (token, listeners, _sender, peer, mut command) =
+            listener_forward_fixture(&mut hub, 800);
+        hub.server
+            .start_worker_initialization(
+                token,
+                Some((listeners, 7, "backpressured-forward")),
+                Box::new(WorkerReadinessTask::new(8)),
+            )
+            .expect("schedule listener transfer");
+        let initial_task = hub.server.listener_forwards[&token].initialization;
+        assert!(hub.server.queued_tasks[&initial_task].timeout.is_none());
+        while hub.server.listener_forwards[&token].writable {
+            assert!(
+                !hub.advance_listener_forwards(),
+                "SCM queue must back up before the peer reads"
+            );
+        }
+        assert!(hub.server.workers[&token].channel.back_buf.available_data() > 0);
+
+        let finished_at = std::rc::Rc::new(std::cell::Cell::new(None));
+        let later_task = hub.server.new_task(
+            Box::new(TimeoutProbeTask {
+                gatherer: DefaultGatherer::default(),
+                finished_at,
+                stop_server: true,
+            }),
+            Timeout::Custom(Duration::from_secs(1)),
+        );
+        hub.server
+            .scatter_on(RequestType::Status(Status {}).into(), later_task, 1, None);
+
+        let replacement = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("bound SCM reads");
+            let scm = ScmSocket::new(peer.as_raw_fd()).expect("replacement SCM socket");
+            let received = OwnedListeners(
+                scm.receive_listener_batches()
+                    .expect("receive frames and terminator"),
+            );
+            assert_eq!(received.0.tcp.len(), 800);
+            assert!(
+                received
+                    .0
+                    .tcp
+                    .iter()
+                    .map(|(_, fd)| fd)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    == 800
+            );
+
+            command.blocking().expect("set blocking command mode");
+            let initial = command
+                .read_message_blocking_timeout(Some(Duration::from_secs(2)))
+                .expect("initial Status after the SCM terminator");
+            assert_eq!(
+                parse_scatter_request_id(&initial.id),
+                Some((8, initial_task, 0))
+            );
+            assert!(matches!(
+                initial.content.request_type,
+                Some(RequestType::Status(_))
+            ));
+            command
+                .write_message(&status_answer(&initial.id, ResponseStatus::Ok))
+                .expect("acknowledge startup");
+            let later = command
+                .read_message_blocking_timeout(Some(Duration::from_secs(2)))
+                .expect("later Status follows the initial order");
+            assert_eq!(
+                parse_scatter_request_id(&later.id),
+                Some((8, later_task, 1))
+            );
+            command
+        });
+        assert!(!hub.run());
+        let _replacement_command = replacement.join().expect("replacement completes");
+        assert!(hub.server.listener_forwards.is_empty());
+        assert_eq!(hub.server.workers[&token].run_state, RunState::Running);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_worker_timeout_allows_batched_listener_forwarding() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 0;
+        let (token, listeners, _sender, peer, _command) = listener_forward_fixture(&mut hub, 0);
+        hub.server
+            .start_worker_initialization(
+                token,
+                Some((listeners, 7, "empty-forward")),
+                Box::new(WorkerReadinessTask::new(8)),
+            )
+            .expect("schedule empty listener transfer");
+        let initial_task = hub.server.listener_forwards[&token].initialization;
+        assert!(hub.advance_listener_forwards());
+        assert!(hub.server.listener_forwards.is_empty());
+        assert!(hub.server.queued_tasks[&initial_task].timeout.is_some());
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound SCM reads");
+        let scm = ScmSocket::new(peer.as_raw_fd()).expect("replacement SCM socket");
+        assert!(
+            scm.receive_listener_batch()
+                .expect("receive terminator")
+                .is_empty()
+        );
     }
 
     /// Run the actual command event loop with worker-backed tasks and a worker
@@ -7901,6 +10670,40 @@ mod tests {
     /// Register worker 0 on `hub`, answered and `Running`, with a stand-in
     /// process that stays alive until the worker is closed.
     fn register_dying_worker(hub: &mut CommandHub) -> DyingWorker {
+        register_waitable_worker(hub, 0)
+    }
+
+    fn observe_owned_exit(hub: &mut CommandHub, token: Token) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !hub.server.workers[&token].exit_is_confirmed() {
+            hub.server.observe_unconfirmed_stopped_workers();
+            assert!(
+                Instant::now() < deadline,
+                "the supervisor must observe worker exit"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn register_waitable_worker(hub: &mut CommandHub, worker_id: WorkerId) -> DyingWorker {
+        register_waitable_worker_with(hub, worker_id, |scm_peer| {
+            scm_peer
+                .set_nonblocking(true)
+                .expect("could not make the scm peer nonblocking");
+            OwnedChild(
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .spawn()
+                    .expect("could not spawn the stand-in worker process"),
+            )
+        })
+    }
+
+    fn register_waitable_worker_with(
+        hub: &mut CommandHub,
+        worker_id: WorkerId,
+        spawn: impl FnOnce(&std::os::unix::net::UnixStream) -> OwnedChild,
+    ) -> DyingWorker {
         let (main_sock, worker_sock) = UnixStream::pair().expect("could not create channel pair");
         let main_side: Channel<WorkerRequest, WorkerResponse> =
             Channel::new(main_sock, 4096, 65536);
@@ -7908,31 +10711,23 @@ mod tests {
             Channel::new(worker_sock, 4096, 65536);
         let (scm_owner, scm_peer) =
             std::os::unix::net::UnixStream::pair().expect("could not create scm pair");
-        scm_peer
-            .set_nonblocking(true)
-            .expect("could not make the scm peer nonblocking");
         let scm_socket =
             ScmSocket::new(scm_owner.as_raw_fd()).expect("could not create scm socket");
-        let child = OwnedChild(
-            std::process::Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("could not spawn the stand-in worker process"),
-        );
+        let child = spawn(&scm_peer);
         let pid = child.0.id();
         hub.server
-            .register_worker(0, pid as pid_t, main_side, scm_socket)
+            .register_worker(worker_id, pid as pid_t, main_side, scm_socket)
             .expect("test worker should register");
         let token = hub
             .server
             .workers
             .values_mut()
-            .find(|worker| worker.id == 0)
+            .find(|worker| worker.id == worker_id)
             .map(|worker| {
                 worker.run_state = RunState::Running;
                 worker.token
             })
-            .expect("worker 0 is registered");
+            .expect("worker is registered");
         // ScmSocket borrows this descriptor; transfer ownership to the Hub so
         // the test observes its peer closing without a competing owner.
         let _scm_fd = scm_owner.into_raw_fd();
@@ -7943,6 +10738,1451 @@ mod tests {
             channel_peer,
             scm_peer,
         }
+    }
+
+    fn retained_shutdown_child(hub: &mut CommandHub) -> DyingWorker {
+        hub.server.config.worker_timeout = 1;
+        let (upgrade_client, _upgrade_peer) = register_observable_client(hub);
+        let source = register_waitable_worker(hub, 7);
+        let mut replacement = register_dying_worker(hub);
+        hub.server
+            .workers
+            .get_mut(&replacement.token)
+            .expect("replacement")
+            .run_state = RunState::NotAnswering;
+        start_unacknowledged_replacement_activation(
+            hub,
+            upgrade_client,
+            (7, 0),
+            &mut replacement.channel_peer,
+        );
+        hub.on_worker_channel_closed(&source.token, 7);
+        observe_owned_exit(hub, source.token);
+        assert_eq!(
+            hub.server.close_worker_with(&replacement.token, |pid| {
+                assert_eq!(pid, replacement.pid as pid_t);
+                Err(Errno::EPERM)
+            }),
+            WorkerTermination::Unconfirmed(Errno::EPERM)
+        );
+        replacement
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reversible_setup_failure_retains_the_unfenced_child_for_retry() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 2;
+        let (client_token, _client_peer) = register_observable_client(&mut hub);
+        let (mut source_peer, _source_scm) =
+            register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let mut replacement = register_waitable_worker(&mut hub, 8);
+        let token = replacement.token;
+        let scm_fd = hub.server.workers[&token].scm_fd().expect("registered SCM");
+        let scm_token = hub.server.next_session_token();
+        hub.server
+            .poll
+            .registry()
+            .register(&mut SourceFd(&scm_fd), scm_token, Interest::WRITABLE)
+            .expect("pre-register SCM to make forwarding setup fail with EEXIST");
+        // Leave a real waitable child in the state reported when SIGKILL fails.
+        assert_eq!(
+            hub.server.close_worker_with(&token, |pid| {
+                assert_eq!(pid, replacement.pid as pid_t);
+                Err(Errno::EPERM)
+            }),
+            WorkerTermination::Unconfirmed(Errno::EPERM)
+        );
+        let error = hub
+            .server
+            .start_worker_initialization(
+                token,
+                Some((OwnedListeners(Listeners::default()), 7, "failed-setup")),
+                Box::new(WorkerReadinessTask::new(8)),
+            )
+            .expect_err("SCM forwarding setup must fail");
+        assert!(matches!(
+            error,
+            ServerError::RegisterChannel(error) if error.kind() == ErrorKind::AlreadyExists
+        ));
+        hub.collect_unreferenced_restored_stopped_workers();
+        let retained = hub
+            .server
+            .listener_handoff_replacements
+            .get(&7)
+            .expect("failed setup must retain the replacement under its source ID");
+        assert_eq!(retained.worker_id, 8);
+        assert_eq!(retained.transfer_id.as_deref(), Some("failed-setup"));
+        assert!(!retained.activation_requested);
+        assert_eq!(hub.server.workers[&token].pid, replacement.pid as pid_t);
+        assert!(!hub.server.workers[&token].process_stop_proven);
+        assert!(!hub.server.listener_forwards.contains_key(&token));
+        assert_eq!(hub.live_task_count(), 0, "no startup order was queued");
+        wait_for_eof(&mut replacement.scm_peer, "failed replacement SCM stream")
+            .expect("a child waiting for its first listener batch must see EOF");
+        assert!(drain_worker_requests(&mut hub.server, &mut source_peer).is_empty());
+
+        let (server, client) = hub.get_client_mut(&client_token).expect("upgrade client");
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.server.listener_handoff_replacements.contains_key(&7) {
+            assert!(Instant::now() < deadline, "retry did not reconcile exit");
+            let delay = hub
+                .next_poll_timeout(Instant::now())
+                .expect("pending fence must have a deadline");
+            std::thread::sleep(delay);
+            hub.finish_ready_tasks(Instant::now());
+        }
+        let resume = next_listener_handoff_order(&mut hub, &mut source_peer);
+        assert!(matches!(
+            resume.content.request_type,
+            Some(RequestType::ListenerHandoff(handoff))
+                if handoff.resume() && handoff.transfer_id == "failed-setup"
+        ));
+        assert_eq!(hub.server.workers[&token].pid, 0, "reaped before resume");
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&token));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[test]
+    fn reversible_setup_failure_releases_scm_when_half_close_fails() {
+        use std::process::{Command, Stdio};
+
+        use nix::sys::{
+            socket::{MsgFlags, recv},
+            wait::{Id, waitid},
+        };
+
+        for shutdown_error in [Errno::EPERM, Errno::EINTR, Errno::ENOTCONN] {
+            let mut hub = create_test_hub();
+            let (client_token, _client_peer) = register_observable_client(&mut hub);
+            let (mut source_peer, _source_scm) =
+                register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+            let peer_closed = shutdown_error == Errno::ENOTCONN;
+            let DyingWorker {
+                token,
+                pid,
+                mut child,
+                channel_peer: _replacement_peer,
+                scm_peer,
+            } = register_waitable_worker_with(&mut hub, 8, |scm_peer| {
+                // The stand-in reads until SCM EOF. In the disconnected case
+                // a separate pipe keeps it alive after the SCM peer closes.
+                let stdin = if peer_closed {
+                    Stdio::piped()
+                } else {
+                    Stdio::from(OwnedFd::from(
+                        scm_peer.try_clone().expect("duplicate SCM peer"),
+                    ))
+                };
+                OwnedChild(
+                    Command::new("cat")
+                        .stdin(stdin)
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .expect("spawn bootstrap reader"),
+                )
+            });
+            let scm_peer = if peer_closed {
+                drop(scm_peer);
+                None
+            } else {
+                Some(scm_peer)
+            };
+            let pid = Pid::from_raw(pid as pid_t);
+            let scm_fd = hub.server.workers[&token].scm_fd().expect("registered SCM");
+            let scm_token = hub.server.next_session_token();
+            hub.server
+                .poll
+                .registry()
+                .register(&mut SourceFd(&scm_fd), scm_token, Interest::WRITABLE)
+                .expect("pre-register SCM to make forwarding setup fail with EEXIST");
+            assert_eq!(
+                hub.server.close_worker_with(&token, |target| {
+                    assert_eq!(target, pid.as_raw());
+                    Err(Errno::EPERM)
+                }),
+                WorkerTermination::Unconfirmed(Errno::EPERM)
+            );
+            let mut shutdown_attempted = false;
+            let error = hub
+                .server
+                .start_worker_initialization_with_shutdown(
+                    token,
+                    Some((OwnedListeners(Listeners::default()), 7, "failed-scm-close")),
+                    Box::new(WorkerReadinessTask::new(8)),
+                    |fd| {
+                        assert_eq!(fd, scm_fd);
+                        shutdown_attempted = true;
+                        Err(shutdown_error)
+                    },
+                )
+                .expect_err("SCM forwarding setup must fail");
+            assert!(matches!(
+                error,
+                ServerError::RegisterChannel(error) if error.kind() == ErrorKind::AlreadyExists
+            ));
+            assert!(shutdown_attempted);
+            hub.collect_unreferenced_restored_stopped_workers();
+            assert_eq!(hub.server.listener_handoff_replacements[&7].worker_id, 8);
+            assert_eq!(hub.server.workers[&token].pid, pid.as_raw());
+            assert!(!hub.server.workers[&token].process_stop_proven);
+            assert!(drain_worker_requests(&mut hub.server, &mut source_peer).is_empty());
+            assert!(hub.server.workers[&token].scm_fd().is_none());
+            if scm_peer.is_none() {
+                assert!(!hub.server.replacement_has_exited(8, false));
+                drop(child.0.stdin.take().expect("stand-in exit pipe"));
+            }
+
+            // A concurrent fork can hold the main endpoint until exec.
+            // The reader exiting successfully establishes that it saw EOF.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let status = waitid(
+                    Id::Pid(pid),
+                    WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG,
+                )
+                .expect("observe the bootstrap reader without reaping it");
+                if status != WaitStatus::StillAlive {
+                    assert_eq!(status, WaitStatus::Exited(pid, 0));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "bootstrap reader did not exit");
+                std::thread::yield_now();
+            }
+            if let Some(scm_peer) = scm_peer {
+                assert_eq!(
+                    recv(scm_peer.as_raw_fd(), &mut [0], MsgFlags::MSG_DONTWAIT),
+                    Ok(0),
+                    "the SCM peer must see EOF after shutdown failed with {shutdown_error}"
+                );
+            }
+
+            let (server, client) = hub.get_client_mut(&client_token).expect("upgrade client");
+            server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+            let resume = next_listener_handoff_order(&mut hub, &mut source_peer);
+            assert!(matches!(
+                resume.content.request_type,
+                Some(RequestType::ListenerHandoff(handoff))
+                    if handoff.resume() && handoff.transfer_id == "failed-scm-close"
+            ));
+            assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+            hub.collect_unreferenced_restored_stopped_workers();
+            assert!(!hub.server.workers.contains_key(&token));
+        }
+    }
+
+    fn next_stop_response(
+        hub: &mut CommandHub,
+        token: Token,
+        peer: &mut Channel<Request, Response>,
+    ) -> Response {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            hub.finish_ready_tasks(Instant::now());
+            flush_client_responses(hub, token, peer);
+            if let Ok(response) = peer.read_message() {
+                assert!(
+                    peer.read_message().is_err(),
+                    "a stop must answer exactly once"
+                );
+                return response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stop did not give a terminal response"
+            );
+            let delay = hub
+                .next_poll_timeout(Instant::now())
+                .expect("exit check needs a deadline");
+            std::thread::sleep(delay.max(Duration::from_millis(1)));
+        }
+    }
+
+    fn submit_stop(hub: &mut CommandHub, request: RequestType) -> Channel<Request, Response> {
+        let (token, mut peer) = register_observable_client(hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, request.into());
+        flush_client_responses(hub, token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("progress").status(),
+            ResponseStatus::Processing
+        );
+        assert!(
+            peer.read_message().is_err(),
+            "only progress before the stop settles"
+        );
+        peer
+    }
+
+    #[test]
+    fn terra_regression_failed_stop_response_stays_a_failure_after_forced_exit() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        for request in [
+            RequestType::SoftStop(SoftStop {}),
+            RequestType::HardStop(HardStop {}),
+        ] {
+            let mut hub = create_test_hub();
+            let worker = register_dying_worker(&mut hub);
+            let (token, mut peer) = register_observable_client(&mut hub);
+            begin_stop(
+                &mut hub.server,
+                Some(token),
+                matches!(request, RequestType::HardStop(_)),
+            );
+            assert_eq!(hub.server.in_flight.len(), 1);
+            hub.on_worker_channel_closed(&worker.token, 0);
+            assert!(hub.server.in_flight.is_empty());
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !Server::try_reap_worker(
+                hub.server.workers.get_mut(&worker.token).unwrap(),
+                false,
+            ) {
+                assert!(
+                    Instant::now() < deadline,
+                    "wait for the worker killed on channel close"
+                );
+                std::thread::yield_now();
+            }
+            let reply = next_stop_response(&mut hub, token, &mut peer);
+            assert_eq!(reply.status(), ResponseStatus::Failure, "{reply:?}");
+            assert!(reply.message.contains("SIGKILL"), "{reply:?}");
+            assert_eq!(hub.server.run_state, ServerState::Stopping);
+        }
+    }
+
+    #[test]
+    fn terra_regression_delivered_kill_retains_the_slot_routes_and_descriptors() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_automatic_restart = true;
+        hub.server.config.worker_count = 1;
+        let mut worker = register_dying_worker(&mut hub);
+        hub.server.bootstrapping_workers.insert(0);
+        let task = hub.server.new_task(
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: Default::default(),
+            }),
+            Timeout::None,
+        );
+        hub.server
+            .scatter_on(RequestType::SoftStop(SoftStop {}).into(), task, 0, None);
+        assert_eq!(hub.server.in_flight.len(), 1);
+
+        // Simulate delivery without changing the owned child's liveness.
+        let termination = hub.server.close_worker_with(&worker.token, |_| Ok(()));
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&worker.token));
+        assert_eq!(hub.server.in_flight.len(), 1);
+        assert_eq!(
+            (
+                termination.is_proven(),
+                hub.server.worker_bootstrap_in_flight(),
+                hub.server.unresolved_stopped_workers().count(),
+                hub.server.workers_to_spawn()
+            ),
+            (false, true, 1, 0),
+            "delivered SIGKILL must leave the bootstrap and restart gates in place"
+        );
+
+        let (client, mut peer) = register_observable_client(&mut hub);
+        let (server, session) = hub.get_client_mut(&client).unwrap();
+        server.handle_client_request(
+            session,
+            RequestType::SetMetricDetail(Default::default()).into(),
+        );
+        flush_client_responses(&mut hub, client, &mut peer);
+        let response = peer.read_message().unwrap();
+        assert_eq!(response.status(), ResponseStatus::Failure, "{response:?}");
+        assert!(response.message.contains("unconfirmed"), "{response:?}");
+
+        let mut byte = [0_u8; 1];
+        for stream in [
+            &mut worker.scm_peer as &mut dyn Read,
+            &mut worker.channel_peer.sock,
+        ] {
+            assert_eq!(
+                stream.read(&mut byte).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+        }
+        hub.fail_in_flight_requests_of_worker(0);
+        hub.finish_ready_tasks(Instant::now());
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(
+            hub.server.workers.contains_key(&worker.token),
+            "exit still pending after the route retires"
+        );
+
+        worker
+            .child
+            .0
+            .kill()
+            .expect("terminate the stand-in worker");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.server.observe_unconfirmed_stopped_workers() {
+            assert!(
+                Instant::now() < deadline,
+                "the supervisor must reap the child"
+            );
+            std::thread::yield_now();
+        }
+        assert!(hub.server.workers[&worker.token].exit_is_confirmed());
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&worker.token));
+        assert!(!hub.server.worker_bootstrap_in_flight());
+        assert_eq!(hub.server.workers_to_spawn(), 1);
+        wait_for_eof(&mut worker.channel_peer.sock, "worker channel").unwrap();
+        wait_for_eof(&mut worker.scm_peer, "worker SCM").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_failed_scm_setup_shutdown(via_sigterm: bool) {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 1;
+        let (mut source_peer, _source_scm) =
+            register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        // The waitable stand-in stays alive without reading either socket.
+        let mut replacement = register_waitable_worker(&mut hub, 8);
+        let token = replacement.token;
+        let pid = Pid::from_raw(replacement.pid as pid_t);
+        let scm_fd = hub.server.workers[&token].scm_fd().expect("registered SCM");
+        let scm_token = hub.server.next_session_token();
+        hub.server
+            .poll
+            .registry()
+            .register(&mut SourceFd(&scm_fd), scm_token, Interest::WRITABLE)
+            .expect("pre-register SCM to make forwarding setup fail with EEXIST");
+        DENIED_WORKER_KILL.with(|denied| denied.set(Some(pid.as_raw())));
+        let error = hub
+            .server
+            .start_worker_initialization(
+                token,
+                Some((OwnedListeners(Listeners::default()), 7, "failed-setup")),
+                Box::new(WorkerReadinessTask::new(8)),
+            )
+            .expect_err("SCM forwarding setup must fail");
+        assert!(matches!(
+            error,
+            ServerError::RegisterChannel(error) if error.kind() == ErrorKind::AlreadyExists
+        ));
+        wait_for_eof(&mut replacement.scm_peer, "failed replacement SCM stream")
+            .expect("the supervisor ended SCM forwarding");
+        assert_eq!(hub.server.workers[&token].run_state, RunState::Stopped);
+        assert!(!hub.server.workers[&token].process_stop_proven);
+        assert!(Server::command_channel_open(&hub.server.workers[&token]));
+
+        let (client_token, mut peer) = register_observable_client(&mut hub);
+        if via_sigterm {
+            let (mut sender, receiver) = UnixStream::pair().expect("SIGTERM self-pipe");
+            hub.sigterm_receiver = Some(receiver);
+            sender
+                .write_all(&[1])
+                .expect("queue the first SIGTERM byte");
+            hub.on_sigterm();
+        } else {
+            let (server, client) = hub.get_client_mut(&client_token).expect("stop client");
+            server.handle_client_request(client, RequestType::SoftStop(SoftStop {}).into());
+            flush_client_responses(&mut hub, client_token, &mut peer);
+            assert_eq!(
+                peer.read_message().expect("progress").status(),
+                ResponseStatus::Processing
+            );
+        }
+        let source_stop = next_listener_handoff_order(&mut hub, &mut source_peer);
+        assert!(matches!(
+            source_stop.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(2));
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        assert!(
+            hub.server.pending_stop.is_some(),
+            "the serving worker can drain past worker_timeout"
+        );
+        assert!(
+            hub.server.in_flight.contains_key(&source_stop.id),
+            "the serving worker still owes its soft stop acknowledgement"
+        );
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert!(
+            peer.read_message().is_err(),
+            "the serving worker is still draining"
+        );
+
+        hub.handle_worker_response(7, status_answer(&source_stop.id, ResponseStatus::Ok));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        hub.finish_ready_tasks(Instant::now());
+        while hub.server.pending_stop.is_some() {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "the stop did not settle after the serving worker drained"
+            );
+            let delay = hub.next_poll_timeout(now).expect("the retained pre-bootstrap child must have a bounded exit check after the serving worker drains");
+            std::thread::sleep(delay.max(Duration::from_millis(1)));
+            hub.finish_ready_tasks(Instant::now());
+        }
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        if !via_sigterm {
+            let failure = peer.read_message().expect("terminal shutdown failure");
+            assert_eq!(failure.status(), ResponseStatus::Failure);
+            assert!(
+                failure
+                    .message
+                    .contains("exit of replacement worker(s) [8]"),
+                "{failure:?}"
+            );
+        }
+        assert!(
+            peer.read_message().is_err(),
+            "only the CLI stop owns a reply"
+        );
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(hub.server.listener_handoff_replacements[&7].worker_id, 8);
+        assert_eq!(hub.server.workers[&token].pid, pid.as_raw());
+        assert_eq!(
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+            Ok(WaitStatus::StillAlive)
+        );
+        assert!(hub.server.in_flight.is_empty());
+        assert!(drain_worker_requests(&mut hub.server, &mut replacement.channel_peer).is_empty());
+
+        DENIED_WORKER_KILL.with(|denied| assert_eq!(denied.take(), Some(pid.as_raw())));
+        let (server, client) = hub.get_client_mut(&client_token).expect("retry client");
+        server.handle_client_request(client, RequestType::HardStop(HardStop {}).into());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("retry progress").status(),
+            ResponseStatus::Processing
+        );
+        let source_stop = next_listener_handoff_order(&mut hub, &mut source_peer);
+        assert!(matches!(
+            source_stop.content.request_type,
+            Some(RequestType::HardStop(_))
+        ));
+        hub.handle_worker_response(7, status_answer(&source_stop.id, ResponseStatus::Ok));
+        assert_eq!(
+            next_stop_response(&mut hub, client_token, &mut peer).status(),
+            ResponseStatus::Ok
+        );
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+        assert!(hub.server.listener_handoff_replacements.is_empty());
+        assert_eq!(hub.server.workers[&token].pid, 0);
+        assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reversible_setup_failure_shutdown_soft_stop_reports_unconfirmed_exit() {
+        assert_failed_scm_setup_shutdown(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reversible_setup_failure_shutdown_first_sigterm_logs_unconfirmed_exit() {
+        use sozu_command_lib::logging::{LOGGER, Logger};
+
+        let log = tempfile::NamedTempFile::new().expect("test log");
+        Logger::init(
+            "SIGTERM-TEST".to_owned(),
+            "error",
+            &format!("file://{}", log.path().display()),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("capture shutdown logs");
+        assert_failed_scm_setup_shutdown(true);
+        LOGGER.with(|logger| logger.borrow_mut().flush());
+        let messages = std::fs::read_to_string(log.path()).expect("read shutdown logs");
+        assert!(
+            messages.contains("exit of replacement worker(s) [8]"),
+            "{messages}"
+        );
+    }
+
+    fn assert_unconfirmed_stopped_worker_holds_its_slot(inherited: bool) {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_automatic_restart = true;
+        hub.server.config.worker_count = 1;
+        hub.server.config.worker_timeout = 1;
+        let worker_id = 7;
+        let (_worker_peer, scm) =
+            register_ready_test_worker(&mut hub.server, worker_id, 4096, 65536);
+        let token = hub.server.get_active_worker_by_id(worker_id).unwrap().token;
+        let _scm_fd = scm.into_raw_fd();
+        if inherited {
+            hub.server.workers.get_mut(&token).unwrap().pid = 4242;
+            hub.restored_worker_tokens.insert(token);
+        }
+
+        let termination = hub.server.close_worker_with(&token, |_| {
+            assert!(
+                !inherited,
+                "the inherited worker's PID must not be signalled"
+            );
+            Err(Errno::EPERM)
+        });
+        assert!(!termination.is_proven());
+        assert_eq!(
+            worker_state(&hub.server, worker_id),
+            Some(RunState::Stopped)
+        );
+        let spawn_before_sweep = hub.server.workers_to_spawn();
+        hub.collect_unreferenced_restored_stopped_workers();
+        let session_retained = hub.server.workers.contains_key(&token);
+        let spawn_after_sweep = hub.server.workers_to_spawn();
+
+        let (client_token, mut peer) = register_observable_client(&mut hub);
+        begin_stop(&mut hub.server, Some(client_token), true);
+        let terminal = next_stop_response(&mut hub, client_token, &mut peer);
+        if let Some(worker) = hub.server.workers.remove(&token) {
+            worker.close_descriptors().unwrap();
+        }
+        assert_eq!(
+            (
+                session_retained,
+                spawn_before_sweep,
+                spawn_after_sweep,
+                terminal.status(),
+                hub.server.run_state,
+            ),
+            (
+                true,
+                0,
+                0,
+                ResponseStatus::Failure,
+                ServerState::WorkersStopping
+            ),
+            "an unconfirmed worker must retain its session and slot, and prevent a successful stop: {terminal:?}"
+        );
+        assert!(terminal.message.contains("exit"), "{terminal:?}");
+        assert!(
+            terminal.message.contains(&worker_id.to_string()),
+            "{terminal:?}"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_stopped_worker_inherited_session_holds_its_slot() {
+        assert_unconfirmed_stopped_worker_holds_its_slot(true);
+    }
+
+    #[test]
+    fn unconfirmed_stopped_worker_owned_session_holds_its_slot() {
+        assert_unconfirmed_stopped_worker_holds_its_slot(false);
+    }
+
+    #[test]
+    fn unconfirmed_stopped_worker_refuses_fleet_changes() {
+        let mut hub = create_test_hub();
+        let (token, _worker_peer) = restored_shutdown_source(&mut hub);
+        assert!(!hub.server.close_worker(&token).is_proven());
+        hub.collect_unreferenced_restored_stopped_workers();
+
+        let (client_token, mut peer) = register_observable_client(&mut hub);
+        assert!(matches!(
+            hub.generate_upgrade_data(client_token),
+            Err(HubError::InvalidUpgradeSnapshot(reason)) if reason.contains("unconfirmed")
+        ));
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::SetMaxConnectionsPerIp(37).into());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        let response = peer.read_message().expect("fleet change refusal");
+        assert_eq!(response.status(), ResponseStatus::Failure, "{response:?}");
+        assert!(response.message.contains("unconfirmed"), "{response:?}");
+        assert!(hub.server.queued_tasks.is_empty());
+
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::ListWorkers(Default::default()).into());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert_eq!(peer.read_message().unwrap().status(), ResponseStatus::Ok);
+        hub.server
+            .workers
+            .remove(&token)
+            .unwrap()
+            .close_descriptors()
+            .unwrap();
+    }
+
+    fn assert_stop_reply_before_eof(
+        peer: &mut Channel<Request, Response>,
+        expected: &[ResponseStatus],
+    ) {
+        peer.handle_events(Ready::READABLE);
+        let _ = peer.readable();
+        let replies = crate::command::sessions::extract_messages(peer);
+        assert_eq!(
+            replies.iter().map(Response::status).collect::<Vec<_>>(),
+            expected,
+            "unexpected terminal replies before EOF: {replies:?}"
+        );
+        wait_for_eof(&mut peer.sock, "stop client").expect("the main should close the stop client");
+    }
+
+    fn dispatch_wire_stop(hub: &mut CommandHub, token: Token, ready: Ready) {
+        let (server, client) = hub.get_client_mut(&token).expect("stop client");
+        client.update_readiness(ready);
+        let result = client.ready();
+        let ClientResult::NewRequest(request) = result else {
+            panic!("expected a wire stop request, got {result:?}");
+        };
+        server.handle_client_request(client, request);
+    }
+
+    #[test]
+    fn shutdown_lifecycle_coalesced_stops_flush_on_one_client() {
+        let mut hub = create_test_hub();
+        let (mut worker, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        // The ceiling fits one terminal frame. Two together overflow it.
+        // Give the reading peer room for both frames in a single read.
+        let (token, limited_peer) = register_observable_client_with_limit(&mut hub, 96);
+        let mut peer = Channel::<Request, Response>::new(limited_peer.sock, 4096, 65536);
+        for _ in 0..2 {
+            peer.write_message(&RequestType::SoftStop(SoftStop {}).into())
+                .expect("buffer stop request");
+        }
+        peer.handle_events(Ready::WRITABLE);
+        peer.run().expect("send both requests in one write");
+        dispatch_wire_stop(&mut hub, token, Ready::READABLE);
+        dispatch_wire_stop(&mut hub, token, Ready::EMPTY);
+        flush_client_responses(&mut hub, token, &mut peer);
+        for _ in 0..2 {
+            assert_eq!(
+                peer.read_message().expect("progress").status(),
+                ResponseStatus::Processing
+            );
+        }
+        assert!(peer.read_message().is_err(), "worker is still draining");
+        let stop = next_listener_handoff_order(&mut hub, &mut worker);
+        assert!(matches!(
+            stop.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+        hub.handle_worker_response(7, status_answer(&stop.id, ResponseStatus::Ok));
+        assert!(!hub.run());
+        assert_stop_reply_before_eof(&mut peer, &[ResponseStatus::Ok, ResponseStatus::Ok]);
+    }
+
+    #[test]
+    fn regression_stop_followup_escalation_preserves_the_soft_failure() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 30;
+        let failed_worker = register_dying_worker(&mut hub);
+        let (mut draining_worker, _scm) =
+            register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let mut soft = submit_stop(&mut hub, RequestType::SoftStop(SoftStop {}));
+        let order = next_listener_handoff_order(&mut hub, &mut draining_worker);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+        hub.finish_ready_tasks(Instant::now());
+        hub.on_worker_channel_closed(&failed_worker.token, 0);
+        observe_owned_exit(&mut hub, failed_worker.token);
+        assert!(hub.server.in_flight.contains_key(&order.id));
+
+        let mut hard = submit_stop(&mut hub, RequestType::HardStop(HardStop {}));
+        let hard_order = next_listener_handoff_order(&mut hub, &mut draining_worker);
+        assert!(matches!(
+            hard_order.content.request_type,
+            Some(RequestType::HardStop(_))
+        ));
+        hub.finish_ready_tasks(Instant::now());
+        assert!(!hub.server.in_flight.contains_key(&order.id));
+        assert!(hub.server.in_flight.contains_key(&hard_order.id));
+        hub.collect_unreferenced_restored_stopped_workers();
+
+        hub.handle_worker_response(7, status_answer(&hard_order.id, ResponseStatus::Ok));
+        assert!(!hub.run());
+        assert_stop_reply_before_eof(&mut soft, &[ResponseStatus::Failure]);
+        assert_stop_reply_before_eof(&mut hard, &[ResponseStatus::Failure]);
+    }
+
+    #[test]
+    fn regression_stop_followup_forced_exit_replies_fit_a_small_channel() {
+        let mut hub = create_test_hub();
+        let worker_id = WorkerId::MAX;
+        let worker = register_waitable_worker(&mut hub, worker_id);
+        let (token, limited_peer) = register_observable_client_with_limit(&mut hub, 96);
+        let mut peer = Channel::<Request, Response>::new(limited_peer.sock, 4096, 65536);
+        for _ in 0..2 {
+            peer.write_message(&RequestType::SoftStop(SoftStop {}).into())
+                .expect("buffer stop request");
+        }
+        peer.handle_events(Ready::WRITABLE);
+        peer.run().expect("send both requests in one write");
+        dispatch_wire_stop(&mut hub, token, Ready::READABLE);
+        dispatch_wire_stop(&mut hub, token, Ready::EMPTY);
+        flush_client_responses(&mut hub, token, &mut peer);
+        for _ in 0..2 {
+            assert_eq!(
+                peer.read_message().expect("progress").status(),
+                ResponseStatus::Processing
+            );
+        }
+        assert!(peer.read_message().is_err(), "worker still owes a reply");
+        assert_eq!(hub.server.in_flight.len(), 1);
+        hub.on_worker_channel_closed(&worker.token, worker_id);
+        observe_owned_exit(&mut hub, worker.token);
+        assert!(hub.server.workers[&worker.token].exit_was_killed);
+
+        assert!(!hub.run());
+        assert_stop_reply_before_eof(
+            &mut peer,
+            &[ResponseStatus::Failure, ResponseStatus::Failure],
+        );
+    }
+
+    #[test]
+    fn shutdown_lifecycle_backpressured_failure_preserves_same_client_retry_replies() {
+        use prost::Message;
+        use sozu_command_lib::{channel::delimiter_size, proto::command::HardStop};
+
+        const LIMIT: u64 = 256;
+        let mut hub = create_test_hub();
+        let mut replacement = retained_shutdown_child(&mut hub);
+        hub.fail_in_flight_requests_of_worker(0);
+        let (token, limited_peer) = register_observable_client_with_limit(&mut hub, LIMIT);
+        let mut peer = Channel::<Request, Response>::new(limited_peer.sock, 4096, 65536);
+
+        for _ in 0..2 {
+            peer.write_message(&RequestType::SoftStop(SoftStop {}).into())
+                .expect("buffer soft stop");
+            peer.handle_events(Ready::WRITABLE);
+            peer.run().expect("send soft stop");
+            dispatch_wire_stop(&mut hub, token, Ready::READABLE);
+            flush_client_responses(&mut hub, token, &mut peer);
+            assert_eq!(
+                peer.read_message().expect("soft stop progress").status(),
+                ResponseStatus::Processing
+            );
+        }
+        let order = next_listener_handoff_order(&mut hub, &mut replacement.channel_peer);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+
+        let (padding, filler) = {
+            let client = hub.clients.get_mut(&token).expect("stop client");
+            let chunk = [0_u8; 4096];
+            let mut padding = 0;
+            loop {
+                match std::io::Write::write(&mut client.channel.sock, &chunk) {
+                    Ok(0) => panic!("zero-byte write while filling the client socket"),
+                    Ok(written) => padding += written,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("could not fill the client socket: {error}"),
+                }
+            }
+            assert!(padding > 0);
+            let mut filler = Response {
+                status: ResponseStatus::Processing.into(),
+                message: "f".repeat(LIMIT as usize),
+                content: None,
+            };
+            let excess = filler.encoded_len() + delimiter_size() - LIMIT as usize;
+            filler.message.truncate(filler.message.len() - excess);
+            assert_eq!(filler.encoded_len() + delimiter_size(), LIMIT as usize);
+            client
+                .channel
+                .write_message(&filler)
+                .expect("fill the output buffer");
+            client.update_readiness(Ready::WRITABLE);
+            assert!(matches!(client.ready(), ClientResult::NothingToDo));
+            assert_eq!(client.channel.back_buf.available_data(), LIMIT as usize);
+            assert!(!client.channel.readiness.is_writable());
+            (padding, filler)
+        };
+
+        hub.handle_worker_response(0, status_answer(&order.id, ResponseStatus::Ok));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.server.pending_stop.is_some() {
+            let now = Instant::now();
+            assert!(now < deadline, "the failed stop must settle");
+            hub.finish_ready_tasks(now);
+            if let Some(delay) = hub.next_poll_timeout(now) {
+                std::thread::sleep(delay);
+            }
+        }
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        assert!(hub.server.listener_handoff_replacements.contains_key(&7));
+
+        peer.write_message(&RequestType::HardStop(HardStop {}).into())
+            .expect("buffer hard stop retry");
+        peer.handle_events(Ready::WRITABLE);
+        peer.run().expect("send hard stop retry");
+        dispatch_wire_stop(&mut hub, token, Ready::READABLE);
+        assert!(
+            matches!(
+                hub.clients.get_mut(&token).expect("stop client").ready(),
+                ClientResult::NothingToDo
+            ),
+            "the blocked client must stay open after the retry"
+        );
+
+        // Discard the raw padding, then let the real client event loop flush
+        // every framed response through the same connection.
+        peer.sock
+            .read_exact(&mut vec![0; padding])
+            .expect("drain socket padding");
+        let order = next_listener_handoff_order(&mut hub, &mut replacement.channel_peer);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::HardStop(_))
+        ));
+        hub.handle_worker_response(0, status_answer(&order.id, ResponseStatus::Ok));
+        replacement.child.0.kill().expect("end the retained child");
+        assert!(!hub.run());
+        peer.handle_events(Ready::READABLE);
+        let replies = crate::command::sessions::extract_messages(&mut peer);
+        assert_eq!(replies[0], filler);
+        assert_eq!(
+            replies.iter().map(Response::status).collect::<Vec<_>>(),
+            [
+                ResponseStatus::Processing,
+                ResponseStatus::Failure,
+                ResponseStatus::Failure,
+                ResponseStatus::Processing,
+                ResponseStatus::Ok,
+            ],
+            "{replies:?}"
+        );
+        assert_eq!(replies[1], replies[2]);
+        assert!(replies[1].message.contains("confirm exit"), "{replies:?}");
+        assert!(replies[3].message.contains("hard stop"), "{replies:?}");
+        wait_for_eof(&mut peer.sock, "retried stop client").expect("stop client must close");
+    }
+
+    #[test]
+    fn shutdown_lifecycle_reaped_replacement_answers_both_stops_before_eof() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        let mut replacement = retained_shutdown_child(&mut hub);
+        hub.fail_in_flight_requests_of_worker(0);
+        let mut hard = submit_stop(&mut hub, RequestType::HardStop(HardStop {}));
+        let order = next_listener_handoff_order(&mut hub, &mut replacement.channel_peer);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::HardStop(_))
+        ));
+        let mut soft = submit_stop(&mut hub, RequestType::SoftStop(SoftStop {}));
+
+        hub.handle_worker_response(0, status_answer(&order.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        assert!(hub.server.listener_handoff_replacements.contains_key(&7));
+        // Leave the command peer open to postpone EOF dispatch until after
+        // the main can observe the child's exit. No SoftStop ACK is delivered.
+        replacement.child.0.kill().expect("end the stand-in worker");
+        assert!(!hub.run());
+        assert_stop_reply_before_eof(&mut hard, &[ResponseStatus::Ok]);
+        assert_stop_reply_before_eof(&mut soft, &[ResponseStatus::Ok]);
+        assert_eq!(
+            waitpid(
+                Pid::from_raw(replacement.pid as pid_t),
+                Some(WaitPidFlag::WNOHANG)
+            ),
+            Err(Errno::ECHILD)
+        );
+        assert!(hub.server.listener_handoff_replacements.is_empty());
+        assert!(
+            hub.server.in_flight.is_empty(),
+            "shutdown routes must be retired"
+        );
+    }
+
+    fn assert_soft_stop_receives_hard_timeout(via_sigterm: bool) {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 1;
+        let (_worker, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let mut soft = submit_stop(&mut hub, RequestType::SoftStop(SoftStop {}));
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+
+        let mut hard = if via_sigterm {
+            let (mut sender, receiver) = UnixStream::pair().expect("SIGTERM self-pipe");
+            hub.sigterm_receiver = Some(receiver);
+            sender.write_all(&[1]).expect("queue SIGTERM byte");
+            hub.on_sigterm();
+            None
+        } else {
+            Some(submit_stop(&mut hub, RequestType::HardStop(HardStop {})))
+        };
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(1));
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+        assert!(!hub.run());
+        if let Some(peer) = &mut hard {
+            assert_stop_reply_before_eof(peer, &[ResponseStatus::Failure]);
+        }
+        assert_stop_reply_before_eof(&mut soft, &[ResponseStatus::Failure]);
+        assert!(
+            hub.server.in_flight.is_empty(),
+            "shutdown routes must be retired"
+        );
+    }
+
+    #[test]
+    fn shutdown_lifecycle_hard_deadline_answers_the_earlier_soft_request() {
+        assert_soft_stop_receives_hard_timeout(false);
+    }
+
+    #[test]
+    fn shutdown_lifecycle_sigterm_deadline_answers_the_earlier_soft_request() {
+        assert_soft_stop_receives_hard_timeout(true);
+    }
+
+    #[test]
+    fn reversible_ops_soft_stop_drains_retained_child_before_main_can_exit() {
+        let mut hub = create_test_hub();
+        let mut replacement = retained_shutdown_child(&mut hub);
+        hub.fail_in_flight_requests_of_worker(0);
+        let (client_token, mut peer) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::SoftStop(SoftStop {}).into());
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("progress").status(),
+            ResponseStatus::Processing
+        );
+        let early_reply = peer.read_message();
+        assert!(
+            early_reply.is_err(),
+            "shutdown already sent a terminal response with only a retained child still alive: {early_reply:?}"
+        );
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        assert!(!hub.server.workers[&replacement.token].process_stop_proven);
+        assert!(
+            replacement
+                .child
+                .0
+                .try_wait()
+                .expect("the child is waitable")
+                .is_none()
+        );
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(worker_state(&hub.server, 7), None, "the source is gone");
+        let order = next_listener_handoff_order(&mut hub, &mut replacement.channel_peer);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::SoftStop(_))
+        ));
+
+        hub.handle_worker_response(0, status_answer(&order.id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert!(peer.read_message().is_err(), "a stop ACK is insufficient");
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        assert!(
+            replacement
+                .child
+                .0
+                .try_wait()
+                .expect("the child is waitable")
+                .is_none()
+        );
+
+        replacement.child.0.kill().expect("end the stand-in drain");
+        assert_eq!(
+            next_stop_response(&mut hub, client_token, &mut peer).status(),
+            ResponseStatus::Ok
+        );
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+        assert_eq!(
+            waitpid(
+                Pid::from_raw(replacement.pid as pid_t),
+                Some(WaitPidFlag::WNOHANG)
+            ),
+            Err(Errno::ECHILD),
+            "the supervisor has reaped the child before completing shutdown"
+        );
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&replacement.token));
+    }
+
+    #[test]
+    fn reversible_ops_shutdown_keeps_child_ownership_after_command_eof() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        let mut replacement = retained_shutdown_child(&mut hub);
+        let (client_token, mut peer) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::SoftStop(SoftStop {}).into());
+        drop(replacement.channel_peer);
+        let worker = hub
+            .server
+            .workers
+            .get_mut(&replacement.token)
+            .expect("replacement");
+        // A child forked by another test can retain the peer descriptor until exec.
+        wait_for_eof(&mut worker.channel.sock, "worker command channel").expect("real command EOF");
+        worker.update_readiness(Ready::READABLE);
+        assert!(
+            matches!(worker.ready(), WorkerResult::CloseSession),
+            "worker session must close after command EOF"
+        );
+        hub.on_worker_channel_closed(&replacement.token, 0);
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("progress").status(),
+            ResponseStatus::Processing
+        );
+
+        let failure = next_stop_response(&mut hub, client_token, &mut peer);
+        assert_eq!(failure.status(), ResponseStatus::Failure, "{failure:?}");
+        assert!(failure.message.contains("exit"), "{failure:?}");
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&replacement.token));
+        assert!(
+            replacement
+                .child
+                .0
+                .try_wait()
+                .expect("the child is waitable")
+                .is_none()
+        );
+
+        let (server, client) = hub.get_client_mut(&client_token).expect("client");
+        server.handle_client_request(client, RequestType::HardStop(HardStop {}).into());
+        flush_client_responses(&mut hub, client_token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("progress").status(),
+            ResponseStatus::Processing
+        );
+        assert_eq!(
+            next_stop_response(&mut hub, client_token, &mut peer).status(),
+            ResponseStatus::Ok
+        );
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+        assert_eq!(
+            waitpid(
+                Pid::from_raw(replacement.pid as pid_t),
+                Some(WaitPidFlag::WNOHANG)
+            ),
+            Err(Errno::ECHILD)
+        );
+    }
+
+    #[test]
+    fn reversible_ops_ordinary_hard_stop_timeout_has_one_terminal_reply() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 1;
+        let (_worker_peer, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (token, mut peer) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, RequestType::HardStop(HardStop {}).into());
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(1));
+        flush_client_responses(&mut hub, token, &mut peer);
+        let responses = crate::command::sessions::extract_messages(&mut peer);
+        assert_eq!(
+            responses
+                .iter()
+                .map(|reply| reply.status())
+                .collect::<Vec<_>>(),
+            [ResponseStatus::Processing, ResponseStatus::Failure],
+            "{responses:?}"
+        );
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+    }
+
+    #[test]
+    fn reversible_shutdown_severs_an_unanswered_ordinary_channel_at_the_hard_deadline() {
+        use sozu_command_lib::proto::command::HardStop;
+
+        let mut hub = create_test_hub();
+        let mut replacement = retained_shutdown_child(&mut hub);
+        // Model a delivered kill whose process exit has not happened yet.
+        // The replacement's command channel has also closed.
+        hub.on_worker_channel_closed(&replacement.token, 0);
+        hub.server
+            .workers
+            .get_mut(&replacement.token)
+            .unwrap()
+            .kill_requested = true;
+        hub.fail_in_flight_requests_of_worker(0);
+        hub.finish_ready_tasks(Instant::now());
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(
+            worker_state(&hub.server, 7),
+            None,
+            "source already collected"
+        );
+
+        let (mut ordinary, _scm) = register_ready_test_worker(&mut hub.server, 9, 4096, 65536);
+        let (token, mut peer) = register_observable_client(&mut hub);
+        let (server, client) = hub.get_client_mut(&token).expect("client");
+        server.handle_client_request(client, RequestType::HardStop(HardStop {}).into());
+        let order = next_listener_handoff_order(&mut hub, &mut ordinary);
+        assert!(matches!(
+            order.content.request_type,
+            Some(RequestType::HardStop(_))
+        ));
+        hub.finish_ready_tasks(Instant::now() + Duration::from_secs(1));
+        assert_eq!(hub.server.run_state, ServerState::WorkersStopping);
+        wait_for_eof(&mut ordinary.sock, "unanswered ordinary worker")
+            .expect("ordinary deadline must still sever the command link");
+        flush_client_responses(&mut hub, token, &mut peer);
+        assert_eq!(
+            peer.read_message().expect("progress").status(),
+            ResponseStatus::Processing
+        );
+        assert!(peer.read_message().is_err());
+        assert!(
+            replacement
+                .child
+                .0
+                .try_wait()
+                .expect("child is waitable")
+                .is_none()
+        );
+
+        replacement.child.0.kill().expect("end the stand-in worker");
+        assert_eq!(
+            next_stop_response(&mut hub, token, &mut peer).status(),
+            ResponseStatus::Failure
+        );
+        assert_eq!(hub.server.run_state, ServerState::Stopping);
+    }
+
+    #[test]
+    fn reversible_upgrade_retry_fences_the_replacement_after_a_signal_error() {
+        use sozu_command_lib::proto::command::{ActivateListener, ListenerType};
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 5;
+        let (mut old_peer, _old_scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let (client_token, _client_peer) = register_observable_client(&mut hub);
+        let (mutation_client, mut mutation_peer) = register_observable_client(&mut hub);
+        let mut replacement = register_dying_worker(&mut hub);
+        hub.server.bootstrapping_workers.insert(0);
+        hub.server.listener_handoff_replacements.insert(
+            7,
+            ListenerHandoffReplacement {
+                worker_id: 0,
+                transfer_id: Some("retry-fence".to_owned()),
+                activation_requested: false,
+            },
+        );
+        assert_eq!(
+            hub.server.close_worker_with(&replacement.token, |pid| {
+                assert_eq!(pid, replacement.pid as pid_t);
+                Err(Errno::EPERM)
+            }),
+            WorkerTermination::Unconfirmed(Errno::EPERM)
+        );
+        assert!(
+            replacement
+                .child
+                .0
+                .try_wait()
+                .expect("waitable child")
+                .is_none()
+        );
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&replacement.token));
+        assert!(drain_worker_requests(&mut hub.server, &mut old_peer).is_empty());
+
+        let address = add_active_http_listener(&mut hub, 10_000);
+        let key = address.to_owned().into();
+        hub.server
+            .state
+            .http_listeners
+            .get_mut(&key)
+            .unwrap()
+            .active = false;
+        let activate = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        let assert_activation_refused =
+            |hub: &mut CommandHub, mutation_peer: &mut Channel<Request, Response>| {
+                let (server, client) = hub.get_client_mut(&mutation_client).expect("client");
+                server.handle_client_request(client, activate.to_owned().into());
+                flush_client_responses(hub, mutation_client, mutation_peer);
+                let response = mutation_peer
+                    .read_message()
+                    .expect("immediate busy response");
+                assert_eq!(response.status, ResponseStatus::Failure as i32);
+                assert!(
+                    response.message.contains("listener handoff"),
+                    "{response:?}"
+                );
+                assert!(!hub.server.state.http_listeners[&key].active);
+                assert!(matches!(
+                    hub.generate_upgrade_data(mutation_client),
+                    Err(HubError::RestoreTask(
+                        TaskSnapshotError::ListenerHandoffInFlight
+                    ))
+                ));
+            };
+        assert_eq!(hub.live_task_count(), 0, "only the rollback record remains");
+        assert_activation_refused(&mut hub, &mut mutation_peer);
+
+        // Reconcile the saved rollback via the normal operator command.
+        let (server, client) = hub.get_client_mut(&client_token).expect("the client");
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(hub.server.workers.contains_key(&replacement.token));
+        assert!(hub.server.worker_bootstrap_in_flight());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let resume_id = loop {
+            hub.finish_ready_tasks(Instant::now());
+            let requests = drain_worker_requests(&mut hub.server, &mut old_peer);
+            if let [request] = requests.as_slice() {
+                assert!(matches!(
+                    &request.content.request_type,
+                    Some(RequestType::ListenerHandoff(handoff))
+                        if handoff.resume() && handoff.transfer_id == "retry-fence"
+                ));
+                assert_eq!(
+                    hub.server.workers[&replacement.token].pid, 0,
+                    "the supervisor must reap the exact child before ordering a resume"
+                );
+                hub.collect_unreferenced_restored_stopped_workers();
+                assert!(!hub.server.workers.contains_key(&replacement.token));
+                assert!(!hub.server.worker_bootstrap_in_flight());
+                break request.id.to_owned();
+            }
+            assert!(
+                requests.is_empty(),
+                "unexpected source orders: {requests:?}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the paused source never received its resume after retrying the fence"
+            );
+            hub.collect_unreferenced_restored_stopped_workers();
+            let delay = hub
+                .next_poll_timeout(Instant::now())
+                .expect("the fence must schedule a deadline");
+            std::thread::sleep(delay.max(Duration::from_millis(1)));
+        };
+
+        assert_activation_refused(&mut hub, &mut mutation_peer);
+        assert!(drain_worker_requests(&mut hub.server, &mut old_peer).is_empty());
+        hub.handle_worker_response(7, status_answer(&resume_id, ResponseStatus::Ok));
+        hub.finish_ready_tasks(Instant::now());
+
+        let (server, client) = hub.get_client_mut(&mutation_client).expect("client");
+        server.handle_client_request(client, activate.to_owned().into());
+        assert_eq!(
+            next_listener_handoff_order(&mut hub, &mut old_peer)
+                .content
+                .request_type,
+            Some(activate),
+            "only the confirmed source resume releases the listener admission gate"
+        );
+        assert!(hub.server.state.http_listeners[&key].active);
+    }
+
+    #[test]
+    fn reversible_recovery_survives_source_collection_and_fence_timeout() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 1;
+        let (client_token, _client_peer) = register_observable_client(&mut hub);
+        let source = register_waitable_worker(&mut hub, 7);
+        let source_token = source.token;
+        let mut replacement = register_dying_worker(&mut hub);
+        hub.server
+            .workers
+            .get_mut(&replacement.token)
+            .unwrap()
+            .run_state = RunState::NotAnswering;
+        start_unacknowledged_replacement_activation(
+            &mut hub,
+            client_token,
+            (7, 0),
+            &mut replacement.channel_peer,
+        );
+
+        // Model delivery of SIGKILL before process exit. The test controls
+        // when the actual waitable child exits.
+        assert_eq!(
+            hub.server.close_worker_with(&replacement.token, |_| Ok(())),
+            WorkerTermination::KillRequested
+        );
+        hub.fail_in_flight_requests_of_worker(0);
+        hub.finish_ready_tasks(Instant::now());
+        assert_eq!(hub.live_task_count(), 1);
+
+        assert_eq!(
+            hub.server.close_worker(&source_token),
+            WorkerTermination::KillRequested
+        );
+        observe_owned_exit(&mut hub, source_token);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&source_token));
+
+        let finish_fence = |hub: &mut CommandHub| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while let Some(delay) = hub.next_poll_timeout(Instant::now()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "fence task exceeded its deadline"
+                );
+                std::thread::sleep(delay.max(Duration::from_millis(1)));
+                hub.finish_ready_tasks(Instant::now());
+            }
+            assert_eq!(hub.live_task_count(), 0);
+        };
+        finish_fence(&mut hub);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(
+            matches!(
+                hub.generate_upgrade_data(client_token),
+                Err(HubError::RestoreTask(
+                    TaskSnapshotError::ListenerHandoffInFlight
+                ))
+            ),
+            "the main upgrade barrier must survive source collection and fence timeout"
+        );
+        assert!(hub.server.listener_handoff_holds_listener_set());
+        assert!(hub.server.workers.contains_key(&replacement.token));
+
+        let (server, client) = hub.get_client_mut(&client_token).unwrap();
+        server.handle_client_request(client, RequestType::UpgradeWorker(7).into());
+        assert!(
+            hub.server.worker_upgrade_in_flight(7),
+            "the absent source ID must still retry its fence"
+        );
+        replacement
+            .child
+            .0
+            .kill()
+            .expect("terminate the stand-in replacement");
+        finish_fence(&mut hub);
+        assert_eq!(
+            hub.server.workers[&replacement.token].pid, 0,
+            "the exact child was reaped"
+        );
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&replacement.token));
+        assert!(!hub.server.listener_handoff_holds_listener_set());
+        hub.generate_upgrade_data(client_token)
+            .expect("the confirmed exit releases the main upgrade barrier");
     }
 
     /// Linux process state letter of `pid` (`Z` is a zombie), `None` once the
@@ -7962,9 +12202,7 @@ mod tests {
     /// both of its descriptors are closed.
     ///
     /// To SEE THIS RED: in `CommandHub::collect_stopped_worker_sessions`,
-    /// replace `&& (self.restored_worker_tokens.contains(token)
-    /// || worker.process_stop_proven)` with
-    /// `&& self.restored_worker_tokens.contains(token)`, so that only a
+    /// also require `self.restored_worker_tokens.contains(token)`, so that only a
     /// session restored by a main upgrade is collected, as before the fix.
     /// The assertion then fails with "session removed: false", and neither
     /// descriptor reaches EOF.
@@ -7979,7 +12217,8 @@ mod tests {
 
         // The worker dies: its command channel reports HUP.
         hub.on_worker_channel_closed(&worker.token, 0);
-        // The Hub's per-iteration sweep of sessions nothing refers to.
+        // The Hub observes exit before its collection sweep.
+        observe_owned_exit(&mut hub, worker.token);
         hub.collect_unreferenced_restored_stopped_workers();
 
         // A concurrent fork may retain CLOEXEC descriptors until its exec.
@@ -8003,13 +12242,6 @@ mod tests {
     /// `child.wait()` hides. The kill is asynchronous, so after the sweep the
     /// event loop runs right after the close, the test waits for the process
     /// to end, then gives the Hub's later sweeps a bounded time to reap it.
-    ///
-    /// To SEE THIS RED: in `CommandHub::collect_stopped_worker_sessions`,
-    /// delete the `if !restored { … }` block that pushes the pid onto
-    /// `self.server.unreaped_workers`, so that no worker is ever waited for,
-    /// as before the fix. The child stays in state `Z` for the whole bound
-    /// and the last assertion fails with "the killed worker (pid …) must be
-    /// reaped by the main, not left a zombie", `left: Some('Z')`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_killed_worker_process_is_reaped_by_the_main() {
@@ -8036,14 +12268,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        let reaped_by = Instant::now() + Duration::from_secs(2);
-        loop {
-            hub.collect_unreferenced_restored_stopped_workers();
-            if process_state(worker.pid).is_none() || Instant::now() >= reaped_by {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        observe_owned_exit(&mut hub, worker.token);
+        hub.collect_unreferenced_restored_stopped_workers();
         assert_eq!(
             process_state(worker.pid),
             None,
@@ -8053,29 +12279,27 @@ mod tests {
         drop(worker.child);
     }
 
-    /// A session whose `SIGKILL` could not be delivered is `Stopped` without a
-    /// proof that its process is gone: the process may still act and its
-    /// bootstrap slot is not refilled, so the sweep keeps the session, never
-    /// waits for the pid and closes neither descriptor.
+    /// A failed kill leaves the child, its descriptors and its slot tracked
+    /// until the supervisor observes the child's exit.
     #[test]
-    fn a_worker_whose_kill_failed_keeps_its_session_and_its_process_is_not_waited_for() {
+    fn a_worker_whose_kill_failed_keeps_its_slot_until_reaped() {
         let mut hub = create_test_hub();
+        hub.server.config.worker_automatic_restart = true;
+        hub.server.config.worker_count = 1;
         let mut worker = register_dying_worker(&mut hub);
 
         let termination = hub
             .server
             .close_worker_with(&worker.token, |_| Err(Errno::EPERM));
         assert_eq!(termination, WorkerTermination::Unconfirmed(Errno::EPERM));
+        assert!(hub.server.observe_unconfirmed_stopped_workers());
         hub.collect_unreferenced_restored_stopped_workers();
 
         assert!(
             hub.server.workers.contains_key(&worker.token),
             "an unproven stopped worker keeps its session"
         );
-        assert!(
-            hub.server.unreaped_workers.is_empty(),
-            "a process that may still run is never waited for"
-        );
+        assert_eq!(hub.server.workers_to_spawn(), 0);
         let mut byte = [0_u8; 1];
         assert!(
             matches!(
@@ -8084,6 +12308,137 @@ mod tests {
             ),
             "the SCM socket of a kept session stays open"
         );
+
+        worker.child.0.kill().expect("end the stand-in worker");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.server.observe_unconfirmed_stopped_workers() {
+            assert!(
+                Instant::now() < deadline,
+                "the stopped child was not reaped"
+            );
+            std::thread::yield_now();
+        }
+        assert!(hub.server.workers[&worker.token].process_stop_proven);
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&worker.token));
+        assert_eq!(hub.server.workers_to_spawn(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_exit_handle_validation_without_readable_fdinfo() {
+        use std::process::{Command, Stdio};
+
+        let live = crate::util::open_pidfd(std::process::id() as pid_t).expect("live pidfd");
+        let mut child = OwnedChild(
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("start a child that waits for stdin EOF"),
+        );
+        let exited = crate::util::open_pidfd(child.0.id() as pid_t).expect("child pidfd");
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().expect("reap the child").success());
+        let readable = File::open("/dev/null").expect("readable file");
+        let proc_dir = File::open("/proc/self").expect("process directory");
+
+        std::thread::spawn(move || {
+            // Confine read(2) on this thread, including reads of proc fdinfo.
+            // The kernel still permits pidfd operations and closes.
+            let instruction = |code: u32, jf, k| libc::sock_filter {
+                code: code as u16,
+                jt: 0,
+                jf,
+                k,
+            };
+            let mut filter = [
+                instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+                instruction(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    1,
+                    libc::SYS_read as u32,
+                ),
+                instruction(
+                    libc::BPF_RET | libc::BPF_K,
+                    0,
+                    libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+                ),
+                instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            nix::sys::prctl::set_no_new_privs().expect("enable unprivileged seccomp");
+            // SAFETY: the program points to a live array of classic BPF
+            // instructions. The kernel copies it and confines this thread only.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    0,
+                    &program,
+                )
+            };
+            Errno::result(result).expect("install read-denying seccomp filter");
+            let fdinfo = format!("/proc/self/fdinfo/{}", live.as_raw_fd());
+            assert_eq!(
+                std::fs::read_to_string(fdinfo)
+                    .expect_err("fdinfo read must fail")
+                    .raw_os_error(),
+                Some(libc::EACCES),
+            );
+
+            CommandHub::validate_worker_exit_handle(&live).expect("accept the live pidfd");
+            CommandHub::validate_worker_exit_handle(&exited)
+                .expect("accept the reaped child's pidfd");
+            for invalid in [readable.into(), proc_dir.into()] {
+                assert!(matches!(
+                    CommandHub::validate_worker_exit_handle(&invalid),
+                    Err(HubError::InvalidUpgradeSnapshot(_)),
+                ));
+            }
+        })
+        .join()
+        .expect("validate worker exit handles on the confined thread");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_channel_loss_does_not_release_the_slot_until_pidfd_exit() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_automatic_restart = true;
+        hub.server.config.worker_count = 1;
+        let mut worker = register_dying_worker(&mut hub);
+        hub.server.restored_worker_tokens.insert(worker.token);
+        assert!(hub.server.workers[&worker.token].exit_handle.is_some());
+
+        assert_eq!(
+            hub.server.close_worker_with(&worker.token, |_| {
+                panic!("the saved PID of an inherited worker must never be signalled")
+            }),
+            WorkerTermination::StoppedUnproven
+        );
+        assert!(hub.server.observe_unconfirmed_stopped_workers());
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert_eq!(hub.server.workers_to_spawn(), 0);
+        assert!(hub.server.workers.contains_key(&worker.token));
+
+        worker.child.0.kill().expect("exit the fixture's child");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.server.observe_unconfirmed_stopped_workers() {
+            assert!(Instant::now() < deadline, "pidfd did not observe exit");
+            std::thread::yield_now();
+        }
+        hub.collect_unreferenced_restored_stopped_workers();
+        assert!(!hub.server.workers.contains_key(&worker.token));
+        assert_eq!(hub.server.workers_to_spawn(), 1);
+        worker
+            .child
+            .0
+            .wait()
+            .expect("the fixture still owns wait status");
     }
 
     /// A stopped worker with a response route still owed keeps its session: the
@@ -8107,7 +12462,11 @@ mod tests {
 
         // A fence kills the process and stops the session; its channel has
         // not reported the close yet.
-        assert!(hub.server.fence_worker(0));
+        assert!(
+            !hub.server.fence_worker(0),
+            "signal delivery is asynchronous"
+        );
+        observe_owned_exit(&mut hub, worker.token);
         hub.collect_unreferenced_restored_stopped_workers();
         assert!(
             hub.server.workers.contains_key(&worker.token),
@@ -8138,6 +12497,7 @@ mod tests {
 
         hub.on_worker_channel_closed(&worker.token, 0);
         assert!(hub.server.in_flight.is_empty(), "no route names the worker");
+        observe_owned_exit(&mut hub, worker.token);
         hub.collect_unreferenced_restored_stopped_workers();
         assert!(
             hub.server.workers.contains_key(&worker.token),

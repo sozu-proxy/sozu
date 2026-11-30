@@ -85,9 +85,9 @@ The supervisor is a single-threaded mio event loop. Each tick:
   scattered with `Timeout::None` has no deadline: it ends only when its
   workers answer or their channels close. The close of any worker, whatever
   its run state (a `Stopping` one included, and a `Stopped` one: a fence
-  (`Server::fence_worker`) kills the process and marks the session `Stopped`
-  without failing the routes it still owes, so the close that follows is the
-  only thing that can), answers its in-flight requests with synthetic
+  (`Server::fence_worker`) marks the session `Stopped` and can kill an owned
+  child while leaving its outstanding routes for the close), answers its
+  in-flight requests with synthetic
   failures (`CommandHub::on_worker_channel_closed`). A repeated close finds
   no route left, because a synthetic failure is a terminal answer and a
   `Stopped` worker is never sent another request. Each task turns them into the
@@ -107,34 +107,31 @@ The supervisor is a single-threaded mio event loop. Each tick:
   the next request. A worker's own `Event` answer is not queued there: it is
   forwarded to the subscribers as soon as `CommandHub::handle_worker_response`
   routes it;
-- forgets the sessions of dead workers
+- forgets the sessions of workers with proven termination
   (`CommandHub::collect_unreferenced_restored_stopped_workers`, at the top of
   every iteration, after the task sweep). A `Stopped` session is removed, its
-  command channel deregistered and both of its descriptors closed (the SCM
-  socket is closed explicitly, since `ScmSocket` has no `Drop`), once no task
-  retains its token and no live route names its worker, so a worker that died
-  with answers still owed keeps its session until its close has failed them.
-  A session this main forked is removed only after its own `SIGKILL` (or an
-  `ESRCH`) proved the process unable to act (`WorkerSession::process_stop_proven`):
-  one whose kill failed keeps its session, its descriptors and its bootstrap
-  slot, since the process may still act. A task that may still stop a worker
-  by id (`GatheringTask::retained_worker_ids`: the readiness task of a new
-  worker, its protected-value bootstrap, the readiness phase of an
+  command channel deregistered and its descriptors closed (the SCM
+  socket is closed explicitly, since `ScmSocket` has no `Drop`), once process
+  proof exists, no task retains the worker, and no live route names it.
+  After a signal attempt or inherited channel failure, a `Stopped` session
+  keeps its descriptors, worker slot and bootstrap fence while exit is
+  unconfirmed. A task that may
+  still stop a worker by id (`GatheringTask::retained_worker_ids`: the
+  readiness task of a new worker, its protected-value bootstrap, the readiness phase of an
   `upgrade --worker`, and a protected health check change for every worker it
   names) keeps that worker's session while it lives, even with no route left,
   because `Server::fence_worker` proves a worker stopped from its session and
   would report one it killed itself as unprovable once the session is gone.
-  The process of a removed session is waited for with a non-blocking
-  `waitpid` (`Server::unreaped_workers`, `Server::reap_removed_workers`) on
-  every sweep, and `poll` blocks at most 100 ms (`REAP_POLL_INTERVAL`) while
-  one is still to be waited for, because the `SIGKILL` lands after the close
-  and no event announces the zombie; without that wait every worker death
-  left one zombie child of the main until it exited. A restored session
-  (§4) is removed on the same terms except that its historical PID is never
-  waited for, being no child of this main. `ListWorkers` therefore no longer
-  reports a dead worker once its session is gone, and a crash loop under
-  `worker_automatic_restart` no longer adds two descriptors, two command
-  buffers and a zombie per restart.
+  A terminal status from nonblocking `waitpid` proves exit and reaps an owned
+  child before collection (`Server::observe_unconfirmed_stopped_workers`). On Linux the
+  main opens a pidfd while it still owns the waitable child. After a main
+  upgrade, readiness on the transferred pidfd proves exit of the same
+  process. The loop checks pending exit observations at most every 100 ms
+  and releases the worker's slot on proof. `ECHILD` retires an owned child's
+  numeric wait target without proving exit. The inherited PID is for reporting.
+  Until proof arrives, the session remains visible in `ListWorkers` and
+  fleet-wide changes and main upgrades are refused. An inherited worker
+  without an exit handle may require a controlled service restart.
 
 `CommandHub` (`server.rs`) owns the per-client and per-worker session
 maps; it derefs to `Server` (`Deref` / `DerefMut for CommandHub`,
@@ -158,15 +155,75 @@ control group, as systemd does for a unit without `ExecStop=`, leaves the
 workers to the main process's soft stop. A worker whose main process dies
 still leaves: its channel closes and its event loop returns.
 
-Once `StopTask` has moved the main to `Stopping` the loop closes every client
-whose response buffer is empty and keeps only those holding unflushed bytes,
-returning when none is left. That wait has a deadline: one `worker_timeout`
-(at least one second), dated when the loop first sees `Stopping`. A client
-that stopped reading with a full socket buffer raises no event and asks for no
-retry, and the workers are already gone, so without the deadline nothing but
-the service manager's `SIGKILL` ended the stop. When the deadline passes the
-loop logs a warning, closes the remaining clients and returns; the poll
-timeout is capped at the time left, since no readiness announces the deadline.
+On entering `WorkersStopping`, the stop task takes over every retained
+handoff replacement. An additional stop joins the active attempt. The first
+hard stop replaces a draining soft task and retires its worker response
+routes. `PendingStop` (`bin/src/command/server.rs`) keeps the waiting requests,
+worker failures and confirmed forced exits across escalation. Further requests
+join that hard stop with its existing deadline and share its terminal status.
+`CommandHub::finish_ready_tasks`
+(`bin/src/command/server.rs`) cancels queued and active worker upgrades,
+including restored tasks, before their completion callbacks can run. It
+retires their worker response routes and queues a terminal failure for each
+initiating client. Shutdown owns the retained children and their exit checks.
+`Server::scatter_on` (`bin/src/command/server.rs`) sends the stop to
+a retained replacement with a usable command channel if its routing state
+allows it or if it may already be serving. The latter includes legacy
+single-frame replacements and batched replacements sent an activation order,
+even with a `Stopped` session. A `Stopped` batched replacement still awaiting
+activation goes directly to exit verification. A failed SCM setup, for
+example, can leave the command channel open while the child is still waiting
+for its first SCM batch. A soft stop continues waiting for serving workers
+to drain, dispatching their replies and EOF while `WorkersStopping`.
+
+After collecting the worker replies, or when the hard-stop deadline fires,
+`StopTask::on_finish` (`bin/src/command/requests.rs`) checks for exit of each
+retained child with a nonblocking wait.
+A stop acknowledgement or command-channel EOF still leaves that process
+check outstanding. A hard stop keeps the ordinary fan-out deadline and
+severs unanswered ordinary worker channels at that deadline if the main
+must stay up. It can also retry `SIGKILL` on a retained child that has yet
+to acknowledge its hard stop, once the wait confirms the child's identity.
+Exit reconciliation takes at most one additional `worker_timeout` (at least
+one second). If exit remains unproven, the stop reports failure to the waiting
+clients or logs it for `SIGTERM` alone. The main stays in `WorkersStopping`
+and retains the child. A new hard stop can retry the check.
+
+`StopTask::on_finish` uses the same exit-check deadline for ordinary
+`Stopped` sessions with a waitable child or pidfd. Before replying,
+`CommandHub::finish_stop` checks again for any unresolved ordinary exit.
+If one remains, the stop reports failure, logs the worker IDs and keeps the
+main in `WorkersStopping`. If a worker was inherited without an exit
+handle, recover through the service supervisor.
+
+A failed worker stop, including a synthetic failure on channel close or
+queue failure, makes the shared terminal status a failure even when the
+main can exit. This includes failures recorded before soft-to-hard
+escalation. The supervisor logs failed worker IDs and reports exits
+confirmed by a SIGKILL wait status separately from acknowledgements. A
+hard-stop deadline still yields a failure. A hard-stop retry after the
+previous attempt has replied can succeed by confirming a retained child's
+forced exit when it has no failed worker request in the new attempt.
+
+`CommandHub::finish_stop` schedules one terminal reply per accepted request
+before moving the main to `Stopping`. The active stop holds one request count
+per waiting connection and forgets it when that client disconnects. A stop
+received during the final flush answers that the main is already stopping.
+`ClientSession::queue_response` (`bin/src/command/sessions.rs`) queues all
+replies in order, including progress for a retry after an earlier failed
+stop. Writes free space and trigger retries. The deferred queue charges
+framed bytes once per group of identical consecutive replies, up to twice
+`max_command_buffer_size` per client. `ClientSession::queue_stop_response`
+(`bin/src/command/sessions.rs`) shortens the stop message if its encoded frame
+exceeds the ceiling, down to just the status with empty text if needed.
+The full shutdown details stay in the supervisor log. The main closes a
+client that exhausts its deferred queue budget.
+
+The loop keeps clients with buffered bytes or deferred replies until both are
+drained. The absolute flush deadline is one `worker_timeout` (at least one
+second) from when the loop first sees `Stopping`. If a client stops reading,
+the poll timeout wakes the loop at the deadline. The main logs a warning and
+closes any remaining clients.
 
 For a main upgrade, `upgrade::upgrade_main` (`bin/src/command/upgrade.rs`)
 restores default `SIGCHLD` handling before spawning the protocol probe.
@@ -174,6 +231,11 @@ The same disposition keeps the replacement supervisor's PID reserved
 through a pre-commit abort, when the old supervisor kills and reaps it.
 The replacement enters through `begin_new_main_process` (`bin/src/upgrade.rs`)
 and receives serialized state over the upgrade channel.
+`CommandHub::generate_upgrade_data` (`bin/src/command/server.rs`) refuses
+the handoff while any client has replies deferred outside its channel.
+Once admitted to the channel, the framed bytes are part of the existing
+snapshot, as are any unread request bytes. The replacement queues the
+terminal upgrade reply through the same client FIFO.
 
 ---
 
@@ -253,7 +315,16 @@ dropped at scope end, which sends RST/EOF to the peer.
 ### 3.1 Entry point — `Server::handle_client_request`
 
 `Server::handle_client_request` (`bin/src/command/requests.rs`) is invoked when
-a client sends a complete `Request` over the channel. Steps:
+a client sends a complete `Request` over the channel.
+`ClientSession::ready` (`bin/src/command/sessions.rs`) decodes one request per
+tick in wire order. It leaves additional frames in the bounded channel
+buffer and schedules another tick after decode when more input might be
+ready. A partial frame waits for the next readable event once the parser
+can make no further progress. The CLI waits for a terminal reply between
+commands because the protocol has no response correlation ID. Independent
+asynchronous commands can complete in a different order from their dispatch.
+
+Steps:
 
 1. Reject empty `request_type` with an `error!` log — the `None` arm of the
    opening `match request.request_type` in `Server::handle_client_request`.
@@ -446,14 +517,20 @@ replay of its commands:
 
 1. Before changing descriptor flags or freezing the event loop, `upgrade_main`
    (`bin/src/command/upgrade.rs`) runs the replacement executable's internal
-   protocol-v2 capability probe. A candidate without that protocol is rejected
-   while the old Hub remains authoritative.
+   protocol-v3 capability probe. A candidate without that protocol is rejected
+   while the old Hub remains authoritative. A sender refuses before the
+   capability probe if any worker with unconfirmed exit lacks a pidfd.
 2. The old main snapshots every command client and worker session, including
    channel buffers, worker pending queues and stopped workers that may still be
    referenced by an upgrade task. It also snapshots active and queued tasks,
    worker-response routes, subscribers, pending audit events, configuration
    state, monotonic deadlines, task-local main-process metric contributions and
    the counters that allocate future IDs.
+   The protocol-v3 sender attaches one pidfd per worker with unconfirmed
+   exit to snapshot bytes as `SCM_RIGHTS` in snapshot order. The receiver
+   requires a marker and a valid pidfd for those workers and owns the
+   handles close-on-exec. It restores stopped records whose exit is
+   confirmed with their command and SCM descriptors and without pidfds.
    Task restoration rebuilds the saved state directly; it never re-dispatches
    an operator request or re-scatters work already sent to a worker.
 3. The replacement restores and registers those descriptors in a paused Hub.
@@ -463,10 +540,15 @@ replay of its commands:
    inherited descriptors, installs its `SIGTERM` handler and opens its PID
    file without changing its content (`begin_new_main_process`,
    `bin/src/upgrade.rs`). A failure there still rolls back. It replies
-   `PREPARED` with counts covering sessions, tasks, routes and buffered work.
-4. The old main compares those counts and checks once more for a pending
-   `SIGTERM`. Before `COMMIT`, any rejection closes and reaps the candidate,
-   restores `CLOEXEC`, and resumes the unchanged old Hub. The first attempt to
+   `PREPARED` with counts covering sessions, tasks, routes, buffered work and
+   validated worker exit handles.
+4. The old main checks the candidate acknowledged exactly the number of
+   transferred handles, compares the other counts and checks once more for
+   a pending `SIGTERM`.
+   An older v3 receiver omits the handle count and cannot commit with workers.
+   Before `COMMIT`, any rejection closes and reaps the candidate,
+   restores `CLOEXEC`, and resumes the unchanged old Hub. The candidate's
+   handle copies close on rollback. The first attempt to
    send `COMMIT` is the irreversible fence: an ambiguous or failed
    post-commit handoff never resumes the old event loop. The old main exits,
    and its workers return from their event loops once their command channels
@@ -480,50 +562,50 @@ replay of its commands:
    failure to write the PID file, queue the terminal response or send
    `ACTIVATED` is logged and the replacement keeps running. The old main stays
    fenced until that acknowledgement or its failure, and then exits. A full client back buffer delays the terminal response without
-   losing or duplicating it. A restored stopped worker is retained while an
-   upgrade task or live response route still uses it, then its command and SCM
-   descriptors are closed without signalling its historical PID again.
+   losing or duplicating it. The snapshot preserves existing termination
+   proof for stopped workers. An older snapshot without that field leaves
+   termination unconfirmed. A proven stopped session and its descriptors are
+   retained until its last upgrade task or response route releases it. The
+   replacement main inherits worker sockets, routing state and the pidfds
+   of workers that still need exit observation. Successful SIGKILL delivery
+   fences local routing while the child remains pending. A main upgrade
+   proceeds only after exit proof for all stopped workers.
+   Historical PIDs carry no child ownership in the replacement main.
 
-A binary that predates this protocol cannot export the missing client and task
-state. The replacement accepts the flat 2.2.1 snapshot only on the legacy
-receiver path selected by an absent internal `--upgrade-protocol` argument.
-It restores configuration, state, counters and paused worker sessions, then
-sends the legacy boolean acknowledgement. A Linux pidfd observing the actual
-parent's exit is the ownership barrier: acknowledgement and confirmation-channel
-EOF are not barriers because the old event loop can still process its current
-batch. No shared channel I/O or SCM mode change occurs before parent exit.
-A delayed parent produces a diagnostic after `worker_timeout`; the receiver
-keeps waiting, without killing the parent or releasing the inherited channels.
-This path requires externally quiescent administration and fresh client
-connections afterward; it cannot preserve tasks or buffers absent from the old
-snapshot. It refuses before acknowledgement under notify supervision
-(`NOTIFY_SOCKET`), which requires a separately verified supervisor handoff or
-a controlled restart. See [the 2.2.1 upgrade procedure](../../../doc/how_to_use.md#first-hot-upgrade-from-221).
-Explicit v2 imports remain strict, and the outgoing capability probe still
-rejects legacy candidates. A `SIGTERM` already in
-the old main's self-pipe aborts before `COMMIT` and is left for its normal event
+A v2 or older v3 snapshot with workers lacking exit proof and pidfds fails
+before `PREPARED`. Historical transactional senders abort with a numeric
+kill before waitpid. A refusing candidate with inherited
+`SIGCHLD=SIG_IGN` closes the private handshake and transfer endpoints while
+keeping its PID reserved until the old main aborts it or exits.
+The legacy 2.2.1 reader selected by an absent `--upgrade-protocol` sends a
+negative boolean acknowledgement for a snapshot with workers. With no workers,
+that reader still requires a quiescent command plane, no notify supervision
+and a Linux pidfd proving the original parent exited before using the socket.
+Use a controlled service restart when a published peer or platform cannot
+complete a handoff with worker pidfds. See
+[Hot upgrade protocols and compatibility](../../../doc/how_to_use.md#hot-upgrade-protocols-and-compatibility).
+A `SIGTERM` already in the old main's self-pipe aborts before `COMMIT` and is left for its normal event
 loop. A signal sent specifically to the old PID after that final check is not
 forwarded; service managers should signal the unit rather than a superseded PID.
 
-`UpgradeWorker` follows the analogous pattern through `upgrade_worker`
-(`bin/src/command/upgrade.rs`) and re-exec of an individual worker. Its first
-phase takes the old worker's listeners and launches the new worker with them;
-its second phase (`StopOldActivateNew`) soft-stops the old worker and sends the
-activation requests to the new one.
+`UpgradeWorker` (`upgrade_worker` in `bin/src/command/upgrade.rs`) re-execs
+one worker and transfers its listener descriptors to the replacement.
 
 Before phase one, the supervisor sizes the active listener manifest against
 the legacy single-message SCM envelope. If it fits, it sends the historical
 `ReturnListenSockets` request. Otherwise, it sends the internal
-`ListenerHandoff` prepare request. A legacy worker cannot decode that verb
-and keeps its listening sockets. The new worker preparation snapshots its
-listening sockets without deregistering them.
+`ListenerHandoff` with `prepare=false` to opt in to reversible handoff.
+Workers that predate the reversible protocol keep their listeners and refuse
+this prepare, including workers that support the historical `prepare=true`.
+A reversible worker snapshots its listening sockets without deregistering them.
 
 After prepare is acknowledged, each correlated request sends one ordered
 batch of up to 200 descriptors and 4096 encoded bytes. An empty batch marks
 the end. The supervisor owns the received duplicates, validates them against
 its active listener set, then asks the old worker to commit. The old worker
-validates its snapshot before it detaches the originals. A batch failure
-before commit drops the received copies while the old worker keeps listening.
+validates its snapshot and pauses ingress while keeping the original sockets.
+A batch failure before commit drops the received copies while the old worker
+keeps listening.
 If a batch may have left bytes on the worker's SCM endpoint, the supervisor
 marks that endpoint for reconciliation. Before retrying, it sends a correlated
 `Status` on the same ordered command channel. Acknowledgment proves that the
@@ -531,38 +613,116 @@ previous send completed. The supervisor drains all pending bytes and closes
 the received duplicates before selecting the next handoff mode, including when
 the active listener set now fits in one frame. An unanswered barrier ends the
 attempt at its deadline and leaves the endpoint marked. Main upgrade refuses to
-transfer a marked endpoint or an in-flight batched transaction. The child
+transfer a marked endpoint or an in-flight reversible transaction. The child
 worker receives bounded frames through the empty terminator before replaying
-its initial state. The supervisor uses one monotonic deadline based on
+its initial state with ingress paused. The internal worker CLI requires
+support for the pause, so an older executable refuses it before receiving
+descriptors. The supervisor uses one monotonic deadline based on
 `worker_timeout`, with a one-second minimum, to forward the entire table,
-including the terminator.
-It waits for SCM write readiness within the remaining time when the child is
-still draining earlier frames. This deadline starts before the first send,
-independently of the later `AwaitingReadiness` deadline. A forwarding failure
-kills and reaps the unregistered child and closes the supervisor's listener
-copies before restoration starts.
-Forwarding runs synchronously inside the supervisor's event loop, so other
-control-plane commands and task deadlines wait for this forwarding deadline
-when the child remains connected without reading. Existing workers continue
-serving during that wait.
+including the terminator. `CommandHub::advance_listener_forwards` uses the
+supervisor's mio poll for SCM write readiness. It attempts one nonblocking
+send per writable transfer per loop turn, retaining the frame offset across
+short writes. When a child stops reading, the loop continues dispatching
+other commands and handling their deadlines.
 
-Between the two phases the old worker stays `Running` after relinquishing
+The replacement is registered as `NotAnswering`. The supervisor queues its
+startup command before later orders and holds its command FIFO until the
+terminator is sent. The first startup command gets its own deadline at that
+point. If building the SCM cursor or registering it with mio fails, the
+supervisor drops its listener copies before sending any frame. The child
+is still gated on the SCM terminator before configuration replay. If
+`SIGKILL` fails, the supervisor shuts down the SCM write side so the blocked
+receive can fail on EOF. If that call fails or the peer is already
+disconnected, the supervisor releases its SCM descriptor once. The worker
+session still owns the exact child and its command channel. The supervisor
+checks for exit as it would after a later forwarding failure or timeout.
+While the main is running, it asks the source to resume its original
+listeners only after reaping the replacement.
+
+After the replacement answers its initial `Status`, the supervisor sends a
+transfer-specific resume to the replacement. Its positive activation reply
+promotes it to `Running` and starts `SoftStop` if the source is still
+reachable. The reversible upgrade gives the source drain one worker timeout
+for its reply. A drain still in progress is reported with the replacement's
+confirmed activation, and the source can finish independently. A source
+already `Stopped` stays terminal. If its termination is unconfirmed, the
+upgrade reply reports the source failure and identifies the serving
+replacement. The source cannot read the inherited TCP and UDP sockets while
+the replacement can read them. A lost source commit reply is followed on the
+same command channel by a correlated resume, which also succeeds if the
+commit never ran. An unregistered child is gated from startup and cannot
+receive a resume order. The supervisor closes its copies on every launch
+outcome.
+
+The supervisor records the registered replacement under the source worker ID
+whether forwarding setup succeeds or fails. It
+marks when activation is requested. A rejection of the first resume or a
+failure before it is queued permits fencing. Once activation may have run,
+the supervisor keeps the replacement and the source pause. On a missing
+reply it sends one ordered retry of the same transfer-specific resume. The
+worker can acknowledge this again after accepting TCP sessions or creating
+UDP flows. If the retry fails to confirm activation, the request ends at its
+deadline and the retained record permits another attempt by source worker
+ID. A worker command that exceeds the frame limit fails its own response
+route and leaves activation retries and other queued commands intact. If
+the replacement loses its command channel, including a half-close, the
+supervisor shuts down both directions so the worker can observe EOF and
+exit. Handoff recovery checks for exit within the worker timeout and
+requires that proof before ordering source resume.
+
+The record keeps the replacement session after the source exits or a
+recovery attempt times out. Retrying by source ID reconciles activation or
+continues the existing exit check, even after the source session is
+collected or while the protected health-check bootstrap gate is held. For
+a failed activation known to be unapplied, the supervisor retries a failed
+`SIGKILL` only after a nonblocking wait confirms the retained PID is still
+its child. Exit checks run on a 20 ms task timer up to the worker timeout.
+If the wait reports `ECHILD`, the supervisor retires the PID and keeps
+recovery unresolved. After reaping the replacement, the supervisor orders
+a resume on a live source and tracks its acknowledgement on that session.
+With the source gone, the confirmed replacement exit completes recovery.
+A main upgrade waits while recovery is pending. Rollback preserves the
+original sockets and work still queued in the kernel. Traffic consumed by
+the replacement and packets dropped when a kernel queue fills cannot be
+replayed.
+
+`refuse_while_busy` (`bin/src/command/protected.rs`) rejects listener adds,
+updates, removals, activations and deactivations, and both `LoadState` and
+`ReloadConfiguration`, before the main applies or fans out an order. The gate
+covers queued and active reversible handoff tasks and unresolved recovery.
+It releases after confirmed source resume or, if the source is gone, after
+confirmed replacement exit. On activation it releases when the replacement
+confirms it can serve and the source is stopping or already terminal. The original sockets
+therefore remain the only listener sockets for the handoff.
+
+If a replacement may have activated and ordinary fan-out would miss it, the
+supervisor refuses configuration changes, `CloseSessions` and
+`SetMetricDetail` before dispatch. This covers a stopped command session
+and a protected replacement still waiting for its activation reply. A
+headerless replacement included in fan-out continues to receive the runtime
+orders. Read-only commands and the exact handoff retry remain available while
+the main is running.
+
+On the legacy single-message path the old worker stays `Running` after relinquishing
 the transferred sockets. The supervisor closes its own copies once the
-replacement has them or once the launch has failed (`fork_main_into_worker`
-closes them on every error return): a copy left open would keep the supervisor listening on sockets
+replacement has them or once the launch has failed. A copy left open would keep the supervisor listening on sockets
 it never accepts on, so with one worker new connections would complete the
 handshake and hang, and with several `SO_REUSEPORT` would still hash a share of
 them there until the supervisor exited.
 The supervisor checks the complete legacy frame against its active listener
 manifest before launching a replacement. The second phase starts only when
 the replacement answers its initial `Status` with `Ok` (`AwaitingReadiness`).
-A failed legacy receive or manifest check, a failed launch, or a replacement
-that times out or fails bootstrap ends the upgrade through
-`UpgradeWorkerTask::abort_keeping_old_worker`: a replacement that reached
-`AwaitingReadiness` is fenced first, and the old worker is sent an
-`ActivateListener` for every listener the state
-holds as active (`RestoringOldWorker`), so it binds a fresh socket with
-`SO_REUSEPORT`. A repeated activation of a listener that is already active
+The replacement can serve as soon as it sends that reply. The supervisor
+retains the child under the source worker ID from launch, including after a
+failed fence. Shutdown waits for that child's exit. While it may serve, the
+main refuses fleet-wide changes that would omit it. Retry the upgrade of the
+source worker ID to continue fencing.
+A failed receive, manifest check, or launch ends the legacy upgrade through
+`UpgradeWorkerTask::abort_keeping_old_worker`. If a launched replacement
+times out or fails bootstrap, the supervisor first fences and reaps that exact
+child. It then sends the old worker an `ActivateListener` for each listener
+the state holds active (`RestoringOldWorker`). The worker binds fresh
+sockets with `SO_REUSEPORT`. A repeated activation of an active listener
 answers `Ok`. The client gets `Processing` while it waits, then one `Failure`
 that says the old worker "listens again and keeps serving" only once every
 activation was answered `Ok`; a rejected or unanswered activation is named

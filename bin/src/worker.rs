@@ -9,7 +9,6 @@ use std::{
         process::CommandExt,
     },
     process::Command,
-    time::{Duration, Instant},
 };
 
 use libc::pid_t;
@@ -89,17 +88,29 @@ pub enum WorkerError {
     SpawnChild(std::io::Error),
 }
 
+#[derive(Default)]
+pub(crate) struct ListenerBootstrap<'a> {
+    pub(crate) batched: bool,
+    pub(crate) paused_transfer: Option<&'a str>,
+}
+
+impl ListenerBootstrap<'_> {
+    fn uses_batches(&self) -> bool {
+        self.batched || self.paused_transfer.is_some()
+    }
+}
+
 /// Called within a worker process, this starts the actual proxy.
 /// Only called from the binary entry point (main.rs), not from the library.
 #[allow(dead_code)]
-pub fn begin_worker_process(
+pub(crate) fn begin_worker_process(
     worker_to_main_channel_fd: i32,
     worker_to_main_scm_fd: i32,
     configuration_state_fd: i32,
     id: i32,
     command_buffer_size: u64,
     max_command_buffer_size: u64,
-    batched_listeners: bool,
+    listener_bootstrap: ListenerBootstrap<'_>,
 ) -> Result<(), WorkerError> {
     // The three descriptors were handed to us by the master via
     // `fork_main_into_worker`, each derived from a live `as_raw_fd()`, so
@@ -165,7 +176,9 @@ pub fn begin_worker_process(
     let mut worker_config = worker_to_main_channel
         .read_message()
         .map_err(WorkerError::ReadChannel)?;
-    worker_config.listener_scm_batches = batched_listeners.then_some(true);
+    worker_config.listener_scm_batches = listener_bootstrap.uses_batches().then_some(true);
+    worker_config.paused_listener_transfer =
+        listener_bootstrap.paused_transfer.map(ToOwned::to_owned);
 
     let worker_id = format!("{}-{:02}", "WRK", id);
 
@@ -273,8 +286,9 @@ pub fn begin_worker_process(
     Ok(())
 }
 
-/// The listening sockets a worker upgrade hands to the main process, owned by
-/// [`fork_main_into_worker`] for the length of one launch.
+/// Supervisor-owned copies of listening sockets during a worker upgrade.
+/// The single-frame launch and the batched forward each hold this guard until
+/// forwarding finishes or fails.
 ///
 /// [`Listeners`] holds raw descriptors and has no `Drop`. The new worker gets
 /// its own copies over the SCM socket, so the main process keeps none of them
@@ -282,7 +296,8 @@ pub fn begin_worker_process(
 /// error return alike. An error return that left them open would keep the main
 /// process listening on sockets it never accepts on, close-on-exec so that no
 /// worker inherits them either, until it exits.
-struct OwnedListeners(Listeners);
+#[derive(Debug)]
+pub(crate) struct OwnedListeners(pub(crate) Listeners);
 
 impl Drop for OwnedListeners {
     fn drop(&mut self) {
@@ -366,20 +381,24 @@ impl Drop for UnregisteredWorker {
 ///   returning would resume that copy inside the caller's event loop. The
 ///   parent then sees the worker's channel close.
 ///
-/// Takes ownership of the descriptors in `listeners`: the main process closes
-/// them when this function returns, whether the launch succeeded or not. An
+/// The optional descriptors here are the legacy single frame. The main closes
+/// them when this function returns. For batched launch, the caller keeps the
+/// descriptors and forwards them through the supervisor loop. An
 /// error also leaves no descriptor of this launch open in the main process,
 /// the SCM socket included.
 ///
 /// returns the child process pid, and channels to talk to it.
-pub fn fork_main_into_worker(
+pub(crate) fn fork_main_into_worker(
     worker_id: &str,
     config: &Config,
     executable_path: String,
     state: &ConfigState,
     listeners: Option<Listeners>,
-    batched_listeners: bool,
+    listener_bootstrap: ListenerBootstrap<'_>,
 ) -> Result<(pid_t, Channel<WorkerRequest, WorkerResponse>, ScmSocket), WorkerError> {
+    #[cfg(all(test, target_os = "linux"))]
+    let receive_test_config = tests::RECEIVE_CONFIG_ON_EXEC_FAILURE.take();
+
     // SAFETY: `libc::getpid` takes no input pointers, never fails, and
     // returns a value type. No invariant beyond "FFI signature matches libc".
     trace!("parent({})", unsafe { libc::getpid() });
@@ -499,12 +518,13 @@ pub fn fork_main_into_worker(
             // outcome of the send.
             if let Some(OwnedListeners(listeners)) = &listeners {
                 info!("sending listeners to new worker: {:?}", listeners);
-                let sent = if batched_listeners {
-                    forward_listener_batches(&main_to_worker_scm, listeners, config.worker_timeout)
-                } else {
-                    main_to_worker_scm.send_listeners(listeners)
-                };
-                sent.map_err(WorkerError::SendListeners)?;
+                debug_assert!(
+                    !listener_bootstrap.uses_batches(),
+                    "batched forwarding is driven by the Hub"
+                );
+                main_to_worker_scm
+                    .send_listeners(listeners)
+                    .map_err(WorkerError::SendListeners)?;
                 info!("sent listeners from main");
             };
 
@@ -545,6 +565,14 @@ pub fn fork_main_into_worker(
                     executable_path.to_owned()
                 }
             };
+            // Unit-test executables have a libtest entry point instead of the
+            // worker CLI. Fixtures can supply an executable wrapper for it.
+            #[cfg(test)]
+            let exec_path = if std::path::Path::new(&executable_path).is_file() {
+                executable_path
+            } else {
+                exec_path
+            };
             let mut command = Command::new(&exec_path);
             command
                 .arg("worker")
@@ -562,10 +590,20 @@ pub fn fork_main_into_worker(
                 .arg(config.max_command_buffer_size.to_string());
             // A legacy executable rejects the internal flag instead of
             // acknowledging startup after reading only the first batch.
-            if batched_listeners {
+            if listener_bootstrap.uses_batches() {
                 command.arg("--listener-scm-batches");
             }
+            // A worker binary without the ingress gate must exit before it
+            // receives any inherited socket, even on the path-based exec fallback.
+            if let Some(transfer_id) = listener_bootstrap.paused_transfer {
+                command.arg("--paused-listener-transfer").arg(transfer_id);
+            }
             let err = command.exec();
+
+            #[cfg(all(test, target_os = "linux"))]
+            if receive_test_config {
+                tests::receive_config_on_exec_failure(worker_to_main, config);
+            }
 
             // `exec` only returns on failure, and this process is a full copy
             // of the main process: its event loop, its client and worker
@@ -592,37 +630,56 @@ pub fn fork_main_into_worker(
     }
 }
 
-fn forward_listener_batches(
-    socket: &ScmSocket,
-    listeners: &Listeners,
-    worker_timeout: u32,
-) -> Result<(), ScmSocketError> {
-    let deadline = Instant::now() + Duration::from_secs(u64::from(worker_timeout.max(1)));
-    socket.send_listener_batches(listeners, deadline)
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
-    #[test]
-    fn zero_worker_timeout_allows_batched_listener_forwarding() {
-        let (sender, receiver) = UnixStream::pair().expect("create SCM pair");
-        let sender = OwnedScmSocket(ScmSocket::new(sender.into_raw_fd()).expect("create sender"));
-        let receiver =
-            OwnedScmSocket(ScmSocket::new(receiver.into_raw_fd()).expect("create receiver"));
+    thread_local! {
+        pub(super) static RECEIVE_CONFIG_ON_EXEC_FAILURE: Cell<bool> = const { Cell::new(false) };
+    }
 
-        forward_listener_batches(&sender, &Listeners::default(), 0)
-            .expect("zero worker timeout still allows forwarding the terminator");
-        drop(sender);
-        assert!(
-            receiver
-                .receive_listener_batch()
-                .expect("receive terminator")
-                .is_empty()
+    // These fixtures need the parent to finish sending configuration before
+    // observing the child's exit status or exercising the listener send.
+    // Otherwise an immediate exec failure can close the peer first.
+    fn fork_with_failed_exec(
+        config: &Config,
+        listeners: Option<Listeners>,
+    ) -> Result<(pid_t, Channel<WorkerRequest, WorkerResponse>, ScmSocket), WorkerError> {
+        RECEIVE_CONFIG_ON_EXEC_FAILURE.set(true);
+        fork_main_into_worker(
+            "worker\0id",
+            config,
+            "/nonexistent/sozu".to_owned(),
+            &ConfigState::new(),
+            listeners,
+            ListenerBootstrap::default(),
+        )
+    }
+
+    pub(super) fn receive_config_on_exec_failure(stream: UnixStream, config: &Config) {
+        let mut channel = Channel::<WorkerResponse, ServerConfig>::new(
+            stream,
+            config.command_buffer_size,
+            config.max_command_buffer_size,
         );
+        if let Err(err) = channel.blocking().and_then(|()| {
+            channel
+                .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+                .map(|_| ())
+        }) {
+            error!(
+                "failed-exec fixture could not receive configuration: {}",
+                err
+            );
+            // SAFETY: _exit takes no pointer. A distinct code reports fixture
+            // failure without unwinding into the inherited harness.
+            unsafe { libc::_exit(2) };
+        }
     }
 
     #[test]
@@ -653,15 +710,8 @@ mod tests {
 
         // SAFETY: this subprocess runs only this test and owns the disposition.
         unsafe { signal(Signal::SIGCHLD, SigHandler::SigIgn) }.expect("ignore SIGCHLD");
-        let (pid, _channel, scm) = fork_main_into_worker(
-            "worker\0id",
-            &sendable_config(),
-            "/nonexistent/sozu".to_owned(),
-            &ConfigState::new(),
-            None,
-            false,
-        )
-        .expect("fork the worker");
+        let (pid, _channel, scm) =
+            fork_with_failed_exec(&sendable_config(), None).expect("fork the worker");
         let _scm = OwnedScmSocket(scm);
         let pid = Pid::from_raw(pid);
 
@@ -707,17 +757,7 @@ mod tests {
     /// `InvalidInput` before any `execve`, whatever the host allows.
     #[test]
     fn failed_exec_ends_the_forked_child_instead_of_returning_into_the_caller() {
-        let config = sendable_config();
-        let state = ConfigState::new();
-
-        match fork_main_into_worker(
-            "worker\0id",
-            &config,
-            "/nonexistent/sozu".to_string(),
-            &state,
-            None,
-            false,
-        ) {
+        match fork_with_failed_exec(&sendable_config(), None) {
             // Only the forked child's `exec` arm yields `SpawnChild`. This
             // process is the clone: report that it survived and leave without
             // running the rest of the harness.
@@ -727,7 +767,8 @@ mod tests {
                 unsafe { libc::_exit(CLONE_RETURNED_INTO_CALLER) }
             }
             Err(other) => panic!("the parent could not set up the spawn: {other}"),
-            Ok((pid, _channel, _scm)) => {
+            Ok((pid, _channel, scm)) => {
+                let _scm = OwnedScmSocket(scm);
                 let status = wait_for_exit(pid, Duration::from_secs(10))
                     .expect("the forked child neither exited nor returned within 10 s");
                 assert!(
@@ -740,6 +781,7 @@ mod tests {
                     "the forked child returned `Err(SpawnChild)` into its caller and kept \
                      running as a second copy of the main process instead of ending"
                 );
+                assert_eq!(libc::WEXITSTATUS(status), 1, "failed exec must exit with 1");
             }
         }
     }
@@ -874,15 +916,7 @@ mod tests {
     ) -> libc::c_int {
         let (listeners, fd) = make_listeners();
         break_launch();
-        let state = ConfigState::new();
-        let launched = fork_main_into_worker(
-            "worker\0id",
-            &config,
-            "/nonexistent/sozu".to_string(),
-            &state,
-            Some(listeners),
-            false,
-        );
+        let launched = fork_with_failed_exec(&config, Some(listeners));
         // Nothing may open a descriptor between the failure and this probe: a
         // new descriptor would reuse the listener's number once it is closed.
         // SAFETY: `F_GETFD` reads a flag or fails with `EBADF`.
@@ -1015,7 +1049,7 @@ mod tests {
                 "/nonexistent/sozu".to_string(),
                 &state,
                 None,
-                false,
+                ListenerBootstrap::default(),
             );
             let after = open_descriptors();
             match launched {
