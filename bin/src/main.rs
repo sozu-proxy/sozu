@@ -91,7 +91,23 @@ impl From<std::io::Error> for MainError {
 fn main(args: Args) -> Result<(), MainError> {
     // First, before the panic hook, a command channel or a config: nothing that
     // may hold a protected health check header value runs unhardened.
-    util::harden_process().map_err(MainError::Harden)?;
+    if let Err(error) = util::harden_process() {
+        let error = MainError::Harden(error);
+        if let cli::SubCmd::Main {
+            fd,
+            upgrade_fd,
+            upgrade_protocol: Some(protocol),
+            ..
+        } = &args.cmd
+            && command::upgrade::supports_upgrade_protocol(*protocol)
+            && let Some(parent) = upgrade::autoreaping_upgrade_parent(*fd)
+        {
+            eprintln!("{error}");
+            upgrade::shutdown_refused_upgrade_sockets(*fd, *upgrade_fd);
+            upgrade::wait_for_historical_upgrade_abort(parent);
+        }
+        return Err(error);
+    }
     register_panic_hook();
 
     let result = match args.cmd {
@@ -101,6 +117,8 @@ fn main(args: Args) -> Result<(), MainError> {
             fd: worker_to_main_channel_fd,
             scm: worker_to_main_scm_fd,
             configuration_state_fd,
+            listener_scm_batches,
+            paused_listener_transfer,
             id,
             command_buffer_size,
             max_command_buffer_size,
@@ -114,6 +132,10 @@ fn main(args: Args) -> Result<(), MainError> {
                 id,
                 command_buffer_size,
                 max_command_buffer_size,
+                worker::ListenerBootstrap {
+                    batched: listener_scm_batches,
+                    paused_transfer: paused_listener_transfer.as_deref(),
+                },
             )
             .map_err(MainError::BeginWorker)
         }

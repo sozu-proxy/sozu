@@ -41,10 +41,17 @@
 //! ```
 #![cfg(target_os = "linux")]
 
+use sozu_command_lib::{
+    channel::Channel,
+    proto::command::{Request, Response, ResponseStatus, UpgradeMain, request::RequestType},
+};
 use std::{
-    collections::BTreeMap,
-    net::TcpListener,
-    os::unix::process::CommandExt,
+    collections::{BTreeMap, BTreeSet},
+    net::{TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -229,6 +236,136 @@ fn stop(config_path: &Path, pid_file: &Path) {
     }
 }
 
+fn upgrade_main_only(socket_path: &Path) -> Response {
+    let mut channel: Channel<Request, Response> = Channel::from_path(
+        socket_path.to_str().expect("UTF-8 command socket"),
+        4096,
+        65536,
+    )
+    .expect("connect to main");
+    channel.blocking().expect("blocking command channel");
+    channel
+        .write_message(&RequestType::UpgradeMain(UpgradeMain {}).into())
+        .expect("send UpgradeMain");
+    loop {
+        let response = channel
+            .read_message_blocking_timeout(Some(Duration::from_secs(10)))
+            .expect("read UpgradeMain response");
+        if response.status != ResponseStatus::Processing as i32 {
+            return response;
+        }
+    }
+}
+
+#[test]
+#[ignore = "process-level: exercises repeated main handoffs and a real worker crash"]
+fn inherited_worker_exit_restores_capacity_after_main_handoff() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_path = temp.path().join("config.toml");
+    let socket_path = temp.path().join("sozu.sock");
+    let pid_file = temp.path().join("sozu.pid");
+    let config = format!(
+        r#"
+command_socket = "{socket}"
+pid_file_path = "{pid_file}"
+worker_count = 1
+worker_automatic_restart = true
+handle_process_affinity = false
+log_level = "info"
+log_target = "stdout"
+"#,
+        socket = socket_path.display(),
+        pid_file = pid_file.display(),
+    );
+    std::fs::write(&config_path, config).expect("write config");
+    let _guard = ProcessGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sozu start"),
+    );
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    let worker = loop {
+        if let [worker] = running_workers(&config_path).as_slice() {
+            break *worker;
+        }
+        assert!(Instant::now() < ready_by, "original worker never ran");
+        thread::sleep(Duration::from_millis(50));
+    };
+    // The original main still owns its live child in our private process
+    // group. Hold its identity across the upgrade, independently of Sōzu.
+    // SAFETY: pidfd_open takes a pid and flags and returns a fresh fd on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, worker as libc::pid_t, 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: successful pidfd_open returned this descriptor to the test.
+    let worker_handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+
+    for attempt in 0..2 {
+        let old_main = main_pid(&pid_file).expect("old main pid");
+        if attempt == 1 {
+            // Force the next candidate to abort after receiving the snapshot.
+            let saved_pid = temp.path().join("saved.pid");
+            std::fs::rename(&pid_file, &saved_pid).expect("move pid file");
+            std::fs::create_dir(&pid_file).expect("block candidate pid file");
+            let refused = upgrade_main_only(&socket_path);
+            std::fs::remove_dir(&pid_file).expect("unblock candidate pid file");
+            std::fs::rename(&saved_pid, &pid_file).expect("restore pid file");
+            assert_eq!(
+                refused.status,
+                ResponseStatus::Failure as i32,
+                "{refused:?}"
+            );
+            assert_eq!(main_pid(&pid_file), Some(old_main));
+            assert_eq!(running_workers(&config_path), [worker]);
+        }
+        let upgraded = upgrade_main_only(&socket_path);
+        assert_eq!(upgraded.status, ResponseStatus::Ok as i32, "{upgraded:?}");
+        assert_ne!(main_pid(&pid_file), Some(old_main));
+        assert_eq!(running_workers(&config_path), [worker]);
+    }
+
+    // SAFETY: the test owns the original worker's pidfd and sends SIGKILL
+    // to that process alone, with no siginfo and zero flags.
+    let signal = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            worker_handle.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(
+        signal,
+        0,
+        "pidfd_send_signal: {}",
+        std::io::Error::last_os_error()
+    );
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = running_workers(&config_path);
+        if let [replacement] = running.as_slice()
+            && *replacement != worker
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "actual inherited worker exit did not restore capacity: exited={}, running={running:?}",
+            is_gone(worker)
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let upgraded = upgrade_main_only(&socket_path);
+    assert_eq!(upgraded.status, ResponseStatus::Ok as i32, "{upgraded:?}");
+    assert!(
+        sozu(&config_path, &["shutdown"]).status.success(),
+        "the recovered fleet must shut down after another main handoff"
+    );
+}
+
 #[test]
 #[ignore = "process-level: spawns a real master and workers, upgrades them and binds ephemeral ports; run from the dedicated CI step or with --ignored (see module docs)"]
 fn upgrades_leave_no_descriptor_shared_between_sozu_processes() {
@@ -320,6 +457,125 @@ address = "127.0.0.1:{http_port}"
         "descriptors leaked between sozu processes:\n{}",
         problems.join("\n")
     );
+}
+
+#[test]
+#[ignore = "process-level: reads hardened workers' socket inodes under a root user namespace (see module docs)"]
+fn worker_upgrade_preserves_sockets_across_listener_batches() {
+    use std::fmt::Write as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let socket_path = temp.path().join("sozu.sock");
+    let config_path = temp.path().join("config.toml");
+    let pid_file = temp.path().join("sozu.pid");
+    let reservations = (0..205)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve a distinct listener port"))
+        .collect::<Vec<_>>();
+    let addresses = reservations
+        .iter()
+        .map(|listener| listener.local_addr().expect("reserved listener address"))
+        .collect::<Vec<_>>();
+    let mut config = format!(
+        r#"
+command_socket = "{socket}"
+pid_file_path = "{pid_file}"
+command_buffer_size = 16384
+max_command_buffer_size = 163840
+worker_count = 2
+worker_automatic_restart = false
+handle_process_affinity = false
+log_level = "warn"
+log_target = "stdout"
+max_connections = 16
+activate_listeners = true
+"#,
+        socket = socket_path.display(),
+        pid_file = pid_file.display(),
+    );
+    for address in &addresses {
+        writeln!(
+            config,
+            "\n[[listeners]]\nprotocol = \"tcp\"\naddress = \"{address}\""
+        )
+        .expect("append listener configuration");
+    }
+    std::fs::write(&config_path, config).expect("write config");
+    drop(reservations);
+    let guard = ProcessGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .args([
+                "start",
+                "-c",
+                config_path.to_str().expect("UTF-8 config path"),
+            ])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sozu start"),
+    );
+    let before = wait_for_workers(&config_path, &[]);
+    let socket_inodes = |pid| {
+        descriptors("observe worker sockets", &[("worker".to_owned(), pid)])
+            .into_iter()
+            .map(|(_, _, target)| target)
+            .filter(|target| target.starts_with("socket:["))
+            .collect::<BTreeSet<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let original_sockets = loop {
+        let observed = before
+            .iter()
+            .map(|&pid| (pid, socket_inodes(pid)))
+            .collect::<BTreeMap<_, _>>();
+        // The command and SCM channels are the only other sockets in this
+        // configuration. Wait for the static listener requests to take effect.
+        if observed
+            .values()
+            .all(|sockets| sockets.len() >= addresses.len() + 2)
+        {
+            break observed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "listeners never finished starting"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    let output = sozu(&config_path, &["upgrade", "--worker", "0"]);
+    assert!(
+        output.status.success(),
+        "the worker must upgrade across listener batches: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = wait_for_workers(&config_path, &before);
+    let retired = before
+        .iter()
+        .find(|pid| !after.contains(pid))
+        .expect("one retired worker");
+    let replacement = *after
+        .iter()
+        .find(|pid| !before.contains(pid))
+        .expect("one replacement worker");
+    let replacement_sockets = socket_inodes(replacement);
+    assert_eq!(
+        original_sockets[retired]
+            .intersection(&replacement_sockets)
+            .count(),
+        addresses.len(),
+        "the replacement must inherit every listening socket, preserving its kernel queues"
+    );
+    for address in addresses {
+        TcpStream::connect_timeout(&address, Duration::from_secs(1))
+            .unwrap_or_else(|error| panic!("listener {address} after upgrade: {error}"));
+    }
+    let leaks = violations(
+        "after batched worker upgrade",
+        &processes(&pid_file, &after),
+    );
+    assert!(leaks.is_empty(), "descriptor leaks: {}", leaks.join("\n"));
+
+    stop(&config_path, &pid_file);
+    drop(guard);
 }
 
 #[test]

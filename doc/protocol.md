@@ -47,6 +47,31 @@ It addresses [#1155](https://github.com/sozu-proxy/sozu/issues/1155).
   `bin/tests/upgrade_fd_inheritance_e2e.rs` fails when two sozu processes
   share a socket after worker and main upgrades.
 
+### Worker exit handles in main-upgrade protocol v3
+
+The private main-to-main transfer socket carries Linux worker pidfds as
+`SCM_RIGHTS` on the initial bytes of the JSON snapshot, one byte per batch
+of up to 200 descriptors. Each worker without confirmed exit declares
+`has_exit_handle: true` and supplies one descriptor in snapshot order.
+A retained stopped record with confirmed exit carries its channels and
+routes with no pidfd.
+The replacement validates the count and descriptor type before
+`PREPARED` and keeps its copies close-on-exec. `PREPARED` carries the
+validated count in optional protobuf field 9 (`worker_exit_handles`). If
+there are any worker records, the sender requires the field to be present
+and equal the number of descriptors sent, including an explicit zero when
+all retained workers have exited.
+
+Older v3 readers discard the ancillary data and omit field 9. Older v3
+senders, v2 and legacy handoffs cannot supply worker pidfds. A handoff
+carrying a running fleet fails before transfer of authority in either
+case. A transactional candidate started with inherited `SIGCHLD=SIG_IGN`
+makes the refusal visible on the private channels and waits for the
+historical sender's abort signal or parent exit. This reserves the
+candidate PID through the sender's numeric signal. Use a controlled
+service restart for these peers or on platforms without Linux worker
+pidfds.
+
 ## Wire frame
 
 Each frame on the wire is:

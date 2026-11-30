@@ -145,6 +145,118 @@ fn run_receiver(frame: &[u8], keep_open: bool) -> Outcome {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn transactional_refusal_keeps_the_candidate_alive_for_an_autoreaping_sender() {
+    const HELPER: &str = "SOZU_TEST_AUTOREAPING_SENDER";
+    if std::env::var_os(HELPER).is_none() {
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "transactional_refusal_keeps_the_candidate_alive_for_an_autoreaping_sender",
+                "--nocapture",
+            ])
+            .env(HELPER, "1")
+            .status()
+            .expect("start isolated sender fixture");
+        assert!(status.success(), "isolated sender fixture failed: {status}");
+        return;
+    }
+
+    // SAFETY: this subprocess owns its SIGCHLD disposition.
+    assert_ne!(
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) },
+        libc::SIG_ERR
+    );
+    for (protocol, payload) in [("3", &[0; 36][..]), ("2", &b"{invalid}"[..])] {
+        let (mut source_confirmation, confirmation) =
+            UnixStream::pair().expect("confirmation pair");
+        let (mut sender, receiver) = UnixStream::pair().expect("transfer pair");
+        let inherited = [confirmation.as_raw_fd(), receiver.as_raw_fd()];
+        let mut command = Command::new(SOZU);
+        command
+            .args([
+                "main",
+                "--fd",
+                &inherited[0].to_string(),
+                "--upgrade-fd",
+                &inherited[1].to_string(),
+                "--upgrade-protocol",
+                protocol,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the fds are open in the child and F_SETFD is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("start candidate");
+        drop(confirmation);
+        drop(receiver);
+
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: pidfd_open returns a newly owned descriptor for our live,
+        // blocked child. Only the pidfd is used to observe and signal it.
+        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+        assert!(handle >= 0, "open witness pidfd");
+        let handle = unsafe { OwnedFd::from_raw_fd(handle as i32) };
+        sender
+            .write_all(payload)
+            .expect("write the rejected payload");
+        sender
+            .shutdown(std::net::Shutdown::Write)
+            .expect("finish transfer");
+        source_confirmation
+            .set_read_timeout(Some(WAIT))
+            .expect("bound refusal read");
+        let refused = source_confirmation.read(&mut [0u8; 1]);
+        drop(source_confirmation);
+
+        let mut witness = libc::pollfd {
+            fd: handle.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows one valid entry. SIGKILL targets the exact
+        // process via the harness pidfd, even if the process already exited.
+        let early_exit = unsafe { libc::poll(&mut witness, 1, 200) };
+        let abort = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                handle.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        assert_eq!(
+            refused.expect("read refusal"),
+            0,
+            "v{protocol} sent PREPARED"
+        );
+        assert_eq!(
+            early_exit, 0,
+            "v{protocol} candidate exited before source abort"
+        );
+        assert_eq!(abort, 0, "v{protocol} sender could not abort its candidate");
+        assert_eq!(unsafe { libc::poll(&mut witness, 1, 5_000) }, 1);
+        assert_eq!(
+            child
+                .wait()
+                .expect_err("sender auto-reaps its candidate")
+                .raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+}
+
 fn assert_refused_before_prepared(outcome: &Outcome, reason: &str) {
     assert!(
         !outcome.success,

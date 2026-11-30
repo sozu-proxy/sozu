@@ -114,6 +114,10 @@ pub enum SubCmd {
             help = "configuration data file descriptor"
         )]
         configuration_state_fd: i32,
+        #[clap(long, hide = true)]
+        listener_scm_batches: bool,
+        #[clap(long, hide = true, requires = "listener_scm_batches")]
+        paused_listener_transfer: Option<String>,
         #[clap(
             long = "command-buffer-size",
             help = "Worker's channel buffer size",

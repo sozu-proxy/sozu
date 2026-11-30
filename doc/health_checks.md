@@ -513,7 +513,10 @@ back a before-image that the workers already destroyed. A worker that is
 replaced, or respawned automatically, receives the protected values and
 acknowledges them before it is marked Running and before it sends any probe.
 While a protected change is in flight, other changes to the same cluster's
-health check are fenced off and refused: retry once it has finished. This
+health check are fenced off and refused. If rollback cannot be confirmed,
+the cluster stays fenced until the main observes exit of every affected
+worker. If the main has lost track of a worker, it requires a controlled
+restart to clear that fence. This
 transaction covers the protected health-check change only; it is not a global
 transaction and it does not make Sōzu commands in general transactional.
 
@@ -602,36 +605,33 @@ way writes a value to the saved state.
 
 ### Upgrades and rollback
 
-**Hot main upgrade (`sozu upgrade`).** A 2.3.2 main hands its protected state
-over to its replacement in upgrade protocol V3: the key with its epoch and the
-in-memory values travel with the rest of the handoff, so the fingerprints stay
-valid and probes continue with their headers. Nothing is read again from a
-`value_file` or from standard input to compensate. A 2.3.2 main writes V3 only;
-it never falls back to the V2 handoff of 2.3.1. The V3 handoff is a memory-only
-transport: the whole possibly-sensitive snapshot crosses a dedicated Unix socket
-as one bounded frame, with no tempfile and no memfd.
+**Hot main upgrade (`sozu upgrade`).** A supported protocol v3 handoff between
+peers that transfer and acknowledge Linux worker pidfds preserves the
+protected health-check key, epoch and in-memory values. The fingerprints stay
+valid and probes continue with their headers. The replacement uses the
+transferred values directly. The snapshot crosses a dedicated Unix socket in a
+bounded frame and stays in memory.
 
-A 2.3.2 main still reads the V2 handoff of an incoming 2.3.1 main, and the
-legacy handoff of 2.2.1 (the one without a protocol marker). Release 2.3.1 has
-no protected headers, so those handoffs hold none: once such an upgrade is
-complete, use `health-check set --header-file` to enable them. See
-[how_to_use.md](./how_to_use.md#hot-upgrade-protocols-and-compatibility) for the
-whole matrix.
+Published 2.3.2–2.3.6 releases use v3 without worker pidfd transfer. To move a
+running fleet from those releases, 2.3.1 or 2.2.1 to a release that requires
+worker pidfds, use a controlled service restart or rolling instance replacement.
+For health checks restored from saved state, explicitly reprovision the exact
+ordered values as described in [After a cold restart](#after-a-cold-restart)
+before returning the instance to service. See
+[Hot upgrade protocols and compatibility](how_to_use.md#hot-upgrade-protocols-and-compatibility).
 
 An in-flight protected health-check change, or a change fence or version still
 unresolved, makes the main refuse `sozu upgrade`: let it finish first, and check
 the result of the upgrade before you change protected headers again.
 
-**Mixed fleet.** Upgrade the main process and every worker to 2.3.2 before you
-use `--header-file`. The capability check refuses the change while any worker
-cannot take part, and no value leaves the CLI. A health check that only names
-headers (loaded from a saved state, or set without values) probes nothing until
-the values are provided.
+**Mixed fleet.** The main process and every worker need the protected-header
+capability introduced in 2.3.2 before you use `--header-file`. The capability
+check refuses the change while any worker cannot take part, and no value leaves
+the CLI. A health check that only names headers (loaded from a saved state or
+set without values) probes nothing until the values are provided.
 
-**Rollback to 2.3.1.** A 2.3.1 main cannot read a V3 handoff, so `sozu upgrade`
-is not a rollback path once 2.3.2 runs, and rolling back is not a hot handoff.
-Two different things go wrong, and both need cleanup before a controlled
-restart:
+**Rollback to 2.3.1.** A 2.3.1 main cannot read a v3 handoff. Use a controlled
+restart and prepare both the health checks and the configuration:
 
 - An older peer that decodes the protobuf state or a message ignores the unknown
   `headers` field (10): it probes without the headers and drops them when it
@@ -645,7 +645,7 @@ Before going back, set the affected health checks again without `--header-file`
 (or remove them), delete the `[[clusters.<id>.health_check.headers]]` tables from
 the configuration file, then stop the service and start it on 2.3.1 from that
 configuration and its saved state. Provide the protected headers again when you
-return to 2.3.2.
+return to a version that supports them.
 
 ## Metrics
 

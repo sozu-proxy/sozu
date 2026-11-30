@@ -4919,6 +4919,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "socket2",
  "sozu-command-lib",
  "sozu-lib",
  "tempfile",

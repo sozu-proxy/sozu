@@ -37,7 +37,7 @@ required-features = ["tui"]
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
 log = { workspace = true }
-mio = { workspace = true, features = ["os-poll", "net"] }
+mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 nix = { workspace = true, features = ["signal", "fs", "process", "socket", "user"] }
 nom = { workspace = true }
 paw = { workspace = true }
@@ -46,6 +46,7 @@ serde_json = { workspace = true }
 prost = { workspace = true }
 rusty_ulid = { workspace = true }
 sha2 = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
 tempfile = { workspace = true }
 termion = { workspace = true }
 thiserror = { workspace = true }

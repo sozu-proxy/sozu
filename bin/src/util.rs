@@ -11,12 +11,31 @@ use libc::{cpu_set_t, pid_t};
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, fcntl},
-    unistd::{AccessFlags, access},
+    sys::{
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
+        wait::waitpid,
+    },
+    unistd::{AccessFlags, Pid, access},
 };
 use sozu_command_lib::config::Config;
 use sozu_lib::metrics::{self, MetricError};
 
 use crate::{cli, command};
+
+/// Open a close-on-exec handle for a process whose identity the caller owns.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_pidfd(pid: pid_t) -> Result<std::os::fd::OwnedFd, IoError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // SAFETY: pidfd_open takes an integer pid and zero flags and returns a
+    // fresh descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(IoError::last_os_error());
+    }
+    // SAFETY: the successful syscall transferred ownership to the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum UtilError {
@@ -49,6 +68,40 @@ pub enum UtilError {
     or use the SOZU_CONFIG environment variable when building sozu."
     )]
     GetConfigFilePath,
+}
+
+/// Establish the supervisor's child-waiting policy before spawning a child.
+pub(crate) fn ensure_waitable_children() -> Result<(), Errno> {
+    // Both explicit SIG_IGN and SA_NOCLDWAIT allow the kernel to auto-reap.
+    let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // SAFETY: the action is initialized and Sōzu owns its supervisor's
+    // SIGCHLD disposition. The event loop collects child status with waitpid.
+    unsafe { sigaction(Signal::SIGCHLD, &action) }?;
+    Ok(())
+}
+
+/// Kill and synchronously reap a child that cannot be handed to the event loop.
+///
+/// The supervisor must have made the child waitable before spawning it and
+/// must own its wait status exclusively until this call. This keeps the PID
+/// reserved even if the child exits before the signal is sent.
+///
+/// Once a forked replacement fails before registration, no `WorkerSession`
+/// exists to own its PID. Closing its channels makes it exit, but only an
+/// explicit `waitpid` prevents the exited process from remaining a zombie.
+pub fn kill_and_reap_child(pid: i32, description: &str) {
+    let pid = Pid::from_raw(pid);
+    let _ = kill(pid, Signal::SIGKILL);
+    loop {
+        match waitpid(pid, None) {
+            Ok(_) | Err(Errno::ECHILD) => return,
+            Err(Errno::EINTR) => continue,
+            Err(error) => {
+                warn!("could not reap failed {} {}: {}", description, pid, error);
+                return;
+            }
+        }
+    }
 }
 
 /// FD_CLOEXEC is set by default on every fd in Rust standard lib,

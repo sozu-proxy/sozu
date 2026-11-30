@@ -548,7 +548,7 @@ jobs:
       # release asset must fail before it can certify compatibility. Other
       # provider cells still exercise candidate-to-candidate persistence; the
       # release binary itself is the crypto-ring build, so this cell owns the
-      # first 2.3.1 -> candidate upgrade.
+      # 2.3.1 -> candidate refusal and saved-state restart boundary.
       - name: Fetch verified Sōzu 2.3.1 compatibility binary
         if: matrix.cell == 'crypto-ring'
         shell: bash
@@ -576,7 +576,7 @@ jobs:
           echo "SOZU_CERTIFICATE_METADATA_LEGACY=$legacy" >> "$GITHUB_ENV"
 
       # Keep the historical 2.3.1 boundaries above and add the immediately
-      # preceding stable release to the full two-worker upgrade gate.
+      # preceding stable release to the two-worker main-upgrade gate.
       - name: Fetch verified Sōzu 2.3.6 compatibility binary
         if: matrix.cell == 'crypto-ring'
         shell: bash
@@ -603,6 +603,32 @@ jobs:
           test "$version" = 'sozu 2.3.6 (c609809 HEAD)'
           echo "SOZU_MATRIX_PREVIOUS=$previous" >> "$GITHUB_ENV"
 
+      - name: Fetch verified Sōzu 2.2.1 compatibility binary
+        if: matrix.cell == 'crypto-ring'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/sozu-2.2.1-x86_64-unknown-linux-gnu-crypto-ring.tar.gz"
+          extracted="$RUNNER_TEMP/sozu-compat-2.2.1"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 10 --max-time 120 \
+            --output "$archive" \
+            https://github.com/sozu-proxy/sozu/releases/download/2.2.1/sozu-2.2.1-x86_64-unknown-linux-gnu-crypto-ring.tar.gz
+          printf '%s  %s\n' \
+            c12e38f8e9b91bbe4d458b7a8c89ecf2f00562a4c00b3423923af1482165f483 \
+            "$archive" | sha256sum --check --strict -
+          mkdir -p "$extracted"
+          tar --extract --gzip --file "$archive" --directory "$extracted"
+          legacy="$extracted/sozu-2.2.1-x86_64-unknown-linux-gnu-crypto-ring/sozu"
+          printf '%s  %s\n' \
+            20e58da65e95cc3058eee50a112cd99a090e9e0441333961d2eccc5b6d2dfe71 \
+            "$legacy" | sha256sum --check --strict -
+          version_file="$extracted/sozu-2.2.1.version"
+          "$legacy" --version > "$version_file"
+          IFS= read -r version < "$version_file"
+          test "$version" = 'sozu 2.2.1 (cd02310 HEAD)'
+          echo "SOZU_MATRIX_LEGACY=$legacy" >> "$GITHUB_ENV"
+
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
@@ -628,12 +654,32 @@ jobs:
             printf '%s=%s\n' "${target^^}_EXE" "${executables[0]}" >> "$GITHUB_ENV"
           done
 
-      - name: Test published Sōzu 2.3.6 full upgrade with two workers
+      - name: Test published Sōzu 2.3.6 refusal and supported hot upgrade with two workers
         if: matrix.cell == 'crypto-ring'
-        run: sudo --preserve-env=SOZU_MATRIX_PREVIOUS setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" published_2_3_6_upgrades_to_current_and_drains_all_workers --ignored --exact --nocapture --test-threads=1
+        run: |
+          sudo --preserve-env=SOZU_MATRIX_PREVIOUS setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" published_2_3_6_main_upgrade_is_refused_with_traffic_intact --ignored --exact --nocapture --test-threads=1
+          sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" current_main_upgrade_drains_all_workers --ignored --exact --nocapture --test-threads=1
+
+      - name: Test published Sōzu 2.2.1 upgrade refusal
+        if: matrix.cell == 'crypto-ring'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=legacy_2_2_1_main_upgrade_is_refused_with_traffic_intact
+          selected=$("$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" "$test_name" --ignored --exact --list --format terse)
+          test "$selected" = "$test_name: test"
+          sudo --preserve-env=SOZU_MATRIX_LEGACY setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MAIN_UPGRADE_COMPATIBILITY_MATRIX_E2E_EXE" "$test_name" --ignored --exact --nocapture --test-threads=1
 
       - name: Test sozu (descriptor inheritance across upgrades)
-        run: sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$UPGRADE_FD_INHERITANCE_E2E_EXE" --ignored --exact upgrades_leave_no_descriptor_shared_between_sozu_processes --nocapture --test-threads=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$UPGRADE_FD_INHERITANCE_E2E_EXE" --ignored --exact upgrades_leave_no_descriptor_shared_between_sozu_processes --nocapture --test-threads=1
+          sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$UPGRADE_FD_INHERITANCE_E2E_EXE" --ignored --exact worker_upgrade_preserves_sockets_across_listener_batches --nocapture --test-threads=1
+          test_name=inherited_worker_exit_restores_capacity_after_main_handoff
+          selected=$("$UPGRADE_FD_INHERITANCE_E2E_EXE" "$test_name" --ignored --exact --list --format terse)
+          test "$selected" = "$test_name: test"
+          sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$UPGRADE_FD_INHERITANCE_E2E_EXE" "$test_name" --ignored --exact --nocapture --test-threads=1
 
       - name: Test sozu (mutable commands, process-level)
         run: sudo setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MUTABLE_COMMANDS_RUNTIME_E2E_EXE" --ignored --nocapture --test-threads=1 --skip published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade
@@ -651,7 +697,7 @@ jobs:
       # Generic cells skip the published-2.3.1 case visibly (it needs the
       # verified release binary); the crypto-ring cell runs it, serially, by
       # exact name. Only the variable naming that binary crosses `sudo`.
-      - name: Test Sōzu 2.3.1 certificate-metadata upgrade boundary
+      - name: Test Sōzu 2.3.1 refusal and certificate-metadata restart boundary
         if: matrix.cell == 'crypto-ring'
         run: sudo --preserve-env=SOZU_CERTIFICATE_METADATA_LEGACY setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$MUTABLE_COMMANDS_RUNTIME_E2E_EXE" published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade --ignored --exact --nocapture --test-threads=1
 

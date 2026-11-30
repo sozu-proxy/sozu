@@ -161,20 +161,36 @@ the registration. This slab is also the unit of bookkeeping that enforces
 `max_connections` (`SessionManager::check_limits` /
 `SessionManager::at_capacity`) and feeds `client.connections`,
 `client.connections_max`, `client.connections_percent`,
-`slab.{entries,capacity,usage_percent,accept_threshold_percent}` and
+`slab.{entries,listener_entries,capacity,usage_percent,accept_threshold_percent}` and
 `buffer.{in_use,capacity,usage_percent}`, all sampled once per loop turn in
 `Server::run`.
 
 Listeners live in the same slab, on a different clock. A listener is given
 one slab slot by `add-listener` and keeps that exact slot — and therefore that
-exact token — until `remove-listener`. `deactivate-listener` does *not* give the
+exact token — until `remove-listener`. A listener accepts connections and is
+not one, so its slot is counted apart (`SessionManager::add_listener_slot` and
+`SessionManager::remove_listener_slot`, `lib/src/server.rs`, reported as
+`slab.listener_entries`): it is charged neither to the accept gate of
+`check_limits` nor to the capacity sized for connections, which the slab
+extends by one slot per listener. A load balancer that routes every add-on as
+its own TCP listener holds more listener slots than the whole accept budget of
+a worker, and still accepts. `deactivate-listener` does *not* give the
 slot back: it puts the inert `ListenSession` placeholder back in it, because
 the proxies keep the token inside the listener and hand the very same one back
 out of a later `activate-listener`. A slot released on deactivation would leave
 the reactivated socket registered under a token the slab no longer knows, and
 `Server::ready` silently drops an event whose token has no slab entry.
-`Server::reserve_listen_token` (`lib/src/server.rs`) holds this invariant. UDP
-is the one protocol that replaces the placeholder with a real session
+`Server::reserve_listen_token` (`lib/src/server.rs`) holds this invariant.
+
+In `Server::notify_activate_listener` (`lib/src/server.rs`), a repeated activation
+of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
+socket's backlog to normal readiness handling. A newly activated stream
+listener runs through `Server::ready` (`lib/src/server.rs`) immediately to drain
+any backlog when capacity is available. While accepts are paused, that path
+parks the listener token so the event loop can drain the backlog when accepts
+resume.
+
+UDP is the one protocol that replaces the placeholder with a real session
 (`UdpListenerSession`), and its activation arm installs that session only when
 none is installed already (the proxy's `listener_sessions` map is the record),
 because `load_state` re-emits one `activate-listener` per active listener on
@@ -313,7 +329,8 @@ count cannot be below.
 That reopening has a blind spot, because nothing else reopens the gate: a gate
 closed while no counted session is alive has no session left to close. The slab
 test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
-entry, UDP flows included, which take a slot without consulting it, and the TCP
+entry but the listener slots, UDP flows included, which take a slot without
+consulting it, and the TCP
 proxy closes the gate when the buffer pool runs dry. Every turn,
 `Server::handle_remaining_readiness` therefore asks
 `SessionManager::reopen_stranded_accept_gate` to reopen a closed gate when no
@@ -1134,6 +1151,22 @@ lifecycle, the `HardStop` / `SoftStop` arms of
 [`bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md). Data-plane
 sessions never emit audit-log lines; to answer "where did this 502 come from",
 read the per-cluster metrics and the protocol logs.
+
+A reversible batched worker upgrade keeps the same listening sockets open
+in the old worker after commit. `Server::accept` parks TCP accepts and
+`Server::ready` suppresses UDP listener reads while the transfer is paused.
+The UDP session can still handle upstream replies and writable events.
+The replacement uses the same pause during configuration replay. The main
+authorizes replacement ingress after readiness. If the acknowledgement is
+missing, the main retries the same resume while leaving the source paused.
+TCP sessions and UDP flows that the replacement already owns stay with it.
+The main resumes the source only after confirming replacement exit. It
+refuses listener changes and bulk configuration replay while the handoff
+owns the sockets. When a replacement may have activated and can no longer
+receive commands, the main holds all configuration changes until it confirms
+exit. The gate stays in force if the source exits first. Resume retries
+parked TCP readiness and rearms UDP reads because queued datagrams may
+have arrived while their readable edge was suppressed.
 
 ## 14. Where to look in the code
 

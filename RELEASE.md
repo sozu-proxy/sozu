@@ -21,34 +21,32 @@ Launch sozu with `worker_automatic_restart` on, test a request, kill a worker, t
 
 ### Upgrades
 
-- compile a sozu of the previous published version, store the binary somewhere
-- compile a sozu of the latest version
-- start the old sozu version
-- query its configuration state via the unix command socket (`sozu` CLI)
-- replace the old sozu binary with the new one
-- launch a hot upgrade through the unix command socket
-- check that the new sozu runs properly (listens for new connections, handles requests, etc.)
-- check the new sozu's state, compared to the previous one
-- verify that the old workers quit correctly (if they were handling WebSocket connections, check that the master detects when you kill them)
+The crypto-ring process-observer job verifies the published 2.3.6 and
+2.2.1 archives and executable hashes, then checks refusal and serving
+continuity for both releases.
+`published_2_3_6_main_upgrade_is_refused_with_traffic_intact` requires the
+old main and workers to stay authoritative and checks routing state and
+HTTP/HTTPS/TCP/UDP traffic after the refusal. Running fleets from 2.2.1 or
+2.3.1–2.3.6 need a controlled service restart or rolling instance replacement
+to cross the first version boundary that requires worker pidfds.
 
-For minor and patch releases, the upgrade process must always pass correctly.
+The same job runs `current_main_upgrade_drains_all_workers` to verify the
+supported path. It checks the replacement main and both worker executables,
+old worker exit, every per-process cluster query, saved routing state and
+HTTP/HTTPS/TCP/UDP traffic through an active request drain. Each provider
+cell also tests restart after an inherited worker exits. When advancing the
+published-release gate, require a successful full hot upgrade from any
+published version that supports the worker pidfd handoff. Keep the 2.2.1
+refusal and 2.3.1 saved-state metadata coverage.
 
-The previous stable release is a distinct immutable-artifact gate, not a second
-build of the candidate. The mandatory crypto-ring process-observer cell verifies
-the published archive and executable hashes and runs
-`published_2_3_6_upgrades_to_current_and_drains_all_workers` with two workers.
-It checks every replacement executable and process state, complete per-process
-cluster queries, saved routing state, and HTTP/HTTPS/TCP/UDP traffic. Retain the
-older 2.2.1 bridge and 2.3.1 certificate-metadata cases when advancing this gate.
-
-For the first transition from 2.2.1, use the exact published release and follow
-the [legacy upgrade preconditions](doc/how_to_use.md#first-hot-upgrade-from-221):
-quiesce the control plane, verify preserved traffic and state, and verify every
-worker's replacement. A main-only success is insufficient. Record the tested
-source SHA, binary checksums, platform and supervisor. The legacy bridge refuses
-notify-supervised handoffs; qualifying a hot upgrade with the shipped systemd
-units remains a release gate, or requires an explicitly accepted controlled
-restart procedure for that deployment.
+Record the tested source SHA, binary checksums, platform and supervisor.
+Document controlled restart or rolling replacement steps for unsupported
+handoffs. Reprovision the exact ordered protected health-check headers when
+restoring saved state, then verify each worker, protocol and authenticated
+probe before restoring traffic. See
+[Hot upgrade protocols and compatibility](doc/how_to_use.md#hot-upgrade-protocols-and-compatibility).
+Qualify the supported handoff under the shipped systemd units or record the
+explicitly accepted controlled restart procedure for that deployment.
 
 ### Update the changelog
 

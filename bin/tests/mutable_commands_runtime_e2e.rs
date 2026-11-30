@@ -15,7 +15,7 @@
 //! the `proc-observer-e2e` job of `.github/workflows/ci.yml` runs it in every
 //! provider cell, on a GitHub-hosted VM as root of a user namespace, because
 //! it observes the hardened main through `/proc/<pid>/...`.
-//! The published-2.3.1 upgrade boundary additionally needs the frozen release
+//! The published-2.3.1 restart boundary additionally needs the frozen release
 //! binary named by `SOZU_CERTIFICATE_METADATA_LEGACY`. Generic CI provider
 //! runs omit that external-artifact case; a mandatory crypto-ring step executes
 //! it separately with the verified release binary. A direct suite invocation
@@ -2612,45 +2612,46 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
         BTreeSet::from([&fingerprint_a, &fingerprint_b]),
         "legacy SaveState must still carry both certificate fingerprints"
     );
+    let saved_state =
+        std::fs::read(instance._temp.path().join("saved.state")).expect("read legacy saved state");
 
+    let legacy_main_pid = instance.main_pid();
+    let legacy_workers = worker_records(&mut instance);
     instance.install_upgrade_binary(Path::new(sozu_bin()));
-    instance.upgrade_main();
+    let refusal = send_raw(
+        &mut instance.control,
+        RequestType::UpgradeMain(UpgradeMain {}),
+        COMMAND_TIMEOUT,
+    );
+    assert_eq!(refusal.status(), ResponseStatus::Failure, "{refusal:?}");
+    let log = std::fs::read_to_string(instance._temp.path().join("sozu.log"))
+        .expect("upgrade diagnostics");
+    assert!(log.contains("worker exit handles"), "{log}");
+    assert!(log.contains("controlled service restart"), "{log}");
+    assert_eq!(instance.main_pid(), legacy_main_pid);
+    assert_eq!(worker_records(&mut instance), legacy_workers);
+    assert_eq!(
+        tls_peer_fingerprint(listener_address, HTTPS_HOST).as_deref(),
+        Some(fingerprint_a.as_str()),
+        "the legacy worker must keep serving its original certificate after refusal"
+    );
+    drop(instance);
+
+    let mut instance = Instance::start(1);
+    let state_path = instance._temp.path().join("legacy.state");
+    std::fs::write(&state_path, saved_state).expect("restore 2.3.1 saved state");
+    send_ok(
+        &mut instance,
+        RequestType::LoadState(state_path.to_string_lossy().into_owned()),
+    );
     let candidate_main_winner = main_serving_certificate_fingerprint(&mut instance, HTTPS_HOST);
     assert_eq!(
         candidate_main_winner, fingerprint_b,
         "without historical overrides, the candidate main must select B by X.509 expiration"
     );
-    let mixed_generation_worker =
-        worker_serving_certificate_fingerprints(&mut instance, listener, HTTPS_HOST);
-    assert!(
-        mixed_generation_worker
-            .values()
-            .all(|fingerprint| fingerprint == &fingerprint_a),
-        "the still-running 2.3.1 worker must retain its historical resolver until replacement: {mixed_generation_worker:?}"
-    );
-    assert_eq!(
-        tls_peer_fingerprint(listener_address, HTTPS_HOST).as_deref(),
-        Some(fingerprint_a.as_str()),
-        "the mixed-generation interval must still serve from the legacy worker"
-    );
-
     let workers = worker_records(&mut instance);
-    assert_eq!(
-        workers.len(),
-        1,
-        "the compatibility fixture needs one worker"
-    );
-    let (legacy_worker_id, legacy_worker_pid) = workers[0];
-    send_ok(&mut instance, RequestType::UpgradeWorker(legacy_worker_id));
-    let (_, candidate_worker_pid) = wait_until(
-        "candidate replacement worker",
-        Duration::from_secs(10),
-        || {
-            let workers = worker_records(&mut instance);
-            (workers.len() == 1 && workers[0].1 != legacy_worker_pid).then_some(workers[0])
-        },
-    );
-    instance.assert_process_runs_installed_binary(candidate_worker_pid, "replacement worker");
+    assert_eq!(workers.len(), 1);
+    instance.assert_process_runs_installed_binary(workers[0].1, "restarted worker");
     let candidate_worker =
         worker_serving_certificate_fingerprints(&mut instance, listener, HTTPS_HOST);
     assert!(
@@ -2661,7 +2662,7 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
     );
     assert_eq!(
         wait_until(
-            "certificate B after first candidate worker replacement",
+            "certificate B after controlled restart",
             Duration::from_secs(10),
             || tls_peer_fingerprint(listener_address, HTTPS_HOST),
         ),
@@ -2680,7 +2681,7 @@ fn published_2_3_1_certificate_metadata_loss_is_bounded_to_the_first_upgrade() {
         candidate_saved
             .iter()
             .all(|(_, expired_at)| expired_at.is_none()),
-        "the candidate must not invent expiration overrides missing from the legacy snapshot: {candidate_saved:?}"
+        "the candidate must not invent expiration overrides missing from the legacy saved state: {candidate_saved:?}"
     );
 
     instance.upgrade_main();

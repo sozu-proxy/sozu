@@ -59,8 +59,8 @@ use sozu_command_lib::{
 
 use crate::command::{
     server::{
-        Gatherer, GatheringTask, MessageClient, Server, TaskSnapshot, TaskSnapshotError,
-        TaskSnapshotTiming, Timeout, WorkerId,
+        Gatherer, GatheringTask, MessageClient, Server, TaskId, TaskSnapshot, TaskSnapshotError,
+        TaskSnapshotTiming, Timeout, UNCONFIRMED_WORKER_EXIT, WorkerId,
     },
     sessions::{ClientSession, OptionalClient},
 };
@@ -77,6 +77,7 @@ pub(crate) const PROTECTED_STATE_NOT_SNAPSHOTTABLE: &str = "protected health che
 
 const BUSY: &str = "a protected health check change is in flight; retry once it finished";
 const BOOTSTRAPPING: &str = "a worker is being given the protected health check headers; retry once it is ready or proven stopped";
+const REPLACEMENT_FANOUT_INCOMPLETE: &str = "a replacement worker may still serve outside command fan-out. Wait for readiness or activation, or retry the source worker upgrade to confirm the replacement's exit";
 const INTERNAL: &str = "this is an internal worker verb and is refused on the command socket";
 const CAPABILITY_UNCONFIRMED: &str =
     "not every worker confirmed support for protected health check headers: nothing changed";
@@ -94,6 +95,8 @@ pub(crate) struct ProtectedRuntime {
     /// The version of the change in flight, per cluster: the fence every
     /// conflicting mutation of that cluster waits behind.
     active: HashMap<String, ProtectedHeaderVersion>,
+    /// Known sessions still holding a cluster fence after failed rollback.
+    exit_fences: HashMap<String, Vec<WorkerId>>,
     /// Where the file-backed headers of the startup configuration stand.
     cold: ColdStart,
 }
@@ -140,6 +143,18 @@ impl fmt::Debug for ProtectedRuntime {
 }
 
 impl ProtectedRuntime {
+    pub(super) fn reconcile_worker_exit(&mut self, worker_id: WorkerId) {
+        self.exit_fences.retain(|cluster, workers| {
+            workers.retain(|&id| id != worker_id);
+            if workers.is_empty() {
+                self.active.remove(cluster);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(crate) fn is_active(&self, cluster: &str) -> bool {
         self.active.contains_key(cluster)
     }
@@ -276,6 +291,7 @@ impl ProtectedRuntime {
             journal,
             key,
             active: HashMap::new(),
+            exit_fences: HashMap::new(),
             cold: ColdStart::Settled,
         })
     }
@@ -365,23 +381,67 @@ pub(crate) fn refuse_while_busy(
     client: &mut ClientSession,
     request: &RequestType,
 ) -> bool {
+    // This retry resolves an existing handoff with the same workers.
+    // Admit it even if the source session or protected bootstrap is unresolved.
+    if matches!(request, RequestType::UpgradeWorker(id) if server.listener_handoff_replacements.contains_key(id))
+    {
+        return false;
+    }
     if server.protected.blocks(request) {
         client.finish_failure(BUSY);
         return true;
     }
-    // A worker being given the confirmed values takes no ordinary order until
-    // it is ready: a command that would reach the other workers and not it
-    // waits, before anything of it is applied. Queries, the state dump and the
-    // stop orders (which reach every child) stay available.
-    if server.worker_bootstrap_in_flight()
-        && (crate::command::requests::is_mutating_verb(request)
-            || matches!(request, RequestType::SetProtectedHealthCheck(_)))
+    // A late activation could bind a private socket on the paused replacement.
+    // Any traffic queued there would be lost if rollback fenced that worker.
+    if matches!(
+        request,
+        RequestType::AddHttpListener(_)
+            | RequestType::AddHttpsListener(_)
+            | RequestType::AddHttpsListenerWithClientAuth(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_)
+            | RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateHttpsListener(_)
+            | RequestType::UpdateHttpsListenerWithClientAuth(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_)
+            | RequestType::RemoveListener(_)
+            | RequestType::ActivateListener(_)
+            | RequestType::DeactivateListener(_)
+            | RequestType::LoadState(_)
+            | RequestType::ReloadConfiguration(_)
+    ) && server.listener_handoff_holds_listener_set()
+    {
+        client.finish_failure(
+            "a reversible listener handoff is in flight; retry after activation or rollback",
+        );
+        return true;
+    }
+    // Hold fleet operations before any worker or the main can apply them
+    // while a replacement may serve outside their fan-out. Runtime orders
+    // still skip the systemd reload bracket and the protected bootstrap gate.
+    let changes_configuration = (crate::command::requests::is_mutating_verb(request)
+        || matches!(request, RequestType::SetProtectedHealthCheck(_)))
         && !matches!(
             request,
             RequestType::SaveState(_) | RequestType::SoftStop(_) | RequestType::HardStop(_)
-        )
-    {
+        );
+    let changes_live_workers = matches!(
+        request,
+        RequestType::CloseSessions(_) | RequestType::SetMetricDetail(_)
+    );
+    if (changes_configuration || changes_live_workers) && server.listener_handoff_has_fanout_gap() {
+        client.finish_failure(REPLACEMENT_FANOUT_INCOMPLETE);
+        return true;
+    }
+    if changes_configuration && server.worker_bootstrap_in_flight() {
         client.finish_failure(BOOTSTRAPPING);
+        return true;
+    }
+    if (changes_configuration || changes_live_workers)
+        && server.unresolved_stopped_workers().next().is_some()
+    {
+        client.finish_failure(UNCONFIRMED_WORKER_EXIT);
         return true;
     }
     false
@@ -815,30 +875,35 @@ fn finalize(
     }
 }
 
-/// Stop every worker of `workers` and name what the client may be told: the
-/// worker was stopped only when its `SIGKILL` is proven, never otherwise.
-///
-/// The fence of `cluster` is lifted only when every worker is proven stopped.
-/// Otherwise a worker may still hold the proposed values, so the cluster stays
-/// behind its fence — no later change may start on it — until the main process
-/// restarts; no other cluster is affected.
+/// Fence workers that may still hold a failed change. Observing the exit of
+/// every named worker releases the cluster; a missing session leaves the
+/// cluster fenced until a controlled restart.
 fn fence_all(server: &mut Server, cluster: &str, workers: Vec<WorkerId>) -> &'static str {
-    let mut reason = INCOHERENT;
+    let mut unconfirmed = Vec::new();
     for worker in workers {
         if !server.fence_worker(worker) {
             error!("could not prove that worker {} was stopped", worker);
-            reason = UNFENCED;
+            unconfirmed.push(worker);
         }
     }
-    if reason == INCOHERENT {
+    if unconfirmed.is_empty() {
         server.protected.active.remove(cluster);
-    } else {
-        error!(
-            "cluster {} stays blocked: a worker may still hold a protected health check change",
-            cluster
-        );
+        return INCOHERENT;
     }
-    reason
+    if unconfirmed
+        .iter()
+        .all(|id| server.workers.values().any(|worker| worker.id == *id))
+    {
+        server
+            .protected
+            .exit_fences
+            .insert(cluster.to_owned(), unconfirmed);
+    }
+    error!(
+        "cluster {} stays blocked: a worker may still hold a protected health check change",
+        cluster
+    );
+    UNFENCED
 }
 
 /// Waits for the workers to forget the state a commit replaced. A release that
@@ -1033,8 +1098,18 @@ fn begin_change(
         conclude_err(server, client, reload, BUSY);
         return;
     }
+    // A reload admitted before the handoff can start a later protected
+    // change from a task callback, outside client request admission.
+    if server.listener_handoff_has_fanout_gap() {
+        conclude_err(server, client, reload, REPLACEMENT_FANOUT_INCOMPLETE);
+        return;
+    }
     if server.worker_bootstrap_in_flight() {
         conclude_err(server, client, reload, BOOTSTRAPPING);
+        return;
+    }
+    if server.unresolved_stopped_workers().next().is_some() {
+        conclude_err(server, client, reload, UNCONFIRMED_WORKER_EXIT);
         return;
     }
     let metadata = RequestType::SetHealthCheck(SetHealthCheck {
@@ -1535,18 +1610,19 @@ impl WorkerBootstrapTask {
     }
 
     /// Send the order of the current stage as a task of its own.
-    fn send(mut self, server: &mut Server, client: &mut OptionalClient) {
+    fn send(mut self, server: &mut Server, client: &mut OptionalClient) -> Option<TaskId> {
         let Some(request) = self.request(server) else {
             error!(
                 "worker {}: the protected health check bootstrap order could not be built",
                 self.worker_id
             );
-            return self.fail(server, client, false);
+            self.fail(server, client, false);
+            return None;
         };
         let worker = self.worker_id;
         self.expected = 0;
         self.verdict = None;
-        server.scatter_to(request, Box::new(self), Timeout::Default, &[worker]);
+        Some(server.scatter_to(request, Box::new(self), Timeout::Default, &[worker]))
     }
 
     /// The worker is not given its values: its readiness task fails and fences
@@ -1630,6 +1706,10 @@ impl GatheringTask for WorkerBootstrapTask {
         self.finalizer.upgrading_worker_id()
     }
 
+    fn holds_listener_set(&self) -> bool {
+        self.finalizer.holds_listener_set()
+    }
+
     fn on_finish(
         mut self: Box<Self>,
         server: &mut Server,
@@ -1663,7 +1743,7 @@ pub(crate) fn begin_worker_bootstrap(
     worker_id: WorkerId,
     plan: ConfirmedBootstrap,
     finalizer: Box<dyn GatheringTask>,
-) {
+) -> Option<TaskId> {
     server.bootstrapping_workers.insert(worker_id);
     WorkerBootstrapTask {
         worker_id,
@@ -1674,7 +1754,7 @@ pub(crate) fn begin_worker_bootstrap(
         verdict: None,
         finalizer,
     }
-    .send(server, &mut None);
+    .send(server, &mut None)
 }
 
 /// Main cannot honor the confirmed values for a new worker (a change in
@@ -1684,7 +1764,7 @@ pub(crate) fn refuse_worker_bootstrap(
     server: &mut Server,
     worker_id: WorkerId,
     finalizer: Box<dyn GatheringTask>,
-) {
+) -> TaskId {
     // Nothing is asked of the worker, so the task ends at once, as a failure.
     server.new_task(
         Box::new(WorkerBootstrapTask {
@@ -1697,13 +1777,13 @@ pub(crate) fn refuse_worker_bootstrap(
             finalizer,
         }),
         Timeout::Default,
-    );
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        os::{fd::AsRawFd, unix::process::ExitStatusExt},
+        os::fd::AsRawFd,
         time::{Duration, Instant},
     };
 
@@ -1944,15 +2024,17 @@ mod tests {
 
     /// The stand-in processes: killed and reaped on drop, also when a test
     /// panicked or the rig failed half-way through its construction.
-    /// `Child::kill` and `Child::wait` are no-ops on a child already reaped,
-    /// so a recycled pid is never signalled.
+    /// Check for waitable status before signalling. A replacement fence may
+    /// have reaped the child through the supervisor.
     struct Children(Vec<std::process::Child>);
 
     impl Drop for Children {
         fn drop(&mut self) {
             for child in &mut self.0 {
-                let _ = child.kill();
-                let _ = child.wait();
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
     }
@@ -2624,12 +2706,20 @@ mod tests {
         rig.expire();
 
         assert_eq!(rig.final_status(), Some(ResponseStatus::Failure));
-        assert_eq!(final_message(&mut rig).as_deref(), Some(INCOHERENT));
-        let status = rig.children.0[1].wait().expect("reap the fenced child");
+        assert_eq!(final_message(&mut rig).as_deref(), Some(UNFENCED));
+        assert!(rig.hub.server.protected.is_active(CLUSTER));
+        observe_fenced_exit(&mut rig);
+        let fenced = rig
+            .hub
+            .server
+            .workers
+            .values()
+            .find(|worker| worker.id == 1)
+            .unwrap();
+        assert!(fenced.exit_is_confirmed() && fenced.exit_was_killed);
         assert_eq!(
-            status.signal(),
-            Some(nix::sys::signal::Signal::SIGKILL as i32),
-            "the fenced child died of the SIGKILL of close_worker"
+            fenced.pid, 0,
+            "the supervisor consumed the child's wait status"
         );
         assert!(
             rig.children.0[0].try_wait().expect("try_wait").is_none(),
@@ -2653,6 +2743,17 @@ mod tests {
         assert!(rig.hub.server.fence_worker(1));
         let _ = bystander.kill();
         let _ = bystander.wait();
+    }
+
+    fn observe_fenced_exit(rig: &mut Rig) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rig.hub.server.observe_unconfirmed_stopped_workers() {
+            assert!(
+                Instant::now() < deadline,
+                "the supervisor must observe the fenced child's exit"
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// A worker the main killed itself stays proven stopped for as long as a
@@ -2686,6 +2787,7 @@ mod tests {
             "the session is kept while a change in flight names its worker"
         );
 
+        observe_fenced_exit(&mut rig);
         rig.pump();
         assert_eq!(rig.final_status(), Some(ResponseStatus::Failure));
         assert_eq!(final_message(&mut rig).as_deref(), Some(INCOHERENT));
@@ -3605,6 +3707,11 @@ mod tests {
         let state = rig.hub.server.state.clone();
         let fake = register_fake(&mut rig.hub, &mut rig.children, id, state);
         rig.workers.push(fake);
+        if let Some(source) = job.upgrading_worker_id() {
+            rig.hub
+                .server
+                .retain_listener_handoff_replacement(source, id, None);
+        }
         rig.hub.server.begin_worker_initialization(id, job);
     }
 
@@ -3647,7 +3754,7 @@ mod tests {
         let cluster = rig.hub.server.state.clusters.get_mut(CLUSTER);
         cluster.expect("the cluster").health_check = None;
         let old = token_of(&rig, 0);
-        let job = crate::command::upgrade::awaiting_readiness_task(rig.client, old, 0, 1);
+        let job = crate::command::upgrade::awaiting_readiness_task(rig.client, old, 0, 1, None);
         start_worker_with(&mut rig, 1, job);
         assert!(!rig.hub.server.worker_bootstrap_in_flight());
 
@@ -3799,11 +3906,12 @@ mod tests {
                 !rig.workers[1].sequence.contains(&"Status"),
                 "case {case}: no status is asked of a worker that took no values"
             );
+            assert!(rig.hub.server.worker_bootstrap_in_flight(), "case {case}");
+            observe_fenced_exit(&mut rig);
             assert!(!rig.hub.server.worker_bootstrap_in_flight(), "case {case}");
-            let status = rig.children.0[1].wait().expect("reap the fenced child");
-            assert_eq!(
-                status.signal(),
-                Some(nix::sys::signal::Signal::SIGKILL as i32),
+            let worker = &rig.hub.server.workers[&token_of(&rig, 1)];
+            assert!(
+                worker.exit_is_confirmed() && worker.exit_was_killed && worker.pid == 0,
                 "case {case}: the child of the fenced worker is killed and reaped"
             );
             assert!(
@@ -3923,7 +4031,7 @@ mod tests {
             assert!(rig.hub.server.mark_worker_ready(0));
             let old_token = token_of(&rig, 0);
             let finalizer =
-                crate::command::upgrade::awaiting_readiness_task(rig.client, old_token, 0, 1);
+                crate::command::upgrade::awaiting_readiness_task(rig.client, old_token, 0, 1, None);
             start_worker_with(&mut rig, 1, finalizer);
             if failing {
                 rig.workers[1].refuses =
@@ -3935,6 +4043,7 @@ mod tests {
             rig.pump();
 
             if failing {
+                rig.hub.wait_for_test_replacement_fence(0);
                 assert_eq!(
                     run_state_of(&rig, 0),
                     Some(RunState::Running),
@@ -3995,7 +4104,7 @@ mod tests {
             assert!(rig.hub.server.mark_worker_ready(0));
             let job: Box<dyn GatheringTask> = if upgrade {
                 let old = token_of(&rig, 0);
-                crate::command::upgrade::awaiting_readiness_task(rig.client, old, 0, 1)
+                crate::command::upgrade::awaiting_readiness_task(rig.client, old, 0, 1, None)
             } else {
                 Box::new(crate::command::server::WorkerReadinessTask::new(1))
             };
@@ -4070,6 +4179,8 @@ mod tests {
             if fails {
                 rig.expire();
                 assert_eq!(run_state_of(&rig, 1), Some(RunState::Stopped));
+                assert!(rig.hub.server.worker_bootstrap_in_flight());
+                observe_fenced_exit(&mut rig);
             } else {
                 rig.workers[1].release_held();
                 rig.pump();

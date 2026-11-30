@@ -16,16 +16,127 @@ never promoted to a `#[test]`. The root cause was twofold:
    received no routing configuration during upgrade.
 
 2. `Worker::upgrade()` passed the full state (with listeners marked active) to
-   `start_new_worker`. The worker processes initial state **before** receiving
-   SCM listeners, so `ActivateListener` fell back to `server_bind()` instead of
-   using the passed file descriptors.
+   `start_new_worker`. At the time, the worker replayed state before receiving
+   SCM listeners, so `ActivateListener` fell back to `server_bind()`.
+
+## Worker readiness in production
+
+The replacement receives inherited listener sockets before replaying its
+initial state. That state includes activation orders for active listeners.
+A configuration dispatch error or a failure response from an initial order
+blocks the startup handshake. The replacement exits before
+acknowledging `Status` and reports the failed request ID and reason. The
+supervisor treats the closed command channel as a readiness failure, aborts
+the upgrade before sending `SoftStop` to the old worker. For a batched
+handoff, the old worker keeps its original sockets with ingress paused and
+resumes them after the replacement is fenced. The replacement also starts
+with ingress paused, so its replay and readiness check leave the queues
+intact. For the legacy single-message path, replay enables ingress before the
+supervisor receives the readiness reply. On failure, the supervisor confirms
+replacement exit before the old worker binds fresh sockets. Rebinding loses
+work still queued on the original sockets.
+If the replacement answers readiness but its activation reply is missing,
+the supervisor retries activation without fencing it. After another
+unconfirmed activation, the client gets a terminal failure and can retry by
+source ID. The source remains paused unless the supervisor confirms
+replacement exit. Traffic the replacement already read cannot be replayed.
+The supervisor refuses listener changes, saved-state loads and configuration
+reloads throughout a reversible handoff, including unresolved rollback. It
+admits them again after confirmed source resume or replacement activation.
+With the source gone, confirmed replacement exit settles the rollback. The
+supervisor also holds all configuration changes while a replacement that
+may have activated is excluded from command fan-out and has no confirmed exit.
+The upgrade reports whether the old worker confirmed it was listening again.
+
+`reversible_listener_handoff_preserves_queued_ingress` in
+`lib/src/server.rs` uses real TCP and UDP sockets and SCM batches. It runs the
+source commit, closes the staged copies, delivers readiness while ingress is
+paused, and checks both original queues after a correlated resume.
+`replacement_listener_handoff_waits_to_read_its_inherited_queues` drives
+initial replay against inherited TCP and UDP sockets and checks that the
+replacement can drain the same queues after authorization without a fresh
+poll edge.
+
+The supervisor regression `stalled_listener_forward_does_not_delay_unrelated_status_timeout`
+uses a real Unix socket pair and SCM_RIGHTS batches. The replacement peer
+stays connected without reading while an unrelated worker-backed Status task
+reaches its own deadline. Run it with
+`cargo test --locked -p sozu --lib stalled_listener_forward_does_not_delay_unrelated_status_timeout`.
+
+`reversible_setup_failure_retains_the_unfenced_child_for_retry` makes mio
+reject SCM registration while the exact replacement child is still waitable
+after an injected signal failure. It checks the record under the source ID,
+EOF on the bootstrap SCM stream, and that retry reaps that child before
+sending a source resume.
+
+`reversible_setup_failure_releases_scm_when_half_close_fails` also injects
+`EPERM`, `EINTR` and `ENOTCONN` from the write shutdown. In the connected
+cases a waitable child reads from the SCM peer and exits on real EOF. Closing
+the peer without ending the child keeps the exit check pending. Retrying by
+source ID reaps the exact child before ordering the source to resume.
+
+The `reversible_setup_failure_shutdown` supervisor tests retain a waitable
+child with an open command channel after failed SCM registration and an
+injected `SIGKILL` denial. They advance the task clock past `worker_timeout`
+with a serving worker still draining, then check for a terminal failure
+from `SoftStop` and an error log from the first `SIGTERM`. A subsequent hard
+stop reaps the same child when the signal is allowed. Run both with
+`cargo test --locked -p sozu --lib reversible_setup_failure_shutdown`.
+
+`reversible_handoff_refuses_listener_changes_until_replacement_activation`
+holds the activation acknowledgement on a real worker command channel and
+checks that a listener activation never reaches the paused replacement.
+It also checks refusal of both bulk replay commands, successful unrelated
+commands, and admission while the source drains.
+
+`reversible_activation_timeout_preserves_consumed_tcp_and_udp` launches a
+real paused replacement and queues a TCP connection and UDP datagram on its
+inherited sockets. It observes both payloads at their backends, discards the
+activation reply, rejects an oversized local order, advances the supervisor
+past the deadline, and proves both existing traffic paths still receive
+replies. The automatic retry confirms activation and orders the source to
+drain. Run it with
+`cargo test --locked -p sozu --lib reversible_activation_timeout_preserves_consumed_tcp_and_udp`.
+
+`reversible_activation_half_close_recovers_after_live_replacement_exits`
+uses the same live replacement and half-closes the command connection after
+the worker consumed TCP and UDP ingress. It checks that the remaining
+direction is shut down, the child is reaped before source resume, the two
+supervisor descriptors are released, and fleet mutations are admitted after
+recovery. The source test session acknowledges resume on its command socket.
+
+`reversible_activation_unconfirmed_retains_ownership_after_client_deadline`
+checks that silence after the automatic retry returns a terminal reply and
+leaves the source paused until a later explicit retry confirms activation.
+`reversible_activation_rejection_fences_but_disconnect_waits_for_exit`
+exercises a correlated rejection and a synthesized channel-close failure.
+The latter leaves the waitable child alive and orders source resume only
+after observing its exit.
+
+`reversible_recovery_refuses_configuration_when_activation_exit_is_unconfirmed`
+reads the activation order from a worker command channel, simulates a
+disconnected worker whose termination is unconfirmed, and verifies refusal
+before and after the task sweep. It checks that no frontend removal reaches
+the source and that a read-only query succeeds.
+`reversible_recovery_survives_source_collection_and_fence_timeout` uses a
+waitable stand-in child and an injected termination result. It verifies that
+the source session can be collected while the replacement fence survives
+its timeout, that a retry by source ID can finish the exit check, and that confirmed
+replacement exit releases the main-upgrade barrier. These supervisor tests
+control acknowledgements and termination results in the harness.
+
+The `legacy_replacement_` supervisor tests launch a real single-frame
+replacement and check HTTP traffic on its inherited socket while the fixture
+holds its `Status` reply. An injected `EPERM` leaves the child alive after
+the readiness timeout. The tests check command refusal, recovery by source
+ID, and ownership through both soft and hard stop after a stop reply and EOF.
 
 ## How the upgrade works in the e2e framework
 
 The e2e framework runs workers as **threads** (not processes), communicating
 over `UnixStream` pairs for commands and `ScmSocket` for file descriptor
-passing. The `Worker::upgrade()` method in `e2e/src/sozu/worker.rs` reproduces
-the real upgrade flow:
+passing. The harness has its own sequence in `Worker::upgrade()`
+(`e2e/src/sozu/worker.rs`).
 
 ```
 1. Send ReturnListenSockets to old worker
@@ -306,6 +417,12 @@ one terminal success on A's original command connection, and a successful
 command from client C. This proves the replacement continued the existing
 worker task and correlation instead of replaying it.
 
+`inherited_worker_exit_restores_capacity_after_main_handoff` transfers one
+live worker across two main-only upgrades, with a failed candidate between
+them. The fixture uses its own pidfd to end the original worker after both
+handoffs. It requires automatic worker recovery, another main handoff and
+successful shutdown of the recovered fleet.
+
 `rejected_candidate_keeps_old_hub_authoritative_and_reaps_child` atomically
 replaces the test executable with a candidate that exits during the pre-commit
 probe. The old main PID must remain authoritative, the held command and HTTP
@@ -341,6 +458,9 @@ cargo test -p sozu --test upgrade_keeps_draining_worker_e2e --locked \
   upgrade_main_preserves_in_flight_worker_command_and_original_client_response \
   -- --ignored --exact --nocapture --test-threads=1
 
+cargo test -p sozu --test upgrade_fd_inheritance_e2e --locked \
+  inherited_worker_exit_restores_capacity_after_main_handoff -- --ignored --exact
+
 cargo test -p sozu --test main_upgrade_transfer_rejection_e2e --locked \
   rejected_candidate_keeps_old_hub_authoritative_and_reaps_child \
   -- --ignored --exact --nocapture --test-threads=1
@@ -359,59 +479,55 @@ cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
   -- --ignored --nocapture --test-threads=1
 ```
 
-The compatibility matrix covers the outgoing v2 rejection of a legacy candidate
-and the incoming 2.2.1 bridge. Set both variables explicitly: the historical
-outgoing case skips without them, while the 2.2.1 cases fail when the binaries
-are missing. The positive bridge test checks the legacy binary's embedded
-`cd02310` revision; use the published 2.2.1 artifact and verify its archive against
-the release's `SHA256SUMS` before running it. A build's package version alone
-does not prove its provenance because unreleased builds also say `2.2.1`.
+`legacy_2_2_1_main_upgrade_is_refused_with_traffic_intact` and
+`published_2_3_6_main_upgrade_is_refused_with_traffic_intact` hold an HTTP request,
+install the checkout's candidate and attempt a handoff. They require a refusal
+with controlled-restart guidance, the same authoritative main and workers,
+unchanged saved routing state and certificate material, and uninterrupted
+HTTP/HTTPS/TCP/UDP. The 2.3.6 case checks the exact PIDs and cluster state of both
+workers. Use the verified published binaries with embedded revisions `cd02310`
+and `c609809`, respectively. HTTPS uses `curl` with environment proxies and user
+configuration disabled and accepts the repository's self-signed fixture.
 
-`legacy_2_2_1_upgrades_to_current_and_drains_its_worker` starts the old binary,
-holds a data-plane request, replaces the executable and requests the main
-handoff with otherwise idle administration. It checks the old main's exit,
-the new PID and executable checksum, continued HTTP/HTTPS/TCP/UDP traffic,
-worker replacement, saved routing state and certificate material. The HTTPS
-probe requires `curl` on `PATH`; it disables user curl configuration and proxies,
-uses HTTP/1.1 and accepts the repository's self-signed test certificate with
-`--insecure`. This tests TLS transport through the upgrade, not CA trust policy.
-`legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack` verifies refusal
-with `NOTIFY_SOCKET` set while the old main keeps serving. This checks the
-refusal policy, not a successful systemd supervision transfer.
-`legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero` installs a
-candidate that exits before acknowledging; the CLI must fail while the old
-PID and its HTTP route remain available.
+`legacy_2_2_1_upgrade_refuses_notify_supervision_before_ack` verifies that the old
+main remains available when `NOTIFY_SOCKET` is set.
+`legacy_2_2_1_preserves_authority_when_candidate_exits_nonzero` verifies the
+same property when the candidate exits before acknowledging. The outgoing v2
+case verifies refusal of a legacy candidate with no successful audit, boot
+generation change or leaked candidate. A legacy sender can advance its boot
+generation and emit its audit before receiving the refusal.
 
-`published_2_3_6_upgrades_to_current_and_drains_all_workers` is the stable
-release gate. It reuses the positive bridge scenario with **two** workers and
-requires the official 2.3.6 executable (`c609809`). Before and after the full
-upgrade, each HTTP/TCP/UDP cluster query must contain exactly `main` and both
-running worker IDs, with identical state on every process. Both old workers
-must exit, both replacements must execute the candidate, saved routing state
-and certificate material must survive, and HTTP/HTTPS/TCP/UDP traffic must
-work before, during and after the held request drains. A completed CLI alone
-does not satisfy this gate.
+`current_main_upgrade_drains_all_workers` exercises the supported path with
+two workers. It requires exit of the old main and workers, checks the exact
+replacement executables and per-process cluster state, and verifies the same
+saved state and traffic with a request draining across the upgrade.
 
 ```bash
 SOZU_MATRIX_PREVIOUS=/path/to/verified-sozu-2.3.6 \
 cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
-  published_2_3_6_upgrades_to_current_and_drains_all_workers \
+  published_2_3_6_main_upgrade_is_refused_with_traffic_intact \
+  -- --ignored --exact --nocapture --test-threads=1
+
+cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
+  current_main_upgrade_drains_all_workers \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
-The candidate is Cargo's exact `sozu` binary from this checkout. The crypto-ring
-`proc-observer-e2e` CI cell downloads the official 2.3.6 archive and checks its
-SHA-256 (`9c06a2a1d3768d71455c99db60ea4eca45fdb0990b4eaa458e4f9cc87efee667`),
-the extracted executable (`9d8e51e3ada28d6b23210cf5e4e4a396a60e308d5bec3b5571cc06cc621398d9`)
-and the embedded revision before running the exact case. The existing 2.2.1
-bridge and 2.3.1 metadata/refusal cases retain their assertions and scope.
+The crypto-ring `proc-observer-e2e` CI cell verifies the official 2.3.6 and
+2.2.1 archives and executables before running their refusal cases. It also
+runs the supported two-worker handoff. Every process-observer cell selects
+exactly one `inherited_worker_exit_restores_capacity_after_main_handoff`
+test. The test covers two main handoffs, a pre-commit abort and recovery of
+worker capacity after the inherited worker exits.
 
-The outgoing v2 sender must still reject a legacy candidate before exposing the
-live Hub, without advancing generation or audit, and reap the candidate. The
-legacy sender has weaker accounting: it advances generation and emits its
-success audit before knowing the receiver result. The bridge cannot reconstruct
-omitted client/task/worker-buffer state and does not turn that sender into a
-lossless v2 sender. Follow the [2.2.1 operator procedure](how_to_use.md#first-hot-upgrade-from-221).
+The v3 process suite also runs a receiver under an isolated sender with
+`SIGCHLD=SIG_IGN`. It uses a pidfd to confirm that the candidate remains
+alive between refusal and the sender's abort for both transactional
+protocols. The frozen 2.3.1 metadata test checks v2 refusal, retained serving
+state and a controlled restart with legacy saved state, followed by a
+supported hot upgrade. For the operational procedure when crossing from
+2.2.1 or 2.3.1–2.3.6, including reprovisioning protected header values after
+a restart, see [Hot upgrade protocols and compatibility](how_to_use.md#hot-upgrade-protocols-and-compatibility).
 
 The ordinary `upgrade_cli_result` tests use a scripted command peer to check
 that full upgrades report a worker failure with a nonzero exit status, still

@@ -1,4 +1,4 @@
-//! Main-upgrade compatibility across the legacy bridge and previous stable release.
+//! Main-upgrade compatibility across published releases and the current binary.
 //!
 //! The transactional-v2 -> 2.2.1 rejection case starts the sender from a
 //! private binary copy, holds a worker upgrade behind an observable backend
@@ -6,10 +6,9 @@
 //! sender PID and Hub to remain authoritative, the candidate child to be
 //! reaped, and no successful `main_upgraded` audit or boot-generation change.
 //!
-//! The 2.2.1 -> current case exercises the supported bridge with the current
-//! CLI, all three plaintext protocols, saved routing state, and a draining
-//! legacy worker. The published 2.3.6 -> current case uses the same traffic
-//! and saved-state checks with two workers, plus exact per-process inventories.
+//! The 2.2.1 and 2.3.6 cases verify that a refused handoff retains the main,
+//! workers, held request, routing state and traffic. A current-to-current
+//! test exercises the full hot upgrade with two workers and the same fixtures.
 //!
 //! This is a Linux-only, ignored process test. Run it with:
 //!
@@ -20,16 +19,17 @@
 //!   -- --ignored --exact --nocapture --test-threads=1
 //! ```
 //!
-//! The forward 2.2.1 -> current compatibility contract has its own positive
-//! case. It requires both variables and `curl` on `PATH`, and deliberately
-//! fails when any prerequisite is absent. `--insecure` is limited to the
-//! repository's self-signed `lolcatho.st` fixture. Select it by exact name:
+//! The forward 2.2.1 -> current refusal has its own case. It requires
+//! `SOZU_MATRIX_LEGACY` and `curl` on `PATH`; the candidate defaults to Cargo's
+//! built `sozu`. Set `SOZU_MATRIX_OPTION3` only to override that candidate.
+//! The case fails when a required prerequisite is absent. `--insecure` is
+//! limited to the repository's self-signed `lolcatho.st` fixture. Select it
+//! by exact name:
 //!
 //! ```bash
 //! SOZU_MATRIX_LEGACY=/path/to/sozu-2.2.1 \
-//! SOZU_MATRIX_OPTION3=/path/to/current-sozu \
 //! cargo test -p sozu --test main_upgrade_compatibility_matrix_e2e --locked \
-//!   legacy_2_2_1_upgrades_to_current_and_drains_its_worker \
+//!   legacy_2_2_1_main_upgrade_is_refused_with_traffic_intact \
 //!   -- --ignored --exact --nocapture --test-threads=1
 //! ```
 #![cfg(target_os = "linux")]
@@ -957,15 +957,18 @@ fn option3_sender_rejects_legacy_candidate_before_adoption() {
 }
 
 #[test]
-#[ignore = "process-level positive compatibility case; requires exact 2.2.1 and current binaries"]
-fn legacy_2_2_1_upgrades_to_current_and_drains_its_worker() {
-    let (legacy_binary, candidate_binary) = Direction::LegacyToOption3
-        .binaries()
-        .expect("set SOZU_MATRIX_LEGACY and SOZU_MATRIX_OPTION3 to exact executable paths");
-    run_published_upgrade(
+#[ignore = "process-level compatibility case; requires exact 2.2.1 and current binaries"]
+fn legacy_2_2_1_main_upgrade_is_refused_with_traffic_intact() {
+    let legacy_binary = std::env::var_os("SOZU_MATRIX_LEGACY")
+        .map(PathBuf::from)
+        .expect("set SOZU_MATRIX_LEGACY to the verified published 2.2.1 binary");
+    let candidate_binary = std::env::var_os("SOZU_MATRIX_OPTION3")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_sozu")));
+    run_main_upgrade_case(
         legacy_binary,
         candidate_binary,
-        "sozu 2.2.1 (cd02310",
+        Some("sozu 2.2.1 (cd02310"),
         1,
         true,
     );
@@ -973,17 +976,24 @@ fn legacy_2_2_1_upgrades_to_current_and_drains_its_worker() {
 
 #[test]
 #[ignore = "process-level release gate; requires verified SOZU_MATRIX_PREVIOUS 2.3.6 binary"]
-fn published_2_3_6_upgrades_to_current_and_drains_all_workers() {
+fn published_2_3_6_main_upgrade_is_refused_with_traffic_intact() {
     let previous = std::env::var_os("SOZU_MATRIX_PREVIOUS")
         .map(PathBuf::from)
         .expect("set SOZU_MATRIX_PREVIOUS to the verified published 2.3.6 binary");
-    run_published_upgrade(
+    run_main_upgrade_case(
         previous,
         PathBuf::from(env!("CARGO_BIN_EXE_sozu")),
-        "sozu 2.3.6 (c609809 HEAD)",
+        Some("sozu 2.3.6 (c609809 HEAD)"),
         2,
         false,
     );
+}
+
+#[test]
+#[ignore = "process-level release gate; observes the main and both workers via /proc"]
+fn current_main_upgrade_drains_all_workers() {
+    let current = PathBuf::from(env!("CARGO_BIN_EXE_sozu"));
+    run_main_upgrade_case(current.clone(), current, None, 2, false);
 }
 
 fn running_worker_pids(
@@ -1050,28 +1060,30 @@ fn assert_worker_cluster_state(binary: &Path, config: &Path, workers: &BTreeSet<
     }
 }
 
-fn run_published_upgrade(
+fn run_main_upgrade_case(
     legacy_binary: PathBuf,
     candidate_binary: PathBuf,
-    expected_version: &str,
+    published_version: Option<&str>,
     worker_count: u64,
     legacy_handoff: bool,
 ) {
-    assert!(legacy_binary.is_file(), "published binary is missing");
+    assert!(legacy_binary.is_file(), "source binary is missing");
     assert!(candidate_binary.is_file(), "candidate binary is missing");
-    let version = Command::new(&legacy_binary)
-        .arg("--version")
-        .output()
-        .expect("query published version");
-    assert!(version.status.success(), "published version query failed");
-    let version = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version
-            .lines()
-            .next()
-            .is_some_and(|line| line.starts_with(expected_version)),
-        "published binary must be {expected_version:?}, got {version:?}"
-    );
+    if let Some(expected_version) = published_version {
+        let version = Command::new(&legacy_binary)
+            .arg("--version")
+            .output()
+            .expect("query published version");
+        assert!(version.status.success(), "published version query failed");
+        let version = String::from_utf8_lossy(&version.stdout);
+        assert!(
+            version
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with(expected_version)),
+            "published binary must be {expected_version:?}, got {version:?}"
+        );
+    }
 
     let temp = tempfile::tempdir().expect("test tempdir");
     let socket_path = temp.path().join("sozu.sock");
@@ -1080,6 +1092,7 @@ fn run_published_upgrade(
     let audit_path = temp.path().join("audit.jsonl");
     let installed_binary = temp.path().join("sozu-installed");
     let staged_candidate = temp.path().join("sozu-candidate");
+    let log_path = temp.path().join("sozu.log");
     let before_state = temp.path().join("before.state");
     let after_state = temp.path().join("after.state");
     let assets = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1192,7 +1205,7 @@ responses = 1
         ])
         .env_remove("NOTIFY_SOCKET")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(fs::File::create(&log_path).expect("capture main and candidate diagnostics"))
         .process_group(0);
     let main = start.spawn().expect("spawn published main");
     let original_main_pid = main.id();
@@ -1302,8 +1315,7 @@ responses = 1
         .expect("make current candidate executable");
     fs::rename(&staged_candidate, &installed_binary).expect("atomically install current candidate");
 
-    // The current CLI asks the published main to upgrade itself using that
-    // version's handoff protocol, then reports the aggregate worker result.
+    // The current CLI asks the running main for its own handoff protocol.
     let mut upgrade = Command::new(&candidate_binary)
         .args([
             "-c",
@@ -1317,24 +1329,46 @@ responses = 1
         .spawn()
         .expect("spawn current upgrade client");
 
-    let main_deadline = Instant::now() + Duration::from_secs(20);
-    let new_main_pid = loop {
-        if let Some(pid) = main_pid(&pid_file)
-            && pid != original_main_pid
-            && process_state(pid).is_some_and(|state| state != 'Z')
-        {
-            break pid;
-        }
-        assert!(
-            Instant::now() < main_deadline,
-            "published main was not replaced by the current candidate"
+    let adopted = if published_version.is_some() {
+        let (timed_out, output) = collect_upgrade_output(upgrade);
+        assert!(!timed_out && !output.status.success(), "{output:?}");
+        assert_eq!(main_pid(&pid_file), Some(original_main_pid));
+        assert!(process_state(original_main_pid).is_some_and(|state| state != 'Z'));
+        assert_eq!(
+            running_worker_ids(&legacy_binary, &config_path)
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            initial_worker_ids.iter().copied().collect()
         );
-        thread::sleep(CONDITION_POLL);
-    };
-    // Transactional COMMIT fences the old Hub before the replacement publishes
-    // its PID; that parent exits after ACTIVATED. The 2.2.1 bridge instead
-    // waits for parent exit before publishing, so retain its immediate check.
-    if !legacy_handoff {
+        if let Some(ref initial) = initial_workers {
+            let ids = initial.keys().copied().collect();
+            assert_eq!(
+                running_worker_pids(&legacy_binary, &config_path, &ids),
+                *initial
+            );
+            assert_worker_cluster_state(&legacy_binary, &config_path, &ids);
+        }
+        let log = fs::read_to_string(&log_path).expect("candidate diagnostics");
+        assert!(log.contains("worker exit handles"), "{log}");
+        assert!(log.contains("controlled service restart"), "{log}");
+        None
+    } else {
+        let main_deadline = Instant::now() + Duration::from_secs(20);
+        let new_main_pid = loop {
+            if let Some(pid) = main_pid(&pid_file)
+                && pid != original_main_pid
+                && process_state(pid).is_some_and(|state| state != 'Z')
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < main_deadline,
+                "main was not replaced by the candidate"
+            );
+            thread::sleep(CONDITION_POLL);
+        };
+        // Transactional COMMIT fences the old Hub before the replacement publishes
+        // its PID. The parent exits after ACTIVATED.
         while process_state(original_main_pid).is_some_and(|state| state != 'Z') {
             assert!(
                 Instant::now() < main_deadline,
@@ -1342,98 +1376,85 @@ responses = 1
             );
             thread::sleep(CONDITION_POLL);
         }
-    }
-    assert!(
-        process_state(original_main_pid).is_none_or(|state| state == 'Z'),
-        "candidate published pid {new_main_pid} while legacy parent {original_main_pid} was still alive"
-    );
-    assert_eq!(
-        sha256_file(Path::new(&format!("/proc/{new_main_pid}/exe"))),
-        sha256_file(&candidate_binary),
-        "new main PID does not execute the supplied current candidate"
-    );
-
-    let worker_deadline = Instant::now() + Duration::from_secs(20);
-    let replacement_ids: BTreeSet<_> = (worker_count..2 * worker_count).collect();
-    while !running_worker_ids(&candidate_binary, &config_path)
-        .iter()
-        .any(|id| replacement_ids.contains(id))
-    {
         assert!(
-            Instant::now() < worker_deadline,
-            "current main never started a replacement worker"
+            process_state(original_main_pid).is_none_or(|state| state == 'Z'),
+            "candidate published pid {new_main_pid} while parent {original_main_pid} was still alive"
         );
-        thread::sleep(CONDITION_POLL);
-    }
-    assert!(
-        upgrade
-            .try_wait()
-            .expect("observe upgrade client")
-            .is_none(),
-        "full upgrade completed before the held request let its worker drain"
-    );
+        assert_eq!(
+            sha256_file(Path::new(&format!("/proc/{new_main_pid}/exe"))),
+            sha256_file(&candidate_binary),
+            "new main PID does not execute the supplied current candidate"
+        );
+
+        let worker_deadline = Instant::now() + Duration::from_secs(20);
+        let replacement_ids: BTreeSet<_> = (worker_count..2 * worker_count).collect();
+        while !running_worker_ids(&candidate_binary, &config_path)
+            .iter()
+            .any(|id| replacement_ids.contains(id))
+        {
+            assert!(
+                Instant::now() < worker_deadline,
+                "current main never started a replacement worker"
+            );
+            thread::sleep(CONDITION_POLL);
+        }
+        assert!(
+            upgrade
+                .try_wait()
+                .expect("observe upgrade client")
+                .is_none(),
+            "full upgrade completed before the held request let its worker drain"
+        );
+        Some((upgrade, replacement_ids))
+    };
+
     assert_http_route(front_port, "/during");
     assert_https_route(https_front_port, "/during");
     assert_tcp_route(tcp_front_port, b"tcp-during");
     assert_udp_route(udp_front_port, b"udp-during");
-
     barrier.release();
     let held_response = held.join().expect("held request thread");
-    let upgrade_deadline = Instant::now() + Duration::from_secs(15);
-    while upgrade
-        .try_wait()
-        .expect("observe terminal upgrade client")
-        .is_none()
-        && Instant::now() < upgrade_deadline
-    {
-        thread::sleep(CONDITION_POLL);
-    }
-    let upgrade_timed_out = upgrade
-        .try_wait()
-        .expect("observe upgrade client at deadline")
-        .is_none();
-    if upgrade_timed_out {
-        let _ = upgrade.kill();
-    }
-    let upgrade_output = upgrade.wait_with_output().expect("collect upgrade output");
-
     assert!(
         held_response.starts_with(b"HTTP/1.1 200"),
-        "legacy worker dropped its held request while draining: {:?}",
+        "old worker dropped its held request: {:?}",
         String::from_utf8_lossy(&held_response)
     );
-    assert!(
-        !upgrade_timed_out && upgrade_output.status.success(),
-        "published -> current full upgrade failed: status={:?} stdout={:?} stderr={:?}",
-        upgrade_output.status,
-        String::from_utf8_lossy(&upgrade_output.stdout),
-        String::from_utf8_lossy(&upgrade_output.stderr)
-    );
-    let mut final_worker_ids = running_worker_ids(&candidate_binary, &config_path);
-    final_worker_ids.sort_unstable();
-    assert_eq!(
-        final_worker_ids,
-        replacement_ids.iter().copied().collect::<Vec<_>>(),
-        "exactly all replacement workers must remain running"
-    );
 
-    if let Some(initial_workers) = initial_workers {
-        let replacement_workers =
-            running_worker_pids(&candidate_binary, &config_path, &replacement_ids);
-        for pid in replacement_workers.values() {
-            assert_eq!(
-                sha256_file(Path::new(&format!("/proc/{pid}/exe"))),
-                sha256_file(&candidate_binary),
-                "replacement worker {pid} does not execute the supplied candidate"
-            );
+    if let Some((upgrade, replacement_ids)) = adopted {
+        let (upgrade_timed_out, upgrade_output) = collect_upgrade_output(upgrade);
+        assert!(
+            !upgrade_timed_out && upgrade_output.status.success(),
+            "current full upgrade failed: status={:?} stdout={:?} stderr={:?}",
+            upgrade_output.status,
+            String::from_utf8_lossy(&upgrade_output.stdout),
+            String::from_utf8_lossy(&upgrade_output.stderr)
+        );
+        let mut final_worker_ids = running_worker_ids(&candidate_binary, &config_path);
+        final_worker_ids.sort_unstable();
+        assert_eq!(
+            final_worker_ids,
+            replacement_ids.iter().copied().collect::<Vec<_>>(),
+            "exactly all replacement workers must remain running"
+        );
+
+        if let Some(initial_workers) = initial_workers {
+            let replacement_workers =
+                running_worker_pids(&candidate_binary, &config_path, &replacement_ids);
+            for pid in replacement_workers.values() {
+                assert_eq!(
+                    sha256_file(Path::new(&format!("/proc/{pid}/exe"))),
+                    sha256_file(&candidate_binary),
+                    "replacement worker {pid} does not execute the supplied candidate"
+                );
+            }
+            for pid in initial_workers.values() {
+                assert!(
+                    process_state(*pid).is_none_or(|state| state == 'Z'),
+                    "old worker {pid} remains alive after the full upgrade"
+                );
+            }
+            assert_worker_cluster_state(&candidate_binary, &config_path, &replacement_ids);
         }
-        for pid in initial_workers.values() {
-            assert!(
-                process_state(*pid).is_none_or(|state| state == 'Z'),
-                "old worker {pid} remains alive after the full upgrade"
-            );
-        }
-        assert_worker_cluster_state(&candidate_binary, &config_path, &replacement_ids);
     }
 
     let after_save = sozu(
@@ -1475,6 +1496,30 @@ responses = 1
     let _ = sozu(&candidate_binary, &config_path, &["shutdown"]);
     if let Some(mut main) = guard.original_main.take() {
         finish_owned_process_group(guard.process_group, &mut main, Duration::from_secs(10));
+    }
+}
+
+fn collect_upgrade_output(mut upgrade: Child) -> (bool, Output) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if upgrade
+            .try_wait()
+            .expect("observe upgrade client")
+            .is_some()
+        {
+            return (
+                false,
+                upgrade.wait_with_output().expect("collect upgrade output"),
+            );
+        }
+        if Instant::now() >= deadline {
+            let _ = upgrade.kill();
+            return (
+                true,
+                upgrade.wait_with_output().expect("collect upgrade output"),
+            );
+        }
+        thread::sleep(CONDITION_POLL);
     }
 }
 
