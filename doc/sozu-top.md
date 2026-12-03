@@ -46,7 +46,7 @@ Numbered tabs at the top of the screen; key digits map directly.
 
 | Tab | Pane | Drives |
 |-----|------|--------|
-| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, 5xx ERRORS, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). |
+| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. |
 | `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). Default sort: error-rate desc. |
 | `3` | BACKENDS | Sortable per-backend table (cluster, backend, bw down/up, connections, p50, p99, requests). Default sort: bandwidth desc. |
 | `4` | LISTENERS | HTTP / HTTPS / TCP listener inventory; refreshed every 5 s. |
@@ -74,14 +74,26 @@ scrollback and screen readers.
 |-----|--------|
 | `1`-`7` | Jump to the numbered tab. |
 | `Tab` / `Shift-Tab` | Cycle tabs forward / backward. |
-| `s` / `S` | Cycle / reverse the active sort column (CLUSTERS, BACKENDS). |
-| `?` / `F1` | Toggle help overlay. |
+| `s` / `F6` | Cycle the active sort column (CLUSTERS, BACKENDS). |
+| `S` | Reverse the sort order (CLUSTERS, BACKENDS). |
+| `p` / `P` / `F5` | Pause / resume the snapshot feed. |
+| `F2` | Cycle the glyph mode (Block, Braille, TTY). |
+| `:` / `F3` / `F4` | Open the command palette. |
+| `?` / `F1` | Toggle the help overlay: a popup listing these key bindings and the palette commands, drawn over the active pane. |
+| `Esc` | Close the help overlay; with the palette open, cancel the palette first. |
 | `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly. |
 
-The bottom function-key bar (`F1 Help · F2 Theme · F3 Find · F4 Filter
-· F5 Pause · F6 Sort · F7 Detail- · F8 Detail+ · F9 Config · F10 Quit`)
-reserves slots for actions wired in future milestones. The currently
-active sort column appears on the right of the bar.
+The command palette (`:`) accepts `:overview`, `:cluster`, `:backend`,
+`:listener`, `:cert`, `:h2` and `:event` to jump to a tab (the plural
+forms and `:o :c :b :l :e` also work), `:help` / `:h` / `:?` to toggle the
+help overlay, and `:quit` / `:q`. `Enter` applies, `Esc` cancels. Press
+`?` instead of `F1` where the terminal emulator keeps `F1` for its own help
+window.
+
+The bottom function-key bar (`F1 Help · F2 Glyphs · F3 Find · F4 Filter
+· F5 Pause · F6 Sort · F7 · F8 · F9 · F10 Quit`) leaves `F7`-`F9` as
+reserved slots that do nothing yet; `F3` and `F4` both open the command
+palette. The currently active sort column appears on the right of the bar.
 
 ## Cardinality (`SetMetricDetail` lease)
 

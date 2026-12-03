@@ -21,15 +21,16 @@ use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use sozu_command_lib::proto::command::{
     AggregatedMetrics, BackendMetrics, ClusterMetrics, FilteredMetrics, ListenersList, Percentiles,
     filtered_metrics,
 };
 use sozu_lib::metrics::names;
 
-use super::app::App;
+use super::app::{App, SPARKLINE_DEPTH};
 use super::panes;
+use super::render;
 use super::theme::Skin;
 use super::transport::{ListenersSnapshot, Snapshot};
 
@@ -248,6 +249,175 @@ fn snapshot_overview_120x40() {
     insta::assert_snapshot!(out);
 }
 
+/// `App` at OVERVIEW whose four sparkline rings are full of non-zero
+/// samples: more ingests than the ring holds, so the first (zero, no
+/// baseline) rate sample has rolled off and every column of a
+/// time-window-wide sparkline has a sample to show.
+fn full_ring_app() -> App {
+    let mut app = App::new();
+    let t0 = Instant::now();
+    for tick in 0..(SPARKLINE_DEPTH as u64 + 5) {
+        app.ingest_snapshot(&Snapshot {
+            metrics: fixture_metrics_at(tick),
+            received_at: t0 + Duration::from_secs(tick),
+        });
+    }
+    app
+}
+
+/// The four sparkline areas of the OVERVIEW grid at `area`: the 2x2
+/// cells, each minus its border and its two header lines.
+fn overview_sparkline_areas(area: Rect) -> Vec<Rect> {
+    let half = [Constraint::Percentage(50), Constraint::Percentage(50)];
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(half)
+        .split(area);
+    let mut areas = Vec::new();
+    for row in rows.iter() {
+        for cell in Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(half)
+            .split(*row)
+            .iter()
+        {
+            let inner = Rect::new(
+                cell.x + 1,
+                cell.y + 1,
+                cell.width.saturating_sub(2),
+                cell.height.saturating_sub(2),
+            );
+            areas.push(Rect::new(
+                inner.x,
+                inner.y + 2,
+                inner.width,
+                inner.height.saturating_sub(2),
+            ));
+        }
+    }
+    areas
+}
+
+/// With a full ring the sparkline covers its whole cell: the first and
+/// the last inner columns carry a bar, and so does every column between
+/// (all four series are constant and non-zero, so any blank column is a
+/// gap in the time axis, not a quiet sample).
+fn assert_full_ring_fills_sparkline_width(width: u16, height: u16) {
+    let app = full_ring_app();
+    let out = render_to_string(width, height, &app, |f, area, app, skin| {
+        panes::overview::render(f, area, app, skin)
+    });
+    let grid: Vec<Vec<char>> = out.lines().map(|l| l.chars().collect()).collect();
+    let glyph = |x: u16, y: u16| {
+        grid.get(y as usize)
+            .and_then(|row| row.get(x as usize))
+            .copied()
+            .unwrap_or(' ')
+    };
+    let areas = overview_sparkline_areas(Rect::new(0, 0, width, height));
+    assert_eq!(areas.len(), 4);
+    for (i, spark) in areas.iter().enumerate() {
+        assert!(
+            spark.width > 0 && spark.height > 0,
+            "sparkline {i}: {spark:?}"
+        );
+        let non_blank = |x: u16| (spark.top()..spark.bottom()).any(|y| glyph(x, y) != ' ');
+        assert!(
+            non_blank(spark.left()),
+            "{width}x{height}, sparkline {i}: first inner column is blank\n{out}"
+        );
+        assert!(
+            non_blank(spark.right() - 1),
+            "{width}x{height}, sparkline {i}: last inner column is blank\n{out}"
+        );
+        let blank: Vec<u16> = (spark.left()..spark.right())
+            .filter(|x| !non_blank(*x))
+            .collect();
+        assert!(
+            blank.is_empty(),
+            "{width}x{height}, sparkline {i}: blank columns {blank:?}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn overview_full_ring_fills_sparkline_width_120x40() {
+    assert_full_ring_fills_sparkline_width(120, 40);
+}
+
+#[test]
+fn overview_full_ring_fills_sparkline_width_200x60() {
+    assert_full_ring_fills_sparkline_width(200, 60);
+}
+
+#[test]
+fn overview_full_ring_fills_sparkline_width_240x60() {
+    // 118 inner columns per cell: the size the bug was reported at
+    // (a 60-sample ring reached only the right half of the cell).
+    assert_full_ring_fills_sparkline_width(240, 60);
+}
+
+/// The time axis runs oldest to newest, left to right: a ring that only
+/// rises draws bars that only grow from the left edge to the right one.
+#[test]
+fn overview_sparkline_runs_oldest_to_newest_left_to_right_120x40() {
+    let mut app = App::new();
+    for pct in 41..=100 {
+        app.overview.saturation_pct.push(pct);
+    }
+    let out = render_to_string(120, 40, &app, |f, area, app, skin| {
+        panes::overview::render(f, area, app, skin)
+    });
+    let grid: Vec<Vec<char>> = out.lines().map(|l| l.chars().collect()).collect();
+    // SATURATION is the bottom-right cell; its scale is fixed at 100 %.
+    let spark = overview_sparkline_areas(Rect::new(0, 0, 120, 40))[3];
+    let bar_height = |x: u16| {
+        (spark.top()..spark.bottom())
+            .filter(|y| grid[*y as usize].get(x as usize).is_some_and(|c| *c != ' '))
+            .count()
+    };
+    let heights: Vec<usize> = (spark.left()..spark.right()).map(bar_height).collect();
+    assert!(
+        heights.windows(2).all(|w| w[0] <= w[1]),
+        "bars must not shrink towards the newest sample: {heights:?}\n{out}"
+    );
+    assert!(
+        heights.first() < heights.last(),
+        "oldest (41 %) is left of newest (100 %): {heights:?}\n{out}"
+    );
+    assert_eq!(heights.last().copied(), Some(spark.height as usize));
+}
+
+/// On a cell narrower than the ring, the last column shows the peak of the
+/// newest samples sharing it, so the sparkline colour follows that bar and
+/// not the raw newest sample: a ring ending `[.., 90, 10]` draws a 90 % bar
+/// and must take the hot colour, not the cool one a lone 10 % would give.
+#[test]
+fn overview_sparkline_colour_follows_the_last_drawn_column_on_a_narrow_cell() {
+    let mut app = App::new();
+    for _ in 0..(SPARKLINE_DEPTH - 2) {
+        app.overview.saturation_pct.push(50);
+    }
+    app.overview.saturation_pct.push(90);
+    app.overview.saturation_pct.push(10);
+
+    // 64 columns: SATURATION's cell is 32 wide, 30 inside its border, so
+    // every column covers two samples and the last one covers 90 and 10.
+    let (width, height) = (64u16, 20u16);
+    let spark = overview_sparkline_areas(Rect::new(0, 0, width, height))[3];
+    assert_eq!(spark.width, 30, "fixture must put two samples per column");
+
+    let skin = Skin::default_dark();
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("TestBackend");
+    terminal
+        .draw(|f| panes::overview::render(f, f.area(), &app, &skin))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let bottom_of_last_column = &buffer[(spark.right() - 1, spark.bottom() - 1)];
+    assert_ne!(bottom_of_last_column.symbol(), " ", "the 90 % bar is drawn");
+    assert_eq!(bottom_of_last_column.fg, skin.hot);
+}
+
 // ── CLUSTERS pane ─────────────────────────────────────────────────────
 
 #[test]
@@ -312,4 +482,81 @@ fn snapshot_events_empty_80x24() {
         panes::events::render(f, area, app, skin)
     });
     insta::assert_snapshot!(out);
+}
+
+// ── Help overlay (full frame) ─────────────────────────────────────────
+
+/// Render the whole `sozu top` frame (tabs, pane, F-key bar and, when
+/// `help_visible`, the help overlay) rather than a single pane.
+fn render_frame(width: u16, height: u16, app: &App) -> String {
+    render_to_string(width, height, app, |f, _area, app, skin| {
+        render::draw(f, app, skin)
+    })
+}
+
+/// A string only the help overlay draws: the F-key bar already carries
+/// "F1 Help" and "F10 Quit", so those cannot prove the overlay is up.
+const HELP_TITLE: &str = "Key bindings";
+
+#[test]
+fn help_overlay_is_absent_by_default() {
+    for (w, h) in [(80, 24), (120, 40)] {
+        let app = fixture_app();
+        let out = render_frame(w, h, &app);
+        assert!(
+            !out.contains(HELP_TITLE),
+            "{w}x{h}: help overlay drawn while help_visible is false:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn help_overlay_lists_the_bindings_when_visible() {
+    for (w, h) in [(80, 24), (120, 40)] {
+        let mut app = fixture_app();
+        app.help_visible = true;
+        let out = render_frame(w, h, &app);
+        // The last row of each section is a clipping probe: "Ctrl-C" ends
+        // the key table and ":quit" the palette, so a popup cut short by
+        // the frame fails here instead of passing silently.
+        for needle in [
+            HELP_TITLE, "F1", "F10", "Quit", "Esc", "Ctrl-C", ":help", ":quit",
+        ] {
+            assert!(
+                out.contains(needle),
+                "{w}x{h}: help overlay is missing {needle:?}:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn help_overlay_leaves_the_function_key_bar_visible() {
+    let mut app = fixture_app();
+    app.help_visible = true;
+    let out = render_frame(80, 24, &app);
+    let last = out.lines().last().expect("at least one line");
+    // Only what the 80-column bar really draws: it is truncated after
+    // "F8", so "F10 Quit" never reaches this row (a separate, older issue).
+    assert!(
+        last.contains("F1") && last.contains("Help") && last.contains("Pause"),
+        "the F-key bar must stay readable under the overlay: {last:?}\n{out}"
+    );
+}
+
+#[test]
+fn help_overlay_degrades_on_tiny_terminals() {
+    // No panic and nothing drawn outside the buffer, down to a 1x1 frame.
+    for (w, h) in [(20, 5), (40, 10), (10, 3), (3, 3), (1, 1)] {
+        let mut app = fixture_app();
+        app.help_visible = true;
+        let _ = render_frame(w, h, &app);
+    }
+}
+
+#[test]
+fn snapshot_help_overlay_80x24() {
+    let mut app = fixture_app();
+    app.help_visible = true;
+    insta::assert_snapshot!(render_frame(80, 24, &app));
 }
