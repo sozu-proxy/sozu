@@ -22,6 +22,7 @@ use rusty_ulid::Ulid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sozu_command_lib::{
+    basic_auth::salt_authorized_hashes,
     buffer::fixed::Buffer,
     certificate::{Fingerprint, parse_pem, parse_x509},
     config::Config,
@@ -2159,11 +2160,11 @@ pub fn load_static_config(
         // never enters ConfigState. The `warn!` is not redundant with the
         // `return_processing`: at startup there is no client (`client == None`,
         // see the audit comment above) and the processing line goes nowhere.
-        if let Some(reason) = request
-            .request_type
-            .as_ref()
-            .and_then(|request_type| validate_request(request_type, RequestOrigin::Authored).err())
-        {
+        if let Some(reason) = request.request_type.as_mut().and_then(|request_type| {
+            salt_cluster_credentials(&server.state, request_type)
+                .and_then(|()| validate_request(request_type, RequestOrigin::Authored))
+                .err()
+        }) {
             warn!("Skipping invalid config entry: {}", reason);
             client.return_processing(format!("Skipping invalid config entry: {reason}"));
             continue;
@@ -3612,6 +3613,27 @@ fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
         .map_err(|(name, error)| ListenerError::TemplateParse(name, error).to_string())
 }
 
+/// Salt every legacy Basic-auth entry of an `AddCluster` before the main
+/// state and the workers see it (`salt_authorized_hashes` in
+/// `command/src/basic_auth.rs`). The salt of the entry the state already
+/// holds for the same user and password is reused, so a reload or a replay
+/// of an unchanged configuration leaves the cluster identical; otherwise a
+/// fresh salt is drawn. Only the main may draw one: the same bytes then
+/// reach every worker and their state hashes agree. Other requests are left
+/// untouched.
+fn salt_cluster_credentials(state: &ConfigState, request: &mut RequestType) -> Result<(), String> {
+    let RequestType::AddCluster(cluster) = request else {
+        return Ok(());
+    };
+    let current = state
+        .clusters
+        .get(cluster.cluster_id.as_str())
+        .map(|current| current.authorized_hashes.as_slice())
+        .unwrap_or_default();
+    salt_authorized_hashes(&mut cluster.authorized_hashes, current)
+        .map_err(|error| format!("could not draw a Basic-auth salt: {error}"))
+}
+
 /// sozu#1301 + sozu#1313 + sozu#1418: the single pre-dispatch validation every
 /// master apply path — [`worker_request`], [`load_state`] and
 /// [`load_static_config`] — runs before mutating `ConfigState`.
@@ -4165,7 +4187,16 @@ pub fn worker_request(
         "a verb must map to at most one audit channel (entry / metrics / metric_detail)"
     );
 
-    let request: sozu_command_lib::proto::command::Request = request_content.into();
+    let mut request: sozu_command_lib::proto::command::Request = request_content.into();
+    let salted = request
+        .request_type
+        .as_mut()
+        .map_or(Ok(()), |request_type| {
+            salt_cluster_credentials(&server.state, request_type)
+        });
+    // Fingerprint the salted request: an unsalted Basic-auth digest in the
+    // audit log would be an offline oracle for a weak password. Salt reuse
+    // keeps the fingerprint of an unchanged replay stable.
     let request_sha256 = compute_request_sha256(&request);
     // Snapshot before dispatch: frontend removal requests are selectors and
     // do not carry all fields needed to restore the stored frontend if every
@@ -4205,13 +4236,17 @@ pub fn worker_request(
     // an unparseable answer template, a malformed frontend hostname) →
     // `InvalidInput` (same class as the `set_logging_level` filter check); a
     // rejected `state.dispatch` is a genuine state conflict → `DispatchError`.
-    let apply_result = request
-        .request_type
-        .as_ref()
-        .map_or(Ok(()), |request_type| {
-            validate_request(request_type, RequestOrigin::Authored)
+    let apply_result = salted
+        .map_err(|reason| (Some(AuditErrorCode::Other), reason))
+        .and_then(|()| {
+            request
+                .request_type
+                .as_ref()
+                .map_or(Ok(()), |request_type| {
+                    validate_request(request_type, RequestOrigin::Authored)
+                })
+                .map_err(|reason| (Some(AuditErrorCode::InvalidInput), reason))
         })
-        .map_err(|reason| (Some(AuditErrorCode::InvalidInput), reason))
         .and_then(|()| {
             server.state.dispatch(&request).map_err(|error| {
                 // The object went with its cluster (`RemoveCluster`
@@ -5368,7 +5403,19 @@ pub fn load_state(server: &mut Server, mut client: OptionalClient, path: &str) {
                 }
                 offset = buffer.data().offset(i);
 
-                for request in requests {
+                for mut request in requests {
+                    // A dump written before salting existed carries legacy
+                    // Basic-auth entries: salt them here, reusing the salt the
+                    // state already holds when it verifies the same password.
+                    // A dump that already carries salted entries keeps them.
+                    if let Some(request_type) = request.content.request_type.as_mut()
+                        && let Err(reason) = salt_cluster_credentials(&server.state, request_type)
+                    {
+                        warn!("load_state: skipping an entry: {}", reason);
+                        count!("config.load_skipped_invalid", 1);
+                        skipped_invalid += 1;
+                        continue;
+                    }
                     // sozu#1301: skip an unbuildable listener from the saved
                     // state without reserving its address, so a corrected
                     // reload can add it (mirrors the dispatch-failure skip).
@@ -8025,6 +8072,121 @@ mod load_state_rollback_tests {
             1,
             "the record after the large one must load too"
         );
+    }
+
+    const SECRET_SHA256_HEX: &str =
+        "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
+
+    fn auth_cluster(authorized_hashes: Vec<String>) -> RequestType {
+        RequestType::AddCluster(sozu_command_lib::proto::command::Cluster {
+            cluster_id: "auth".to_owned(),
+            authorized_hashes,
+            ..Default::default()
+        })
+    }
+
+    fn write_state(path: &std::path::Path, records: &[Request]) {
+        let mut state_file = File::create(path).expect("a temporary state file");
+        for (counter, record) in records.iter().enumerate() {
+            // Same framing `ConfigState::write_requests_to_file` produces.
+            let message = WorkerRequest::new(format!("SAVE-{counter}"), record.clone());
+            let serialized = serde_json::to_string(&message).expect("a serializable request");
+            state_file
+                .write_all(serialized.as_bytes())
+                .expect("writing the state entry");
+            state_file
+                .write_all(b"\n\0")
+                .expect("writing the delimiter");
+        }
+    }
+
+    fn stored_hashes(server: &Server) -> Vec<String> {
+        server.state.clusters["auth"].authorized_hashes.to_owned()
+    }
+
+    fn verifies_secret(entry: &str) -> bool {
+        use sozu_command_lib::basic_auth::{
+            AuthorizedHash, parse_authorized_hash, password_digest, salted_mac,
+        };
+        matches!(
+            parse_authorized_hash(entry),
+            Some(AuthorizedHash::Salted { username: "admin", salt, mac })
+                if salted_mac(&salt, &password_digest(b"secret")) == mac
+        )
+    }
+
+    /// A dump written before salting existed holds the unsalted digest: the
+    /// main salts it on load, so the state, the workers and the next
+    /// `SaveState` never hold it bare. Loading the same dump again reuses the
+    /// salt the state holds, so the cluster, and its hash, do not change.
+    #[test]
+    fn a_legacy_basic_auth_entry_is_salted_on_load_and_keeps_its_salt() {
+        let (mut hub, dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let state_path = dir.path().join("legacy-auth.state");
+        write_state(
+            &state_path,
+            &[auth_cluster(vec![format!("admin:{SECRET_SHA256_HEX}")]).into()],
+        );
+        let path = state_path.to_str().expect("a UTF-8 temp path");
+
+        load_state(&mut hub.server, Some(&mut client), path);
+        let first = stored_hashes(&hub.server);
+        assert_eq!(first.len(), 1);
+        assert!(!first[0].contains(SECRET_SHA256_HEX), "{first:?}");
+        assert!(verifies_secret(&first[0]), "{first:?}");
+        let hash_before = hub.server.state.hash_state();
+
+        load_state(&mut hub.server, Some(&mut client), path);
+        assert_eq!(stored_hashes(&hub.server), first);
+        assert_eq!(hub.server.state.hash_state(), hash_before);
+    }
+
+    /// A dump that already carries a salted entry is replayed as it is: the
+    /// salt comes from the dump.
+    #[test]
+    fn a_salted_basic_auth_entry_is_loaded_verbatim() {
+        let (mut hub, dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let salted = sozu_command_lib::basic_auth::hash_password("admin", b"secret")
+            .expect("a salted entry");
+        let state_path = dir.path().join("salted-auth.state");
+        write_state(&state_path, &[auth_cluster(vec![salted.to_owned()]).into()]);
+
+        load_state(
+            &mut hub.server,
+            Some(&mut client),
+            state_path.to_str().expect("a UTF-8 temp path"),
+        );
+        assert_eq!(stored_hashes(&hub.server), vec![salted]);
+    }
+
+    /// A reload re-sends every `AddCluster` the configuration file declares,
+    /// legacy digest included. Salting it against the state that already
+    /// holds the salted entry yields that very entry, so the reload leaves the
+    /// cluster identical instead of re-salting it every time.
+    #[test]
+    fn salting_a_reloaded_legacy_entry_reuses_the_stored_salt() {
+        let (mut hub, _dir) = create_test_hub();
+        let legacy = auth_cluster(vec![format!("admin:{SECRET_SHA256_HEX}")]);
+
+        let mut first = legacy.clone();
+        super::salt_cluster_credentials(&hub.server.state, &mut first).expect("a salt");
+        assert_ne!(first, legacy);
+        hub.server
+            .state
+            .dispatch(&first.clone().into())
+            .expect("the salted cluster");
+        let hash_before = hub.server.state.hash_state();
+
+        let mut reloaded = legacy;
+        super::salt_cluster_credentials(&hub.server.state, &mut reloaded).expect("a salt");
+        assert_eq!(reloaded, first);
+        hub.server
+            .state
+            .dispatch(&reloaded.into())
+            .expect("the same cluster again");
+        assert_eq!(hub.server.state.hash_state(), hash_before);
     }
 
     /// A minimal no-SNI, no-ALPN TCP frontend for `cluster_id` on `port`.

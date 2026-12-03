@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+use sozu_command_lib::basic_auth::parse_authorized_hash;
 use sozu_command_lib::{
     certificate::{
         decode_fingerprint, get_fingerprint_from_certificate_path, load_full_certificate,
@@ -347,17 +348,19 @@ impl CommandManager {
                     _ => None,
                 };
 
-                // Validate every authorized hash matches `<user>:<hex64>`
-                // before sending so a typo (missing colon, lowercase off,
-                // non-hex chars) surfaces here with a friendly message
+                // Validate every authorized hash is a salted or a legacy
+                // entry before sending so a typo (missing colon, uppercase
+                // hex, non-hex chars) surfaces here with a friendly message
                 // rather than silently rejecting traffic on the worker.
                 for hash in &authorized_hash {
                     if !looks_like_authorized_hash(hash) {
                         return Err(CtlError::ArgsNeeded(
-                            "valid `username:hex(sha256(password))`".to_string(),
+                            "valid `username:$hmac-sha256$<hex(salt)>$<hex(mac)>` \
+                             or `username:hex(sha256(password))`"
+                                .to_string(),
                             format!(
                                 "got {hash:?}; produce one with: \
-                                 printf '<password>' | sha256sum"
+                                 printf %s '<password>' | sozu config hash-password --username <user>"
                             ),
                         ));
                     }
@@ -2321,22 +2324,20 @@ fn is_valid_header_name(bytes: &[u8]) -> bool {
     })
 }
 
-/// Validate that `s` matches the canonical `<user>:<hex(sha256)>` form
-/// the worker stores in `Cluster.authorized_hashes`. Equivalent to the
-/// regex `^[A-Za-z0-9_\-]+:[0-9a-f]{64}$`; inlined as bytes so we don't
-/// pull `regex` in here for a one-line validator.
+/// Validate that `s` is an entry of `Cluster.authorized_hashes` in either
+/// form of `parse_authorized_hash` (`command/src/basic_auth.rs`): the salted
+/// `<user>:$hmac-sha256$<hex32>$<hex64>` or the legacy `<user>:<hex64>`.
+/// The CLI keeps its stricter username alphabet, `[A-Za-z0-9_-]+`.
 pub(crate) fn looks_like_authorized_hash(s: &str) -> bool {
-    let Some((user, hex)) = s.split_once(':') else {
-        return false;
-    };
-    !user.is_empty()
-        && user
+    parse_authorized_hash(s).is_some_and(|entry| looks_like_username(entry.username()))
+}
+
+/// The username alphabet the CLI accepts, `[A-Za-z0-9_-]+`.
+pub(crate) fn looks_like_username(username: &str) -> bool {
+    !username.is_empty()
+        && username
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Load the content of an HTTP-answer file path. Returns `None` if the path is
@@ -2535,6 +2536,22 @@ mod tests {
     fn accepts_canonical_user_hex64() {
         assert!(looks_like_authorized_hash(
             "admin:2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        ));
+    }
+
+    #[test]
+    fn accepts_salted_entry() {
+        assert!(looks_like_authorized_hash(
+            "admin:$hmac-sha256$30313233343536373839616263646566$\
+             5945231bef724058f9df21601ffaa010c173a273ea6801e43efc711dac850b82"
+        ));
+    }
+
+    #[test]
+    fn rejects_salted_entry_with_short_salt() {
+        assert!(!looks_like_authorized_hash(
+            "admin:$hmac-sha256$3031$\
+             5945231bef724058f9df21601ffaa010c173a273ea6801e43efc711dac850b82"
         ));
     }
 

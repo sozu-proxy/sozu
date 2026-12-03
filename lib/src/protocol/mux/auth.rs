@@ -1,15 +1,19 @@
 //! HTTP Basic authentication helpers shared by the H1 and H2 mux paths.
 //!
-//! The runtime stores credentials as `username:hex(sha256(password))`
-//! entries on each cluster's `authorized_hashes`. On every request that
-//! traverses a frontend with `required_auth = true`, the mux extracts the
-//! `Authorization: Basic <token>` header from the front kawa, decodes the
-//! base64 token, splits on the first `:` into `<user>:<password>`, hashes
-//! the password with SHA-256, and rebuilds the canonical
-//! `<user>:<hex(sha256)>` form. Comparison against the cluster's hash list
-//! uses [`subtle::ConstantTimeEq`] over a full pass, never short-circuiting,
-//! so the time spent validating a credential does not leak which slot
-//! matched (or whether any did at all).
+//! Each cluster's `authorized_hashes` holds entries in one of the two forms
+//! of [`sozu_command_lib::basic_auth`]: the salted
+//! `username:$hmac-sha256$<hex(salt)>$<hex(mac)>`, which the main process
+//! writes, or the legacy unsalted `username:hex(sha256(password))`, still
+//! accepted so a worker keeps serving a state an older main produced. On
+//! every request that traverses a frontend with `required_auth = true`, the
+//! mux extracts the `Authorization: Basic <token>` header from the front
+//! kawa, decodes the base64 token, splits on the first `:` into
+//! `<user>:<password>` and hashes the password with SHA-256 once. For each
+//! entry it then rebuilds the candidate in that entry's own form — under the
+//! entry's salt for a salted one — and compares it with
+//! [`subtle::ConstantTimeEq`] over a full pass, never short-circuiting, so
+//! the time spent validating a credential does not leak which slot matched
+//! (or whether any did at all). A worker never draws a salt.
 //!
 //! The extractor is intentionally permissive (`Option`-returning) — any
 //! malformed input is reported as "no credential", and the caller emits
@@ -17,7 +21,10 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kawa::{Block, Pair, Store};
-use sha2::{Digest, Sha256};
+use sozu_command_lib::basic_auth::{
+    AuthorizedHash, PasswordDigest, legacy_entry, parse_authorized_hash, password_digest,
+    salted_entry,
+};
 use subtle::ConstantTimeEq;
 
 use super::GenericHttpStream;
@@ -85,12 +92,11 @@ pub fn extract_authorization_header(kawa: &GenericHttpStream) -> Option<Vec<u8>>
     None
 }
 
-/// Decode a `Basic <token>` value into the canonical
-/// `username:hex(sha256(password))` shape that
-/// [`check_authorized_hashes`] compares against. Returns `None` for any
-/// malformed input — wrong scheme, non-base64 token, missing `:`,
-/// non-UTF-8 username, or oversized payload.
-pub fn canonicalize_basic_credentials(value: &[u8]) -> Option<String> {
+/// Decode a `Basic <token>` value into its username and the SHA-256 of its
+/// password, the inputs [`check_authorized_hashes`] derives every candidate
+/// from. Returns `None` for any malformed input — wrong scheme, non-base64
+/// token, missing `:`, non-UTF-8 username, or oversized payload.
+pub fn decode_basic_credentials(value: &[u8]) -> Option<(String, PasswordDigest)> {
     // Trim leading SP only. RFC 7235 §2.1 / RFC 9110 §11.4 define the
     // header value's grammar as `auth-scheme [ 1*SP token68 ]`, so HTAB
     // is not permitted between the value start and the scheme. Some
@@ -147,19 +153,17 @@ pub fn canonicalize_basic_credentials(value: &[u8]) -> Option<String> {
     let username = std::str::from_utf8(&decoded[..colon]).ok()?;
     let password = &decoded[colon + 1..];
 
-    let mut hasher = Sha256::new();
-    hasher.update(password);
-    let digest = hasher.finalize();
-
-    Some(format!("{}:{}", username, hex::encode(digest)))
+    Some((username.to_owned(), password_digest(password)))
 }
 
-/// Maximum byte length of a canonical `username:hex(sha256)` credential
-/// we are willing to compare in constant time. The realistic shape uses a
-/// short username plus a 65-byte `:hex64` tail, so 256 covers every
-/// reasonable operator config while keeping the per-compare stack buffer
-/// small.
-const AUTH_COMPARE_PAD_LEN: usize = 256;
+/// Maximum byte length of a credential entry we are willing to compare in
+/// constant time. The salted form is the username plus a 111-byte tail and
+/// the legacy one the username plus 65 bytes. The envelope was 256 when
+/// only the legacy form existed, which admitted usernames up to 191 bytes;
+/// the main process now salts every legacy entry, so the envelope grows to
+/// 320 to keep admitting every username it admitted before (up to 209
+/// bytes salted), while the per-compare stack buffer stays small.
+const AUTH_COMPARE_PAD_LEN: usize = 320;
 
 /// Pad `input` into a fixed-length envelope so [`subtle::ConstantTimeEq`]
 /// runs its full byte-loop regardless of whether the candidate and the
@@ -174,8 +178,13 @@ fn pad_for_constant_time_compare(input: &[u8]) -> [u8; AUTH_COMPARE_PAD_LEN + 8]
     buf
 }
 
-/// Compare `candidate` against every entry in `authorized_hashes` using
-/// constant-time equality. Returns `true` if any entry matches.
+/// Compare the credential of `username` and `digest` against every entry in
+/// `authorized_hashes` using constant-time equality. Returns `true` if any
+/// entry matches.
+///
+/// For each entry the candidate is rendered in that entry's form: the legacy
+/// `username:hex(digest)`, or the salted entry of `username` under the
+/// entry's own salt. An entry that parses as neither form matches nothing.
 ///
 /// Both sides are padded to a fixed `AUTH_COMPARE_PAD_LEN` envelope plus
 /// a length suffix before [`subtle::ConstantTimeEq`] runs, so:
@@ -195,26 +204,37 @@ fn pad_for_constant_time_compare(input: &[u8]) -> [u8; AUTH_COMPARE_PAD_LEN + 8]
 /// ── Length-bound prelude ──
 ///
 /// `pad_for_constant_time_compare` silently truncates inputs longer than
-/// `AUTH_COMPARE_PAD_LEN`. Two credentials that share their first 256
-/// bytes — for example, the same long username with different password
+/// `AUTH_COMPARE_PAD_LEN`. Two credentials that share their first
+/// `AUTH_COMPARE_PAD_LEN` bytes — for example, the same long username with different password
 /// digests — would produce identical padded buffers (and identical length
 /// suffixes if the inputs share a length), letting a bogus password
-/// authenticate as the long-username slot. The pre-loop guard below
-/// rejects any input that would be truncated before the compare runs, so
-/// the constant-time loop only ever sees values we can encode without
-/// loss. Stored entries that exceed the bound are skipped by the same
-/// rule — operator config should never produce them, but we refuse to
-/// silently truncate one if it slips through.
-pub fn check_authorized_hashes(candidate: &str, authorized_hashes: &[String]) -> bool {
-    if candidate.len() > AUTH_COMPARE_PAD_LEN {
+/// authenticate as the long-username slot. The per-entry guard in the loop
+/// below skips any candidate or entry that would be truncated before the
+/// compare runs, so the constant-time compare only ever sees values we can
+/// encode without loss. Operator config should never produce such an
+/// entry, but we refuse to silently truncate one if it slips through.
+pub fn check_authorized_hashes(
+    username: &str,
+    digest: &PasswordDigest,
+    authorized_hashes: &[String],
+) -> bool {
+    // No candidate of a username this long fits the envelope, whatever the
+    // entry: refuse before rendering one per entry. The bound depends on the
+    // username length only, never on the password.
+    if username.len() + 1 + 64 > AUTH_COMPARE_PAD_LEN {
         return false;
     }
-    let candidate_padded = pad_for_constant_time_compare(candidate.as_bytes());
     let mut matched = subtle::Choice::from(0u8);
     for hash in authorized_hashes {
-        if hash.len() > AUTH_COMPARE_PAD_LEN {
+        let candidate = match parse_authorized_hash(hash) {
+            Some(AuthorizedHash::Legacy { .. }) => legacy_entry(username, digest),
+            Some(AuthorizedHash::Salted { salt, .. }) => salted_entry(username, &salt, digest),
+            None => continue,
+        };
+        if candidate.len() > AUTH_COMPARE_PAD_LEN || hash.len() > AUTH_COMPARE_PAD_LEN {
             continue;
         }
+        let candidate_padded = pad_for_constant_time_compare(candidate.as_bytes());
         let entry_padded = pad_for_constant_time_compare(hash.as_bytes());
         // Both buffers are exactly `AUTH_COMPARE_PAD_LEN + 8` bytes, so
         // subtle's slice `ct_eq` runs the full byte-loop instead of
@@ -234,14 +254,16 @@ pub fn check_basic(kawa: &GenericHttpStream, authorized_hashes: &[String]) -> bo
     let Some(header_value) = extract_authorization_header(kawa) else {
         return false;
     };
-    let Some(canonical) = canonicalize_basic_credentials(&header_value) else {
+    let Some((username, digest)) = decode_basic_credentials(&header_value) else {
         return false;
     };
-    check_authorized_hashes(&canonical, authorized_hashes)
+    check_authorized_hashes(&username, &digest, authorized_hashes)
 }
 
 #[cfg(test)]
 mod tests {
+    use sozu_command_lib::basic_auth::{SALT_LEN, salted_entry};
+
     use super::*;
 
     /// SHA-256 of the literal byte string `"secret"`, lowercase hex.
@@ -250,44 +272,59 @@ mod tests {
     const SECRET_SHA256_HEX: &str =
         "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
 
+    const SALT: [u8; SALT_LEN] = *b"0123456789abcdef";
+
+    /// Fixed byte length of the salted tail, `:$hmac-sha256$<32 hex>$<64 hex>`.
+    const SALTED_TAIL_LEN: usize = 1 + 13 + 32 + 1 + 64;
+
+    fn digest(password: &str) -> PasswordDigest {
+        password_digest(password.as_bytes())
+    }
+
+    fn salted(username: &str, password: &str) -> String {
+        salted_entry(username, &SALT, &digest(password))
+    }
+
     #[test]
-    fn canonicalize_round_trips_admin_secret() {
+    fn decode_round_trips_admin_secret() {
         // base64("admin:secret") = "YWRtaW46c2VjcmV0"
-        let canonical = canonicalize_basic_credentials(b"Basic YWRtaW46c2VjcmV0")
-            .expect("well-formed credential should canonicalize");
-        assert_eq!(canonical, format!("admin:{SECRET_SHA256_HEX}"));
+        let (username, digest) = decode_basic_credentials(b"Basic YWRtaW46c2VjcmV0")
+            .expect("well-formed credential should decode");
+        assert_eq!(username, "admin");
+        assert_eq!(hex::encode(digest), SECRET_SHA256_HEX);
     }
 
     #[test]
-    fn canonicalize_is_case_insensitive_on_scheme() {
-        let canonical = canonicalize_basic_credentials(b"basic YWRtaW46c2VjcmV0")
-            .expect("lowercase scheme should still canonicalize");
-        assert_eq!(canonical, format!("admin:{SECRET_SHA256_HEX}"));
+    fn decode_is_case_insensitive_on_scheme() {
+        let (username, digest) = decode_basic_credentials(b"basic YWRtaW46c2VjcmV0")
+            .expect("lowercase scheme should still decode");
+        assert_eq!(username, "admin");
+        assert_eq!(hex::encode(digest), SECRET_SHA256_HEX);
     }
 
     #[test]
-    fn canonicalize_rejects_non_basic_scheme() {
-        assert!(canonicalize_basic_credentials(b"Bearer token").is_none());
+    fn decode_rejects_non_basic_scheme() {
+        assert!(decode_basic_credentials(b"Bearer token").is_none());
     }
 
     #[test]
-    fn canonicalize_rejects_garbage_base64() {
-        assert!(canonicalize_basic_credentials(b"Basic !!not-base64!!").is_none());
+    fn decode_rejects_garbage_base64() {
+        assert!(decode_basic_credentials(b"Basic !!not-base64!!").is_none());
     }
 
     #[test]
-    fn canonicalize_rejects_missing_colon() {
+    fn decode_rejects_missing_colon() {
         // base64("admin") = "YWRtaW4="
-        assert!(canonicalize_basic_credentials(b"Basic YWRtaW4=").is_none());
+        assert!(decode_basic_credentials(b"Basic YWRtaW4=").is_none());
     }
 
     #[test]
-    fn canonicalize_rejects_oversized_payload() {
+    fn decode_rejects_oversized_payload() {
         // 5 KB+ base64 payload — well above the active cap.
         let payload = "a".repeat(max_decoded_credential_bytes() * 2);
         let token = STANDARD.encode(format!("{payload}:pwd"));
         let header = format!("Basic {token}");
-        assert!(canonicalize_basic_credentials(header.as_bytes()).is_none());
+        assert!(decode_basic_credentials(header.as_bytes()).is_none());
     }
 
     /// The post-decode length check used to let `STANDARD.decode` allocate
@@ -301,13 +338,13 @@ mod tests {
     /// and assert `None`. Combined with the source code's pre-decode
     /// guard, that's enough to pin the contract.
     #[test]
-    fn canonicalize_rejects_oversized_encoded_payload_before_decode() {
+    fn decode_rejects_oversized_encoded_payload_before_decode() {
         // 16× the maximum encoded budget. Without the pre-decode cap,
         // base64::STANDARD::decode would allocate ~12× max_decoded bytes
         // before the post-decode rejection ran.
         let oversize = "A".repeat(max_decoded_credential_bytes() * 16);
         let header = format!("Basic {oversize}");
-        assert!(canonicalize_basic_credentials(header.as_bytes()).is_none());
+        assert!(decode_basic_credentials(header.as_bytes()).is_none());
     }
 
     /// Calling `set_max_decoded_credential_bytes(0)` is a no-op so an
@@ -322,43 +359,91 @@ mod tests {
 
     #[test]
     fn check_authorized_hashes_full_pass_match() {
-        let valid = format!("admin:{SECRET_SHA256_HEX}");
         let other = "user:0000000000000000000000000000000000000000000000000000000000000000";
-        let list = [other.to_owned(), valid.clone()];
-        assert!(check_authorized_hashes(&valid, &list));
+        let list = [other.to_owned(), format!("admin:{SECRET_SHA256_HEX}")];
+        assert!(check_authorized_hashes("admin", &digest("secret"), &list));
     }
 
     #[test]
     fn check_authorized_hashes_rejects_wrong_password() {
-        let wrong = "admin:0000000000000000000000000000000000000000000000000000000000000000";
         let list = [format!("admin:{SECRET_SHA256_HEX}")];
-        assert!(!check_authorized_hashes(wrong, &list));
+        assert!(!check_authorized_hashes("admin", &digest("wrong"), &list));
+    }
+
+    /// The salted entry the main process stores authenticates the password
+    /// it was derived from, and only that password and that username.
+    #[test]
+    fn check_authorized_hashes_accepts_a_salted_entry() {
+        let list = [salted("admin", "secret")];
+        assert!(check_authorized_hashes("admin", &digest("secret"), &list));
+        assert!(!check_authorized_hashes("admin", &digest("wrong"), &list));
+        assert!(!check_authorized_hashes("other", &digest("secret"), &list));
+    }
+
+    /// A salted entry is not the legacy digest under another name: the
+    /// unsalted `sha256(password)` must not be accepted in its place, which
+    /// it would be if the worker compared digests rather than entries.
+    #[test]
+    fn check_authorized_hashes_salt_changes_the_stored_value() {
+        let entry = salted("admin", "secret");
+        assert!(!entry.contains(SECRET_SHA256_HEX));
+        let other_salt = salted_entry("admin", b"fedcba9876543210", &digest("secret"));
+        assert_ne!(
+            entry, other_salt,
+            "identical passwords no longer share a hash"
+        );
+        // Both still authenticate the same password.
+        assert!(check_authorized_hashes(
+            "admin",
+            &digest("secret"),
+            &[entry, other_salt]
+        ));
+    }
+
+    #[test]
+    fn check_authorized_hashes_mixed_list() {
+        let list = [
+            format!("legacy:{SECRET_SHA256_HEX}"),
+            salted("modern", "secret"),
+        ];
+        assert!(check_authorized_hashes("legacy", &digest("secret"), &list));
+        assert!(check_authorized_hashes("modern", &digest("secret"), &list));
+        assert!(!check_authorized_hashes("modern", &digest("nope"), &list));
+    }
+
+    /// A malformed entry matches nothing, not even a credential whose
+    /// rendering happens to equal its text.
+    #[test]
+    fn check_authorized_hashes_skips_unparseable_entries() {
+        let list = ["admin".to_owned(), "admin:$hmac-sha256$zz$zz".to_owned()];
+        assert!(!check_authorized_hashes("admin", &digest("secret"), &list));
     }
 
     /// `pad_for_constant_time_compare` truncates inputs to
-    /// `AUTH_COMPARE_PAD_LEN = 256` bytes. Two canonical credentials whose
-    /// first 256 bytes match — e.g. the same long username with different
-    /// password digests at offsets > 256 — would otherwise produce
-    /// identical padded buffers and authenticate as each other. The fix
-    /// rejects any candidate whose canonical length exceeds the envelope
-    /// before the compare loop runs.
+    /// `AUTH_COMPARE_PAD_LEN` bytes. Two credentials whose first bytes match — e.g. the same long username with different password
+    /// digests past the envelope — would otherwise produce identical padded
+    /// buffers and authenticate as each other. Any candidate or entry longer
+    /// than the envelope is skipped before the compare runs.
     #[test]
     fn check_authorized_hashes_rejects_overlong_candidate() {
-        // Username large enough that the `:hex64` suffix sits past byte 256.
-        // 250 bytes of `a` + ":" + 64 hex = 315 bytes total.
-        let long_user = "a".repeat(250);
+        // Username large enough that the `:hex64` suffix sits past the
+        // envelope: 300 bytes of `a` + ":" + 64 hex = 365 bytes total.
+        let long_user = "a".repeat(300);
         let stored = format!("{long_user}:{SECRET_SHA256_HEX}");
-        let attacker =
-            format!("{long_user}:0000000000000000000000000000000000000000000000000000000000000000");
         assert!(stored.len() > AUTH_COMPARE_PAD_LEN);
-        assert!(attacker.len() > AUTH_COMPARE_PAD_LEN);
-        assert_eq!(stored.len(), attacker.len()); // same length suffix
         let list = [stored];
-        // Without the length guard the attacker credential would compare
-        // equal to `stored` because the differing digest is past byte 256
-        // and `pad_for_constant_time_compare` would truncate both inputs
-        // to the same prefix. The guard rejects both — no auth bypass.
-        assert!(!check_authorized_hashes(&attacker, &list));
+        // The right password does not authenticate either: the entry can
+        // never be compared without truncation.
+        assert!(!check_authorized_hashes(
+            &long_user,
+            &digest("wrong"),
+            &list
+        ));
+        assert!(!check_authorized_hashes(
+            &long_user,
+            &digest("secret"),
+            &list
+        ));
     }
 
     /// Stored entries that are themselves overlong are skipped rather than
@@ -367,17 +452,30 @@ mod tests {
     /// over admitting a collision.
     #[test]
     fn check_authorized_hashes_skips_overlong_stored_entry() {
-        let valid = format!("admin:{SECRET_SHA256_HEX}");
-        let overlong = format!("{}:{SECRET_SHA256_HEX}", "a".repeat(250));
+        let overlong = salted(&"a".repeat(250), "secret");
         assert!(overlong.len() > AUTH_COMPARE_PAD_LEN);
         // The valid entry still matches; the overlong stored entry is skipped.
-        let list = [overlong, valid.clone()];
-        assert!(check_authorized_hashes(&valid, &list));
+        let list = [overlong, salted("admin", "secret")];
+        assert!(check_authorized_hashes("admin", &digest("secret"), &list));
+    }
+
+    /// The longest username a legacy entry admitted before salting existed
+    /// (256 - 65 = 191 bytes) still authenticates once the main has salted
+    /// its entry: salting must not lock out a configuration that worked.
+    #[test]
+    fn check_authorized_hashes_admits_the_longest_legacy_username_salted() {
+        let username = "u".repeat(256 - 65);
+        assert_eq!(
+            username.len() + SALTED_TAIL_LEN,
+            salted(&username, "secret").len()
+        );
+        let list = [salted(&username, "secret")];
+        assert!(check_authorized_hashes(&username, &digest("secret"), &list));
+        assert!(!check_authorized_hashes(&username, &digest("wrong"), &list));
     }
 
     #[test]
     fn check_authorized_hashes_rejects_when_list_empty() {
-        let candidate = format!("admin:{SECRET_SHA256_HEX}");
-        assert!(!check_authorized_hashes(&candidate, &[]));
+        assert!(!check_authorized_hashes("admin", &digest("secret"), &[]));
     }
 }

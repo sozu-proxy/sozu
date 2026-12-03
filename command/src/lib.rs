@@ -47,6 +47,8 @@ pub(crate) use for_each_h2_knob_floor;
 #[macro_use]
 /// custom made logging macros
 pub mod logging;
+/// HTTP Basic-auth credential entries: parsing, salting and verification inputs
+pub mod basic_auth;
 /// Custom buffer used for parsing within the Sōzu codebase.
 pub mod buffer;
 /// TLS certificates
