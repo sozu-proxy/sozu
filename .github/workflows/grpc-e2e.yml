@@ -17,9 +17,12 @@ concurrency:
 jobs:
   grpc-e2e:
     name: HTTPS H2 and TCP
-    runs-on: sozu-general
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
