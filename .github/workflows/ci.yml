@@ -390,8 +390,30 @@ jobs:
       # the dedicated `fuzz` job below. Skipping it keeps the e2e
       # step from rebuilding the fuzz/ crate under aws-lc-rs / fips
       # caches (cache key mismatch caused 30+ minute compile loops).
+      #
+      # The suite waits far more than it computes: its tests sleep, hold
+      # connections open until a timeout and repeat whole exchanges, so the
+      # libtest default of one thread per CPU leaves the runner idle. On the
+      # four vCPUs of `ubuntu-latest` this step took 1926 to 1987 s (run
+      # 47338301193, all nine cells), against about 1036 s on the
+      # self-hosted runners it left in #1948, which had more CPUs. Measured
+      # locally on four pinned CPUs (`taskset -c 0-3`),
+      # `tests::h2_correctness_tests::` (46 tests, 404 s in CI) took 410 s
+      # at 4 threads, 261 s at 8, 181 s at 16 and 149 s at 32, with the four
+      # CPUs 23 %, 36 %, 44 % and 55 % busy. The whole suite at 16 threads
+      # took 560 s with them 45 % busy, a peak RSS of 708 MiB and 1122 open
+      # descriptors. 16 keeps a margin under the timing budgets some tests
+      # assert; 32 was faster (342 s) but left the CPUs 67 % busy.
+      #
+      # `test_issue_810_timeout` is the exception: it times one soft stop
+      # against a 300 ms budget, a hundred times in a row, without taking
+      # the run-queue delay out (`e2e/src/sched.rs`), and at 16 threads on
+      # four CPUs one stop took 355 ms. It runs alone afterwards, at the
+      # default thread count it has always passed at.
       - name: Test sozu-e2e
-        run: "cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests::"
+        run: |
+          cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests:: --skip tests::tests::test_issue_810_timeout --test-threads=16
+          cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --exact tests::tests::test_issue_810_timeout
 
 
   # ┌──────────────────────────────────────────────────────────────┐
