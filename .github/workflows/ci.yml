@@ -14,7 +14,7 @@ env:
   # `[profile.release] debug = true` stays exactly as it is for local
   # profiling and flamegraph work, and `release.yml` publishes its artefacts
   # unchanged. The dev/test profile is built by all nine `pipeline` cells and
-  # by `udp-simulation`; the release profile by the four `bench: true` cells,
+  # by `udp-simulation`; the release profile by the four `criterion` cells,
   # the four `build-sozu` cells, `build-lagging_server`, `build-bench-logger`
   # and the two `cargo install` steps. `cargo fuzz run` is unaffected either
   # way -- see the note on `line-tables-only` below.
@@ -48,7 +48,7 @@ concurrency:
 jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B — per-cell pipeline                                   │
-  # │   build → fmt(msrv) → doc(msrv) → lint(1.95.0) → test → bench │
+  # │   build → fmt(msrv) → doc(msrv) → lint(1.95.0) → test         │
   # └──────────────────────────────────────────────────────────────┘
   pipeline:
     name: ${{ matrix.cell }}
@@ -66,7 +66,6 @@ jobs:
           - cell: msrv-full
             toolchain: '1.95.0'
             flags: '--features opentelemetry,splice,simd'
-            bench: false
             experimental: false
             runner: ubuntu-latest
           # `msrv-bare` baseline: only the workspace defaults
@@ -77,7 +76,6 @@ jobs:
           - cell: msrv-bare
             toolchain: '1.95.0'
             flags: ''
-            bench: false
             experimental: false
             runner: ubuntu-latest
           # The four crypto-provider cells now exercise the full
@@ -90,25 +88,21 @@ jobs:
           - cell: crypto-ring
             toolchain: '1.95.0'
             flags: '--no-default-features --features crypto-ring,opentelemetry,splice,simd'
-            bench: true
             experimental: false
             runner: ubuntu-latest
           - cell: crypto-aws-lc-rs
             toolchain: '1.95.0'
             flags: '--no-default-features --features crypto-aws-lc-rs,opentelemetry,splice,simd'
-            bench: true
             experimental: false
             runner: ubuntu-latest
           - cell: crypto-openssl
             toolchain: '1.95.0'
             flags: '--no-default-features --features crypto-openssl,opentelemetry,splice,simd'
-            bench: true
             experimental: false
             runner: ubuntu-latest
           - cell: fips
             toolchain: '1.95.0'
             flags: '--no-default-features --features fips,opentelemetry,splice,simd'
-            bench: true
             experimental: false
             runner: ubuntu-latest
           # Toolchain-drift cells: same politics as msrv (default
@@ -118,13 +112,11 @@ jobs:
           - cell: stable
             toolchain: stable
             flags: ''
-            bench: false
             experimental: false
             runner: ubuntu-latest
           - cell: beta
             toolchain: beta
             flags: ''
-            bench: false
             experimental: false
             runner: ubuntu-latest
           # Nightly stays "experimental" — keep building/testing it
@@ -132,7 +124,6 @@ jobs:
           - cell: nightly
             toolchain: nightly
             flags: ''
-            bench: false
             experimental: true
             runner: ubuntu-latest
     steps:
@@ -402,19 +393,65 @@ jobs:
       - name: Test sozu-e2e
         run: "cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests::"
 
-      # Criterion benches walk every `[[bench]]` in `lib/benches/`:
-      # `crypto_provider`, `h2_scheduling`, `header_formatting`. The
-      # full set runs per provider so handshake / pseudo-header /
-      # cert-load regressions show up in any direction.
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group B'' — Criterion benches, one job per crypto provider    │
+  # └──────────────────────────────────────────────────────────────┘
+  # Criterion benches walk every `[[bench]]` in `lib/benches/`:
+  # `crypto_provider`, `h2_scheduling`, `h2_stream_table`,
+  # `header_formatting` and `local_drain`. The full set runs per provider so
+  # handshake / pseudo-header / cert-load regressions show up in any
+  # direction.
+  #
+  # They used to be the last step of the four crypto-provider `pipeline`
+  # cells, after `Test sozu-e2e`, so the two shared one 60-minute budget.
+  # On the self-hosted bench nodes that already left little room: on
+  # f2b71bfcc (run 46390426176, `crypto-ring`) the e2e step took 1036 s and
+  # the bench step 1865 s. When #1948 moved those cells to `ubuntu-latest`,
+  # the e2e step went to 1983 s while the benches kept their pace (the first
+  # 44 benchmarks took 7 min 53 s against 7 min 26 s), and all four cells
+  # were cancelled at the limit inside `Bench (Criterion)` on every run
+  # (run 47209451246). The benches never depended on the tests, so they run
+  # here, in parallel with `pipeline`, from t=0: about 7 min of release
+  # build plus 139 benchmarks in about 26 min.
+  criterion:
+    name: Criterion (${{ matrix.provider }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        provider:
+          - crypto-ring
+          - crypto-aws-lc-rs
+          - crypto-openssl
+          - fips
+    steps:
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      # Swatinem/rust-cache keys on the job id but not on the matrix, so the
+      # provider is part of the prefix to give each cell its own entry.
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          prefix-key: ci-${{ matrix.provider }}
+
       - name: Bench (Criterion)
-        if: matrix.bench
-        run: cargo bench -p sozu-lib ${{ matrix.flags }}
+        run: cargo bench -p sozu-lib --locked --no-default-features --features ${{ matrix.provider }},opentelemetry,splice,simd
 
       - name: Upload Criterion report
-        if: always() && matrix.bench
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: criterion-${{ matrix.cell }}
+          name: criterion-${{ matrix.provider }}
           path: target/criterion
           retention-days: 14
 
