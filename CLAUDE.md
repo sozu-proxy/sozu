@@ -37,11 +37,11 @@ No CI clippy/fmt job runs automatically — run both locally before pushing. CI 
 
 | Flag | Crate | Effect |
 |---|---|---|
-| `default = ["jemallocator", "crypto-ring"]` | `bin` | jemalloc as global allocator (filtered out on FreeBSD/NetBSD where libc malloc is jemalloc; bundled on Linux/macOS/OpenBSD/DragonFly/Windows) + ring crypto provider |
-| `crypto-ring` (default) | bin, lib | rustls + ring crypto provider |
-| `crypto-aws-lc-rs` | bin, lib | rustls + aws-lc-rs crypto provider |
+| `default = ["jemallocator", "crypto-aws-lc-rs"]` | `bin` | jemalloc as global allocator (filtered out on FreeBSD/NetBSD where libc malloc is jemalloc; bundled on Linux/macOS/OpenBSD/DragonFly/Windows) + aws-lc-rs crypto provider. A ring build is `--no-default-features --features jemallocator,crypto-ring` |
+| `crypto-ring` | bin, lib, e2e | rustls + ring crypto provider |
+| `crypto-aws-lc-rs` (default) | bin, lib, e2e | rustls + aws-lc-rs crypto provider (offers the post-quantum hybrid X25519MLKEM768). `lib` and `e2e` default to it too, so workspace-wide builds and tests link one provider |
 | `crypto-openssl` | bin, lib | rustls + openssl crypto provider (`rustls-openssl`) |
-| `fips` | bin, lib | implies `crypto-aws-lc-rs` + activates `rustls/fips`. Precedence chain `fips > ring > aws-lc-rs > openssl` when several are enabled together |
+| `fips` | bin, lib | implies `crypto-aws-lc-rs` + activates `rustls/fips`. Precedence chain `fips > ring > aws-lc-rs > openssl` when several are enabled together, so `--features crypto-ring` on top of the default still selects ring |
 | `e2e-hooks` | `lib` | Exposes test-injection APIs. **Never enable in production builds.** |
 | `logs-debug`, `logs-trace` | all | Compile in `DEBUG`/`TRACE` levels (release strips them otherwise) |
 | `tolerant-http1-parser` | lib, bin | Relaxes H1 parsing via `kawa/tolerant-parsing` |
@@ -161,4 +161,4 @@ cargo build -p sozu --release --locked
 target/release/sozu start -c /path/to/config.toml
 ```
 
-Container: `docker build -t sozu:local .` (builder is the digest-pinned official `rust:1.95.0-alpine3.23` image — bump it with `rust-toolchain`; it installs `build-base`, `cmake`, `pkgconf`, `protobuf`, `protobuf-dev`, plus static OpenSSL for `CRYPTO_PROVIDER=crypto-openssl` or Go and Perl for `fips`, and uses `cargo build --release --frozen`; runtime is `alpine:${ALPINE_VERSION}`, default `3.24`, never edge). Release images push as `clevercloud/sozu:${GITHUB_SHA}`. OS packaging in `os-build/` (systemd, RPM, Arch). Upgrade + release guidance: `RELEASE.md` + `doc/upgrade_e2e_tests.md`.
+Container: `docker build -t sozu:local .` (builder is the digest-pinned official `rust:1.95.0-alpine3.23` image — bump it with `rust-toolchain`; it installs `build-base`, `cmake`, `pkgconf`, `protobuf`, `protobuf-dev`, plus static OpenSSL for `CRYPTO_PROVIDER=crypto-openssl` or Go and Perl for `fips`, builds `CRYPTO_PROVIDER=crypto-aws-lc-rs` by default (`--build-arg CRYPTO_PROVIDER=crypto-ring` for ring), and uses `cargo build --release --frozen`; runtime is `alpine:${ALPINE_VERSION}`, default `3.24`, never edge). Release images push as `clevercloud/sozu:${GITHUB_SHA}`. OS packaging in `os-build/` (systemd, RPM, Arch). Upgrade + release guidance: `RELEASE.md` + `doc/upgrade_e2e_tests.md`.

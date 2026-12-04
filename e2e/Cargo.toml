@@ -69,8 +69,11 @@ tonic-prost-build = { workspace = true, optional = true }
 splice = ["sozu-lib/splice"]
 # Crypto-provider forwarding so `cargo test -p sozu-e2e --features
 # crypto-aws-lc-rs` etc. exercises the matrix end-to-end. The default
-# is `crypto-ring`, matching the `sozu` binary default; CI's matrix
-# job overrides via `--no-default-features --features <provider>`.
+# is `crypto-aws-lc-rs`, matching the `sozu` binary and `sozu-lib`
+# defaults; CI's matrix job overrides via `--no-default-features
+# --features <provider>`. Adding `--features crypto-ring` WITHOUT
+# `--no-default-features` links both rustls providers, which is the
+# panic described next.
 #
 # Each provider feature also forwards the matching `hyper-rustls`
 # feature so the test client and the proxy use the SAME rustls
@@ -84,7 +87,7 @@ splice = ["sozu-lib/splice"]
 # hyper-rustls feature is needed: `rustls-openssl` is a separate
 # crate that registers the provider explicitly, so the
 # `from_crate_features` path is not exercised.
-default = ["crypto-ring"]
+default = ["crypto-aws-lc-rs"]
 grpc-e2e = ["dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build"]
 crypto-ring = ["sozu-lib/crypto-ring", "hyper-rustls/ring"]
 crypto-aws-lc-rs = ["sozu-lib/crypto-aws-lc-rs", "hyper-rustls/aws-lc-rs"]

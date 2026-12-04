@@ -6,7 +6,7 @@
 
 - **Hot configurable:** Sōzu can receive configuration changes at runtime, through secure unix sockets, without having to reload.
 - **Upgrades without restarting:** Sōzu is always-up, meaning it upgrades itself *while still processing requests*.
-- **Handles SSL:** Sōzu works as a TLS endpoint, so your backend servers can focus on what they do best. Multiple cryptographic backends are supported at compile time: [ring](https://github.com/briansmith/ring) (default), [AWS-LC](https://github.com/aws/aws-lc-rs) (with post-quantum and FIPS 140-3 options), and [OpenSSL](https://www.openssl.org/).
+- **Handles SSL:** Sōzu works as a TLS endpoint, so your backend servers can focus on what they do best. Multiple cryptographic backends are supported at compile time: [AWS-LC](https://github.com/aws/aws-lc-rs) (default, with the post-quantum hybrid key exchange X25519MLKEM768 and a FIPS 140-3 option), [ring](https://github.com/briansmith/ring), and [OpenSSL](https://www.openssl.org/).
 - **Protects your network:** Sōzu protect backends by shielding them behind the reverse proxy, limiting direct network access. Sōzu uses Rust, a language primed for memory safety. And even if a worker is exploited, Sōzu workers are sandboxed.
 - **Optimize performance:** Sōzu makes the most of Rust's capacity to avoid useless copying and memory usage.
    Two key dependencies have been optimized in this way:
@@ -22,8 +22,8 @@ To get started check out our [documentation](./doc/README.md) !
 
   - **target** (3 published, 4 supported from source): `x86_64-unknown-linux-{gnu,musl}` and `aarch64-unknown-linux-gnu`. `aarch64-unknown-linux-musl` builds from source but is **not** in the prebuilt matrix — `jemalloc-sys 0.5.4`'s cross-compile probe cannot link its atomics tests against the `musl-tools` wrapper on the arm64 runner; build from source against a real `aarch64-linux-musl-gcc` toolchain (Alpine, musl-cross-make, etc.) if you need that combination.
   - **crypto provider feature** (2-4 per target):
-    - `crypto-ring` (default — ring backend, all 3 published targets)
-    - `crypto-aws-lc-rs` (post-quantum capable, AWS-LC backend, all 3 published targets)
+    - `crypto-aws-lc-rs` (default — post-quantum capable, AWS-LC backend, all 3 published targets)
+    - `crypto-ring` (ring backend, all 3 published targets)
     - `crypto-openssl` (system OpenSSL backend, gnu targets only)
     - `fips` (aws-lc-rs in FIPS-validated mode, no SLA per project policy, gnu targets only)
 
@@ -32,9 +32,9 @@ To get started check out our [documentation](./doc/README.md) !
   ```sh
   # Pick the (target, provider) combination you need. The default for
   # operators who don't have a specific compliance constraint is
-  # crypto-ring on linux-gnu.
+  # crypto-aws-lc-rs on linux-gnu.
   TARGET=x86_64-unknown-linux-gnu
-  PROVIDER=crypto-ring
+  PROVIDER=crypto-aws-lc-rs
 
   curl -LO https://github.com/sozu-proxy/sozu/releases/download/<VERSION>/sozu-<VERSION>-${TARGET}-${PROVIDER}.tar.gz
   curl -LO https://github.com/sozu-proxy/sozu/releases/download/<VERSION>/SHA256SUMS
@@ -63,7 +63,17 @@ To get started check out our [documentation](./doc/README.md) !
 
   **Note on Docker images vs. signed tarballs.** `clevercloud/sozu:<VERSION>` is built from source by the same release workflow (`.github/workflows/release.yml`) but inside a builder stage based on the official `rust:1.95.0-alpine3.23` image, pinned by digest: the same Rust release as the `dtolnay/rust-toolchain@1.95.0` pin used for the Linux tarballs, but a different build environment. The image binary is statically linked against musl libc and is **not** byte-equivalent to either the `gnu` or `musl` tarballs verified by the cosign-signed `SHA256SUMS`. SLSA build provenance currently covers the tarballs only. If you need the cosign-attested binary, extract `sozu-<VERSION>-x86_64-unknown-linux-musl.tar.gz` and run `sozu` directly. A from-tarball Docker image is tracked as a follow-up.
 
-- **From source.** See [`doc/getting_started.md`](./doc/getting_started.md) for compilation prerequisites (`protoc`, Rust toolchain pinned via `rust-toolchain`).
+- **From source.** See [`doc/getting_started.md`](./doc/getting_started.md) for compilation prerequisites (`protoc`, a C compiler, Rust toolchain pinned via `rust-toolchain`).
+
+**Crypto provider.** Every build of this tree defaults to `crypto-aws-lc-rs` (AWS-LC, with the post-quantum hybrid key exchange `X25519MLKEM768`), and each has a ring opt-out:
+
+| Build | Default | ring instead |
+|---|---|---|
+| Source (`cargo build -p sozu`, `cargo install sozu`) | `crypto-aws-lc-rs` | `--no-default-features --features jemallocator,crypto-ring` |
+| Prebuilt tarballs | the `-crypto-aws-lc-rs` tarball is the recommended one; all four providers are published | download the `-crypto-ring` tarball |
+| Docker image (`Dockerfile`, `clevercloud/sozu`) | `CRYPTO_PROVIDER=crypto-aws-lc-rs` | `docker build --build-arg CRYPTO_PROVIDER=crypto-ring .` |
+| RPM (`os-build/linux-rpm/sozu.spec`) | `%bcond crypto_aws_lc_rs 1` | `rpmbuild --without crypto_aws_lc_rs --with crypto_ring` |
+| Arch (`os-build/archlinux/PKGBUILD`) | `_crypto_provider='crypto-aws-lc-rs'` | set `_crypto_provider='crypto-ring'` |
 
 ## Quickstart
 

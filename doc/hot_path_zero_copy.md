@@ -95,7 +95,9 @@ timing-dependent families do not move with it.
 "Heap operations" counts malloc + calloc + realloc + memalign. The TLS rows
 include 15 `getrandom(2)` per handshake on both sides (0.75 per request when 20
 requests share the connection): that is the `crypto-ring` provider, the one
-the default build uses; `crypto-aws-lc-rs` issues none (§3.13). The TCP row moved only through code it
+the default build used when this was measured; `crypto-aws-lc-rs`, the default
+from the release after 2.3.7 (CHANGELOG: default crypto provider), issues none
+(§3.13). The TCP row moved only through code it
 shares with the HTTP path — the accept path of §3.10 and the access-log
 renderer of §3.1 among it; its allocations were not attributed further.
 [#1657](https://github.com/sozu-proxy/sozu/pull/1657) later took the TCP relay
@@ -516,13 +518,14 @@ randomness through the provider: `crypto-ring` maps every draw to a raw
 `getrandom` call, while `crypto-aws-lc-rs` keeps a thread-local CTR-DRBG
 reseeded every 4 096 draws. Measured on `a0785505`, one H2 request per TLS
 connection: aws-lc-rs **0 `getrandom`, 25.9 system calls per connection**; ring
-15 and 40.9. `crypto-ring` is the default provider (`bin/Cargo.toml`,
-`lib/Cargo.toml`, the Dockerfile, the RPM and Arch packages; the release
-workflow builds `crypto-ring` artefacts beside `crypto-aws-lc-rs` ones), so
-default builds pay the 15 calls per TLS handshake; a
-build with `crypto-aws-lc-rs` avoids them. Changing the default provider is a
-decision outside this work and was not taken. The campaign's own measurements
-keep `crypto-ring` so that they compare with each other.
+15 and 40.9. `crypto-ring` was the default provider when this was measured;
+from the release after 2.3.7 (CHANGELOG: default crypto provider) the Cargo
+manifests, the Dockerfile and the RPM and Arch packages default to `crypto-aws-lc-rs`, chosen for its post-quantum key
+exchange rather than for these calls, so a default build no longer pays them.
+A `crypto-ring` build still pays the 15 calls per TLS handshake, and the
+release workflow keeps building `crypto-ring` artefacts beside
+`crypto-aws-lc-rs` ones. The campaign's own measurements keep `crypto-ring` so
+that they compare with each other.
 
 ### 3.14 Measured and left as they are
 
