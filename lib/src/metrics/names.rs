@@ -385,9 +385,11 @@ pub mod http {
     pub const BACKEND_CONTENT_LENGTH_INVALID: &str = "http.backend.content_length_invalid";
     /// H1 backend `101 Switching Protocols` responses refused because the
     /// request Sōzu forwarded did not ask for an upgrade: not HTTP/1.1, no
-    /// `Upgrade` field, or no `upgrade` option in `Connection` (RFC 9110
-    /// §7.8). A request from an H2 client never asks, so any 101 answering
-    /// one counts. Honouring one would pipe the client's later requests to
+    /// `Upgrade` field offering a protocol other than h2c, or no `upgrade`
+    /// option in `Connection` (RFC 9110 §7.8), or because the 101's own
+    /// `Upgrade` lists h2c, which can only answer an h2c offer Sōzu never
+    /// forwards. A request from an H2 client never asks, so any 101
+    /// answering one counts. Honouring one would pipe the client's later requests to
     /// that backend unrouted. Refused when its head is parsed
     /// (`HttpContext::on_response_headers`,
     /// `lib/src/protocol/kawa_h1/editor.rs`): answered 502, also counted in

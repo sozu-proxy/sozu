@@ -1737,8 +1737,10 @@ and backend handles out of `Mux.timeouts` and hands them to `Pipe`, which is why
 `TimeoutContainer::retune` — `Pipe` re-arms from it.
 
 Only a 101 answering a request that asked to switch reaches the upgrade. An
-HTTP/1.1 request asks when it carries `Upgrade` and its `Connection` lists
-`upgrade` (RFC 9110 §7.8). `HttpContext::on_response_headers`
+HTTP/1.1 request asks when its `Upgrade` offers a protocol other than h2c and
+its `Connection` lists `upgrade` (RFC 9110 §7.8); a client's h2c upgrade is
+stripped before forwarding, and a 101 whose own `Upgrade` lists h2c never
+answers a request that asked. `HttpContext::on_response_headers`
 (`lib/src/protocol/kawa_h1/editor.rs`) fails the parse of any other 101, which
 `ConnectionH1::readable` and `shared::end_stream_decision` answer 502, closing
 that backend connection. The decision is made there because the 101 arm of
@@ -1750,7 +1752,8 @@ not finished parsing, which is also what keeps the early 1xx wake of
 stream closing and closes the connection rather than tunnel an unasked 101.
 Without the check, a backend answering 101 to a plain request captured every
 later request of the client connection, whatever its cluster.
-`lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests.
+`lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests,
+§2.5 the h2c strip.
 
 The upgrade also consumes the `Mux` without ever running `Mux::close`, so it owes
 the backend accounting `Mux::close` would have settled. The connection it hands

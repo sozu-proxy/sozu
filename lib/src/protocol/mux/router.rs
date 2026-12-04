@@ -5717,4 +5717,38 @@ mod upgrade_request_tests {
             "an unrelated edit keeps the upgrade"
         );
     }
+
+    /// `HttpContext::on_request_headers` strips the client's h2c upgrade,
+    /// but an operator edit runs after it and may put `Upgrade: h2c` back
+    /// (an empty value deletes the client's `Upgrade` lines first). The
+    /// re-read must still answer that the forwarded request asks for
+    /// nothing, so a backend 101 to it is refused rather than tunnelled
+    /// (h2c smuggling, RFC 9113 §3.1).
+    ///
+    /// TO SEE THIS RED: let `requests_upgrade`
+    /// (`lib/src/protocol/kawa_h1/editor.rs`) accept any non-empty
+    /// `Upgrade` again.
+    #[test]
+    fn an_operator_edit_that_adds_an_h2c_upgrade_does_not_ask_for_one() {
+        for request in [PLAIN_REQUEST, UPGRADE_REQUEST] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, mut context) = parsed(&mut pool, request);
+            apply_request_rewrites_and_headers(
+                &mut kawa,
+                &mut context,
+                None,
+                None,
+                &[
+                    edit("Upgrade", ""),
+                    edit("Upgrade", "h2c"),
+                    edit("Connection", "upgrade"),
+                ],
+            );
+            assert!(
+                !context.upgrade_requested,
+                "an Upgrade the operator set to h2c asks for nothing, from {:?}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
 }

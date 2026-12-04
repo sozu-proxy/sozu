@@ -39,8 +39,8 @@ use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
-        ActivateListener, AddCertificate, CertificateAndKey, ListenerType, PathRule,
-        RequestHttpFrontend, request::RequestType,
+        ActivateListener, AddCertificate, CertificateAndKey, Header, HeaderPosition, ListenerType,
+        PathRule, RequestHttpFrontend, request::RequestType,
     },
 };
 use sozu_lib::metrics::names;
@@ -61,10 +61,10 @@ use crate::{
 
 /// The bare 101 backend A answers with: no `Upgrade`, no `Connection`, like a
 /// backend that switches on its own initiative.
-const BARE_101: &str = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+pub(super) const BARE_101: &str = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
 
 /// The 101 a WebSocket server answers a real upgrade request with.
-const WEBSOCKET_101: &str =
+pub(super) const WEBSOCKET_101: &str =
     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
 
 /// Backend B's answer, so a request that reached B is recognisable.
@@ -72,7 +72,7 @@ const B_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nfrom-b";
 
 /// The secret the second request carries. Lowercase and dashed, so the
 /// upper-case Crockford ULID of a `Sozu-Id` can never produce it.
-const MARKER: &str = "victim-secret";
+pub(super) const MARKER: &str = "victim-secret";
 
 /// How long to wait for something that must happen.
 const ARRIVAL: Duration = Duration::from_secs(2);
@@ -83,18 +83,22 @@ const ARRIVAL: Duration = Duration::from_secs(2);
 const WINDOW: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug)]
-enum Front {
+pub(super) enum Front {
     Http,
     Https,
 }
 
-/// One cluster: a frontend on `hostname` + `path` prefix, one backend.
+/// One cluster: a frontend on `hostname` + `path` prefix, with its request
+/// header edits, and one backend.
 #[derive(Clone, Copy, Debug)]
-struct Route {
-    cluster: &'static str,
-    hostname: &'static str,
-    path: &'static str,
-    back: SocketAddr,
+pub(super) struct Route {
+    pub(super) cluster: &'static str,
+    pub(super) hostname: &'static str,
+    pub(super) path: &'static str,
+    pub(super) back: SocketAddr,
+    /// Operator request-header edits on this route's frontend, as
+    /// `(name, value)`; an empty value deletes the field.
+    pub(super) request_edits: &'static [(&'static str, &'static str)],
 }
 
 /// A worker with one listener of `front` kind on `front_address` and one
@@ -154,6 +158,15 @@ fn spawn_worker(label: &str, front: Front, front_address: SocketAddr, routes: &[
         let frontend = RequestHttpFrontend {
             hostname: route.hostname.to_owned(),
             path: PathRule::prefix(route.path.to_owned()),
+            headers: route
+                .request_edits
+                .iter()
+                .map(|(key, val)| Header {
+                    position: HeaderPosition::Request as i32,
+                    key: (*key).to_owned(),
+                    val: (*val).to_owned(),
+                })
+                .collect(),
             ..Worker::default_http_frontend(route.cluster, front_address)
         };
         worker.send_proxy_request_type(match front {
@@ -276,33 +289,33 @@ fn read_until(stream: &mut impl Read, within: Duration, done: impl Fn(&str) -> b
 /// What one probe saw, gathered before any assertion so a red test reports
 /// every fact, and the worker is always stopped.
 #[derive(Debug)]
-struct Observation {
+pub(super) struct Observation {
     /// The head of the first request as backend A received it.
-    a_first_request: String,
+    pub(super) a_first_request: String,
     /// The client's first read after A answered: the status line to check.
-    client_first: String,
+    pub(super) client_first: String,
     /// Everything A received on that connection after it answered.
-    a_after_answer: String,
+    pub(super) a_after_answer: String,
     /// Whether A read the end of that connection: Sōzu closed it rather
     /// than return it to the keep-alive pool.
-    a_closed: bool,
+    pub(super) a_closed: bool,
     /// What A received on any further connection.
-    a_other_connection: String,
+    pub(super) a_other_connection: String,
     /// What backend B received, if anything.
-    b_received: String,
+    pub(super) b_received: String,
     /// Everything else the client read.
-    client_rest: String,
+    pub(super) client_rest: String,
     /// `http.backend.unsolicited_upgrade`, sampled once the client has read
     /// its answer (the increment happens in the pass that answers it).
-    refusals: i64,
+    pub(super) refusals: i64,
     /// Whether the worker stopped cleanly.
-    stopped: bool,
+    pub(super) stopped: bool,
 }
 
 impl Observation {
     /// Every byte backend A received, first request head included, so a
     /// second request forwarded before the answer counts too.
-    fn a_all(&self) -> String {
+    pub(super) fn a_all(&self) -> String {
         format!(
             "{}{}{}",
             self.a_first_request, self.a_after_answer, self.a_other_connection
@@ -312,7 +325,7 @@ impl Observation {
 
 /// Send `first` (routed to A); A answers `a_answer`; then send `second` (in
 /// the same write when `single_write`). Records what each side saw.
-fn probe(
+pub(super) fn probe(
     label: &str,
     front: Front,
     routes: [Route; 2],
@@ -418,7 +431,7 @@ fn probe(
 /// the invalid response it is, the refusal is counted exactly once, and the
 /// connection to A, whose protocol state is now unknown, is closed rather
 /// than pooled.
-fn assert_refused(label: &str, observation: &Observation) {
+pub(super) fn assert_refused(label: &str, observation: &Observation) {
     assert!(
         !observation.a_all().contains(MARKER),
         "{label}: HIJACK — backend A, which answered a 101 nobody asked for, received the \
@@ -453,25 +466,27 @@ fn assert_refused(label: &str, observation: &Observation) {
 }
 
 /// Two clusters on two hostnames of one listener.
-fn cross_host_routes() -> [Route; 2] {
+pub(super) fn cross_host_routes() -> [Route; 2] {
     [
         Route {
             cluster: "cluster_a",
             hostname: "a.test",
             path: "/",
             back: create_local_address(),
+            request_edits: &[],
         },
         Route {
             cluster: "cluster_b",
             hostname: "b.test",
             path: "/",
             back: create_local_address(),
+            request_edits: &[],
         },
     ]
 }
 
 const CROSS_HOST_FIRST: &str = "GET /plain HTTP/1.1\r\nHost: a.test\r\n\r\n";
-const CROSS_HOST_SECOND: &str =
+pub(super) const CROSS_HOST_SECOND: &str =
     "GET /victim-path HTTP/1.1\r\nHost: b.test\r\nCookie: session=victim-secret\r\n\r\n";
 
 /// A plain GET to a.test, answered 101 by backend A, must not capture the
@@ -510,19 +525,21 @@ fn test_unsolicited_101_cross_host_single_write_does_not_capture_the_connection(
 }
 
 /// Two clusters on two path prefixes of one hostname.
-fn path_routes(hostname: &'static str) -> [Route; 2] {
+pub(super) fn path_routes(hostname: &'static str) -> [Route; 2] {
     [
         Route {
             cluster: "cluster_x",
             hostname,
             path: "/x",
             back: create_local_address(),
+            request_edits: &[],
         },
         Route {
             cluster: "cluster_y",
             hostname,
             path: "/y",
             back: create_local_address(),
+            request_edits: &[],
         },
     ]
 }
@@ -564,7 +581,7 @@ fn test_unsolicited_101_path_routed_single_write_does_not_capture_the_connection
 }
 
 const TLS_FIRST: &str = "GET /x/plain HTTP/1.1\r\nHost: localhost\r\n\r\n";
-const TLS_SECOND: &str =
+pub(super) const TLS_SECOND: &str =
     "GET /y/victim-path HTTP/1.1\r\nHost: localhost\r\nCookie: session=victim-secret\r\n\r\n";
 
 /// The HTTPS listener (`HttpsSession::upgrade_mux`). SNI and `Host` are both
@@ -640,7 +657,7 @@ fn test_101_to_a_connection_upgrade_without_upgrade_field_is_refused() {
 // =========================================================================
 
 /// Bytes the client sends once tunnelled; they must reach backend A.
-const TUNNEL_PAYLOAD: &str = "tunnel-payload-from-client";
+pub(super) const TUNNEL_PAYLOAD: &str = "tunnel-payload-from-client";
 
 /// A WebSocket upgrade whose `Connection` field nominates `upgrade` in
 /// `connection` form, through the two-cluster harness: the client gets the

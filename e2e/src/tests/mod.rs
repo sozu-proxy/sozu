@@ -34,6 +34,7 @@ mod eviction_tests;
 mod fuzz_tests;
 #[cfg(feature = "grpc-e2e")]
 mod grpc_tests;
+mod h1_h2c_upgrade_tests;
 mod h1_security_tests;
 mod h1_unsolicited_upgrade_tests;
 mod h2_clock_tests;

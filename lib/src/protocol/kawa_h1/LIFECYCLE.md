@@ -669,7 +669,8 @@ host, path, cluster or cookies, past routing, header editing,
 
 RFC 9110 §7.8 lets a server send 101 only to a request that asked to switch.
 `requests_upgrade` (`editor.rs`) decides that from the request as forwarded:
-it is HTTP/1.1, it carries a non-empty `Upgrade` field, and a `Connection`
+it is HTTP/1.1, it carries an `Upgrade` field offering a protocol other
+than h2c (`offers_upgrade_protocol`, `editor.rs`; §2.5), and a `Connection`
 line lists the `upgrade` option, matched as a case-insensitive list token
 across every line (`has_connection_option`, `editor.rs`). An HTTP/1.0 request
 never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
@@ -684,8 +685,9 @@ records it again after operator request-header edits, which can add or delete
 either field. `HttpContext::reset` clears it, so one request's upgrade never
 licenses the next request's 101.
 
-`on_response_headers` refuses a 101 when the flag is clear, right after the
-Content-Length clause of §2.1 and before the status is captured. It
+`on_response_headers` refuses a 101 when the flag is clear, or when the 101's
+own `Upgrade` lists h2c (§2.5), right after the Content-Length clause of §2.1
+and before the status is captured. It
 increments `names::http::BACKEND_UNSOLICITED_UPGRADE`, logs a `warn!` and
 errors the parse. The decision has to be made there. A parsed head is
 serialised to the client, and the 101 arm of `ConnectionH1::writable` runs
@@ -731,6 +733,86 @@ same file splits the 101 head across two backend writes, gated on
 and scopes the flag to its request on one client connection
 (`test_a_101_to_a_plain_request_after_an_upgrade_request_answered_200_is_refused`,
 `test_a_websocket_upgrade_pipelined_behind_a_plain_request_still_tunnels`).
+
+### 2.5 The h2c upgrade is never forwarded
+
+A request carrying `Upgrade: h2c`, `Connection: Upgrade, HTTP2-Settings` and
+an `HTTP2-Settings` field asks its server to switch the connection to
+cleartext HTTP/2 (RFC 7540 §3.2). RFC 9113 §3.1 deprecates the token, and
+Sōzu never answers it itself (`HttpListener`, `lib/src/http.rs`). It used to
+forward it, though, and the request did ask for an upgrade, so §2.4 let an
+h2c-capable backend's 101 through: `HttpSession::upgrade_mux`
+(`lib/src/http.rs`) or `HttpsSession::upgrade_mux` (`lib/src/https.rs`) then
+turned the client connection into a `Pipe`, and the client spoke HTTP/2
+straight to that backend. Every stream it opened reached the backend at
+whatever authority and path it named, past the per-frontend routing,
+`required_auth` and path rules, header edits and access log: h2c smuggling.
+
+`strip_h2c_upgrade` (`editor.rs`) closes it in `on_request_headers`, just
+before the shutdown merge of §2.4, whatever the version and whether or not
+`Connection` nominates the fields:
+
+- every `HTTP2-Settings` field is elided;
+- when an `Upgrade` line lists h2c (`is_h2c_protocol`, `editor.rs`: the
+  protocol name before any `/version`, matched without case and with
+  optional whitespace trimmed), every `Upgrade` line is elided and the
+  protocols that are not h2c are pushed back in order on one line, or on
+  none when nothing is left;
+- `Connection` loses its `http2-settings` option and, when h2c was offered
+  and no protocol is left, its `upgrade` option. Its lines are merged into
+  one pushed line, or none when nothing is left.
+
+Both rebuilds go through `rebuild_list_field` (`editor.rs`), the
+elide-and-push of the shutdown merge (`merge_connection_options_into_close`
+uses it too). A request that offers no h2c and carries no `HTTP2-Settings` is
+left byte for byte and allocates nothing more. The backend therefore sees a
+plain HTTP/1.1 request and answers in HTTP/1.1, which RFC 9110 §7.8 always
+allows and which is the fallback the h2c upgrade was designed around: `curl
+--http2 http://…` gets the ordinary response. A WebSocket offered beside h2c
+keeps its upgrade.
+
+The strip alone is not the guard. `requests_upgrade` reads an `Upgrade`
+offering h2c alone as no request (`offers_upgrade_protocol`, the predicate
+the strip also uses), so the router's re-read after operator request-header
+edits (§2.4) still answers `false` when an edit puts `Upgrade: h2c` and
+`Connection: upgrade` back, and a backend 101 is refused as unsolicited, with
+a 502 and `names::http::BACKEND_UNSOLICITED_UPGRADE`. This is a denylist of
+h2c, not an allowlist of WebSocket.
+
+Nor is the request side alone. `is_h2c_protocol` matches whole list
+elements, so a client's lenient spelling of h2c (`"h2c"`, `h2c;q=1`, a
+space-separated `websocket h2c`) survives the strip and asks for an upgrade,
+and so does an operator edit offering h2c beside another protocol
+(`websocket, h2c`). `on_response_headers` therefore also refuses a 101 whose
+own `Upgrade` lists h2c, when the request asked: such a 101 can only answer
+an h2c offer, which Sōzu never forwards, so it is unsolicited by
+construction. It takes the same path as §2.4 — the counter, a `warn!` and a
+parse error, both saying the 101 names h2c, then the 502 and the closed
+backend connection. Only a 101 is scanned, and only when the request asked.
+The match is the same whole-element `is_h2c_protocol`: a 101 that lists no
+h2c element (no `Upgrade`, or one echoing `"h2c"`) to a lenient offer still
+tunnels, the backend having switched to something Sōzu cannot name.
+
+Covered by `an_h2c_upgrade_is_stripped_from_the_forwarded_request`,
+`a_websocket_upgrade_is_forwarded_untouched`,
+`a_shutting_down_h2c_request_announces_only_the_close`,
+`an_upgrade_offering_only_h2c_asks_for_nothing`,
+`a_101_naming_h2c_is_refused_even_to_an_upgrade_request`,
+`a_101_not_naming_h2c_still_answers_an_upgrade_request` (unit, in `editor.rs`),
+`an_operator_edit_that_adds_an_h2c_upgrade_does_not_ask_for_one` (unit, in
+`lib/src/protocol/mux/router.rs`), and by
+`e2e/src/tests/h1_h2c_upgrade_tests.rs`, which runs the two-cluster probe of
+§2.4: an h2c upgrade answered 200 (`test_an_h2c_upgrade_is_answered_in_http11`),
+the same answered 101 over HTTP and HTTPS, with casing, whitespace, an
+un-nominated `Upgrade`, `HTTP2-Settings` alone and a pipelined request, a
+WebSocket offered beside h2c that still tunnels
+(`test_a_websocket_offered_beside_h2c_still_tunnels`), and an operator edit
+that adds the h2c upgrade back
+(`test_an_operator_edit_that_adds_an_h2c_upgrade_cannot_open_a_tunnel`), and
+a 101 naming h2c to a lenient spelling
+(`test_a_101_naming_h2c_to_a_lenient_h2c_spelling_is_refused`) or to an
+operator edit offering h2c beside WebSocket
+(`test_an_operator_edit_offering_h2c_beside_websocket_cannot_open_an_h2c_tunnel`).
 
 ---
 

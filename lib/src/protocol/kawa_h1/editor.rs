@@ -110,9 +110,42 @@ pub(crate) fn has_connection_option(value: &[u8], option: &[u8]) -> bool {
         .any(|listed| compare_no_case(listed.trim_ascii(), option))
 }
 
+/// The elements of a comma-separated field value (RFC 9110 §5.6.1), with
+/// their optional whitespace trimmed and empty elements skipped.
+fn list_elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    value
+        .split(|byte| *byte == b',')
+        .map(<[u8]>::trim_ascii)
+        .filter(|element| !element.is_empty())
+}
+
+/// Whether `protocol`, one element of an `Upgrade` list
+/// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8), names h2c, in
+/// any case and with any version: the cleartext HTTP/2 upgrade RFC 9113
+/// §3.1 deprecates and Sōzu never forwards (`strip_h2c_upgrade`).
+fn is_h2c_protocol(protocol: &[u8]) -> bool {
+    let name = protocol
+        .split(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+    compare_no_case(name.trim_ascii(), b"h2c")
+}
+
+/// Whether an `Upgrade` field value offers a protocol other than h2c. The
+/// one predicate both `strip_h2c_upgrade` and `requests_upgrade` read, so
+/// they cannot disagree on case, whitespace, empty elements or versions.
+fn offers_upgrade_protocol(value: &[u8]) -> bool {
+    list_elements(value).any(|protocol| !is_h2c_protocol(protocol))
+}
+
 /// Whether `request`, as it stands, asks its recipient to switch protocols:
-/// it is HTTP/1.1, carries a non-empty `Upgrade` field, and a `Connection`
-/// line lists the `upgrade` option. RFC 9110 §7.8 lets a server answer 101
+/// it is HTTP/1.1, carries an `Upgrade` field offering a protocol other than
+/// h2c (`offers_upgrade_protocol`), and a `Connection` line lists the
+/// `upgrade` option. An offer of h2c alone asks for nothing: Sōzu strips it
+/// from the client's request (`strip_h2c_upgrade`), and an operator
+/// request-header edit that puts it back must not license a 101 that would
+/// hand the client connection to the backend as a raw HTTP/2 tunnel (h2c
+/// smuggling). RFC 9110 §7.8 lets a server answer 101
 /// only to such a request: `Upgrade` is meaningful only when `Connection`
 /// nominates it (§7.6.1), and a server MUST ignore `Upgrade` in an HTTP/1.0
 /// request. An H2 request is `Version::V20` and never carries either field
@@ -148,7 +181,7 @@ pub(crate) fn requests_upgrade(request: &GenericHttpStream) -> bool {
             let key = header.key.data(buf);
             let val = header.val.data_opt(buf).unwrap_or_default();
             if compare_no_case(key, b"upgrade") {
-                has_upgrade_field |= !val.trim_ascii().is_empty();
+                has_upgrade_field |= offers_upgrade_protocol(val);
             } else if compare_no_case(key, b"connection") {
                 nominates_upgrade |= has_connection_option(val, b"upgrade");
             }
@@ -164,56 +197,198 @@ pub(crate) fn requests_upgrade(request: &GenericHttpStream) -> bool {
     asks
 }
 
+/// Elide every line of the list field `name` in `message` and push one line
+/// in their place carrying their elements in order, minus the empty ones and
+/// those `dropped` rejects, then `last` when given. With no element left and
+/// no `last`, nothing is pushed: the field is gone. Returns whether a line
+/// was pushed. Allocates only to join two or more elements, or one beside
+/// `last`; a lone `last` is static.
+fn rebuild_list_field(
+    message: &mut GenericHttpStream,
+    name: &'static [u8],
+    dropped: impl Fn(&[u8]) -> bool,
+    last: Option<&'static [u8]>,
+) -> bool {
+    debug_assert!(
+        !name.is_empty() && last.is_none_or(|last| !last.is_empty() && is_crlf_free(last)),
+        "a rebuilt list field needs a name, and a non-empty CR/LF-free last element"
+    );
+    let buf = message.storage.buffer();
+    let mut elements = Vec::new();
+    for block in &mut message.blocks {
+        if let kawa::Block::Header(header) = block
+            && !header.is_elided()
+            && compare_no_case(header.key.data(buf), name)
+        {
+            // An empty value may be stored empty: `data_opt` never panics.
+            for element in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
+                if !dropped(element) {
+                    elements.extend_from_slice(element);
+                    elements.extend_from_slice(b", ");
+                }
+            }
+            header.elide();
+        }
+    }
+    let val = match last {
+        // A lone `last` needs no allocation: the common shutdown case of a
+        // message that listed no other option.
+        Some(last) if elements.is_empty() => kawa::Store::Static(last),
+        Some(last) => {
+            elements.extend_from_slice(last);
+            kawa::Store::from_vec(elements)
+        }
+        None if elements.is_empty() => return false,
+        None => {
+            elements.truncate(elements.len() - b", ".len());
+            kawa::Store::from_vec(elements)
+        }
+    };
+    debug_assert!(
+        is_crlf_free(val.data(message.storage.buffer())),
+        "a rebuilt list field must be CR/LF-free (anti-injection)"
+    );
+    message.push_block(kawa::Block::Header(kawa::Pair {
+        key: kawa::Store::Static(name),
+        val,
+    }));
+    // Post: exactly the one pushed line of `name` survives.
+    debug_assert_eq!(
+        message
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, kawa::Block::Header(header)
+                if !header.is_elided()
+                    && compare_no_case(header.key.data(message.storage.buffer()), name)))
+            .count(),
+        1,
+        "a rebuilt list field must leave exactly one line"
+    );
+    true
+}
+
 /// Announce that the connection closes after `message` (RFC 9112 §9.6)
 /// without dropping the options it already lists: removing one would turn
 /// the field it nominates as hop-by-hop into an end-to-end one (RFC 9110
 /// §7.6.1). Every `Connection` line is elided and their options merged into
-/// one pushed line ending in a single `close`; only the `keep-alive` the
-/// close contradicts, and a `close` already listed, are dropped. With
-/// `refuse_upgrade`, the `upgrade` option goes too, with every `Upgrade`
-/// field it nominates, so the message requests no protocol switch.
+/// one pushed line ending in a single `close` (`rebuild_list_field`); only
+/// the `keep-alive` the close contradicts, and a `close` already listed, are
+/// dropped. With `refuse_upgrade`, the `upgrade` option goes too, with every
+/// `Upgrade` field it nominates, so the message requests no protocol switch.
 fn merge_connection_options_into_close(message: &mut GenericHttpStream, refuse_upgrade: bool) {
-    let buf = message.storage.buffer();
-    let mut options = Vec::new();
-    for block in &mut message.blocks {
+    if refuse_upgrade {
+        // Every element dropped: the lines are elided and none is pushed.
+        let pushed = rebuild_list_field(message, b"Upgrade", |_| true, None);
+        debug_assert!(!pushed, "a refused upgrade leaves no Upgrade line");
+    }
+    let pushed = rebuild_list_field(
+        message,
+        b"Connection",
+        |option| {
+            compare_no_case(option, b"keep-alive")
+                || compare_no_case(option, b"close")
+                || (refuse_upgrade && compare_no_case(option, b"upgrade"))
+        },
+        Some(b"close"),
+    );
+    debug_assert!(pushed, "the close is always announced");
+}
+
+/// Never forward the cleartext HTTP/2 upgrade (h2c smuggling). RFC 9113
+/// §3.1 deprecates the `h2c` upgrade token, and Sōzu never answers it
+/// itself (`HttpListener`, `lib/src/http.rs`). Forwarded, it let an
+/// h2c-capable backend answer 101 and switch the client connection to a
+/// raw tunnel (`HttpSession::upgrade_mux`, `lib/src/http.rs`), over which
+/// the client then spoke HTTP/2 straight to that backend and reached any of
+/// its routes, past Sōzu's routing, `required_auth` and path rules, header
+/// edits and access log.
+///
+/// The h2c protocol leaves every `Upgrade` line (`is_h2c_protocol`), the
+/// others staying in order on one rebuilt line, every `HTTP2-Settings`
+/// field is elided, and `Connection` loses `http2-settings` and, when no
+/// protocol is left to switch to, `upgrade` (`rebuild_list_field`). This
+/// holds whether or not `Connection` nominates them, and for any version.
+/// The backend then answers in HTTP/1.1, which RFC 9110 §7.8 lets it do and
+/// which is the fallback the h2c upgrade was designed around, while a
+/// WebSocket offered beside h2c still upgrades. A request that offers no
+/// h2c and carries no `HTTP2-Settings` is left byte for byte.
+fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
+    debug_assert!(
+        request.kind == kawa::Kind::Request,
+        "only a request offers a protocol upgrade"
+    );
+    let buf = request.storage.buffer();
+    let mut offers_h2c = false;
+    let mut lists_http2_settings = false;
+    let mut lists_upgrade = false;
+    for block in &mut request.blocks {
         if let kawa::Block::Header(header) = block
             && !header.is_elided()
         {
             let key = header.key.data(buf);
-            if compare_no_case(key, b"connection") {
-                for option in header.val.data(buf).split(|byte| *byte == b',') {
-                    let option = option.trim_ascii();
-                    let dropped = option.is_empty()
-                        || compare_no_case(option, b"keep-alive")
-                        || compare_no_case(option, b"close")
-                        || (refuse_upgrade && compare_no_case(option, b"upgrade"));
-                    if !dropped {
-                        options.extend_from_slice(option);
-                        options.extend_from_slice(b", ");
-                    }
-                }
+            let val = header.val.data_opt(buf).unwrap_or_default();
+            if compare_no_case(key, b"http2-settings") {
                 header.elide();
-            } else if refuse_upgrade && compare_no_case(key, b"upgrade") {
-                header.elide();
+            } else if compare_no_case(key, b"upgrade") {
+                offers_h2c |= list_elements(val).any(is_h2c_protocol);
+            } else if compare_no_case(key, b"connection") {
+                lists_http2_settings |= has_connection_option(val, b"http2-settings");
+                lists_upgrade |= has_connection_option(val, b"upgrade");
             }
         }
     }
-    // A lone `close` needs no allocation: the common shutdown case of a
-    // message that listed no other option.
-    let val = if options.is_empty() {
-        kawa::Store::Static(b"close")
-    } else {
-        options.extend_from_slice(b"close");
-        debug_assert!(
-            is_crlf_free(&options),
-            "the merged Connection options must be CR/LF-free (anti-injection)"
+    if offers_h2c {
+        rebuild_list_field(request, b"Upgrade", is_h2c_protocol, None);
+    }
+    // Only read when h2c was offered: a request without it pays no extra
+    // header scan, and `drops_upgrade` needs `offers_h2c` anyway.
+    let protocol_left = offers_h2c && lists_field(request, b"upgrade", offers_upgrade_protocol);
+    let drops_upgrade = offers_h2c && lists_upgrade && !protocol_left;
+    if lists_http2_settings || drops_upgrade {
+        rebuild_list_field(
+            request,
+            b"Connection",
+            |option| {
+                compare_no_case(option, b"http2-settings")
+                    || (drops_upgrade && compare_no_case(option, b"upgrade"))
+            },
+            None,
         );
-        kawa::Store::from_vec(options)
-    };
-    message.push_block(kawa::Block::Header(kawa::Pair {
-        key: kawa::Store::Static(b"Connection"),
-        val,
-    }));
+    }
+    // Post: nothing of the h2c upgrade is forwarded...
+    debug_assert!(
+        !lists_field(request, b"http2-settings", |_| true)
+            && !lists_field(request, b"upgrade", |val| {
+                list_elements(val).any(is_h2c_protocol)
+            })
+            && !lists_field(request, b"connection", |val| {
+                has_connection_option(val, b"http2-settings")
+            }),
+        "no h2c protocol, HTTP2-Settings field or http2-settings option may be forwarded"
+    );
+    // ...and `Connection` nominates `upgrade` only beside a protocol left
+    // to switch to, unless the client sent it without offering h2c.
+    debug_assert!(
+        !offers_h2c
+            || protocol_left
+            || !lists_field(request, b"connection", |val| {
+                has_connection_option(val, b"upgrade")
+            }),
+        "a withdrawn h2c upgrade must not leave the upgrade option behind"
+    );
+}
+
+/// Whether a non-elided line of field `name` in `message` has a value
+/// `holds` accepts.
+fn lists_field(message: &GenericHttpStream, name: &[u8], holds: impl Fn(&[u8]) -> bool) -> bool {
+    let buf = message.storage.buffer();
+    message.blocks.iter().any(|block| match block {
+        kawa::Block::Header(header) if !header.is_elided() => {
+            compare_no_case(header.key.data(buf), name)
+                && holds(header.val.data_opt(buf).unwrap_or_default())
+        }
+        _ => false,
+    })
 }
 
 /// `true` when `bytes` contains no CR or LF — the anti-injection
@@ -1856,6 +2031,9 @@ impl HttpContext {
         // option with its `Upgrade` field lets the backend answer in
         // HTTP/1.1, which it always may (RFC 9110 §7.8), and the client
         // retry the upgrade on a new connection.
+        // The h2c upgrade is stripped first, so a shutdown merge never keeps
+        // an `http2-settings` option nominating a field that is gone.
+        strip_h2c_upgrade(request);
         if self.closing {
             merge_connection_options_into_close(request, true);
         }
@@ -1996,26 +2174,58 @@ impl HttpContext {
         // with what it had consumed, so the 502 follows it as the final
         // response. The H2-backend twin is the `101` refusal of
         // `pkawa::handle_header` (`lib/src/protocol/mux/pkawa.rs`).
+        //
+        // A 101 whose `Upgrade` lists h2c (`is_h2c_protocol`) is refused
+        // too, even to a request that asked: it can only answer an h2c
+        // offer, and Sōzu never forwards one (`strip_h2c_upgrade`), so it is
+        // unsolicited by construction. A client's lenient spelling of h2c
+        // that the whole-element match leaves in place (`"h2c"`, `h2c;q=1`,
+        // `websocket h2c`), or an operator edit offering h2c beside another
+        // protocol, makes the request ask; a backend that switched to h2c on
+        // it would otherwise tunnel the client connection as raw HTTP/2
+        // (h2c smuggling). Only a 101 is scanned, and only when the request
+        // asked.
         if matches!(
             response.detached.status_line,
             kawa::StatusLine::Response { code: 101, .. }
-        ) && !self.upgrade_requested
-        {
-            incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
-            warn!(
-                "{} rejecting response: 101 Switching Protocols to a request that did not ask for an upgrade",
-                self.log_context()
-            );
-            response
-                .parsing_phase
-                .error("101 Switching Protocols to a request that did not ask for it".into());
-            // Post: the refused 101 can no longer be forwarded, and its
-            // status was not captured for the access log.
+        ) {
+            let names_h2c = self.upgrade_requested
+                && lists_field(response, b"upgrade", |val| {
+                    list_elements(val).any(is_h2c_protocol)
+                });
+            if !self.upgrade_requested || names_h2c {
+                incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
+                if names_h2c {
+                    warn!(
+                        "{} rejecting response: 101 Switching Protocols names h2c, which Sōzu never forwards",
+                        self.log_context()
+                    );
+                    response.parsing_phase.error(
+                        "101 Switching Protocols names h2c, which Sōzu never forwards".into(),
+                    );
+                } else {
+                    warn!(
+                        "{} rejecting response: 101 Switching Protocols to a request that did not ask for an upgrade",
+                        self.log_context()
+                    );
+                    response.parsing_phase.error(
+                        "101 Switching Protocols to a request that did not ask for it".into(),
+                    );
+                }
+                // Post: the refused 101 can no longer be forwarded, and its
+                // status was not captured for the access log.
+                debug_assert!(
+                    response.is_error() && self.status != Some(101),
+                    "an unsolicited 101 must fail the parse before its status is captured"
+                );
+                return;
+            }
+            // Post: a forwarded 101 answers a request that asked, and
+            // names no h2c.
             debug_assert!(
-                response.is_error() && self.status != Some(101),
-                "an unsolicited 101 must fail the parse before its status is captured"
+                self.upgrade_requested && !names_h2c,
+                "only a requested 101 that names no h2c may be forwarded"
             );
-            return;
         }
 
         let buf = &mut response.storage.mut_buffer();
@@ -5570,6 +5780,393 @@ mod tests {
             *version = kawa::Version::V20;
         }
         assert!(!requests_upgrade(&kawa), "an H2 request never asks");
+    }
+
+    // ── the h2c upgrade is never forwarded ──────────────────────────────
+
+    /// The `Upgrade`, `Connection` and `HTTP2-Settings` lines of a
+    /// serialised head, lower-cased, in wire order.
+    fn upgrade_lines(wire: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let lines = head_lines(wire);
+        let named = |name: &str| {
+            lines
+                .iter()
+                .filter(|line| line.starts_with(name))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        (
+            named("upgrade:"),
+            named("connection:"),
+            named("http2-settings:"),
+        )
+    }
+
+    /// RFC 9113 §3.1 deprecates the `h2c` upgrade token, and Sōzu never
+    /// answers it itself (`HttpListener`, `lib/src/http.rs`). Forwarded, it
+    /// let an h2c-capable backend switch the client connection to a raw
+    /// tunnel speaking HTTP/2 straight to that backend, past routing, header
+    /// edits and the access log (h2c smuggling). The forwarded request
+    /// therefore loses the `h2c` protocol from `Upgrade` and every
+    /// `HTTP2-Settings` field, whether or not `Connection` nominates them,
+    /// and `Connection` loses `http2-settings` and, once no protocol is
+    /// left, `upgrade`. Every other protocol and option survives, so the
+    /// backend answers an h2c-only offer in HTTP/1.1, as RFC 9110 §7.8 lets
+    /// it, and a WebSocket offered beside h2c still upgrades.
+    ///
+    /// TO SEE THIS RED: drop the `strip_h2c_upgrade` call from
+    /// `HttpContext::on_request_headers`; every row forwards what it got.
+    #[test]
+    fn an_h2c_upgrade_is_stripped_from_the_forwarded_request() {
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static [&'static str],
+            &'static [&'static str],
+            bool,
+        );
+        let cases: [Case; 13] = [
+            (
+                "the h2c upgrade",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "H2C casing",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: H2C\r\nConnection: upgrade, http2-settings\r\nhttp2-settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "OWS and tabs",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \t h2c \t\r\nConnection: Upgrade ,\tHTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "another option survives",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: keep-alive, Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &["connection: keep-alive"],
+                false,
+            ),
+            (
+                "websocket offered beside h2c",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &["upgrade: websocket"],
+                &["connection: upgrade"],
+                true,
+            ),
+            (
+                "two Upgrade lines",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                &["upgrade: websocket"],
+                &["connection: upgrade"],
+                true,
+            ),
+            (
+                "Upgrade not nominated by Connection",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: keep-alive\r\n\r\n",
+                &[],
+                &["connection: keep-alive"],
+                false,
+            ),
+            (
+                "HTTP2-Settings without Upgrade",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "h2c with a protocol version",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c/1.0\r\nConnection: Upgrade\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "a protocol that only starts with h2c",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2cx\r\nConnection: Upgrade\r\n\r\n",
+                &["upgrade: h2cx"],
+                &["connection: upgrade"],
+                true,
+            ),
+            (
+                "HTTP/1.0",
+                b"GET / HTTP/1.0\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "an empty Upgrade line beside h2c",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade:\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "an empty Connection line beside http2-settings",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection:\r\nConnection: HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                &[],
+                &[],
+                false,
+            ),
+        ];
+        for (label, bytes, upgrade, connection, asks) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, ctx) = parse_request(&mut pool, bytes);
+            let wire = serialized_request(&mut kawa);
+            let (got_upgrade, got_connection, got_settings) = upgrade_lines(&wire);
+            assert_eq!(
+                got_upgrade, upgrade,
+                "{label}: the forwarded Upgrade lines, got {wire:?}"
+            );
+            assert_eq!(
+                got_connection, connection,
+                "{label}: the forwarded Connection lines, got {wire:?}"
+            );
+            assert!(
+                got_settings.is_empty(),
+                "{label}: HTTP2-Settings is never forwarded, got {wire:?}"
+            );
+            assert!(
+                !wire.to_ascii_lowercase().contains("h2c\r\n")
+                    && !wire.to_ascii_lowercase().contains("h2c/"),
+                "{label}: no h2c protocol is forwarded, got {wire:?}"
+            );
+            assert_eq!(
+                ctx.upgrade_requested, asks,
+                "{label}: whether the forwarded request asks for an upgrade"
+            );
+        }
+    }
+
+    /// The negative space of the strip: a request that offers no h2c and
+    /// carries no `HTTP2-Settings` keeps its `Upgrade` and `Connection`
+    /// lines byte for byte, in place.
+    #[test]
+    fn a_websocket_upgrade_is_forwarded_untouched() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_request(&mut pool, UPGRADE_REQUEST);
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            wire.starts_with(
+                "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            ),
+            "the WebSocket upgrade is forwarded as sent, got {wire:?}"
+        );
+        assert_eq!(
+            upgrade_lines(&wire),
+            (
+                vec!["upgrade: websocket".to_owned()],
+                vec!["connection: upgrade".to_owned()],
+                Vec::new()
+            ),
+            "no line is added, got {wire:?}"
+        );
+        assert!(ctx.upgrade_requested, "the WebSocket upgrade is requested");
+    }
+
+    /// A shutting-down Sōzu announces only the close on an h2c upgrade
+    /// request: the strip runs before the shutdown merge, so
+    /// `http2-settings` does not survive as an option nominating a field
+    /// that is no longer there.
+    ///
+    /// TO SEE THIS RED: drop the `strip_h2c_upgrade` call from
+    /// `HttpContext::on_request_headers`; the merge keeps `HTTP2-Settings`.
+    #[test]
+    fn a_shutting_down_h2c_request_announces_only_the_close() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_closing(
+            &mut pool,
+            kawa::Kind::Request,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+        );
+        let wire = serialized_request(&mut kawa);
+        assert_eq!(
+            upgrade_lines(&wire),
+            (Vec::new(), vec!["connection: close".to_owned()], Vec::new()),
+            "only the close is announced, got {wire:?}"
+        );
+        assert!(!ctx.upgrade_requested, "nothing is asked");
+    }
+
+    /// The shutdown merge elides every `Upgrade` line, an empty one too.
+    #[test]
+    fn a_shutting_down_request_with_an_empty_upgrade_line_announces_only_the_close() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_closing(
+            &mut pool,
+            kawa::Kind::Request,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade:\r\nConnection: Upgrade\r\n\r\n",
+        );
+        let wire = serialized_request(&mut kawa);
+        assert_eq!(
+            upgrade_lines(&wire),
+            (Vec::new(), vec!["connection: close".to_owned()], Vec::new()),
+            "only the close is announced, got {wire:?}"
+        );
+        assert!(!ctx.upgrade_requested, "nothing is asked");
+    }
+
+    /// `requests_upgrade` holds on its own, without the strip: an `Upgrade`
+    /// that offers only h2c asks for nothing, so a backend 101 is refused
+    /// even when an operator request-header edit puts `Upgrade: h2c` back
+    /// after the strip (`apply_request_rewrites_and_headers`,
+    /// `lib/src/protocol/mux/router.rs`, reads it again). The predicate is a
+    /// denylist of h2c, not an allowlist: any other protocol still asks,
+    /// including one listed beside h2c. That last row asks, so a backend
+    /// that switches to h2c on an operator edit offering h2c beside another
+    /// protocol is refused by the response side instead: a 101 naming h2c
+    /// (`a_101_naming_h2c_is_refused_even_to_an_upgrade_request`).
+    ///
+    /// TO SEE THIS RED: let `requests_upgrade` accept any non-empty
+    /// `Upgrade` again; the h2c-only rows ask.
+    #[test]
+    fn an_upgrade_offering_only_h2c_asks_for_nothing() {
+        let cases: [(&str, &'static [u8], bool); 6] = [
+            ("h2c", b"h2c", false),
+            ("H2C with an empty element", b"H2C , ", false),
+            ("h2c with a protocol version", b"h2c/1.0", false),
+            ("websocket", b"websocket", true),
+            ("a protocol that only starts with h2c", b"h2cx", true),
+            ("websocket beside h2c", b"websocket, h2c", true),
+        ];
+        for (label, upgrade, asks) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, _ctx) = parse_request(
+                &mut pool,
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\n\r\n",
+            );
+            assert!(!requests_upgrade(&kawa), "{label}: premise");
+            kawa.push_block(kawa::Block::Header(kawa::Pair {
+                key: kawa::Store::Static(b"Upgrade"),
+                val: kawa::Store::Static(upgrade),
+            }));
+            assert_eq!(
+                requests_upgrade(&kawa),
+                asks,
+                "{label}: whether `Upgrade: {}` asks for an upgrade",
+                String::from_utf8_lossy(upgrade)
+            );
+        }
+    }
+
+    /// A 101 whose `Upgrade` lists h2c can only answer an h2c offer, and
+    /// Sōzu never forwards one (`strip_h2c_upgrade`), so such a 101 is
+    /// unsolicited by construction and refused even when the request does
+    /// ask for an upgrade. `is_h2c_protocol` matches whole list elements,
+    /// so a client's lenient spelling of h2c (`"h2c"`, `h2c;q=1`,
+    /// `websocket h2c`) survives the strip and makes `requests_upgrade`
+    /// answer `true`, and an operator edit can offer h2c beside another
+    /// protocol: a lenient backend that switches to h2c would then have
+    /// been tunnelled.
+    ///
+    /// TO SEE THIS RED: drop the h2c clause of the unsolicited-101 check of
+    /// `HttpContext::on_response_headers`; every row parses clean.
+    #[test]
+    fn a_101_naming_h2c_is_refused_even_to_an_upgrade_request() {
+        const H2C_101: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+        let cases: [(&str, &[u8], &[u8]); 8] = [
+            (
+                "a quoted h2c offer",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
+                H2C_101,
+            ),
+            (
+                "an h2c offer with a parameter",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c;q=1\r\nConnection: Upgrade\r\n\r\n",
+                H2C_101,
+            ),
+            (
+                "a space-separated offer",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket h2c\r\nConnection: Upgrade\r\n\r\n",
+                H2C_101,
+            ),
+            ("a WebSocket offer answered h2c", UPGRADE_REQUEST, H2C_101),
+            (
+                "an upper-case h2c answer",
+                UPGRADE_REQUEST,
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: H2C\r\n\r\n",
+            ),
+            (
+                "a versioned h2c answer",
+                UPGRADE_REQUEST,
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c/1.0\r\n\r\n",
+            ),
+            (
+                "h2c listed beside websocket",
+                UPGRADE_REQUEST,
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket, h2c\r\n\r\n",
+            ),
+            (
+                "h2c on a second Upgrade line",
+                UPGRADE_REQUEST,
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n\r\n",
+            ),
+        ];
+        for (label, request, response) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, request, response);
+            assert!(asked, "{label}: premise — the request asks for an upgrade");
+            assert!(
+                kawa.is_error(),
+                "{label}: a 101 naming h2c must fail the response, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_ne!(
+                ctx.status,
+                Some(101),
+                "{label}: the refused 101 must not reach the access log"
+            );
+        }
+    }
+
+    /// The negative space of the h2c clause: it reads whole elements of
+    /// the response's `Upgrade`, so a 101 that names another protocol, or
+    /// none, still answers a request that asked. A 101 with no `Upgrade`
+    /// (or one echoing a lenient spelling that is not the h2c element) to a
+    /// lenient h2c offer is therefore still forwarded: the clause refuses
+    /// a 101 that lists h2c, not every 101 to a request whose offer
+    /// mentions it.
+    #[test]
+    fn a_101_not_naming_h2c_still_answers_an_upgrade_request() {
+        let cases: [(&str, &[u8], &[u8]); 4] = [
+            ("a WebSocket 101", UPGRADE_REQUEST, SWITCHING_PROTOCOLS),
+            (
+                "a protocol that only starts with h2c",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2cx\r\nConnection: Upgrade\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2cx\r\n\r\n",
+            ),
+            (
+                "a bare 101 to a quoted h2c offer",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            ),
+            (
+                "a 101 echoing a quoted h2c offer",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \"h2c\"\r\n\r\n",
+            ),
+        ];
+        for (label, request, response) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, request, response);
+            assert!(asked, "{label}: premise — the request asks for an upgrade");
+            assert!(
+                !kawa.is_error(),
+                "{label}: the 101 must parse, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_eq!(ctx.status, Some(101), "{label}: the 101 is recorded");
+        }
     }
 
     // ── chunked request trailers: elision and field bound ──────────────
