@@ -1,19 +1,22 @@
 //! Crypto provider selection.
 //!
-//! - `crypto-ring` (default): pure Rust via [ring](https://github.com/briansmith/ring).
-//! - `crypto-aws-lc-rs`: post-quantum-capable [aws-lc-rs](https://github.com/aws/aws-lc-rs).
-//!   Requires `cmake`.
+//! - `crypto-aws-lc-rs` (default): [aws-lc-rs](https://github.com/aws/aws-lc-rs),
+//!   which provides the post-quantum hybrid key exchange `X25519MLKEM768`.
+//!   Needs a C compiler: aws-lc-sys builds a non-FIPS AWS-LC with the `cc`
+//!   crate and pregenerated bindings, keeping `cmake` as a fallback.
+//! - `crypto-ring`: [ring](https://github.com/briansmith/ring).
 //! - `crypto-openssl`: system OpenSSL via [rustls-openssl](https://github.com/rustls/rustls-openssl).
-//!   Requires `cmake` + OpenSSL headers.
+//!   Requires OpenSSL headers.
 //! - `fips`: implies `crypto-aws-lc-rs` plus `rustls/fips` (FIPS 140-3 build).
+//!   Requires `cmake`, Go and Perl.
 //!
 //! At least one provider feature must be enabled. When several are enabled
-//! together (e.g. `cargo build --all-features` in CI, or `--features fips`
-//! on top of the default `crypto-ring`), a deterministic precedence chain
-//! selects one: `fips > ring > aws-lc-rs > openssl`. `fips` always wins, so
-//! a binary built with `--features fips` runs aws-lc-rs in FIPS mode even
-//! when `crypto-ring` is also enabled. Downstream packaging (Dockerfile,
-//! RPM, PKGBUILD) selects exactly one provider explicitly.
+//! together (e.g. `cargo build --all-features` in CI, or `--features
+//! crypto-ring` on top of the default `crypto-aws-lc-rs`), a deterministic
+//! precedence chain selects one: `fips > ring > aws-lc-rs > openssl`. `fips`
+//! always wins, so a binary built with `--features fips` runs aws-lc-rs in
+//! FIPS mode even when `crypto-ring` is also enabled. Downstream packaging
+//! (Dockerfile, RPM, PKGBUILD) selects exactly one provider explicitly.
 
 use std::sync::LazyLock;
 
@@ -102,12 +105,13 @@ compile_error!(
 // resulting binary uses aws-lc-rs in FIPS mode regardless of which other
 // provider features are enabled by `default` or `--all-features`. This
 // lets `cargo build --features fips` produce a genuine FIPS binary even
-// while the default `crypto-ring` is still active, instead of silently
-// linking ring and emitting a non-FIPS provider in a `+fips`-tagged
-// build. Below `fips`, the precedence chain falls back to `ring >
-// aws-lc-rs > openssl`, matching the binary default. Downstream
-// packaging surfaces (`Dockerfile`, `os-build/...`) still select exactly
-// one feature in production builds.
+// while `crypto-ring` is also active (as under `--all-features`), instead
+// of silently linking ring and emitting a non-FIPS provider in a
+// `+fips`-tagged build. Below `fips`, the precedence chain falls back to
+// `ring > aws-lc-rs > openssl`: ring outranks the default aws-lc-rs, so an
+// explicit `--features crypto-ring` layered on the default still selects
+// ring. Downstream packaging surfaces (`Dockerfile`, `os-build/...`) still
+// select exactly one feature in production builds.
 
 #[cfg(feature = "fips")]
 pub use rustls::crypto::aws_lc_rs::{
@@ -400,7 +404,15 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    // The aws-lc-rs tests below are gated on aws-lc-rs being the provider the
+    // precedence chain in `default_provider` selects: with `crypto-ring` also
+    // on (for instance `--features crypto-ring` on top of the default), ring
+    // wins and has no ML-KEM group at all.
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn aws_lc_rs_supports_post_quantum_kx() {
         let provider = default_provider();
@@ -411,7 +423,11 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn aws_lc_rs_has_more_kx_groups_than_classical() {
         let provider = default_provider();
@@ -540,7 +556,11 @@ mod tests {
         assert!(kx_group_by_name("").is_none());
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn kx_group_by_name_resolves_x25519mlkem768() {
         let group = kx_group_by_name("X25519MLKEM768").expect("X25519MLKEM768 should be supported");
@@ -752,7 +772,11 @@ mod tests {
             .with_cert_resolver(Arc::new(crate::tls::MutexCertificateResolver::default()));
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn pq_kx_compatible_with_server_config() {
         use std::sync::Arc;

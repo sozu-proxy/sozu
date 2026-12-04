@@ -19,15 +19,23 @@ BuildRequires: rust
 BuildRequires: cargo
 BuildRequires: protobuf-compiler
 BuildRequires: gcc
-BuildRequires: cmake
 
 # Crypto provider for rustls. Exactly one must be enabled:
-#   crypto_ring      - ring (pure Rust, default)
-#   crypto_aws_lc_rs - aws-lc-rs (needs cmake + go at build time)
+#   crypto_aws_lc_rs - aws-lc-rs (spec default; C compiler: aws-lc-sys builds
+#                      a non-FIPS AWS-LC with the cc crate, cmake only a
+#                      fallback it does not take here)
+#   crypto_ring      - ring (C compiler)
 #   crypto_openssl   - OpenSSL via rustls-openssl (needs openssl-devel)
-%bcond crypto_ring 1
-%bcond crypto_aws_lc_rs 0
+# A ring package: rpmbuild --without crypto_aws_lc_rs --with crypto_ring
+%bcond crypto_aws_lc_rs 1
+%bcond crypto_ring 0
 %bcond crypto_openssl 0
+
+# Every enabled bcond runs its own `cargo build` into the same
+# target/release/sozu, so a second one would silently replace the first.
+%if %{with crypto_aws_lc_rs} + %{with crypto_ring} + %{with crypto_openssl} != 1
+%{error:enable exactly one of crypto_aws_lc_rs, crypto_ring, crypto_openssl}
+%endif
 
 BuildRoot:	%{_tmppath}/%{name}-%{version}-%{release}-root
 
@@ -38,11 +46,15 @@ BuildRoot:	%{_tmppath}/%{name}-%{version}-%{release}-root
 %setup -n %{name}-%{version}
 
 %build
-%if %{with crypto_ring}
-cargo build --release --no-default-features --features jemallocator,crypto-ring
-%endif
+# Build the vendored AWS-LC of the locked aws-lc-sys (or aws-lc-fips-sys)
+# rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
+export AWS_LC_SYS_USE_SYSTEM=0
+export AWS_LC_FIPS_SYS_USE_SYSTEM=0
 %if %{with crypto_aws_lc_rs}
 cargo build --release --no-default-features --features jemallocator,crypto-aws-lc-rs
+%endif
+%if %{with crypto_ring}
+cargo build --release --no-default-features --features jemallocator,crypto-ring
 %endif
 %if %{with crypto_openssl}
 cargo build --release --no-default-features --features jemallocator,crypto-openssl

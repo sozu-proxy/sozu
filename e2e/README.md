@@ -113,9 +113,16 @@ round-trip assertions stay unchanged. Use a compatible host kernel for local
 runs too; moving this cell to another runner requires that MongoDB's startup
 check accepts that runner's kernel without bypassing the check.
 
-Pulsar uses Magnetar with its `tokio` and `crypto-ring` features. This focused
-job validates that client/provider combination and does not claim coverage for
-the other Sōzu crypto-provider cells. Its container becomes ready only after the
+Pulsar uses Magnetar with its `tokio` and `crypto-ring` features; Magnetar's
+runtime crate also enables `crypto-aws-lc-rs` by default, so the Pulsar test
+process links both rustls providers whichever one Sōzu uses. This focused job
+validates that client/provider combination and does not claim coverage for the
+other Sōzu crypto-provider cells. Every service but MongoDB runs on the
+`sozu-e2e` default provider, `crypto-aws-lc-rs`. MongoDB pins ring: its
+driver's `rustls-tls` enables rustls's `ring`, so next to the default the
+process would link both providers, and a provider-less `ClientConfig::builder()`
+panics there. Its cell, like a local run, uses
+`--no-default-features --features crypto-ring,service-mongodb`. Its container becomes ready only after the
 broker health endpoint returns the exact `ok` body and the standalone
 `public/default` namespace exists. Kafka speaks the wire protocol through
 `kafka-protocol`, which only encodes and decodes messages: the test frames

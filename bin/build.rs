@@ -59,8 +59,9 @@ fn main() {
     // Crypto-provider features follow the runtime precedence chain
     // implemented in `lib/src/crypto.rs::default_provider()`:
     // `fips > ring > aws-lc-rs > openssl`. Several can be active in the
-    // same build (the canonical case being `cargo build --features fips`
-    // with the default `crypto-ring` still active), but at runtime only
+    // same build (the canonical case being `cargo build --features
+    // crypto-ring` with the default `crypto-aws-lc-rs` still active, which
+    // reports `+crypto-ring -crypto-aws-lc-rs`), but at runtime only
     // one provider is wired into rustls. Mirror that in the `--version`
     // banner: report the effective provider as `+` and force the losers
     // to `-`, so operators reading the banner see the provider they will

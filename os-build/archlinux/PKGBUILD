@@ -19,6 +19,10 @@ sha1sums=(
 )
 
 _gitname='sozu'
+# Crypto provider: crypto-aws-lc-rs (default, as in Cargo), crypto-ring,
+# crypto-openssl, or fips (which also needs go and perl). Set
+# _crypto_provider=crypto-ring for a ring-only package.
+_crypto_provider='crypto-aws-lc-rs'
 
 pkgver() {
   cd "$srcdir/$_gitname"
@@ -28,8 +32,10 @@ pkgver() {
 build() {
   cd "$srcdir/$_gitname"
 
-  # Crypto provider options: crypto-ring (default), crypto-aws-lc-rs, crypto-openssl, fips
-  cargo build --release -p bin --locked --no-default-features --features jemallocator,crypto-ring
+  # Build the vendored AWS-LC of the locked aws-lc-sys (or aws-lc-fips-sys)
+  # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
+  export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_FIPS_SYS_USE_SYSTEM=0
+  cargo build --release -p sozu --locked --no-default-features --features "jemallocator,${_crypto_provider}"
 }
 
 package() {

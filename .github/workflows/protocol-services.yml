@@ -43,6 +43,13 @@ jobs:
             image: redis:8.2.10-alpine@sha256:b51665e66f00759be7c3152ad5ac3c66fb2f619c13ef62dea7cc1f9914524635
           - service: mongodb
             feature: service-mongodb
+            # The MongoDB driver's `rustls-tls` enables rustls's `ring`; next
+            # to the default `crypto-aws-lc-rs` the test process would link
+            # both rustls providers, and a provider-less
+            # `ClientConfig::builder()` panics there (see `e2e/Cargo.toml`).
+            # Pinning ring keeps this cell on one provider, as it was when
+            # ring was the default.
+            crypto: --no-default-features --features crypto-ring
             test: tests::real_services_tcp::mongodb::round_trip_and_reconnect_via_sozu
             image: mongo:8.0.32-noble@sha256:0393ab544cbbe92b2dd64719205ecb14a8b3824b17ea75051e2f22482c3e4e66
           - service: kafka
@@ -86,13 +93,20 @@ jobs:
           docker info --format '{{.ID}}|{{.Name}}|{{.ServerVersion}}'
           docker pull '${{ matrix.image }}'
 
+      # Every service but MongoDB runs on the `sozu-e2e` default provider,
+      # `crypto-aws-lc-rs`; `matrix.crypto` is empty for them. MongoDB pins
+      # ring (see its matrix entry). Pulsar links both rustls providers
+      # whichever one Sōzu uses, because Magnetar's runtime crate enables
+      # `crypto-aws-lc-rs` by default beside the `crypto-ring` requested in
+      # `e2e/Cargo.toml`, so a pin would not bring it down to one provider.
+      # The crypto-provider cells live in `ci.yml`.
       - name: Exercise real service through Sōzu
         env:
           SOZU_PROTOCOL_SERVICE_ARTIFACT_DIR: ${{ runner.temp }}/sozu-protocol-services/${{ matrix.service }}
         run: |
           mkdir -p "$SOZU_PROTOCOL_SERVICE_ARTIFACT_DIR"
           set -o pipefail
-          cargo test -p sozu-e2e --locked -j4 \
+          cargo test -p sozu-e2e --locked -j4 ${{ matrix.crypto }} \
             --features '${{ matrix.feature }}' '${{ matrix.test }}' -- \
             --exact --nocapture --test-threads=1 2>&1 \
             | tee "$SOZU_PROTOCOL_SERVICE_ARTIFACT_DIR/test.log"
