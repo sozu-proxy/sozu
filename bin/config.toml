@@ -488,6 +488,9 @@ tls_versions = ["TLS_V12", "TLS_V13"]
 # When using `Rustls` TLS provider:
 # * Sets the lists of availables ciphers (TLSv1.2 and TLSv1.3). Supported ciphers names are specified at
 #   https://docs.rs/rustls/latest/rustls/static.ALL_CIPHER_SUITES.html
+# * The order is not a preference: the listener takes the first suite of the client's list that this
+#   one holds and that fits the negotiated TLS version and the certificate's key type. The list below
+#   is written in ANSSI's order.
 #
 cipher_list = [
     # TLS 1.3 cipher suites
@@ -503,15 +506,39 @@ cipher_list = [
     "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
 ]
 
-# TLS key exchange groups, in order of preference.
-# Controls which key exchange algorithms are offered during the TLS handshake.
-# Supported group names:
+# TLS key exchange groups: the set of groups the listener accepts. The order is
+# not a preference: the listener takes the first group of the client's
+# supported_groups that this list also holds, and when the client sent no key
+# share for it, asks for one with a HelloRetryRequest (TLS 1.3, one more round
+# trip).
+# Supported group names, matched exactly as written:
 #   - "x25519" / "X25519"       — Curve25519 ECDHE (fast, widely supported)
+#                                 Not available with fips.
 #   - "secp256r1" / "P-256"     — NIST P-256 ECDHE
 #   - "secp384r1" / "P-384"     — NIST P-384 ECDHE
 #   - "X25519MLKEM768"          — Post-quantum hybrid (X25519 + ML-KEM 768)
-#                                 Only available with crypto-aws-lc-rs or crypto-openssl (OpenSSL 3.5+).
+#                                 Only available with crypto-aws-lc-rs, fips or crypto-openssl (OpenSSL 3.5+).
 #                                 Skipped with a warning if the compiled provider does not support it.
+#   - "SecP256r1MLKEM768" / "secp256r1MLKEM768"
+#                               — Post-quantum hybrid (NIST P-256 + ML-KEM 768)
+#                                 Only available with crypto-aws-lc-rs or fips (rustls-openssl 0.4.2
+#                                 does not provide it). Not in the default list.
+#                                 Skipped with a warning if the compiled provider does not support it.
+#   "SecP384r1MLKEM1024" is not available with any provider: rustls 0.23 does not implement it.
+#
+# To require post-quantum key exchange, list only hybrid groups: clients
+# without one, and every TLS 1.2 client (the hybrids are TLS 1.3 only), are
+# then refused. With tls_versions lacking "TLS_V13", such a list still builds
+# but refuses every client. This fails open: if the compiled provider resolves
+# none of the listed hybrids (crypto-ring, crypto-openssl before OpenSSL 3.5,
+# or crypto-openssl for a list holding only "SecP256r1MLKEM768", which
+# rustls-openssl 0.4.2 lacks), the listener falls back to its classical
+# default groups, as described below, and only logs a warning containing
+# "falling back to its default groups". Check with `openssl s_client -connect
+# <address>:<port> -servername <hostname> -tls1_3 -groups X25519:P-256`, where
+# <hostname> is a name the listener has a certificate for: it must end with
+# "SSL alert number 40" (no common group). Without SNI Sōzu refuses every
+# handshake with "SSL alert number 49", whatever the groups.
 #
 # Unknown or unsupported names are skipped. One warning gives their count, shows
 # at most the first 8 (each cut to 32 characters) and names the compiled crypto
@@ -526,13 +553,21 @@ cipher_list = [
 # offered and only classical groups are served. These are warn-level lines:
 # they need log_level = "warn" or more verbose ("info", "debug", "trace").
 #
-# Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"].
-# The default order prioritizes post-quantum protection when the provider supports it,
-# with automatic fallback to classical key exchange otherwise.
+# Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"]: a client that
+# ranks X25519MLKEM768 first negotiates it when the provider supports it, and
+# any other client negotiates the first group of its own list that the
+# listener accepts.
 #
 # groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
 #
-# For FIPS 140-3 compliance (--features fips), only NIST curves are allowed:
+# To also accept the P-256 hybrid (crypto-aws-lc-rs or fips):
+# groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]
+#
+# For a fips build (--features fips) with classical groups only, which under
+# fips are the NIST curves (X25519 is not allowed). rustls counts ML-KEM as
+# allowed in FIPS mode; whether it is inside the validated boundary depends on
+# the AWS-LC FIPS module version linked, so check its CMVP certificate, and
+# list only these where it does not cover ML-KEM:
 # groups_list = ["P-256", "P-384"]
 #
 # To explicitly disable post-quantum key exchange:

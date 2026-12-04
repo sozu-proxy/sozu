@@ -4480,6 +4480,276 @@ mod tests {
         .expect("the skip memory assertions must hold");
     }
 
+    /// sozu#1950: ring and rustls-openssl do not implement the P-256 hybrid,
+    /// so it is skipped with the warning, and the listener, left with P-256
+    /// alone, says that post-quantum key exchange is not offered.
+    #[cfg(not(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    )))]
+    #[test]
+    fn secp256r1mlkem768_is_skipped_with_a_warning_without_aws_lc_rs() {
+        let output = crate::capture_test_logs_at_level("warn", || {
+            assert_eq!(
+                offered_kx_groups(&["SecP256r1MLKEM768", "P-256"]),
+                vec![rustls::NamedGroup::secp256r1]
+            );
+        });
+        assert_eq!(
+            log_lines_with(
+                &output,
+                &[
+                    "skipping 1 key exchange",
+                    "\"SecP256r1MLKEM768\"",
+                    PROVIDER_FEATURE,
+                    POST_QUANTUM_NOT_OFFERED
+                ]
+            )
+            .len(),
+            1,
+            "{output}"
+        );
+    }
+
+    /// sozu#1950: on aws-lc-rs and `fips` the P-256 hybrid reaches rustls in
+    /// the listed position and is not skipped. The unknown name beside it
+    /// gives the skip warning something to report, so the capture is not
+    /// empty and the warning is shown to leave the hybrid out.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn secp256r1mlkem768_is_offered_on_aws_lc_rs_and_fips() {
+        let output = crate::capture_test_logs_at_level("warn", || {
+            assert_eq!(
+                offered_kx_groups(&["SecP256r1MLKEM768", "no-such-group", "P-256"]),
+                vec![
+                    rustls::NamedGroup::secp256r1MLKEM768,
+                    rustls::NamedGroup::secp256r1
+                ]
+            );
+        });
+        let skipped = log_lines_with(&output, &["skipping 1 key exchange", "\"no-such-group\""]);
+        assert_eq!(skipped.len(), 1, "{output}");
+        assert!(
+            !output.contains("SecP256r1MLKEM768")
+                && !output.contains("post-quantum")
+                && !output.contains("falling back"),
+            "{output}"
+        );
+    }
+
+    /// A `fips` listener that lists the P-256 hybrid stays a FIPS
+    /// configuration: rustls's `ServerConfig::fips` holds only when every
+    /// group and suite is FIPS-allowed.
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_listener_with_secp256r1mlkem768_stays_fips() {
+        let mut cfg = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+            .to_tls(None)
+            .expect("default HTTPS listener config");
+        cfg.groups_list = vec!["SecP256r1MLKEM768".to_owned(), "P-256".to_owned()];
+        let server_config = HttpsListener::create_rustls_context(
+            &cfg,
+            Arc::new(MutexCertificateResolver::default()),
+        )
+        .expect("the listener's rustls context must build");
+        assert!(
+            server_config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::secp256r1MLKEM768),
+            "premise: the hybrid is offered"
+        );
+        assert!(server_config.fips(), "the listener must stay FIPS");
+    }
+
+    /// Run a handshake, in memory, between a listener configured with
+    /// `groups_list` and a client offering `client_groups` in that order,
+    /// with a key share for its first group only, over `client_versions`.
+    /// Returns the group both sides negotiated and how the listener got
+    /// there, or the error that ended the handshake on the listener's side.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    fn negotiated_kx_group(
+        groups_list: &[&str],
+        client_versions: &[&'static rustls::SupportedProtocolVersion],
+        client_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> Result<(rustls::NamedGroup, rustls::HandshakeKind), rustls::Error> {
+        use crate::socket::rustls_read_tests::{
+            AcceptAnyServerCertificate, TEST_SNI, test_certificate_resolver,
+        };
+
+        /// Move one flight from `from` to `to`, and process it.
+        fn flight<A, B>(
+            from: &mut rustls::ConnectionCommon<A>,
+            to: &mut rustls::ConnectionCommon<B>,
+        ) -> Result<(), rustls::Error> {
+            let mut wire = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut wire)
+                    .expect("a TLS flight must serialize into memory");
+            }
+            let mut cursor = std::io::Cursor::new(wire.as_slice());
+            while (cursor.position() as usize) < wire.len() {
+                to.read_tls(&mut cursor)
+                    .expect("a TLS flight must be readable from memory");
+                to.process_new_packets()?;
+            }
+            Ok(())
+        }
+
+        let mut cfg = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044))
+            .to_tls(None)
+            .expect("default HTTPS listener config");
+        cfg.groups_list = groups_list.iter().map(|name| (*name).to_owned()).collect();
+        let server_config = HttpsListener::create_rustls_context(&cfg, test_certificate_resolver())
+            .expect("the listener's rustls context must build");
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(CryptoProvider {
+            kx_groups: client_groups.to_vec(),
+            ..default_provider()
+        }))
+        .with_protocol_versions(client_versions)
+        .expect("the test client's versions must build")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate))
+        .with_no_client_auth();
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config))
+            .expect("the test server session must initialize");
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            rustls::pki_types::ServerName::try_from(TEST_SNI)
+                .expect("the test SNI must be a valid DNS name"),
+        )
+        .expect("the test client session must initialize");
+
+        // One round moves a flight each way; a HelloRetryRequest adds one.
+        for _ in 0..8 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            flight(&mut client, &mut server)?;
+            flight(&mut server, &mut client)?;
+        }
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "the in-memory handshake must complete"
+        );
+        let group = server
+            .negotiated_key_exchange_group()
+            .expect("a completed handshake has a key exchange group")
+            .name();
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(group),
+            "both sides must agree on the group"
+        );
+        Ok((
+            group,
+            server
+                .handshake_kind()
+                .expect("a completed handshake has a kind"),
+        ))
+    }
+
+    /// sozu#1950: a listener whose `groups_list` names only
+    /// `SecP256r1MLKEM768` negotiates it with a client that offers it.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn a_listener_negotiates_secp256r1mlkem768_with_a_client_offering_it() {
+        use rustls::{HandshakeKind, NamedGroup, crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768};
+
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP256r1MLKEM768"],
+                &[&rustls::version::TLS13],
+                &[SECP256R1MLKEM768]
+            ),
+            Ok((NamedGroup::secp256r1MLKEM768, HandshakeKind::Full))
+        );
+    }
+
+    /// What `doc/configure.md` says about `groups_list`: it is the set of
+    /// groups the listener accepts, and the client's order decides. A group
+    /// the client sent no key share for costs a HelloRetryRequest. Listing
+    /// only hybrids requires one, and refuses a client without one and every
+    /// TLS 1.2 client.
+    #[cfg(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    ))]
+    #[test]
+    fn the_client_order_decides_the_negotiated_key_exchange_group() {
+        use rustls::{
+            HandshakeKind, NamedGroup, PeerIncompatible,
+            crypto::aws_lc_rs::kx_group::{SECP256R1, SECP256R1MLKEM768},
+            version::{TLS12, TLS13},
+        };
+
+        assert_eq!(
+            negotiated_kx_group(
+                &["P-256", "SecP256r1MLKEM768"],
+                &[&TLS13],
+                &[SECP256R1MLKEM768, SECP256R1]
+            ),
+            Ok((NamedGroup::secp256r1MLKEM768, HandshakeKind::Full)),
+            "the listener lists P-256 first, the client ranks the hybrid first"
+        );
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP256r1MLKEM768", "P-256"],
+                &[&TLS13],
+                &[SECP256R1, SECP256R1MLKEM768]
+            ),
+            Ok((NamedGroup::secp256r1, HandshakeKind::Full)),
+            "the listener lists the hybrid first, the client ranks P-256 first"
+        );
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP256r1MLKEM768"],
+                &[&TLS13],
+                &[SECP256R1, SECP256R1MLKEM768]
+            ),
+            Ok((
+                NamedGroup::secp256r1MLKEM768,
+                HandshakeKind::FullWithHelloRetryRequest
+            )),
+            "the client's first acceptable group had no key share"
+        );
+        assert_eq!(
+            negotiated_kx_group(&["SecP256r1MLKEM768"], &[&TLS13], &[SECP256R1]),
+            Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            )),
+            "a hybrid-only listener refuses a client without the hybrid"
+        );
+        assert_eq!(
+            negotiated_kx_group(&["SecP256r1MLKEM768", "P-256"], &[&TLS12], &[SECP256R1]),
+            Ok((NamedGroup::secp256r1, HandshakeKind::Full)),
+            "premise: a TLS 1.2 client negotiates a classical group"
+        );
+        assert_eq!(
+            negotiated_kx_group(
+                &["SecP256r1MLKEM768"],
+                &[&TLS12],
+                &[SECP256R1MLKEM768, SECP256R1]
+            ),
+            Err(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            )),
+            "a hybrid is TLS 1.3 only: a hybrid-only listener refuses TLS 1.2"
+        );
+    }
+
     /// The HTTPS twin of `lib/src/http.rs`'s
     /// `get_h2_flood_config_maps_every_listener_knob_to_its_own_threshold`
     /// (sozu-proxy/sozu#1418): the same thirteen positional arguments are

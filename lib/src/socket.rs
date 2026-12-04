@@ -2986,7 +2986,7 @@ pub(crate) mod rustls_read_tests {
     /// decision is being checked. `lib/assets/certificate.pem` carries no
     /// subjectAltName, so rustls's web-PKI verifier would refuse it.
     #[derive(Debug)]
-    struct AcceptAnyServerCertificate;
+    pub(crate) struct AcceptAnyServerCertificate;
 
     impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
         fn verify_server_cert(
@@ -3044,11 +3044,8 @@ pub(crate) mod rustls_read_tests {
         }
     }
 
-    /// A TLS 1.3 server session serving the test certificate for
-    /// [`TEST_SNI`], and a client that accepts it and offers `alpn`, neither
-    /// started.
-    pub(crate) fn fresh_pair(alpn: Vec<Vec<u8>>) -> (ServerConnection, rustls::ClientConnection) {
-        let provider = Arc::new(crate::crypto::default_provider());
+    /// A certificate resolver serving the test certificate for [`TEST_SNI`].
+    pub(crate) fn test_certificate_resolver() -> Arc<crate::tls::MutexCertificateResolver> {
         let resolver = Arc::new(crate::tls::MutexCertificateResolver::default());
         resolver
             .0
@@ -3065,6 +3062,15 @@ pub(crate) mod rustls_read_tests {
                 expired_at: None,
             })
             .expect("the test certificate must load into the resolver");
+        resolver
+    }
+
+    /// A TLS 1.3 server session serving the test certificate for
+    /// [`TEST_SNI`], and a client that accepts it and offers `alpn`, neither
+    /// started.
+    pub(crate) fn fresh_pair(alpn: Vec<Vec<u8>>) -> (ServerConnection, rustls::ClientConnection) {
+        let provider = Arc::new(crate::crypto::default_provider());
+        let resolver = test_certificate_resolver();
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("the test provider must support TLS 1.3")
