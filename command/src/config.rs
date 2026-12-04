@@ -79,8 +79,12 @@ use crate::{
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
 ///
 /// These use rustls naming conventions and are supported by all three crypto providers
-/// (ring, aws-lc-rs, rustls-openssl). Order follows ANSSI recommendations: AES-256
-/// preferred over AES-128, ECDSA preferred over RSA, TLS 1.3 preferred over TLS 1.2.
+/// (ring, aws-lc-rs, rustls-openssl). The list is written in the order ANSSI recommends
+/// (AES-256 before AES-128, ECDSA before RSA, TLS 1.3 before TLS 1.2), but a listener
+/// does not read it as a preference: Sōzu never sets rustls's
+/// `ServerConfig::ignore_client_order`, so the listener takes the first suite of the
+/// client's list that this one holds and that fits the negotiated version and the
+/// certificate's key type.
 ///
 /// See the [documentation](https://docs.rs/rustls/latest/rustls/static.ALL_CIPHER_SUITES.html)
 pub const DEFAULT_CIPHER_LIST: [&str; 9] = [
@@ -109,6 +113,10 @@ pub const DEFAULT_SIGNATURE_ALGORITHMS: [&str; 9] = [
     "RSA-PSS+SHA512",
 ];
 
+/// Key exchange groups an HTTPS listener accepts when `groups_list` is unset. This is a
+/// set, not a preference: the client's order decides which one is negotiated.
+/// `SecP256r1MLKEM768` is left out: only the aws-lc-rs and `fips` providers implement
+/// it, so `crypto-ring` and `crypto-openssl` builds would skip it with a warning.
 pub const DEFAULT_GROUPS_LIST: [&str; 4] = ["X25519MLKEM768", "x25519", "P-256", "P-384"];
 
 /// Default ALPN protocols advertised by HTTPS listeners.
