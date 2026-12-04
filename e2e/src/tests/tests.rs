@@ -2362,6 +2362,11 @@ fn try_http_behaviors() -> State {
     );
 
     info!("expecting upgrade (101 switching protocols)");
+    // A 101 answers only a request that asked for the upgrade (RFC 9110
+    // §7.8): Sōzu refuses any other with a 502.
+    client.set_request(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n\r\n",
+    );
     backend.connect();
     client.connect();
     client.send();

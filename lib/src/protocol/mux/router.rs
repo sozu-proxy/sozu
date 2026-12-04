@@ -119,7 +119,9 @@ use crate::{
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
     protocol::http::{
-        editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
+        editor::{
+            HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded, requests_upgrade,
+        },
         parser::compare_no_case,
     },
     router::{HeaderEdit, RequestHeaders, RouteResult},
@@ -1926,6 +1928,13 @@ fn apply_request_rewrites_and_headers(
             kawa.blocks.insert(insert_at + offset, block);
         }
     }
+
+    // An operator edit may add or delete `Upgrade` or `Connection`, so the
+    // fact `HttpContext::on_request_headers` recorded may no longer describe
+    // the request the backend receives. Read it again from the edited kawa:
+    // `HttpContext::on_response_headers` accepts a backend 101 only when it
+    // holds (RFC 9110 §7.8).
+    context.upgrade_requested = requests_upgrade(kawa);
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -5587,6 +5596,125 @@ mod affinity_key_tests {
             affinity_key(&hrw, &front, Some(CLIENT), NO_STICKY),
             Some(affinity_key_from_ip(CLIENT.ip())),
             "no sticky cookie on the request: the source IP keys it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod upgrade_request_tests {
+    use std::rc::Rc;
+
+    use super::apply_request_rewrites_and_headers;
+    use crate::{
+        Protocol,
+        pool::Pool,
+        protocol::{
+            http::editor::{HeaderEditMode, HttpContext},
+            mux::GenericHttpStream,
+        },
+        router::HeaderEdit,
+    };
+
+    const UPGRADE_REQUEST: &[u8] =
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    const PLAIN_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+    /// `request` parsed through `HttpContext::on_request_headers`, as the
+    /// H1 frontend parses it, with the context that recorded it.
+    fn parsed(pool: &mut Pool, request: &[u8]) -> (GenericHttpStream, HttpContext) {
+        let mut context = HttpContext::new(
+            rusty_ulid::Ulid::generate(),
+            rusty_ulid::Ulid::generate(),
+            Protocol::HTTP,
+            "127.0.0.1:80"
+                .parse()
+                .expect("test public address must parse"),
+            None,
+            "SOZUBALANCEID".to_owned(),
+            "Sozu-Id".to_owned(),
+            false,
+            false,
+        );
+        let mut kawa: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Request,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        kawa.storage.space()[..request.len()].copy_from_slice(request);
+        kawa.storage.fill(request.len());
+        kawa::h1::parse(&mut kawa, &mut context);
+        assert!(kawa.is_main_phase(), "premise: the request must parse");
+        (kawa, context)
+    }
+
+    fn edit(key: &str, val: &str) -> HeaderEdit {
+        HeaderEdit {
+            key: Rc::from(key.as_bytes()),
+            val: Rc::from(val.as_bytes()),
+            mode: HeaderEditMode::Append,
+        }
+    }
+
+    /// The upgrade fact a backend 101 is judged against describes the
+    /// request the backend receives, operator request-header edits
+    /// included: an edit that deletes `Upgrade` or `Connection` withdraws
+    /// the upgrade, and edits that add both ask for one.
+    ///
+    /// TO SEE THIS RED: drop the `requests_upgrade` re-read at the end of
+    /// `apply_request_rewrites_and_headers`; the deletions keep the
+    /// callback's `true` and the additions its `false`.
+    #[test]
+    fn operator_request_edits_decide_whether_an_upgrade_was_requested() {
+        for (label, deleted) in [
+            ("Upgrade deleted", "Upgrade"),
+            ("Connection deleted", "connection"),
+        ] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, mut context) = parsed(&mut pool, UPGRADE_REQUEST);
+            assert!(context.upgrade_requested, "{label}: premise");
+            apply_request_rewrites_and_headers(
+                &mut kawa,
+                &mut context,
+                None,
+                None,
+                &[edit(deleted, "")],
+            );
+            assert!(
+                !context.upgrade_requested,
+                "{label}: the forwarded request no longer asks for an upgrade"
+            );
+        }
+
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, mut context) = parsed(&mut pool, PLAIN_REQUEST);
+        assert!(!context.upgrade_requested, "premise");
+        apply_request_rewrites_and_headers(
+            &mut kawa,
+            &mut context,
+            None,
+            None,
+            &[edit("Upgrade", "websocket"), edit("Connection", "upgrade")],
+        );
+        assert!(
+            context.upgrade_requested,
+            "the forwarded request asks for the upgrade the operator added"
+        );
+
+        // An edit that touches neither field leaves the fact alone.
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, mut context) = parsed(&mut pool, UPGRADE_REQUEST);
+        apply_request_rewrites_and_headers(
+            &mut kawa,
+            &mut context,
+            None,
+            None,
+            &[edit("X-Tenant", "acme")],
+        );
+        assert!(
+            context.upgrade_requested,
+            "an unrelated edit keeps the upgrade"
         );
     }
 }

@@ -996,7 +996,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // `Linked` arm above either way. When the whole 1xx arrives in one
         // read it parses to `Terminated`, which kawa counts as a main phase, so
         // the `Linked` arm above has already fired and this call is redundant
-        // (`arm_writable` is idempotent).
+        // (`arm_writable` is idempotent). The early wake writes nothing: the
+        // frontend's `ConnectionH1::writable` holds back a head whose parse has
+        // not completed, which `HttpContext::on_response_headers`
+        // (`lib/src/protocol/kawa_h1/editor.rs`) has not judged yet.
         if is_1xx_backend && let StreamState::Linked(token) = stream.state {
             let peer = endpoint.readiness_mut(token);
             peer.arm_writable();
@@ -1060,6 +1063,55 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         let stream = &mut context.streams[stream_id];
         let parts = stream.split(&self.position);
         let kawa = parts.wbuffer;
+        // A response head the backend is still sending has not been judged:
+        // `HttpContext::on_response_headers` (`lib/src/protocol/kawa_h1/editor.rs`)
+        // runs once it is complete, and may refuse it, as it refuses a 101 to
+        // a request that asked no upgrade. kawa nevertheless holds the status
+        // line and every field parsed so far as blocks `prepare` would
+        // serialise, so writing now would hand the client the start of a
+        // response that may become a 502, or be cut. Nothing of it is written
+        // until it is complete; the backend's `ConnectionH1::readable` wakes
+        // this side again then. Two paths reach this point with a head half
+        // parsed: the early 1xx wake of `ConnectionH1::readable`, and a
+        // frontend still writable from the interim response it just wrote
+        // while the next head is parsed from the backend buffer. The H2
+        // frontend has the same gate on `prepare` in
+        // `ConnectionH2::write_streams` (`lib/src/protocol/mux/h2.rs`).
+        //
+        // The pass returns here rather than reaching `h2_transmit::confirm`:
+        // `kawa::Kawa::consume` assumes no block is left unprepared, and a
+        // buffer shift relocates only the prepared output, so the parsed
+        // blocks of the held head would point at moved bytes. A TLS record
+        // still pending is flushed, as the stream-less branch above does.
+        // A kawa still in its `StatusLine` phase holds no block of the head
+        // yet (the status line is pushed once parsed), so only a head that
+        // has started is held.
+        if matches!(self.position, Position::Server)
+            && !kawa.is_main_phase()
+            && !kawa.is_initial()
+            && !kawa.is_error()
+        {
+            debug_assert!(
+                self.io_slices.is_empty() && kawa.out.is_empty(),
+                "an incomplete response head has nothing prepared to write"
+            );
+            if self.socket.socket_wants_write() {
+                let (size, status) = self.socket.socket_write_vectored(&[]);
+                let _ = update_readiness_after_write(size, status, &mut self.readiness);
+                if let Some(result) = self.client_write_failed(status) {
+                    return result;
+                }
+                if self.socket.socket_wants_write() {
+                    // Only after `Continue`: see the same check below.
+                    if status == SocketResult::Continue {
+                        self.readiness.signal_pending_write();
+                    }
+                    return MuxResult::Continue;
+                }
+            }
+            self.readiness.interest.remove(Ready::WRITABLE);
+            return MuxResult::Continue;
+        }
         // Apply per-frontend response-side header edits stashed by the
         // routing layer at request time. Only the Server-position pass
         // touches the response back-kawa; the Client-position pass
@@ -1245,6 +1297,34 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     let kawa = &mut stream.back;
                     match kawa.detached.status_line {
                         kawa::StatusLine::Response { code: 101, .. } => {
+                            // `HttpContext::on_response_headers`
+                            // (`lib/src/protocol/kawa_h1/editor.rs`) fails the
+                            // parse of a 101 to a request that did not ask for
+                            // an upgrade, so none reaches this arm. Should one
+                            // ever do, it has been written already and cannot
+                            // become a 502: the client keeps the 101 and the
+                            // connection closes, rather than being handed to a
+                            // `Pipe` that would carry the client's next
+                            // requests to this backend unrouted. `Mux::close`
+                            // accounts for the stream. The stream is marked
+                            // closing first, as in the interim arm below: a
+                            // TLS close is deferred until `close_notify` is
+                            // flushed and `writable` runs again, and that pass
+                            // must take the `closing-context` exit above
+                            // instead of counting and logging this 101 twice.
+                            debug_assert!(
+                                stream.context.upgrade_requested,
+                                "a 101 reached the upgrade arm for a request that did not ask for one"
+                            );
+                            if !stream.context.upgrade_requested {
+                                incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
+                                error!(
+                                    "{} refusing to tunnel a 101 to a request that did not ask for an upgrade",
+                                    log_context!(self)
+                                );
+                                stream.context.closing = true;
+                                return self.defer_close_for_tls_flush("unsolicited-upgrade");
+                            }
                             debug!("{} ============== HANDLE UPGRADE!", log_context!(self));
                             stream.metrics.backend_stop();
                             let client_rtt = self.rtt();
@@ -2467,6 +2547,7 @@ mod tests {
             forwarding_hop: None,
             access_log_message: None,
             backends_unavailable: false,
+            upgrade_requested: false,
         }
     }
 

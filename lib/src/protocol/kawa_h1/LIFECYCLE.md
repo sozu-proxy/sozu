@@ -652,6 +652,86 @@ receives and the answer the client gets. The H2 side is covered by
 `test_h2_trailer_forbidden_fields_dropped_h2_backend`
 (`e2e/src/tests/h2_security_header_injection.rs`).
 
+### 2.4 A 101 answers only a request that asked for it
+
+A backend's `101 Switching Protocols` hands the rest of the client connection
+to that backend: `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`)
+answers a forwarded 101 with `MuxResult::Upgrade`, and
+`HttpSession::upgrade_mux` (`lib/src/http.rs`) or `HttpsSession::upgrade_mux`
+(`lib/src/https.rs`) turns the session into a `Pipe`, which forwards every
+later client byte to that backend without parsing it. Before this check the
+status code alone decided. A backend that answered 101 to a plain `GET`
+therefore received every request the client sent afterwards, whatever its
+host, path, cluster or cookies, past routing, header editing,
+`strict_sni_binding` and the access log. A backend behind an H2 client had its
+101 forwarded as an interim `:status 101`, which HTTP/2 does not have (RFC
+9113 §8.6).
+
+RFC 9110 §7.8 lets a server send 101 only to a request that asked to switch.
+`requests_upgrade` (`editor.rs`) decides that from the request as forwarded:
+it is HTTP/1.1, it carries a non-empty `Upgrade` field, and a `Connection`
+line lists the `upgrade` option, matched as a case-insensitive list token
+across every line (`has_connection_option`, `editor.rs`). An HTTP/1.0 request
+never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
+`Upgrade` that `Connection` does not nominate asks for nothing (§7.6.1), and
+neither does `Connection: upgrade` without an `Upgrade` field. An H2 request is
+`Version::V20` and `pkawa::handle_header` (`lib/src/protocol/mux/pkawa.rs`)
+refuses both fields in it (RFC 9113 §8.2.2), so it never asks.
+The answer is stored in `HttpContext::upgrade_requested` twice. `on_request_headers`
+records it after the shutdown merge, which withdraws an upgrade. The router's
+`apply_request_rewrites_and_headers` (`lib/src/protocol/mux/router.rs`)
+records it again after operator request-header edits, which can add or delete
+either field. `HttpContext::reset` clears it, so one request's upgrade never
+licenses the next request's 101.
+
+`on_response_headers` refuses a 101 when the flag is clear, right after the
+Content-Length clause of §2.1 and before the status is captured. It
+increments `names::http::BACKEND_UNSOLICITED_UPGRADE`, logs a `warn!` and
+errors the parse. The decision has to be made there. A parsed head is
+serialised to the client, and the 101 arm of `ConnectionH1::writable` runs
+only once the response is completely written, so by then the 101 is on the
+wire and can no longer become a 502. The failed parse takes the path of §2.1:
+`ConnectionH1::readable` ends the backend stream and, the response being
+neither terminated nor kept alive, force-disconnects that backend connection,
+whose protocol state is now unknown. `shared::end_stream_decision` then
+answers 502 to the client, H1 or H2. No byte of the 101 has left by then,
+even when its head arrives over several backend reads: the H1 frontend's
+`ConnectionH1::writable` writes nothing of a response whose head has not
+finished parsing, and `ConnectionH2::write_streams`
+(`lib/src/protocol/mux/h2.rs`) prepares nothing before the main phase. Before
+that gate an H1 client could read the partial 101 head, cut or followed by
+the 502. An interim response forwarded before the 101 was cleared together
+with what it had consumed (`kawa::Kawa::clear`), so the 502 follows it as the
+final response. The access log records that 502 under the routed cluster,
+and `names::http::BACKEND_PARSE_ERRORS` counts it too. A backend that closes
+inside the 101 head is never judged as a 101 and is not counted: the stream
+ends on a dead backend, which is also a 502. The 101 arm of
+`ConnectionH1::writable` keeps a `debug_assert!` on the flag and, should a
+101 ever reach it unasked, counts it, marks the stream closing, and closes
+the connection instead of tunnelling. That 101 has already been written, so
+the client gets no 502 there. The H2-backend twin is the 101 refusal of
+`pkawa::handle_header`.
+
+Covered by `a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused`,
+`a_101_to_a_request_that_asked_for_an_upgrade_is_forwarded`,
+`a_101_to_a_request_forwarded_while_shutting_down_is_refused`,
+`an_h2_request_never_asks_for_an_upgrade` (unit, in `editor.rs`),
+`operator_request_edits_decide_whether_an_upgrade_was_requested` (unit, in
+`lib/src/protocol/mux/router.rs`), and by the probes of
+`e2e/src/tests/h1_unsolicited_upgrade_tests.rs`, which send a second request
+for another cluster behind a refused 101 and check that it never reaches
+the backend that answered, that the refusal is counted once and that the
+backend connection is closed, over HTTP, HTTPS and an H2 client, with
+`test_requested_upgrade_still_tunnels` and
+`test_requested_upgrade_over_tls_still_tunnels` as the positive control. The
+same file splits the 101 head across two backend writes, gated on
+`back_bytes_in` (`test_a_101_head_split_across_two_backend_writes_never_reaches_the_client`,
+`test_a_101_head_cut_by_a_backend_close_never_reaches_the_client`,
+`test_a_101_head_split_behind_an_interim_response_never_reaches_the_client`),
+and scopes the flag to its request on one client connection
+(`test_a_101_to_a_plain_request_after_an_upgrade_request_answered_200_is_refused`,
+`test_a_websocket_upgrade_pipelined_behind_a_plain_request_still_tunnels`).
+
 ---
 
 ## 3. Default Answers
@@ -762,7 +842,9 @@ a wedged session, or a security regression.
    previous request's tags. Pinned by
    `a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags`
    (`lib/src/protocol/mux/h1.rs`) and `test_reset_clears_request_response_state`
-   (`editor.rs`).
+   (`editor.rs`). So is `HttpContext::upgrade_requested` (§2.4): a stale
+   value would let the next request's backend switch the connection with a
+   101 that request never asked for.
 
 5. **`impl kawa::AsBuffer for Checkout` is unique to this module.** It lives at
    `mod.rs`; the orphan rule permits no second impl **for `Checkout`**, so

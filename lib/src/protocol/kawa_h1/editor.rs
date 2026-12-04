@@ -110,6 +110,60 @@ pub(crate) fn has_connection_option(value: &[u8], option: &[u8]) -> bool {
         .any(|listed| compare_no_case(listed.trim_ascii(), option))
 }
 
+/// Whether `request`, as it stands, asks its recipient to switch protocols:
+/// it is HTTP/1.1, carries a non-empty `Upgrade` field, and a `Connection`
+/// line lists the `upgrade` option. RFC 9110 §7.8 lets a server answer 101
+/// only to such a request: `Upgrade` is meaningful only when `Connection`
+/// nominates it (§7.6.1), and a server MUST ignore `Upgrade` in an HTTP/1.0
+/// request. An H2 request is `Version::V20` and never carries either field
+/// (`pkawa::handle_header` refuses connection-specific fields, RFC 9113
+/// §8.2.2), so it never asks. Only non-elided lines are read: they are the
+/// ones the H1 serializer forwards. Read twice per request, by
+/// `HttpContext::on_request_headers` and again by
+/// `apply_request_rewrites_and_headers` (`lib/src/protocol/mux/router.rs`)
+/// once operator request-header edits have run, so the answer describes the
+/// request the backend receives.
+pub(crate) fn requests_upgrade(request: &GenericHttpStream) -> bool {
+    debug_assert!(
+        request.kind == kawa::Kind::Request,
+        "only a request can ask for a protocol upgrade"
+    );
+    let is_http11 = matches!(
+        request.detached.status_line,
+        kawa::StatusLine::Request {
+            version: kawa::Version::V11,
+            ..
+        }
+    );
+    if !is_http11 {
+        return false;
+    }
+    let buf = request.storage.buffer();
+    let mut has_upgrade_field = false;
+    let mut nominates_upgrade = false;
+    for block in &request.blocks {
+        if let kawa::Block::Header(header) = block
+            && !header.is_elided()
+        {
+            let key = header.key.data(buf);
+            let val = header.val.data_opt(buf).unwrap_or_default();
+            if compare_no_case(key, b"upgrade") {
+                has_upgrade_field |= !val.trim_ascii().is_empty();
+            } else if compare_no_case(key, b"connection") {
+                nominates_upgrade |= has_connection_option(val, b"upgrade");
+            }
+        }
+    }
+    let asks = has_upgrade_field && nominates_upgrade;
+    // Post: only an HTTP/1.1 request can ask (RFC 9110 §7.8 has a server
+    // ignore `Upgrade` in HTTP/1.0, and HTTP/2 has no 101).
+    debug_assert!(
+        !asks || is_http11,
+        "only an HTTP/1.1 request can ask for a protocol upgrade"
+    );
+    asks
+}
+
 /// Announce that the connection closes after `message` (RFC 9112 §9.6)
 /// without dropping the options it already lists: removing one would turn
 /// the field it nominates as hop-by-hop into an end-to-end one (RFC 9110
@@ -845,6 +899,17 @@ pub struct HttpContext {
     /// such a stream as routed to a backend (`routed_to_a_backend`,
     /// `lib/src/protocol/mux/h2.rs`). Request-scoped: `reset` clears it.
     pub backends_unavailable: bool,
+    /// The request Sōzu forwarded asked to switch protocols
+    /// (`requests_upgrade`): set by `on_request_headers`, and again by
+    /// `apply_request_rewrites_and_headers`
+    /// (`lib/src/protocol/mux/router.rs`) after operator request-header
+    /// edits. `on_response_headers` refuses a 101 unless it is set, so a
+    /// backend can never turn a connection it was not asked to upgrade
+    /// into a `Pipe` that captures the client's next requests.
+    /// Request-scoped: `reset` clears it. Crate-private like
+    /// `forwarding_hop`: it is this crate's own record, and no code outside
+    /// it may license a 101.
+    pub(crate) upgrade_requested: bool,
 }
 
 /// How `apply_response_header_edits` should interpret a per-edit value.
@@ -1230,6 +1295,7 @@ impl HttpContext {
             forwarding_hop: None,
             access_log_message: None,
             backends_unavailable: false,
+            upgrade_requested: false,
         }
     }
 
@@ -1793,6 +1859,13 @@ impl HttpContext {
         if self.closing {
             merge_connection_options_into_close(request, true);
         }
+        // Read after the shutdown merge above, which may have withdrawn the
+        // upgrade: what is recorded is what the backend is asked.
+        self.upgrade_requested = requests_upgrade(request);
+        debug_assert!(
+            !(self.closing && self.upgrade_requested),
+            "a shutting-down request must never ask for an upgrade"
+        );
         // Inject "X-Request-Id" derived from the request ULID when the client
         // (or upstream LB) did not already supply one. When already present,
         // the header is left untouched in the block list — preserving the
@@ -1895,6 +1968,53 @@ impl HttpContext {
             response
                 .parsing_phase
                 .error("Content-Length is not 1*DIGIT".into());
+            return;
+        }
+
+        // A 101 switches the rest of the client connection to whatever the
+        // backend speaks: `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`)
+        // answers it with `MuxResult::Upgrade`, and `HttpSession::upgrade_mux`
+        // (`lib/src/http.rs`) / `HttpsSession::upgrade_mux` (`lib/src/https.rs`)
+        // hand the session to a `Pipe` that forwards every later client byte
+        // to this backend, unrouted. RFC 9110 §7.8 lets a server send 101
+        // only to a request that asked for it (`requests_upgrade`); one that
+        // answers 101 to anything else — a plain GET, an HTTP/1.0 request, an
+        // `Upgrade` its `Connection` does not nominate, any H2 request (RFC
+        // 9113 §8.6 has no 101) — would otherwise capture the client's next
+        // requests, whatever their host, cluster or cookies, past routing,
+        // header editing, `strict_sni_binding` and the access log. Such a
+        // response is invalid: failing the parse here, before the status is
+        // captured, takes the same path as the Content-Length clause above —
+        // `ConnectionH1::readable` ends the backend stream and closes that
+        // connection, whose protocol state is now unknown, and
+        // `shared::end_stream_decision` answers the client 502. No byte of
+        // the 101 has reached the client by then: the H1 frontend's
+        // `ConnectionH1::writable` holds a head back until its parse
+        // completes, and the H2 frontend's `ConnectionH2::write_streams`
+        // (`lib/src/protocol/mux/h2.rs`) prepares nothing before the main
+        // phase. An interim response forwarded before the 101 was cleared
+        // with what it had consumed, so the 502 follows it as the final
+        // response. The H2-backend twin is the `101` refusal of
+        // `pkawa::handle_header` (`lib/src/protocol/mux/pkawa.rs`).
+        if matches!(
+            response.detached.status_line,
+            kawa::StatusLine::Response { code: 101, .. }
+        ) && !self.upgrade_requested
+        {
+            incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
+            warn!(
+                "{} rejecting response: 101 Switching Protocols to a request that did not ask for an upgrade",
+                self.log_context()
+            );
+            response
+                .parsing_phase
+                .error("101 Switching Protocols to a request that did not ask for it".into());
+            // Post: the refused 101 can no longer be forwarded, and its
+            // status was not captured for the access log.
+            debug_assert!(
+                response.is_error() && self.status != Some(101),
+                "an unsolicited 101 must fail the parse before its status is captured"
+            );
             return;
         }
 
@@ -2368,6 +2488,9 @@ impl HttpContext {
         self.headers_response.clear();
         self.trailer_fields = 0;
         self.backends_unavailable = false;
+        // A stale `true` would let the next request's backend answer 101 to
+        // a request that never asked for it.
+        self.upgrade_requested = false;
         // Note: tls_server_name, tls_version, tls_cipher, tls_alpn,
         // strict_sni_binding, elide_x_real_ip, send_x_real_ip,
         // forwarded_headers and max_trailer_fields are
@@ -2390,7 +2513,8 @@ impl HttpContext {
                 && self.redirect_status.is_none()
                 && self.headers_response.is_empty()
                 && self.trailer_fields == 0
-                && !self.backends_unavailable,
+                && !self.backends_unavailable
+                && !self.upgrade_requested,
             "reset() must clear all request-scoped state"
         );
         debug_assert!(
@@ -2647,6 +2771,7 @@ mod tests {
             val: b"HIT".to_vec(),
             mode: HeaderEditMode::Append,
         });
+        ctx.upgrade_requested = true;
 
         ctx.reset(Ulid::generate());
 
@@ -2677,6 +2802,9 @@ mod tests {
         assert!(ctx.tags.is_none());
         assert!(ctx.frontend_redirect_template.is_none());
         assert!(ctx.redirect_status.is_none());
+        // One request asking for an upgrade must not let the backend of the
+        // next one switch the connection with a 101 it was never asked for.
+        assert!(!ctx.upgrade_requested);
     }
 
     #[test]
@@ -4507,7 +4635,16 @@ mod tests {
         pool: &mut crate::pool::Pool,
         bytes: &[u8],
     ) -> (GenericHttpStream, HttpContext) {
-        let mut ctx = make_context();
+        parse_response_on(pool, make_context(), bytes)
+    }
+
+    /// `parse_response` on `ctx`, which may already have edited the request
+    /// the response answers.
+    fn parse_response_on(
+        pool: &mut crate::pool::Pool,
+        mut ctx: HttpContext,
+        bytes: &[u8],
+    ) -> (GenericHttpStream, HttpContext) {
         let mut kawa: GenericHttpStream = kawa::Kawa::new(
             kawa::Kind::Response,
             kawa::Buffer::new(
@@ -4955,9 +5092,11 @@ mod tests {
     /// `HttpContext::on_response_headers` to 1xx responses too.
     #[test]
     fn an_http10_101_keeps_its_connection_upgrade() {
-        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
-        let (mut kawa, ctx) = parse_response(
+        let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+        let (_request, ctx) = parse_request(&mut pool, UPGRADE_REQUEST);
+        let (mut kawa, ctx) = parse_response_on(
             &mut pool,
+            ctx,
             b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
         );
         assert!(
@@ -5246,8 +5385,14 @@ mod tests {
             ("100", b"HTTP/1.1 100 Continue\r\n\r\n", &[]),
         ];
         for (label, bytes, want) in cases {
-            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
-            let (mut kawa, ctx) = parse_closing(&mut pool, kawa::Kind::Response, bytes);
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            // The shutdown starts once the upgrade request was forwarded: a
+            // request edited while shutting down asks for no upgrade
+            // (`a_shutting_down_request_does_not_upgrade`), and a 101 to it
+            // would be refused before this editing.
+            let (_request, mut ctx) = parse_request(&mut pool, UPGRADE_REQUEST);
+            ctx.closing = true;
+            let (mut kawa, ctx) = parse_response_on(&mut pool, ctx, bytes);
             assert!(
                 ctx.keep_alive_backend,
                 "{label}: an interim response leaves keep_alive_backend alone"
@@ -5259,6 +5404,172 @@ mod tests {
                 "{label}: the interim Connection lines are forwarded as sent, got {wire:?}"
             );
         }
+    }
+
+    // ── a 101 answers only a request that asked for it ─────────────────
+
+    /// A WebSocket upgrade request, as a browser sends it.
+    const UPGRADE_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+
+    const SWITCHING_PROTOCOLS: &[u8] =
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+
+    /// `request` parsed on a fresh context, then `response` parsed on that
+    /// context, as the backend side of one H1 stream parses it.
+    fn answer(
+        pool: &mut crate::pool::Pool,
+        request: &[u8],
+        response: &[u8],
+    ) -> (bool, GenericHttpStream, HttpContext) {
+        let (_request, ctx) = parse_request(pool, request);
+        let asked = ctx.upgrade_requested;
+        let mut ctx = ctx;
+        let mut kawa: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Response,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        kawa.storage.space()[..response.len()].copy_from_slice(response);
+        kawa.storage.fill(response.len());
+        kawa::h1::parse(&mut kawa, &mut ctx);
+        (asked, kawa, ctx)
+    }
+
+    /// RFC 9110 §7.8: a server sends 101 only to a request whose `Upgrade`
+    /// field its `Connection` field nominates (§7.6.1), and ignores
+    /// `Upgrade` in an HTTP/1.0 request. A 101 to any other request is an
+    /// invalid response; forwarded, it would hand the rest of the client
+    /// connection to that backend (`ConnectionH1::writable` answers it with
+    /// `MuxResult::Upgrade`). It fails the parse, which the mux answers 502,
+    /// and its status is never recorded.
+    ///
+    /// TO SEE THIS RED: delete the unsolicited-101 clause of
+    /// `HttpContext::on_response_headers`; every row parses clean.
+    #[test]
+    fn a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused() {
+        let cases: [(&str, &[u8]); 7] = [
+            ("plain GET", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            (
+                "Upgrade not nominated by Connection",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n",
+            ),
+            (
+                "Upgrade without Connection",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+            ),
+            (
+                "Connection: upgrade without Upgrade",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\n\r\n",
+            ),
+            (
+                "a token that only starts with upgrade",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: upgraded\r\n\r\n",
+            ),
+            (
+                "an empty Upgrade field",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \r\nConnection: Upgrade\r\n\r\n",
+            ),
+            (
+                "HTTP/1.0",
+                b"GET / HTTP/1.0\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            ),
+        ];
+        for (label, request) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, request, SWITCHING_PROTOCOLS);
+            assert!(!asked, "{label}: the request does not ask for an upgrade");
+            assert!(
+                kawa.is_error(),
+                "{label}: the unsolicited 101 must fail the response, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_ne!(
+                ctx.status,
+                Some(101),
+                "{label}: the refused 101 must not reach the access log"
+            );
+        }
+    }
+
+    /// The positive space of the same rule: an HTTP/1.1 request whose
+    /// `Connection` lists `upgrade` — as a list token, in any case, with
+    /// optional whitespace, on any of several lines — beside a non-empty
+    /// `Upgrade` asks for the switch, and the 101 is forwarded with its
+    /// status recorded.
+    ///
+    /// TO SEE THIS RED: compare each whole `Connection` value with
+    /// `upgrade` in `requests_upgrade` instead of matching a list token.
+    #[test]
+    fn a_101_to_a_request_that_asked_for_an_upgrade_is_forwarded() {
+        let cases: [(&str, &[u8]); 4] = [
+            ("Connection: Upgrade", UPGRADE_REQUEST),
+            (
+                "a token list",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n",
+            ),
+            (
+                "case and whitespace",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: KEEP-ALIVE ,  upgrade\r\n\r\n",
+            ),
+            (
+                "several Connection lines",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n",
+            ),
+        ];
+        for (label, request) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, request, SWITCHING_PROTOCOLS);
+            assert!(asked, "{label}: the request asks for an upgrade");
+            assert!(
+                !kawa.is_error(),
+                "{label}: the requested 101 must parse, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_eq!(ctx.status, Some(101), "{label}: the 101 is recorded");
+        }
+    }
+
+    /// A shutting-down Sōzu withdraws the upgrade from the request it
+    /// forwards (`a_shutting_down_request_does_not_upgrade`), so a backend
+    /// that answers 101 anyway answers a request that did not ask.
+    ///
+    /// TO SEE THIS RED: read `requests_upgrade` before the shutdown merge
+    /// of `HttpContext::on_request_headers`.
+    #[test]
+    fn a_101_to_a_request_forwarded_while_shutting_down_is_refused() {
+        let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+        let (_request, ctx) = parse_closing(&mut pool, kawa::Kind::Request, UPGRADE_REQUEST);
+        assert!(!ctx.upgrade_requested, "the shutdown withdrew the upgrade");
+        let mut ctx = ctx;
+        let mut kawa: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Response,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        kawa.storage.space()[..SWITCHING_PROTOCOLS.len()].copy_from_slice(SWITCHING_PROTOCOLS);
+        kawa.storage.fill(SWITCHING_PROTOCOLS.len());
+        kawa::h1::parse(&mut kawa, &mut ctx);
+        assert!(kawa.is_error(), "the 101 must be refused");
+    }
+
+    /// An H2 request reaches this editor too (`pkawa::handle_header`,
+    /// `lib/src/protocol/mux/pkawa.rs`) and can never ask for a 101: HTTP/2
+    /// has none (RFC 9113 §8.6) and refuses `Upgrade` and `Connection`
+    /// (§8.2.2). Its `Version::V20` alone answers `false`, even with both
+    /// fields present.
+    #[test]
+    fn an_h2_request_never_asks_for_an_upgrade() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, _ctx) = parse_request(&mut pool, UPGRADE_REQUEST);
+        assert!(requests_upgrade(&kawa), "premise: the H1 request asks");
+        if let kawa::StatusLine::Request { version, .. } = &mut kawa.detached.status_line {
+            *version = kawa::Version::V20;
+        }
+        assert!(!requests_upgrade(&kawa), "an H2 request never asks");
     }
 
     // ── chunked request trailers: elision and field bound ──────────────
