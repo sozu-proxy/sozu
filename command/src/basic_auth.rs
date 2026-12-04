@@ -5,13 +5,13 @@
 //! * **legacy**: `<user>:<hex(sha256(password))>`. The digest is unsalted, so
 //!   identical passwords share one value and a precomputed table cracks it;
 //! * **salted**: `<user>:$hmac-sha256$<hex(salt)>$<hex(mac)>`, where the salt
-//!   is [`SALT_LEN`] random bytes and
+//!   is [`SALT_LEN`](crate::basic_auth::SALT_LEN) random bytes and
 //!   `mac = HMAC-SHA256(key = salt, message = sha256(password))`.
 //!
 //! The salted form carries its own salt, so a saved state, a hot-upgrade
 //! handover and every `AddCluster` replay keep it without a protocol change.
 //! The main process salts every legacy entry before it reaches its state and
-//! the workers ([`salt_authorized_hashes`]): it reuses the salt of the entry
+//! the workers ([`salt_authorized_hashes`](crate::basic_auth::salt_authorized_hashes)): it reuses the salt of the entry
 //! the state already holds when that entry verifies the same password, and
 //! draws a new one otherwise. Workers verify both forms and never draw a salt,
 //! because the salt has to be the same in the main and in every worker for
