@@ -813,10 +813,19 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   cargo-audit:
     name: cargo audit
-    runs-on: ubuntu-latest
+    # Canary for the self-hosted runners on Clever Cloud (label `clever-sozu`):
+    # the first job to run there, chosen because it exercises the checkout, the
+    # toolchain action, the cache and a real compilation without needing Docker,
+    # `sudo` or a user namespace. A pull request from a fork stays on a
+    # GitHub-hosted runner, since those machines are not recreated between two
+    # jobs. To send the job back, replace the expression with `ubuntu-latest`.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 10
     steps:
+      # The self-hosted image carries protobuf-compiler and a job there has no
+      # `sudo`, so the installation only runs on a GitHub-hosted runner.
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Checkout sources
