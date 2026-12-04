@@ -739,9 +739,28 @@ groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
 | `secp384r1` / `P-384` | NIST P-384 ECDHE                          | All providers                                       |
 | `X25519MLKEM768`      | Post-quantum hybrid (X25519 + ML-KEM 768) | `crypto-aws-lc-rs`, `crypto-openssl` (OpenSSL 3.5+) |
 
-Unknown or unsupported group names are silently skipped with a log warning. This
-allows using the same configuration across different crypto providers — for
-example, `X25519MLKEM768` is safely ignored when building with `crypto-ring`.
+Unknown or unsupported group names are skipped. One warning gives their count,
+shows at most the first 8, each cut to 32 characters, and names the compiled
+crypto provider (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl` or
+`fips`). The main process and each worker log each distinct such warning once,
+not once per listener, remembering up to 32 distinct warnings, after which
+every occurrence is logged. This allows using the same configuration across
+different crypto providers — for example, `X25519MLKEM768` is skipped when building with
+`crypto-ring`, so with the default `groups_list` a `crypto-ring` build logs
+that warning once in the main process and once in each worker.
+
+If none of the configured names is supported, the listener is not refused: it
+offers the provider's default groups, the ones an empty `groups_list` selects,
+and a warning naming the listener and listing them is logged each time the
+listener's TLS context is built. Under `fips` those defaults are already
+limited to the groups a `fips` build offers for an empty `groups_list`, so the
+fallback never adds one.
+
+When the listener is left with no ML-KEM group, because a skipped name asked
+for one or the fallback defaults have none, the warning says plainly that
+post-quantum key exchange is NOT offered and only classical groups are served.
+These warnings are logged at the `warn` level: `log_level` must be `warn` or
+more verbose (`info`, `debug`, `trace`) for them to appear.
 
 **Examples:**
 

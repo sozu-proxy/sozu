@@ -511,7 +511,20 @@ cipher_list = [
 #   - "secp384r1" / "P-384"     — NIST P-384 ECDHE
 #   - "X25519MLKEM768"          — Post-quantum hybrid (X25519 + ML-KEM 768)
 #                                 Only available with crypto-aws-lc-rs or crypto-openssl (OpenSSL 3.5+).
-#                                 Silently skipped if the compiled provider does not support it.
+#                                 Skipped with a warning if the compiled provider does not support it.
+#
+# Unknown or unsupported names are skipped. One warning gives their count, shows
+# at most the first 8 (each cut to 32 characters) and names the compiled crypto
+# provider (crypto-ring, crypto-aws-lc-rs, crypto-openssl or fips). The main
+# process and each worker log each distinct such warning once, not once per
+# listener, remembering up to 32 distinct warnings, after which every occurrence
+# is logged. If none of the names is supported, the listener falls back to the
+# provider's default groups instead of being refused, with a warning naming the
+# listener each time its TLS context is built. When a skipped name asked
+# for ML-KEM, or the fallback defaults have none, and the listener is left with no
+# ML-KEM group, the warning says plainly that post-quantum key exchange is NOT
+# offered and only classical groups are served. These are warn-level lines:
+# they need log_level = "warn" or more verbose ("info", "debug", "trace").
 #
 # Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"].
 # The default order prioritizes post-quantum protection when the provider supports it,

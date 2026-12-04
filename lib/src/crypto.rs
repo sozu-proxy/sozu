@@ -211,6 +211,19 @@ pub fn cipher_suite_by_name(name: &str) -> Option<rustls::SupportedCipherSuite> 
     resolved
 }
 
+/// Cargo feature of the crypto provider this build runs, chosen by the
+/// `fips > ring > aws-lc-rs > openssl` precedence chain above. Log lines
+/// name it so an operator can tell why a configured name did not resolve.
+pub(crate) const PROVIDER_FEATURE: &str = if cfg!(feature = "fips") {
+    "fips"
+} else if cfg!(feature = "crypto-ring") {
+    "crypto-ring"
+} else if cfg!(feature = "crypto-aws-lc-rs") {
+    "crypto-aws-lc-rs"
+} else {
+    "crypto-openssl"
+};
+
 /// Compile-time precedence-chain assertions: encode the `fips > ring >
 /// aws-lc-rs > openssl` resolution that the `#[cfg(...)]` gates on the
 /// `pub use` blocks above implement. Called from the runtime provider lookups
@@ -607,5 +620,42 @@ mod tests {
         assert!(cipher_suite_by_name("").is_none());
         // OpenSSL-style names should NOT match (this was the old bug)
         assert!(cipher_suite_by_name("TLS_AES_256_GCM_SHA384").is_none());
+    }
+
+    // `PROVIDER_FEATURE` must name the provider the `pub use` arms above
+    // select. Each test carries the cfg gate of one arm, so exactly one runs
+    // in any build and a drift between the constant and the arms fails it.
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn provider_feature_names_the_fips_arm() {
+        assert_eq!(PROVIDER_FEATURE, "fips");
+    }
+
+    #[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+    #[test]
+    fn provider_feature_names_the_ring_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-ring");
+    }
+
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "fips"),
+        not(feature = "crypto-ring")
+    ))]
+    #[test]
+    fn provider_feature_names_the_aws_lc_rs_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-aws-lc-rs");
+    }
+
+    #[cfg(all(
+        feature = "crypto-openssl",
+        not(feature = "fips"),
+        not(feature = "crypto-ring"),
+        not(feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn provider_feature_names_the_openssl_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-openssl");
     }
 }
