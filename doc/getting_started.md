@@ -13,7 +13,9 @@ After you did that, `Rust` should be fully installed.
 
 `sozu` is published on [crates.io][cr].
 
-To install them, you only have to do `cargo install sozu`.
+To install them, you only have to do `cargo install sozu`. This builds the default
+`crypto-aws-lc-rs` provider, which needs `protoc` and a C compiler; see
+[Choosing a crypto provider](#choosing-a-crypto-provider) for the ring build.
 
 They will be built and available in the `~/.cargo/bin` folder.
 
@@ -130,21 +132,21 @@ See the [configuration reference](./configure.md) for all HTTP/2 options, or the
 
 ### Choosing a crypto provider
 
-Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multiple cryptographic backends, selected at compile time via feature flags. Only one crypto provider can be enabled at a time.
+Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multiple cryptographic backends, selected at compile time via feature flags. Only one provider is used at runtime: when several provider features are compiled in, the precedence chain `fips > ring > aws-lc-rs > openssl` selects one.
 
 | Feature | Backend | Notes |
 |---------|---------|-------|
-| `crypto-ring` (default) | [ring](https://github.com/briansmith/ring) | No extra system dependencies |
-| `crypto-aws-lc-rs` | [AWS-LC](https://github.com/aws/aws-lc-rs) | Post-quantum key exchange support. Requires `cmake` |
-| `crypto-openssl` | [OpenSSL](https://www.openssl.org/) (via rustls-openssl) | Uses the system OpenSSL. Requires `cmake` and OpenSSL dev headers |
-| `fips` | AWS-LC in FIPS mode | FIPS 140-3 compliance. Requires `cmake` |
+| `crypto-aws-lc-rs` (default) | [AWS-LC](https://github.com/aws/aws-lc-rs) | Post-quantum hybrid key exchange (`X25519MLKEM768`). Needs a C compiler: `aws-lc-sys` builds a non-FIPS AWS-LC with the `cc` crate and pregenerated bindings, so neither `cmake` nor bindgen is required; `cmake` remains its fallback (for instance under `AWS_LC_SYS_CMAKE_BUILDER=1`) |
+| `crypto-ring` | [ring](https://github.com/briansmith/ring) | No post-quantum group. Needs a C compiler |
+| `crypto-openssl` | [OpenSSL](https://www.openssl.org/) (via rustls-openssl) | Uses the system OpenSSL. Requires OpenSSL dev headers |
+| `fips` | AWS-LC in FIPS mode | FIPS 140-3 compliance. Requires `cmake`, Go and Perl |
 
 ```bash
-# Default build (ring)
+# Default build (AWS-LC, post-quantum hybrid key exchange)
 cd bin && cargo build --release --locked
 
-# AWS-LC with post-quantum support
-cd bin && cargo build --release --locked --no-default-features --features crypto-aws-lc-rs
+# ring instead of AWS-LC: replace the default provider, keep the allocator
+cd bin && cargo build --release --locked --no-default-features --features jemallocator,crypto-ring
 
 # OpenSSL backend
 cd bin && cargo build --release --locked --no-default-features --features crypto-openssl
@@ -154,7 +156,18 @@ cd bin && cargo build --release --locked --no-default-features --features fips
 ```
 
 > When using `--no-default-features`, the `jemallocator` allocator is also disabled.
-> Add it back explicitly if desired: `--features jemallocator,crypto-aws-lc-rs`.
+> Add it back explicitly if desired: `--features jemallocator,crypto-ring`.
+>
+> `--features crypto-ring` without `--no-default-features` also yields a ring
+> binary, because the precedence chain ranks ring above the default aws-lc-rs,
+> but it still compiles AWS-LC. Use `--no-default-features` to leave it out.
+>
+> `aws-lc-sys` (and `aws-lc-fips-sys` for `fips`) links a system AWS-LC instead
+> of building its vendored copy when `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR` /
+> `OPENSSL_LIB_DIR` or pkg-config expose an install that passes its probe. For a
+> build that always carries the AWS-LC of the locked crate version, as the
+> release workflow, the Dockerfile and the RPM and Arch packages do, set
+> `AWS_LC_SYS_USE_SYSTEM=0` (`AWS_LC_FIPS_SYS_USE_SYSTEM=0` for `fips`).
 >
 > On FreeBSD and NetBSD the bundled jemalloc is never linked, even with the
 > default feature set: the `jemallocator` Cargo dep is filtered out at the

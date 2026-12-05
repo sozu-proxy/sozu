@@ -378,12 +378,11 @@ alone never spins it.
 On the wire a TLS 1.3 handshake costs the server one `writev(2)` for its flight
 (ServerHello, ChangeCipherSpec, encrypted handshake messages) and one for the
 session tickets (`send_tls13_tickets`, four by default; `0` removes that
-write). With `crypto-ring`, the provider of the default build (`bin/Cargo.toml`,
-`lib/Cargo.toml`, the Dockerfile, the RPM and Arch packages), each handshake also
-costs 15 `getrandom(2)`, one per random draw, because ring reads the kernel
-directly; a build with `crypto-aws-lc-rs` draws from a thread-local DRBG and
-issues none on this path ([`hot_path_zero_copy.md`](./hot_path_zero_copy.md)
-§3.13).
+write). With `crypto-ring`, each handshake also costs 15 `getrandom(2)`, one
+per random draw, because ring reads the kernel directly; `crypto-aws-lc-rs`, the
+default of the Cargo manifests, the Dockerfile and the RPM and Arch packages
+from the release after 2.3.7 (CHANGELOG: default crypto provider), draws from a thread-local DRBG and issues none on this path
+([`hot_path_zero_copy.md`](./hot_path_zero_copy.md) §3.13).
 
 ### 4.1 SNI / `:authority` binding
 

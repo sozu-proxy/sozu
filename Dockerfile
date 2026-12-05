@@ -26,7 +26,13 @@ RUN apk add --no-cache \
   protobuf \
   protobuf-dev
 
-ARG CRYPTO_PROVIDER=crypto-ring
+# The provider defaults to `crypto-aws-lc-rs`, as the `sozu` binary's Cargo
+# default does; `--build-arg CRYPTO_PROVIDER=crypto-ring` builds a ring-only
+# image. The build below passes `--no-default-features`, so exactly the named
+# provider is compiled. A non-FIPS aws-lc-sys builds AWS-LC with `build-base`'s
+# C compiler and its pregenerated bindings for `x86_64-unknown-linux-musl` and
+# `aarch64-unknown-linux-musl`; `cmake` stays installed as its fallback.
+ARG CRYPTO_PROVIDER=crypto-aws-lc-rs
 
 # Provider-specific build dependencies: `crypto-openssl` links OpenSSL
 # statically, and `fips` builds aws-lc's FIPS module, whose CMake build needs
@@ -35,6 +41,13 @@ RUN case "${CRYPTO_PROVIDER}" in \
   crypto-openssl) apk add --no-cache openssl-dev openssl-libs-static ;; \
   fips) apk add --no-cache go perl ;; \
   esac
+
+# aws-lc-sys and aws-lc-fips-sys link a system AWS-LC instead of building the
+# vendored one whenever `OPENSSL_DIR` or pkg-config points at an install that
+# passes their probe; `0` skips that detection, so the image always carries
+# the AWS-LC of the locked crate version.
+ENV AWS_LC_SYS_USE_SYSTEM=0 \
+  AWS_LC_FIPS_SYS_USE_SYSTEM=0
 
 COPY . /usr/src/sozu
 WORKDIR /usr/src/sozu

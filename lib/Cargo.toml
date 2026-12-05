@@ -86,18 +86,22 @@ name = "local_drain"
 harness = false
 
 [features]
-# `crypto-ring` is enabled by default so `cargo {build,test} -p sozu-lib`
-# (no explicit features) compiles out of the box. Downstream binaries
-# already override via their own `default = ["crypto-ring", ...]` entries
-# in `bin/Cargo.toml`. CI matrix jobs pass `--no-default-features
-# --features <provider>` to pick a specific provider. When several
-# provider features are enabled at once (e.g. `cargo doc --all-features`,
-# or `cargo build --features fips` layered on top of the default
-# `crypto-ring`), the precedence chain in `lib/src/crypto.rs`
-# (`fips > ring > aws-lc-rs > openssl`) selects deterministically.
-# `fips` always wins so a `--features fips` binary genuinely runs
-# aws-lc-rs in FIPS mode rather than silently falling back to ring.
-default = ["crypto-ring"]
+# `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
+# sozu-lib` (no explicit features) compiles out of the box, with the same
+# provider as the `sozu` binary's own `default = ["jemallocator",
+# "crypto-aws-lc-rs"]` in `bin/Cargo.toml`. The two defaults must agree:
+# a workspace-wide `cargo build` or `cargo test --workspace` unifies this
+# crate's features across every member, and a ring default here would
+# join the binary's aws-lc-rs and win the chain below. CI matrix jobs pass
+# `--no-default-features --features <provider>` to pick a specific
+# provider. When several provider features are enabled at once (e.g.
+# `cargo doc --all-features`, or `cargo build --features crypto-ring`
+# layered on top of the default `crypto-aws-lc-rs`), the precedence chain
+# in `lib/src/crypto.rs` (`fips > ring > aws-lc-rs > openssl`) selects
+# deterministically. `fips` always wins so a `--features fips` binary
+# genuinely runs aws-lc-rs in FIPS mode rather than silently falling back
+# to ring.
+default = ["crypto-aws-lc-rs"]
 # Exposes `#[cfg(any(test, feature = "e2e-hooks"))]` test-injection APIs in
 # the mux layer (`Connection::new_h2_client` pool-failure injection,
 # `ConnectionH2::__test_set_last_stream_id`). Consumed by the `sozu-e2e`
@@ -108,10 +112,10 @@ e2e-hooks = []
 # Compile-time crypto provider selection. At least one of crypto-ring /
 # crypto-aws-lc-rs / crypto-openssl must be enabled; lib/src/crypto.rs
 # emits compile_error! when none are. When several are enabled at once
-# (notably under `cargo build --all-features` or when `--features fips`
-# is layered on top of the default `crypto-ring`), the precedence chain
-# in crypto.rs (`fips > ring > aws-lc-rs > openssl`) selects
-# deterministically. `fips` implies crypto-aws-lc-rs and enables
+# (notably under `cargo build --all-features` or when `--features
+# crypto-ring` is layered on top of the default `crypto-aws-lc-rs`), the
+# precedence chain in crypto.rs (`fips > ring > aws-lc-rs > openssl`)
+# selects deterministically. `fips` implies crypto-aws-lc-rs and enables
 # rustls's FIPS profile via aws-lc-rs's FIPS build (see rustls-0.23.38
 # Cargo.toml: fips = [aws_lc_rs, aws-lc-rs?/fips]); because `fips` wins
 # the chain, a `--features fips` binary always runs aws-lc-rs in FIPS
