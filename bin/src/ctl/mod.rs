@@ -61,6 +61,10 @@ pub enum CtlError {
     WrongResponse(Response),
     #[error("could not setup the logger: {0}")]
     SetupLogging(LogError),
+    #[error("could not read the password from standard input: {0}")]
+    ReadPassword(std::io::Error),
+    #[error("could not draw a Basic-auth salt: {0}")]
+    DrawSalt(String),
     #[error("could not resolve path for {0} : {1}")]
     ResolvePath(String, std::io::Error),
     #[error(
@@ -88,6 +92,38 @@ pub enum CtlError {
     },
 }
 
+/// Read a password from `input`, dropping one trailing `\n` or `\r\n` so
+/// `echo` and `printf %s` give the same entry, and render the salted
+/// `authorized_hashes` entry of `username` for it under a fresh salt.
+fn hash_password(username: &str, mut input: impl std::io::Read) -> Result<String, CtlError> {
+    if !request_builder::looks_like_username(username) {
+        return Err(CtlError::ArgsNeeded(
+            "a username made of [A-Za-z0-9_-]".to_owned(),
+            format!("got {username:?}"),
+        ));
+    }
+    let mut password = Vec::new();
+    input
+        .read_to_end(&mut password)
+        .map_err(CtlError::ReadPassword)?;
+    if password.last() == Some(&b'\n') {
+        password.pop();
+        if password.last() == Some(&b'\r') {
+            password.pop();
+        }
+    }
+    if password.is_empty() {
+        return Err(CtlError::ArgsNeeded(
+            "a password on standard input".to_owned(),
+            "got an empty one".to_owned(),
+        ));
+    }
+    let entry = sozu_command_lib::basic_auth::hash_password(username, &password)
+        .map_err(|error| CtlError::DrawSalt(error.to_string()));
+    password.fill(0);
+    entry
+}
+
 pub struct CommandManager {
     channel: Channel<Request, Response>,
     /// read timeout of a command's answer, `None` waits without a limit
@@ -98,6 +134,17 @@ pub struct CommandManager {
 }
 
 pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
+    // `config hash-password` needs neither a configuration file nor the main
+    // process: it only turns a password into an `authorized_hashes` entry.
+    if let SubCmd::Config {
+        cmd: ConfigCmd::HashPassword { username },
+    } = &args.cmd
+    {
+        let entry = hash_password(username, std::io::stdin().lock())?;
+        println!("{entry}");
+        return Ok(());
+    }
+
     let config_path = get_config_file_path(&args).map_err(CtlError::GetConfig)?;
 
     // `config check` validates the whole file, backend names included; any
@@ -328,5 +375,33 @@ mod tests {
     #[test]
     fn non_zero_timeout_bounds_the_read() {
         assert_eq!(read_timeout(1_000), Some(Duration::from_secs(1)));
+    }
+
+    fn verifies(entry: &str, username: &str, password: &[u8]) -> bool {
+        use sozu_command_lib::basic_auth::{
+            AuthorizedHash, parse_authorized_hash, password_digest, salted_mac,
+        };
+        matches!(
+            parse_authorized_hash(entry),
+            Some(AuthorizedHash::Salted { username: u, salt, mac })
+                if u == username && salted_mac(&salt, &password_digest(password)) == mac
+        )
+    }
+
+    #[test]
+    fn hash_password_drops_one_trailing_newline() {
+        for input in [&b"secret"[..], b"secret\n", b"secret\r\n"] {
+            let entry = hash_password("admin", input).expect("an entry");
+            assert!(verifies(&entry, "admin", b"secret"), "{input:?} -> {entry}");
+        }
+        let entry = hash_password("admin", &b"secret\n\n"[..]).expect("an entry");
+        assert!(verifies(&entry, "admin", b"secret\n"));
+    }
+
+    #[test]
+    fn hash_password_refuses_an_empty_password_or_a_bad_username() {
+        assert!(hash_password("admin", &b"\n"[..]).is_err());
+        assert!(hash_password("ad:min", &b"secret"[..]).is_err());
+        assert!(hash_password("", &b"secret"[..]).is_err());
     }
 }

@@ -3519,10 +3519,12 @@ pub struct FileClusterConfig {
     /// port is used. Lets operators front a non-standard HTTPS port (e.g.
     /// 8443) on the redirect target while keeping `https_redirect = true`.
     pub https_redirect_port: Option<u32>,
-    /// Authorized credentials for HTTP basic authentication, formatted as
-    /// `username:hex(sha256(password))` (lower-case hex). Empty list
-    /// disables auth even when a frontend sets `required_auth = true` —
-    /// such requests are rejected with 401.
+    /// Authorized credentials for HTTP basic authentication, each the salted
+    /// `username:$hmac-sha256$<hex(salt)>$<hex(mac)>` or the legacy unsalted
+    /// `username:hex(sha256(password))` (lower-case hex), which the main
+    /// process salts before storing it (see `command/src/basic_auth.rs`).
+    /// Empty list disables auth even when a frontend sets
+    /// `required_auth = true` — such requests are rejected with 401.
     pub authorized_hashes: Option<Vec<String>>,
     /// Realm string emitted in `WWW-Authenticate: Basic realm="…"` when
     /// an unauthenticated request is rejected. Treated as an opaque
