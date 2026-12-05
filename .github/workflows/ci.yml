@@ -82,7 +82,7 @@ jobs:
             experimental: false
             runner: ubuntu-latest
           # `msrv-bare` baseline: only the workspace defaults
-          # (`jemallocator + crypto-ring`). Catches breakage when the
+          # (`jemallocator + crypto-aws-lc-rs`). Catches breakage when the
           # optional features (`opentelemetry`, `splice`, `simd`) are
           # *off* and only the default-features path is built. Mirrors
           # `cargo install sozu` for a fresh user install.

@@ -96,7 +96,13 @@ num_cpus = { workspace = true }
 jemallocator = { workspace = true, optional = true }
 
 [features]
-default = ["jemallocator", "crypto-ring"]
+# aws-lc-rs is the default provider: it carries the post-quantum hybrid
+# X25519MLKEM768 key exchange. For a ring build, replace the provider
+# rather than adding one: `--no-default-features --features
+# jemallocator,crypto-ring`. Adding `--features crypto-ring` on top of the
+# default also selects ring (the precedence chain in `lib/src/crypto.rs`
+# ranks ring above aws-lc-rs) but still compiles aws-lc-rs.
+default = ["jemallocator", "crypto-aws-lc-rs"]
 crypto-ring = ["sozu-lib/crypto-ring"]
 crypto-aws-lc-rs = ["sozu-lib/crypto-aws-lc-rs"]
 crypto-openssl = ["sozu-lib/crypto-openssl"]

@@ -3501,3 +3501,199 @@ fn test_mtls_policy_patch_applies_to_new_handshakes() {
         State::Success,
     );
 }
+
+/// Key exchange group negotiation on a listener built on the default
+/// provider, `crypto-aws-lc-rs`. A rustls server takes the first group of
+/// the client's `supported_groups` that it also supports
+/// (`ExpectClientHello::choose_suite_and_kx_group` in rustls 0.23.46,
+/// `src/server/hs.rs`), so the client's order decides and the listener's
+/// `groups_list` only filters. Gated on aws-lc-rs being the provider the
+/// precedence chain in `default_provider` (`lib/src/crypto.rs`) selects:
+/// with `crypto-ring` also on, ring wins and offers no ML-KEM group.
+#[cfg(all(
+    feature = "crypto-aws-lc-rs",
+    not(feature = "crypto-ring"),
+    not(feature = "fips")
+))]
+mod kx_group_negotiation {
+    use std::{
+        net::{SocketAddr, TcpStream},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use rustls::{
+        ClientConfig, ClientConnection, NamedGroup, ProtocolVersion,
+        crypto::{
+            CryptoProvider, SupportedKxGroup,
+            aws_lc_rs::{self, kx_group},
+        },
+        pki_types::ServerName,
+    };
+    use sozu_command_lib::{
+        config::ListenerBuilder,
+        proto::command::{
+            ActivateListener, AddCertificate, CertificateAndKey, ListenerType, SocketAddress,
+            request::RequestType,
+        },
+    };
+
+    use crate::{
+        mock::https_client::Verifier,
+        sozu::worker::Worker,
+        tests::{State, provide_port, repeat_until_error_or},
+    };
+
+    /// Starts a worker with one HTTPS listener whose `groups_list` is
+    /// `listener_groups` (`None` keeps `DEFAULT_GROUPS_LIST`), completes one
+    /// TLS 1.3 handshake from a client offering `client_groups` in that
+    /// order, and checks the group the client saw negotiated.
+    fn try_negotiated_group(
+        name: &str,
+        listener_groups: Option<&[&str]>,
+        client_groups: Vec<&'static dyn SupportedKxGroup>,
+        expected: NamedGroup,
+    ) -> State {
+        let front_port = provide_port();
+        let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
+
+        let (config, listeners, state) = Worker::empty_https_config(front_address.into());
+        let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
+
+        let mut listener = ListenerBuilder::new_https(front_address.clone())
+            .to_tls(None)
+            .unwrap();
+        if let Some(groups) = listener_groups {
+            listener.groups_list = groups.iter().map(|group| (*group).to_owned()).collect();
+        }
+        worker.send_proxy_request_type(RequestType::AddHttpsListener(listener));
+        worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+            interface: None,
+            address: front_address.clone(),
+            proxy: ListenerType::Https.into(),
+            from_scm: false,
+        }));
+        worker.send_proxy_request_type(RequestType::AddCertificate(AddCertificate {
+            address: front_address,
+            certificate: CertificateAndKey {
+                certificate: String::from(include_str!(
+                    "../../../lib/assets/local-certificate.pem"
+                )),
+                key: String::from(include_str!("../../../lib/assets/local-key.pem")),
+                certificate_chain: vec![],
+                versions: vec![],
+                names: vec![],
+            },
+            expired_at: None,
+        }));
+        worker.read_to_last();
+
+        // An explicit provider: the client's group list and order are the
+        // variable under test, never the provider's defaults.
+        let provider = CryptoProvider {
+            kx_groups: client_groups,
+            ..aws_lc_rs::default_provider()
+        };
+        let client_config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 client config")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Verifier))
+            .with_no_client_auth();
+        let server_name = ServerName::try_from("localhost").unwrap().to_owned();
+        let mut connection = ClientConnection::new(Arc::new(client_config), server_name).unwrap();
+
+        let address: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+        let negotiated = match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+            Ok(mut tcp) => {
+                tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set read timeout");
+                tcp.set_write_timeout(Some(Duration::from_secs(5)))
+                    .expect("set write timeout");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut outcome = Ok(());
+                while connection.is_handshaking() {
+                    if Instant::now() > deadline {
+                        outcome = Err("handshake deadline exceeded".to_owned());
+                        break;
+                    }
+                    if let Err(error) = connection.complete_io(&mut tcp) {
+                        outcome = Err(format!("handshake failed: {error}"));
+                        break;
+                    }
+                }
+                outcome.map(|()| {
+                    (
+                        connection.protocol_version(),
+                        connection
+                            .negotiated_key_exchange_group()
+                            .map(|group| group.name()),
+                    )
+                })
+            }
+            Err(error) => Err(format!("could not connect to sozu: {error}")),
+        };
+
+        worker.soft_stop();
+        let stopped = worker.wait_for_server_stop();
+
+        println!("{name}: negotiated={negotiated:?}, expected={expected:?}, stopped={stopped}");
+        match negotiated {
+            Ok((Some(ProtocolVersion::TLSv1_3), Some(group))) if group == expected && stopped => {
+                State::Success
+            }
+            _ => State::Fail,
+        }
+    }
+
+    #[test]
+    fn test_tls_negotiates_x25519mlkem768_when_the_client_offers_it_first() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: the default listener negotiates X25519MLKEM768 with a client that offers it first",
+                || try_negotiated_group(
+                    "TLS-KX-HYBRID-FIRST",
+                    None,
+                    vec![kx_group::X25519MLKEM768, kx_group::X25519],
+                    NamedGroup::X25519MLKEM768,
+                ),
+            ),
+            State::Success
+        );
+    }
+
+    #[test]
+    fn test_tls_negotiates_x25519_when_the_listener_lists_only_classical_groups() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: a listener whose groups_list is classical negotiates X25519 with a hybrid-first client",
+                || try_negotiated_group(
+                    "TLS-KX-CLASSICAL-LISTENER",
+                    Some(&["x25519", "P-256", "P-384"]),
+                    vec![kx_group::X25519MLKEM768, kx_group::X25519],
+                    NamedGroup::X25519,
+                ),
+            ),
+            State::Success
+        );
+    }
+
+    #[test]
+    fn test_tls_negotiates_x25519_when_the_client_ranks_it_before_the_hybrid() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: the default listener follows a client that ranks X25519 before X25519MLKEM768",
+                || try_negotiated_group(
+                    "TLS-KX-CLIENT-ORDER",
+                    None,
+                    vec![kx_group::X25519, kx_group::X25519MLKEM768],
+                    NamedGroup::X25519,
+                ),
+            ),
+            State::Success
+        );
+    }
+}

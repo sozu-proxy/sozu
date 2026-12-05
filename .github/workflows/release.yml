@@ -99,8 +99,9 @@ jobs:
         # `crypto-openssl` is gnu-only because rustls-openssl pulls in
         # `openssl-sys`, which on musl needs `openssl/vendored` to link
         # cleanly — out of scope here. `fips` is gnu-only because the
-        # aws-lc-fips-sys precompiled FIPS module assumes glibc; cmake
-        # is required for the aws-lc-rs C bindings (incl. fips).
+        # aws-lc-fips-sys precompiled FIPS module assumes glibc. cmake is
+        # required by the fips cells only: a non-FIPS aws-lc-rs builds
+        # AWS-LC with the cc crate, and cmake is its fallback.
         # `aarch64-unknown-linux-musl` is excluded across all providers:
         # `jemalloc-sys 0.5.4+5.3.0-patched`'s autoconf cross-compile
         # probe (host=aarch64-unknown-linux-musl, build=…-gnu) cannot
@@ -111,7 +112,7 @@ jobs:
         # for the failure. Re-introduce when a real
         # `aarch64-linux-musl-gcc` cross toolchain is wired into CI.
         include:
-          # crypto-ring (default, ring backend) — all gnu + x86_64-musl
+          # crypto-ring (ring backend) — all gnu + x86_64-musl
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             provider: crypto-ring
@@ -124,7 +125,7 @@ jobs:
             runner: ubuntu-24.04-arm
             provider: crypto-ring
             apt: protobuf-compiler
-          # crypto-aws-lc-rs (post-quantum capable, AWS-LC backend) — all gnu + x86_64-musl
+          # crypto-aws-lc-rs (default, post-quantum capable, AWS-LC backend) — all gnu + x86_64-musl
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             provider: crypto-aws-lc-rs
@@ -191,6 +192,14 @@ jobs:
       - name: Build sozu (release)
         env:
           SOURCE_DATE_EPOCH: ${{ steps.sde.outputs.epoch }}
+          # aws-lc-sys and aws-lc-fips-sys link a system AWS-LC instead of
+          # the vendored one when `OPENSSL_DIR` or pkg-config exposes one
+          # that passes their probe. `0` skips that detection, so every
+          # aws-lc-rs and fips artefact carries the AWS-LC of the locked
+          # crate version whatever the runner image installs. Neither crate
+          # is in the ring or openssl graphs, where the variables are inert.
+          AWS_LC_SYS_USE_SYSTEM: '0'
+          AWS_LC_FIPS_SYS_USE_SYSTEM: '0'
         run: |
           cargo build --locked --release -p sozu \
             --no-default-features --features jemallocator,${{ matrix.provider }} \

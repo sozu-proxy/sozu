@@ -324,10 +324,11 @@ cargo test -p sozu-e2e --features grpc-e2e tests::grpc_tests::
                                              # real unary+bidi gRPC over HTTPS/H2 and raw TCP
 
 # TCP/UDP lifecycle regressions against real workers and loopback services.
-# Select one exclusive crypto provider, as CI does:
-cargo test -p sozu-e2e --lib tests::tcp_tests::test_tcp_proxy_half_close_starts_fresh_session_for_every_proxy_mode --features crypto-ring -- --exact --nocapture
-cargo test -p sozu-e2e --lib tests::metrics_lifecycle_tests::test_old_tcp_session_metrics_do_not_decrement_same_identity_replacement --features crypto-ring -- --exact --nocapture
-cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_old_flow_until_idle_then_reopens --features crypto-ring -- --exact --nocapture
+# Select one exclusive crypto provider, as CI does (`--no-default-features`, or the
+# default `crypto-aws-lc-rs` would join `crypto-ring` in the same process):
+cargo test -p sozu-e2e --lib tests::tcp_tests::test_tcp_proxy_half_close_starts_fresh_session_for_every_proxy_mode --no-default-features --features crypto-ring -- --exact --nocapture
+cargo test -p sozu-e2e --lib tests::metrics_lifecycle_tests::test_old_tcp_session_metrics_do_not_decrement_same_identity_replacement --no-default-features --features crypto-ring -- --exact --nocapture
+cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_old_flow_until_idle_then_reopens --no-default-features --features crypto-ring -- --exact --nocapture
 
 # Deterministic UDP simulation (moonpool-sim, sozu-sim crate): cfg-gated, so the
 # flag is REQUIRED — without it the crate compiles to an empty 0-test binary:

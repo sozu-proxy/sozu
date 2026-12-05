@@ -1,25 +1,96 @@
 //! Crypto provider selection.
 //!
-//! - `crypto-ring` (default): pure Rust via [ring](https://github.com/briansmith/ring).
-//! - `crypto-aws-lc-rs`: post-quantum-capable [aws-lc-rs](https://github.com/aws/aws-lc-rs).
-//!   Requires `cmake`.
+//! - `crypto-aws-lc-rs` (default): [aws-lc-rs](https://github.com/aws/aws-lc-rs),
+//!   which provides the post-quantum hybrid key exchange `X25519MLKEM768`.
+//!   Needs a C compiler: aws-lc-sys builds a non-FIPS AWS-LC with the `cc`
+//!   crate and pregenerated bindings, keeping `cmake` as a fallback.
+//! - `crypto-ring`: [ring](https://github.com/briansmith/ring).
 //! - `crypto-openssl`: system OpenSSL via [rustls-openssl](https://github.com/rustls/rustls-openssl).
-//!   Requires `cmake` + OpenSSL headers.
+//!   Requires OpenSSL headers.
 //! - `fips`: implies `crypto-aws-lc-rs` plus `rustls/fips` (FIPS 140-3 build).
+//!   Requires `cmake`, Go and Perl.
 //!
 //! At least one provider feature must be enabled. When several are enabled
-//! together (e.g. `cargo build --all-features` in CI, or `--features fips`
-//! on top of the default `crypto-ring`), a deterministic precedence chain
-//! selects one: `fips > ring > aws-lc-rs > openssl`. `fips` always wins, so
-//! a binary built with `--features fips` runs aws-lc-rs in FIPS mode even
-//! when `crypto-ring` is also enabled. Downstream packaging (Dockerfile,
-//! RPM, PKGBUILD) selects exactly one provider explicitly.
+//! together (e.g. `cargo build --all-features` in CI, or `--features
+//! crypto-ring` on top of the default `crypto-aws-lc-rs`), a deterministic
+//! precedence chain selects one: `fips > ring > aws-lc-rs > openssl`. `fips`
+//! always wins, so a binary built with `--features fips` runs aws-lc-rs in
+//! FIPS mode even when `crypto-ring` is also enabled. Downstream packaging
+//! (Dockerfile, RPM, PKGBUILD) selects exactly one provider explicitly.
 
 use std::sync::LazyLock;
 
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 static DEFAULT_PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(default_provider);
+
+/// The groups `kx_group_by_name`'s table can name. The provider's full list
+/// is cut to these, so a group the provider implements but Sōzu does not
+/// offer (the pure `MLKEM768` and `MLKEM1024`, or P-521) needs an edit here
+/// as well as in the table before it can be selected.
+const NAMED_KX_GROUPS: [rustls::NamedGroup; 5] = [
+    rustls::NamedGroup::X25519,
+    rustls::NamedGroup::secp256r1,
+    rustls::NamedGroup::secp384r1,
+    rustls::NamedGroup::X25519MLKEM768,
+    rustls::NamedGroup::secp256r1MLKEM768,
+];
+
+/// Every key exchange group the compiled provider implements, this build
+/// may offer, and Sōzu names, which is more than
+/// `default_provider().kx_groups`: aws-lc-rs implements `SECP256R1MLKEM768`
+/// but leaves it out of its defaults, so a name looked up in the defaults
+/// alone could never select it. Built once, because the `crypto-openssl` arm
+/// runs one key generation per group.
+static ALL_PROVIDER_KX_GROUPS: LazyLock<Vec<&'static dyn SupportedKxGroup>> = LazyLock::new(|| {
+    all_provider_kx_groups()
+        .into_iter()
+        .filter(|group| NAMED_KX_GROUPS.contains(&group.name()))
+        .collect()
+});
+
+/// The `fips` arm: aws-lc-rs's full list, filtered by
+/// `SupportedKxGroup::fips` exactly as
+/// `rustls::crypto::aws_lc_rs::default_provider` filters its defaults under
+/// `rustls/fips`, so a `fips` build never offers a group outside FIPS mode.
+#[cfg(feature = "fips")]
+fn all_provider_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+        .iter()
+        .filter(|group| group.fips())
+        .copied()
+        .collect()
+}
+
+/// The `crypto-ring` arm: ring implements exactly its defaults.
+#[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+fn all_provider_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    rustls::crypto::ring::ALL_KX_GROUPS.to_vec()
+}
+
+/// The `crypto-aws-lc-rs` arm: aws-lc-rs's full list, defaults included.
+#[cfg(all(
+    feature = "crypto-aws-lc-rs",
+    not(feature = "fips"),
+    not(feature = "crypto-ring")
+))]
+fn all_provider_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    rustls::crypto::aws_lc_rs::ALL_KX_GROUPS.to_vec()
+}
+
+/// The `crypto-openssl` arm: rustls-openssl's full list, filtered by what
+/// the linked OpenSSL implements when the process runs. Its static
+/// `ALL_KX_GROUPS` is chosen at compile time and would keep
+/// `X25519MLKEM768` on an OpenSSL older than 3.5, where it cannot start.
+#[cfg(all(
+    feature = "crypto-openssl",
+    not(feature = "fips"),
+    not(feature = "crypto-ring"),
+    not(feature = "crypto-aws-lc-rs")
+))]
+fn all_provider_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    rustls_openssl::kx_group::available_groups()
+}
 
 #[cfg(not(any(
     feature = "crypto-ring",
@@ -34,12 +105,13 @@ compile_error!(
 // resulting binary uses aws-lc-rs in FIPS mode regardless of which other
 // provider features are enabled by `default` or `--all-features`. This
 // lets `cargo build --features fips` produce a genuine FIPS binary even
-// while the default `crypto-ring` is still active, instead of silently
-// linking ring and emitting a non-FIPS provider in a `+fips`-tagged
-// build. Below `fips`, the precedence chain falls back to `ring >
-// aws-lc-rs > openssl`, matching the binary default. Downstream
-// packaging surfaces (`Dockerfile`, `os-build/...`) still select exactly
-// one feature in production builds.
+// while `crypto-ring` is also active (as under `--all-features`), instead
+// of silently linking ring and emitting a non-FIPS provider in a
+// `+fips`-tagged build. Below `fips`, the precedence chain falls back to
+// `ring > aws-lc-rs > openssl`: ring outranks the default aws-lc-rs, so an
+// explicit `--features crypto-ring` layered on the default still selects
+// ring. Downstream packaging surfaces (`Dockerfile`, `os-build/...`) still
+// select exactly one feature in production builds.
 
 #[cfg(feature = "fips")]
 pub use rustls::crypto::aws_lc_rs::{
@@ -116,21 +188,29 @@ pub fn any_supported_type(
 
 /// Look up a key exchange group by its string name.
 ///
-/// Accepts the standard TLS named group identifiers used in sozu configuration:
-/// - `"x25519"` / `"X25519"` — Curve25519 ECDHE
+/// Accepts the standard TLS named group identifiers used in sozu configuration,
+/// each spelling matched exactly as written:
+/// - `"x25519"` / `"X25519"` — Curve25519 ECDHE (not under `fips`)
 /// - `"secp256r1"` / `"P-256"` — NIST P-256 ECDHE
 /// - `"secp384r1"` / `"P-384"` — NIST P-384 ECDHE
-/// - `"X25519MLKEM768"` — Post-quantum hybrid (aws-lc-rs and openssl only)
+/// - `"X25519MLKEM768"` — Post-quantum hybrid (aws-lc-rs, `fips`, and openssl
+///   when the linked OpenSSL is 3.5 or later)
+/// - `"SecP256r1MLKEM768"` / `"secp256r1MLKEM768"` — Post-quantum hybrid of
+///   P-256 and ML-KEM 768 (aws-lc-rs and `fips` only)
+///
+/// The name is resolved against every group the compiled provider implements
+/// and this build may offer (`ALL_PROVIDER_KX_GROUPS`), not only the ones
+/// its `default_provider()` offers. A group the provider implements but this
+/// table does not name, such as the pure `MLKEM768`, cannot be selected.
 ///
 /// Returns `None` if the group name is unknown or not supported by the compiled provider.
-pub fn kx_group_by_name(name: &str) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+pub fn kx_group_by_name(name: &str) -> Option<&'static dyn SupportedKxGroup> {
     debug_assert_provider_precedence();
-    let provider = &*DEFAULT_PROVIDER;
     // Invariant: the resolved provider always advertises at least one key
     // exchange group, otherwise no TLS handshake could ever complete. This
     // catches a mis-linked or empty provider build.
     debug_assert!(
-        !provider.kx_groups.is_empty(),
+        !DEFAULT_PROVIDER.kx_groups.is_empty(),
         "the active crypto provider must advertise at least one kx group"
     );
     let named_group = match name {
@@ -138,10 +218,10 @@ pub fn kx_group_by_name(name: &str) -> Option<&'static dyn rustls::crypto::Suppo
         "secp256r1" | "P-256" => rustls::NamedGroup::secp256r1,
         "secp384r1" | "P-384" => rustls::NamedGroup::secp384r1,
         "X25519MLKEM768" => rustls::NamedGroup::X25519MLKEM768,
+        "SecP256r1MLKEM768" | "secp256r1MLKEM768" => rustls::NamedGroup::secp256r1MLKEM768,
         _ => return None,
     };
-    let resolved = provider
-        .kx_groups
+    let resolved = ALL_PROVIDER_KX_GROUPS
         .iter()
         .find(|g| g.name() == named_group)
         .copied();
@@ -210,6 +290,19 @@ pub fn cipher_suite_by_name(name: &str) -> Option<rustls::SupportedCipherSuite> 
     );
     resolved
 }
+
+/// Cargo feature of the crypto provider this build runs, chosen by the
+/// `fips > ring > aws-lc-rs > openssl` precedence chain above. Log lines
+/// name it so an operator can tell why a configured name did not resolve.
+pub(crate) const PROVIDER_FEATURE: &str = if cfg!(feature = "fips") {
+    "fips"
+} else if cfg!(feature = "crypto-ring") {
+    "crypto-ring"
+} else if cfg!(feature = "crypto-aws-lc-rs") {
+    "crypto-aws-lc-rs"
+} else {
+    "crypto-openssl"
+};
 
 /// Compile-time precedence-chain assertions: encode the `fips > ring >
 /// aws-lc-rs > openssl` resolution that the `#[cfg(...)]` gates on the
@@ -311,7 +404,15 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    // The aws-lc-rs tests below are gated on aws-lc-rs being the provider the
+    // precedence chain in `default_provider` selects: with `crypto-ring` also
+    // on (for instance `--features crypto-ring` on top of the default), ring
+    // wins and has no ML-KEM group at all.
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn aws_lc_rs_supports_post_quantum_kx() {
         let provider = default_provider();
@@ -322,7 +423,11 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn aws_lc_rs_has_more_kx_groups_than_classical() {
         let provider = default_provider();
@@ -451,7 +556,11 @@ mod tests {
         assert!(kx_group_by_name("").is_none());
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn kx_group_by_name_resolves_x25519mlkem768() {
         let group = kx_group_by_name("X25519MLKEM768").expect("X25519MLKEM768 should be supported");
@@ -464,6 +573,163 @@ mod tests {
         assert!(
             kx_group_by_name("X25519MLKEM768").is_none(),
             "ring does not support X25519MLKEM768"
+        );
+    }
+
+    /// The two spellings of the P-256 hybrid, RFC 10024's and rustls's.
+    const SECP256R1_MLKEM768_NAMES: [&str; 2] = ["SecP256r1MLKEM768", "secp256r1MLKEM768"];
+
+    /// sozu#1950: aws-lc-rs implements `SECP256R1MLKEM768` but leaves it out
+    /// of its default groups, where the lookup used to stop, so no
+    /// configuration could select it.
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "fips"),
+        not(feature = "crypto-ring")
+    ))]
+    #[test]
+    fn kx_group_by_name_resolves_secp256r1mlkem768_on_aws_lc_rs() {
+        assert!(
+            !default_provider()
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == NamedGroup::secp256r1MLKEM768),
+            "premise: aws-lc-rs does not offer the P-256 hybrid by default"
+        );
+        for name in SECP256R1_MLKEM768_NAMES {
+            let group = kx_group_by_name(name)
+                .unwrap_or_else(|| panic!("{name:?} must resolve on aws-lc-rs"));
+            assert_eq!(group.name(), NamedGroup::secp256r1MLKEM768, "{name:?}");
+        }
+    }
+
+    /// A hybrid's FIPS status follows its first component, P-256 here, so a
+    /// `fips` build offers the P-256 hybrid (rustls's `Hybrid::fips`).
+    #[cfg(feature = "fips")]
+    #[test]
+    fn kx_group_by_name_resolves_secp256r1mlkem768_under_fips() {
+        for name in SECP256R1_MLKEM768_NAMES {
+            let group = kx_group_by_name(name)
+                .unwrap_or_else(|| panic!("{name:?} must resolve under fips"));
+            assert_eq!(group.name(), NamedGroup::secp256r1MLKEM768, "{name:?}");
+            assert!(group.fips(), "{name:?} must be allowed in FIPS mode");
+        }
+    }
+
+    /// Neither ring nor rustls-openssl implements the P-256 hybrid.
+    #[cfg(not(any(
+        feature = "fips",
+        all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+    )))]
+    #[test]
+    fn kx_group_by_name_returns_none_for_secp256r1mlkem768_without_aws_lc_rs() {
+        for name in SECP256R1_MLKEM768_NAMES {
+            assert!(
+                kx_group_by_name(name).is_none(),
+                "{name:?} must not resolve on {PROVIDER_FEATURE}"
+            );
+        }
+    }
+
+    /// Only the spellings Sōzu lists resolve: the lookup matches names
+    /// exactly, as it does for every other group.
+    #[test]
+    fn kx_group_by_name_matches_the_p256_hybrid_names_exactly() {
+        for name in [
+            "SECP256R1MLKEM768",
+            "secp256r1mlkem768",
+            "SecP256r1-MLKEM768",
+        ] {
+            assert!(kx_group_by_name(name).is_none(), "{name:?}");
+        }
+    }
+
+    /// Searching the provider's full list does not make every group in it
+    /// selectable: only the names in `kx_group_by_name`'s table resolve.
+    /// aws-lc-rs and `fips` implement the pure ML-KEM groups, which Sōzu does
+    /// not offer.
+    #[test]
+    fn a_group_the_provider_implements_but_sozu_does_not_name_is_not_selectable() {
+        let all: Vec<NamedGroup> = all_provider_kx_groups()
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert!(
+            all.contains(&NamedGroup::secp256r1),
+            "premise: every provider implements P-256: {all:?}"
+        );
+        #[cfg(any(
+            feature = "fips",
+            all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
+        ))]
+        assert!(
+            all.contains(&NamedGroup::MLKEM768) && all.contains(&NamedGroup::MLKEM1024),
+            "premise: aws-lc-rs implements the pure ML-KEM groups: {all:?}"
+        );
+        #[cfg(all(
+            feature = "crypto-openssl",
+            not(feature = "fips"),
+            not(feature = "crypto-ring"),
+            not(feature = "crypto-aws-lc-rs")
+        ))]
+        assert!(
+            all.contains(&NamedGroup::secp521r1),
+            "premise: rustls-openssl implements P-521: {all:?}"
+        );
+        for name in ["MLKEM768", "MLKEM1024", "MLKEM512", "P-521", "secp521r1"] {
+            assert!(
+                kx_group_by_name(name).is_none(),
+                "{name:?} must stay unselectable"
+            );
+        }
+        // Defence in depth: the list the table is resolved against holds no
+        // group the table does not name, so a table edit alone cannot make
+        // one selectable.
+        for group in ALL_PROVIDER_KX_GROUPS.iter() {
+            assert!(
+                NAMED_KX_GROUPS.contains(&group.name()),
+                "{:?} must not be resolvable",
+                group.name()
+            );
+        }
+    }
+
+    /// The full list holds every default group, so no name that resolved
+    /// against the provider's defaults stops resolving.
+    #[test]
+    fn the_full_list_holds_every_default_group() {
+        let default_groups = default_provider().kx_groups;
+        assert!(
+            !default_groups.is_empty(),
+            "premise: the provider has defaults"
+        );
+        for default in default_groups {
+            assert!(
+                ALL_PROVIDER_KX_GROUPS
+                    .iter()
+                    .any(|group| group.name() == default.name()),
+                "{:?} is a default group missing from the full list",
+                default.name()
+            );
+        }
+    }
+
+    /// Under `fips` the full list is filtered as the defaults are: X25519,
+    /// which aws-lc-rs implements, is never selectable.
+    #[cfg(feature = "fips")]
+    #[test]
+    fn the_fips_full_list_holds_only_fips_allowed_groups() {
+        assert!(
+            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519),
+            "premise: aws-lc-rs implements X25519"
+        );
+        assert!(ALL_PROVIDER_KX_GROUPS.iter().all(|group| group.fips()));
+        assert!(
+            !ALL_PROVIDER_KX_GROUPS
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519)
         );
     }
 
@@ -506,7 +772,11 @@ mod tests {
             .with_cert_resolver(Arc::new(crate::tls::MutexCertificateResolver::default()));
     }
 
-    #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "fips")))]
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "crypto-ring"),
+        not(feature = "fips")
+    ))]
     #[test]
     fn pq_kx_compatible_with_server_config() {
         use std::sync::Arc;
@@ -607,5 +877,42 @@ mod tests {
         assert!(cipher_suite_by_name("").is_none());
         // OpenSSL-style names should NOT match (this was the old bug)
         assert!(cipher_suite_by_name("TLS_AES_256_GCM_SHA384").is_none());
+    }
+
+    // `PROVIDER_FEATURE` must name the provider the `pub use` arms above
+    // select. Each test carries the cfg gate of one arm, so exactly one runs
+    // in any build and a drift between the constant and the arms fails it.
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn provider_feature_names_the_fips_arm() {
+        assert_eq!(PROVIDER_FEATURE, "fips");
+    }
+
+    #[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+    #[test]
+    fn provider_feature_names_the_ring_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-ring");
+    }
+
+    #[cfg(all(
+        feature = "crypto-aws-lc-rs",
+        not(feature = "fips"),
+        not(feature = "crypto-ring")
+    ))]
+    #[test]
+    fn provider_feature_names_the_aws_lc_rs_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-aws-lc-rs");
+    }
+
+    #[cfg(all(
+        feature = "crypto-openssl",
+        not(feature = "fips"),
+        not(feature = "crypto-ring"),
+        not(feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn provider_feature_names_the_openssl_arm() {
+        assert_eq!(PROVIDER_FEATURE, "crypto-openssl");
     }
 }

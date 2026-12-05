@@ -248,9 +248,9 @@ stays on the pinned Rust image):
 
     docker build --build-arg ALPINE_VERSION=3.23 -t sozu:main-alpine-3.23 .
 
-To build with another crypto provider (`crypto-ring` by default):
+To build with another crypto provider (`crypto-aws-lc-rs` by default), for instance ring:
 
-    docker build --build-arg CRYPTO_PROVIDER=crypto-aws-lc-rs -t sozu:main-aws-lc-rs .
+    docker build --build-arg CRYPTO_PROVIDER=crypto-ring -t sozu:main-ring .
 
 ### Using a custom `config.toml` configuration file
 
