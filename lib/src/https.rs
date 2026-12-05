@@ -4285,12 +4285,14 @@ mod tests {
                 offered_kx_groups(&["X25519MLKEM768", "x25519"]),
                 vec![NamedGroup::X25519]
             );
+            // The fallback is `rustls::crypto::ring::DEFAULT_KX_GROUPS`, in
+            // its order: rustls 0.23.48 moved P-384 ahead of X25519 and P-256.
             assert_eq!(
                 offered_kx_groups(&["X25519MLKEM768"]),
                 vec![
+                    NamedGroup::secp384r1,
                     NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1
+                    NamedGroup::secp256r1
                 ]
             );
         });
