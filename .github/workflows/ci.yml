@@ -45,6 +45,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Where a job runs. Every job that needs neither Docker, `sudo`, a user
+# namespace nor a release secret runs on the self-hosted runners on Clever
+# Cloud (label `clever-sozu`): a fixed pool, one job per machine at a time, so
+# a job waits for a free machine instead of failing. `proc-observer-e2e` and
+# `dockerhub` stay on GitHub-hosted runners for those four reasons.
+#   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
+#     machines are not recreated between two jobs.
+#   - A job there has no `sudo` and the image already carries the system
+#     packages, h2spec and the `sozu.io` host names, so the steps that install
+#     them carry `if: runner.environment == 'github-hosted'`.
+#   - The two environments do not share a libc, so every cache key ends with
+#     `runner.environment`.
+# To send one job back, replace its `runs-on` expression with `ubuntu-latest`.
 jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B — per-cell pipeline                                   │
@@ -52,7 +65,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   pipeline:
     name: ${{ matrix.cell }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.runner || 'clever-sozu' }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.experimental }}
     strategy:
@@ -128,11 +141,13 @@ jobs:
             runner: ubuntu-latest
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       # h2spec is needed by `tests::test_h2spec_conformance` (e2e). The
       # release tarball is small; install once per job.
       - name: Install h2spec
+        if: runner.environment == 'github-hosted'
         run: |
           H2SPEC_VERSION=2.6.0
           curl -fsSL "https://github.com/summerwind/h2spec/releases/download/v${H2SPEC_VERSION}/h2spec_linux_amd64.tar.gz" \
@@ -162,7 +177,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-${{ matrix.cell }}
+          prefix-key: ci-${{ matrix.cell }}-${{ runner.environment }}
 
       # A partial restore brings back a `target/` built for a different
       # `Cargo.lock`. The cache key hashes the lockfile and every manifest, so
@@ -438,7 +453,7 @@ jobs:
   # build plus 139 benchmarks in about 26 min.
   criterion:
     name: Criterion (${{ matrix.provider }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -450,6 +465,7 @@ jobs:
           - fips
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       - name: Checkout sources
@@ -464,7 +480,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-${{ matrix.provider }}
+          prefix-key: ci-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Bench (Criterion)
         run: cargo bench -p sozu-lib --locked --no-default-features --features ${{ matrix.provider }},opentelemetry,splice,simd
@@ -766,10 +782,11 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   fuzz:
     name: Fuzz (nightly)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 45
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       - name: Checkout sources
@@ -782,7 +799,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-fuzz
+          prefix-key: ci-fuzz-${{ runner.environment }}
           workspaces: . -> target/
 
       # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
@@ -835,12 +852,6 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   cargo-audit:
     name: cargo audit
-    # Canary for the self-hosted runners on Clever Cloud (label `clever-sozu`):
-    # the first job to run there, chosen because it exercises the checkout, the
-    # toolchain action, the cache and a real compilation without needing Docker,
-    # `sudo` or a user namespace. A pull request from a fork stays on a
-    # GitHub-hosted runner, since those machines are not recreated between two
-    # jobs. To send the job back, replace the expression with `ubuntu-latest`.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 10
     steps:
@@ -860,7 +871,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-audit
+          prefix-key: ci-audit-${{ runner.environment }}
           workspaces: . -> target/
 
       - name: Install cargo-audit
@@ -888,7 +899,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   test-hygiene:
     name: Test hygiene
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 5
     steps:
       - name: Checkout sources
@@ -931,7 +942,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   doc-citations:
     name: Doc citations
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 5
     steps:
       - name: Checkout sources
@@ -1005,7 +1016,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation:
     name: UDP simulation (moonpool)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
       # Scopes the unstable flag to THIS job; cfg-gated deps mean the rest of the
@@ -1024,6 +1035,7 @@ jobs:
       SOZU_TCP_PREREAD_SIM_STEPS: '64'
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Checkout sources
@@ -1036,7 +1048,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: sim-pr
+          prefix-key: sim-pr-${{ runner.environment }}
           workspaces: . -> target/
 
       - name: UDP simulation sweep (debug, asserts live)
@@ -1062,7 +1074,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   build-bombardier:
     name: Build bombardier
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Clone bombardier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1086,7 +1098,7 @@ jobs:
 
   build-lagging_server:
     name: Build lagging_server
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install rust 1.95.0
         uses: dtolnay/rust-toolchain@1.95.0
@@ -1100,7 +1112,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: lagging_server
+          prefix-key: lagging_server-${{ runner.environment }}
 
       - name: Build lagging_server
         run: cargo build --release
@@ -1113,9 +1125,10 @@ jobs:
 
   build-bench-logger:
     name: Build bench_logger
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install rust 1.95.0
@@ -1132,7 +1145,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-crypto-ring
+          prefix-key: ci-crypto-ring-${{ runner.environment }}
 
       - name: Build bench_logger
         run: cargo build --release --example bench_logger
@@ -1158,7 +1171,7 @@ jobs:
   # replaced; keep it that way.
   build-sozu:
     name: Build sozu (${{ matrix.provider }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1169,6 +1182,7 @@ jobs:
           - fips
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       - name: Install rust 1.95.0
@@ -1187,7 +1201,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-release-${{ matrix.provider }}
+          prefix-key: ci-release-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Build sozu (release, ${{ matrix.provider }})
         run: cargo build --release -p sozu --no-default-features --features jemallocator,${{ matrix.provider }}
@@ -1200,7 +1214,7 @@ jobs:
 
   bench-bombardier:
     name: Bombardier bench (${{ matrix.provider }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-sozu, build-bombardier, build-lagging_server]
     strategy:
       fail-fast: false
@@ -1237,6 +1251,7 @@ jobs:
           path: .github/workflows
 
       - name: Host mapping sozu.io domains
+        if: runner.environment == 'github-hosted'
         run: |
           sudo echo "0.0.0.0 sozu.io" | sudo tee -a /etc/hosts
           sudo echo "0.0.0.0 rsa-2048.sozu.io" | sudo tee -a /etc/hosts
@@ -1292,7 +1307,7 @@ jobs:
 
   bench-logs:
     name: Bench logger
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-bench-logger]
     # No Rust toolchain, no cargo cache and no `sozu` build in this job, deliberately.
     # `bench_logs.py` runs `./bench_logger` and nothing else, and `command/examples/bench_logger.rs`
