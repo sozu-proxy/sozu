@@ -139,9 +139,10 @@ pub use rustls::crypto::ring::{
 /// The *ring* provider, as `rustls::crypto::ring::default_provider` builds it.
 ///
 /// rustls 0.23.48 deprecates that function because *ring* implements no
-/// post-quantum key exchange, and it remains the only public way to build the
-/// provider: the signature-verification table and the random and key
-/// providers it fills in are private to rustls. `crypto-ring` is an explicit
+/// post-quantum key exchange. It remains the only way to build the provider
+/// short of reimplementing its parts: the signature-verification table and
+/// the random and key providers it fills in are private to rustls.
+/// `crypto-ring` is an explicit
 /// opt-in that already skips `X25519MLKEM768` with a warning, so the
 /// deprecation is expected here, once, rather than at every caller of a
 /// re-export.

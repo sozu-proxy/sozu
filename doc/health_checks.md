@@ -612,7 +612,7 @@ valid and probes continue with their headers. The replacement uses the
 transferred values directly. The snapshot crosses a dedicated Unix socket in a
 bounded frame and stays in memory.
 
-Published 2.3.2–2.3.6 releases use v3 without worker pidfd transfer. To move a
+Published 2.3.2–2.3.7 releases use v3 without worker pidfd transfer. To move a
 running fleet from those releases, 2.3.1 or 2.2.1 to a release that requires
 worker pidfds, use a controlled service restart or rolling instance replacement.
 For health checks restored from saved state, explicitly reprovision the exact

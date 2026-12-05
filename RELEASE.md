@@ -27,7 +27,7 @@ continuity for both releases.
 `published_2_3_6_main_upgrade_is_refused_with_traffic_intact` requires the
 old main and workers to stay authoritative and checks routing state and
 HTTP/HTTPS/TCP/UDP traffic after the refusal. Running fleets from 2.2.1 or
-2.3.1–2.3.6 need a controlled service restart or rolling instance replacement
+2.3.1–2.3.7 need a controlled service restart or rolling instance replacement
 to cross the first version boundary that requires worker pidfds.
 
 The same job runs `current_main_upgrade_drains_all_workers` to verify the

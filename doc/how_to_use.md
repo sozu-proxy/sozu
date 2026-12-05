@@ -149,7 +149,7 @@ transition from 2.2.1. Follow the
 - **Protocol v2** (2.3.1) uses a file and carries no worker pidfds. A
   replacement refuses a handoff with workers before it sends `PREPARED`.
 - **Protocol v3** (since 2.3.2) uses a dedicated Unix socket and a bounded
-  frame. Published releases 2.3.2–2.3.6 lack worker pidfd transfer and
+  frame. Published releases 2.3.2–2.3.7 lack worker pidfd transfer and
   acknowledgement. A v3 sender with pidfds passes them in snapshot order
   with `SCM_RIGHTS`. The receiver must explicitly acknowledge the validated
   handle count in `PREPARED` when workers are present, including zero for a
@@ -162,7 +162,7 @@ handoff is refused while a worker still needs a pidfd and has none, or an
 outstanding stop remains unconfirmed. Sending a signal alone leaves exit
 unconfirmed. Workers can continue serving after a pre-commit refusal.
 
-For a running fleet migrating from 2.2.1 or 2.3.1–2.3.6, a rollback to those
+For a running fleet migrating from 2.2.1 or 2.3.1–2.3.7, a rollback to those
 versions, or a deployment that cannot transfer pidfds, use a controlled service
 restart or a rolling replacement of instances. Drain the affected instance if
 it serves traffic, persist the current routing state, and start the replacement
