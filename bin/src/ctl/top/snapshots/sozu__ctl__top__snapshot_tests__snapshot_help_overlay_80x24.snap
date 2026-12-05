@@ -1,0 +1,28 @@
+---
+source: bin/src/ctl/top/snapshot_tests.rs
+expression: "render_frame(80, 24, &app)"
+---
+╭ sōzu top · live ─────────────────────────────────────────────────────────────╮
+│  1 OV╭ Key bindings ──────────────────────────────────────────────────╮   6 H│
+╰──────│ F1  ?              Toggle this help                            │──────╯
+╭ REQUE│ Esc                Close this help (or cancel the palette)     │──────╮
+│567000│ F2                 Cycle the glyph mode (Block, Braille, TTY)  │      │
+│312 cl│ F3  F4  :          Open the command palette (Find / Filter)    │ thres│
+│      │ F5  p  P           Pause / resume the snapshot feed            │      │
+│      │ F6  s              Cycle the sort column (CLUSTERS, BACKENDS)  │      │
+│      │ S                  Reverse the sort order (CLUSTERS, BACKENDS) │      │
+│      │ Tab  Shift-Tab     Next / previous tab                         │     ▅│
+│      │ 1-7                Jump to a tab                               │     █│
+│      │ F7  F8  F9         Reserved, no action yet                     │     █│
+╰──────│ F10  q  Q  Ctrl-C  Quit                                        │──────╯
+╭ SERVI│                                                                │──────╮
+│12 ms │ Palette (open with :, Enter applies, Esc cancels)              │      │
+│sozu r│ :overview :o             :cluster :clusters :c                 │      │
+│      │ :backend :backends :b    :listener :listeners :l               │      │
+│      │ :cert :certs             :h2                                   │      │
+│      │ :event :events :e        :help :h :?                           │      │
+│      │ :quit :q                                                       │     ▅│
+│      ╰────────────────────────────────────────────────────────────────╯     █│
+│                                     ▁││                                     █│
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯
+ F1  Help  F2  Glyphs  F3  Find  F4  Filter  F5  Pause  F6  Sort  F7  ·  F8  ·

@@ -71,7 +71,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation-sweep:
     name: UDP simulation seed sweep (moonpool-sim)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 45
     # Inputs are exposed as env vars (the safe pattern); the test parses them
     # and falls back to its built-in defaults on anything non-numeric.
@@ -81,6 +81,7 @@ jobs:
       SOZU_UDP_SIM_STEPS: ${{ github.event.inputs.steps || '3000' }}
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Checkout sources
@@ -93,7 +94,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: sim-sweep
+          prefix-key: sim-sweep-${{ runner.environment }}
           workspaces: . -> target/
 
       # Debug profile on purpose: the simulator's power is the embedded
@@ -113,7 +114,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   tcp-preread-simulation-sweep:
     name: TCP preread simulation seed sweep (moonpool-sim)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 45
     # Inputs are exposed as env vars (the safe pattern); the test parses them
     # and falls back to its built-in defaults on anything non-numeric.
@@ -123,6 +124,7 @@ jobs:
       SOZU_TCP_PREREAD_SIM_STEPS: ${{ github.event.inputs.tcp_preread_steps || '256' }}
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Checkout sources
@@ -135,7 +137,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: sim-sweep-tcp-preread
+          prefix-key: sim-sweep-tcp-preread-${{ runner.environment }}
           workspaces: . -> target/
 
       # Debug profile on purpose: same rationale as the UDP sweep above.
@@ -147,7 +149,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   extended-fuzz:
     name: Extended fuzz
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -157,6 +159,7 @@ jobs:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '900' }}
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       - name: Checkout sources
@@ -169,7 +172,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: sim-sweep-fuzz
+          prefix-key: sim-sweep-fuzz-${{ runner.environment }}
           workspaces: . -> target/
 
       # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins

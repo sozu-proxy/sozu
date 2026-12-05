@@ -632,7 +632,7 @@ pub enum ClusterCmd {
         www_authenticate: Option<String>,
         #[clap(
             long = "authorized-hash",
-            help = "Authorized credential, formatted as 'username:hex(sha256(password))'. Repeatable. Generate with: printf 'user:pass' | sed -n 's/^[^:]*://p' | { read p; printf 'user:%s' \"$(printf %s \"$p\" | sha256sum | cut -d' ' -f1)\"; }"
+            help = "Authorized credential, formatted as the salted 'username:$hmac-sha256$<hex(salt)>$<hex(mac)>' (generate with: printf %s \"$password\" | sozu config hash-password --username <user>) or the legacy unsalted 'username:hex(sha256(password))', which the main process salts before storing it. Repeatable."
         )]
         authorized_hash: Vec<String>,
         #[clap(
@@ -2195,6 +2195,17 @@ Use the --json option to get a much more verbose result, with certificate conten
 pub enum ConfigCmd {
     #[clap(name = "check", about = "check configuration file syntax and exit")]
     Check,
+    #[clap(
+        name = "hash-password",
+        about = "print a salted Basic-auth entry for a cluster's authorized_hashes, reading the password from standard input (one trailing newline is dropped); needs no configuration file"
+    )]
+    HashPassword {
+        #[clap(
+            long = "username",
+            help = "username of the entry, made of [A-Za-z0-9_-]"
+        )]
+        username: String,
+    },
 }
 
 fn parse_tls_versions(i: &str) -> Result<TlsVersion, String> {

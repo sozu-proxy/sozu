@@ -393,13 +393,35 @@ fn make_basic_auth_cluster() -> Cluster {
     }
 }
 
+/// The same credential as [`make_basic_auth_cluster`], in the salted form
+/// the main process stores: a worker must authenticate it as it did the
+/// legacy digest.
+fn make_salted_basic_auth_cluster() -> Cluster {
+    Cluster {
+        authorized_hashes: vec![
+            sozu_command_lib::basic_auth::hash_password("admin", b"secret")
+                .expect("a salted entry"),
+        ],
+        ..make_basic_auth_cluster()
+    }
+}
+
 /// Three branches: missing header → 401 with WWW-Authenticate, wrong
 /// credential → 401, correct credential → 200 from the backend.
 pub fn try_basic_auth_h1_h1() -> State {
+    basic_auth_h1_h1(make_basic_auth_cluster())
+}
+
+/// [`try_basic_auth_h1_h1`] against a salted entry.
+pub fn try_salted_basic_auth_h1_h1() -> State {
+    basic_auth_h1_h1(make_salted_basic_auth_cluster())
+}
+
+fn basic_auth_h1_h1(cluster: Cluster) -> State {
     let front_address = create_local_address();
     let back_address = create_local_address();
     let mut worker = spawn_worker_with_http_listener("AUTH-H1H1", front_address);
-    worker.send_proxy_request(RequestType::AddCluster(make_basic_auth_cluster()).into());
+    worker.send_proxy_request(RequestType::AddCluster(cluster).into());
     worker.send_proxy_request(
         RequestType::AddHttpFrontend(RequestHttpFrontend {
             required_auth: Some(true),
@@ -494,6 +516,14 @@ pub fn try_basic_auth_h1_h1() -> State {
 fn test_basic_auth_h1_h1() {
     assert_eq!(
         repeat_until_error_or(2, "basic auth H1↔H1", try_basic_auth_h1_h1),
+        State::Success
+    );
+}
+
+#[test]
+fn test_salted_basic_auth_h1_h1() {
+    assert_eq!(
+        repeat_until_error_or(2, "salted basic auth H1↔H1", try_salted_basic_auth_h1_h1),
         State::Success
     );
 }

@@ -17,10 +17,11 @@ concurrency:
 jobs:
   grpc-e2e:
     name: HTTPS H2 and TCP
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     steps:
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
 
       - name: Checkout sources
@@ -35,7 +36,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
-          prefix-key: ci-grpc-e2e
+          prefix-key: ci-grpc-e2e-${{ runner.environment }}
 
       - name: Run real gRPC routes
         run: "cargo test -p sozu-e2e --locked --features grpc-e2e tests::grpc_tests:: --verbose"

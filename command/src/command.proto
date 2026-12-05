@@ -1582,7 +1582,11 @@ message Cluster {
     // the redirect target while keeping `https_redirect = true`.
     optional uint32 https_redirect_port = 10;
     // Authorized credentials for HTTP basic authentication. Each entry is
-    // formatted as `username:hex(sha256(password))` (lower-case hex). The
+    // the salted `username:$hmac-sha256$<hex(salt)>$<hex(mac)>`, with
+    // `mac = HMAC-SHA256(salt, sha256(password))`, or the legacy unsalted
+    // `username:hex(sha256(password))` (lower-case hex). The main process
+    // salts a legacy entry before storing and fanning it out, reusing the
+    // salt it already holds for the same password. The
     // mux compares the supplied `Authorization: Basic` header in
     // constant-time against the full list. Empty list disables auth even
     // when a frontend sets `required_auth = true` — those requests are

@@ -3662,19 +3662,46 @@ iterates the entire authorized list in constant time (via
 `subtle::ConstantTimeEq`), so neither the matching index nor a successful lookup
 leak through the time spent validating.
 
+An entry of `authorized_hashes` takes one of two forms:
+
+- **salted** (recommended): `username:$hmac-sha256$<hex(salt)>$<hex(mac)>`,
+  where the salt is 16 random bytes and
+  `mac = HMAC-SHA256(key = salt, message = SHA-256(password))`. Generate one
+  with `sozu config hash-password`, which reads the password on standard input,
+  drops one trailing newline and needs no configuration file:
+
+  ```bash
+  printf %s 'secret' | sozu config hash-password --username admin
+  ```
+
+- **legacy**: `username:hex(sha256(password))`, unsalted. It is still accepted,
+  but the main process salts it whenever it receives the cluster (at start, on
+  a reload, on `sozu cluster add` and on `sozu state load`) before it reaches
+  its state and the workers, so `sozu state save` and every query then write
+  the salted form. A legacy entry whose password the state already holds
+  salted keeps that salt, so reloading an unchanged configuration leaves the
+  cluster identical. A state handed over by a main upgrade from an older
+  release keeps its legacy entries until the next reload.
+
+Only the password is hashed; the username appears verbatim before the first
+`:`. Hex is lower case. The salt stops precomputed tables and makes identical
+passwords store different values. It does not slow down a brute force of a weak
+password if an entry leaks: the hash runs on every request inside the
+single-threaded worker, so it is deliberately not a slow KDF. Use long random
+passwords and keep the configuration file and saved states private. A salted
+entry is not understood by a Sōzu older than the release that introduced it:
+such a binary answers 401 to its credentials, so do not load a state saved by a
+newer release into an older one, and finish upgrading every worker before
+reloading the configuration or changing a cluster during an upgrade. A username
+may be up to 209 bytes long in a salted entry.
+
 ```toml
 [clusters.MyCluster]
 # Realm rendered into `WWW-Authenticate: Basic realm="…"` on a 401.
 www_authenticate = 'Basic realm="MyCluster"'
-# Each entry is `username:hex(sha256(password))`. The runtime hashes
-# ONLY the password — the username appears verbatim before the colon
-# and is NOT part of the hashed input. Generate the hash for password
-# `secret` with:
-#   printf 'secret' | sha256sum | awk '{print $1}'
-# `printf` (not `echo`) omits the trailing newline so the digest matches
-# the bytes carried in `Authorization: Basic <base64>`.
+# The entry of `admin` / `secret` under the salt "0123456789abcdef".
 authorized_hashes = [
-    "admin:2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
+    "admin:$hmac-sha256$30313233343536373839616263646566$5945231bef724058f9df21601ffaa010c173a273ea6801e43efc711dac850b82",
 ]
 
 [[clusters.MyCluster.frontends]]

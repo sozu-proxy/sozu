@@ -159,10 +159,36 @@ impl SparkRing {
         self.samples.is_empty()
     }
 
-    /// Render the ring as a `Vec<u64>` so ratatui's `Sparkline` widget can
-    /// consume it without holding a borrow.
-    pub fn to_vec(&self) -> Vec<u64> {
-        self.samples.iter().copied().collect()
+    /// Resample the ring onto exactly `width` screen columns, index 0 being
+    /// the leftmost column and the last one the newest sample, for a widget
+    /// that draws one bar per element (ratatui's `Sparkline`).
+    ///
+    /// The x-axis is a fixed window of `capacity` samples (one per snapshot,
+    /// so 60 s at the default `--refresh-ms` of 1000), whatever the width, so
+    /// a full ring spans the whole width and a ring that is still filling
+    /// occupies the right-hand `len / capacity` of it and grows leftward.
+    /// A column covers the slots `[c * capacity / width,
+    /// (c + 1) * capacity / width)` of that window; with more columns than
+    /// slots every slot spans `width / capacity` columns, the remainder
+    /// spread evenly with no gap, and with fewer the column takes the max of
+    /// its slots so a spike never disappears. Columns with no sample are `0`.
+    pub fn columns(&self, width: usize) -> Vec<u64> {
+        if width == 0 || self.capacity == 0 {
+            return vec![0; width];
+        }
+        // Slot `capacity - 1` holds the newest sample, so the oldest one
+        // sits in slot `first_slot` and the slots before it are empty.
+        let first_slot = self.capacity.saturating_sub(self.samples.len());
+        (0..width)
+            .map(|column| {
+                let lo = column * self.capacity / width;
+                let hi = ((column + 1) * self.capacity / width).max(lo + 1);
+                (lo.max(first_slot)..hi)
+                    .map(|slot| self.samples[slot - first_slot])
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
     }
 }
 
@@ -1317,9 +1343,146 @@ mod tests {
         r.push(2);
         r.push(3);
         r.push(4);
-        assert_eq!(r.to_vec(), vec![2, 3, 4]);
+        assert_eq!(r.samples().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
         assert_eq!(r.last(), Some(4));
         assert_eq!(r.max(), 4);
+    }
+
+    /// Ring of `capacity` slots holding `values` (oldest first).
+    fn ring_of(capacity: usize, values: impl IntoIterator<Item = u64>) -> SparkRing {
+        let mut ring = SparkRing::new(capacity);
+        for value in values {
+            ring.push(value);
+        }
+        ring
+    }
+
+    #[test]
+    fn columns_of_a_full_ring_span_the_whole_width() {
+        // 1..=60: every sample distinct and increasing, so the column
+        // series tells which sample landed where.
+        let ring = ring_of(60, 1..=60);
+        for width in [30usize, 59, 60, 61, 115, 200] {
+            let cols = ring.columns(width);
+            assert_eq!(cols.len(), width, "width {width}");
+            assert!(
+                cols.iter().all(|v| *v > 0),
+                "width {width}: a full ring leaves no blank column, got {cols:?}"
+            );
+            assert!(
+                cols.windows(2).all(|w| w[0] <= w[1]),
+                "width {width}: older samples must sit left of newer ones, got {cols:?}"
+            );
+            assert_eq!(cols.last(), Some(&60), "width {width}: newest is rightmost");
+        }
+    }
+
+    #[test]
+    fn columns_at_capacity_width_are_the_samples() {
+        let ring = ring_of(60, 1..=60);
+        assert_eq!(
+            ring.columns(60),
+            ring.samples().copied().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn columns_upsample_spreads_each_sample_evenly_without_gaps() {
+        let ring = ring_of(60, 1..=60);
+        for (width, min_run, max_run) in [(115usize, 1usize, 2usize), (200, 3, 4), (120, 2, 2)] {
+            let cols = ring.columns(width);
+            assert_eq!(cols[0], 1, "width {width}: oldest is leftmost");
+            for sample in 1..=60u64 {
+                let run = cols.iter().filter(|v| **v == sample).count();
+                assert!(
+                    (min_run..=max_run).contains(&run),
+                    "width {width}: sample {sample} spans {run} columns, expected {min_run}..={max_run}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn columns_of_a_partial_ring_hug_the_right_edge() {
+        let ring = ring_of(60, [10, 20, 30]);
+        // Width == capacity: one column per slot, data in the last three.
+        let mut expected = vec![0; 57];
+        expected.extend([10, 20, 30]);
+        assert_eq!(ring.columns(60), expected);
+        // Width 120: each slot is two columns, so 3/60 of the width.
+        let mut expected = vec![0; 114];
+        expected.extend([10, 10, 20, 20, 30, 30]);
+        assert_eq!(ring.columns(120), expected);
+        // Width 30: two slots per column keep the max of each pair.
+        let cols = ring.columns(30);
+        assert_eq!(cols.len(), 30);
+        assert!(cols[..28].iter().all(|v| *v == 0), "got {cols:?}");
+        assert_eq!(&cols[28..], &[10, 30]);
+    }
+
+    #[test]
+    fn columns_of_a_partial_ring_grow_leftward() {
+        let width = 120;
+        let mut ring = SparkRing::new(60);
+        let mut previous_first = width;
+        for tick in 1..=60u64 {
+            ring.push(tick);
+            let cols = ring.columns(width);
+            let first = cols
+                .iter()
+                .position(|v| *v > 0)
+                .expect("one sample at least");
+            assert!(first <= previous_first, "tick {tick}: data must not shrink");
+            assert_eq!(cols[width - 1], tick, "tick {tick}: newest is rightmost");
+            previous_first = first;
+        }
+        assert_eq!(previous_first, 0, "a full ring reaches the left edge");
+    }
+
+    #[test]
+    fn columns_of_an_empty_ring_are_blank() {
+        let ring = SparkRing::new(60);
+        for width in [0usize, 1, 80, 200] {
+            assert_eq!(ring.columns(width), vec![0; width], "width {width}");
+        }
+    }
+
+    #[test]
+    fn columns_at_zero_width_are_empty() {
+        assert!(ring_of(60, 1..=60).columns(0).is_empty());
+        assert!(ring_of(60, [7]).columns(0).is_empty());
+    }
+
+    #[test]
+    fn columns_of_a_zero_capacity_ring_do_not_panic() {
+        assert_eq!(SparkRing::new(0).columns(5), vec![0; 5]);
+    }
+
+    #[test]
+    fn columns_downsample_never_drops_a_spike() {
+        for width in [1usize, 7, 30, 45, 59] {
+            for spike_at in 0..60 {
+                let ring = ring_of(60, (0..60).map(|i| if i == spike_at { 1_000 } else { 1 }));
+                let cols = ring.columns(width);
+                assert_eq!(cols.len(), width);
+                assert_eq!(
+                    cols.iter().filter(|v| **v == 1_000).count(),
+                    1,
+                    "width {width}, spike at sample {spike_at}: got {cols:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn columns_keep_the_newest_sample_rightmost_at_every_width() {
+        let ring = ring_of(60, (1..=60).map(|v| v * 10));
+        for width in 1..=250usize {
+            let cols = ring.columns(width);
+            assert_eq!(cols.len(), width);
+            assert_eq!(cols.last(), Some(&600), "width {width}");
+            assert!(cols.windows(2).all(|w| w[0] <= w[1]), "width {width}");
+        }
     }
 
     #[test]

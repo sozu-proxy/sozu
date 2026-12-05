@@ -27,7 +27,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Tabs};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Tabs};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tui_big_text::{BigText, PixelSize};
 use tui_input::backend::crossterm::EventHandler;
@@ -314,6 +314,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.should_quit = true
         }
         KeyCode::F(10) => app.should_quit = true,
+        // Esc closes the help overlay. With the palette open the branch
+        // above already took it, so Esc cancels the palette first and a
+        // second Esc closes the help.
+        KeyCode::Esc if app.help_visible => {
+            app.help_visible = false;
+            app.mark_dirty();
+        }
         KeyCode::Char('?') | KeyCode::F(1) => {
             app.help_visible = !app.help_visible;
             app.mark_dirty();
@@ -389,7 +396,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn draw(f: &mut ratatui::Frame<'_>, app: &App, skin: &Skin) {
+pub(super) fn draw(f: &mut ratatui::Frame<'_>, app: &App, skin: &Skin) {
     let area = f.area();
     let alert = app.thresholds.critical_message(&app.overview);
     let constraints: Vec<Constraint> = match alert {
@@ -419,6 +426,135 @@ fn draw(f: &mut ratatui::Frame<'_>, app: &App, skin: &Skin) {
         draw_pane(f, chunks[1], app, skin);
         draw_fkey_bar(f, chunks[2], app, skin);
     }
+    // Drawn last so the overlay sits on top of every pane and the alert.
+    if app.help_visible {
+        draw_help(f, area, skin);
+    }
+}
+
+/// Rows of the help overlay's key table: the keys, then what they do.
+/// Mirrors the arms of [`handle_key`]; keep the two in step when a
+/// binding is added or removed.
+const HELP_KEYS: &[(&str, &str)] = &[
+    ("F1  ?", "Toggle this help"),
+    ("Esc", "Close this help (or cancel the palette)"),
+    ("F2", "Cycle the glyph mode (Block, Braille, TTY)"),
+    ("F3  F4  :", "Open the command palette (Find / Filter)"),
+    ("F5  p  P", "Pause / resume the snapshot feed"),
+    ("F6  s", "Cycle the sort column (CLUSTERS, BACKENDS)"),
+    ("S", "Reverse the sort order (CLUSTERS, BACKENDS)"),
+    ("Tab  Shift-Tab", "Next / previous tab"),
+    ("1-7", "Jump to a tab"),
+    ("F7  F8  F9", "Reserved, no action yet"),
+    ("F10  q  Q  Ctrl-C", "Quit"),
+];
+
+/// Commands the colon palette accepts, one entry per command with all of
+/// its spellings. Mirrors [`App::apply_palette`] and
+/// [`ActiveTab::from_alias`]; a test feeds every spelling back through
+/// `apply_palette` so a rename cannot leave the overlay lying.
+const HELP_PALETTE: &[&str] = &[
+    ":overview :o",
+    ":cluster :clusters :c",
+    ":backend :backends :b",
+    ":listener :listeners :l",
+    ":cert :certs",
+    ":h2",
+    ":event :events :e",
+    ":help :h :?",
+    ":quit :q",
+];
+
+/// Build the help overlay's text: the key table, then the palette commands
+/// laid out in two columns so the whole popup fits an 80x24 terminal.
+fn help_lines(skin: &Skin) -> Vec<Line<'static>> {
+    let key_style = Style::default()
+        .fg(skin.accent)
+        .add_modifier(Modifier::BOLD);
+    let text_style = Style::default().fg(skin.primary);
+    let heading_style = Style::default()
+        .fg(skin.secondary)
+        .add_modifier(Modifier::BOLD);
+
+    let key_width = HELP_KEYS
+        .iter()
+        .map(|(keys, _)| keys.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let mut lines: Vec<Line<'static>> = HELP_KEYS
+        .iter()
+        .map(|(keys, what)| {
+            Line::from(vec![
+                Span::styled(format!("{keys:<key_width$}"), key_style),
+                Span::styled((*what).to_owned(), text_style),
+            ])
+        })
+        .collect();
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Palette (open with :, Enter applies, Esc cancels)",
+        heading_style,
+    )));
+    let cell_width = HELP_PALETTE
+        .iter()
+        .map(|cmd| cmd.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    for row in HELP_PALETTE.chunks(2) {
+        lines.push(Line::from(
+            row.iter()
+                .map(|cmd| Span::styled(format!("{cmd:<cell_width$}"), key_style))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    lines
+}
+
+/// Centre a `width` x `height` box in `area`, clamped so it never exceeds it.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Draw the help overlay centred over `area`, clearing what is beneath it.
+///
+/// The bottom row stays uncovered: it holds the function-key bar, or the
+/// palette input once `:` is pressed with the overlay still open. The popup
+/// is sized to its content and clamped to the frame, so a small terminal
+/// shows a truncated overlay instead of panicking.
+fn draw_help(f: &mut ratatui::Frame<'_>, area: Rect, skin: &Skin) {
+    let usable = Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    let lines = help_lines(skin);
+    let width = lines.iter().map(Line::width).max().unwrap_or(0);
+    // Two border columns and one padding column on each side; two border rows.
+    let popup = centered(
+        usable,
+        u16::try_from(width + 4).unwrap_or(u16::MAX),
+        u16::try_from(lines.len() + 2).unwrap_or(u16::MAX),
+    );
+    if popup.is_empty() {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(skin.accent))
+        .title(" Key bindings ")
+        .padding(Padding::horizontal(1));
+    f.render_widget(Clear, popup);
+    f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn draw_alert(f: &mut ratatui::Frame<'_>, area: Rect, skin: &Skin, headline: &str) {
@@ -678,5 +814,120 @@ impl Drop for PanicHookGuard {
         {
             std::panic::set_hook(prior);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// A fresh `App` whose dirty flag has been consumed, so a test can
+    /// tell whether a key repainted the frame.
+    fn settled_app() -> App {
+        let mut app = App::new();
+        let _ = app.take_dirty();
+        app
+    }
+
+    #[test]
+    fn f1_toggles_help_and_repaints() {
+        let mut app = settled_app();
+        handle_key(&mut app, press(KeyCode::F(1)));
+        assert!(app.help_visible, "first F1 opens the help overlay");
+        assert!(app.take_dirty(), "opening help must repaint the frame");
+        handle_key(&mut app, press(KeyCode::F(1)));
+        assert!(!app.help_visible, "second F1 closes the help overlay");
+        assert!(app.take_dirty(), "closing help must repaint the frame");
+    }
+
+    #[test]
+    fn question_mark_toggles_help_and_repaints() {
+        let mut app = settled_app();
+        handle_key(&mut app, press(KeyCode::Char('?')));
+        assert!(app.help_visible);
+        assert!(app.take_dirty());
+        handle_key(&mut app, press(KeyCode::Char('?')));
+        assert!(!app.help_visible);
+        assert!(app.take_dirty());
+    }
+
+    #[test]
+    fn esc_closes_visible_help_and_repaints() {
+        let mut app = settled_app();
+        app.help_visible = true;
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(!app.help_visible, "Esc closes the help overlay");
+        assert!(app.take_dirty(), "closing help must repaint the frame");
+    }
+
+    #[test]
+    fn esc_without_help_changes_nothing() {
+        let mut app = settled_app();
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(!app.help_visible, "Esc must never open the help overlay");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn q_still_quits_while_help_is_visible() {
+        let mut app = settled_app();
+        app.help_visible = true;
+        handle_key(&mut app, press(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_the_palette_cancels_the_palette_and_keeps_help() {
+        let mut app = settled_app();
+        app.help_visible = true;
+        app.open_palette();
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(!app.palette_open, "Esc cancels the palette first");
+        assert!(app.help_visible, "the help overlay is not the palette's");
+    }
+
+    /// Every spelling the overlay advertises must be one the palette takes.
+    #[test]
+    fn every_palette_command_in_the_help_is_accepted() {
+        for entry in HELP_PALETTE {
+            for token in entry.split_whitespace() {
+                let mut app = settled_app();
+                app.open_palette();
+                app.palette_input = tui_input::Input::new(token.to_owned());
+                app.apply_palette();
+                assert_eq!(app.palette_error, None, "{token} is listed but refused");
+                assert!(!app.palette_open, "{token} must close the palette");
+            }
+        }
+    }
+
+    /// A tab added to `ActiveTab::ALL` without a palette entry in the help
+    /// overlay would be reachable but undocumented.
+    #[test]
+    fn every_tab_has_a_palette_command_in_the_help() {
+        for &tab in ActiveTab::ALL.iter() {
+            let listed = HELP_PALETTE
+                .iter()
+                .flat_map(|entry| entry.split_whitespace())
+                .any(|token| ActiveTab::from_alias(token.trim_start_matches(':')) == Some(tab));
+            assert!(listed, "{} has no command in the help overlay", tab.label());
+        }
+    }
+
+    #[test]
+    fn palette_help_command_toggles_help() {
+        let mut app = settled_app();
+        app.open_palette();
+        for c in "help".chars() {
+            handle_key(&mut app, press(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, press(KeyCode::Enter));
+        assert!(app.help_visible, ":help opens the help overlay");
+        assert!(!app.palette_open);
+        assert!(app.take_dirty());
     }
 }
