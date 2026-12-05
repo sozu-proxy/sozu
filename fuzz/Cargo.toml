@@ -1,6 +1,6 @@
 [package]
 name = "sozu-fuzz"
-version = "2.3.7"
+version = "2.3.8"
 publish = false
 edition = "2021"
 

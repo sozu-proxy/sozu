@@ -133,9 +133,27 @@ pub use rustls::crypto::ring::{
         TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
         TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
     },
-    default_provider,
     sign::any_supported_type,
 };
+
+/// The *ring* provider, as `rustls::crypto::ring::default_provider` builds it.
+///
+/// rustls 0.23.48 deprecates that function because *ring* implements no
+/// post-quantum key exchange. It remains the only way to build the provider
+/// short of reimplementing its parts: the signature-verification table and
+/// the random and key providers it fills in are private to rustls.
+/// `crypto-ring` is an explicit
+/// opt-in that already skips `X25519MLKEM768` with a warning, so the
+/// deprecation is expected here, once, rather than at every caller of a
+/// re-export.
+#[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates its ring provider and offers no replacement for it"
+)]
+pub fn default_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
 #[cfg(all(
     feature = "crypto-aws-lc-rs",

@@ -3505,7 +3505,7 @@ fn test_mtls_policy_patch_applies_to_new_handshakes() {
 /// Key exchange group negotiation on a listener built on the default
 /// provider, `crypto-aws-lc-rs`. A rustls server takes the first group of
 /// the client's `supported_groups` that it also supports
-/// (`ExpectClientHello::choose_suite_and_kx_group` in rustls 0.23.46,
+/// (`ExpectClientHello::choose_suite_and_kx_group` in rustls 0.23.48,
 /// `src/server/hs.rs`), so the client's order decides and the listener's
 /// `groups_list` only filters. Gated on aws-lc-rs being the provider the
 /// precedence chain in `default_provider` (`lib/src/crypto.rs`) selects:

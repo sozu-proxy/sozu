@@ -96,7 +96,7 @@ timing-dependent families do not move with it.
 include 15 `getrandom(2)` per handshake on both sides (0.75 per request when 20
 requests share the connection): that is the `crypto-ring` provider, the one
 the default build used when this was measured; `crypto-aws-lc-rs`, the default
-from the release after 2.3.7 (CHANGELOG: default crypto provider), issues none
+from 2.3.8 (CHANGELOG: default crypto provider), issues none
 (§3.13). The TCP row moved only through code it
 shares with the HTTP path — the accept path of §3.10 and the access-log
 renderer of §3.1 among it; its allocations were not attributed further.
@@ -519,7 +519,7 @@ randomness through the provider: `crypto-ring` maps every draw to a raw
 reseeded every 4 096 draws. Measured on `a0785505`, one H2 request per TLS
 connection: aws-lc-rs **0 `getrandom`, 25.9 system calls per connection**; ring
 15 and 40.9. `crypto-ring` was the default provider when this was measured;
-from the release after 2.3.7 (CHANGELOG: default crypto provider) the Cargo
+from 2.3.8 (CHANGELOG: default crypto provider) the Cargo
 manifests, the Dockerfile and the RPM and Arch packages default to `crypto-aws-lc-rs`, chosen for its post-quantum key
 exchange rather than for these calls, so a default build no longer pays them.
 A `crypto-ring` build still pays the 15 calls per TLS handshake, and the

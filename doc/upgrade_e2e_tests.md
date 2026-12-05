@@ -526,7 +526,7 @@ alive between refusal and the sender's abort for both transactional
 protocols. The frozen 2.3.1 metadata test checks v2 refusal, retained serving
 state and a controlled restart with legacy saved state, followed by a
 supported hot upgrade. For the operational procedure when crossing from
-2.2.1 or 2.3.1–2.3.6, including reprovisioning protected header values after
+2.2.1 or 2.3.1–2.3.7, including reprovisioning protected header values after
 a restart, see [Hot upgrade protocols and compatibility](how_to_use.md#hot-upgrade-protocols-and-compatibility).
 
 The ordinary `upgrade_cli_result` tests use a scripted command peer to check

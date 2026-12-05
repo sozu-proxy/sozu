@@ -381,7 +381,7 @@ session tickets (`send_tls13_tickets`, four by default; `0` removes that
 write). With `crypto-ring`, each handshake also costs 15 `getrandom(2)`, one
 per random draw, because ring reads the kernel directly; `crypto-aws-lc-rs`, the
 default of the Cargo manifests, the Dockerfile and the RPM and Arch packages
-from the release after 2.3.7 (CHANGELOG: default crypto provider), draws from a thread-local DRBG and issues none on this path
+from 2.3.8 (CHANGELOG: default crypto provider), draws from a thread-local DRBG and issues none on this path
 ([`hot_path_zero_copy.md`](./hot_path_zero_copy.md) §3.13).
 
 ### 4.1 SNI / `:authority` binding
