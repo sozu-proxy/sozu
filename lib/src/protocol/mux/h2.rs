@@ -10994,6 +10994,7 @@ pub(super) mod tests {
             forwarding_hop: None,
             access_log_message: None,
             backends_unavailable: false,
+            upgrade_requested: false,
         };
         Stream::new(
             &mut PoolBufferSource::new(Rc::downgrade(pool)),

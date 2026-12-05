@@ -978,10 +978,19 @@ pub type Hostname = String;
 /// over a cleartext TCP connection, with a companion prior-knowledge
 /// variant in §3.4 (RFC 9113 §3.3 keeps only the latter):
 ///
-/// - No `Upgrade: h2c` handler, ever: the HTTP/1.1 state machine forwards
-///   `Upgrade` headers to the backend but never responds `101 Switching
-///   Protocols` with an HTTP/2 connection preface. RFC 9113 deprecates the
-///   mechanism.
+/// - No `Upgrade: h2c` handler, ever: Sōzu never responds `101 Switching
+///   Protocols` with an HTTP/2 connection preface itself, and it does not
+///   forward the upgrade either. `strip_h2c_upgrade`
+///   (`lib/src/protocol/kawa_h1/editor.rs`) removes the `h2c` protocol from
+///   `Upgrade`, every `HTTP2-Settings` field and the `Connection` options
+///   that nominated them, so the backend answers in HTTP/1.1; other
+///   `Upgrade` protocols, such as `websocket`, are forwarded. A backend 101
+///   to an upgrade request offering only h2c (`requests_upgrade`, same
+///   file), or one whose own `Upgrade` lists h2c
+///   (`HttpContext::on_response_headers`, same file), is refused with a
+///   502, because it would hand the client
+///   connection to that backend as a raw HTTP/2 tunnel past routing (h2c
+///   smuggling). RFC 9113 deprecates the mechanism.
 /// - Prior knowledge is opt-in per listener (`h2c_prior_knowledge`,
 ///   default `false`, sozu-proxy/sozu#1911). When set, the session starts in
 ///   `H2cPrefaceSniff` (`lib/src/protocol/h2c.rs`), which peeks at the first

@@ -475,6 +475,7 @@ mod tests {
             forwarding_hop: None,
             access_log_message: None,
             backends_unavailable: false,
+            upgrade_requested: false,
         };
         let stream = Stream::new(
             &mut PoolBufferSource::new(Rc::downgrade(&pool)),
