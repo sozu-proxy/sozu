@@ -1,4 +1,4 @@
-//! OVERVIEW pane — four sparklines (RPS, p99 latency, 5xx error %, slab
+//! OVERVIEW pane — four sparklines (RPS, p99 latency, service-time p99, slab
 //! saturation) above a row of big numerals. The "blast factor" lives here:
 //! it's the operator's first impression of the proxy's health.
 
@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, RenderDirection, Sparkline};
 
-use super::super::app::App;
+use super::super::app::{App, SparkRing};
 use super::super::theme::{GLYPH_FALLING, GLYPH_RISING, GLYPH_STEADY, Skin};
 
 /// Render the four-sparkline OVERVIEW grid into `area`. The layout is
@@ -36,7 +36,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         "REQUESTS / SEC",
         &format_rps(&app.overview.rps),
         &subtitle_for_rps(app),
-        &app.overview.rps.to_vec(),
+        &app.overview.rps,
         SparkScale::Auto,
         &bar_set,
     );
@@ -47,7 +47,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         "LATENCY p99 (ms)",
         &format_latency(&app.overview.latency_p99_ms),
         &subtitle_for_latency(app),
-        &app.overview.latency_p99_ms.to_vec(),
+        &app.overview.latency_p99_ms,
         SparkScale::FixedMax(scale_for_latency(app)),
         &bar_set,
     );
@@ -58,7 +58,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         "SERVICE TIME p99 (ms)",
         &format_latency(&app.overview.service_time_p99_ms),
         &subtitle_for_service_time(app),
-        &app.overview.service_time_p99_ms.to_vec(),
+        &app.overview.service_time_p99_ms,
         SparkScale::FixedMax(scale_for_service_time(app)),
         &bar_set,
     );
@@ -69,7 +69,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         "SATURATION (%)",
         &format_pct_simple(&app.overview.saturation_pct),
         &subtitle_for_saturation(app),
-        &app.overview.saturation_pct.to_vec(),
+        &app.overview.saturation_pct,
         SparkScale::FixedMax(100),
         &bar_set,
     );
@@ -87,7 +87,7 @@ fn render_cell(
     title: &str,
     big: &str,
     subtitle: &str,
-    samples: &[u64],
+    ring: &SparkRing,
     scale: SparkScale,
     bar_set: &ratatui::symbols::bar::Set<'_>,
 ) {
@@ -123,27 +123,32 @@ fn render_cell(
     f.render_widget(sub, chunks[1]);
 
     let max = match scale {
-        SparkScale::Auto => samples.iter().copied().max().unwrap_or(1).max(1),
+        SparkScale::Auto => ring.max().max(1),
         SparkScale::FixedMax(m) => m.max(1),
     };
-    // Recolour the sparkline based on the latest value's position in the
-    // gradient. ratatui's Sparkline uses one style for the whole widget;
-    // we approximate the "gradient at peak" by colouring the whole sparkline
-    // at the position of its most recent sample. Per-bar gradient lands in
-    // week 3 once the Canvas-backed renderer is in place.
-    let last = samples.last().copied().unwrap_or(0);
+    // ratatui's `Sparkline` draws one bar per element and, given more data
+    // than columns, drops the elements at the end of the slice. Hand it
+    // exactly one element per column instead: `SparkRing::columns`
+    // (`bin/src/ctl/top/app.rs`) maps the ring's samples (the last 60, so
+    // 60 s at the default `--refresh-ms`) onto the cell's width, oldest at
+    // index 0, newest at the right edge, so a full ring spans the whole
+    // cell.
+    let columns = ring.columns(chunks[2].width as usize);
+    // Recolour the sparkline based on the position in the gradient of the
+    // value drawn in its last column. ratatui's Sparkline uses one style for
+    // the whole widget; we approximate the "gradient at peak" by colouring
+    // the whole sparkline at the position of its newest column. That is the
+    // newest sample on a cell at least 60 columns wide, and the peak of the
+    // newest samples sharing the column on a narrower one, so the colour
+    // always agrees with the rightmost bar. Per-bar gradient lands in week 3
+    // once the Canvas-backed renderer is in place.
+    let last = columns.last().copied().unwrap_or(0);
     let pos = (last as f32 / max as f32).clamp(0.0, 1.0);
-    // RightToLeft anchors the newest sample on the right edge so the
-    // sparkline scrolls history leftward as new ticks arrive. The
-    // default LeftToRight left-anchors and leaves the right side empty
-    // until the ring reaches column-width samples — looks like the
-    // graph is filling only half its pane on the operator's first
-    // minute of monitoring.
     let spark = Sparkline::default()
-        .data(samples)
+        .data(&columns)
         .max(max)
         .bar_set(bar_set.clone())
-        .direction(RenderDirection::RightToLeft)
+        .direction(RenderDirection::LeftToRight)
         .style(Style::default().fg(skin.spark_color(pos)));
     f.render_widget(spark, chunks[2]);
 }
