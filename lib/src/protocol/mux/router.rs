@@ -1639,8 +1639,11 @@ pub(crate) fn cluster_reads_affinity_key(cluster: &Cluster) -> bool {
 ///
 /// A cookie named like the listener's sticky-session cookie is read from the
 /// value `HttpContext::on_request_headers` captured, since that cookie is
-/// elided from the jar before routing. Values are hashed raw, as sent: a
-/// quoted cookie value and its unquoted spelling are two different keys.
+/// elided from the jar before routing. Values are hashed as stored: as sent,
+/// but for the spaces and tabs around a header value, which HTTP/1.1 and
+/// HTTP/2 both remove (`write_regular_header`, `lib/src/protocol/mux/pkawa.rs`),
+/// so a value made only of them counts as empty. A quoted cookie value and its
+/// unquoted spelling are two different keys.
 ///
 /// It reads the header blocks and cookie jar where they lie in the request
 /// buffer and hashes the bytes in place: no copy, no allocation. The hash is
@@ -1711,7 +1714,10 @@ pub(super) fn affinity_key(
 ///
 /// Same idiom as [`affinity_key`]: the header blocks are read where they
 /// lie in the request buffer, an elided block is skipped, names compare
-/// case-insensitively, and the first occurrence answers, raw as sent. No
+/// case-insensitively, and the first occurrence answers as it was stored:
+/// without the leading and trailing SP / HTAB that kawa's HTTP/1.1 parser
+/// and `write_regular_header` (`lib/src/protocol/mux/pkawa.rs`) strip, so
+/// both protocols present a predicate the same value, otherwise unaltered. No
 /// copy, no allocation — and nothing at all for a lookup that meets no
 /// predicate, which never calls it. Pseudo-headers and cookies are not
 /// header blocks, which is why `validate_header_predicate`

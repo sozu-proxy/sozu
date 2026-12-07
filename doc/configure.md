@@ -1707,8 +1707,10 @@ header (H1 folds `Host` into the request authority, H2 sends `:authority`, and
 cookies are parsed into a jar — key on one with `affinity_cookie`). An
 `affinity_cookie` named like the listener's sticky-session cookie is read from
 the value Sōzu captured before removing that cookie from the request. Values
-are hashed raw, as sent: a quoted cookie value and its unquoted spelling are
-two different keys.
+are hashed as sent, but for the spaces and tabs around a header value, which
+Sōzu removes over HTTP/1.1 and HTTP/2 alike, so a value made only of them
+counts as empty. A quoted cookie value and its unquoted spelling are two
+different keys.
 
 A cluster that names either key may not serve a TCP frontend: a TCP session
 has no request to read one from and always keys on the source IP. The main
@@ -3592,8 +3594,11 @@ The rules:
   token. `Host` and `Cookie` are refused: H1 folds `Host` into the request
   authority and H2 sends `:authority`, and both parsers move cookies into a
   jar, so neither is a header Sōzu could test — route on the hostname instead.
-- **Only the first occurrence** of a header is tested, raw as the client sent
-  it. A value is not split on commas.
+- **Only the first occurrence** of a header is tested, as the client sent it
+  except for the spaces and tabs at either end of the value, which Sōzu
+  removes over HTTP/1.1 and HTTP/2 alike: `X-Canary:  always ` holds
+  `exact X-Canary=always` on both protocols. Whitespace inside the value is
+  kept, and a value is not split on commas.
 - **A `regex` value is anchored at both ends**: `eu-.*` matches `eu-west` and
   not `us-eu-west`. It follows the same grammar as a `REGEX` path, so a value
   that does not compile, or only compiles once wrapped, is refused when the
@@ -5137,6 +5142,16 @@ request-smuggling probes, HPACK fuzzing, and H2-specific protocol abuse.
 | `h2.headers.rejected.invalid_status`             | counter | proxy | Response `:status` was not three ASCII digits                                                    |
 | `h2.headers.rejected.header_list_size`           | counter | proxy | HEADERS/trailer block exceeded `SETTINGS_MAX_HEADER_LIST_SIZE` (name + value + 32 octets/field, RFC 9113 §6.5.2) — the indexed-reference "header bomb" byte budget. Block-level reject (`ENHANCE_YOUR_CALM`) |
 | `h2.headers.rejected.header_fields`              | counter | proxy | HEADERS/trailer block exceeded `h2_max_header_fields` materialized fields (cookie crumbs counted individually, RFC 9113 §8.2.3). Block-level reject (`ENHANCE_YOUR_CALM`) |
+
+A regular header or trailer value that starts or ends with a space or a tab,
+malformed per RFC 9113 §8.2.1, is not rejected and not counted here: Sōzu
+removes that whitespace and keeps the field, as HTTP/1.1 removes the optional
+whitespace around a field value, so header predicates, `required_auth`,
+`affinity_header` and the backend read the same value whichever protocol
+carried it. A value made only of whitespace becomes empty. Responses from an
+HTTP/2 backend are treated the same way. Pseudo-header values are not trimmed,
+and `content-length`, `te` and `host` (compared with `:authority`) are judged
+with their whitespace, so a padded one is still rejected.
 
 #### Request-ID propagation
 

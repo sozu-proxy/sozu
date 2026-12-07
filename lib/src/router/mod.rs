@@ -1351,8 +1351,10 @@ fn select_listed_rule<'a>(
 /// predicates (sozu-proxy/sozu#1253).
 pub trait RequestHeaders {
     /// The value of the FIRST occurrence of the header `name`, compared
-    /// ASCII-case-insensitively (RFC 9110 §5.1), raw as the request carried
-    /// it; `None` when the request does not carry it.
+    /// ASCII-case-insensitively (RFC 9110 §5.1), as the request carried it
+    /// but for the leading and trailing SP / HTAB that HTTP/1.1 and HTTP/2
+    /// both strip (`write_regular_header`, `lib/src/protocol/mux/pkawa.rs`);
+    /// `None` when the request does not carry it.
     fn header(&self, name: &[u8]) -> Option<&[u8]>;
 }
 

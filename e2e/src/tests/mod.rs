@@ -58,6 +58,7 @@ pub(crate) mod h2_utils;
 mod h2_window_update_tests;
 mod h2c_prior_knowledge_tests;
 mod header_routing_tests;
+mod header_value_whitespace_tests;
 mod health_check_mode_tests;
 mod hsts_tests;
 mod large_response_tests;
