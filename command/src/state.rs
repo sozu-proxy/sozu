@@ -26,9 +26,10 @@ use crate::{
             HttpsListenerConfig, InitialState, ListedFrontends, ListenerType, ListenersList,
             PathRule, QueryCertificatesFilters, RemoveBackend, RemoveCertificate, RemoveListener,
             ReplaceCertificate, Request, RequestCounts, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, SetProtectedHealthCheck, SocketAddress, TcpListenerConfig,
-            UdpListenerConfig, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
-            UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
+            RequestUdpFrontend, RulePosition, SetProtectedHealthCheck, SocketAddress,
+            TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
+            WorkerRequest, request::RequestType,
         },
         display::format_request_type,
     },
@@ -368,7 +369,10 @@ impl Eq for CertificateMetadataIndex {}
 /// - backends (to forward connections to)
 /// - clusters (routing rules from frontends to backends)
 /// - TLS certificates
-#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Two states are equal when they hold the same objects and replay their HTTP
+/// and HTTPS frontends in the same order; see the `PartialEq` impl.
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct ConfigState {
     pub clusters: BTreeMap<ClusterId, Cluster>,
     pub backends: BTreeMap<ClusterId, Vec<Backend>>,
@@ -385,6 +389,32 @@ pub struct ConfigState {
     pub http_fronts: BTreeMap<String, HttpFrontend>,
     /// indexed by (address, hostname, path)
     pub https_fronts: BTreeMap<String, HttpFrontend>,
+    /// The arrival number of each frontend of `http_fronts`, under its route
+    /// key: a frontend added later has a higher number. A worker appends the
+    /// rules it receives, and the `PRE` rules of an address, its `POST` rules
+    /// and the path rules of one of its hostnames each answer in that order,
+    /// so a worker built from this state must receive them in the order the
+    /// running ones did. [`Self::http_fronts_in_replay_order`] sorts by these
+    /// numbers, and [`Self::produce_initial_state`] and
+    /// [`Self::write_requests_to_file`] follow it.
+    ///
+    /// Mutations must go through [`Self::dispatch`]. A state written by an
+    /// older release numbers nothing: its frontends are replayed in key
+    /// order, ahead of the frontends added since. The numbers are not
+    /// configuration: [`Self::hash_state`] and `==` leave them out, and a state
+    /// rebuilt from the replay numbers the same frontends differently.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_fronts_order: BTreeMap<String, u64>,
+    /// The arrival numbers of `https_fronts`, as `http_fronts_order` holds
+    /// those of `http_fronts`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub https_fronts_order: BTreeMap<String, u64>,
+    /// The number the next frontend added to `http_fronts` or `https_fronts`
+    /// gets, above every number `http_fronts_order` and `https_fronts_order`
+    /// hold. Zero in a state that has numbered nothing yet; a state that
+    /// holds numbers without it resumes after the highest one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_front_order: u64,
     pub tcp_fronts: HashMap<ClusterId, Vec<TcpFrontend>>,
     pub udp_fronts: HashMap<ClusterId, Vec<UdpFrontend>>,
     /// TLS certificate material by listener address and leaf fingerprint.
@@ -407,6 +437,75 @@ pub struct ConfigState {
     /// A census of requests that were received. Name of the request -> number of occurences
     pub request_counts: BTreeMap<String, i32>,
 }
+
+/// Every field compares as a derived `PartialEq` would, except the arrival
+/// numbers: two states holding the same HTTP (or HTTPS) frontends are equal
+/// when they replay them in the same order
+/// ([`ConfigState::http_fronts_in_replay_order`]), whatever numbers their
+/// histories gave them, and `next_front_order` is not compared. A state and the
+/// state its replay builds, a worker's or a loaded one, number the same
+/// frontends differently and are the same state; two states that replay the
+/// same frontends in another order are not, since a worker built from each can
+/// answer differently. [`ConfigState::hash_state`] leaves the numbers out as well.
+///
+/// The replay compared is the one of every address together, and it lists the
+/// `PRE` rules, and the `POST` rules, of all addresses by arrival. Two states
+/// that added the `PRE` (or `POST`) rules of two different addresses in another
+/// relative order therefore compare unequal, although each listener holds its
+/// own list and their routers answer every request the same way. No production
+/// code compares states with `==`: the main process and its workers compare
+/// [`ConfigState::hash_state`].
+impl PartialEq for ConfigState {
+    fn eq(&self, other: &Self) -> bool {
+        // Exhaustive, so a field added to the state cannot be left out of `==`.
+        let Self {
+            clusters,
+            backends,
+            http_listeners,
+            https_listeners,
+            tcp_listeners,
+            udp_listeners,
+            http_fronts,
+            https_fronts,
+            http_fronts_order,
+            https_fronts_order,
+            next_front_order: _,
+            tcp_fronts,
+            udp_fronts,
+            certificates,
+            certificate_metadata,
+            request_counts,
+        } = self;
+        let equal = *clusters == other.clusters
+            && *backends == other.backends
+            && *http_listeners == other.http_listeners
+            && *https_listeners == other.https_listeners
+            && *tcp_listeners == other.tcp_listeners
+            && *udp_listeners == other.udp_listeners
+            && *tcp_fronts == other.tcp_fronts
+            && *udp_fronts == other.udp_fronts
+            && *certificates == other.certificates
+            && *certificate_metadata == other.certificate_metadata
+            && *request_counts == other.request_counts
+            // Each replay lists every frontend of its map once, with its
+            // route key: equal replays are equal maps replayed in one order.
+            && fronts_in_replay_order(http_fronts, http_fronts_order, None)
+                == fronts_in_replay_order(&other.http_fronts, &other.http_fronts_order, None)
+            && fronts_in_replay_order(https_fronts, https_fronts_order, None)
+                == fronts_in_replay_order(&other.https_fronts, &other.https_fronts_order, None);
+        debug_assert!(
+            !equal || (*http_fronts == other.http_fronts && *https_fronts == other.https_fronts),
+            "equal states hold the same HTTP and HTTPS frontends"
+        );
+        debug_assert!(
+            equal || !std::ptr::eq(self, other),
+            "a state is equal to itself"
+        );
+        equal
+    }
+}
+
+impl Eq for ConfigState {}
 
 impl std::fmt::Debug for ConfigState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -524,6 +623,38 @@ impl ConfigState {
                 expired_at: metadata.expired_at,
             })
             .collect()
+    }
+
+    /// The HTTP frontends of `address`, or of every address when `None`, in
+    /// the order a worker must receive them: the `PRE` rules in the order they
+    /// were added, then the trie rules hostname by hostname, each hostname's in
+    /// the order they were added, then the `POST` rules in the order they were
+    /// added (`fronts_in_replay_order`, `command/src/state.rs`).
+    ///
+    /// A router appends the rules it receives. Its `PRE` list and its `POST`
+    /// list each answer with their first match, whatever the hostname, and in
+    /// the trie a hostname's later rule can win over an earlier one
+    /// (`Router::add_pre_rule`, `Router::add_tree_rule`,
+    /// `lib/src/router/mod.rs`). Every replay of the frontends into a router
+    /// goes through this or [`Self::https_fronts_in_replay_order`], never
+    /// through `http_fronts`, whose iteration order is the route key's.
+    pub fn http_fronts_in_replay_order(
+        &self,
+        address: Option<SocketAddr>,
+    ) -> impl Iterator<Item = &HttpFrontend> {
+        fronts_in_replay_order(&self.http_fronts, &self.http_fronts_order, address)
+            .into_iter()
+            .map(|(_, front)| front)
+    }
+
+    /// [`Self::http_fronts_in_replay_order`] for the HTTPS frontends.
+    pub fn https_fronts_in_replay_order(
+        &self,
+        address: Option<SocketAddr>,
+    ) -> impl Iterator<Item = &HttpFrontend> {
+        fronts_in_replay_order(&self.https_fronts, &self.https_fronts_order, address)
+            .into_iter()
+            .map(|(_, front)| front)
     }
 
     fn normalized_certificate_metadata_for_address(
@@ -1011,6 +1142,24 @@ impl ConfigState {
             );
         }
 
+        // Arrival numbers: every number belongs to a frontend its map stores.
+        // A frontend removal and a cluster removal forget the numbers of what
+        // they remove; a number left behind would never be read, but would
+        // grow the state, the upgrade payload and every worker's copy.
+        for (order, fronts, protocol) in [
+            (&self.http_fronts_order, &self.http_fronts, "HTTP"),
+            (&self.https_fronts_order, &self.https_fronts, "HTTPS"),
+        ] {
+            debug_assert!(
+                order.keys().all(|key| fronts.contains_key(key)),
+                "every {protocol} arrival number must belong to a stored frontend"
+            );
+            debug_assert!(
+                order.len() <= fronts.len(),
+                "{protocol} frontends are numbered once at most"
+            );
+        }
+
         // Public accounting helpers must agree with the raw maps. These are the
         // numbers the CLI and metrics surface; a drift here is a real bug.
         let raw_frontends = self.http_fronts.len()
@@ -1209,10 +1358,16 @@ impl ConfigState {
                 self.backends.remove(cluster_id);
                 self.tcp_fronts.remove(cluster_id);
                 self.udp_fronts.remove(cluster_id);
-                self.http_fronts
-                    .retain(|_, front| front.cluster_id.as_deref() != Some(cluster_id));
-                self.https_fronts
-                    .retain(|_, front| front.cluster_id.as_deref() != Some(cluster_id));
+                remove_cluster_fronts(
+                    &mut self.http_fronts,
+                    &mut self.http_fronts_order,
+                    cluster_id,
+                );
+                remove_cluster_fronts(
+                    &mut self.https_fronts,
+                    &mut self.https_fronts_order,
+                    cluster_id,
+                );
 
                 debug_assert!(
                     !self.clusters.contains_key(cluster_id),
@@ -2146,9 +2301,13 @@ impl ConfigState {
     /// The HTTP and HTTPS frontend adds differ only by the map they index and
     /// the [`ObjectKind`] they report, so they share this body: a second copy
     /// of the admission logic is a second place for the route-key identity to
-    /// drift.
+    /// drift. The added frontend gets the next arrival number in `order`, once
+    /// it is stored: a refused add numbers nothing.
     fn add_frontend_to(
         fronts: &mut BTreeMap<String, HttpFrontend>,
+        order: &mut BTreeMap<String, u64>,
+        other_order: &BTreeMap<String, u64>,
+        next_order: &mut u64,
         front: &RequestHttpFrontend,
         kind: ObjectKind,
     ) -> Result<(), StateError> {
@@ -2159,10 +2318,11 @@ impl ConfigState {
             BTreeMapEntry::Vacant(e) => {
                 e.insert(front.clone().to_frontend().map_err(|into_error| {
                     StateError::FrontendConversion {
-                        frontend: front_as_key,
+                        frontend: front_as_key.to_owned(),
                         error: into_error.to_string(),
                     }
-                })?)
+                })?);
+                record_front_order(order, other_order, next_order, &front_as_key);
             }
             BTreeMapEntry::Occupied(_) => {
                 debug_assert_eq!(
@@ -2190,10 +2350,15 @@ impl ConfigState {
         Ok(())
     }
 
-    /// Evict `front`'s route key from `fronts`. Shared by the HTTP and HTTPS
-    /// frontend removals for the same reason [`Self::add_frontend_to`] is.
+    /// Evict `front`'s route key from `fronts`, and its number from `order`, so
+    /// that `order` numbers only stored frontends ([`Self::check_invariants`]).
+    /// Adding the frontend again numbers it last, as a worker appends it last,
+    /// because [`record_front_order`] overwrites the entry with a new number,
+    /// not because of this eviction. Shared by the HTTP and HTTPS frontend
+    /// removals for the same reason [`Self::add_frontend_to`] is.
     fn remove_frontend_from(
         fronts: &mut BTreeMap<String, HttpFrontend>,
+        order: &mut BTreeMap<String, u64>,
         front: &RequestHttpFrontend,
         kind: ObjectKind,
     ) -> Result<(), StateError> {
@@ -2206,6 +2371,7 @@ impl ConfigState {
         match fronts.get(&key) {
             Some(stored) if stored.cluster_id.as_deref() == front.cluster_id.as_deref() => {
                 fronts.remove(&key);
+                forget_front_order(order, &key);
             }
             _ => {
                 debug_assert_eq!(fronts.len(), before, "a refused removal must not mutate");
@@ -2228,19 +2394,43 @@ impl ConfigState {
     }
 
     fn add_http_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::add_frontend_to(&mut self.http_fronts, front, ObjectKind::HttpFrontend)
+        Self::add_frontend_to(
+            &mut self.http_fronts,
+            &mut self.http_fronts_order,
+            &self.https_fronts_order,
+            &mut self.next_front_order,
+            front,
+            ObjectKind::HttpFrontend,
+        )
     }
 
     fn add_https_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::add_frontend_to(&mut self.https_fronts, front, ObjectKind::HttpsFrontend)
+        Self::add_frontend_to(
+            &mut self.https_fronts,
+            &mut self.https_fronts_order,
+            &self.http_fronts_order,
+            &mut self.next_front_order,
+            front,
+            ObjectKind::HttpsFrontend,
+        )
     }
 
     fn remove_http_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::remove_frontend_from(&mut self.http_fronts, front, ObjectKind::HttpFrontend)
+        Self::remove_frontend_from(
+            &mut self.http_fronts,
+            &mut self.http_fronts_order,
+            front,
+            ObjectKind::HttpFrontend,
+        )
     }
 
     fn remove_https_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::remove_frontend_from(&mut self.https_fronts, front, ObjectKind::HttpsFrontend)
+        Self::remove_frontend_from(
+            &mut self.https_fronts,
+            &mut self.https_fronts_order,
+            front,
+            ObjectKind::HttpsFrontend,
+        )
     }
 
     fn add_certificate(&mut self, add: &AddCertificate) -> Result<(), StateError> {
@@ -3160,7 +3350,11 @@ impl ConfigState {
             v.push(RequestType::AddCluster(cluster.clone()).into());
         }
 
-        for front in self.http_fronts.values() {
+        // The path rules of one address and hostname in the order they were
+        // added: a worker appends them as they come, and which one answers a
+        // request depends on that order (`Router::add_tree_rule`,
+        // `Router::add_pre_rule`, `lib/src/router/mod.rs`).
+        for front in self.http_fronts_in_replay_order(None) {
             v.push(RequestType::add_http_frontend(front.clone().into()).into());
         }
 
@@ -3168,7 +3362,7 @@ impl ConfigState {
             v.push(RequestType::AddCertificate(add).into());
         }
 
-        for front in self.https_fronts.values() {
+        for front in self.https_fronts_in_replay_order(None) {
             v.push(RequestType::add_https_frontend(front.clone().into()).into());
         }
 
@@ -3216,6 +3410,33 @@ impl ConfigState {
                     && replayed.certificates == self.certificates
                     && replayed.certificate_metadata == self.normalized_certificate_metadata(),
                 "replaying generate_requests into a fresh state must reproduce self"
+            );
+            // Compare the emitted order, not the stored numbers: a state
+            // written by an older release numbers nothing, and the replay
+            // numbers every frontend, from zero.
+            let replay_keys = |fronts: &BTreeMap<String, HttpFrontend>,
+                               order: &BTreeMap<String, u64>|
+             -> Vec<String> {
+                fronts_in_replay_order(fronts, order, None)
+                    .into_iter()
+                    .map(|(key, _)| key.to_owned())
+                    .collect()
+            };
+            debug_assert!(
+                replay_keys(&replayed.http_fronts, &replayed.http_fronts_order)
+                    == replay_keys(&self.http_fronts, &self.http_fronts_order)
+                    && replay_keys(&replayed.https_fronts, &replayed.https_fronts_order)
+                        == replay_keys(&self.https_fronts, &self.https_fronts_order),
+                "a state built from generate_requests must replay its frontends in the same order"
+            );
+            debug_assert!(
+                self.next_front_order == 0
+                    || self
+                        .http_fronts_order
+                        .values()
+                        .chain(self.https_fronts_order.values())
+                        .all(|number| *number < self.next_front_order),
+                "the counter is above every number given, or not yet set"
             );
         }
 
@@ -3812,14 +4033,21 @@ impl ConfigState {
         }
 
         let removed_http_fronts = my_http_fronts.difference(&their_http_fronts);
-        let added_http_fronts = their_http_fronts.difference(&my_http_fronts);
 
         for &(_, front) in removed_http_fronts {
             v.push(RequestType::remove_http_frontend(front.clone().into()).into());
         }
 
-        for &(_, front) in added_http_fronts {
-            v.push(RequestType::add_http_frontend(front.clone().into()).into());
+        // Added in `other`'s replay order, so that the frontends of one address
+        // and hostname reach a worker in the order `other` holds them. A
+        // frontend `self` already holds keeps its place: an order that differs
+        // only among retained frontends is not converged.
+        for (route, front) in
+            fronts_in_replay_order(&other.http_fronts, &other.http_fronts_order, None)
+        {
+            if !my_http_fronts.contains(&(route.as_str(), front)) {
+                v.push(RequestType::add_http_frontend(front.clone().into()).into());
+            }
         }
 
         let mut my_https_fronts: HashSet<(&String, &HttpFrontend)> = HashSet::new();
@@ -3831,14 +4059,18 @@ impl ConfigState {
             their_https_fronts.insert((route, front));
         }
         let removed_https_fronts = my_https_fronts.difference(&their_https_fronts);
-        let added_https_fronts = their_https_fronts.difference(&my_https_fronts);
 
         for &(_, front) in removed_https_fronts {
             v.push(RequestType::remove_https_frontend(front.clone().into()).into());
         }
 
-        for &(_, front) in added_https_fronts {
-            v.push(RequestType::add_https_frontend(front.clone().into()).into());
+        // In `other`'s replay order, as for `http_fronts` above.
+        for (route, front) in
+            fronts_in_replay_order(&other.https_fronts, &other.https_fronts_order, None)
+        {
+            if !my_https_fronts.contains(&(route, front)) {
+                v.push(RequestType::add_https_frontend(front.clone().into()).into());
+            }
         }
 
         let mut my_tcp_fronts: HashSet<(&ClusterId, &TcpFrontend)> = HashSet::new();
@@ -4716,6 +4948,167 @@ fn fronts_of_cluster<'a, F>(
         None => (None, Some(fronts.values())),
     };
     one.into_iter().chain(all.into_iter().flatten()).flatten()
+}
+
+/// The group of the trie rules `front` shares a trie leaf with, as far as the
+/// state can tell: its listener address and its hostname, ASCII-lowercased
+/// because the worker's router matches hostnames case-insensitively. The path
+/// rules of one group compete in one leaf, so their relative order decides
+/// which one answers a request.
+fn front_order_group(front: &HttpFrontend) -> String {
+    format!("{};{}", front.address, front.hostname.to_ascii_lowercase())
+}
+
+/// Whether `value` is zero, for `skip_serializing_if`.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The rank [`fronts_in_replay_order`] sorts frontends by: the list (`PRE` 0,
+/// trie 1, `POST` 2), the trie group, and the arrival number.
+type ReplayRank = (u8, usize, Option<u64>);
+
+/// `fronts` at `address`, or at every address when `None`, in the order a
+/// worker must receive them, ranked by `(list, group, arrival)`:
+///
+/// - the `PRE` rules first, in arrival order whatever their hostname: they
+///   compete in one list where the first match answers;
+/// - then the trie rules, grouped by [`front_order_group`] with the groups in
+///   the map-key order of their first frontend, which keeps every regex
+///   hostname ahead of the exact names it matches, and each group in arrival
+///   order: a later rule of a trie leaf can win over an earlier one;
+/// - then the `POST` rules, in arrival order whatever their hostname, as the
+///   `PRE` rules.
+///
+/// The three lists are separate in a router, so placing them one after the
+/// other changes no answer. The arrival is the number `order` holds for the
+/// frontend's route key. A frontend `order` does not number, inherited from a
+/// state written by an older release, comes first in its list or group, in key
+/// order: the sort is stable. An entry of `order` naming no frontend, which only
+/// a state built outside [`ConfigState::dispatch`] can hold, is never read.
+fn fronts_in_replay_order<'a>(
+    fronts: &'a BTreeMap<String, HttpFrontend>,
+    order: &BTreeMap<String, u64>,
+    address: Option<SocketAddr>,
+) -> Vec<(&'a String, &'a HttpFrontend)> {
+    let mut groups: HashMap<String, usize> = HashMap::new();
+    let mut ranked: Vec<(ReplayRank, &'a String, &'a HttpFrontend)> = fronts
+        .iter()
+        .filter(|(_, front)| address.is_none_or(|address| front.address == address))
+        .map(|(key, front)| {
+            let arrival = order.get(key).copied();
+            let rank = match front.position {
+                RulePosition::Pre => (0, 0, arrival),
+                RulePosition::Tree => {
+                    let next_group = groups.len();
+                    let group = *groups.entry(front_order_group(front)).or_insert(next_group);
+                    (1, group, arrival)
+                }
+                RulePosition::Post => (2, 0, arrival),
+            };
+            (rank, key, front)
+        })
+        .collect();
+    let selected = ranked.len();
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+
+    debug_assert_eq!(
+        ranked.len(),
+        selected,
+        "the replay order must hold every selected frontend exactly once"
+    );
+    debug_assert!(
+        ranked
+            .iter()
+            .all(|(_, _, front)| address.is_none_or(|address| front.address == address)),
+        "the replay order must hold no frontend of another address"
+    );
+    debug_assert!(
+        ranked
+            .windows(2)
+            .all(|pair| pair[0].0 <= pair[1].0 && (pair[0].0 != pair[1].0 || pair[0].1 < pair[1].1)),
+        "the replay order is sorted by rank, and by key among equal ranks"
+    );
+    ranked
+        .into_iter()
+        .map(|(_, key, front)| (key, front))
+        .collect()
+}
+
+/// Give `key`, just added to the map `order` numbers, the arrival number
+/// `next_order` holds, and move `next_order` past it. `other_order` holds the
+/// numbers of the other protocol's frontends, which share the counter.
+///
+/// A state that holds numbers but no counter, which only a payload written
+/// outside [`ConfigState::dispatch`] can be, resumes after its highest number,
+/// once: a counter that numbered something is never zero again.
+fn record_front_order(
+    order: &mut BTreeMap<String, u64>,
+    other_order: &BTreeMap<String, u64>,
+    next_order: &mut u64,
+    key: &str,
+) {
+    if *next_order == 0 {
+        *next_order = order
+            .values()
+            .chain(other_order.values())
+            .max()
+            .map_or(0, |highest| highest.saturating_add(1));
+    }
+    let number = *next_order;
+    *next_order = number.saturating_add(1);
+    let stale = order.insert(key.to_owned(), number);
+
+    debug_assert!(
+        stale.is_none_or(|stale| stale < number),
+        "an added frontend is numbered after every number already given"
+    );
+    debug_assert!(
+        *next_order > number || number == u64::MAX,
+        "the counter moves past the number it gave"
+    );
+}
+
+/// Forget the number of `key`, just removed from the map `order` numbers.
+fn forget_front_order(order: &mut BTreeMap<String, u64>, key: &str) {
+    let before = order.len();
+    let forgotten = order.remove(key);
+    debug_assert!(
+        !order.contains_key(key),
+        "a removed frontend is no longer numbered"
+    );
+    debug_assert_eq!(
+        order.len(),
+        before - usize::from(forgotten.is_some()),
+        "a removal forgets one number at most"
+    );
+}
+
+/// Remove every frontend of `fronts` that names `cluster_id`, and forget the
+/// number of each one it removes: one `order` lookup per removed frontend, not
+/// one per frontend the map keeps.
+fn remove_cluster_fronts(
+    fronts: &mut BTreeMap<String, HttpFrontend>,
+    order: &mut BTreeMap<String, u64>,
+    cluster_id: &str,
+) {
+    let (fronts_before, order_before) = (fronts.len(), order.len());
+    let mut removed = 0usize;
+    for (key, _) in fronts.extract_if(.., |_, front| {
+        front.cluster_id.as_deref() == Some(cluster_id)
+    }) {
+        forget_front_order(order, &key);
+        removed += 1;
+    }
+    debug_assert_eq!(
+        fronts.len(),
+        fronts_before - removed,
+        "the map keeps every frontend it did not remove"
+    );
+    debug_assert!(
+        order.len() <= order_before && order.len() + removed >= order_before,
+        "the order forgets one number at most per removed frontend, and no other"
+    );
 }
 
 fn domain_check(
@@ -7905,13 +8298,16 @@ mod tests {
         assert_eq!(state.count_backends(), 2);
     }
 
-    /// The order a worker replays frontends in is the `http_fronts`
-    /// `BTreeMap` key order, and that key begins with the address and the
-    /// hostname (`RequestHttpFrontend`'s `Display`, `command/src/request.rs`).
-    /// `/test[0-9]/.example.com` therefore sorts BEFORE `test4.example.com`
-    /// — `/` is 0x2F, `t` is 0x74 — whatever order the operator added the
-    /// two frontends in. `produce_initial_state` and the protobuf
-    /// `InitialState.requests` it fills both preserve that order, and the
+    /// A worker gets the trie rules of different hostnames in the
+    /// `http_fronts` `BTreeMap` key order:
+    /// `ConfigState::http_fronts_in_replay_order` keeps the order of addition
+    /// among the trie rules only inside one address and hostname, and lists
+    /// those groups where their first key sorts. That key begins with the address
+    /// and the hostname (`RequestHttpFrontend`'s `Display`,
+    /// `command/src/request.rs`), so `/test[0-9]/.example.com` sorts BEFORE
+    /// `test4.example.com` — `/` is 0x2F, `t` is 0x74 — whatever order the
+    /// operator added the two frontends in. `produce_initial_state` and the
+    /// protobuf `InitialState.requests` it fills both preserve that order, and the
     /// worker side walks it in sequence, so the regex segment reaches
     /// `add_tree_rule` first on every launch of every worker.
     ///
@@ -7929,11 +8325,11 @@ mod tests {
     ///   table (`lib/src/router/mod.rs`'s
     ///   `hostname_routing_does_not_depend_on_declaration_order`).
     ///
-    /// To SEE THIS RED: in `ConfigState::generate_requests`, collect the
-    /// `http_fronts` values into a `Vec`, reverse it, and push from that —
-    /// or declare `http_fronts` as a `HashMap`. The asserted order stops
-    /// holding. Adding the two frontends in the other order below does NOT
-    /// redden it, which is the point.
+    /// To SEE THIS RED: in `fronts_in_replay_order`, rank the trie groups in
+    /// reverse (`(1, usize::MAX - group, arrival)` in the `RulePosition::Tree`
+    /// arm) — or declare `http_fronts` as a `HashMap`. The asserted order
+    /// stops holding. Adding the two frontends in the other order below does
+    /// NOT redden it, which is the point.
     #[test]
     fn a_regex_hostname_is_always_replayed_before_the_exact_name_it_matches() {
         let mut state: ConfigState = Default::default();
@@ -7976,6 +8372,741 @@ mod tests {
             ],
             "a worker replays the regex segment before the exact name it \
              matches, whatever order the operator added them in",
+        );
+    }
+
+    /// A frontend of `cluster_1` on `0.0.0.0:8080`, for the replay-order tests.
+    fn ordered_front(
+        hostname: &str,
+        path: PathRule,
+        position: RulePosition,
+    ) -> RequestHttpFrontend {
+        RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_1")),
+            hostname: String::from(hostname),
+            path,
+            address: SocketAddress::new_v4(0, 0, 0, 0, 8080),
+            position: position.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The route keys of the frontends a worker built from `state` receives,
+    /// in the order it receives them, read from the envelope the worker reads.
+    fn replayed_routes(state: &ConfigState) -> Vec<String> {
+        state
+            .produce_initial_state()
+            .requests
+            .into_iter()
+            .filter_map(|worker_request| match worker_request.content.request_type {
+                Some(RequestType::AddHttpFrontend(front)) => Some(front.to_string()),
+                Some(RequestType::AddHttpsFrontend(front)) => Some(format!("https {front}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// [`replayed_routes`], restricted to the frontends at `position`.
+    fn replayed_routes_at(state: &ConfigState, position: RulePosition) -> Vec<String> {
+        state
+            .produce_initial_state()
+            .requests
+            .into_iter()
+            .filter_map(|worker_request| match worker_request.content.request_type {
+                Some(RequestType::AddHttpFrontend(front)) if front.position == position as i32 => {
+                    Some(front.to_string())
+                }
+                Some(RequestType::AddHttpsFrontend(front)) if front.position == position as i32 => {
+                    Some(format!("https {front}"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `PRE` rules of every hostname of a listener address compete in
+    /// one list, and so do its `POST` rules: `Router::lookup`
+    /// (`lib/src/router/mod.rs`) answers with the first one that matches,
+    /// whatever its hostname. A protected rule on `app.test` declared before
+    /// an open rule on `*.test`, a regex hostname or `*` therefore protects
+    /// `app.test` on a running worker, and only as long as a worker built
+    /// from the state receives the two in that order. Each pair below is
+    /// declared against its key order: `*` (0x2A) and `/` (0x2F) sort
+    /// before letters.
+    ///
+    /// To SEE THIS RED: in `fronts_in_replay_order`, rank the `PRE` and
+    /// `POST` frontends by hostname group, as the `RulePosition::Tree` arm
+    /// ranks the trie rules. Each list is then replayed hostname by hostname
+    /// in key order, and the open rules come first.
+    #[test]
+    fn the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added() {
+        let https = |front: RequestHttpFrontend| RequestHttpFrontend {
+            address: SocketAddress::new_v4(0, 0, 0, 0, 8443),
+            ..front
+        };
+        let pre = [
+            ordered_front("app.test", PathRule::prefix("/admin"), RulePosition::Pre),
+            ordered_front("*.test", PathRule::prefix("/"), RulePosition::Pre),
+            ordered_front("app.example", PathRule::prefix("/admin"), RulePosition::Pre),
+            ordered_front("/[a-z]+/.example", PathRule::prefix("/"), RulePosition::Pre),
+        ];
+        let post = [
+            ordered_front("app.post", PathRule::prefix("/admin"), RulePosition::Post),
+            ordered_front("*", PathRule::prefix("/"), RulePosition::Post),
+        ];
+        let mut state = ConfigState::new();
+        for front in pre.iter().chain(post.iter()) {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+            dispatch_ok(
+                &mut state,
+                RequestType::AddHttpsFrontend(https(front.to_owned())),
+            );
+        }
+
+        let added = |fronts: &[RequestHttpFrontend]| -> Vec<String> {
+            let http = fronts.iter().map(ToString::to_string);
+            let https = fronts
+                .iter()
+                .map(|front| format!("https {}", https(front.to_owned())));
+            http.chain(https).collect()
+        };
+        let mut replayed = Vec::new();
+        let mut expected = Vec::new();
+        for (position, fronts) in [
+            (RulePosition::Pre, &pre[..]),
+            (RulePosition::Post, &post[..]),
+        ] {
+            let added = added(fronts);
+            let mut key_order = added.to_owned();
+            let half = added.len() / 2;
+            key_order[..half].sort();
+            key_order[half..].sort();
+            assert_ne!(
+                added, key_order,
+                "every {position:?} pair must be declared against its key order"
+            );
+            replayed.push((position, replayed_routes_at(&state, position)));
+            expected.push((position, added));
+        }
+        assert_eq!(
+            replayed, expected,
+            "a worker built from the state receives the PRE rules, and the POST rules, of \
+             an address in the order they were added, across hostnames"
+        );
+    }
+
+    fn dispatch_ok(state: &mut ConfigState, request_type: RequestType) {
+        state
+            .dispatch(&request_type.into())
+            .expect("the state accepts the request");
+    }
+
+    /// `state` without its census of dispatched requests, which counts
+    /// refused requests too and is not configuration.
+    fn configuration(state: &ConfigState) -> ConfigState {
+        ConfigState {
+            request_counts: BTreeMap::new(),
+            ..state.to_owned()
+        }
+    }
+
+    /// The arrival numbers and the counter of `state`, which `==` leaves out.
+    fn numbering(state: &ConfigState) -> (&BTreeMap<String, u64>, &BTreeMap<String, u64>, u64) {
+        (
+            &state.http_fronts_order,
+            &state.https_fronts_order,
+            state.next_front_order,
+        )
+    }
+
+    /// A worker appends the path rules of one hostname in the order it
+    /// receives them, and which rule answers depends on that order: a
+    /// method-less `EQUALS`, `REGEX` or `REGEX_PATH` loses to any later match in
+    /// the trie, a `PRE` list answers with its first match. A worker built from
+    /// the state must therefore receive them in the order the running workers
+    /// did, which is the order they were added in. Each shape below is
+    /// declared the documented way (the open rule first, the protected rule
+    /// last; for `PRE` the protected rule first), and each one's key order is
+    /// the opposite: `=` (EQUALS) sorts before `P` (PREFIX), `Q` (REGEX_PATH)
+    /// before `R` (REGEX), and `/` before `/admin`. The replay used to follow
+    /// the key order, so a worker started, restarted or upgraded from the
+    /// state, or a state saved then loaded, chose the open rule. The replay
+    /// lists the `PRE` rules first, then the trie rules, then the `POST`
+    /// rules, the order `Router::lookup` (`lib/src/router/mod.rs`) consults
+    /// them in.
+    ///
+    /// To SEE THIS RED: in `fronts_in_replay_order`, rank every frontend
+    /// without its arrival number (`let arrival: Option<u64> = None;`), so
+    /// each list and each hostname is replayed in key order again. The first
+    /// `assert_eq!` on `replayed_routes` fails. (Dropping the
+    /// `ranked.sort_by_key` call instead trips that function's own sortedness
+    /// assertion first.) Replacing the `serde` attribute of `next_front_order`
+    /// with `#[serde(skip)]` fails the `numbering` assertion after the JSON
+    /// round trip, which `==` alone does not see.
+    #[test]
+    fn the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added() {
+        let mut state = ConfigState::new();
+        let first = [
+            ordered_front("a.test", PathRule::prefix("/admin"), RulePosition::Tree),
+            ordered_front("b.test", PathRule::regex("/.*"), RulePosition::Tree),
+            ordered_front("c.test", PathRule::regex("/.*"), RulePosition::Tree),
+            ordered_front("d.test", PathRule::prefix("/admin"), RulePosition::Pre),
+            ordered_front("e.test", PathRule::prefix("/one"), RulePosition::Tree),
+        ];
+        let second = [
+            ordered_front("a.test", PathRule::equals("/admin"), RulePosition::Tree),
+            ordered_front("b.test", PathRule::equals("/admin"), RulePosition::Tree),
+            ordered_front(
+                "c.test",
+                PathRule::regex_path("/admin.*"),
+                RulePosition::Tree,
+            ),
+            ordered_front("d.test", PathRule::prefix("/"), RulePosition::Pre),
+            ordered_front("e.test", PathRule::prefix("/two"), RulePosition::Tree),
+        ];
+        // Interleaved across hostnames: only the order inside one hostname
+        // is kept, not a global one.
+        for front in first.iter().chain(second.iter()) {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+        // Removed then added again: it is now the last of its hostname, on a
+        // running worker and therefore in the replay.
+        let readded = first[4].to_owned();
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveHttpFrontend(readded.to_owned()),
+        );
+        dispatch_ok(&mut state, RequestType::AddHttpFrontend(readded.to_owned()));
+        // The HTTPS map is kept the same way, on its own.
+        let https_open = ordered_front("f.test", PathRule::regex("/.*"), RulePosition::Tree);
+        let https_protected = RequestHttpFrontend {
+            address: SocketAddress::new_v4(0, 0, 0, 0, 8443),
+            ..ordered_front("f.test", PathRule::equals("/admin"), RulePosition::Tree)
+        };
+        let https_open = RequestHttpFrontend {
+            address: SocketAddress::new_v4(0, 0, 0, 0, 8443),
+            ..https_open
+        };
+        dispatch_ok(
+            &mut state,
+            RequestType::AddHttpsFrontend(https_open.to_owned()),
+        );
+        dispatch_ok(
+            &mut state,
+            RequestType::AddHttpsFrontend(https_protected.to_owned()),
+        );
+
+        // The `PRE` rules of `d.test` first, then the trie rules hostname by
+        // hostname, then the HTTPS frontends.
+        let mut expected = vec![first[3].to_string(), second[3].to_string()];
+        expected.extend(
+            first[..3]
+                .iter()
+                .zip(second[..3].iter())
+                .flat_map(|(open, then)| [open.to_string(), then.to_string()]),
+        );
+        expected.push(second[4].to_string());
+        expected.push(readded.to_string());
+        expected.push(format!("https {https_open}"));
+        expected.push(format!("https {https_protected}"));
+        // What a release that kept no order replays: each list, each trie
+        // group and the trie groups themselves in key order.
+        let mut key_order = expected.to_owned();
+        key_order[..2].sort();
+        key_order[2..10].sort();
+        key_order[10..].sort();
+        assert_ne!(
+            expected, key_order,
+            "every shape must be declared against its key order for this test to mean anything"
+        );
+        assert_eq!(
+            replayed_routes(&state),
+            expected,
+            "a worker built from the state receives the rules of each hostname in added order"
+        );
+
+        // The main process hands its state to the next one as JSON on
+        // `sozu upgrade`; the order must cross it.
+        let json = serde_json::to_string(&state).expect("serialize the state");
+        let upgraded: ConfigState = serde_json::from_str(&json).expect("deserialize the state");
+        assert_eq!(
+            upgraded, state,
+            "the state crosses a main upgrade unchanged"
+        );
+        assert_eq!(
+            numbering(&upgraded),
+            numbering(&state),
+            "the numbers and the counter cross it too, which `==` does not compare"
+        );
+        assert_eq!(replayed_routes(&upgraded), expected);
+
+        // `sozu state save` writes the replay, `sozu state load` dispatches it
+        // into the loading state in that order: the loaded state replays the
+        // same order again.
+        let mut loaded = ConfigState::new();
+        for worker_request in state.produce_initial_state().requests {
+            loaded
+                .dispatch(&worker_request.content)
+                .expect("the replay applies to a fresh state");
+        }
+        assert_ne!(
+            numbering(&loaded),
+            numbering(&state),
+            "the loaded state numbers the frontends by its own history"
+        );
+        assert_eq!(
+            configuration(&loaded),
+            configuration(&state),
+            "a saved then loaded state is the same state"
+        );
+        assert_eq!(replayed_routes(&loaded), expected);
+
+        // A diff from an empty state rebuilds the order too.
+        let mut diffed = ConfigState::new();
+        for request in ConfigState::new().diff(&state) {
+            diffed
+                .dispatch(&request)
+                .expect("the diff applies to a fresh state");
+        }
+        assert_eq!(configuration(&diffed), configuration(&state));
+        assert_eq!(replayed_routes(&diffed), expected);
+
+        // A state written by a release that kept no order: its frontends are
+        // replayed in key order, as that release did, and a frontend added
+        // since comes after them, as on its running workers.
+        let mut legacy_json = serde_json::to_value(&state).expect("serialize the state");
+        let legacy_object = legacy_json
+            .as_object_mut()
+            .expect("the state serializes as a JSON object");
+        legacy_object.remove("http_fronts_order");
+        legacy_object.remove("https_fronts_order");
+        legacy_object.remove("next_front_order");
+        let mut legacy: ConfigState =
+            serde_json::from_value(legacy_json).expect("a state without the order deserializes");
+        assert_eq!(replayed_routes(&legacy), key_order);
+        let late = ordered_front("a.test", PathRule::prefix("/late"), RulePosition::Tree);
+        let late_pre = ordered_front("d.test", PathRule::prefix("/late"), RulePosition::Pre);
+        dispatch_ok(&mut legacy, RequestType::AddHttpFrontend(late.to_owned()));
+        dispatch_ok(
+            &mut legacy,
+            RequestType::AddHttpFrontend(late_pre.to_owned()),
+        );
+        let routes = replayed_routes(&legacy);
+        let of = |hostname: &str| -> Vec<String> {
+            routes
+                .iter()
+                .filter(|route| route.contains(hostname))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            (of(";a.test;"), of(";d.test;")),
+            (
+                vec![
+                    second[0].to_string(),
+                    first[0].to_string(),
+                    late.to_string()
+                ],
+                vec![
+                    second[3].to_string(),
+                    first[3].to_string(),
+                    late_pre.to_string()
+                ]
+            ),
+            "inherited frontends keep their key order, a later one comes after them"
+        );
+    }
+
+    /// Only the trie rules of one address and hostname are replayed in their
+    /// order of arrival. Between two hostnames the trie rules keep the key
+    /// order, which is what keeps a regex hostname ahead of the names it
+    /// matches
+    /// (`a_regex_hostname_is_always_replayed_before_the_exact_name_it_matches`):
+    /// `app-staging` comes before `app` because `-` sorts before `;`, whatever
+    /// order they were added in. Hostnames are grouped ASCII-lowercased, since
+    /// the worker's router matches them case-insensitively: `Example.test` and
+    /// `example.test` share one trie leaf, so their rules keep their order of
+    /// arrival although `E` sorts before `e`, and the group takes the place of
+    /// its first key, `Example.test`'s, ahead of `app`. The `PRE` and `POST`
+    /// rules are not grouped by hostname
+    /// (`the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`).
+    #[test]
+    fn between_hostnames_the_trie_rules_keep_the_key_order() {
+        let mut state = ConfigState::new();
+        let app = ordered_front("app", PathRule::prefix("/"), RulePosition::Tree);
+        let staging = ordered_front("app-staging", PathRule::prefix("/"), RulePosition::Tree);
+        let open = ordered_front("example.test", PathRule::regex("/.*"), RulePosition::Tree);
+        let protected = ordered_front(
+            "Example.test",
+            PathRule::equals("/admin"),
+            RulePosition::Tree,
+        );
+        for front in [&app, &staging, &open, &protected] {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+
+        assert_eq!(
+            replayed_routes(&state),
+            vec![
+                open.to_string(),
+                protected.to_string(),
+                staging.to_string(),
+                app.to_string(),
+            ],
+        );
+    }
+
+    /// Removing a cluster forgets the position of each frontend it owned, so
+    /// the state is the one the remaining frontends alone would build, and a
+    /// refused add or removal changes nothing.
+    ///
+    /// To SEE THIS RED: in `ConfigState::add_frontend_to`, add
+    /// `*next_order += 1;` to the `Occupied` arm. The refused duplicate add
+    /// then moves the counter, which `==` does not compare and the `numbering`
+    /// assertion does.
+    #[test]
+    fn removing_a_cluster_forgets_the_order_of_its_frontends() {
+        let other = |front: RequestHttpFrontend| RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_2")),
+            ..front
+        };
+        let kept_first = ordered_front("a.test", PathRule::regex("/.*"), RulePosition::Tree);
+        let removed = other(ordered_front(
+            "a.test",
+            PathRule::prefix("/x"),
+            RulePosition::Tree,
+        ));
+        let kept_last = ordered_front("a.test", PathRule::equals("/admin"), RulePosition::Tree);
+        let removed_alone = other(ordered_front(
+            "b.test",
+            PathRule::prefix("/"),
+            RulePosition::Tree,
+        ));
+
+        let mut expected = ConfigState::new();
+        let mut state = ConfigState::new();
+        for cluster_id in ["cluster_1", "cluster_2"] {
+            for target in [&mut state, &mut expected] {
+                dispatch_ok(
+                    target,
+                    RequestType::AddCluster(Cluster {
+                        cluster_id: String::from(cluster_id),
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+        dispatch_ok(
+            &mut expected,
+            RequestType::RemoveCluster(String::from("cluster_2")),
+        );
+        for front in [&kept_first, &kept_last] {
+            dispatch_ok(
+                &mut expected,
+                RequestType::AddHttpFrontend(front.to_owned()),
+            );
+        }
+        for front in [&kept_first, &removed, &kept_last, &removed_alone] {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+
+        let before = state.to_owned();
+        assert!(
+            state
+                .dispatch(&RequestType::AddHttpFrontend(kept_first.to_owned()).into())
+                .is_err(),
+            "a duplicate add is refused"
+        );
+        assert!(
+            state
+                .dispatch(&RequestType::RemoveHttpFrontend(other(kept_last.to_owned())).into())
+                .is_err(),
+            "a removal naming another cluster is refused"
+        );
+        assert!(
+            state
+                .dispatch(&RequestType::RemoveCluster(String::from("cluster_3")).into())
+                .is_err(),
+            "the removal of an unknown cluster is refused"
+        );
+        assert_eq!(
+            configuration(&state),
+            configuration(&before),
+            "a refused request changes nothing"
+        );
+        assert_eq!(
+            numbering(&state),
+            numbering(&before),
+            "nor the numbers or the counter, which `==` does not compare"
+        );
+
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveCluster(String::from("cluster_2")),
+        );
+        assert_eq!(
+            configuration(&state),
+            configuration(&expected),
+            "the state is the one the remaining frontends alone build"
+        );
+        assert_eq!(
+            replayed_routes(&state),
+            vec![kept_first.to_string(), kept_last.to_string()]
+        );
+    }
+
+    /// The counter is carried with the numbers, across a `sozu upgrade` as
+    /// JSON. A payload that holds numbers but no counter, which only one
+    /// written outside `ConfigState::dispatch` can be, resumes after its highest
+    /// number, so a frontend added to it is still replayed last.
+    ///
+    /// To SEE THIS RED: in `record_front_order`, drop the `if *next_order == 0`
+    /// block. The frontends added to the payload are then numbered 0 and 1,
+    /// as the inherited ones, and the key order puts them first.
+    #[test]
+    fn a_state_without_its_counter_numbers_after_its_highest_number() {
+        let open = ordered_front("a.test", PathRule::regex("/.*"), RulePosition::Tree);
+        let pre_protected = ordered_front("b.test", PathRule::prefix("/admin"), RulePosition::Pre);
+        let protected = ordered_front("a.test", PathRule::equals("/admin"), RulePosition::Tree);
+        let pre_open = ordered_front("*.test", PathRule::prefix("/"), RulePosition::Pre);
+        let mut state = ConfigState::new();
+        for front in [&open, &pre_protected] {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+        let mut json = serde_json::to_value(&state).expect("serialize the state");
+        assert!(
+            json.as_object_mut()
+                .expect("the state serializes as a JSON object")
+                .remove("next_front_order")
+                .is_some(),
+            "a state that numbered something serializes its counter"
+        );
+        let mut payload: ConfigState =
+            serde_json::from_value(json).expect("a state without its counter deserializes");
+        assert_eq!(payload.next_front_order, 0);
+
+        for front in [&protected, &pre_open] {
+            dispatch_ok(&mut payload, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+        assert_eq!(
+            (
+                replayed_routes_at(&payload, RulePosition::Tree),
+                replayed_routes_at(&payload, RulePosition::Pre)
+            ),
+            (
+                vec![open.to_string(), protected.to_string()],
+                vec![pre_protected.to_string(), pre_open.to_string()]
+            ),
+            "a frontend added to the payload is replayed after the inherited ones"
+        );
+        assert!(
+            payload.next_front_order > *payload.http_fronts_order.values().max().unwrap_or(&0),
+            "the counter is above every number again"
+        );
+    }
+
+    /// The arrival numbers are bookkeeping, not configuration: the main
+    /// process and its workers compare their states by `ConfigState::hash_state`
+    /// (`QueryClustersHashes`), and a worker built from the main process's
+    /// replay numbers the same frontends from zero, in replay order, while the
+    /// main process keeps the numbers of its own history. Two states fed the
+    /// same requests in the same order hash equal, and so do a state and the
+    /// state its replay builds, whose numbers differ. `==` leaves the numbers
+    /// out too and compares the replay order instead: the rebuilt state is
+    /// equal, the same frontends added in an order that replays differently
+    /// are not.
+    ///
+    /// To SEE THIS RED: derive `PartialEq` on `ConfigState` again in place of
+    /// its impl. The worker, numbered by its own history, is then unequal.
+    #[test]
+    fn the_arrival_numbers_stay_out_of_the_state_hash() {
+        let requests: Vec<RequestType> = std::iter::once(RequestType::AddCluster(Cluster {
+            cluster_id: String::from("cluster_1"),
+            ..Default::default()
+        }))
+        .chain(
+            [
+                ordered_front("b.test", PathRule::prefix("/x"), RulePosition::Tree),
+                ordered_front("a.test", PathRule::prefix("/admin"), RulePosition::Pre),
+                ordered_front("a.test", PathRule::regex("/.*"), RulePosition::Tree),
+                ordered_front("*.test", PathRule::prefix("/"), RulePosition::Pre),
+            ]
+            .into_iter()
+            .map(RequestType::AddHttpFrontend),
+        )
+        .chain(std::iter::once(RequestType::RemoveHttpFrontend(
+            ordered_front("b.test", PathRule::prefix("/x"), RulePosition::Tree),
+        )))
+        .collect();
+        let mut main = ConfigState::new();
+        let mut twin = ConfigState::new();
+        for request in &requests {
+            dispatch_ok(&mut main, request.to_owned());
+            dispatch_ok(&mut twin, request.to_owned());
+        }
+        assert_eq!(
+            main, twin,
+            "the same requests in the same order build one state"
+        );
+        assert_eq!(numbering(&main), numbering(&twin), "with the same numbers");
+        assert_eq!(main.hash_state(), twin.hash_state());
+
+        let mut worker = ConfigState::new();
+        for worker_request in main.produce_initial_state().requests {
+            worker
+                .dispatch(&worker_request.content)
+                .expect("the replay applies to a fresh state");
+        }
+        assert_ne!(
+            worker.http_fronts_order, main.http_fronts_order,
+            "the worker numbers the frontends by its own history"
+        );
+        assert_eq!(replayed_routes(&worker), replayed_routes(&main));
+        assert_eq!(
+            worker.hash_state(),
+            main.hash_state(),
+            "a worker built from the replay hashes as the main process does"
+        );
+        assert_eq!(
+            configuration(&worker),
+            configuration(&main),
+            "and is the same state: `==` compares the replay order, not the numbers"
+        );
+
+        // The same frontends with the two `PRE` rules added the other way
+        // round: a worker built from it answers `a.test/admin` with the open
+        // rule, so it is not the same state.
+        let mut swapped = requests.to_owned();
+        swapped.swap(2, 4);
+        let mut reordered = ConfigState::new();
+        for request in &swapped {
+            dispatch_ok(&mut reordered, request.to_owned());
+        }
+        assert_eq!(reordered.http_fronts, main.http_fronts);
+        assert_ne!(
+            replayed_routes_at(&reordered, RulePosition::Pre),
+            replayed_routes_at(&main, RulePosition::Pre)
+        );
+        assert_ne!(
+            configuration(&reordered),
+            configuration(&main),
+            "the same frontends in another replay order are another state"
+        );
+    }
+
+    /// A frontend removal and a cluster removal forget the arrival number of
+    /// every frontend they remove, in both maps, so the numbers name exactly
+    /// the stored frontends.
+    ///
+    /// To SEE THIS RED: delete the `forget_front_order` call in
+    /// `ConfigState::remove_frontend_from`, or the one in
+    /// `remove_cluster_fronts`. `ConfigState::check_invariants` then fails at
+    /// the end of that removal's dispatch in a debug build, and the assertion
+    /// after it here in a release build.
+    #[test]
+    fn a_removal_leaves_no_arrival_number_behind() {
+        let numbers_exactly_the_stored_frontends = |state: &ConfigState| {
+            state.http_fronts_order.keys().eq(state.http_fronts.keys())
+                && state
+                    .https_fronts_order
+                    .keys()
+                    .eq(state.https_fronts.keys())
+        };
+        let https = |front: RequestHttpFrontend| RequestHttpFrontend {
+            address: SocketAddress::new_v4(0, 0, 0, 0, 8443),
+            ..front
+        };
+        let kept = ordered_front("a.test", PathRule::prefix("/"), RulePosition::Tree);
+        let removed = ordered_front("a.test", PathRule::prefix("/admin"), RulePosition::Pre);
+        let owned = RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_2")),
+            ..ordered_front("b.test", PathRule::prefix("/"), RulePosition::Tree)
+        };
+        let mut state = ConfigState::new();
+        for cluster_id in ["cluster_1", "cluster_2"] {
+            dispatch_ok(
+                &mut state,
+                RequestType::AddCluster(Cluster {
+                    cluster_id: String::from(cluster_id),
+                    ..Default::default()
+                }),
+            );
+        }
+        for front in [&kept, &removed, &owned] {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+            dispatch_ok(
+                &mut state,
+                RequestType::AddHttpsFrontend(https(front.to_owned())),
+            );
+        }
+        assert!(numbers_exactly_the_stored_frontends(&state));
+        assert_eq!(
+            (
+                state.http_fronts_order.len(),
+                state.https_fronts_order.len()
+            ),
+            (3, 3)
+        );
+
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveHttpFrontend(removed.to_owned()),
+        );
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveHttpsFrontend(https(removed.to_owned())),
+        );
+        assert!(
+            numbers_exactly_the_stored_frontends(&state),
+            "a frontend removal forgets the number of the frontend it removes"
+        );
+
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveCluster(String::from("cluster_2")),
+        );
+        assert!(
+            numbers_exactly_the_stored_frontends(&state),
+            "a cluster removal forgets the numbers of the frontends it removes"
+        );
+        assert_eq!(
+            (
+                state.http_fronts_order.len(),
+                state.https_fronts_order.len()
+            ),
+            (1, 1)
+        );
+    }
+
+    /// Pins a gap this change leaves open, listed under "Still open" in
+    /// `doc/configure.md`: the trie tries two overlapping regex hostnames in
+    /// the order they were declared, but the replay lists trie hostnames by
+    /// key. A protected `/admin` on `/app[0-9]+/.example.com` added before an
+    /// open `REGEX /.*` on `/[a-z0-9]+/.example.com` is therefore replayed
+    /// after it, since `[` sorts before `a`, and a new worker sends
+    /// `app1.example.com/admin` to the open rule. A change that replays
+    /// overlapping regex hostnames in the order they were added turns this
+    /// assertion into its opposite: red on this tree, green with that change.
+    #[test]
+    fn overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order() {
+        let protected = ordered_front(
+            "/app[0-9]+/.example.com",
+            PathRule::prefix("/admin"),
+            RulePosition::Tree,
+        );
+        let open = ordered_front(
+            "/[a-z0-9]+/.example.com",
+            PathRule::regex("/.*"),
+            RulePosition::Tree,
+        );
+        let mut state = ConfigState::new();
+        for front in [&protected, &open] {
+            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        }
+        assert_eq!(
+            replayed_routes(&state),
+            vec![open.to_string(), protected.to_string()],
+            "today the open rule, added last, is replayed first"
         );
     }
 

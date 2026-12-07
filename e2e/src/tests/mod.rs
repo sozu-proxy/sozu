@@ -83,6 +83,7 @@ mod router_hostname_tests;
 mod router_path_rule_tests;
 mod shuffle_sharding_tests;
 mod socket_log_context_tests;
+mod state_replay_rule_order_tests;
 mod tcp_sni_tests;
 mod tcp_tests;
 mod tests;
