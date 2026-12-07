@@ -126,8 +126,9 @@
   HTTPS route key with its number, in the main process, in each worker and in the
   `sozu upgrade` payload: a state of 100,000 frontends (1,000 hostnames of 100 path rules)
   serializes to 24,389,174 bytes instead of 19,100,236, 27.7% more. A downstream exhaustive
-  `ConfigState` struct literal must name the three fields, and a direct write to the public
-  `http_fronts` or `https_fronts` map bypasses the numbering and is unsupported.
+  `ConfigState` struct literal must name the seven fields this release adds, these three and the
+  four of the regex hostname order below, and a direct write to the public `http_fronts` or
+  `https_fronts` map bypasses the numbering and is unsupported.
 
   **Upgrading.** A state written by an earlier release numbers nothing. A main process that
   inherits one, through the `sozu upgrade` that installs this release, replays the `PRE` list,
@@ -137,19 +138,17 @@
   Sōzu from its configuration file, or remove its rules and add them again in the intended
   order; a frontend added outside the configuration file has no other record of its order.
 
-  **Still open.** Two regex hostnames that overlap are replayed in key order, while the trie
-  tries them in the order they were declared: a protected rule on `/app[0-9]+/.example.com`
-  declared before an open `REGEX /.*` on `/[a-z0-9]+/.example.com` protects
-  `app1.example.com/admin` on the running workers and not on a new worker, since `[` sorts
-  before `a`; `overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order` pins
-  that replay order, the trie's declaration order was run in a router test outside this change,
-  and what each worker answers was read in the code, not run. Two spellings of one
-  internationalized hostname are replayed one after the other in key order: an open `REGEX /.*`
-  on `xn--bcher-kva.test` added before a protected `EQUALS /admin` on `bücher.test` is replayed
-  after it, and answers `/admin` (read in the code, not run). A frontend removal every worker
-  refuses, which happens only when no worker's router holds the rule, puts the frontend back
-  last: with the last listener of an address removed, removing a protected `PRE` rule added
-  before an open catch-all brings it back after the catch-all (read in the code, not run).
+  **Still open.** Two spellings of one internationalized hostname are replayed one after the
+  other in key order: an open `REGEX /.*` on `xn--bcher-kva.test` added before a protected
+  `EQUALS /admin` on `bücher.test` is replayed after it, and answers `/admin`. The same holds
+  to the right of a regex label: `/app[0-9]+/.bücher.test` and `/app[0-9]+/.xn--bcher-kva.test`
+  share one regex segment in the router and are two in the state, so removing every rule of the
+  older spelling replays the other after the regex segments of its trie node created since the
+  older one, where the running workers keep it ahead of them (both read in the code, not run).
+  A frontend removal every worker refuses, which happens only when no worker's router holds the
+  rule, puts the frontend back last: with the last listener of an address removed, removing a
+  protected `PRE` rule added before an open catch-all brings it back after the catch-all (read
+  in the code, not run).
 
   Covered by `the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`,
@@ -168,6 +167,84 @@
 ### Security
 
 - A frontend that rewrites the authority, with `rewrite_host` or a `Host` request header edit, did not stop an HTTP/1.1 client from choosing the backend's virtual host. Sōzu rewrote the `Host` it sent the backend but forwarded an absolute-form request target as the client wrote it, so the backend received `GET http://admin.example.com/x HTTP/1.1` beside `Host: pinned.internal`. RFC 9112 §3.2.2 has a server take the authority of an absolute-form target over `Host`, and a server that follows it, Go's `net/http` among them, served the client's name instead of the rewritten one. A client could name any authority the rewriting frontend matches, which for a wildcard or catch-all frontend is every name without a more specific frontend of its own, and so defeat a `rewrite_host` that pins the backend's virtual host. Origin-form HTTP/1.1 requests and HTTP/2 requests were rewritten correctly, and so was every request to an HTTP/2 backend, whose `:authority` and `:path` come from the rewritten authority and the parsed path, never from the request target. When it rewrites the authority, Sōzu now forwards an absolute-form target to an HTTP/1.1 backend in origin form, what follows the authority: `GET http://admin.example.com/x?k=v` reaches it as `GET /x?k=v`, a target with nothing after the authority as `/`, one whose remainder does not start with `/` with a `/` in front (`http://host?k=v` as `/?k=v`, `http://host#f` as `/#f`), and `OPTIONS http://host` as `OPTIONS *`; a `rewrite_path` still replaces the whole target. Such a backend no longer finds the client's scheme or name on the request line. The scheme the client wrote is dropped, and the backend learns the listener's own from `Forwarded` (`proto`) under `forwarded_headers` `both` and `rfc7239`, and from `X-Forwarded-Proto` under `both` and `x_forwarded`, which keep a client's `X-Forwarded-Proto` in its place; under `none` Sōzu adds neither. The client's name reaches the backend only in the `X-Forwarded-Host` that `rewrite_host` adds under `both` and `x_forwarded`; a `Host` request header edit conveys no original name. This change does not cover `CONNECT`: its authority-form target is the client's authority and still reaches the backend on the request line beside the rewritten `Host`, so a server that reads it (Go's `net/http` sets `r.Host` from it) still sees the client's name. Nothing changes on a frontend that rewrites no authority, which still forwards an absolute-form target as sent, nor for the asterisk form of `OPTIONS`, forwarded as sent beside the rewritten `Host`.
+<!-- changelog-slot:state-replay-regex-hostname-order -->
+
+### Security
+
+- **Two regex hostnames that overlap could change places in a worker built from the main
+  process's state, or in a listener added back, and serve a protected path without
+  credentials.** The routing trie keeps the regex labels of one node in a list, appends a new
+  one, and tries them in that order, moving to the next when the rules below one do not serve
+  the path. The main process created the trie hostnames of every worker it built from its state
+  in route-key order: a worker restarted after a crash or by `sozu worker upgrade`, every worker
+  of a `sozu upgrade`, and `sozu state save` wrote them in that order for `sozu state load`.
+  Each worker did the same from its own state into a listener added back on an address whose
+  last listener had been removed. With a protected `PREFIX /admin` (`required_auth = true`) on
+  `/app[0-9]+/.example.com` declared before an open `REGEX /.*` on `/[a-z0-9]+/.example.com`,
+  `GET /admin` on `app1.example.com` answered 401 on the worker started from the configuration,
+  and 200 without credentials after each of those, since `[` sorts before `a`. Only regex labels
+  of one trie node compete this way: a literal label is tried before every regex label of its
+  node and the `*` wildcard after them, whatever their order.
+
+  **What changes.** The main process and each worker number a regex segment of a trie hostname,
+  that hostname from one of its regex labels to its end under its listener address, when the
+  first rule crossing it is added, and forget the number when the last one is removed, as the
+  trie creates and prunes it. `/app[0-9]+/.example.com` and `x./app[0-9]+/.example.com` cross
+  the same segment. The replay creates the regex segments of each address in that order, so the
+  next worker, a `sozu state save` file and a listener added back hold them as the running
+  workers do; hostnames without a regex label keep their key-order place, and the rules of each
+  hostname their arrival order. Two spellings of a regex label that differ only in ASCII case
+  are two trie hostnames, as the router keeps them, where the replay grouped them as one.
+
+  **BREAKING (library API) — `ConfigState` regex segment fields.** `ConfigState` gains two
+  public serialized fields, `http_regex_segments_order` and `https_regex_segments_order`
+  (`BTreeMap<String, u64>`, the number of each regex segment under `address;segment`, omitted
+  when empty), drawn from the counter of the frontend numbers, and two public fields that are
+  not serialized, `http_regex_segment_rules` and `https_regex_segment_rules`
+  (`Option<HashMap<String, usize>>`, the number of trie rules crossing each segment, derived
+  from the frontends and kept by `ConfigState::dispatch`); a downstream exhaustive
+  `ConfigState` struct literal must name the four. They stay out of `ConfigState::hash_state`,
+  the protobuf schema and the `sozu state save` file format. `==` still compares the frontends
+  in replay order and not the numbers or the counts, so two states whose regex segments entered
+  the trie in another order compare unequal while they hash equal. A state without a regex
+  hostname serializes byte for byte as before, and each regex segment adds one map entry. The
+  first add or removal of a rule with a regex label while no segment is numbered numbers them
+  all in one scan of the protocol's frontends, once. The first removal of a rule with a regex
+  label in the main process since its start or its `sozu upgrade`, and in a worker since its
+  start, counts the rules crossing each segment in one scan of the protocol's frontends, since
+  the counts are not serialized; every later removal costs a lookup per regex segment of the
+  rules it removes, and a segment whose count reaches zero loses its number. A segment's key
+  repeats its hostname from its regex label to the end, so the keys of one hostname take a
+  number of bytes quadratic in its regex labels: a hostname at the 4,096-byte bound the main
+  process checks, holding 1,365 empty regex labels (`//`), holds 2,815,995 bytes of keys in the
+  main process and in each worker, as many again once a removal has counted them, and
+  serializes to 2,822,821 bytes in the `sozu upgrade` payload. A hostname holds at most its
+  number of regex labels times the length of its address, a `;` and itself.
+
+  **Upgrading.** A state written without the two fields, by an earlier release, numbers no
+  segment, and its segments are replayed where that state's replay created them, in the key
+  order of the first hostname crossing each. The first add or removal of a rule with a regex
+  label numbers them all in that order, ahead of every segment created since, so that a hostname
+  joining or leaving one of them later moves it no more than it moves the running workers' trie
+  entry. Where two overlapping regex hostnames depend on their order, stop and start Sōzu from
+  its configuration file, or remove their rules and add them again in the intended order.
+
+  Covered by `overlapping_regex_hostnames_are_replayed_in_the_order_they_entered_the_trie`,
+  `a_regex_hostname_removed_then_added_again_is_replayed_last`,
+  `a_regex_hostname_whose_first_rule_was_removed_keeps_its_place`,
+  `a_regex_segment_shared_with_a_deeper_hostname_keeps_its_place`,
+  `a_regex_hostname_of_a_cluster_removed_then_added_back_is_replayed_last`,
+  `a_state_without_regex_segment_numbers_replays_them_in_key_order_ahead_of_new_ones`,
+  `an_inherited_regex_segment_keeps_its_place_when_a_hostname_joins_it`,
+  `an_inherited_regex_segment_keeps_its_place_when_its_first_hostname_leaves`,
+  `the_regex_segment_rule_counts_match_a_recount_over_random_changes`,
+  `two_regex_labels_differing_only_in_ascii_case_are_two_segments` and
+  `the_regex_segments_of_the_longest_hostname_hold_a_quadratic_number_of_bytes`
+  (`command/src/state.rs`),
+  `test_a_worker_built_from_the_state_keeps_protecting_admin_on_a_regex_hostname`,
+  `test_an_http_listener_added_back_keeps_protecting_admin_on_a_regex_hostname` and
+  `test_an_https_listener_added_back_keeps_protecting_admin_on_a_regex_hostname`
+  (`e2e/src/tests/state_replay_regex_hostname_order_tests.rs`).
 
 ## 2.3.8 - 2026-12-05
 
@@ -10257,7 +10334,7 @@ below retains every detailed change. [Compare 2.2.1 with 2.3.0](https://github.c
   the exact host's rule from the first worker started on the fixed build. The corollary matters on
   an affected build: since the replay order is the only order a forked worker ever sees, a correct
   table built live by an exact-first sequence of API calls is re-corrupted at the next fork or
-  upgrade. `a_regex_hostname_is_always_replayed_before_the_exact_name_it_matches`
+  upgrade. `the_only_regex_hostname_of_an_address_is_replayed_before_the_exact_name_it_matches`
   (`command/src/state.rs`) pins the emitted order.
   **SNI certificate selection follows the same order**, since `lib/src/tls.rs` and
   `lib/src/protocol/tcp_preread/` resolve through the same `TrieNode::lookup`

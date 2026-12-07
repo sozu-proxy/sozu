@@ -409,10 +409,54 @@ pub struct ConfigState {
     /// those of `http_fronts`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub https_fronts_order: BTreeMap<String, u64>,
+    /// The arrival number of each regex hostname segment the routing trie of
+    /// an address holds for the trie rules of `http_fronts`, under
+    /// `address;segment`, where the segment is a hostname read from one of its
+    /// regex labels to its end (`regex_segments`): `/app[0-9]+/.example.com`
+    /// for that hostname, and for `admin./app[0-9]+/.example.com` too, since
+    /// the trie keeps one entry for both. A trie node tries its regex segments
+    /// in the order they entered it, so a worker built from this state must
+    /// create them in that order ([`Self::http_fronts_in_replay_order`]).
+    ///
+    /// A segment gets the number of the frontend whose add created it, when no
+    /// trie rule of the address crossed it yet, and loses it with the last trie
+    /// rule crossing it, as the trie prunes the entry: one created again takes
+    /// the end of its list. A state written by an older release numbers no
+    /// segment, and its segments are replayed where that release replayed
+    /// them. The first add or removal of a trie rule with a regex label numbers
+    /// them all in that order, once, ahead of every segment created since
+    /// (`number_inherited_segments`), so that a hostname joining or leaving one
+    /// later moves it no more than it moves the trie entry. Like
+    /// `http_fronts_order`, the numbers are not configuration:
+    /// [`Self::hash_state`] leaves them out, and `==` compares the replay order
+    /// they give.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_regex_segments_order: BTreeMap<String, u64>,
+    /// The numbers of the regex hostname segments of `https_fronts`, as
+    /// `http_regex_segments_order` holds those of `http_fronts`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub https_regex_segments_order: BTreeMap<String, u64>,
+    /// The number of trie rules of `http_fronts` crossing each regex segment,
+    /// under the keys of `http_regex_segments_order`, so that a removal
+    /// forgets a segment's number when its count reaches zero, with one lookup
+    /// per segment of the removed rule, rather than scanning the frontends of
+    /// its address. `None` until the first removal of a trie rule with a regex
+    /// label counts the rules of `http_fronts`, once; every add and removal
+    /// through [`Self::dispatch`] keeps it after that. It is derived from
+    /// `http_fronts`: not serialized, so a loaded state counts again, and left
+    /// out of `==` and [`Self::hash_state`]. Its keys repeat those of
+    /// `http_regex_segments_order`, and take as many bytes.
+    #[serde(skip)]
+    pub http_regex_segment_rules: Option<HashMap<String, usize>>,
+    /// The counts of the regex segments of `https_fronts`, as
+    /// `http_regex_segment_rules` holds those of `http_fronts`.
+    #[serde(skip)]
+    pub https_regex_segment_rules: Option<HashMap<String, usize>>,
     /// The number the next frontend added to `http_fronts` or `https_fronts`
-    /// gets, above every number `http_fronts_order` and `https_fronts_order`
-    /// hold. Zero in a state that has numbered nothing yet; a state that
-    /// holds numbers without it resumes after the highest one.
+    /// gets, above every number `http_fronts_order`, `https_fronts_order` and
+    /// the two regex segment maps hold. Zero in a state that has numbered
+    /// nothing yet; a state that holds numbers without it resumes after the
+    /// highest one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub next_front_order: u64,
     pub tcp_fronts: HashMap<ClusterId, Vec<TcpFrontend>>,
@@ -439,14 +483,19 @@ pub struct ConfigState {
 }
 
 /// Every field compares as a derived `PartialEq` would, except the arrival
-/// numbers: two states holding the same HTTP (or HTTPS) frontends are equal
-/// when they replay them in the same order
-/// ([`ConfigState::http_fronts_in_replay_order`]), whatever numbers their
-/// histories gave them, and `next_front_order` is not compared. A state and the
-/// state its replay builds, a worker's or a loaded one, number the same
-/// frontends differently and are the same state; two states that replay the
-/// same frontends in another order are not, since a worker built from each can
-/// answer differently. [`ConfigState::hash_state`] leaves the numbers out as well.
+/// numbers of the frontends and of the regex hostname segments: two states
+/// holding the same HTTP (or HTTPS) frontends are equal when they replay them
+/// in the same order ([`ConfigState::http_fronts_in_replay_order`]), whatever
+/// numbers their histories gave them, and neither `next_front_order` nor the
+/// regex segment rule counts, derived from the frontends, are compared.
+/// Two states that hold the same frontends but whose regex segments entered
+/// the trie in another order replay them differently, and are not equal, even
+/// where those segments sit in different trie nodes and their routers answer
+/// alike. A state and the state its replay builds, a worker's or a loaded one,
+/// number the same frontends differently and are the same state; two states
+/// that replay the same frontends in another order are not, since a worker
+/// built from each can answer differently. [`ConfigState::hash_state`] leaves
+/// the numbers out as well.
 ///
 /// The replay compared is the one of every address together, and it lists the
 /// `PRE` rules, and the `POST` rules, of all addresses by arrival. Two states
@@ -469,6 +518,10 @@ impl PartialEq for ConfigState {
             https_fronts,
             http_fronts_order,
             https_fronts_order,
+            http_regex_segments_order,
+            https_regex_segments_order,
+            http_regex_segment_rules: _,
+            https_regex_segment_rules: _,
             next_front_order: _,
             tcp_fronts,
             udp_fronts,
@@ -489,10 +542,24 @@ impl PartialEq for ConfigState {
             && *request_counts == other.request_counts
             // Each replay lists every frontend of its map once, with its
             // route key: equal replays are equal maps replayed in one order.
-            && fronts_in_replay_order(http_fronts, http_fronts_order, None)
-                == fronts_in_replay_order(&other.http_fronts, &other.http_fronts_order, None)
-            && fronts_in_replay_order(https_fronts, https_fronts_order, None)
-                == fronts_in_replay_order(&other.https_fronts, &other.https_fronts_order, None);
+            && fronts_in_replay_order(http_fronts, http_fronts_order, http_regex_segments_order, None)
+                == fronts_in_replay_order(
+                    &other.http_fronts,
+                    &other.http_fronts_order,
+                    &other.http_regex_segments_order,
+                    None,
+                )
+            && fronts_in_replay_order(
+                https_fronts,
+                https_fronts_order,
+                https_regex_segments_order,
+                None,
+            ) == fronts_in_replay_order(
+                &other.https_fronts,
+                &other.https_fronts_order,
+                &other.https_regex_segments_order,
+                None,
+            );
         debug_assert!(
             !equal || (*http_fronts == other.http_fronts && *https_fronts == other.https_fronts),
             "equal states hold the same HTTP and HTTPS frontends"
@@ -628,23 +695,32 @@ impl ConfigState {
     /// The HTTP frontends of `address`, or of every address when `None`, in
     /// the order a worker must receive them: the `PRE` rules in the order they
     /// were added, then the trie rules hostname by hostname, each hostname's in
-    /// the order they were added, then the `POST` rules in the order they were
-    /// added (`fronts_in_replay_order`, `command/src/state.rs`).
+    /// the order they were added and the hostnames with a regex label in the
+    /// order their regex segments entered the trie, then the `POST` rules in
+    /// the order they were added (`fronts_in_replay_order`,
+    /// `command/src/state.rs`).
     ///
     /// A router appends the rules it receives. Its `PRE` list and its `POST`
-    /// list each answer with their first match, whatever the hostname, and in
-    /// the trie a hostname's later rule can win over an earlier one
+    /// list each answer with their first match, whatever the hostname, in the
+    /// trie a hostname's later rule can win over an earlier one, and a trie
+    /// node tries its regex segments in the order they were created
     /// (`Router::add_pre_rule`, `Router::add_tree_rule`,
-    /// `lib/src/router/mod.rs`). Every replay of the frontends into a router
-    /// goes through this or [`Self::https_fronts_in_replay_order`], never
-    /// through `http_fronts`, whose iteration order is the route key's.
+    /// `lib/src/router/mod.rs`; `TrieNode::lookup_recursive`,
+    /// `lib/src/router/pattern_trie.rs`). Every replay of the frontends into a
+    /// router goes through this or [`Self::https_fronts_in_replay_order`],
+    /// never through `http_fronts`, whose iteration order is the route key's.
     pub fn http_fronts_in_replay_order(
         &self,
         address: Option<SocketAddr>,
     ) -> impl Iterator<Item = &HttpFrontend> {
-        fronts_in_replay_order(&self.http_fronts, &self.http_fronts_order, address)
-            .into_iter()
-            .map(|(_, front)| front)
+        fronts_in_replay_order(
+            &self.http_fronts,
+            &self.http_fronts_order,
+            &self.http_regex_segments_order,
+            address,
+        )
+        .into_iter()
+        .map(|(_, front)| front)
     }
 
     /// [`Self::http_fronts_in_replay_order`] for the HTTPS frontends.
@@ -652,9 +728,14 @@ impl ConfigState {
         &self,
         address: Option<SocketAddr>,
     ) -> impl Iterator<Item = &HttpFrontend> {
-        fronts_in_replay_order(&self.https_fronts, &self.https_fronts_order, address)
-            .into_iter()
-            .map(|(_, front)| front)
+        fronts_in_replay_order(
+            &self.https_fronts,
+            &self.https_fronts_order,
+            &self.https_regex_segments_order,
+            address,
+        )
+        .into_iter()
+        .map(|(_, front)| front)
     }
 
     fn normalized_certificate_metadata_for_address(
@@ -1160,6 +1241,55 @@ impl ConfigState {
             );
         }
 
+        // Regex segment numbers: every number belongs to a segment a stored
+        // trie rule crosses, as the trie holds an entry only while a rule is
+        // below it, and every segment a stored trie rule crosses is numbered
+        // once one is (`number_inherited_segments`). Skipped when nothing is
+        // numbered, so a state without a regex hostname, or one written by an
+        // older release, pays no scan.
+        for (segments, fronts, protocol) in [
+            (&self.http_regex_segments_order, &self.http_fronts, "HTTP"),
+            (
+                &self.https_regex_segments_order,
+                &self.https_fronts,
+                "HTTPS",
+            ),
+        ] {
+            if segments.is_empty() {
+                continue;
+            }
+            let crossed = crossed_segments(fronts.values());
+            debug_assert!(
+                segments.keys().all(|key| crossed.contains(key)),
+                "every {protocol} regex segment number must belong to a segment a stored trie rule crosses"
+            );
+            debug_assert!(
+                crossed.iter().all(|key| segments.contains_key(key)),
+                "every {protocol} regex segment a stored trie rule crosses must be numbered"
+            );
+            debug_assert_eq!(
+                segments.len(),
+                crossed.len(),
+                "{protocol} regex segments are numbered once each"
+            );
+        }
+
+        // Regex segment rule counts, once built: each is the number of stored
+        // trie rules crossing its segment, the recount a removal would
+        // otherwise make.
+        for (rules, fronts, protocol) in [
+            (&self.http_regex_segment_rules, &self.http_fronts, "HTTP"),
+            (&self.https_regex_segment_rules, &self.https_fronts, "HTTPS"),
+        ] {
+            if let Some(rules) = rules {
+                debug_assert_eq!(
+                    *rules,
+                    count_segment_rules(fronts.values()),
+                    "the {protocol} regex segment rule counts must match a recount"
+                );
+            }
+        }
+
         // Public accounting helpers must agree with the raw maps. These are the
         // numbers the CLI and metrics surface; a drift here is a real bug.
         let raw_frontends = self.http_fronts.len()
@@ -1361,11 +1491,19 @@ impl ConfigState {
                 remove_cluster_fronts(
                     &mut self.http_fronts,
                     &mut self.http_fronts_order,
+                    &mut self.http_regex_segments_order,
+                    &mut self.http_regex_segment_rules,
+                    [&self.https_fronts_order, &self.https_regex_segments_order],
+                    &mut self.next_front_order,
                     cluster_id,
                 );
                 remove_cluster_fronts(
                     &mut self.https_fronts,
                     &mut self.https_fronts_order,
+                    &mut self.https_regex_segments_order,
+                    &mut self.https_regex_segment_rules,
+                    [&self.http_fronts_order, &self.http_regex_segments_order],
+                    &mut self.next_front_order,
                     cluster_id,
                 );
 
@@ -2302,42 +2440,85 @@ impl ConfigState {
     /// the [`ObjectKind`] they report, so they share this body: a second copy
     /// of the admission logic is a second place for the route-key identity to
     /// drift. The added frontend gets the next arrival number in `order`, once
-    /// it is stored: a refused add numbers nothing.
+    /// it is stored, and so does every regex segment it creates in the trie of
+    /// its address ([`record_segments_order`]): a refused add numbers nothing.
+    /// An accepted add with a regex segment first numbers the segments a state
+    /// written by an older release left unnumbered
+    /// ([`number_inherited_segments`]), and counts itself on each of its
+    /// segments once the counts are built ([`Self::http_regex_segment_rules`]).
+    /// `kind`, [`ObjectKind::HttpsFrontend`] or [`ObjectKind::HttpFrontend`],
+    /// chooses the protocol's maps; the other protocol's numbers, its
+    /// frontends' and its segments', share the counter.
     fn add_frontend_to(
-        fronts: &mut BTreeMap<String, HttpFrontend>,
-        order: &mut BTreeMap<String, u64>,
-        other_order: &BTreeMap<String, u64>,
-        next_order: &mut u64,
+        &mut self,
         front: &RequestHttpFrontend,
         kind: ObjectKind,
     ) -> Result<(), StateError> {
+        debug_assert!(
+            matches!(kind, ObjectKind::HttpFrontend | ObjectKind::HttpsFrontend),
+            "only an HTTP or HTTPS frontend is added to a frontend map"
+        );
+        let (fronts, order, segments, rules, others) = if matches!(kind, ObjectKind::HttpsFrontend)
+        {
+            (
+                &mut self.https_fronts,
+                &mut self.https_fronts_order,
+                &mut self.https_regex_segments_order,
+                &mut self.https_regex_segment_rules,
+                [&self.http_fronts_order, &self.http_regex_segments_order],
+            )
+        } else {
+            (
+                &mut self.http_fronts,
+                &mut self.http_fronts_order,
+                &mut self.http_regex_segments_order,
+                &mut self.http_regex_segment_rules,
+                [&self.https_fronts_order, &self.https_regex_segments_order],
+            )
+        };
+        let next_order = &mut self.next_front_order;
         let front_as_key = front.to_string();
         let before = fronts.len();
 
-        match fronts.entry(front.to_string()) {
-            BTreeMapEntry::Vacant(e) => {
-                e.insert(front.clone().to_frontend().map_err(|into_error| {
-                    StateError::FrontendConversion {
-                        frontend: front_as_key.to_owned(),
-                        error: into_error.to_string(),
-                    }
-                })?);
-                record_front_order(order, other_order, next_order, &front_as_key);
+        if fronts.contains_key(&front_as_key) {
+            debug_assert_eq!(
+                fronts.len(),
+                before,
+                "a rejected duplicate {kind:?} add must not mutate the map"
+            );
+            return Err(StateError::Exists {
+                kind,
+                id: front_as_key,
+            });
+        }
+        let added =
+            front
+                .clone()
+                .to_frontend()
+                .map_err(|into_error| StateError::FrontendConversion {
+                    frontend: front_as_key.to_owned(),
+                    error: into_error.to_string(),
+                })?;
+        let opened = regex_segments(&added);
+        if segments.is_empty() && !opened.is_empty() {
+            number_inherited_segments(fronts, order, segments, others, next_order);
+        }
+        fronts.insert(front_as_key.to_owned(), added);
+        record_front_order(
+            order,
+            [others[0], others[1], &*segments],
+            next_order,
+            &front_as_key,
+        );
+        record_segments_order(fronts, order, segments, &front_as_key, &opened);
+        if let Some(rules) = rules {
+            for segment in opened {
+                *rules.entry(segment).or_insert(0) += 1;
             }
-            BTreeMapEntry::Occupied(_) => {
-                debug_assert_eq!(
-                    fronts.len(),
-                    before,
-                    "a rejected duplicate {kind:?} add must not mutate the map"
-                );
-                return Err(StateError::Exists {
-                    kind,
-                    id: front.to_string(),
-                });
-            }
-        };
-        // On the conversion-error path the `?` already returned, so reaching
-        // here means exactly one entry was inserted under the route key.
+        }
+        // On the duplicate and conversion-error paths the function already
+        // returned, so reaching here means exactly one entry was inserted under
+        // the route key.
         debug_assert!(
             fronts.contains_key(&front.to_string()),
             "adding a {kind:?} must insert the route key on success"
@@ -2354,14 +2535,40 @@ impl ConfigState {
     /// that `order` numbers only stored frontends ([`Self::check_invariants`]).
     /// Adding the frontend again numbers it last, as a worker appends it last,
     /// because [`record_front_order`] overwrites the entry with a new number,
-    /// not because of this eviction. Shared by the HTTP and HTTPS frontend
-    /// removals for the same reason [`Self::add_frontend_to`] is.
+    /// not because of this eviction. A regex segment of its hostname that no
+    /// trie rule crosses any longer loses its number, as the trie prunes it
+    /// ([`forget_segments_of`]), once the segments a state written by an older
+    /// release left unnumbered are numbered ([`number_inherited_segments`]).
+    /// Shared by the HTTP and HTTPS frontend removals, chosen by `kind`, for the
+    /// same reason [`Self::add_frontend_to`] is.
     fn remove_frontend_from(
-        fronts: &mut BTreeMap<String, HttpFrontend>,
-        order: &mut BTreeMap<String, u64>,
+        &mut self,
         front: &RequestHttpFrontend,
         kind: ObjectKind,
     ) -> Result<(), StateError> {
+        debug_assert!(
+            matches!(kind, ObjectKind::HttpFrontend | ObjectKind::HttpsFrontend),
+            "only an HTTP or HTTPS frontend is removed from a frontend map"
+        );
+        let (fronts, order, segments, rules, others) = if matches!(kind, ObjectKind::HttpsFrontend)
+        {
+            (
+                &mut self.https_fronts,
+                &mut self.https_fronts_order,
+                &mut self.https_regex_segments_order,
+                &mut self.https_regex_segment_rules,
+                [&self.http_fronts_order, &self.http_regex_segments_order],
+            )
+        } else {
+            (
+                &mut self.http_fronts,
+                &mut self.http_fronts_order,
+                &mut self.http_regex_segments_order,
+                &mut self.http_regex_segment_rules,
+                [&self.https_fronts_order, &self.https_regex_segments_order],
+            )
+        };
+        let next_order = &mut self.next_front_order;
         let key = front.to_string();
         let before = fronts.len();
         // The route key names no cluster: a key freed by one cluster's
@@ -2370,8 +2577,13 @@ impl ConfigState {
         // the first cluster would evict the second one's route.
         match fronts.get(&key) {
             Some(stored) if stored.cluster_id.as_deref() == front.cluster_id.as_deref() => {
-                fronts.remove(&key);
-                forget_front_order(order, &key);
+                if segments.is_empty() && !regex_segments(stored).is_empty() {
+                    number_inherited_segments(fronts, order, segments, others, next_order);
+                }
+                if let Some(removed) = fronts.remove(&key) {
+                    forget_front_order(order, &key);
+                    forget_segments_of(fronts, segments, rules, [&removed]);
+                }
             }
             _ => {
                 debug_assert_eq!(fronts.len(), before, "a refused removal must not mutate");
@@ -2394,43 +2606,19 @@ impl ConfigState {
     }
 
     fn add_http_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::add_frontend_to(
-            &mut self.http_fronts,
-            &mut self.http_fronts_order,
-            &self.https_fronts_order,
-            &mut self.next_front_order,
-            front,
-            ObjectKind::HttpFrontend,
-        )
+        self.add_frontend_to(front, ObjectKind::HttpFrontend)
     }
 
     fn add_https_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::add_frontend_to(
-            &mut self.https_fronts,
-            &mut self.https_fronts_order,
-            &self.http_fronts_order,
-            &mut self.next_front_order,
-            front,
-            ObjectKind::HttpsFrontend,
-        )
+        self.add_frontend_to(front, ObjectKind::HttpsFrontend)
     }
 
     fn remove_http_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::remove_frontend_from(
-            &mut self.http_fronts,
-            &mut self.http_fronts_order,
-            front,
-            ObjectKind::HttpFrontend,
-        )
+        self.remove_frontend_from(front, ObjectKind::HttpFrontend)
     }
 
     fn remove_https_frontend(&mut self, front: &RequestHttpFrontend) -> Result<(), StateError> {
-        Self::remove_frontend_from(
-            &mut self.https_fronts,
-            &mut self.https_fronts_order,
-            front,
-            ObjectKind::HttpsFrontend,
-        )
+        self.remove_frontend_from(front, ObjectKind::HttpsFrontend)
     }
 
     fn add_certificate(&mut self, add: &AddCertificate) -> Result<(), StateError> {
@@ -3413,20 +3601,34 @@ impl ConfigState {
             );
             // Compare the emitted order, not the stored numbers: a state
             // written by an older release numbers nothing, and the replay
-            // numbers every frontend, from zero.
+            // numbers every frontend and every regex segment, from zero.
             let replay_keys = |fronts: &BTreeMap<String, HttpFrontend>,
-                               order: &BTreeMap<String, u64>|
+                               order: &BTreeMap<String, u64>,
+                               segments: &BTreeMap<String, u64>|
              -> Vec<String> {
-                fronts_in_replay_order(fronts, order, None)
+                fronts_in_replay_order(fronts, order, segments, None)
                     .into_iter()
                     .map(|(key, _)| key.to_owned())
                     .collect()
             };
             debug_assert!(
-                replay_keys(&replayed.http_fronts, &replayed.http_fronts_order)
-                    == replay_keys(&self.http_fronts, &self.http_fronts_order)
-                    && replay_keys(&replayed.https_fronts, &replayed.https_fronts_order)
-                        == replay_keys(&self.https_fronts, &self.https_fronts_order),
+                replay_keys(
+                    &replayed.http_fronts,
+                    &replayed.http_fronts_order,
+                    &replayed.http_regex_segments_order
+                ) == replay_keys(
+                    &self.http_fronts,
+                    &self.http_fronts_order,
+                    &self.http_regex_segments_order
+                ) && replay_keys(
+                    &replayed.https_fronts,
+                    &replayed.https_fronts_order,
+                    &replayed.https_regex_segments_order
+                ) == replay_keys(
+                    &self.https_fronts,
+                    &self.https_fronts_order,
+                    &self.https_regex_segments_order
+                ),
                 "a state built from generate_requests must replay its frontends in the same order"
             );
             debug_assert!(
@@ -3435,6 +3637,8 @@ impl ConfigState {
                         .http_fronts_order
                         .values()
                         .chain(self.https_fronts_order.values())
+                        .chain(self.http_regex_segments_order.values())
+                        .chain(self.https_regex_segments_order.values())
                         .all(|number| *number < self.next_front_order),
                 "the counter is above every number given, or not yet set"
             );
@@ -4042,9 +4246,12 @@ impl ConfigState {
         // and hostname reach a worker in the order `other` holds them. A
         // frontend `self` already holds keeps its place: an order that differs
         // only among retained frontends is not converged.
-        for (route, front) in
-            fronts_in_replay_order(&other.http_fronts, &other.http_fronts_order, None)
-        {
+        for (route, front) in fronts_in_replay_order(
+            &other.http_fronts,
+            &other.http_fronts_order,
+            &other.http_regex_segments_order,
+            None,
+        ) {
             if !my_http_fronts.contains(&(route.as_str(), front)) {
                 v.push(RequestType::add_http_frontend(front.clone().into()).into());
             }
@@ -4065,9 +4272,12 @@ impl ConfigState {
         }
 
         // In `other`'s replay order, as for `http_fronts` above.
-        for (route, front) in
-            fronts_in_replay_order(&other.https_fronts, &other.https_fronts_order, None)
-        {
+        for (route, front) in fronts_in_replay_order(
+            &other.https_fronts,
+            &other.https_fronts_order,
+            &other.https_regex_segments_order,
+            None,
+        ) {
             if !my_https_fronts.contains(&(route, front)) {
                 v.push(RequestType::add_https_frontend(front.clone().into()).into());
             }
@@ -4951,12 +5161,145 @@ fn fronts_of_cluster<'a, F>(
 }
 
 /// The group of the trie rules `front` shares a trie leaf with, as far as the
-/// state can tell: its listener address and its hostname, ASCII-lowercased
-/// because the worker's router matches hostnames case-insensitively. The path
-/// rules of one group compete in one leaf, so their relative order decides
-/// which one answers a request.
+/// state can tell: its listener address and its hostname as the trie keys it
+/// ([`trie_hostname`]). The path rules of one group compete in one leaf, so
+/// their relative order decides which one answers a request.
 fn front_order_group(front: &HttpFrontend) -> String {
-    format!("{};{}", front.address, front.hostname.to_ascii_lowercase())
+    format!("{};{}", front.address, trie_hostname(&front.hostname))
+}
+
+/// `hostname` spelled the way the worker's routing trie keys it: its literal
+/// labels ASCII-lowercased, because the router matches them
+/// case-insensitively, and its regex labels (`/…/`) verbatim, because the trie
+/// tells two regex segments apart by their source (`tree_hostname_to_ascii`,
+/// `lib/src/router/mod.rs`; `TrieNode::insert_recursive`,
+/// `lib/src/router/pattern_trie.rs`). A hostname without a regex label, or
+/// outside that grammar, which the trie refuses, is ASCII-lowercased whole.
+fn trie_hostname(hostname: &str) -> String {
+    if !hostname.contains('/') {
+        return hostname.to_ascii_lowercase();
+    }
+    match trie_labels(hostname) {
+        Some(labels) => labels
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>()
+            .join("."),
+        None => hostname.to_ascii_lowercase(),
+    }
+}
+
+/// The labels of `hostname`, left to right, each with whether it is a regex
+/// label, split as `tree_hostname_to_ascii` (`lib/src/router/mod.rs`) splits
+/// them: a regex label runs from a `/` that starts a label to the next `/`, and
+/// may hold a `.`. A literal label is ASCII-lowercased, a regex label kept
+/// verbatim. `None` when `hostname` is not of that grammar: an empty
+/// hostname, a trailing `.`, an unclosed `/`, or a regex label followed by
+/// anything but a `.`.
+fn trie_labels(hostname: &str) -> Option<Vec<(String, bool)>> {
+    let bytes = hostname.as_bytes();
+    let mut labels: Vec<(String, bool)> = Vec::new();
+    let mut index = 0;
+    loop {
+        if index >= bytes.len() {
+            return None;
+        }
+        let regex = bytes[index] == b'/';
+        let end = if regex {
+            (index + 1..bytes.len()).find(|&at| bytes[at] == b'/')? + 1
+        } else {
+            (index..bytes.len())
+                .find(|&at| bytes[at] == b'.')
+                .unwrap_or(bytes.len())
+        };
+        // `index` and `end` sit on an ASCII `/` or `.`, or at an end of the
+        // string, so both are character boundaries.
+        let label = &hostname[index..end];
+        labels.push(if regex {
+            (label.to_owned(), true)
+        } else {
+            (label.to_ascii_lowercase(), false)
+        });
+        index = end;
+        if index == bytes.len() {
+            break;
+        }
+        if bytes[index] != b'.' {
+            return None;
+        }
+        index += 1;
+    }
+    debug_assert!(!labels.is_empty(), "a split hostname has a label");
+    debug_assert!(
+        labels
+            .iter()
+            .all(|(label, regex)| !*regex || (label.len() >= 2 && label.ends_with('/'))),
+        "a regex label keeps both of its delimiters"
+    );
+    Some(labels)
+}
+
+/// The regex segments `front` crosses in the routing trie of its address,
+/// under the keys of [`ConfigState::http_regex_segments_order`], rightmost
+/// first: for each regex label of its hostname, `address;` followed by the
+/// hostname from that label to its end, spelled as [`trie_hostname`] spells
+/// it. The trie keeps one entry per segment, whichever hostname created it,
+/// and tries the regex entries of one node in the order they were created
+/// (`TrieNode::lookup_recursive`, `lib/src/router/pattern_trie.rs`).
+///
+/// Empty for a `PRE` or `POST` rule, which never enters the trie, and for a
+/// hostname without a regex label: a node tries its literal child before its
+/// regex segments and its `*` wildcard after them, and a host has as many
+/// labels as every hostname that matches it, whatever order they were added
+/// in.
+fn regex_segments(front: &HttpFrontend) -> Vec<String> {
+    if front.position != RulePosition::Tree || !front.hostname.contains('/') {
+        return Vec::new();
+    }
+    let Some(labels) = trie_labels(&front.hostname) else {
+        return Vec::new();
+    };
+    let segments: Vec<String> = (0..labels.len())
+        .rev()
+        .filter(|start| labels[*start].1)
+        .map(|start| {
+            let suffix: Vec<&str> = labels[start..]
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect();
+            format!("{};{}", front.address, suffix.join("."))
+        })
+        .collect();
+    debug_assert!(
+        segments.len() <= labels.len(),
+        "a hostname crosses one segment per regex label at most"
+    );
+    debug_assert!(
+        segments
+            .windows(2)
+            .all(|pair| pair[0].len() < pair[1].len()),
+        "the segments of a hostname are listed rightmost first"
+    );
+    segments
+}
+
+/// The regex segments ([`regex_segments`]) the trie rules among `fronts`
+/// cross.
+fn crossed_segments<'a>(fronts: impl Iterator<Item = &'a HttpFrontend>) -> HashSet<String> {
+    fronts.flat_map(regex_segments).collect()
+}
+
+/// How many trie rules among `fronts` cross each regex segment
+/// ([`regex_segments`]): the recount [`ConfigState::http_regex_segment_rules`]
+/// starts from and is held against.
+fn count_segment_rules<'a>(
+    fronts: impl Iterator<Item = &'a HttpFrontend>,
+) -> HashMap<String, usize> {
+    let mut rules: HashMap<String, usize> = HashMap::new();
+    for segment in fronts.flat_map(regex_segments) {
+        *rules.entry(segment).or_insert(0) += 1;
+    }
+    rules
 }
 
 /// Whether `value` is zero, for `skip_serializing_if`.
@@ -4965,7 +5308,8 @@ fn is_zero(value: &u64) -> bool {
 }
 
 /// The rank [`fronts_in_replay_order`] sorts frontends by: the list (`PRE` 0,
-/// trie 1, `POST` 2), the trie group, and the arrival number.
+/// trie 1, `POST` 2), the rank of the trie group ([`trie_group_ranks`]), and
+/// the arrival number.
 type ReplayRank = (u8, usize, Option<u64>);
 
 /// `fronts` at `address`, or at every address when `None`, in the order a
@@ -4973,10 +5317,14 @@ type ReplayRank = (u8, usize, Option<u64>);
 ///
 /// - the `PRE` rules first, in arrival order whatever their hostname: they
 ///   compete in one list where the first match answers;
-/// - then the trie rules, grouped by [`front_order_group`] with the groups in
-///   the map-key order of their first frontend, which keeps every regex
-///   hostname ahead of the exact names it matches, and each group in arrival
-///   order: a later rule of a trie leaf can win over an earlier one;
+/// - then the trie rules, grouped by [`front_order_group`], and each group in
+///   arrival order: a later rule of a trie leaf can win over an earlier one.
+///   The groups keep the map-key order of their first frontend, except that
+///   the groups whose hostname has a regex label are reordered among their own
+///   places so that the regex segments of each trie node are created in the
+///   order a running worker holds them, which `segments` records
+///   ([`trie_group_ranks`]). Groups crossing one segment keep their key order,
+///   which keeps `/a+/.example.com` ahead of `foo./a+/.example.com`;
 /// - then the `POST` rules, in arrival order whatever their hostname, as the
 ///   `PRE` rules.
 ///
@@ -4984,14 +5332,18 @@ type ReplayRank = (u8, usize, Option<u64>);
 /// other changes no answer. The arrival is the number `order` holds for the
 /// frontend's route key. A frontend `order` does not number, inherited from a
 /// state written by an older release, comes first in its list or group, in key
-/// order: the sort is stable. An entry of `order` naming no frontend, which only
-/// a state built outside [`ConfigState::dispatch`] can hold, is never read.
+/// order: the sort is stable. An entry of `order` or `segments` naming no
+/// frontend or segment, which only a state built outside
+/// [`ConfigState::dispatch`] can hold, is never read.
 fn fronts_in_replay_order<'a>(
     fronts: &'a BTreeMap<String, HttpFrontend>,
     order: &BTreeMap<String, u64>,
+    segments: &BTreeMap<String, u64>,
     address: Option<SocketAddr>,
 ) -> Vec<(&'a String, &'a HttpFrontend)> {
     let mut groups: HashMap<String, usize> = HashMap::new();
+    // The first frontend of each trie group, by group index.
+    let mut firsts: Vec<&'a HttpFrontend> = Vec::new();
     let mut ranked: Vec<(ReplayRank, &'a String, &'a HttpFrontend)> = fronts
         .iter()
         .filter(|(_, front)| address.is_none_or(|address| front.address == address))
@@ -5001,7 +5353,10 @@ fn fronts_in_replay_order<'a>(
                 RulePosition::Pre => (0, 0, arrival),
                 RulePosition::Tree => {
                     let next_group = groups.len();
-                    let group = *groups.entry(front_order_group(front)).or_insert(next_group);
+                    let group = *groups.entry(front_order_group(front)).or_insert_with(|| {
+                        firsts.push(front);
+                        next_group
+                    });
                     (1, group, arrival)
                 }
                 RulePosition::Post => (2, 0, arrival),
@@ -5009,6 +5364,12 @@ fn fronts_in_replay_order<'a>(
             (rank, key, front)
         })
         .collect();
+    let group_ranks = trie_group_ranks(&firsts, segments);
+    for (rank, _, _) in ranked.iter_mut() {
+        if rank.0 == 1 {
+            rank.1 = group_ranks[rank.1];
+        }
+    }
     let selected = ranked.len();
     ranked.sort_by_key(|(rank, _, _)| *rank);
 
@@ -5035,23 +5396,92 @@ fn fronts_in_replay_order<'a>(
         .collect()
 }
 
+/// The rank of each trie group of [`fronts_in_replay_order`], given the first
+/// frontend of each group, in key order. A group whose hostname has no regex
+/// label keeps its index. The groups with one, at each address, are put back
+/// on their own indices sorted by the regex segments they cross, rightmost
+/// first ([`regex_segments`]): a segment `segments` numbers by its number; an
+/// unnumbered one, inherited from a state written by an older release, ahead
+/// of every numbered one and by the first group crossing it in key order,
+/// which is where that release's replay created it. Groups crossing the same
+/// segments keep their key order.
+///
+/// Two regex segments of one trie node are then created in the order the
+/// running worker holds them: the groups crossing either share every segment
+/// to the right of that node, so the first groups to differ do so on these
+/// two, and every group crossing the older one comes first.
+fn trie_group_ranks(firsts: &[&HttpFrontend], segments: &BTreeMap<String, u64>) -> Vec<usize> {
+    let mut ranks: Vec<usize> = (0..firsts.len()).collect();
+    let crossed: Vec<Vec<String>> = firsts.iter().map(|front| regex_segments(front)).collect();
+    let mut first_crossing: HashMap<&str, usize> = HashMap::new();
+    let mut by_address: BTreeMap<SocketAddr, Vec<usize>> = BTreeMap::new();
+    for (group, keys) in crossed.iter().enumerate() {
+        if keys.is_empty() {
+            continue;
+        }
+        by_address
+            .entry(firsts[group].address)
+            .or_default()
+            .push(group);
+        for key in keys {
+            first_crossing.entry(key.as_str()).or_insert(group);
+        }
+    }
+    for slots in by_address.values() {
+        let mut placed = slots.to_owned();
+        placed.sort_by_cached_key(|group| {
+            let place: Vec<(Option<u64>, usize)> = crossed[*group]
+                .iter()
+                .map(|key| {
+                    (
+                        segments.get(key).copied(),
+                        first_crossing.get(key.as_str()).copied().unwrap_or(*group),
+                    )
+                })
+                .collect();
+            (place, *group)
+        });
+        for (slot, group) in slots.iter().zip(placed) {
+            ranks[group] = *slot;
+        }
+    }
+
+    debug_assert!(
+        {
+            let mut sorted = ranks.to_owned();
+            sorted.sort_unstable();
+            sorted.into_iter().eq(0..firsts.len())
+        },
+        "the trie groups are ranked by a permutation of their indices"
+    );
+    debug_assert!(
+        crossed
+            .iter()
+            .enumerate()
+            .all(|(group, keys)| !keys.is_empty() || ranks[group] == group),
+        "a trie group without a regex segment keeps its key-order place"
+    );
+    ranks
+}
+
 /// Give `key`, just added to the map `order` numbers, the arrival number
-/// `next_order` holds, and move `next_order` past it. `other_order` holds the
-/// numbers of the other protocol's frontends, which share the counter.
+/// `next_order` holds, and move `next_order` past it. `others` holds the other
+/// numbers that share the counter: the other protocol's frontends', and the
+/// regex segments' of both protocols.
 ///
 /// A state that holds numbers but no counter, which only a payload written
 /// outside [`ConfigState::dispatch`] can be, resumes after its highest number,
 /// once: a counter that numbered something is never zero again.
 fn record_front_order(
     order: &mut BTreeMap<String, u64>,
-    other_order: &BTreeMap<String, u64>,
+    others: [&BTreeMap<String, u64>; 3],
     next_order: &mut u64,
     key: &str,
 ) {
     if *next_order == 0 {
         *next_order = order
             .values()
-            .chain(other_order.values())
+            .chain(others.into_iter().flat_map(BTreeMap::values))
             .max()
             .map_or(0, |highest| highest.saturating_add(1));
     }
@@ -5084,26 +5514,236 @@ fn forget_front_order(order: &mut BTreeMap<String, u64>, key: &str) {
     );
 }
 
+/// Number the regex segments the frontend stored under `key`, just added,
+/// creates in the trie of its address: those `segments` does not number yet,
+/// which the worker's add pushes to the end of their trie node's list
+/// (`TrieNode::insert_recursive`, `lib/src/router/pattern_trie.rs`). Each
+/// takes the arrival number `order` gave the frontend. A segment another rule
+/// crosses already has its place and keeps its number: once one segment is
+/// numbered, every segment a stored trie rule crosses is
+/// ([`number_inherited_segments`], [`ConfigState::check_invariants`]), so an
+/// unnumbered one is crossed by this frontend alone, and no scan is needed.
+/// `opened` is [`regex_segments`] of that frontend.
+fn record_segments_order(
+    fronts: &BTreeMap<String, HttpFrontend>,
+    order: &BTreeMap<String, u64>,
+    segments: &mut BTreeMap<String, u64>,
+    key: &str,
+    opened: &[String],
+) {
+    debug_assert!(
+        fronts.contains_key(key) && order.contains_key(key),
+        "a frontend is stored and numbered before its segments are"
+    );
+    let (Some(front), Some(&number)) = (fronts.get(key), order.get(key)) else {
+        return;
+    };
+    debug_assert_eq!(
+        opened,
+        regex_segments(front),
+        "the segments recorded are those of the frontend added"
+    );
+    #[cfg(debug_assertions)]
+    {
+        let created: HashSet<&String> = opened
+            .iter()
+            .filter(|segment| !segments.contains_key(*segment))
+            .collect();
+        if !created.is_empty() {
+            debug_assert!(
+                fronts
+                    .iter()
+                    .filter(|(other, other_front)| {
+                        other.as_str() != key && other_front.address == front.address
+                    })
+                    .flat_map(|(_, other_front)| regex_segments(other_front))
+                    .all(|segment| !created.contains(&segment)),
+                "a segment no number holds is crossed by no other trie rule"
+            );
+        }
+    }
+    for segment in opened {
+        segments.entry(segment.to_owned()).or_insert(number);
+    }
+
+    debug_assert!(
+        opened.iter().all(|segment| segments.contains_key(segment)),
+        "every segment of an added trie rule is numbered"
+    );
+    debug_assert!(
+        opened
+            .iter()
+            .all(|segment| segments.get(segment).is_some_and(|own| *own <= number)),
+        "a segment is numbered by the add that created it, never by a later one"
+    );
+}
+
+/// Number every regex segment the trie rules of `fronts` cross, at every
+/// address, in the order the replay of a state written by an older release,
+/// which numbers none, creates them ([`trie_group_ranks`]): a segment comes
+/// after every segment the frontends ahead of it in key order cross, and the
+/// segments of one hostname rightmost first. Each takes the next arrival
+/// number, ahead of every segment created after it. Called once, before the
+/// first add or removal of a trie rule with a regex label touches the map
+/// `segments`, still empty: an unnumbered segment is placed by the first trie
+/// group crossing it, which a hostname joining or leaving it would move while
+/// the worker's trie keeps the entry where it is.
+fn number_inherited_segments(
+    fronts: &BTreeMap<String, HttpFrontend>,
+    order: &BTreeMap<String, u64>,
+    segments: &mut BTreeMap<String, u64>,
+    others: [&BTreeMap<String, u64>; 2],
+    next_order: &mut u64,
+) {
+    debug_assert!(
+        segments.is_empty(),
+        "only a state numbering no segment holds inherited ones"
+    );
+    #[cfg(debug_assertions)]
+    let replayed_before: Vec<String> = fronts_in_replay_order(fronts, order, segments, None)
+        .into_iter()
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    for front in fronts.values() {
+        for segment in regex_segments(front) {
+            if !segments.contains_key(&segment) {
+                record_front_order(
+                    segments,
+                    [order, others[0], others[1]],
+                    next_order,
+                    &segment,
+                );
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        fronts_in_replay_order(fronts, order, segments, None)
+            .into_iter()
+            .map(|(key, _)| key.to_owned())
+            .collect::<Vec<_>>(),
+        replayed_before,
+        "numbering the inherited segments moves no frontend in the replay"
+    );
+    debug_assert!(
+        fronts
+            .values()
+            .flat_map(regex_segments)
+            .all(|segment| segments.contains_key(&segment)),
+        "every segment a stored trie rule crosses is numbered"
+    );
+}
+
+/// Take the trie rules `removed`, just removed from `fronts`, off the counts
+/// `rules` holds ([`ConfigState::http_regex_segment_rules`]), and forget the
+/// number in `segments` of each of their regex segments no rule left crosses:
+/// the worker's trie prunes a segment with the last rule below it
+/// (`TrieNode::remove_recursive`, `lib/src/router/pattern_trie.rs`), and one
+/// created again takes the end of its node's list, where
+/// [`record_segments_order`] numbers it again. Only the segments `removed`
+/// crossed can have lost their last rule. A count that reaches zero is dropped,
+/// so a removal costs a lookup per segment of the removed rules. Counts not
+/// built yet are counted from `fronts`, once, by the first removal of a rule
+/// with a regex label.
+fn forget_segments_of<'a>(
+    fronts: &BTreeMap<String, HttpFrontend>,
+    segments: &mut BTreeMap<String, u64>,
+    rules: &mut Option<HashMap<String, usize>>,
+    removed: impl IntoIterator<Item = &'a HttpFrontend>,
+) {
+    let left: Vec<String> = removed.into_iter().flat_map(regex_segments).collect();
+    if left.is_empty() {
+        return;
+    }
+    let before = segments.len();
+    let rules = match rules {
+        Some(rules) => {
+            for segment in &left {
+                match rules.get_mut(segment) {
+                    Some(count) if *count > 1 => *count -= 1,
+                    Some(_) => {
+                        rules.remove(segment);
+                    }
+                    None => debug_assert!(false, "a removed trie rule was counted on its segments"),
+                }
+            }
+            rules
+        }
+        None => rules.insert(count_segment_rules(fronts.values())),
+    };
+    for segment in &left {
+        if !rules.contains_key(segment) {
+            segments.remove(segment);
+        }
+    }
+
+    debug_assert!(
+        segments.len() <= before && segments.len() + left.len() >= before,
+        "a removal forgets the numbers of its own segments at most"
+    );
+    debug_assert!(
+        left.iter()
+            .all(|segment| segments.contains_key(segment) == rules.contains_key(segment)),
+        "a segment of a removed rule keeps its number exactly while a rule crosses it"
+    );
+}
+
 /// Remove every frontend of `fronts` that names `cluster_id`, and forget the
 /// number of each one it removes: one `order` lookup per removed frontend, not
-/// one per frontend the map keeps.
+/// one per frontend the map keeps. Take the removed trie rules off the counts
+/// `rules` holds, and forget the regex segments no remaining trie rule crosses
+/// ([`forget_segments_of`]). When one of them crossed a regex segment and
+/// `segments` numbers none, the removed frontends are put back, the segments a
+/// state written by an older release left unnumbered are numbered
+/// ([`number_inherited_segments`]), and they are removed again: a second pass,
+/// paid once, where checking for them first would add a pass to every removal
+/// of a cluster from a state without a regex hostname. `others` and
+/// `next_order` are those [`ConfigState::add_frontend_to`] uses.
 fn remove_cluster_fronts(
     fronts: &mut BTreeMap<String, HttpFrontend>,
     order: &mut BTreeMap<String, u64>,
+    segments: &mut BTreeMap<String, u64>,
+    rules: &mut Option<HashMap<String, usize>>,
+    others: [&BTreeMap<String, u64>; 2],
+    next_order: &mut u64,
     cluster_id: &str,
 ) {
     let (fronts_before, order_before) = (fronts.len(), order.len());
-    let mut removed = 0usize;
-    for (key, _) in fronts.extract_if(.., |_, front| {
-        front.cluster_id.as_deref() == Some(cluster_id)
-    }) {
-        forget_front_order(order, &key);
-        removed += 1;
+    let of_the_cluster =
+        |_: &String, front: &mut HttpFrontend| front.cluster_id.as_deref() == Some(cluster_id);
+    let mut extracted: Vec<(String, HttpFrontend)> =
+        fronts.extract_if(.., of_the_cluster).collect();
+    if segments.is_empty()
+        && extracted
+            .iter()
+            .any(|(_, front)| !regex_segments(front).is_empty())
+    {
+        fronts.extend(extracted);
+        number_inherited_segments(fronts, order, segments, others, next_order);
+        extracted = fronts.extract_if(.., of_the_cluster).collect();
     }
+    let removed = extracted.len();
+    for (key, _) in &extracted {
+        forget_front_order(order, key);
+    }
+    forget_segments_of(
+        fronts,
+        segments,
+        rules,
+        extracted.iter().map(|(_, front)| front),
+    );
     debug_assert_eq!(
         fronts.len(),
         fronts_before - removed,
         "the map keeps every frontend it did not remove"
+    );
+    debug_assert!(
+        extracted
+            .iter()
+            .all(|(key, front)| !fronts.contains_key(key)
+                && front.cluster_id.as_deref() == Some(cluster_id)),
+        "the removed frontends name the cluster and are no longer stored"
     );
     debug_assert!(
         order.len() <= order_before && order.len() + removed >= order_before,
@@ -8299,17 +8939,27 @@ mod tests {
     }
 
     /// A worker gets the trie rules of different hostnames in the
-    /// `http_fronts` `BTreeMap` key order:
-    /// `ConfigState::http_fronts_in_replay_order` keeps the order of addition
-    /// among the trie rules only inside one address and hostname, and lists
-    /// those groups where their first key sorts. That key begins with the address
-    /// and the hostname (`RequestHttpFrontend`'s `Display`,
+    /// `http_fronts` `BTreeMap` key order, but for the hostnames with a regex
+    /// label: `ConfigState::http_fronts_in_replay_order` keeps the order of
+    /// addition among the trie rules only inside one address and hostname,
+    /// lists those groups where their first key sorts, and reorders the groups
+    /// with a regex label among their own places only, so that their regex
+    /// segments enter the trie in the order a running worker holds them
+    /// (`trie_group_ranks`). A hostname without a regex label keeps its place,
+    /// and so does the only regex hostname of an address. That key begins with
+    /// the address and the hostname (`RequestHttpFrontend`'s `Display`,
     /// `command/src/request.rs`), so `/test[0-9]/.example.com` sorts BEFORE
     /// `test4.example.com` — `/` is 0x2F, `t` is 0x74 — whatever order the
     /// operator added the two frontends in. `produce_initial_state` and the
     /// protobuf `InitialState.requests` it fills both preserve that order, and the
     /// worker side walks it in sequence, so the regex segment reaches
     /// `add_tree_rule` first on every launch of every worker.
+    ///
+    /// With several regex hostnames at the address, this no longer holds for
+    /// each of them: one sorting ahead of an exact name it matches is replayed
+    /// after it when it takes the place of a regex hostname sorting after that
+    /// name, because the other's segment entered the trie first. The fixed
+    /// router answers alike in either order (second consequence below).
     ///
     /// This is what sozu#1351's no-migration claim rests on. Two
     /// consequences, and the test pins the fact both follow from:
@@ -8326,12 +8976,12 @@ mod tests {
     ///   `hostname_routing_does_not_depend_on_declaration_order`).
     ///
     /// To SEE THIS RED: in `fronts_in_replay_order`, rank the trie groups in
-    /// reverse (`(1, usize::MAX - group, arrival)` in the `RulePosition::Tree`
-    /// arm) — or declare `http_fronts` as a `HashMap`. The asserted order
-    /// stops holding. Adding the two frontends in the other order below does
-    /// NOT redden it, which is the point.
+    /// reverse (`rank.1 = group_ranks.len() - 1 - group_ranks[rank.1]` where it
+    /// applies `group_ranks`) — or declare `http_fronts` as a `HashMap`. The
+    /// asserted order stops holding. Adding the two frontends in the other
+    /// order below does NOT redden it, which is the point.
     #[test]
-    fn a_regex_hostname_is_always_replayed_before_the_exact_name_it_matches() {
+    fn the_only_regex_hostname_of_an_address_is_replayed_before_the_exact_name_it_matches() {
         let mut state: ConfigState = Default::default();
 
         // Added exact-first: the order that routed correctly in-process on
@@ -8719,9 +9369,12 @@ mod tests {
 
     /// Only the trie rules of one address and hostname are replayed in their
     /// order of arrival. Between two hostnames the trie rules keep the key
-    /// order, which is what keeps a regex hostname ahead of the names it
-    /// matches
-    /// (`a_regex_hostname_is_always_replayed_before_the_exact_name_it_matches`):
+    /// order, which keeps the only regex hostname of an address ahead of the
+    /// exact names it matches
+    /// (`the_only_regex_hostname_of_an_address_is_replayed_before_the_exact_name_it_matches`),
+    /// but between two hostnames with a regex label, which are reordered among
+    /// their own places in the order their regex segments entered the trie
+    /// (`overlapping_regex_hostnames_are_replayed_in_the_order_they_entered_the_trie`):
     /// `app-staging` comes before `app` because `-` sorts before `;`, whatever
     /// order they were added in. Hostnames are grouped ASCII-lowercased, since
     /// the worker's router matches them case-insensitively: `Example.test` and
@@ -9078,35 +9731,790 @@ mod tests {
         );
     }
 
-    /// Pins a gap this change leaves open, listed under "Still open" in
-    /// `doc/configure.md`: the trie tries two overlapping regex hostnames in
-    /// the order they were declared, but the replay lists trie hostnames by
-    /// key. A protected `/admin` on `/app[0-9]+/.example.com` added before an
-    /// open `REGEX /.*` on `/[a-z0-9]+/.example.com` is therefore replayed
-    /// after it, since `[` sorts before `a`, and a new worker sends
-    /// `app1.example.com/admin` to the open rule. A change that replays
-    /// overlapping regex hostnames in the order they were added turns this
-    /// assertion into its opposite: red on this tree, green with that change.
-    #[test]
-    fn overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order() {
-        let protected = ordered_front(
-            "/app[0-9]+/.example.com",
-            PathRule::prefix("/admin"),
-            RulePosition::Tree,
-        );
-        let open = ordered_front(
-            "/[a-z0-9]+/.example.com",
-            PathRule::regex("/.*"),
-            RulePosition::Tree,
-        );
+    /// A regex hostname whose segment `/app[0-9]+/` overlaps the one of
+    /// [`OPEN_REGEX_HOSTNAME`]: both match `app1.example.com`. Its key sorts
+    /// after the other's, since `[` (0x5B) sorts before `a` (0x61).
+    const PROTECTED_REGEX_HOSTNAME: &str = "/app[0-9]+/.example.com";
+    /// The regex hostname [`PROTECTED_REGEX_HOSTNAME`] overlaps.
+    const OPEN_REGEX_HOSTNAME: &str = "/[a-z0-9]+/.example.com";
+
+    /// A trie rule of `cluster_1` for the regex hostname tests, on the HTTP
+    /// listener `0.0.0.0:8080`, or on the HTTPS one `0.0.0.0:8443`.
+    fn regex_test_front(https: bool, hostname: &str, path: PathRule) -> RequestHttpFrontend {
+        let front = ordered_front(hostname, path, RulePosition::Tree);
+        if https {
+            RequestHttpFrontend {
+                address: SocketAddress::new_v4(0, 0, 0, 0, 8443),
+                ..front
+            }
+        } else {
+            front
+        }
+    }
+
+    /// The request adding `front`, to the HTTPS frontends when `https`.
+    fn add_front(https: bool, front: &RequestHttpFrontend) -> RequestType {
+        if https {
+            RequestType::AddHttpsFrontend(front.to_owned())
+        } else {
+            RequestType::AddHttpFrontend(front.to_owned())
+        }
+    }
+
+    /// The request removing `front`, from the HTTPS frontends when `https`.
+    fn remove_front(https: bool, front: &RequestHttpFrontend) -> RequestType {
+        if https {
+            RequestType::RemoveHttpsFrontend(front.to_owned())
+        } else {
+            RequestType::RemoveHttpFrontend(front.to_owned())
+        }
+    }
+
+    /// `front` as [`replayed_routes`] lists it.
+    fn replayed_route(https: bool, front: &RequestHttpFrontend) -> String {
+        if https {
+            format!("https {front}")
+        } else {
+            front.to_string()
+        }
+    }
+
+    /// A state holding `cluster_1`, which the regex hostname tests route to.
+    fn state_with_cluster() -> ConfigState {
         let mut state = ConfigState::new();
-        for front in [&protected, &open] {
-            dispatch_ok(&mut state, RequestType::AddHttpFrontend(front.to_owned()));
+        dispatch_ok(
+            &mut state,
+            RequestType::AddCluster(Cluster {
+                cluster_id: String::from("cluster_1"),
+                ..Default::default()
+            }),
+        );
+        state
+    }
+
+    /// The routing trie tries the regex segments of one node in the order they
+    /// entered it (`TrieNode::lookup_recursive`,
+    /// `lib/src/router/pattern_trie.rs`), so a protected `PREFIX /admin` on
+    /// `/app[0-9]+/.example.com` added before an open `REGEX /.*` on
+    /// `/[a-z0-9]+/.example.com` sends `app1.example.com/admin` to the
+    /// protected rule on a running worker. The replay used to list the trie
+    /// hostnames by key, the open one first, so a worker built from the state,
+    /// a state saved then loaded, and a listener added back sent it to the open
+    /// rule. The replay now creates the segments in the order the running
+    /// worker holds them: the main process's, after a `sozu upgrade` (JSON),
+    /// and a worker's own for one address, which a listener added back
+    /// replays, on both protocols.
+    ///
+    /// To SEE THIS RED: in `trie_group_ranks`, rank every segment as if it had
+    /// no number (`None` in place of `segments.get(key).copied()`). The groups
+    /// then follow the key order again, and the first `assert_eq!` fails.
+    #[test]
+    fn overlapping_regex_hostnames_are_replayed_in_the_order_they_entered_the_trie() {
+        let mut state = state_with_cluster();
+        let mut expected = Vec::new();
+        for https in [false, true] {
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            for front in [&protected, &open] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            expected.push(replayed_route(https, &protected));
+            expected.push(replayed_route(https, &open));
+        }
+        let mut key_order = expected.to_owned();
+        key_order[..2].sort();
+        key_order[2..].sort();
+        assert_ne!(
+            expected, key_order,
+            "each pair must be declared against its key order for this test to mean anything"
+        );
+        assert_eq!(
+            replayed_routes(&state),
+            expected,
+            "a worker built from the state creates the protected hostname's segment first"
+        );
+
+        // A listener added back is replayed from the worker's own state, for
+        // its address alone (`Server::notify_add_http_listener`,
+        // `lib/src/server.rs`).
+        let hostnames = |fronts: Vec<&HttpFrontend>| -> Vec<String> {
+            fronts
+                .into_iter()
+                .map(|front| front.hostname.to_owned())
+                .collect()
+        };
+        let in_trie_order = vec![
+            PROTECTED_REGEX_HOSTNAME.to_owned(),
+            OPEN_REGEX_HOSTNAME.to_owned(),
+        ];
+        assert_eq!(
+            hostnames(
+                state
+                    .http_fronts_in_replay_order(Some(SocketAddr::from(([0, 0, 0, 0], 8080))))
+                    .collect()
+            ),
+            in_trie_order
+        );
+        assert_eq!(
+            hostnames(
+                state
+                    .https_fronts_in_replay_order(Some(SocketAddr::from(([0, 0, 0, 0], 8443))))
+                    .collect()
+            ),
+            in_trie_order
+        );
+
+        // `sozu upgrade` hands the state over as JSON; a worker built from the
+        // replay and a state loaded from `sozu state save` number the segments
+        // by their own history, and replay the same order.
+        let json = serde_json::to_string(&state).expect("serialize the state");
+        let upgraded: ConfigState = serde_json::from_str(&json).expect("deserialize the state");
+        assert_eq!(replayed_routes(&upgraded), expected);
+        assert_eq!(upgraded, state);
+        let mut rebuilt = ConfigState::new();
+        for worker_request in state.produce_initial_state().requests {
+            rebuilt
+                .dispatch(&worker_request.content)
+                .expect("the replay applies to a fresh state");
+        }
+        assert_eq!(replayed_routes(&rebuilt), expected);
+        assert_eq!(configuration(&rebuilt), configuration(&state));
+    }
+
+    /// The trie prunes a regex segment with the last rule below it
+    /// (`TrieNode::remove_recursive`, `lib/src/router/pattern_trie.rs`), and a
+    /// rule added to that hostname again creates the segment at the end of its
+    /// node's list. The open hostname, added first, removed, then added again,
+    /// comes after the protected one on a running worker, and the replay
+    /// follows.
+    ///
+    /// To SEE THIS RED: in `forget_segments_of`, return before the loop that
+    /// forgets the numbers of the segments no rule crosses. The pruned segment
+    /// keeps its number: `check_invariants` then fails at the end of the removal's
+    /// dispatch in a debug build, and the re-added open hostname is replayed
+    /// first in a release build.
+    #[test]
+    fn a_regex_hostname_removed_then_added_again_is_replayed_last() {
+        for https in [false, true] {
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let mut state = state_with_cluster();
+            for request in [
+                add_front(https, &open),
+                add_front(https, &protected),
+                remove_front(https, &open),
+                add_front(https, &open),
+            ] {
+                dispatch_ok(&mut state, request);
+            }
+            assert_eq!(
+                replayed_routes(&state),
+                vec![
+                    replayed_route(https, &protected),
+                    replayed_route(https, &open)
+                ],
+                "the open hostname's segment was created again after the protected one's"
+            );
+        }
+    }
+
+    /// A hostname keeps its regex segment, and the segment its place in the
+    /// trie node, while one of its trie rules remains: removing the rule that
+    /// created it moves nothing on a running worker. The protected hostname's
+    /// first rule is removed after the open hostname was added, and the
+    /// protected hostname still comes first. Ranking a hostname by its oldest
+    /// remaining rule would put it after the open one.
+    ///
+    /// The same frontends added the other way round hash the same, since the
+    /// numbers are not configuration, but are not the same state: a worker
+    /// built from each answers `app1.example.com/admin` differently.
+    ///
+    /// To SEE THIS RED: in `record_segments_order`, give every segment of
+    /// `opened` the added rule's number, numbered or not (`insert` in place of
+    /// `entry(…).or_insert`). The protected hostname's `/admin` rule then
+    /// renumbers its segment after the open one's.
+    #[test]
+    fn a_regex_hostname_whose_first_rule_was_removed_keeps_its_place() {
+        for https in [false, true] {
+            let first = regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/x"));
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let mut state = state_with_cluster();
+            for request in [
+                add_front(https, &first),
+                add_front(https, &open),
+                add_front(https, &protected),
+                remove_front(https, &first),
+            ] {
+                dispatch_ok(&mut state, request);
+            }
+            assert_eq!(
+                replayed_routes(&state),
+                vec![
+                    replayed_route(https, &protected),
+                    replayed_route(https, &open)
+                ],
+                "the protected hostname's segment keeps the place its first rule gave it"
+            );
+
+            let mut reordered = state_with_cluster();
+            for front in [&open, &protected] {
+                dispatch_ok(&mut reordered, add_front(https, front));
+            }
+            assert_eq!(reordered.hash_state(), state.hash_state());
+            assert_ne!(
+                configuration(&reordered),
+                configuration(&state),
+                "the same frontends whose segments entered the trie in another order are another state"
+            );
+        }
+    }
+
+    /// One regex segment of the trie serves every hostname that crosses it:
+    /// `x./app[0-9]+/.EXAMPLE.com` creates `/app[0-9]+/` under `.example.com`
+    /// (the router folds the case of a literal label), and
+    /// `/app[0-9]+/.example.com`, added after the open hostname, reuses it
+    /// ahead of the open hostname's segment (`TrieNode::insert_recursive`,
+    /// `lib/src/router/pattern_trie.rs`). The segment keeps that place while
+    /// either hostname crosses it, whichever is removed and added again, and
+    /// loses it once neither does: added again, it comes last. A number per
+    /// hostname would put the protected hostname after the open one as soon as
+    /// it is added.
+    ///
+    /// To SEE THIS RED: in `regex_segments`, key every segment by the whole
+    /// hostname (`labels[..]` in place of `labels[start..]`), which numbers
+    /// hostnames rather than segments. The protected hostname is then numbered
+    /// when it is added, after the open one, and comes after it.
+    #[test]
+    fn a_regex_segment_shared_with_a_deeper_hostname_keeps_its_place() {
+        for https in [false, true] {
+            let deeper =
+                regex_test_front(https, "x./app[0-9]+/.EXAMPLE.com", PathRule::prefix("/"));
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let route = |front: &RequestHttpFrontend| replayed_route(https, front);
+            let mut state = state_with_cluster();
+            for front in [&deeper, &open, &protected] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            assert_eq!(
+                replayed_routes(&state),
+                vec![route(&protected), route(&deeper), route(&open)],
+                "the hostnames crossing the older segment come first, in key order"
+            );
+
+            dispatch_ok(&mut state, remove_front(https, &protected));
+            dispatch_ok(&mut state, add_front(https, &protected));
+            assert_eq!(
+                replayed_routes(&state),
+                vec![route(&protected), route(&deeper), route(&open)],
+                "the deeper hostname keeps the segment and its place, whatever the case of \
+                 its literal labels"
+            );
+
+            dispatch_ok(&mut state, remove_front(https, &deeper));
+            assert_eq!(
+                replayed_routes(&state),
+                vec![route(&protected), route(&open)],
+                "the protected hostname keeps the segment and its place"
+            );
+
+            dispatch_ok(&mut state, remove_front(https, &protected));
+            dispatch_ok(&mut state, add_front(https, &protected));
+            assert_eq!(
+                replayed_routes(&state),
+                vec![route(&open), route(&protected)],
+                "a segment no rule crossed any longer is created again last"
+            );
+        }
+    }
+
+    /// Removing a cluster removes its trie rules, and the trie prunes each regex
+    /// segment no remaining rule crosses. The protected hostname of a cluster
+    /// removed then added back comes after the open hostname of another cluster
+    /// on a running worker, and the replay follows, on both protocols.
+    ///
+    /// To SEE THIS RED: in `remove_cluster_fronts`, drop the call to
+    /// `forget_segments_of`. The protected hostname's segment keeps its
+    /// number: `check_invariants` then fails at the end of the removal's
+    /// dispatch in a debug build, and the protected hostname is replayed first
+    /// again in a release build.
+    #[test]
+    fn a_regex_hostname_of_a_cluster_removed_then_added_back_is_replayed_last() {
+        let second_cluster = || {
+            RequestType::AddCluster(Cluster {
+                cluster_id: String::from("cluster_2"),
+                ..Default::default()
+            })
+        };
+        let protected = |https| RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_2")),
+            ..regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"))
+        };
+        let open = |https| regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+        let mut state = state_with_cluster();
+        dispatch_ok(&mut state, second_cluster());
+        for https in [false, true] {
+            dispatch_ok(&mut state, add_front(https, &protected(https)));
+            dispatch_ok(&mut state, add_front(https, &open(https)));
+        }
+        let in_order = |first: &dyn Fn(bool) -> RequestHttpFrontend,
+                        second: &dyn Fn(bool) -> RequestHttpFrontend| {
+            [false, true]
+                .into_iter()
+                .flat_map(|https| {
+                    [
+                        replayed_route(https, &first(https)),
+                        replayed_route(https, &second(https)),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(replayed_routes(&state), in_order(&protected, &open));
+
+        dispatch_ok(
+            &mut state,
+            RequestType::RemoveCluster(String::from("cluster_2")),
+        );
+        dispatch_ok(&mut state, second_cluster());
+        for https in [false, true] {
+            dispatch_ok(&mut state, add_front(https, &protected(https)));
         }
         assert_eq!(
             replayed_routes(&state),
-            vec![open.to_string(), protected.to_string()],
-            "today the open rule, added last, is replayed first"
+            in_order(&open, &protected),
+            "the protected hostname's segment was created again after the open one's"
+        );
+    }
+
+    /// `state` as an older release, which numbers no regex segment, hands it
+    /// over: the same JSON without the two segment maps.
+    fn without_segment_numbers(state: &ConfigState) -> ConfigState {
+        let mut json = serde_json::to_value(state).expect("serialize the state");
+        let object = json
+            .as_object_mut()
+            .expect("the state serializes as a JSON object");
+        object.remove("http_regex_segments_order");
+        object.remove("https_regex_segments_order");
+        serde_json::from_value(json).expect("a state without segment numbers deserializes")
+    }
+
+    /// A state written by an older release, or by one that numbered the
+    /// frontends but not the regex segments, holds no segment number. It loads,
+    /// and its segments are replayed where that release replayed them, in key
+    /// order, ahead of every segment created since: the workers it builds get
+    /// that order. A rule added to an inherited hostname leaves its segment
+    /// where it is, and two overlapping regex hostnames added after the load
+    /// are replayed in the order they entered the trie.
+    ///
+    /// To SEE THIS RED: in `ConfigState::add_frontend_to`, skip the call to
+    /// `number_inherited_segments`. The rule added to the inherited open
+    /// hostname then numbers its segment alone: the debug assertion of
+    /// `record_segments_order` fails in a debug build, and that hostname moves
+    /// after the protected one in a release build.
+    #[test]
+    fn a_state_without_regex_segment_numbers_replays_them_in_key_order_ahead_of_new_ones() {
+        let mut state = state_with_cluster();
+        let mut inherited = Vec::new();
+        for https in [false, true] {
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            for front in [&protected, &open] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            inherited.push((https, protected, open));
+        }
+        let mut legacy = without_segment_numbers(&state);
+        assert_eq!(
+            replayed_routes(&legacy),
+            inherited
+                .iter()
+                .flat_map(|(https, protected, open)| [
+                    replayed_route(*https, open),
+                    replayed_route(*https, protected)
+                ])
+                .collect::<Vec<_>>(),
+            "the inherited segments are replayed in key order, as the older release did"
+        );
+
+        let mut expected = Vec::new();
+        for (https, protected, open) in &inherited {
+            let https = *https;
+            let open_late = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::prefix("/late"));
+            let new_protected =
+                regex_test_front(https, "/b[0-9]+/.example.com", PathRule::prefix("/admin"));
+            let new_open =
+                regex_test_front(https, "/[b-z0-9]+/.example.com", PathRule::regex("/.*"));
+            for front in [&open_late, &new_protected, &new_open] {
+                dispatch_ok(&mut legacy, add_front(https, front));
+            }
+            expected.extend(
+                [open, &open_late, protected, &new_protected, &new_open]
+                    .map(|front| replayed_route(https, front)),
+            );
+        }
+        let mut key_order = expected.to_owned();
+        key_order[..5].sort();
+        key_order[5..].sort();
+        assert_ne!(
+            expected, key_order,
+            "the new pair must be declared against its key order for this test to mean anything"
+        );
+        assert_eq!(
+            replayed_routes(&legacy),
+            expected,
+            "inherited segments keep their key order and their place ahead of the new ones"
+        );
+    }
+
+    /// An inherited regex segment keeps the place the older release's replay
+    /// gave it, after the first group crossing it in key order, when another
+    /// hostname joins it: the workers built from that replay reuse the segment
+    /// where it is. `/app[0-9]+/.example.com` and `x./[a-z0-9]+/.example.com`
+    /// are inherited in that order, so the trie tries `/app[0-9]+/` first;
+    /// `/[a-z0-9]+/.example.com`, added after the load, crosses the other
+    /// segment, and its key sorts ahead of both.
+    ///
+    /// To SEE THIS RED: in `ConfigState::add_frontend_to`, call
+    /// `number_inherited_segments` after the insert rather than before it. The
+    /// inherited segments are then numbered with the open hostname among them,
+    /// which comes first in key order and takes its segment ahead of the
+    /// protected one, as the unnumbered segments placed by the first group
+    /// crossing them used to.
+    #[test]
+    fn an_inherited_regex_segment_keeps_its_place_when_a_hostname_joins_it() {
+        for https in [false, true] {
+            let protected =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let deeper_open =
+                regex_test_front(https, "x./[a-z0-9]+/.example.com", PathRule::regex("/.*"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let route = |front: &RequestHttpFrontend| replayed_route(https, front);
+            let mut state = state_with_cluster();
+            for front in [&protected, &deeper_open] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            let mut legacy = without_segment_numbers(&state);
+            assert_eq!(
+                replayed_routes(&legacy),
+                vec![route(&protected), route(&deeper_open)],
+                "the protected hostname's segment is replayed first, where the older release created it"
+            );
+
+            dispatch_ok(&mut legacy, add_front(https, &open));
+            assert_eq!(
+                replayed_routes(&legacy),
+                vec![route(&protected), route(&open), route(&deeper_open)],
+                "the open hostname joins the inherited segment where it is"
+            );
+        }
+    }
+
+    /// An inherited regex segment keeps its place when the hostname that gave
+    /// it that place in the older release's replay leaves it while another one
+    /// still crosses it: the trie keeps the entry where it is.
+    /// `/[a-z0-9]+/.example.com` sorts ahead of `/app[0-9]+/.example.com`, so
+    /// the trie tries `/[a-z0-9]+/` first, and `x./[a-z0-9]+/.example.com`
+    /// keeps that segment once the first hostname is removed, alone or with
+    /// its cluster, although its key sorts after the protected one.
+    ///
+    /// To SEE THIS RED: in `ConfigState::remove_frontend_from`, or in
+    /// `remove_cluster_fronts` for the removal of the cluster, call
+    /// `number_inherited_segments` after the removal rather than before it, or
+    /// not at all. The inherited segments are then numbered, or placed, without
+    /// the removed hostname, and the protected one, first in key order among
+    /// those left, takes its segment ahead of the other. Not calling it at all
+    /// trips the debug assertion of `forget_segments_of` first in a debug build.
+    #[test]
+    fn an_inherited_regex_segment_keeps_its_place_when_its_first_hostname_leaves() {
+        for https in [false, true] {
+            for with_its_cluster in [false, true] {
+                let open = RequestHttpFrontend {
+                    cluster_id: Some(String::from("cluster_2")),
+                    ..regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"))
+                };
+                let deeper_open =
+                    regex_test_front(https, "x./[a-z0-9]+/.example.com", PathRule::regex("/.*"));
+                let protected =
+                    regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+                let route = |front: &RequestHttpFrontend| replayed_route(https, front);
+                let mut state = state_with_cluster();
+                dispatch_ok(
+                    &mut state,
+                    RequestType::AddCluster(Cluster {
+                        cluster_id: String::from("cluster_2"),
+                        ..Default::default()
+                    }),
+                );
+                for front in [&open, &deeper_open, &protected] {
+                    dispatch_ok(&mut state, add_front(https, front));
+                }
+                let mut legacy = without_segment_numbers(&state);
+                assert_eq!(
+                    replayed_routes(&legacy),
+                    vec![route(&open), route(&deeper_open), route(&protected)],
+                    "the open hostnames' segment is replayed first, where the older release created it"
+                );
+
+                dispatch_ok(
+                    &mut legacy,
+                    if with_its_cluster {
+                        RequestType::RemoveCluster(String::from("cluster_2"))
+                    } else {
+                        remove_front(https, &open)
+                    },
+                );
+                assert_eq!(
+                    replayed_routes(&legacy),
+                    vec![route(&deeper_open), route(&protected)],
+                    "the inherited segment stays ahead while a hostname crosses it"
+                );
+            }
+        }
+    }
+
+    /// The regex segment rule counts a removal reads to forget a segment's
+    /// number are the recount the scan they replace made, and the numbered
+    /// segments are the segments the trie rules cross, after every step of
+    /// random sequences of frontend adds and removals, cluster removals, JSON
+    /// round trips (which drop the counts, as a `sozu upgrade` does), states
+    /// handed over without their segment numbers (as an older release hands
+    /// them over), and clones, on both protocols. The hostnames share regex
+    /// segments with one another, and two differ from others only in the ASCII
+    /// case of a regex label.
+    ///
+    /// To SEE THIS RED: in `forget_segments_of`, drop a count at one rule left
+    /// (`*count > 2` in place of `*count > 1`), or in
+    /// `ConfigState::add_frontend_to` skip the increment of the counts. The
+    /// counts then drift from the recount, and the numbers from the crossed
+    /// segments: `check_invariants` fails at the end of a dispatch in a debug
+    /// build, and the assertions here in a release build.
+    #[test]
+    fn the_regex_segment_rule_counts_match_a_recount_over_random_changes() {
+        const HOSTNAMES: [&str; 9] = [
+            "/a+/.example.com",
+            "x./a+/.example.com",
+            "/b+/.x./a+/.example.com",
+            "/A+/.example.com",
+            "x./A+/.example.com",
+            "/b+/.example.com",
+            "y./b+/.example.com",
+            "www.example.com",
+            "/[0-9]+/.cdn.example.com",
+        ];
+        const PATHS: [&str; 2] = ["/", "/api"];
+        const CLUSTERS: [&str; 2] = ["cluster_1", "cluster_2"];
+
+        let check = |state: &ConfigState, step: &str| {
+            for (rules, segments, fronts, protocol) in [
+                (
+                    &state.http_regex_segment_rules,
+                    &state.http_regex_segments_order,
+                    &state.http_fronts,
+                    "HTTP",
+                ),
+                (
+                    &state.https_regex_segment_rules,
+                    &state.https_regex_segments_order,
+                    &state.https_fronts,
+                    "HTTPS",
+                ),
+            ] {
+                if let Some(rules) = rules {
+                    assert_eq!(
+                        *rules,
+                        count_segment_rules(fronts.values()),
+                        "{protocol} counts after {step}"
+                    );
+                }
+                if !segments.is_empty() {
+                    assert_eq!(
+                        segments.keys().cloned().collect::<HashSet<_>>(),
+                        crossed_segments(fronts.values()),
+                        "{protocol} numbered segments after {step}"
+                    );
+                }
+            }
+        };
+
+        let (mut counted, mut regex_removals) = (0_usize, 0_usize);
+        for run in 0..16_u64 {
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ run.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let mut draw = move |bound: usize| -> usize {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % bound as u64) as usize
+            };
+            let mut state = state_with_cluster();
+            dispatch_ok(
+                &mut state,
+                RequestType::AddCluster(Cluster {
+                    cluster_id: String::from("cluster_2"),
+                    ..Default::default()
+                }),
+            );
+            for _ in 0..200 {
+                let https = draw(2) == 1;
+                let front = RequestHttpFrontend {
+                    cluster_id: Some(CLUSTERS[draw(CLUSTERS.len())].to_owned()),
+                    ..regex_test_front(
+                        https,
+                        HOSTNAMES[draw(HOSTNAMES.len())],
+                        PathRule::prefix(PATHS[draw(PATHS.len())]),
+                    )
+                };
+                let step = match draw(20) {
+                    0..=9 => {
+                        let _ = state.dispatch(&add_front(https, &front).into());
+                        "an add"
+                    }
+                    10..=15 => {
+                        let removed = state.dispatch(&remove_front(https, &front).into());
+                        if removed.is_ok() && front.hostname.contains('/') {
+                            regex_removals += 1;
+                        }
+                        "a removal"
+                    }
+                    16 => {
+                        let cluster_id = CLUSTERS[draw(CLUSTERS.len())].to_owned();
+                        dispatch_ok(
+                            &mut state,
+                            RequestType::RemoveCluster(cluster_id.to_owned()),
+                        );
+                        dispatch_ok(
+                            &mut state,
+                            RequestType::AddCluster(Cluster {
+                                cluster_id,
+                                ..Default::default()
+                            }),
+                        );
+                        "a cluster removal"
+                    }
+                    17 => {
+                        let json = serde_json::to_string(&state).expect("serialize the state");
+                        state = serde_json::from_str(&json).expect("deserialize the state");
+                        "a JSON round trip"
+                    }
+                    18 => {
+                        state = without_segment_numbers(&state);
+                        "a hand-over without segment numbers"
+                    }
+                    _ => {
+                        state = state.to_owned();
+                        "a clone"
+                    }
+                };
+                counted += usize::from(state.http_regex_segment_rules.is_some())
+                    + usize::from(state.https_regex_segment_rules.is_some());
+                check(&state, step);
+            }
+        }
+        assert!(
+            counted > 0 && regex_removals > 0,
+            "the sequences must remove regex rules and build the counts for this test to mean anything"
+        );
+    }
+
+    /// The trie tells two regex segments apart by their source, ASCII case
+    /// included (`anchored_segment`, `lib/src/router/pattern_trie.rs`), so
+    /// `/App[0-9]+/` and `/app[0-9]+/` are two segments of one trie node, and
+    /// their hostnames two trie groups. Added around an open hostname, on a
+    /// running worker the node tries `/App[0-9]+/`, then `/[a-z0-9]+/`, then
+    /// `/app[0-9]+/`, and the replay follows, on both protocols.
+    ///
+    /// To SEE THIS RED: in `trie_labels`, ASCII-lowercase the regex labels as
+    /// the literal ones (`label.to_ascii_lowercase()` in place of
+    /// `label.to_owned()`). The two spellings then share one segment and one
+    /// group, numbered by the first, and `/app[0-9]+/.example.com` is replayed
+    /// ahead of the open hostname.
+    #[test]
+    fn two_regex_labels_differing_only_in_ascii_case_are_two_segments() {
+        for https in [false, true] {
+            let upper =
+                regex_test_front(https, "/App[0-9]+/.example.com", PathRule::prefix("/admin"));
+            let open = regex_test_front(https, OPEN_REGEX_HOSTNAME, PathRule::regex("/.*"));
+            let lower =
+                regex_test_front(https, PROTECTED_REGEX_HOSTNAME, PathRule::prefix("/admin"));
+            let mut state = state_with_cluster();
+            for front in [&upper, &open, &lower] {
+                dispatch_ok(&mut state, add_front(https, front));
+            }
+            let (fronts, segments) = if https {
+                (&state.https_fronts, &state.https_regex_segments_order)
+            } else {
+                (&state.http_fronts, &state.http_regex_segments_order)
+            };
+            assert_eq!(segments.len(), 3, "each spelling is a segment of its own");
+            assert_eq!(
+                fronts
+                    .values()
+                    .map(front_order_group)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                3,
+                "each spelling is a trie group of its own"
+            );
+            assert_eq!(
+                replayed_routes(&state),
+                [&upper, &open, &lower].map(|front| replayed_route(https, front)),
+                "the segments are created in the order they entered the trie"
+            );
+        }
+    }
+
+    /// A regex segment's key holds its hostname from the segment's regex label
+    /// to the end, so the keys of one hostname hold a number of bytes
+    /// quadratic in its number of regex labels, held by the main process and
+    /// by every worker, twice once a removal has counted them
+    /// (`ConfigState::http_regex_segment_rules`), and serialized once. The
+    /// main process refuses a hostname longer than `MAX_HOSTNAME_LENGTH`,
+    /// 4,096 bytes (`validate_frontend_request`, `bin/src/command/requests.rs`),
+    /// and the shortest regex label the state splits is `//`, an empty regex
+    /// ([`trie_labels`]), so a hostname at that bound holds 1,365 of them before
+    /// a last label `a`.
+    /// These are the figures `doc/configure.md` and the `CHANGELOG.md` quote:
+    /// the key bytes, without the maps' own per-entry overhead, and the bytes of
+    /// the JSON a `sozu upgrade` hands over for the map.
+    #[test]
+    fn the_regex_segments_of_the_longest_hostname_hold_a_quadratic_number_of_bytes() {
+        let hostname = format!("{}a", "//.".repeat(1365));
+        assert_eq!(
+            hostname.len(),
+            4096,
+            "the longest hostname the main process accepts"
+        );
+        let front = regex_test_front(false, &hostname, PathRule::prefix("/"));
+        let second = regex_test_front(false, &hostname, PathRule::prefix("/api"));
+        let mut state = state_with_cluster();
+        for added in [&front, &second] {
+            dispatch_ok(&mut state, add_front(false, added));
+        }
+        dispatch_ok(&mut state, remove_front(false, &second));
+
+        let segments = &state.http_regex_segments_order;
+        let held: usize = segments.keys().map(String::len).sum();
+        let serialized = serde_json::to_string(segments)
+            .expect("serialize the segment numbers")
+            .len();
+        let counted: usize = state
+            .http_regex_segment_rules
+            .as_ref()
+            .expect("the removal of a rule with a regex label counts the rules")
+            .keys()
+            .map(String::len)
+            .sum();
+        assert_eq!(segments.len(), 1365, "one segment per regex label");
+        assert_eq!(held, 2_815_995, "bytes held by the segment keys");
+        assert_eq!(counted, held, "the counts repeat the keys");
+        assert_eq!(
+            serialized, 2_822_821,
+            "bytes of the serialized segment numbers"
         );
     }
 

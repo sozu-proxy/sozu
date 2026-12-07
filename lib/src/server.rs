@@ -4022,8 +4022,8 @@ impl Server {
 
         let address: SocketAddr = listener.address.into();
         // In the order the router got them, not in route-key order: which
-        // `PRE` or `POST` rule of the address, and which path rule of a
-        // hostname, answers depends on it.
+        // `PRE` or `POST` rule of the address, which of two overlapping regex
+        // hostnames, and which path rule of a hostname, answers depends on it.
         let retained_frontends = self
             .config_state
             .http_fronts_in_replay_order(Some(address))
