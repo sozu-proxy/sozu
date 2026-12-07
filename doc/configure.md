@@ -4205,7 +4205,8 @@ refuses that request first, with its own 400, counter and log line. `..;`,
 segment that stays inside the frontend (`/files/x/..`) or leaves it and comes
 back (`/files/../files/x`, rewritten to `/tenant-a/../files/x`), are refused
 here, and so is any dot segment on a host whose only frontend is a catch-all
-`path = "/"`. `rewrite_host` and `rewrite_port` are not checked this way.
+`path = "/"`. `rewrite_port` is not checked this way, and `rewrite_host` has a
+check of its own, described below.
 
 A template that begins with a capture is the strip-prefix shape. On a prefix
 rule `$PATH[1]` is the rest of the request target after the prefix, query
@@ -4241,6 +4242,69 @@ The second frontend is a `REGEX_PATH` rather than an `EQUALS` one because an
 `EQUALS` rule compares the whole request target, query included, and would
 miss `/api?x=1`; the anchored `REGEX_PATH` matches `/api` alone, and its query
 is appended to the rewritten `/`.
+
+The host `rewrite_host` produces is the authority sent to the backend — the
+`Host` of an HTTP/1.1 backend, the `:authority` of an HTTP/2 one — and the
+authority of the `Location` of a `permanent` / `found` / `permanent_redirect`
+frontend, and `$PATH[n]` captures are copied into it as the client wrote them.
+It must be `host[:port]`: `host` is a non-empty sequence of labels of ASCII
+letters, digits, `-` and `_` separated by single dots, with an optional single
+trailing dot, at most 253 bytes long without that dot, or a bracketed IPv6
+literal (`[::1]`, no zone identifier); `port`, when present, is `:` followed by
+1 to 5 digits whose value is 1 to 65535. Sōzu answers **400** to a request
+whose rewritten host is anything else, at the same point as the rewritten-path
+check, so neither the backend nor a `Location` ever sees it and a
+`required_auth` frontend answers 400 rather than 401. Nothing is decoded:
+userinfo (`@`), a path (`/`, `\`), a query (`?`), a fragment (`#`), a
+percent-encoding, a space, a quote and any byte above 0x7E are refused wherever
+a capture put them, and so are an empty result, an empty label (`a..b`, `.a`)
+and a port of 0, above 65535 or followed by more (`a:1:2`). Each refusal is
+counted in `http.rewritten_host_refused` (and `http.400.errors`) and logged at
+`warn` with its reason (`not_a_hostname`, `too_long` or `invalid_port`) and the
+rewritten host's length, never its bytes. Without the check,
+`rewrite_host = "$PATH[1].internal"` on `path = "/t/(.*)"` answered
+`GET /t/a@evil.example/x` with
+`Location: http://a@evil.example/x.internal/t/a@evil.example/x`, a redirect to
+`evil.example`; a forwarding frontend of the same shape sent the backend
+`Host: a@evil.example/x.internal` for `GET /t/a@evil.example/x`, and one on
+`path = "/p/"` (`PREFIX`) sent `Host: evil.example?.internal` for
+`GET /p/evil.example?`.
+
+The check fixes the shape of the authority, not which host a capture names.
+Capture a host label with an anchored group such as
+`path = "/t/([a-z0-9-]+)/.*"`, never with `(.*)` or the tail of a `PREFIX` rule,
+which cannot be constrained: `$PATH[1].internal` on `/t/(.*)` still sends
+`/t/evil.example` to `evil.example.internal`, and a template such as `$PATH[1]`
+or `tenant-$PATH[1]` still lets the client name any host that passes. A
+`$HOST[n]` capture comes from the request's own host, which routing already
+restricts to letters, digits, `-` and `.` (and `_` under the
+`tolerant-http1-parser` feature), but its result is held to the same shape: an
+empty capture, an empty label or a name over 253 bytes is a 400 too. A frontend
+declared in the absolute form `x.example.com.` with
+`rewrite_host = "$HOST[0].internal"` makes `x.example.com..internal` of
+`Host: x.example.com.`, an empty label, and answers it 400.
+
+A `rewrite_host` with no `$` placeholder is the host of every request. One that
+is not `host[:port]` is still accepted when the frontend is added, from the
+configuration file, `sozu frontend http add --rewrite-host`, the command socket
+or a saved state, and every request to that frontend is answered 400 as above.
+Adding it logs one `warn` in each process that builds the frontend (the main
+process, then every worker): `Frontend[rewrite_host_bytes=<length>]: this
+literal rewrite_host is not host[:port]; every request to this frontend will be
+answered 400`. It is not refused there on purpose: the configuration file and a
+saved state skip a frontend they refuse, and its requests would then fall to
+whatever broader frontend matches them. A `silent_close` frontend closes before
+the check and logs no such warning. An `unauthorized` frontend, and a
+forwarding one with no `cluster_id`, drop `rewrite_host` when they load and log
+none either.
+
+`rewrite_port` is read by the redirect alone. Its `Location` takes the
+rewritten host, removes any `:port` it ends with, and appends `rewrite_port`
+(or the cluster's `https_redirect_port`) when one is set, port 80 on `http` and
+443 on `https` left implicit: `rewrite_host = "$PATH[1]"` producing `a:1` with
+`rewrite_port = 2` redirects to `a:2`, never `a:1:2`, and without either port
+to `a`. A forwarded request ignores `rewrite_port` and sends the rewritten
+host, its port included, as it is.
 
 Custom headers attach to the same frontend:
 
@@ -5119,6 +5183,7 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
 | `http.400.errors`                      | counter | proxy | 400 Bad Request (cannot parse hostname)                                                                                  |
 | `http.rewritten_path_refused`          | counter | proxy | Request answered 400 because the path its frontend's `rewrite_path` produced does not start with `/` once an empty path or a query alone is given its `/`, carries a segment named `.` or `..` (`%2e`-encoded included, the name ending at `;`, `%3b` or `#`) before its first `?`, or holds a CR, LF, NUL or SP byte; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
+| `http.rewritten_host_refused`          | counter | proxy | Request answered 400 because the host its frontend's `rewrite_host` produced is not `host[:port]`: a name of ASCII letter, digit, `-` and `_` labels (at most 253 bytes) or a bracketed IPv6 literal, then an optional port 1..=65535; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.401.errors`                      | counter | proxy | 401 Unauthorized                                                                                                         |
 | `http.404.errors`                      | counter | proxy | 404 Not Found (no matching cluster)                                                                                      |
 | `http.408.errors`                      | counter | proxy | 408 Request Timeout                                                                                                      |

@@ -123,7 +123,10 @@ use crate::{
         editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
         parser::compare_no_case,
     },
-    router::{HeaderEdit, RequestHeaders, RouteResult, RouterError, is_routable},
+    router::{
+        HeaderEdit, RequestHeaders, RewrittenHostRefusal, RouteResult, RouterError,
+        check_rewritten_host, is_routable,
+    },
     socket::SessionTcpStream,
 };
 
@@ -356,6 +359,17 @@ fn log_rewritten_path_refused(context: &HttpContext, path: &str, refusal: Rewrit
         log_module_context!(context),
         refusal.as_str(),
         path.len(),
+    );
+}
+
+/// Log a refused rewritten host by its length and the refusal's closed word;
+/// the bytes themselves are request-controlled and stay out of the log.
+fn log_rewritten_host_refused(context: &HttpContext, host: &str, refusal: RewrittenHostRefusal) {
+    warn!(
+        "{} rejecting request: the frontend's rewrite_host produced a host that is not forwarded (reason={}, rewritten_host_bytes={})",
+        log_module_context!(context),
+        refusal.as_str(),
+        host.len(),
     );
 }
 
@@ -1524,6 +1538,26 @@ impl Router {
             incr!(names::http::REWRITTEN_PATH_REFUSED);
             log_rewritten_path_refused(context, path, refusal);
             return Err(RetrieveClusterError::RewrittenPathRefused(refusal.as_str()));
+        }
+
+        // ── Rewritten host shape ──────────────────────────────────────────
+        // `rewritten_host` is `Some` only for a frontend that sets
+        // `rewrite_host`, and its `$PATH[n]` captures carry request bytes raw.
+        // Its two readers are the same as the path's: the authority of an
+        // explicit 3xx `Location` and the authority sent to the backend.
+        // Anything but `host[:port]` moves the authority: `$PATH[1].internal`
+        // with `$PATH[1]` = `a@evil.example/x` redirects to `evil.example`, and
+        // `evil.example?` sends `Host: evil.example?.internal`. Same placement
+        // as the path check, for the same reasons. `rewritten_port` is read
+        // by the redirect alone, whose `build_redirect_location` drops a
+        // digits-only `:port` of this host before it appends its own, so a
+        // `host:1` here and a `rewrite_port` never make `host:1:2`.
+        if let Some(host) = rewritten_host.as_deref()
+            && let Err(refusal) = check_rewritten_host(host)
+        {
+            incr!(names::http::REWRITTEN_HOST_REFUSED);
+            log_rewritten_host_refused(context, host, refusal);
+            return Err(RetrieveClusterError::RewrittenHostRefused(refusal.as_str()));
         }
 
         // Look up cluster-side policy knobs once. The values we need are:
@@ -3974,6 +4008,528 @@ mod tests {
         }
     }
 
+    /// `Router::route_from_request` refuses a rewritten host that is not
+    /// `host[:port]` before either of its readers and before the
+    /// `required_auth` check: no `Location` is staged for a
+    /// `redirect = permanent` frontend, a forwarding frontend never reaches the
+    /// request rewrite, and a `required_auth` frontend answers 400 where a
+    /// good host gets its 401. The hosts a template legitimately produces still
+    /// route, with the exact authority asserted: a one-label `$PATH[1]` capture
+    /// on the unanchored rule, an anchored capture, a `$HOST[1]` capture, a
+    /// frontend without `rewrite_host`. `rewrite_port` is read by the redirect
+    /// alone, which replaces the `:port` of the rewritten host with it, so
+    /// `a:1` with `rewrite_port = 2` redirects to `a:2` and is forwarded as
+    /// `a:1`; `a:1:2` is refused. `$HOST[0].internal` on a frontend declared
+    /// as `dot.example.com.` makes `dot.example.com..internal`, an empty
+    /// label, and is refused. A literal `rewrite_host = "a b"` on `/l/`
+    /// registers and is refused, not served by the `/` frontend beside it.
+    ///
+    /// To SEE THIS RED: delete the rewritten-host check that follows the
+    /// rewritten-path check in `Router::route_from_request`. The redirect
+    /// bypasses then stage `http://a@evil.example/x.internal/t/…` and the
+    /// like, the forwarding ones answer `Ok`, and the `required_auth` one
+    /// answers `UnauthorizedRoute`. Refusing the literal in `Frontend::new`
+    /// (`lib/src/router/mod.rs`) instead fails its registration here.
+    #[test]
+    fn a_rewritten_host_that_is_not_a_host_is_refused_before_redirect_or_forward() {
+        /// What `Router::route_from_request` must make of one request.
+        #[derive(Debug, Clone, Copy)]
+        enum Host {
+            /// `RewrittenHostRefused`: no `Location`, no redirect status.
+            Refused,
+            /// Forwarded with this request-line authority.
+            Forwarded(&'static str),
+            /// A 3xx to this `Location`.
+            Redirected(&'static str),
+            /// The `required_auth` 401.
+            Unauthorized,
+        }
+        use Host::{Forwarded, Redirected, Refused, Unauthorized};
+
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        for (hostname, path, rewrite_host, rewrite_port, redirect, position, required_auth) in [
+            (
+                "t.example.com",
+                PathRule::regex("/t/(.*)".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Permanent,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "f.example.com",
+                PathRule::regex("/f/(.*)".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "p.example.com",
+                PathRule::prefix("/p/".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "rp.example.com",
+                PathRule::prefix("/rp/".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Permanent,
+                RulePosition::Tree,
+                false,
+            ),
+            // The anchored capture the documentation advises.
+            (
+                "a.example.com",
+                PathRule::regex("/t/([a-z0-9-]+)/.*".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Permanent,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "a.example.com",
+                PathRule::regex("/f/([a-z0-9-]+)/.*".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            // A host capture.
+            (
+                "/([a-z0-9-]+)/.h.example.com",
+                PathRule::prefix("/".to_owned()),
+                Some("$HOST[1].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Pre,
+                false,
+            ),
+            // A whole capture as the host, with and without `rewrite_port`.
+            (
+                "port.example.com",
+                PathRule::regex("/r/(.*)".to_owned()),
+                Some("$PATH[1]"),
+                Some(2),
+                RedirectPolicy::Permanent,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "port.example.com",
+                PathRule::regex("/f/(.*)".to_owned()),
+                Some("$PATH[1]"),
+                Some(2),
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "auth.example.com",
+                PathRule::regex("/f/(.*)".to_owned()),
+                Some("$PATH[1].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                true,
+            ),
+            (
+                "plain.example.com",
+                PathRule::prefix("/".to_owned()),
+                None,
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            // `$HOST[0]` of a frontend declared in the absolute form keeps its
+            // trailing dot, beside the same template on the relative form.
+            (
+                "dot.example.com.",
+                PathRule::prefix("/".to_owned()),
+                Some("$HOST[0].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "dot.example.com",
+                PathRule::prefix("/".to_owned()),
+                Some("$HOST[0].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            // A literal that is not a host, beside a broader frontend.
+            (
+                "l.example.com",
+                PathRule::prefix("/l/".to_owned()),
+                Some("a b"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            (
+                "l.example.com",
+                PathRule::prefix("/".to_owned()),
+                None,
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+        ] {
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    cluster_id: Some("cluster-a92".to_owned()),
+                    address,
+                    hostname: hostname.to_owned(),
+                    path,
+                    position: position.into(),
+                    rewrite_host: rewrite_host.map(ToOwned::to_owned),
+                    rewrite_port,
+                    redirect: Some(redirect as i32),
+                    required_auth: Some(required_auth),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|error| panic!("{hostname} must register: {error}"));
+        }
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+
+        for (authority, path, expected) in [
+            ("t.example.com", "/t/a@evil.example/x", Refused),
+            ("t.example.com", "/t/evil.example/", Refused),
+            ("t.example.com", "/t/evil.example?", Refused),
+            ("t.example.com", "/t/evil.example#", Refused),
+            ("t.example.com", "/t/tenant1/x", Refused),
+            ("t.example.com", "/t/", Refused),
+            (
+                "t.example.com",
+                "/t/tenant1",
+                Redirected("http://tenant1.internal/t/tenant1"),
+            ),
+            ("f.example.com", "/f/a@evil.example/x", Refused),
+            ("f.example.com", "/f/evil.example?", Refused),
+            ("f.example.com", "/f/a%2Fb", Refused),
+            ("f.example.com", "/f/a..b", Refused),
+            ("f.example.com", "/f/evil.example:443", Refused),
+            ("f.example.com", "/f/tenant1", Forwarded("tenant1.internal")),
+            ("p.example.com", "/p/evil.example?", Refused),
+            ("p.example.com", "/p/a@evil.example/x", Refused),
+            ("p.example.com", "/p/tenant1", Forwarded("tenant1.internal")),
+            ("rp.example.com", "/rp/evil.example?", Refused),
+            (
+                "rp.example.com",
+                "/rp/tenant1",
+                Redirected("http://tenant1.internal/rp/tenant1"),
+            ),
+            (
+                "a.example.com",
+                "/t/tenant1/x",
+                Redirected("http://tenant1.internal/t/tenant1/x"),
+            ),
+            (
+                "a.example.com",
+                "/f/tenant1/x",
+                Forwarded("tenant1.internal"),
+            ),
+            ("tenant1.h.example.com", "/x", Forwarded("tenant1.internal")),
+            ("port.example.com", "/r/a:1", Redirected("http://a:2/r/a:1")),
+            ("port.example.com", "/r/a:1:2", Refused),
+            ("port.example.com", "/r/a:0", Refused),
+            ("port.example.com", "/f/a:1", Forwarded("a:1")),
+            ("port.example.com", "/f/[::1]:8080", Forwarded("[::1]:8080")),
+            ("port.example.com", "/f/a:1:2", Refused),
+            ("auth.example.com", "/f/evil.example?", Refused),
+            ("auth.example.com", "/f/tenant1", Unauthorized),
+            ("plain.example.com", "/x", Forwarded("client.example")),
+            ("dot.example.com.", "/x", Refused),
+            (
+                "dot.example.com",
+                "/x",
+                Forwarded("dot.example.com.internal"),
+            ),
+            ("l.example.com", "/l/x", Refused),
+            ("l.example.com", "/x", Forwarded("client.example")),
+        ] {
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            context.authority = Some(authority.to_owned());
+            context.path = Some(path.to_owned());
+            context.method = Some(Method::Get);
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let split = &mut stream;
+            // The authority a parsed request carries; a host rewrite replaces
+            // it, and a frontend without one leaves it as it is.
+            split.front.detached.status_line = kawa::StatusLine::Request {
+                version: kawa::Version::V11,
+                method: kawa::Store::Static(b"GET"),
+                authority: kawa::Store::Static(b"client.example"),
+                path: kawa::Store::Empty,
+                uri: kawa::Store::Empty,
+            };
+            let proxy_ref = proxy.borrow();
+            let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+            let result =
+                router.route_from_request(&mut split.context, &mut split.front, &listener, &view);
+
+            match expected {
+                Refused => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(crate::RetrieveClusterError::RewrittenHostRefused(_))
+                        ),
+                        "{authority}{path}: must be refused, got {result:?}",
+                    );
+                    assert_eq!(
+                        split.context.redirect_location, None,
+                        "{authority}{path}: a refused rewrite must not stage a Location",
+                    );
+                    assert_eq!(
+                        split.context.redirect_status, None,
+                        "{authority}{path}: a refused rewrite must not stage a redirect",
+                    );
+                }
+                Forwarded(sent) => {
+                    assert!(
+                        matches!(result.as_deref(), Ok("cluster-a92")),
+                        "{authority}{path}: must forward, got {result:?}",
+                    );
+                    let kawa::StatusLine::Request {
+                        authority: forwarded,
+                        ..
+                    } = &split.front.detached.status_line
+                    else {
+                        panic!("{authority}{path}: the status line must stay a request");
+                    };
+                    assert_eq!(
+                        forwarded.data(split.front.storage.buffer()),
+                        sent.as_bytes(),
+                        "{authority}{path}: the backend authority must be {sent:?}",
+                    );
+                }
+                Redirected(location) => {
+                    assert!(
+                        matches!(result, Err(crate::RetrieveClusterError::HttpsRedirect)),
+                        "{authority}{path}: must redirect, got {result:?}",
+                    );
+                    assert_eq!(
+                        split.context.redirect_location.as_deref(),
+                        Some(location),
+                        "{authority}{path}: the Location follows the rewrite",
+                    );
+                }
+                Unauthorized => assert!(
+                    matches!(result, Err(crate::RetrieveClusterError::UnauthorizedRoute)),
+                    "{authority}{path}: must answer the required_auth 401, got {result:?}",
+                ),
+            }
+        }
+    }
+
+    /// The three refusals of a request path run in one order: the divergence
+    /// check inside the lookup, then the rewritten-path check, then the
+    /// rewritten-host check. One frontend rewrites both, from the same
+    /// capture, so each refused spelling below also fails every check that
+    /// runs after the one that refuses it: `/files/../tenant-b/secret` would
+    /// make `/tenant-a/../tenant-b/secret` and `../tenant-b/secret.internal`,
+    /// and `/files/..;/tenant-b/secret` would make `..;/tenant-b/secret.internal`.
+    /// Whichever check runs first refuses, bumps its own counter and logs its
+    /// own line, and the others see nothing; `/files/a@b` passes both earlier
+    /// checks and only its host `a@b.internal` is refused, and `/files/tenant1`
+    /// passes all three.
+    ///
+    /// To SEE THIS RED: make `Router::refuse_divergent_path`
+    /// (`lib/src/router/canonical_path.rs`) return `Ok(())` at once, and the
+    /// raw `..` is counted by the rewritten-path check; or move the
+    /// rewritten-host check above the rewritten-path check in
+    /// `Router::route_from_request`, and `..;` is counted by the host check.
+    #[test]
+    fn divergence_then_rewritten_path_then_rewritten_host_each_with_its_own_counter() {
+        use std::sync::mpsc;
+
+        use sozu_command::proto::command::filtered_metrics::Inner;
+
+        use crate::metrics::names;
+
+        /// The calling thread's value of the counter `name`, 0 when absent.
+        fn local_count(name: &str) -> i64 {
+            crate::metrics::METRICS.with(|metrics| {
+                match metrics
+                    .borrow_mut()
+                    .dump_local_proxy_metrics()
+                    .get(name)
+                    .and_then(|metric| metric.inner.as_ref())
+                {
+                    Some(Inner::Count(count)) => *count,
+                    _ => 0,
+                }
+            })
+        }
+
+        const DIVERGED: &str = "/files/../tenant-b/secret";
+        const PATH_REFUSED: &str = "/files/..;/tenant-b/secret";
+        const HOST_REFUSED: &str = "/files/a@b";
+        const FORWARDED: &str = "/files/tenant1";
+        const COUNTERS: [&str; 3] = [
+            names::http::PATH_DIVERGENCE,
+            names::http::REWRITTEN_PATH_REFUSED,
+            names::http::REWRITTEN_HOST_REFUSED,
+        ];
+
+        let (sender, receiver) = mpsc::channel();
+        let output = crate::capture_test_logs(move || {
+            let port = crate::testing::provide_port();
+            let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+            let config = ListenerBuilder::new_http(address)
+                .to_http(None)
+                .expect("test http listener config must build");
+            let parts = crate::testing::prebuild_server(10, 16_384, false)
+                .expect("test server parts must build");
+            let pool = parts.pool.clone();
+            let mut proxy =
+                HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+            let token = mio::Token(0);
+            proxy
+                .add_listener(config, token)
+                .expect("test listener must register");
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    cluster_id: Some("cluster-a92".to_owned()),
+                    address,
+                    hostname: "files.example.com".to_owned(),
+                    path: PathRule::prefix("/files/".to_owned()),
+                    position: RulePosition::Tree.into(),
+                    rewrite_host: Some("$PATH[1].internal".to_owned()),
+                    rewrite_path: Some("/tenant-a/$PATH[1]".to_owned()),
+                    ..Default::default()
+                })
+                .expect("the rewriting frontend must register");
+            let listener = proxy
+                .get_listener(&token)
+                .expect("the registered listener must be reachable");
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+
+            for path in [DIVERGED, PATH_REFUSED, HOST_REFUSED, FORWARDED] {
+                let before = COUNTERS.map(local_count);
+                let mut context = HttpContext::new(
+                    rusty_ulid::Ulid::generate(),
+                    rusty_ulid::Ulid::generate(),
+                    crate::Protocol::HTTP,
+                    "127.0.0.1:80"
+                        .parse()
+                        .expect("test public address must parse"),
+                    None,
+                    "SOZUBALANCEID".to_owned(),
+                    "Sozu-Id".to_owned(),
+                    false,
+                    false,
+                );
+                context.authority = Some("files.example.com".to_owned());
+                context.path = Some(path.to_owned());
+                context.method = Some(Method::Get);
+                let mut stream = Stream::new(
+                    &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                    context,
+                    crate::protocol::mux::test_support::test_answers(),
+                    65_535,
+                )
+                .expect("test stream must check out its buffers");
+                let split = &mut stream;
+                let proxy_ref = proxy.borrow();
+                let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+                let result = router.route_from_request(
+                    &mut split.context,
+                    &mut split.front,
+                    &listener,
+                    &view,
+                );
+                let answered_by = match result.as_deref() {
+                    Err(crate::RetrieveClusterError::RetrieveFrontend(
+                        crate::FrontendFromRequestError::PathDivergence(_),
+                    )) => "divergence",
+                    Err(crate::RetrieveClusterError::RewrittenPathRefused(_)) => "path",
+                    Err(crate::RetrieveClusterError::RewrittenHostRefused(_)) => "host",
+                    Ok("cluster-a92") => "forwarded",
+                    _ => "other",
+                };
+                let after = COUNTERS.map(local_count);
+                sender
+                    .send((path, answered_by, [0, 1, 2].map(|i| after[i] - before[i])))
+                    .expect("the test thread must still be listening");
+            }
+        });
+
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            vec![
+                (DIVERGED, "divergence", [1, 0, 0]),
+                (PATH_REFUSED, "path", [0, 1, 0]),
+                (HOST_REFUSED, "host", [0, 0, 1]),
+                (FORWARDED, "forwarded", [0, 0, 0]),
+            ],
+            "each spelling must be answered by the first check that refuses it, \
+             which alone bumps its counter",
+        );
+        for line in [
+            "a reading of it selects another frontend",
+            "the frontend's rewrite_path produced a path that is not forwarded (reason=dot_segment",
+            "the frontend's rewrite_host produced a host that is not forwarded (reason=not_a_hostname",
+        ] {
+            assert_eq!(
+                output.matches(line).count(),
+                1,
+                "{line:?} must be logged exactly once: {output}",
+            );
+        }
+    }
+
     /// On a host rewrite, `X-Forwarded-Host` follows the listener's
     /// `forwarded_headers` mode: `both` and `x_forwarded` replace a client
     /// one with the authority the client sent, `rfc7239` and `none` inject
@@ -4170,6 +4726,56 @@ mod tests {
         assert!(
             output.len() <= 2048,
             "mux routing runtime capture is not bounded: {} bytes",
+            output.len()
+        );
+    }
+
+    /// A refused rewritten host is logged by its reason and its length, never
+    /// its bytes, which a `$PATH[n]` capture copied from the client.
+    ///
+    /// To SEE THIS RED: log `host` itself in `log_rewritten_host_refused`.
+    #[test]
+    fn a_refused_rewritten_host_is_logged_by_its_length_not_its_bytes() {
+        use super::log_rewritten_host_refused;
+        use crate::router::RewrittenHostRefusal;
+
+        const HOST_SECRET: &str = "MUX_REWRITTEN_HOST_SECRET_SENTINEL";
+
+        let host = format!("a@{HOST_SECRET}{}/x.internal", "x".repeat(4096));
+        let host_len = host.len();
+        let output = crate::capture_test_logs(move || {
+            let context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                String::new(),
+                String::new(),
+                false,
+                false,
+            );
+            log_rewritten_host_refused(&context, &host, RewrittenHostRefusal::NotAHostname);
+        });
+
+        assert!(
+            !output.contains(HOST_SECRET),
+            "the rewritten-host refusal leaked the host: {output}"
+        );
+        for metadata in [
+            "reason=not_a_hostname".to_owned(),
+            format!("rewritten_host_bytes={host_len}"),
+        ] {
+            assert!(
+                output.contains(&metadata),
+                "the rewritten-host refusal omitted {metadata}: {output}"
+            );
+        }
+        assert!(
+            output.len() <= 1024,
+            "the rewritten-host refusal capture is not bounded: {} bytes",
             output.len()
         );
     }
