@@ -2393,6 +2393,214 @@ mod tests {
         );
     }
 
+    const TWIN_TAG_GONE: &str = "owner=team-removed-twin";
+    const TWIN_TAG_KEPT: &str = "owner=team-kept-twin";
+
+    /// An HTTP proxy holding `kept` (tagged `TWIN_TAG_KEPT` when
+    /// `kept_tagged`) after `removed` (tagged `TWIN_TAG_GONE`) was added
+    /// beside it and removed again: the two spellings of one host.
+    fn proxy_after_removing_a_twin(
+        kept: &str,
+        removed: &str,
+        kept_tagged: bool,
+    ) -> (
+        HttpProxy,
+        Rc<RefCell<crate::http::HttpListener>>,
+        Rc<RefCell<crate::pool::Pool>>,
+    ) {
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        let front = |hostname: &str, tag: Option<&str>| RequestHttpFrontend {
+            cluster_id: Some("cluster-twin".to_owned()),
+            address,
+            hostname: hostname.to_owned(),
+            path: PathRule::prefix("/app".to_owned()),
+            position: RulePosition::Tree.into(),
+            tags: tag
+                .map(|tag| {
+                    let (key, value) = tag.split_once('=').expect("a key=value tag");
+                    BTreeMap::from([(key.to_owned(), value.to_owned())])
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        proxy
+            .add_http_frontend(front(kept, kept_tagged.then_some(TWIN_TAG_KEPT)))
+            .expect("the kept twin must register");
+        proxy
+            .add_http_frontend(front(removed, Some(TWIN_TAG_GONE)))
+            .expect("the removed twin must register");
+        proxy
+            .remove_http_frontend(front(removed, Some(TWIN_TAG_GONE)))
+            .expect("the removed twin must unregister");
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        (proxy, listener, pool)
+    }
+
+    /// The access log of one `GET path` for `authority`, through the
+    /// production routing path of [`proxy_after_removing_a_twin`]'s proxy.
+    /// A request no frontend serves is logged too, as it is in production.
+    fn access_log_after_removing_a_twin(
+        kept: &'static str,
+        removed: &'static str,
+        kept_tagged: bool,
+        authority: &'static str,
+        path: &'static str,
+    ) -> String {
+        crate::capture_test_logs(move || {
+            let (proxy, listener, pool) = proxy_after_removing_a_twin(kept, removed, kept_tagged);
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                Some(
+                    "127.0.0.1:12345"
+                        .parse()
+                        .expect("test session address must parse"),
+                ),
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            context.authority = Some(authority.to_owned());
+            context.path = Some(path.to_owned());
+            context.method = Some(Method::Get);
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+            let (front, stream_context) = {
+                let split = &mut stream;
+                (&mut split.front, &mut split.context)
+            };
+            let proxy_ref = proxy.borrow();
+            let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+            let routed = router
+                .route_from_request(stream_context, front, &listener, &view)
+                .is_ok();
+            assert_eq!(routed, path == "/app", "{authority} {path}");
+            drop(proxy_ref);
+            let _ = stream.generate_access_log(!routed, None, listener, None, None);
+        })
+    }
+
+    /// A host declared in both spellings, `x.example.net` and
+    /// `x.example.net.`, is two frontends whose tags the listener caches
+    /// under two keys. Removing one of them must drop its key even though
+    /// the other, which now routes both spellings, stays: otherwise a
+    /// request of the removed spelling that no frontend serves is logged
+    /// with the removed frontend's tags, through the authority-keyed
+    /// fallback of `Stream::generate_access_log`
+    /// (`lib/src/protocol/mux/stream.rs`). A request the kept twin serves
+    /// carries the kept twin's tags, whichever spelling it uses.
+    ///
+    /// To SEE THIS RED: drop the `form` comparisons from
+    /// `Router::has_hostname` (`lib/src/router/mod.rs`). The removed
+    /// spelling then still counts as installed, its key survives, and the
+    /// unrouted rows of that spelling log `owner=team-removed-twin`.
+    #[test]
+    fn removing_one_twin_drops_its_tags_for_both_spellings() {
+        use crate::ListenerHandler;
+
+        for (kept, removed) in [
+            ("x.example.net", "x.example.net."),
+            ("x.example.net.", "x.example.net"),
+        ] {
+            for kept_tagged in [false, true] {
+                let case = format!("kept {kept}, removed {removed}, kept tagged: {kept_tagged}");
+                let (_proxy, listener, _pool) =
+                    proxy_after_removing_a_twin(kept, removed, kept_tagged);
+                assert!(
+                    listener.borrow().get_tags(removed).is_none(),
+                    "{case}: the removed spelling's cached tags must go"
+                );
+                assert!(
+                    listener.borrow().get_tags(kept).is_some(),
+                    "{case}: the kept spelling's cached tags must stay"
+                );
+                for authority in ["x.example.net", "x.example.net."] {
+                    for path in ["/app", "/elsewhere"] {
+                        let output = access_log_after_removing_a_twin(
+                            kept,
+                            removed,
+                            kept_tagged,
+                            authority,
+                            path,
+                        );
+                        assert!(
+                            !output.contains(TWIN_TAG_GONE),
+                            "{case}: {authority}{path} must not carry the removed frontend's tags, got: {output}"
+                        );
+                        if path == "/app" {
+                            assert_eq!(
+                                output.contains(TWIN_TAG_KEPT),
+                                kept_tagged,
+                                "{case}: {authority}{path} is served by the kept twin, got: {output}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A redirect `Location` is built from the authority the client sent,
+    /// so a request in absolute form is sent back in absolute form, dot
+    /// included, while a `rewrite_host` override replaces the host whole.
+    /// The override carries no dot when it is filled from `$HOST[n]`,
+    /// whose captures come from the routing key
+    /// (`a_pre_wildcard_capture_ignores_the_absolute_form_dot` in
+    /// `lib/src/router/mod.rs`).
+    #[test]
+    fn a_redirect_location_keeps_the_request_spelling_of_the_absolute_form() {
+        let mut context = HttpContext::new(
+            rusty_ulid::Ulid::generate(),
+            rusty_ulid::Ulid::generate(),
+            crate::Protocol::HTTP,
+            "127.0.0.1:80"
+                .parse()
+                .expect("test public address must parse"),
+            None,
+            "SOZUBALANCEID".to_owned(),
+            "Sozu-Id".to_owned(),
+            false,
+            false,
+        );
+        context.authority = Some("admin.example.com.:8080".to_owned());
+        context.path = Some("/users".to_owned());
+
+        assert_eq!(
+            super::build_redirect_location("https", &context, None, None, None),
+            "https://admin.example.com./users"
+        );
+        assert_eq!(
+            super::build_redirect_location("https", &context, None, Some("admin.internal"), None),
+            "https://admin.internal/users"
+        );
+    }
+
     /// `HttpContext::original_authority` records the authority the client
     /// sent only when the frontend rewrites the host, the one case where it
     /// is sent on as `X-Forwarded-Host`; a request without a host rewrite

@@ -4044,3 +4044,163 @@ mod listener_sibling_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod absolute_form_twin_tests {
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{
+            PathRule, RequestHttpFrontend, RulePosition, SocketAddress, request::RequestType,
+        },
+        state::ConfigState,
+    };
+
+    use super::*;
+    use crate::testing::{ServerParts, prebuild_server, provide_port};
+
+    fn proxy_on(address: SocketAddress) -> HttpProxy {
+        let ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        let mut proxy = HttpProxy::new(registry, sessions, pool, backends);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("could not build the listener config");
+        proxy
+            .add_listener(config, Token(0))
+            .expect("could not add the listener");
+        proxy
+    }
+
+    /// A worker rebuilt from `state` the way a worker (re)starts: every
+    /// frontend request of `ConfigState::produce_initial_state`, in its
+    /// order. Returns the hostnames in the order they were added.
+    fn replay(state: &ConfigState, address: SocketAddress) -> (HttpProxy, Vec<String>) {
+        let mut proxy = proxy_on(address);
+        let mut order = Vec::new();
+        for request in state.produce_initial_state().requests {
+            if let Some(
+                RequestType::AddHttpFrontend(front)
+                | RequestType::AddHttpFrontendWithSilentClose(front)
+                | RequestType::AddHttpFrontendWithHeaderPredicates(front),
+            ) = request.content.request_type
+            {
+                order.push(front.hostname.clone());
+                proxy
+                    .add_http_frontend(front)
+                    .expect("a replayed frontend must install");
+            }
+        }
+        (proxy, order)
+    }
+
+    fn served_by(proxy: &HttpProxy, host: &str) -> Option<String> {
+        proxy.listeners[&Token(0)]
+            .borrow()
+            .frontend_from_request(host, "/", &Method::Get, &crate::router::NoHeaders)
+            .ok()
+            .and_then(|route| route.cluster_id)
+            .map(|cluster| cluster.to_string())
+    }
+
+    /// A configuration declaring a host in both spellings, `x.example.net`
+    /// and `x.example.net.`, still loads: the state keeps two entries under
+    /// two keys, a live worker and a worker replayed from the state (which
+    /// adds the dotted spelling first) both serve the two spellings with
+    /// the relative frontend, and removing either frontend from the state
+    /// and the worker leaves the other serving both spellings, live and
+    /// replayed. Every position, both declaration orders, both removals.
+    #[test]
+    fn a_host_declared_in_both_spellings_is_two_state_entries_and_either_serves_both() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for absolute_first in [false, true] {
+                for remove_absolute in [true, false] {
+                    let case = format!(
+                        "{position:?}, absolute first: {absolute_first}, remove absolute: {remove_absolute}"
+                    );
+                    let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+                    let front = |hostname: &str, cluster: &str| RequestHttpFrontend {
+                        cluster_id: Some(cluster.to_owned()),
+                        address,
+                        hostname: hostname.to_owned(),
+                        path: PathRule::prefix("/".to_owned()),
+                        position: position.into(),
+                        ..Default::default()
+                    };
+                    let relative = front("x.example.net", "REL");
+                    let absolute = front("x.example.net.", "ABS");
+                    let order = if absolute_first {
+                        [&absolute, &relative]
+                    } else {
+                        [&relative, &absolute]
+                    };
+
+                    let mut state = ConfigState::new();
+                    let mut live = proxy_on(address);
+                    for front in order {
+                        state
+                            .dispatch(&RequestType::AddHttpFrontend(front.clone()).into())
+                            .unwrap_or_else(|error| panic!("{case}: state add: {error}"));
+                        live.add_http_frontend(front.clone())
+                            .unwrap_or_else(|error| panic!("{case}: worker add: {error}"));
+                    }
+                    assert_eq!(state.http_fronts.len(), 2, "{case}");
+                    assert_ne!(relative.to_string(), absolute.to_string(), "{case}");
+                    for kept in [&relative, &absolute] {
+                        assert!(
+                            state.http_fronts.contains_key(&kept.to_string()),
+                            "{case}: {} must stay a state entry",
+                            kept.hostname
+                        );
+                    }
+                    let (replayed, replay_order) = replay(&state, address);
+                    assert_eq!(
+                        replay_order,
+                        ["x.example.net.", "x.example.net"],
+                        "{case}: a replay adds the dotted spelling first"
+                    );
+                    for proxy in [&live, &replayed] {
+                        for host in ["x.example.net", "x.example.net."] {
+                            assert_eq!(
+                                served_by(proxy, host).as_deref(),
+                                Some("REL"),
+                                "{case}: {host}"
+                            );
+                        }
+                    }
+
+                    let (removed, kept, kept_cluster) = if remove_absolute {
+                        (&absolute, &relative, "REL")
+                    } else {
+                        (&relative, &absolute, "ABS")
+                    };
+                    state
+                        .dispatch(&RequestType::RemoveHttpFrontend(removed.clone()).into())
+                        .unwrap_or_else(|error| panic!("{case}: state remove: {error}"));
+                    live.remove_http_frontend(removed.clone())
+                        .unwrap_or_else(|error| panic!("{case}: worker remove: {error}"));
+                    assert_eq!(state.http_fronts.len(), 1, "{case}");
+                    assert!(
+                        state.http_fronts.contains_key(&kept.to_string()),
+                        "{case}: the kept frontend must stay a state entry"
+                    );
+                    let (replayed, _) = replay(&state, address);
+                    for proxy in [&live, &replayed] {
+                        for host in ["x.example.net", "x.example.net."] {
+                            assert_eq!(
+                                served_by(proxy, host).as_deref(),
+                                Some(kept_cluster),
+                                "{case}: {host} after removing {}",
+                                removed.hostname
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
