@@ -3157,6 +3157,32 @@ shape of the trie. (Before the fix, an exact name added *after* a regex segment
 that matched it attached its rule to that segment instead of getting its own
 node, and the whole regex family served it — sozu#1351.)
 
+A host whose leftmost label is empty — `.secret.example.com`, `..example.com`,
+or `.` alone — reaches no trie frontend at all: not an exact name, not a regex
+segment, not a `*`. The lookup goes on to the `POST` rules, so such a request
+gets a 404 unless a `PRE` or `POST` rule answers it. `PRE` and `POST` rules
+never let `*` stand for an empty label either, but a regex segment there is
+part of one whole-host pattern and takes whatever its expression accepts: on
+`PRE` or `POST`, `/[a-z]*/.example.com` still matches `.example.com`. (Before
+the fix, the trie dropped the leading dot and took `secret` for the leftmost
+label, but only in its regex segments and its `*`, never in its exact names:
+`*.example.com`, or a regex segment such as `/[a-z]+/.example.com`, answered
+`.secret.example.com` with `secret` as its label, and as `$HOST[1]` in a
+`rewrite_host`, even where an exact frontend `secret.example.com` carried
+`required_auth`; and a `TREE` frontend on `*` answered a host made of a dot and
+at most one label, `.` or `.localhost`.) Only the leftmost label is concerned.
+An empty label further right is still no label for `*`, so `a..example.com`
+misses `*.example.com`, but a `TREE` regex segment that accepts the empty
+string still takes it: `a./[a-z]*/.example.com` matches `a..example.com`. The
+trailing dot of a fully qualified name is handled as before. The TCP SNI routes of [SNI matching](#sni-matching) use the same
+lookup, so a ClientHello whose SNI has an empty leftmost label, such as
+`.x.example.com`, now counts as `tcp.sni_preread.rejected.sni_unmatched`; a
+bare `.` is stripped as a trailing dot, leaves an empty name and counts as
+`tcp.sni_preread.rejected.no_sni`, as before. On an HTTPS listener with the
+default `strict_sni_binding = true` such a request was already refused with a
+421: a `*.` certificate name never covers an empty label, and rustls does not
+accept a server name that starts with a dot.
+
 ### Catch-all hostname
 
 A frontend can answer every request that no other frontend claimed, whatever

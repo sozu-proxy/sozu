@@ -808,6 +808,30 @@ impl<V: Debug + Clone> TrieNode<V> {
             "a dotted split must place the separator at the head of the suffix",
         );
 
+        // An empty leftmost label serves nothing. A last dot at index 0
+        // means `partial_key` is `.label`: one more label, `label`, with an
+        // EMPTY label on its left, not `label` alone. The regex and wildcard
+        // arms below would drop the separator and read the empty `prefix`
+        // as "no label left", so `.secret.svc.example.com` was answered by
+        // `*.svc.example.com` with `secret` as its label (and as `$HOST[1]`)
+        // instead of missing, past the exact `secret.svc.example.com`
+        // frontend and its policy. `DomainRule::matches`
+        // (`lib/src/router/mod.rs`) and `authority_matched_cert_name`
+        // (`lib/src/protocol/mux/router.rs`) already refuse an empty
+        // leftmost label for `*`.
+        //
+        // Nothing stored can be the answer either. Every prefix the walk
+        // recurses on keeps byte 0 of the key, so this arm is reached only
+        // for a key that starts with `.`, and `insert_recursive` refuses
+        // every such key: the `.label` child the exact arm would try is
+        // always a valueless interior node.
+        //
+        // An empty label further right (`a..example.com`, or the trailing
+        // dot of `name.`) splits at `pos > 0` and is not decided here.
+        if pos == Some(0) {
+            return None;
+        }
+
         // 1. the exact literal child.
         if let Some(child) = self.children.get(suffix) {
             let mark = trace.mark();
@@ -2424,6 +2448,105 @@ mod tests {
             Some(7),
             "and the wildcard serves the one it was not",
         );
+    }
+
+    /// A key whose leftmost label is empty matches nothing: not the `*`
+    /// wildcard, not a regex segment, not the exact name it would be without
+    /// the leading dot. `.secret.svc.example.com` used to be answered by
+    /// `*.svc.example.com` with `secret` as its label, and
+    /// `.admin.rx.example.com` by `/[a-z]+/.rx.example.com`, each past the
+    /// exact entry beside it.
+    ///
+    /// To SEE THIS RED: in `TrieNode::lookup_recursive`, delete the
+    /// `pos == Some(0)` early return. The first key of the second loop then
+    /// resolves to `*.svc.example.com` (value 1) and the assertion fails.
+    #[test]
+    fn an_empty_leftmost_label_matches_neither_the_wildcard_nor_a_regex_segment() {
+        let mut root: TrieNode<u8> = TrieNode::root();
+        for (key, value) in [
+            (&b"*.svc.example.com"[..], 1),
+            (b"secret.svc.example.com", 2),
+            (b"/[a-z]+/.rx.example.com", 3),
+            (b"admin.rx.example.com", 4),
+            (b"*.example.com", 5),
+            (b"*", 6),
+            (b"a./[a-z]*/.mid.example.com", 7),
+        ] {
+            assert_eq!(
+                root.domain_insert(key.to_vec(), value),
+                InsertResult::Ok,
+                "{:?} must insert",
+                String::from_utf8_lossy(key),
+            );
+        }
+
+        // Controls: one non-empty label resolves as before.
+        for (key, accept_wildcard, expected) in [
+            (&b"foo.svc.example.com"[..], true, 1),
+            (b"secret.svc.example.com", true, 2),
+            (b"secret.svc.example.com", false, 2),
+            (b"foo.rx.example.com", true, 3),
+            (b"foo.rx.example.com", false, 3),
+            (b"admin.rx.example.com", true, 4),
+            (b"svc.example.com", true, 5),
+            (b"localhost", true, 6),
+        ] {
+            assert_eq!(
+                root.domain_lookup(key, accept_wildcard).map(|(_, v)| *v),
+                Some(expected),
+                "{:?} (accept_wildcard = {accept_wildcard}) must resolve",
+                String::from_utf8_lossy(key),
+            );
+        }
+
+        // An empty leftmost label, in front of a leaf (`secret`, `admin`),
+        // of an interior node (`svc`), of nothing (`.`), or doubled.
+        // `accept_wildcard` does not gate a regex segment, so both values
+        // are asked.
+        for key in [
+            &b".secret.svc.example.com"[..],
+            b".foo.svc.example.com",
+            b"..svc.example.com",
+            b".admin.rx.example.com",
+            b".foo.rx.example.com",
+            b".svc.example.com",
+            b".localhost",
+            b".",
+        ] {
+            for accept_wildcard in [true, false] {
+                assert_eq!(
+                    root.domain_lookup(key, accept_wildcard),
+                    None,
+                    "{:?} (accept_wildcard = {accept_wildcard}) has an empty \
+                     leftmost label and must match nothing",
+                    String::from_utf8_lossy(key),
+                );
+            }
+            assert!(
+                root.lookup_with_path(key, true, Vec::new(), &mut |_: &KeyValue<Key, u8>| true)
+                    .is_none(),
+                "{:?}: the recording walk must miss too",
+                String::from_utf8_lossy(key),
+            );
+        }
+
+        // Not decided by the early return, so answered as before: an empty
+        // label further right is no label for `*`, but a regex segment that
+        // accepts the empty string still takes it; and the trailing dot of
+        // an absolute name is not stripped, so the name misses.
+        for (key, expected) in [
+            (&b"a..svc.example.com"[..], None),
+            (b"a..mid.example.com", Some(7)),
+            (b"foo.svc.example.com.", None),
+            (b"localhost.", None),
+        ] {
+            assert_eq!(
+                root.domain_lookup(key, true).map(|(_, v)| *v),
+                expected,
+                "{:?} is not an empty leftmost label",
+                String::from_utf8_lossy(key),
+            );
+        }
     }
 
     /// [`InlineTrieMatches`] is a drop-in for the `Vec` record: the same
