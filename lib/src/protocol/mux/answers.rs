@@ -476,6 +476,7 @@ mod tests {
             access_log_message: None,
             backends_unavailable: false,
             upgrade_requested: false,
+            upgrade_offer: Vec::new(),
         };
         let stream = Stream::new(
             &mut PoolBufferSource::new(Rc::downgrade(&pool)),

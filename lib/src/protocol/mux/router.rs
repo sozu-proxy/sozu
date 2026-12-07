@@ -120,9 +120,7 @@ use crate::{
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
     protocol::http::{
-        editor::{
-            HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded, requests_upgrade,
-        },
+        editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
         parser::compare_no_case,
     },
     router::{HeaderEdit, RequestHeaders, RouteResult, RouterError, is_routable},
@@ -1969,12 +1967,14 @@ fn apply_request_rewrites_and_headers(
         }
     }
 
-    // An operator edit may add or delete `Upgrade` or `Connection`, so the
-    // fact `HttpContext::on_request_headers` recorded may no longer describe
-    // the request the backend receives. Read it again from the edited kawa:
-    // `HttpContext::on_response_headers` accepts a backend 101 only when it
-    // holds (RFC 9110 §7.8).
-    context.upgrade_requested = requests_upgrade(kawa);
+    // An operator edit may add or delete `Upgrade` or `Connection`, or
+    // replace the protocols `Upgrade` offers, so the fact
+    // `HttpContext::on_request_headers` recorded may no longer describe the
+    // request the backend receives. Record it again from the edited kawa:
+    // `HttpContext::on_response_headers` accepts a backend 101 only when the
+    // request asks, and only when the 101 names protocols it offers (RFC
+    // 9110 §7.8).
+    context.record_upgrade_request(kawa);
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -5806,9 +5806,9 @@ mod upgrade_request_tests {
     /// included: an edit that deletes `Upgrade` or `Connection` withdraws
     /// the upgrade, and edits that add both ask for one.
     ///
-    /// TO SEE THIS RED: drop the `requests_upgrade` re-read at the end of
-    /// `apply_request_rewrites_and_headers`; the deletions keep the
-    /// callback's `true` and the additions its `false`.
+    /// TO SEE THIS RED: drop the `HttpContext::record_upgrade_request`
+    /// re-read at the end of `apply_request_rewrites_and_headers`; the
+    /// deletions keep the callback's `true` and the additions its `false`.
     #[test]
     fn operator_request_edits_decide_whether_an_upgrade_was_requested() {
         for (label, deleted) in [
@@ -5860,6 +5860,55 @@ mod upgrade_request_tests {
             context.upgrade_requested,
             "an unrelated edit keeps the upgrade"
         );
+    }
+
+    /// An operator edit that replaces the protocols `Upgrade` offers also
+    /// replaces the offer a backend 101 is judged against
+    /// (`HttpContext::upgrade_offer`): the 101 must name what the backend
+    /// was offered, not what the client sent (RFC 9110 §7.8).
+    ///
+    /// TO SEE THIS RED: set only `HttpContext::upgrade_requested` in the
+    /// re-read at the end of `apply_request_rewrites_and_headers`, keeping
+    /// the client's offer; both rows flip.
+    #[test]
+    fn an_operator_edit_that_replaces_the_offer_decides_which_101_is_forwarded() {
+        for (label, answered, forwarded) in [
+            ("the protocol the edit offers", "chat", true),
+            ("the protocol the edit withdrew", "websocket", false),
+        ] {
+            let mut pool = Pool::with_capacity(2, 2, 4096);
+            let (mut kawa, mut context) = parsed(&mut pool, UPGRADE_REQUEST);
+            apply_request_rewrites_and_headers(
+                &mut kawa,
+                &mut context,
+                None,
+                None,
+                &[edit("Upgrade", ""), edit("Upgrade", "chat")],
+            );
+            assert!(
+                context.upgrade_requested,
+                "{label}: premise — the edited request still asks for an upgrade"
+            );
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {answered}\r\nConnection: Upgrade\r\n\r\n"
+            );
+            let mut back: GenericHttpStream = kawa::Kawa::new(
+                kawa::Kind::Response,
+                kawa::Buffer::new(
+                    pool.checkout()
+                        .expect("the test pool must hand out a buffer"),
+                ),
+            );
+            back.storage.space()[..response.len()].copy_from_slice(response.as_bytes());
+            back.storage.fill(response.len());
+            kawa::h1::parse(&mut back, &mut context);
+            assert_eq!(
+                !back.is_error(),
+                forwarded,
+                "{label}: whether a 101 naming {answered:?} is forwarded, got {:?}",
+                back.parsing_phase
+            );
+        }
     }
 
     /// `HttpContext::on_request_headers` strips the client's h2c upgrade,

@@ -685,8 +685,47 @@ records it again after operator request-header edits, which can add or delete
 either field. `HttpContext::reset` clears it, so one request's upgrade never
 licenses the next request's 101.
 
-`on_response_headers` refuses a 101 when the flag is clear, or when the 101's
-own `Upgrade` lists h2c (§2.5), right after the Content-Length clause of §2.1
+Asking is not enough. RFC 9110 §7.8 also has the server send `Upgrade` in its
+101, naming the protocol it switches to, and never switch to one the client
+did not indicate. With the flag alone, a request that asked for a WebSocket
+licensed any 101: a backend that answers a client-chosen status (an
+httpbin-style `/status/101`) with a bare 101, or with `Upgrade: bar`, keeps
+speaking HTTP/1.1, and the tunnel carried the client's next requests to it
+unrouted, past `required_auth` and the deny frontends of the same backend.
+Both recording points therefore go through `HttpContext::record_upgrade_request`
+(`editor.rs`), which stores the flag and, only when it is set, the names the
+request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`:
+the part of each element before any `/version`, trimmed
+(`upgrade_protocol_name`, `editor.rs`, which `is_h2c_protocol` also reads),
+kept once whatever its case, in offer order, each followed by a comma. A name
+that is not a token, or h2c, is left out, since no forwarded 101 can name it;
+the request itself is still forwarded as the client wrote it. A request that
+asks for nothing leaves the offer empty and allocates nothing for it. The
+offer is read from the request as forwarded, after the h2c strip and the
+shutdown merge, and again after operator edits, which can replace it;
+`HttpContext::reset` clears it with the flag and keeps its capacity.
+`switches_only_to_offered_protocols` (`editor.rs`) then requires the 101's
+`Upgrade` lines, across comma lists and several lines, to name at least one
+protocol; every element to have the form `protocol-name ["/"
+protocol-version]` with both parts tokens (`is_upgrade_protocol`,
+`editor.rs`); and its name to match a recorded one without ASCII case.
+Versions are not compared, so `websocket/13` answers a `WebSocket` offer and
+`SPDY/3.1` answers `SPDY/3.1`, while RFC 2817's `TLS/1.0, HTTP/1.1` to a
+`TLS/1.0` offer names `HTTP`, which was not offered, and is refused.
+
+The comparison is bounded. At most `MAX_UPGRADE_OFFER_NAMES` (`editor.rs`,
+eight) distinct names are recorded, so each element of a 101's `Upgrade` costs
+at most eight comparisons, each of which `compare_no_case` ends at once on a
+length mismatch: a request and a 101 each carrying a 16 KiB `Upgrade` of
+one-byte names no longer cost some 8k × 8k comparisons. Recording dedups
+against the same eight names. A protocol first offered after the eighth
+distinct name is not recorded, and a 101 that switches to it is refused; real
+offers name one or two.
+
+`on_response_headers` refuses a 101 when the flag is clear, when the 101's
+own `Upgrade` lists h2c (§2.5), or when it names no protocol, a protocol that
+is not a token, or one the request did not offer, right after the
+Content-Length clause of §2.1
 and before the status is captured. It
 increments `names::http::BACKEND_UNSOLICITED_UPGRADE`, logs a `warn!` and
 errors the parse. The decision has to be made there. A parsed head is
@@ -714,12 +753,30 @@ the connection instead of tunnelling. That 101 has already been written, so
 the client gets no 502 there. The H2-backend twin is the 101 refusal of
 `pkawa::handle_header`.
 
+What the check cannot see is a backend that answers a 101 naming the offered
+protocol and then does not speak it: one that echoes `Upgrade: websocket`
+whatever it serves, or keeps parsing HTTP after the handshake, still receives
+the tunnelled bytes. The check narrows the class and does not close it: Sōzu
+only trusts the backend's word there, so path-scoped access control in front
+of a backend that can be made to answer 101 must also live in the backend; a
+per-frontend opt-in to upgrades would be the guard.
+
 Covered by `a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused`,
 `a_101_to_a_request_that_asked_for_an_upgrade_is_forwarded`,
 `a_101_to_a_request_forwarded_while_shutting_down_is_refused`,
-`an_h2_request_never_asks_for_an_upgrade` (unit, in `editor.rs`),
-`operator_request_edits_decide_whether_an_upgrade_was_requested` (unit, in
-`lib/src/protocol/mux/router.rs`), and by the probes of
+`an_h2_request_never_asks_for_an_upgrade`,
+`a_101_switching_to_no_offered_protocol_is_refused`,
+`a_101_switching_to_an_offered_protocol_is_forwarded`,
+`only_an_upgrade_request_records_the_protocols_it_offers`,
+`test_reset_clears_request_response_state` (unit, in `editor.rs`),
+`operator_request_edits_decide_whether_an_upgrade_was_requested`,
+`an_operator_edit_that_replaces_the_offer_decides_which_101_is_forwarded`
+(unit, in `lib/src/protocol/mux/router.rs`), by
+`e2e/src/tests/h1_upgrade_offered_protocol_tests.rs`, which pipelines a
+request for a `required_auth` path and one for an `Unauthorized` redirect
+path behind a 101 that names no protocol or one not offered, over HTTP and
+HTTPS, and checks that neither reaches the backend, with a WebSocket that
+still tunnels as the positive control, and by the probes of
 `e2e/src/tests/h1_unsolicited_upgrade_tests.rs`, which send a second request
 for another cluster behind a refused 101 and check that it never reaches
 the backend that answered, that the refusal is counted once and that the
@@ -789,9 +846,12 @@ an h2c offer, which Sōzu never forwards, so it is unsolicited by
 construction. It takes the same path as §2.4 — the counter, a `warn!` and a
 parse error, both saying the 101 names h2c, then the 502 and the closed
 backend connection. Only a 101 is scanned, and only when the request asked.
-The match is the same whole-element `is_h2c_protocol`: a 101 that lists no
-h2c element (no `Upgrade`, or one echoing `"h2c"`) to a lenient offer still
-tunnels, the backend having switched to something Sōzu cannot name.
+The match is the same whole-element `is_h2c_protocol`. Every other 101 to a
+lenient offer is refused by the offered-protocol clause of §2.4: one with no
+`Upgrade` or naming a protocol the offer does not list, and one that echoes
+the lenient spelling itself (`"h2c"` to `"h2c"`, `h2c;q=1` to `h2c;q=1`),
+whose element is not a token, a form Sōzu neither records from the offer nor
+accepts in a 101. The offer is still forwarded as the client wrote it.
 
 Covered by `an_h2c_upgrade_is_stripped_from_the_forwarded_request`,
 `a_websocket_upgrade_is_forwarded_untouched`,
@@ -924,9 +984,12 @@ a wedged session, or a security regression.
    previous request's tags. Pinned by
    `a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags`
    (`lib/src/protocol/mux/h1.rs`) and `test_reset_clears_request_response_state`
-   (`editor.rs`). So is `HttpContext::upgrade_requested` (§2.4): a stale
-   value would let the next request's backend switch the connection with a
-   101 that request never asked for.
+   (`editor.rs`). So are `HttpContext::upgrade_requested` and
+   `HttpContext::upgrade_offer` (§2.4): a stale value would let the next
+   request's backend switch the connection with a 101 that request never
+   asked for, or to a protocol only the previous request offered. `reset`
+   clears the offer without freeing it, so a connection allocates for it
+   once.
 
 5. **`impl kawa::AsBuffer for Checkout` is unique to this module.** It lives at
    `mod.rs`; the orphan rule permits no second impl **for `Checkout`**, so

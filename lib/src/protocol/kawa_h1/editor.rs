@@ -119,16 +119,93 @@ fn list_elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|element| !element.is_empty())
 }
 
-/// Whether `protocol`, one element of an `Upgrade` list
-/// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8), names h2c, in
+/// The name of `protocol`, one element of an `Upgrade` list
+/// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8): what precedes
+/// any `/`, optional whitespace trimmed. The one reading both
+/// `is_h2c_protocol` and `switches_only_to_offered_protocols` compare.
+fn upgrade_protocol_name(protocol: &[u8]) -> &[u8] {
+    protocol
+        .split(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+}
+
+/// Whether `protocol`, one element of an `Upgrade` list, names h2c, in
 /// any case and with any version: the cleartext HTTP/2 upgrade RFC 9113
 /// §3.1 deprecates and Sōzu never forwards (`strip_h2c_upgrade`).
 fn is_h2c_protocol(protocol: &[u8]) -> bool {
-    let name = protocol
-        .split(|byte| *byte == b'/')
-        .next()
-        .unwrap_or_default();
-    compare_no_case(name.trim_ascii(), b"h2c")
+    compare_no_case(upgrade_protocol_name(protocol), b"h2c")
+}
+
+/// Whether `value` is an RFC 9110 §5.6.2 `token`: one or more `tchar`.
+fn is_token(value: &[u8]) -> bool {
+    !value.is_empty() && value.iter().all(|byte| is_tchar(*byte))
+}
+
+/// Whether `protocol`, one trimmed element of an `Upgrade` list, has the
+/// RFC 9110 §7.8 form `protocol-name ["/" protocol-version]`, both parts
+/// tokens. `/` is not a `tchar`, so a second one fails the version.
+fn is_upgrade_protocol(protocol: &[u8]) -> bool {
+    match protocol.iter().position(|byte| *byte == b'/') {
+        Some(slash) => is_token(&protocol[..slash]) && is_token(&protocol[slash + 1..]),
+        None => is_token(protocol),
+    }
+}
+
+/// The most distinct protocol names `HttpContext::record_upgrade_request`
+/// keeps from one request's `Upgrade` offer, in offer order. A 101 is judged
+/// by comparing each element of its own `Upgrade` against those names
+/// (`switches_only_to_offered_protocols`), and `compare_no_case` returns at
+/// once on a length mismatch, so this bounds the work to eight comparisons
+/// per element of the 101, however long either field is: unbounded, a
+/// request and a 101 each carrying a 16 KiB `Upgrade` of one-byte names
+/// would cost some 8k × 8k comparisons. Recording dedups names the same
+/// way, so it is bounded by the same product on the request side. A
+/// protocol first named after the eighth distinct name is not recorded,
+/// and a 101 that switches to it is refused; real offers name one or two.
+const MAX_UPGRADE_OFFER_NAMES: usize = 8;
+
+/// Whether the `Upgrade` lines of `response`, a 101, name at least one
+/// protocol and only protocols `offer` names. `offer` holds the names the
+/// forwarded request offered (`HttpContext::upgrade_offer`). RFC 9110 §7.8
+/// has a server that sends 101 send `Upgrade` naming the protocol(s) it
+/// switches to, and never switch to one the client did not indicate. Each
+/// element must have the `protocol-name ["/" protocol-version]` form with
+/// both parts tokens (`is_upgrade_protocol`), so a 101 echoing a lenient
+/// spelling (`"h2c"`, `h2c;q=1`) names nothing; its name is then compared
+/// without case and without its version, so a `websocket/13` answer matches
+/// a `WebSocket` offer. A 101 with no `Upgrade` line, or only empty ones,
+/// names nothing and does not switch to an offered protocol.
+fn switches_only_to_offered_protocols(response: &GenericHttpStream, offer: &[u8]) -> bool {
+    debug_assert!(
+        list_elements(offer).count() <= MAX_UPGRADE_OFFER_NAMES,
+        "the offer holds at most MAX_UPGRADE_OFFER_NAMES names"
+    );
+    let buf = response.storage.buffer();
+    let mut names_a_protocol = false;
+    for block in &response.blocks {
+        if let kawa::Block::Header(header) = block
+            && !header.is_elided()
+            && compare_no_case(header.key.data(buf), b"upgrade")
+        {
+            for protocol in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
+                let offered = is_upgrade_protocol(protocol)
+                    && list_elements(offer)
+                        .any(|offered| compare_no_case(offered, upgrade_protocol_name(protocol)));
+                if !offered {
+                    return false;
+                }
+                names_a_protocol = true;
+            }
+        }
+    }
+    // Post: a switch is only ever accepted to something the client offered.
+    debug_assert!(
+        !names_a_protocol || !offer.is_empty(),
+        "a named protocol can only match a non-empty offer"
+    );
+    names_a_protocol
 }
 
 /// Whether an `Upgrade` field value offers a protocol other than h2c. The
@@ -1075,8 +1152,8 @@ pub struct HttpContext {
     /// `lib/src/protocol/mux/h2.rs`). Request-scoped: `reset` clears it.
     pub backends_unavailable: bool,
     /// The request Sōzu forwarded asked to switch protocols
-    /// (`requests_upgrade`): set by `on_request_headers`, and again by
-    /// `apply_request_rewrites_and_headers`
+    /// (`requests_upgrade`): set through `record_upgrade_request` by
+    /// `on_request_headers`, and again by `apply_request_rewrites_and_headers`
     /// (`lib/src/protocol/mux/router.rs`) after operator request-header
     /// edits. `on_response_headers` refuses a 101 unless it is set, so a
     /// backend can never turn a connection it was not asked to upgrade
@@ -1085,6 +1162,22 @@ pub struct HttpContext {
     /// `forwarding_hop`: it is this crate's own record, and no code outside
     /// it may license a 101.
     pub(crate) upgrade_requested: bool,
+    /// The protocols the forwarded request offered, when it asks for an
+    /// upgrade: the distinct names (`upgrade_protocol_name`, compared
+    /// without case) of the elements of its non-elided `Upgrade` lines, in
+    /// offer order and at most `MAX_UPGRADE_OFFER_NAMES` of them, each
+    /// followed by a comma so `list_elements` reads them as one list. A name
+    /// that is not a token, or h2c, is left out: no forwarded 101 can name
+    /// it. Empty when the request asks for none. A 101 must name at least
+    /// one of them and nothing else (`switches_only_to_offered_protocols`),
+    /// so a backend cannot open a tunnel with a 101 that switches to no
+    /// protocol the client offered (RFC 9110 §7.8). Written with
+    /// `upgrade_requested` by `record_upgrade_request` only, so the two
+    /// always describe the same request, and filled only for a request that
+    /// asks: no other request allocates for it. Request-scoped: `reset`
+    /// clears it, keeping its capacity for the next request of the
+    /// connection.
+    pub(crate) upgrade_offer: Vec<u8>,
 }
 
 /// How `apply_response_header_edits` should interpret a per-edit value.
@@ -1471,7 +1564,68 @@ impl HttpContext {
             access_log_message: None,
             backends_unavailable: false,
             upgrade_requested: false,
+            upgrade_offer: Vec::new(),
         }
+    }
+
+    /// Record whether `request`, as Sōzu forwards it, asks to switch
+    /// protocols (`requests_upgrade`) and, when it does, the protocols its
+    /// `Upgrade` lines offer (`Self::upgrade_offer`), which a 101 must name
+    /// (`Self::on_response_headers`). Called by `on_request_headers` once
+    /// the h2c strip and the shutdown merge have run, and again by
+    /// `apply_request_rewrites_and_headers` (`lib/src/protocol/mux/router.rs`)
+    /// after operator request-header edits, so a token Sōzu removed or an
+    /// edit replaced is not counted as offered. A request that does not ask
+    /// leaves the offer empty and allocates nothing. Only names a forwarded
+    /// 101 could switch to are kept, once each and at most
+    /// `MAX_UPGRADE_OFFER_NAMES` of them; the request itself is forwarded
+    /// as the client wrote it.
+    pub(crate) fn record_upgrade_request(&mut self, request: &GenericHttpStream) {
+        self.upgrade_requested = requests_upgrade(request);
+        self.upgrade_offer.clear();
+        if self.upgrade_requested {
+            let buf = request.storage.buffer();
+            let mut recorded = 0;
+            'lines: for block in &request.blocks {
+                if let kawa::Block::Header(header) = block
+                    && !header.is_elided()
+                    && compare_no_case(header.key.data(buf), b"upgrade")
+                {
+                    for protocol in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
+                        let name = upgrade_protocol_name(protocol);
+                        // A 101 that names h2c, or a name that is not a
+                        // token, is refused whatever was offered, and a
+                        // name already recorded adds nothing.
+                        if !is_token(name)
+                            || compare_no_case(name, b"h2c")
+                            || list_elements(&self.upgrade_offer)
+                                .any(|known| compare_no_case(known, name))
+                        {
+                            continue;
+                        }
+                        if recorded == MAX_UPGRADE_OFFER_NAMES {
+                            break 'lines;
+                        }
+                        self.upgrade_offer.extend_from_slice(name);
+                        self.upgrade_offer.push(b',');
+                        recorded += 1;
+                    }
+                }
+            }
+        }
+        // Post: an offer is recorded only when the request asks, and it then
+        // holds at most `MAX_UPGRADE_OFFER_NAMES` distinct token names, none
+        // of them h2c.
+        debug_assert!(
+            self.upgrade_requested || self.upgrade_offer.is_empty(),
+            "a request that asks for no upgrade offers nothing"
+        );
+        debug_assert!(
+            list_elements(&self.upgrade_offer).count() <= MAX_UPGRADE_OFFER_NAMES
+                && list_elements(&self.upgrade_offer)
+                    .all(|name| is_token(name) && !compare_no_case(name, b"h2c")),
+            "the recorded offer holds at most MAX_UPGRADE_OFFER_NAMES token names, none h2c"
+        );
     }
 
     pub(crate) fn set_cluster_metrics_incarnation(
@@ -2038,8 +2192,9 @@ impl HttpContext {
             merge_connection_options_into_close(request, true);
         }
         // Read after the shutdown merge above, which may have withdrawn the
-        // upgrade: what is recorded is what the backend is asked.
-        self.upgrade_requested = requests_upgrade(request);
+        // upgrade: what is recorded is what the backend is asked, with the
+        // protocols it is offered.
+        self.record_upgrade_request(request);
         debug_assert!(
             !(self.closing && self.upgrade_requested),
             "a shutting-down request must never ask for an upgrade"
@@ -2183,8 +2338,21 @@ impl HttpContext {
         // `websocket h2c`), or an operator edit offering h2c beside another
         // protocol, makes the request ask; a backend that switched to h2c on
         // it would otherwise tunnel the client connection as raw HTTP/2
-        // (h2c smuggling). Only a 101 is scanned, and only when the request
-        // asked.
+        // (h2c smuggling).
+        //
+        // Last, a 101 to a request that asked must switch to a protocol that
+        // request offered, and name it (RFC 9110 §7.8): its `Upgrade` must
+        // list at least one protocol, each a token with an optional
+        // `/version` token, and only protocols of the forwarded offer
+        // (`switches_only_to_offered_protocols`, against
+        // `HttpContext::upgrade_offer`), so a 101 echoing a lenient spelling
+        // of h2c is refused here. A 101 with no `Upgrade`, or naming
+        // another protocol, comes from a backend that switched to nothing
+        // the client asked for: one that answers a client-chosen status (an
+        // httpbin-style `/status/101`) keeps speaking HTTP/1.1, and the
+        // tunnel would carry the client's next requests to it unrouted, past
+        // `required_auth` and deny frontends on the same backend. Only a 101
+        // is scanned, and only when the request asked.
         if matches!(
             response.detached.status_line,
             kawa::StatusLine::Response { code: 101, .. }
@@ -2193,7 +2361,10 @@ impl HttpContext {
                 && lists_field(response, b"upgrade", |val| {
                     list_elements(val).any(is_h2c_protocol)
                 });
-            if !self.upgrade_requested || names_h2c {
+            let switches_to_unoffered = self.upgrade_requested
+                && !names_h2c
+                && !switches_only_to_offered_protocols(response, &self.upgrade_offer);
+            if !self.upgrade_requested || names_h2c || switches_to_unoffered {
                 incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
                 if names_h2c {
                     warn!(
@@ -2202,6 +2373,15 @@ impl HttpContext {
                     );
                     response.parsing_phase.error(
                         "101 Switching Protocols names h2c, which Sōzu never forwards".into(),
+                    );
+                } else if switches_to_unoffered {
+                    warn!(
+                        "{} rejecting response: 101 Switching Protocols names no protocol, or one the request did not offer",
+                        self.log_context()
+                    );
+                    response.parsing_phase.error(
+                        "101 Switching Protocols names no protocol, or one the request did not offer"
+                            .into(),
                     );
                 } else {
                     warn!(
@@ -2220,11 +2400,15 @@ impl HttpContext {
                 );
                 return;
             }
-            // Post: a forwarded 101 answers a request that asked, and
-            // names no h2c.
+            // Post: a forwarded 101 answers a request that asked, names no
+            // h2c, and names only protocols that request offered.
             debug_assert!(
-                self.upgrade_requested && !names_h2c,
-                "only a requested 101 that names no h2c may be forwarded"
+                self.upgrade_requested && !names_h2c && !switches_to_unoffered,
+                "only a requested 101 that names no h2c and only offered protocols may be forwarded"
+            );
+            debug_assert!(
+                !self.upgrade_offer.is_empty(),
+                "a forwarded 101 answers a request that offered a protocol"
             );
         }
 
@@ -2699,8 +2883,11 @@ impl HttpContext {
         self.trailer_fields = 0;
         self.backends_unavailable = false;
         // A stale `true` would let the next request's backend answer 101 to
-        // a request that never asked for it.
+        // a request that never asked for it, and a stale offer would let it
+        // name a protocol only the previous request offered. `clear` keeps
+        // the offer's capacity, so a connection allocates for it once.
         self.upgrade_requested = false;
+        self.upgrade_offer.clear();
         // Note: tls_server_name, tls_version, tls_cipher, tls_alpn,
         // strict_sni_binding, elide_x_real_ip, send_x_real_ip,
         // forwarded_headers and max_trailer_fields are
@@ -2724,7 +2911,8 @@ impl HttpContext {
                 && self.headers_response.is_empty()
                 && self.trailer_fields == 0
                 && !self.backends_unavailable
-                && !self.upgrade_requested,
+                && !self.upgrade_requested
+                && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
         );
         debug_assert!(
@@ -2982,6 +3170,7 @@ mod tests {
             mode: HeaderEditMode::Append,
         });
         ctx.upgrade_requested = true;
+        ctx.upgrade_offer.extend_from_slice(b"websocket,");
 
         ctx.reset(Ulid::generate());
 
@@ -3013,8 +3202,10 @@ mod tests {
         assert!(ctx.frontend_redirect_template.is_none());
         assert!(ctx.redirect_status.is_none());
         // One request asking for an upgrade must not let the backend of the
-        // next one switch the connection with a 101 it was never asked for.
+        // next one switch the connection with a 101 it was never asked for,
+        // nor to a protocol only the previous request offered.
         assert!(!ctx.upgrade_requested);
+        assert!(ctx.upgrade_offer.is_empty());
     }
 
     #[test]
@@ -6130,30 +6321,20 @@ mod tests {
     }
 
     /// The negative space of the h2c clause: it reads whole elements of
-    /// the response's `Upgrade`, so a 101 that names another protocol, or
-    /// none, still answers a request that asked. A 101 with no `Upgrade`
-    /// (or one echoing a lenient spelling that is not the h2c element) to a
-    /// lenient h2c offer is therefore still forwarded: the clause refuses
-    /// a 101 that lists h2c, not every 101 to a request whose offer
-    /// mentions it.
+    /// the response's `Upgrade`, so a 101 that names another protocol the
+    /// request offered still answers it: the clause refuses a 101 that
+    /// lists h2c, not every 101 to a request whose offer mentions it. A 101
+    /// with no `Upgrade`, or echoing a lenient spelling of h2c that is not a
+    /// token (`"h2c"`, `h2c;q=1`), names nothing the request offered and is
+    /// refused (`a_101_switching_to_no_offered_protocol_is_refused`).
     #[test]
     fn a_101_not_naming_h2c_still_answers_an_upgrade_request() {
-        let cases: [(&str, &[u8], &[u8]); 4] = [
+        let cases: [(&str, &[u8], &[u8]); 2] = [
             ("a WebSocket 101", UPGRADE_REQUEST, SWITCHING_PROTOCOLS),
             (
                 "a protocol that only starts with h2c",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2cx\r\nConnection: Upgrade\r\n\r\n",
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2cx\r\n\r\n",
-            ),
-            (
-                "a bare 101 to a quoted h2c offer",
-                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
-                b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
-            ),
-            (
-                "a 101 echoing a quoted h2c offer",
-                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
-                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \"h2c\"\r\n\r\n",
             ),
         ];
         for (label, request, response) in cases {
@@ -6167,6 +6348,370 @@ mod tests {
             );
             assert_eq!(ctx.status, Some(101), "{label}: the 101 is recorded");
         }
+    }
+
+    // ── a 101 switches only to a protocol the request offered ──────────
+
+    /// A 101 head carrying `fields` (each line ending in CRLF).
+    fn switching_protocols(fields: &str) -> Vec<u8> {
+        format!("HTTP/1.1 101 Switching Protocols\r\n{fields}\r\n").into_bytes()
+    }
+
+    /// A WebSocket-style upgrade request whose `Upgrade` lines are
+    /// `upgrade` (each line ending in CRLF).
+    fn upgrade_request(upgrade: &str) -> Vec<u8> {
+        format!("GET /chat HTTP/1.1\r\nHost: example.com\r\n{upgrade}Connection: Upgrade\r\n\r\n")
+            .into_bytes()
+    }
+
+    /// RFC 9110 §7.8: a server that sends 101 sends an `Upgrade` field
+    /// naming the protocol(s) it switches to, and must not switch to one
+    /// the client did not indicate. A 101 to a request that asked must
+    /// therefore name at least one protocol, and only protocols the
+    /// forwarded request offered (`HttpContext::upgrade_offer`). Any other
+    /// switches to nothing the client asked for: a backend that merely
+    /// answers a client-chosen status keeps speaking HTTP/1.1, and the
+    /// tunnel would carry the client's next requests to it unrouted, past
+    /// `required_auth`. It fails the parse, as the unsolicited 101 does, and
+    /// its status is never recorded.
+    ///
+    /// An element of the 101's `Upgrade` must also have the RFC 9110 §7.8
+    /// form, `protocol-name ["/" protocol-version]` with both parts tokens
+    /// (§5.6.2): a 101 echoing a lenient spelling the request offered
+    /// (`"h2c"`, `h2c;q=1`, `websocket h2c`) names nothing Sōzu can tell
+    /// apart from h2c, so it is refused like an unoffered protocol, while the
+    /// offer itself is still forwarded as the client wrote it. RFC 2817's own
+    /// example, a 101 naming `TLS/1.0, HTTP/1.1` to a `TLS/1.0` offer, names
+    /// a protocol that was not offered. A protocol offered past the
+    /// `MAX_UPGRADE_OFFER_NAMES` distinct names a request records is not
+    /// recorded, so a 101 naming it is refused too.
+    ///
+    /// Every row is judged before the test fails, so one run lists each row
+    /// that went wrong.
+    ///
+    /// TO SEE THIS RED: drop the offered-protocol clause of the 101 check of
+    /// `HttpContext::on_response_headers`; every row parses clean.
+    #[test]
+    fn a_101_switching_to_no_offered_protocol_is_refused() {
+        let websocket = upgrade_request("Upgrade: websocket\r\n");
+        let quoted_h2c = upgrade_request("Upgrade: \"h2c\"\r\n");
+        let past_the_bound =
+            upgrade_request("Upgrade: p1, p2, p3, p4, p5, p6, p7, p8, websocket\r\n");
+        let cases: [(&str, &[u8], &str); 22] = [
+            ("a bare 101", &websocket, ""),
+            (
+                "Connection: Upgrade alone",
+                &websocket,
+                "Connection: Upgrade\r\n",
+            ),
+            (
+                "an empty Upgrade",
+                &websocket,
+                "Upgrade: \r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an Upgrade of empty elements",
+                &websocket,
+                "Upgrade: , ,\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "another protocol",
+                &websocket,
+                "Upgrade: bar\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an offered protocol listed beside another",
+                &websocket,
+                "Upgrade: websocket, bar\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "another protocol on a second Upgrade line",
+                &websocket,
+                "Upgrade: websocket\r\nUpgrade: bar\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a protocol that only starts with the offered one",
+                &websocket,
+                "Upgrade: websocketx\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a version with no protocol name",
+                &websocket,
+                "Upgrade: /13\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a quoted h2c answering a WebSocket offer",
+                &websocket,
+                "Upgrade: \"h2c\"\r\nConnection: Upgrade\r\n",
+            ),
+            ("a bare 101 to a quoted h2c offer", &quoted_h2c, ""),
+            (
+                "WebSocket answering a quoted h2c offer",
+                &quoted_h2c,
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a 101 echoing a quoted h2c offer",
+                &quoted_h2c,
+                "Upgrade: \"h2c\"\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a 101 echoing an h2c offer carrying a parameter",
+                &upgrade_request("Upgrade: h2c;q=1\r\n"),
+                "Upgrade: h2c;q=1\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a 101 echoing a space-separated offer",
+                &upgrade_request("Upgrade: websocket h2c\r\n"),
+                "Upgrade: websocket h2c\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a 101 echoing a quoted offer of the offered protocol",
+                &upgrade_request("Upgrade: \"websocket\"\r\n"),
+                "Upgrade: \"websocket\"\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an offered protocol carrying a parameter",
+                &websocket,
+                "Upgrade: websocket;q=1\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an empty version",
+                &websocket,
+                "Upgrade: websocket/\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a version that is not a token",
+                &websocket,
+                "Upgrade: websocket/\"13\"\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "two versions",
+                &websocket,
+                "Upgrade: websocket/13/8\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "RFC 2817: TLS then HTTP/1.1 to a TLS offer",
+                &upgrade_request("Upgrade: TLS/1.0\r\n"),
+                "Upgrade: TLS/1.0, HTTP/1.1\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a protocol offered past the recorded bound",
+                &past_the_bound,
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, request, fields) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, request, &switching_protocols(fields));
+            assert!(asked, "{label}: premise — the request asks for an upgrade");
+            if !kawa.is_error()
+                || !format!("{:?}", kawa.parsing_phase).contains("the request did not offer")
+                || ctx.status == Some(101)
+            {
+                failures.push(format!(
+                    "{label}: must fail the response through the offered-protocol clause \
+                     and record no 101, got {:?}, status {:?}",
+                    kawa.parsing_phase, ctx.status
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "a 101 switching to no offered protocol was let through:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The positive space of the same rule: a 101 naming protocols the
+    /// request offered is forwarded. Protocols are compared by name, the
+    /// part before any `/version` (`upgrade_protocol_name`), without case,
+    /// across comma lists and several lines on either side, so a WebSocket
+    /// server answering `websocket` to a browser's `WebSocket` offer, or a
+    /// 101 naming one protocol of a multi-protocol offer, still switches.
+    /// A WebSocket offered beside an h2c that Sōzu strips is offered alone.
+    /// The `MAX_UPGRADE_OFFER_NAMES` bound counts distinct names, so a
+    /// protocol offered eighth is still recorded, and an offer that repeats
+    /// a name spends one place on it.
+    ///
+    /// TO SEE THIS RED: compare whole elements, case-sensitively, in
+    /// `switches_only_to_offered_protocols`.
+    #[test]
+    fn a_101_switching_to_an_offered_protocol_is_forwarded() {
+        let cases: [(&str, Vec<u8>, &str); 13] = [
+            (
+                "the offered protocol",
+                upgrade_request("Upgrade: websocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a WebSocket offer answered websocket",
+                upgrade_request("Upgrade: WebSocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an upper-case answer",
+                upgrade_request("Upgrade: websocket\r\n"),
+                "Upgrade: WEBSOCKET\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a version on the answer",
+                upgrade_request("Upgrade: websocket\r\n"),
+                "Upgrade: websocket/13\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a version on the offer",
+                upgrade_request("Upgrade: websocket/13\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "one protocol of a multi-protocol offer",
+                upgrade_request("Upgrade: websocket, chat\r\n"),
+                "Upgrade: chat\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "both offered protocols, in another order",
+                upgrade_request("Upgrade: websocket, chat\r\n"),
+                "Upgrade: chat, websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an offer over two Upgrade lines",
+                upgrade_request("Upgrade: chat\r\nUpgrade: websocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an answer over two Upgrade lines, with empty elements",
+                upgrade_request("Upgrade: websocket, chat\r\n"),
+                "Upgrade: , websocket ,\r\nUpgrade: chat\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "WebSocket offered beside a stripped h2c",
+                upgrade_request("Upgrade: h2c, websocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "a versioned protocol answered with its version",
+                upgrade_request("Upgrade: SPDY/3.1\r\n"),
+                "Upgrade: SPDY/3.1\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "the eighth distinct protocol offered",
+                upgrade_request("Upgrade: p1, p2, p3, p4, p5, p6, p7, websocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+            (
+                "an offer repeating a name counts it once",
+                upgrade_request("Upgrade: p1, P1, p1/2, p2, p3, p4, p5, p6, p7, websocket\r\n"),
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            ),
+        ];
+        for (label, request, fields) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+            let (asked, kawa, ctx) = answer(&mut pool, &request, &switching_protocols(fields));
+            assert!(asked, "{label}: premise — the request asks for an upgrade");
+            assert!(
+                !kawa.is_error(),
+                "{label}: the 101 must parse, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_eq!(ctx.status, Some(101), "{label}: the 101 is recorded");
+        }
+    }
+
+    /// The offer a 101 is judged against is the forwarded one, recorded
+    /// only for a request that asks for an upgrade: any other request
+    /// leaves it empty and unallocated. What is recorded is the distinct
+    /// protocol names a 101 could name, at most `MAX_UPGRADE_OFFER_NAMES`
+    /// of them in offer order: a name is kept once whatever its case or
+    /// version, and a protocol Sōzu strips (h2c) or a name that is not a
+    /// token (`"h2c"`) is not recorded, though the request still asks.
+    ///
+    /// Every row is judged before the test fails, so one run lists each row
+    /// that went wrong.
+    ///
+    /// TO SEE THIS RED: fill `HttpContext::upgrade_offer` in
+    /// `HttpContext::record_upgrade_request` whether or not the request asks,
+    /// or drop its bound.
+    #[test]
+    fn only_an_upgrade_request_records_the_protocols_it_offers() {
+        let past_the_bound =
+            upgrade_request("Upgrade: p1, p2, p3, p4, p5, p6, p7, p8, p9, p10\r\n");
+        let cases: [(&str, &[u8], bool, &[&str]); 8] = [
+            (
+                "a plain GET",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                false,
+                &[],
+            ),
+            (
+                "Upgrade not nominated by Connection",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                false,
+                &[],
+            ),
+            (
+                "an h2c offer, stripped",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                false,
+                &[],
+            ),
+            ("a WebSocket offer", UPGRADE_REQUEST, true, &["websocket"]),
+            (
+                "WebSocket and chat beside h2c, on two lines",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket, h2c\r\nUpgrade: chat/2\r\nConnection: Upgrade\r\n\r\n",
+                true,
+                &["websocket", "chat"],
+            ),
+            (
+                "a quoted h2c offer asks but names no token",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: \"h2c\"\r\nConnection: Upgrade\r\n\r\n",
+                true,
+                &[],
+            ),
+            (
+                "a name repeated in another case or version is recorded once",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket, WebSocket\r\nUpgrade: websocket/13\r\nConnection: Upgrade\r\n\r\n",
+                true,
+                &["websocket"],
+            ),
+            (
+                "ten distinct names record the first eight",
+                &past_the_bound,
+                true,
+                &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, request, asks, offered) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (_kawa, ctx) = parse_request(&mut pool, request);
+            let recorded: Vec<String> = list_elements(&ctx.upgrade_offer)
+                .map(|element| String::from_utf8_lossy(element).into_owned())
+                .collect();
+            if recorded != offered {
+                failures.push(format!(
+                    "{label}: recorded {recorded:?}, expected {offered:?}"
+                ));
+            }
+            if ctx.upgrade_requested != asks {
+                failures.push(format!(
+                    "{label}: asks for an upgrade is {}, expected {asks}",
+                    ctx.upgrade_requested
+                ));
+            }
+            if !asks && ctx.upgrade_offer.capacity() != 0 {
+                failures.push(format!(
+                    "{label}: a request that asks for no upgrade allocated {} bytes for an offer",
+                    ctx.upgrade_offer.capacity()
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the recorded upgrade offer is wrong:\n{}",
+            failures.join("\n")
+        );
     }
 
     // ── chunked request trailers: elision and field bound ──────────────

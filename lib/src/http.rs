@@ -984,7 +984,8 @@ pub type Hostname = String;
 ///   (`lib/src/protocol/kawa_h1/editor.rs`) removes the `h2c` protocol from
 ///   `Upgrade`, every `HTTP2-Settings` field and the `Connection` options
 ///   that nominated them, so the backend answers in HTTP/1.1; other
-///   `Upgrade` protocols, such as `websocket`, are forwarded. A backend 101
+///   `Upgrade` protocols, such as `websocket`, are forwarded, and a backend
+///   101 must name only protocols the forwarded request offered. A backend 101
 ///   to an upgrade request offering only h2c (`requests_upgrade`, same
 ///   file), or one whose own `Upgrade` lists h2c
 ///   (`HttpContext::on_response_headers`, same file), is refused with a
