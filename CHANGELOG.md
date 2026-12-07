@@ -61,6 +61,108 @@
 ### Security
 
 - On an HTTP/1.x frontend, a client could make the next hop delete the headers Sōzu adds. Sōzu read the client's `Connection` header only for `close`, removed none of the fields it named and forwarded it as sent. After the client's fields Sōzu appends its forwarding headers (`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Port` under the listener's `forwarded_headers` modes `both`, the default, and `x_forwarded`, `Forwarded` under `both` and `rfc7239`, none under `none`, and `X-Real-IP` with `send_x_real_ip`), and the operator's request header edits are appended later, at routing. A client sending `Connection: keep-alive, X-Forwarded-For, Forwarded, X-Real-IP, X-Edge-Verified` had a next hop that follows RFC 9110 §7.6.1, such as Go's `httputil.ReverseProxy` or Apache `mod_proxy_http`, take that list for Sōzu's own, delete those fields as hop-by-hop and rebuild `X-Forwarded-For` from Sōzu's address alone: the application lost the client address Sōzu attested and every header an operator edit added. A backend's `Connection` did the same to `Sozu-Id` and the response header edits for a proxy between Sōzu and the client, measured through Go's `httputil.ReverseProxy`, and would have done so to HSTS. Only deployments with a further HTTP/1.x proxy behind or in front of Sōzu were exposed; HTTP/2 clients cannot send `Connection`, and an HTTP/2 backend never received it. Sōzu now follows RFC 9110 §7.6.1 on requests and responses alike, except for the options it acts on itself: it removes every field a `Connection` option names before routing, so header predicates, Basic auth and the backend see the same fields, and forwards `Connection` with only `close`, `keep-alive` and `upgrade`, the line kept as sent when nothing is dropped and removed when nothing remains; the `Keep-Alive` and `Upgrade` fields those kept options name are forwarded with them. Unknown connection options and the fields they name are no longer forwarded: a client `X-Forwarded-For` or `Forwarded` named that way is removed, and replaced by Sōzu's own, which starts at the real peer, in the modes that add it; a named `Cookie` removes every cookie including the sticky-session one; a named `Authorization` is removed before Basic auth reads it; and a named `TE` removes `TE: trailers`, also towards an HTTP/2 backend. `Host`, `Content-Length` and `Transfer-Encoding` are never removed on a peer's say-so; only the option naming them is dropped. While Sōzu shuts down, and on a non-persistent HTTP/1.0 response, the forwarded line is now `Connection: close` without the peer's other options. A WebSocket upgrade is forwarded as before. A nominated `User-Agent` is no longer recorded in the access log, and a nominated `X-Request-Id` is replaced by one Sōzu generates, which the access log records. Deployment order: behind an upstream proxy that forwards `Connection` as it received it, a client can now make Sōzu remove that proxy's `X-Forwarded-For` or `Forwarded`, so the backend takes the proxy for the client; upgrade the outermost hop first, or make it remove `Connection` as RFC 9110 §7.6.1 requires.
+<!-- changelog-slot:state-replay-rule-order -->
+
+### Security
+
+- **A worker built from the main process's state, or a listener added back, could serve a
+  protected path without credentials.** A worker appends the rules it receives, and their order
+  decides which one answers: in the routing trie a method-less `EQUALS`, `REGEX` or
+  `REGEX_PATH` rule of a hostname loses to a later match, and the `PRE` rules of a listener,
+  like its `POST` rules, answer with the first match whatever their hostname. The main process
+  kept HTTP and HTTPS frontends sorted by address, hostname, path and method, and handed them
+  over in that order to every worker it built from its state: a worker restarted after a crash
+  or by `sozu worker upgrade`, and every worker of a `sozu upgrade`. `sozu state save` wrote
+  them in that order too, and `sozu state load` applies a file's requests in the order the file
+  lists them. Each worker kept its own copy sorted the same way, and replayed it in that order
+  into a listener added back on an address whose last listener had been removed. A
+  configuration declared as `doc/configure.md` recommends then lost its protection on the next
+  such worker while the worker started from the file kept it: an open `PREFIX /admin` or
+  `REGEX /.*` followed by an `EQUALS /admin` with `required_auth = true`; an open `REGEX /.*`
+  followed by a protected `REGEX_PATH /admin.*`; with `position = "PRE"`, a protected `/admin`
+  declared before an open `/` on the same hostname, or before an open rule on `*.example.com`,
+  on a regex hostname or on `*`; with `position = "POST"`, the same across hostnames. Each
+  answered `GET /admin` with 401 at start and with 200, without credentials, after the
+  replacement, after a save then load, and after `sozu listener http remove` then `add` on its
+  address. On the code before this change, the replay script reproduced every case for every
+  shape but two: a protected `PRE` rule before an open one on a regex hostname, which the e2e
+  tests below reproduce for a worker built from the state and for a listener added back, and
+  one before an open `PRE` rule on `*`, read in the code, not run. Those e2e tests fail there
+  for a worker built from the state and for a listener added back; the save then load case
+  rests on the replay script alone. At start, the clusters of the configuration file also came
+  in `HashMap` order, so rules declared in two clusters arrived in an order that changed from
+  one start of the same file to the next (reproduced with the replay script: in five runs of
+  12 starts of one file, between 2 and 9 starts answered a protected `/admin` without
+  credentials; no test in this change starts an earlier release).
+
+  **What changes.** The main process and each worker number every HTTP and HTTPS frontend when
+  it is added. They replay the `PRE` rules of each address in that order whatever their
+  hostname, then the trie rules hostname by hostname, each hostname's in that order, then the
+  `POST` rules in that order, to a new worker, into a `sozu state save` file, and, from each
+  worker's own state, into a listener added back. Removing a frontend and adding it again
+  numbers it last, as the running workers append it last. At start the clusters are sent sorted
+  by cluster id, each with its frontends in file order: when rules whose order matters route to
+  different backends, name their clusters so that they sort in that order, for example `10-web`
+  before `20-static`, since the ids sort bytewise (`10-x` before `9-x`).
+
+  **BREAKING (library API) — `ConfigState` fields, equality and `diff` order.** `ConfigState`
+  gains three public serialized fields: `http_fronts_order` and `https_fronts_order`
+  (`BTreeMap<String, u64>`, the arrival number of each frontend under its route key, omitted
+  when empty) and `next_front_order` (`u64`, the next number, omitted when zero). It gains two
+  public methods, `ConfigState::http_fronts_in_replay_order` and
+  `ConfigState::https_fronts_in_replay_order`, which take an optional listener address. The
+  public `ConfigState::diff` now emits the HTTP and HTTPS frontend adds in the other state's
+  replay order instead of route-key order. The numbers stay out of `ConfigState::hash_state`,
+  so a main process and the workers it built from its state still hash equal. `ConfigState` no
+  longer derives `PartialEq`: its `==` compares every other field as before and the HTTP and
+  HTTPS frontends in replay order, not the numbers or the counter, so a state and the state its
+  replay builds compare equal and the same frontends replayed in another order do not. That
+  replay lists the `PRE` rules, and the `POST` rules, of every listener address together by
+  arrival, so two states whose routers answer every request alike compare unequal when the
+  `PRE` (or `POST`) rules of two addresses were added in another relative order; no production
+  code compares states with `==`, the main process and its workers compare
+  `ConfigState::hash_state`. The protobuf schema and the `sozu state save` file format do not
+  change, and a release without the fields ignores them. The two maps repeat every HTTP and
+  HTTPS route key with its number, in the main process, in each worker and in the
+  `sozu upgrade` payload: a state of 100,000 frontends (1,000 hostnames of 100 path rules)
+  serializes to 24,389,174 bytes instead of 19,100,236, 27.7% more. A downstream exhaustive
+  `ConfigState` struct literal must name the three fields, and a direct write to the public
+  `http_fronts` or `https_fronts` map bypasses the numbering and is unsupported.
+
+  **Upgrading.** A state written by an earlier release numbers nothing. A main process that
+  inherits one, through the `sozu upgrade` that installs this release, replays the `PRE` list,
+  each trie hostname and the `POST` list in the old sorted order, ahead of the frontends added
+  since: the workers that upgrade builds get that order, which is the order a restarted worker
+  of the earlier release got. Where a list or a hostname depends on its order, stop and start
+  Sōzu from its configuration file, or remove its rules and add them again in the intended
+  order; a frontend added outside the configuration file has no other record of its order.
+
+  **Still open.** Two regex hostnames that overlap are replayed in key order, while the trie
+  tries them in the order they were declared: a protected rule on `/app[0-9]+/.example.com`
+  declared before an open `REGEX /.*` on `/[a-z0-9]+/.example.com` protects
+  `app1.example.com/admin` on the running workers and not on a new worker, since `[` sorts
+  before `a`; `overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order` pins
+  that replay order, the trie's declaration order was run in a router test outside this change,
+  and what each worker answers was read in the code, not run. Two spellings of one
+  internationalized hostname are replayed one after the other in key order: an open `REGEX /.*`
+  on `xn--bcher-kva.test` added before a protected `EQUALS /admin` on `bücher.test` is replayed
+  after it, and answers `/admin` (read in the code, not run). A frontend removal every worker
+  refuses, which happens only when no worker's router holds the rule, puts the frontend back
+  last: with the last listener of an address removed, removing a protected `PRE` rule added
+  before an open catch-all brings it back after the catch-all (read in the code, not run).
+
+  Covered by `the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added`,
+  `the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`,
+  `between_hostnames_the_trie_rules_keep_the_key_order`,
+  `removing_a_cluster_forgets_the_order_of_its_frontends`,
+  `a_state_without_its_counter_numbers_after_its_highest_number`,
+  `the_arrival_numbers_stay_out_of_the_state_hash` and
+  `a_removal_leaves_no_arrival_number_behind` (`command/src/state.rs`),
+  `clusters_are_generated_in_cluster_id_order_and_frontends_in_file_order`
+  (`command/src/config.rs`), `test_a_worker_built_from_the_state_keeps_protecting_admin`,
+  `test_an_http_listener_added_back_keeps_protecting_admin` and
+  `test_an_https_listener_added_back_keeps_protecting_admin`
+  (`e2e/src/tests/state_replay_rule_order_tests.rs`).
 
 ## 2.3.8 - 2026-12-05
 

@@ -5901,7 +5901,13 @@ impl Config {
             count += 1;
         }
 
-        for cluster in self.clusters.values() {
+        // In cluster id order, not `HashMap` order: the frontends of one
+        // hostname may be spread over several clusters, a worker appends them
+        // in the order they come, and that order decides which path rule
+        // answers. Inside a cluster they keep the order of its `frontends`.
+        let mut clusters: Vec<(&String, &ClusterConfig)> = self.clusters.iter().collect();
+        clusters.sort_unstable_by_key(|(id, _)| *id);
+        for (_, cluster) in clusters {
             let mut orders = cluster.generate_requests()?;
             for content in orders.drain(..) {
                 v.push(WorkerRequest {
@@ -9117,6 +9123,79 @@ mod tests {
 
         assert_eq!(add_listener_count, 2);
         assert_eq!(activate_listener_count, 2);
+    }
+
+    /// The path rules of one hostname may be declared in several clusters,
+    /// a worker appends them in the order they come and which rule answers
+    /// depends on it. The clusters used to come in `HashMap` order, so the
+    /// same file could protect `/admin` on one start and not on the next.
+    /// They now come in cluster id order, and the frontends of one cluster
+    /// in the order the file lists them.
+    ///
+    /// To SEE THIS RED: in `Config::generate_config_messages`, iterate
+    /// `self.clusters.values()` again (eight clusters come sorted by chance
+    /// once in 40320 runs).
+    #[test]
+    fn clusters_are_generated_in_cluster_id_order_and_frontends_in_file_order() {
+        let ids = [
+            "golf", "alpha", "hotel", "charlie", "foxtrot", "bravo", "echo", "delta",
+        ];
+        let mut toml_content = String::from(
+            r#"
+            command_socket = "/tmp/sozu_test.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address = "0.0.0.0:8080"
+            "#,
+        );
+        for id in ids {
+            toml_content.push_str(&format!(
+                r#"
+            [clusters.{id}]
+            protocol = "http"
+            frontends = [
+              {{ address = "0.0.0.0:8080", hostname = "e.test", path = "/{id}/z" }},
+              {{ address = "0.0.0.0:8080", hostname = "e.test", path = "/{id}/a" }},
+            ]
+            backends = [ {{ address = "127.0.0.1:1026" }} ]
+            "#
+            ));
+        }
+        let file_config: FileConfig =
+            toml::from_str(&toml_content).expect("Could not parse TOML config");
+        let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+            .into_config()
+            .expect("Could not build config");
+
+        let messages = config
+            .generate_config_messages()
+            .expect("Could not generate config messages");
+
+        let mut sorted = ids.map(String::from);
+        sorted.sort();
+        let clusters: Vec<String> = messages
+            .iter()
+            .filter_map(|m| match &m.content.request_type {
+                Some(RequestType::AddCluster(cluster)) => Some(cluster.cluster_id.to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clusters, sorted);
+
+        let frontends: Vec<String> = messages
+            .iter()
+            .filter_map(|m| match &m.content.request_type {
+                Some(RequestType::AddHttpFrontend(front)) => Some(front.path.value.to_owned()),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = sorted
+            .iter()
+            .flat_map(|id| [format!("/{id}/z"), format!("/{id}/a")])
+            .collect();
+        assert_eq!(frontends, expected);
     }
 
     #[test]

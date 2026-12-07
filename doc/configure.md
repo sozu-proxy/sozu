@@ -180,8 +180,10 @@ interface = "wg0"
 - Removing the last listener on an address does not remove its frontends or TLS
   certificates from the configuration state. Adding a listener for that
   protocol and address again restores those retained objects before the add is
-  acknowledged. If restoration fails, the worker discards only the new
-  listener and reports the add as failed; existing listeners are left intact.
+  acknowledged, in the order the rules were added (see "Rule order within `PRE`
+  and `POST`"). If restoration fails, the worker
+  discards only the new listener and reports the add as failed; existing
+  listeners are left intact.
 - `interface` cannot be patched with `sozu listener <protocol> update`: moving a
   listener to another interface means removing it and adding it again. An update
   names its listener by address, and is refused when several listeners share
@@ -3206,6 +3208,10 @@ Keep overlapping `REGEX`/`EQUALS` path rules either mutually exclusive or
 deliberately ordered. "Most specific first" is the right instinct only for rules
 that carry a matching `method`; without one, a later rule wins, so the order to
 write is most specific *last*. Only `PREFIX`-against-`PREFIX` sorts itself out.
+"Declared" means received by the worker: that is the order of the configuration
+file within one cluster, but rules spread over several clusters arrive in the
+order of their cluster ids. "Rule order within `PRE` and `POST`" below lists
+what decides that order, for the trie as for those two lists.
 
 None of that carries over to hostnames, which have a precedence order of their
 own — see the next section.
@@ -3333,16 +3339,25 @@ file, has it replaced the same way.
 ### Rule order within `PRE` and `POST`
 
 The three positions are consulted in a fixed order: every `PRE` rule, then the
-routing trie, then every `POST` rule. Inside the trie, precedence comes from
-hostname specificity and the path rules described above, not from the order of
-the frontends. `PRE` and `POST` are different: each is a plain list, scanned
-from the start, and the **first** rule whose hostname, path and method all match
-answers the request (`Router::lookup`). A worker appends each new rule to the
-end of its list and ignores a second rule on the same hostname, path and method
-(`Router::add_pre_rule`, `Router::add_post_rule`).
+routing trie, then every `POST` rule. Inside the trie, hostname specificity
+comes first and does not depend on the order of the frontends, except between
+two regex segments that overlap, which are tried in the order they were
+declared (see "Regex hostname segments"). The path rules of one hostname do: a
+worker appends them to that hostname's list in the order they reach it
+(`Router::add_tree_rule`), and a method-less `EQUALS`, `REGEX` or `REGEX_PATH`
+rule loses to a later match, as described in "When declaration order decides"
+above. `PRE` and `POST` are plain lists, one of each per listener, scanned from
+the start, and the **first** rule whose hostname, path and method all match
+answers the request (`Router::lookup`), whatever hostname it was declared on: a
+protected `PRE` rule on `app.example.com` only protects it if it comes before
+an open `PRE` rule on `*.example.com`, a regex hostname or `*` that also
+matches. A worker appends each new rule to the end of its list and ignores a
+second rule on the same hostname, path and method (`Router::add_pre_rule`,
+`Router::add_post_rule`).
 
-What decides a list's order is when each rule reached the worker, and that is
-not always the order of the configuration file:
+What decides that order, for the path rules of one trie hostname as for a `PRE`
+or `POST` list, is when each rule reached the worker, and that is not always the
+order of the configuration file:
 
 - **A reload does not re-apply existing frontends.** `sozu reload` re-sends
   every frontend of the file, and the main process refuses each one whose
@@ -3351,12 +3366,95 @@ not always the order of the configuration file:
   `cluster_id`, so reordering frontends in the file, or changing only the
   position or cluster of an existing one, changes nothing on a reload. A
   frontend deleted from the file is not removed either.
-- **A new worker gets the rules sorted by key.** A worker that starts, restarts
-  or is upgraded receives the saved state, which lists frontends sorted by
-  address, hostname, path and method (`ConfigState::generate_requests`), not in
-  the order they were added. Removing a frontend and adding it again moves it to
-  the end of its list on the running workers only, and the next worker starts
-  from the sorted order.
+- **Clusters start in cluster id order.** When Sōzu starts from its
+  configuration file, and for the frontends a `sozu reload` adds, the main
+  process sends the clusters sorted by cluster id, and the frontends of each
+  cluster in the order of its `frontends` list. Rules declared in two clusters
+  therefore arrive in the order of their cluster ids, not in the order the
+  clusters appear in the file. When the rules route to different backends, and
+  so cannot share a cluster, the cluster ids are the lever: they sort bytewise,
+  so digits come before uppercase letters, uppercase before lowercase, and
+  `10-x` before `9-x`. A protected `PRE` rule for `/admin` on
+  `app.example.com` in cluster `web` and an open `PRE` catch-all on
+  `*.example.com` in cluster `static` arrive catch-all first, because `s` sorts
+  before `w`; naming the clusters `10-web` and `20-static` puts the protected
+  rule first. Earlier releases sent the clusters in an order that could change
+  from one start of the same file to the next (reproduced with the replay
+  script: built from the code before this change, between 2 and 9 of 12
+  starts of one file answered a protected `/admin` without credentials, over
+  five runs; no test in this change starts an earlier release).
+- **A new worker gets the rules in the order they were added.** A worker that
+  starts, restarts or is upgraded receives the state of the main process
+  (`ConfigState::produce_initial_state`): the `PRE` rules of each address in
+  the order they were added, whatever their hostname, then the trie rules
+  hostname by hostname, each hostname's in the order they were added, then the
+  `POST` rules of each address in the order they were added. The main process
+  numbers every frontend when it is added, so the next worker gets them in the
+  order the running ones did. Removing a frontend and adding it again moves it
+  to the end, on the running workers and on the next one alike. Hostnames that
+  differ only in ASCII case count as one trie hostname. `sozu state save`
+  writes the frontends in that order. `sozu state load` is not a replay of the
+  main process's state: it applies the requests of the file in the order the
+  file lists them, to the main process and to every worker, as if they were
+  added in that order.
+- **A listener added back gets the rules in the order they were added.**
+  Removing the last listener on an address keeps its frontends, and adding a
+  listener for that protocol and address again replays them into the new
+  listener (see "Removing the last listener on an address" in the listener
+  section). Each worker replays them from its own state, in the order described
+  in the previous point. Earlier releases replayed them sorted by address,
+  hostname, path and method, so `sozu listener http remove` then `add` on the
+  same address could hand the open rule of a hostname, or of a `PRE` list,
+  first.
+- **A state from an earlier release has no order.** Earlier releases kept the
+  frontends sorted by address, hostname, path and method and replayed them in
+  that order. A main process that inherits such a state, through the
+  `sozu upgrade` that installs this release, numbers none of those frontends:
+  it replays the `PRE` list, the rules of each trie hostname and the `POST` list
+  in that sorted order, ahead of the frontends added since. The workers that
+  `sozu upgrade` builds get that order, which is the order a restarted worker
+  of the earlier release got, not necessarily the order its running workers
+  had. Where a list or a hostname depends on its order, either stop and start
+  Sōzu from its configuration file, which numbers the file's frontends in
+  cluster id order and file order, or remove every rule of that list or
+  hostname and add them again in the intended order. A frontend added outside
+  the configuration file has no other record of its order. A `sozu state load`
+  of a file an earlier release saved numbers its frontends in the sorted order
+  that file lists them.
+
+Still open, with one example each:
+
+- **Two regex hostnames that overlap are replayed in key order.** The trie tries
+  them in the order they were declared, and the replay lists trie hostnames
+  sorted by address and hostname. With a protected `/admin` rule on
+  `/app[0-9]+/.example.com` declared before an open `REGEX /.*` on
+  `/[a-z0-9]+/.example.com`, the running workers send `app1.example.com/admin`
+  to the protected rule, and a new worker, or a listener added back, to the
+  open one, because `[` sorts before `a`. Keep overlapping regex hostnames
+  mutually exclusive. The replay order is pinned by
+  `overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order`
+  (`command/src/state.rs`); the trie's declaration order was run in a router
+  test outside this change, and what each worker answers was read in the
+  code, not run.
+- **Hostnames are grouped by ASCII case only.** The router treats two
+  spellings of one internationalized hostname as one trie hostname
+  (`bücher.test`, `BÜCHER.test` and `xn--bcher-kva.test` share their routes),
+  but the state keeps each spelling apart and replays them one after the
+  other, sorted by key. An open `REGEX /.*` on `xn--bcher-kva.test` added before
+  a protected `EQUALS /admin` on `bücher.test` is replayed after it, because
+  `b` sorts before `x`, and then answers `/admin`. Write every rule of a
+  hostname with one spelling. Read in the code, not run.
+- **A removal no worker applies puts the frontend back last.** When every
+  worker refuses the removal of a frontend, or none answers it within
+  `worker_timeout`, the main process puts the frontend back in its state, and a
+  worker that refuses it puts it back in its own, as a frontend added now. A
+  worker refuses a removal only when its router does not hold the rule (no
+  listener on the address, or no such rule), so no router keeps a place for it.
+  With the last listener of an address removed, removing a protected `PRE` rule
+  added before an open `PRE` catch-all is refused by every worker, the rule
+  comes back after the catch-all, and adding the listener back replays the
+  catch-all first. Remove the rules of that list and add them again in the
+  intended order to line them up. Read in the code, not run.
 
 Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive
 rather than relying on their order.
@@ -3501,9 +3599,12 @@ no worker acknowledged never fired — it only triggers when *no* worker answers
 state, which is exactly why `sozu query frontends` lists it, and that state is
 what is replayed into every worker at launch.
 
-That replay walks the frontends in map-key order, and the key begins with the
-address and hostname — so `/test[0-9]/.example.com` is replayed **before**
+That replay walks the trie hostnames in map-key order, and the key begins with
+the address and hostname — so `/test[0-9]/.example.com` is replayed **before**
 `foo./test[0-9]/.example.com`, which is the insertion order that always worked.
+(Within one hostname the trie rules follow the order they were added, and the
+`PRE` and `POST` rules follow it whatever their hostname, see "Rule order within
+`PRE` and `POST`".)
 That is why the divergence never survives a restart: it lasts exactly as long as
 the worker that took the adds in the unlucky order. A `sozu worker upgrade`, a
 `sozu upgrade`, an automatic respawn after a worker death, or a full restart all
