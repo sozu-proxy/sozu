@@ -344,14 +344,245 @@ fn rebuild_list_field(
     true
 }
 
-/// Announce that the connection closes after `message` (RFC 9112 §9.6)
-/// without dropping the options it already lists: removing one would turn
-/// the field it nominates as hop-by-hop into an end-to-end one (RFC 9110
-/// §7.6.1). Every `Connection` line is elided and their options merged into
-/// one pushed line ending in a single `close` (`rebuild_list_field`); only
-/// the `keep-alive` the close contradicts, and a `close` already listed, are
-/// dropped. With `refuse_upgrade`, the `upgrade` option goes too, with every
-/// `Upgrade` field it nominates, so the message requests no protocol switch.
+/// Whether `option`, one element of a `Connection` list, is one Sōzu acts on
+/// itself and so forwards as its own: `close` (RFC 9112 §9.6), `keep-alive`
+/// (RFC 9112 §9.3, Appendix C.2.2) and `upgrade` (RFC 9110 §7.8), matched
+/// without case. `strip_connection_nominated_fields` drops every other one.
+fn is_own_connection_option(option: &[u8]) -> bool {
+    compare_no_case(option, b"close")
+        || compare_no_case(option, b"keep-alive")
+        || compare_no_case(option, b"upgrade")
+}
+
+/// Whether the field `name` stays in a message whose `Connection` nominates
+/// it. `Host`, `Content-Length` and `Transfer-Encoding` carry the routing
+/// and the framing Sōzu already applied: removing one on the peer's say-so
+/// would forward a message whose framing or authority differs from the one
+/// Sōzu read (kawa has already moved `Host` into the authority, so only its
+/// option goes). `Connection` is the field the strip rewrites itself.
+fn survives_nomination(name: &[u8]) -> bool {
+    compare_no_case(name, b"host")
+        || compare_no_case(name, b"content-length")
+        || compare_no_case(name, b"transfer-encoding")
+        || compare_no_case(name, b"connection")
+}
+
+/// Whether a `Connection` line is forwarded as the peer spelled it: it
+/// lists at least one option and only Sōzu's own
+/// (`is_own_connection_option`). `strip_connection_nominated_fields`
+/// rewrites every other line, an empty one included. The callbacks test it
+/// inside a header walk they already make, so a message that needs no strip
+/// pays no pass for it.
+fn keeps_connection_line(val: &[u8]) -> bool {
+    let mut options = list_elements(val).peekable();
+    options.peek().is_some() && options.all(is_own_connection_option)
+}
+
+/// The total order on field names whose equality is `compare_no_case`
+/// (`lib/src/protocol/kawa_h1/parser.rs`): bytes compared after ASCII
+/// lowercasing, which folds letters only, as `compare_no_case` does.
+fn cmp_no_case(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    left.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(right.iter().map(u8::to_ascii_lowercase))
+}
+
+/// Act as the intermediary RFC 9110 §7.6.1 describes on an HTTP/1.x
+/// message: remove every field its `Connection` lines nominate, and forward
+/// `Connection` with only the options Sōzu itself acts on
+/// (`is_own_connection_option`). Forwarded verbatim, a peer's `Connection`
+/// reads as Sōzu's own to the next hop, which then deletes the fields it
+/// names. On a request, those are the forwarding headers
+/// `HttpContext::on_request_headers` pushes after this strip and the
+/// operator's request edits, appended later at routing; on a response, the
+/// `Sozu-Id` pushed after it and the response edits and HSTS that
+/// `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) adds after the
+/// callback.
+///
+/// Called only for a message with a `Connection` line that
+/// `keeps_connection_line` refuses. Each such line is rewritten in place
+/// with Sōzu's own options as the peer
+/// spelled them, or elided when none remains, an empty line included; a
+/// line listing only Sōzu's own options is kept as sent. A field named by a
+/// dropped option is elided wherever it lies, unless it
+/// `survives_nomination`, and a nominated `Cookie` empties the cookie jar,
+/// where kawa keeps request cookies apart from the header blocks. Fields
+/// named by a kept option (`Keep-Alive`, `Upgrade`) stay nominated for the
+/// next hop: `strip_h2c_upgrade` and the shutdown merge decide the upgrade.
+///
+/// The peer chooses how many options and fields it sends, bounded only by
+/// the buffer, so no work is their product: the names are copied into one
+/// arena sized beforehand, sorted and de-duplicated without case
+/// (`cmp_no_case`), and each header name is looked up by binary search.
+/// With k nominated options, that is O((name bytes + header-name bytes) ×
+/// log k) byte comparisons, both byte counts bounded by the head. Whatever
+/// k, the strip allocates the arena and its index, each only when a field
+/// is nominated, and one buffer per rewritten line that keeps an option,
+/// sized before it is filled.
+fn strip_connection_nominated_fields(message: &mut GenericHttpStream) {
+    // Pre: the caller's folded test found a line to rewrite.
+    debug_assert!(
+        lists_field(message, b"connection", |val| !keeps_connection_line(val)),
+        "only a message with a Connection line to rewrite is stripped"
+    );
+    let buf = message.storage.buffer();
+    // The forwarded `Host`, `Content-Length` and `Transfer-Encoding` lines.
+    let framing_lines = |message: &GenericHttpStream| {
+        let buf = message.storage.buffer();
+        message
+            .blocks
+            .iter()
+            .filter(|block| match block {
+                kawa::Block::Header(header) if !header.is_elided() => {
+                    let key = header.key.data(buf);
+                    survives_nomination(key) && !compare_no_case(key, b"connection")
+                }
+                _ => false,
+            })
+            .count()
+    };
+    // Only read by the postcondition: no header walk in a release build.
+    let framing_lines_at_entry = if cfg!(debug_assertions) {
+        framing_lines(message)
+    } else {
+        0
+    };
+    // An option of a rewritten line that names a field to remove.
+    let nominates_field =
+        |option: &[u8]| !is_own_connection_option(option) && !survives_nomination(option);
+
+    // Sized first, so the arena and its index never grow.
+    let (arena_len, names_len) = message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            kawa::Block::Header(header)
+                if !header.is_elided() && compare_no_case(header.key.data(buf), b"connection") =>
+            {
+                let val = header.val.data_opt(buf).unwrap_or_default();
+                (!keeps_connection_line(val)).then_some(val)
+            }
+            _ => None,
+        })
+        .flat_map(list_elements)
+        .filter(|option| nominates_field(option))
+        .fold((0, 0), |(bytes, names), option| {
+            (bytes + option.len(), names + 1)
+        });
+    // Copied, not borrowed: a value may live in its own store, which the
+    // rewrite replaces.
+    let mut arena = Vec::with_capacity(arena_len);
+    let mut names: Vec<(usize, usize)> = Vec::with_capacity(names_len);
+    for block in &mut message.blocks {
+        if let kawa::Block::Header(header) = block
+            && !header.is_elided()
+            && compare_no_case(header.key.data(buf), b"connection")
+        {
+            let val = header.val.data_opt(buf).unwrap_or_default();
+            if keeps_connection_line(val) {
+                continue;
+            }
+            // The kept options joined by ", ", sized first: no allocation
+            // when none is kept, exactly one otherwise.
+            let kept_len = list_elements(val)
+                .filter(|option| is_own_connection_option(option))
+                .map(|option| option.len() + b", ".len())
+                .sum::<usize>()
+                .saturating_sub(b", ".len());
+            let mut kept = Vec::with_capacity(kept_len);
+            for option in list_elements(val) {
+                if is_own_connection_option(option) {
+                    if !kept.is_empty() {
+                        kept.extend_from_slice(b", ");
+                    }
+                    kept.extend_from_slice(option);
+                } else if nominates_field(option) {
+                    names.push((arena.len(), option.len()));
+                    arena.extend_from_slice(option);
+                }
+            }
+            debug_assert_eq!(
+                kept.len(),
+                kept_len,
+                "a rewritten Connection line fills exactly the buffer sized for it"
+            );
+            if kept.is_empty() {
+                header.elide();
+            } else {
+                // The kept options are elements of a value kawa parsed.
+                debug_assert!(
+                    is_crlf_free(&kept),
+                    "a rewritten Connection line must be CR/LF-free (anti-injection)"
+                );
+                header.val = kawa::Store::from_vec(kept);
+            }
+        }
+    }
+    // Exactly as sized: neither the arena nor its index reallocated.
+    debug_assert!(
+        arena.len() == arena_len && names.len() == names_len,
+        "the nominated names fill the arena and the index sized for them"
+    );
+    let name = |&(start, len): &(usize, usize)| &arena[start..start + len];
+    names.sort_unstable_by(|left, right| cmp_no_case(name(left), name(right)));
+    names.dedup_by(|left, right| compare_no_case(name(left), name(right)));
+    let nominates = |key: &[u8]| {
+        names
+            .binary_search_by(|named| cmp_no_case(name(named), key))
+            .is_ok()
+    };
+    if !names.is_empty() {
+        for block in &mut message.blocks {
+            if let kawa::Block::Header(header) = block
+                && !header.is_elided()
+                && nominates(header.key.data(buf))
+            {
+                header.elide();
+            }
+        }
+        if nominates(b"cookie") {
+            message.detached.jar.clear();
+        }
+    }
+
+    // Post: every `Connection` line left lists Sōzu's own options only...
+    debug_assert!(
+        !lists_field(message, b"connection", |val| !keeps_connection_line(val)),
+        "a forwarded Connection line lists only close, keep-alive or upgrade"
+    );
+    // ...the names are sorted and distinct, which the search relies on...
+    debug_assert!(
+        names
+            .windows(2)
+            .all(|pair| cmp_no_case(name(&pair[0]), name(&pair[1])).is_lt()),
+        "the nominated names are sorted without case and de-duplicated"
+    );
+    // ...no field a dropped option named is forwarded...
+    debug_assert!(
+        message.blocks.iter().all(|block| match block {
+            kawa::Block::Header(header) if !header.is_elided() => {
+                !nominates(header.key.data(message.storage.buffer()))
+            }
+            _ => true,
+        }) && (!nominates(b"cookie") || message.detached.jar.is_empty()),
+        "a field nominated by a dropped connection option is never forwarded"
+    );
+    // ...and no framing field went with them.
+    debug_assert_eq!(
+        framing_lines(message),
+        framing_lines_at_entry,
+        "a connection option never removes Host, Content-Length or Transfer-Encoding"
+    );
+}
+
+/// Announce that the connection closes after `message` (RFC 9112 §9.6).
+/// `strip_connection_nominated_fields` has already left only the options
+/// Sōzu acts on itself. Every `Connection` line is elided and their options
+/// merged into one pushed line ending in a single `close`
+/// (`rebuild_list_field`); the `keep-alive` the close contradicts, and a
+/// `close` already listed, are dropped. With `refuse_upgrade`, the
+/// `upgrade` option goes too, with every `Upgrade` field it nominates, so
+/// the message requests no protocol switch.
 fn merge_connection_options_into_close(message: &mut GenericHttpStream, refuse_upgrade: bool) {
     if refuse_upgrade {
         // Every element dropped: the lines are elided and none is pushed.
@@ -409,6 +640,12 @@ fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
             } else if compare_no_case(key, b"upgrade") {
                 offers_h2c |= list_elements(val).any(is_h2c_protocol);
             } else if compare_no_case(key, b"connection") {
+                // Never true from `HttpContext::on_request_headers`, where
+                // `strip_connection_nominated_fields` has already dropped
+                // the `http2-settings` option. Kept as defence in depth: this
+                // function states its own guarantee, whatever ran before it,
+                // and `a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`
+                // holds it to that.
                 lists_http2_settings |= has_connection_option(val, b"http2-settings");
                 lists_upgrade |= has_connection_option(val, b"upgrade");
             }
@@ -1707,26 +1944,33 @@ impl HttpContext {
         // still answer 400, for their invalid chunked BODY (`Hello` is not a chunk) and
         // not through this predicate — as that table's own doc comment says. Their 400 is
         // not evidence that this guard rejects an obfuscated coding.
-        let (te_count, te_all_suffix_chunked) = {
+        //
+        // The same walk flags a `Connection` line that
+        // `strip_connection_nominated_fields` must rewrite, so a request
+        // that needs no strip pays no header walk for it.
+        let (te_count, te_all_suffix_chunked, rewrites_connection_line) = {
             const CHUNKED: &[u8] = b"chunked";
             let buf0 = request.storage.buffer();
-            request
-                .blocks
-                .iter()
-                .filter_map(|block| match block {
-                    kawa::Block::Header(header)
-                        if !header.is_elided()
-                            && compare_no_case(header.key.data(buf0), b"transfer-encoding") =>
-                    {
-                        Some(header.val.data(buf0))
+            let mut te_count = 0usize;
+            let mut te_all_suffix_chunked = true;
+            let mut rewrites_connection_line = false;
+            for block in &request.blocks {
+                if let kawa::Block::Header(header) = block
+                    && !header.is_elided()
+                {
+                    let key = header.key.data(buf0);
+                    if compare_no_case(key, b"transfer-encoding") {
+                        let val = header.val.data(buf0);
+                        te_count += 1;
+                        te_all_suffix_chunked &= val.len() >= CHUNKED.len()
+                            && compare_no_case(&val[val.len() - CHUNKED.len()..], CHUNKED);
+                    } else if compare_no_case(key, b"connection") {
+                        rewrites_connection_line |=
+                            !keeps_connection_line(header.val.data_opt(buf0).unwrap_or_default());
                     }
-                    _ => None,
-                })
-                .fold((0usize, true), |(count, all_chunked), val| {
-                    let suffix_chunked = val.len() >= CHUNKED.len()
-                        && compare_no_case(&val[val.len() - CHUNKED.len()..], CHUNKED);
-                    (count + 1, all_chunked && suffix_chunked)
-                })
+                }
+            }
+            (te_count, te_all_suffix_chunked, rewrites_connection_line)
         };
         if te_count > 1
             || (te_count == 1
@@ -1770,6 +2014,31 @@ impl HttpContext {
                 .parsing_phase
                 .error("Content-Length is not 1*DIGIT".into());
             return;
+        }
+
+        // RFC 9110 §7.6.1: a field the client's `Connection` nominates is
+        // for this hop only. Removed here, after the framing checks above
+        // (whose fields survive a nomination) and before anything else
+        // reads the head, so the sticky cookie, the forwarding walk below,
+        // the router's header predicates and Basic auth
+        // (`Router::route_from_request`, `lib/src/protocol/mux/router.rs`)
+        // and the backend all see one set of fields. Before the walk, not
+        // after: the walk records a client
+        // `X-Forwarded-For`, `Forwarded`, `X-Forwarded-Proto` or
+        // `X-Forwarded-Port` and then skips synthesising Sōzu's own, which
+        // an elision afterwards would leave the request without. Only
+        // `close`, `keep-alive` and `upgrade` are forwarded in `Connection`,
+        // so a next hop that honours it cannot delete the forwarding headers
+        // pushed below or the operator's request edits, appended at routing.
+        // Flagged by the Transfer-Encoding walk above: a request whose
+        // `Connection` lists only those options, or that has none, skips it.
+        debug_assert_eq!(
+            rewrites_connection_line,
+            lists_field(request, b"connection", |val| !keeps_connection_line(val)),
+            "the framing walk flags every Connection line to rewrite"
+        );
+        if rewrites_connection_line {
+            strip_connection_nominated_fields(request);
         }
 
         let buf = request.storage.mut_buffer();
@@ -2178,15 +2447,17 @@ impl HttpContext {
         }
         // A shutting-down Sōzu closes the client connection after this
         // response (`ConnectionH1::writable`, `lib/src/protocol/mux/h1.rs`),
-        // so the request announces the close too, keeping the other options
-        // the client listed. It refuses a protocol upgrade: `writable` tests
+        // so the request announces the close too. Only Sōzu's own options
+        // are left to merge with it (`strip_connection_nominated_fields`,
+        // above). It refuses a protocol upgrade: `writable` tests
         // `closing` before it handles a 101, so an upgrade would switch the
         // client to a connection that closes at once. Dropping the `upgrade`
         // option with its `Upgrade` field lets the backend answer in
         // HTTP/1.1, which it always may (RFC 9110 §7.8), and the client
         // retry the upgrade on a new connection.
-        // The h2c upgrade is stripped first, so a shutdown merge never keeps
-        // an `http2-settings` option nominating a field that is gone.
+        // The h2c upgrade is stripped first, shutting down or not; its
+        // `http2-settings` option already went with the nominated fields
+        // above, so no merge can keep it.
         strip_h2c_upgrade(request);
         if self.closing {
             merge_connection_options_into_close(request, true);
@@ -2457,9 +2728,11 @@ impl HttpContext {
         //   shutting down or not
         // - note a "close" and a "keep-alive" option, and Transfer-Encoding
         //   (HTTP/1.0)
+        // - flag a line `strip_connection_nominated_fields` must rewrite
         let mut announces_close = false;
         let mut asks_keep_alive = false;
         let mut has_transfer_encoding = false;
+        let mut rewrites_connection_line = false;
         for block in &mut response.blocks {
             match block {
                 kawa::Block::Header(header) if !header.is_elided() => {
@@ -2470,6 +2743,7 @@ impl HttpContext {
                         announces_close |= is_close;
                         self.keep_alive_backend &= !is_close;
                         asks_keep_alive |= has_connection_option(val, b"keep-alive");
+                        rewrites_connection_line |= !keeps_connection_line(val);
                     } else if compare_no_case(key, b"transfer-encoding") {
                         has_transfer_encoding = true;
                     }
@@ -2477,6 +2751,36 @@ impl HttpContext {
                 _ => {}
             }
         }
+
+        // The mirror of the request side: a field the backend's `Connection`
+        // nominates is for this hop only, and the line keeps only Sōzu's own
+        // options, so a proxy between Sōzu and the client cannot be told to
+        // delete the `Sozu-Id` pushed below or the response edits and HSTS
+        // `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) adds after
+        // this callback. A 101 keeps its `Connection: Upgrade`. After the
+        // walk above, which flags it, so a response that needs no strip pays
+        // no header walk for it: the walk read only `close` and
+        // `keep-alive`, which the strip keeps.
+        debug_assert_eq!(
+            rewrites_connection_line,
+            lists_field(response, b"connection", |val| !keeps_connection_line(val)),
+            "the response walk flags every Connection line to rewrite"
+        );
+        if rewrites_connection_line {
+            strip_connection_nominated_fields(response);
+        }
+        // Post: the walk's reading of the options survives the strip.
+        debug_assert!(
+            announces_close
+                == lists_field(response, b"connection", |val| {
+                    has_connection_option(val, b"close")
+                })
+                && asks_keep_alive
+                    == lists_field(response, b"connection", |val| {
+                        has_connection_option(val, b"keep-alive")
+                    }),
+            "the strip keeps every close and keep-alive the walk read"
+        );
 
         // A final response with neither `Content-Length` nor a chunked
         // `Transfer-Encoding` is delimited by the close of the backend
@@ -2526,11 +2830,10 @@ impl HttpContext {
         // A shutting-down Sōzu closes the client connection after the
         // response too (`ConnectionH1::writable` tests `closing` first), in
         // HTTP/1.1 as in HTTP/1.0, and announces it the same way. Either
-        // close merges the response's `Connection` options into one line
-        // ending in `close`, keeping every field they nominate hop-by-hop
-        // (RFC 9110 §7.6.1) and dropping only the `keep-alive` the close
-        // contradicts. The H2 converter drops that line with every
-        // connection-specific header.
+        // close merges the response's `Connection` options, Sōzu's own only
+        // since `strip_connection_nominated_fields`, into one line ending in
+        // `close`, dropping the `keep-alive` the close contradicts. The H2
+        // converter drops that line with every connection-specific header.
         //
         // An interim 1xx says nothing about the connection: its persistence
         // belongs to the final response, which runs this callback again, and
@@ -5348,52 +5651,60 @@ mod tests {
     /// response (RFC 9112 §9.6): a list that carries it clears
     /// `keep_alive_frontend`, whatever else it lists and in whichever
     /// `Connection` line, as `on_response_headers` already does for the
-    /// backend. A token that merely starts with `close` is not the option,
-    /// and the forwarded `Connection` lines are left as the client sent them.
+    /// backend. A token that merely starts with `close` is not the option.
+    /// The forwarded `Connection` lines keep only the options Sōzu acts on
+    /// itself (`strip_connection_nominated_fields`): `TE` and `closed` go.
     ///
     /// TO SEE THIS RED, compare the whole field value with `close` in
     /// `HttpContext::on_request_headers` instead of matching a list token:
     /// the three list cases keep the client connection.
     #[test]
     fn a_close_option_in_a_request_connection_list_closes_the_client() {
-        let cases: [(&str, &[u8], bool); 7] = [
+        let cases: [(&str, &[u8], bool, &[&str]); 7] = [
             (
                 "single close",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
                 false,
+                &["connection:close"],
             ),
             (
                 "keep-alive then close",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, close\r\n\r\n",
                 false,
+                &["connection:keep-alive,close"],
             ),
             (
                 "close then TE",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close, TE\r\nTE: trailers\r\n\r\n",
                 false,
+                &["connection:close"],
             ),
             (
                 "close listed in the second line",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nConnection: TE, Close \r\nTE: trailers\r\n\r\n",
                 false,
+                &["connection:keep-alive", "connection:close"],
             ),
             (
                 "closed is not close",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: closed\r\n\r\n",
                 true,
+                &[],
             ),
             (
                 "keep-alive only",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n",
                 true,
+                &["connection:keep-alive"],
             ),
             (
                 "no Connection",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
                 true,
+                &[],
             ),
         ];
-        for (label, bytes, keeps) in cases {
+        for (label, bytes, keeps, want) in cases {
             let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
             let (mut kawa, ctx) = parse_request(&mut pool, bytes);
             assert_eq!(
@@ -5404,46 +5715,43 @@ mod tests {
                 ctx.keep_alive_backend,
                 "{label}: the request never decides the backend's persistence"
             );
-            let sent: Vec<String> = connection_lines(&String::from_utf8_lossy(bytes))
-                .iter()
-                .map(|line| line.to_ascii_lowercase().replace(' ', ""))
-                .collect();
             let wire = serialized_request(&mut kawa);
             let forwarded: Vec<String> = connection_lines(&wire)
                 .iter()
                 .map(|line| line.to_ascii_lowercase().replace(' ', ""))
                 .collect();
             assert_eq!(
-                forwarded, sent,
-                "{label}: the Connection lines are forwarded as sent, got {wire:?}"
+                forwarded, want,
+                "{label}: the Connection lines keep Sōzu's own options, got {wire:?}"
             );
         }
     }
 
-    /// Removing a `Connection` header would turn the fields it nominates as
-    /// hop-by-hop into end-to-end ones (RFC 9110 §7.6.1). A non-persistent
-    /// HTTP/1.0 response keeps its other options and gains `close`; only
-    /// `keep-alive`, which the close contradicts, is dropped.
+    /// A non-persistent HTTP/1.0 response announces its close in one
+    /// `Connection` line. The options Sōzu does not act on went with the
+    /// fields they nominate (`strip_connection_nominated_fields`, RFC 9110
+    /// §7.6.1), and `keep-alive`, which the close contradicts, is dropped.
     ///
-    /// TO SEE THIS RED, elide the backend's `Connection` headers and push a
-    /// bare `Connection: close` instead of extending the option list.
+    /// TO SEE THIS RED, skip `merge_connection_options_into_close` for a
+    /// non-persistent HTTP/1.0 response in `HttpContext::on_response_headers`:
+    /// no row announces the close.
     #[test]
-    fn a_non_persistent_http10_response_keeps_its_connection_options() {
+    fn a_non_persistent_http10_response_announces_only_the_close() {
         let cases: [(&str, &[u8], &str); 3] = [
             (
                 "nominated field",
                 b"HTTP/1.0 200 OK\r\nConnection: x-custom\r\nX-Custom: 1\r\n\r\nabcd",
-                "Connection: x-custom, close",
+                "Connection: close",
             ),
             (
                 "keep-alive dropped",
                 b"HTTP/1.0 200 OK\r\nConnection: keep-alive, x-custom\r\n\r\nabcd",
-                "Connection: x-custom, close",
+                "Connection: close",
             ),
             (
                 "two lines merged",
                 b"HTTP/1.0 200 OK\r\nConnection: x-one\r\nConnection: x-two\r\n\r\nabcd",
-                "Connection: x-one, x-two, close",
+                "Connection: close",
             ),
         ];
         for (label, bytes, want) in cases {
@@ -5454,9 +5762,678 @@ mod tests {
             assert_eq!(
                 connection_lines(&wire),
                 [want],
-                "{label}: the options survive beside close, got {wire:?}"
+                "{label}: one Connection line announces the close, got {wire:?}"
             );
         }
+    }
+
+    // ── connection-nominated fields (`strip_connection_nominated_fields`) ──
+
+    /// Whether a lower-cased head line is the field `name`.
+    fn has_field(lines: &[String], name: &str) -> bool {
+        lines
+            .iter()
+            .any(|line| line.starts_with(&format!("{name}:")))
+    }
+
+    /// RFC 9110 §7.6.1: a field the client's `Connection` nominates is for
+    /// this hop only, and `Connection` is forwarded with only the options
+    /// Sōzu acts on itself, `close`, `keep-alive` and `upgrade`, whichever
+    /// line lists them and however they are spelled. Forwarded verbatim, the
+    /// client's list reads as Sōzu's own to the next hop, which then deletes
+    /// what it names. A line whose options are all Sōzu's own keeps the
+    /// client's spelling, one that loses an option is rewritten in place
+    /// and one that loses them all is dropped.
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_request_headers`: every row but the first
+    /// forwards the client's list and the fields it names.
+    #[test]
+    fn a_field_the_client_connection_nominates_is_not_forwarded() {
+        // (label, request, forwarded Connection lines, gone, kept)
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 11] = [
+            (
+                "own options only, kept as spelled",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Keep-Alive \r\nX-Hop: 1\r\n\r\n",
+                &["Connection: Keep-Alive"],
+                &[],
+                &["x-hop"],
+            ),
+            (
+                "an HTTP/1.0 client keeps its keep-alive",
+                b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\n\r\n",
+                &["Connection: keep-alive"],
+                &["x-hop"],
+                &[],
+            ),
+            (
+                "options over two lines",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-One\r\nConnection: x-two\r\nX-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\n\r\n",
+                &["Connection: keep-alive"],
+                &["x-one", "x-two"],
+                &["x-three"],
+            ),
+            (
+                "mixed case",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: kEeP-aLiVe, x-HoP\r\nX-hOp: 1\r\n\r\n",
+                &["Connection: kEeP-aLiVe"],
+                &["x-hop"],
+                &[],
+            ),
+            (
+                "close and an unknown option",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\n\r\n",
+                &["Connection: close"],
+                &["x-hop"],
+                &[],
+            ),
+            (
+                "unknown options only",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: X-Hop, X-Edge-Verified\r\nX-Hop: 1\r\nX-Edge-Verified: forged\r\n\r\n",
+                &[],
+                &["x-hop", "x-edge-verified"],
+                &[],
+            ),
+            (
+                "a field named twice, on two lines",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Hop: 1\r\nConnection: X-Hop\r\nX-Hop: 2\r\n\r\n",
+                &[],
+                &["x-hop"],
+                &[],
+            ),
+            (
+                "Connection naming itself",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close, Connection\r\n\r\n",
+                &["Connection: close"],
+                &[],
+                &[],
+            ),
+            (
+                "an empty line",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection:\r\nConnection: keep-alive\r\n\r\n",
+                &["Connection: keep-alive"],
+                &[],
+                &[],
+            ),
+            (
+                "TE, as RFC 9110 §10.1.4 asks a client to name it",
+                b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: TE\r\nTE: trailers\r\n\r\n",
+                &[],
+                &["te"],
+                &["content-length"],
+            ),
+            (
+                "Authorization",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, Authorization\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n",
+                &["Connection: keep-alive"],
+                &["authorization"],
+                &[],
+            ),
+        ];
+        for (label, bytes, want, gone, kept) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, _ctx) = parse_request(&mut pool, bytes);
+            let wire = serialized_request(&mut kawa);
+            assert_eq!(
+                connection_lines(&wire),
+                want,
+                "{label}: only Sōzu's own options are forwarded, got {wire:?}"
+            );
+            let lines = head_lines(&wire);
+            for name in gone {
+                assert!(
+                    !has_field(&lines, name),
+                    "{label}: the nominated {name} is not forwarded, got {wire:?}"
+                );
+            }
+            for name in kept {
+                assert!(
+                    has_field(&lines, name),
+                    "{label}: the un-named {name} is forwarded, got {wire:?}"
+                );
+            }
+        }
+    }
+
+    /// A request head that fills a `size`-byte buffer: `Connection:
+    /// keep-alive` and the options `option` gives, up to half the buffer,
+    /// then one empty field per name `field` gives, as many as fit. Half for
+    /// each maximises options times fields. Returns the head and how many
+    /// options and fields it carries.
+    fn crowded_head(
+        size: usize,
+        option: impl Fn(usize) -> String,
+        field: impl Fn(usize) -> String,
+    ) -> (Vec<u8>, usize, usize) {
+        let mut head = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive".to_vec();
+        let mut options = 0;
+        while head.len() + 1 + option(options).len() < size / 2 {
+            head.push(b',');
+            head.extend_from_slice(option(options).as_bytes());
+            options += 1;
+        }
+        head.extend_from_slice(b"\r\n");
+        let mut fields = 0;
+        while head.len() + field(fields).len() + b":\r\n\r\n".len() <= size {
+            head.extend_from_slice(field(fields).as_bytes());
+            head.extend_from_slice(b":\r\n");
+            fields += 1;
+        }
+        head.extend_from_slice(b"\r\n");
+        (head, options, fields)
+    }
+
+    /// A request head that fills a `size`-byte buffer with `Connection:
+    /// close,<option>` lines, then one empty `<option>` field. Returns the
+    /// head and how many `Connection` lines it carries.
+    fn crowded_lines(size: usize, option: &str) -> (Vec<u8>, usize) {
+        let mut head = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        let line = format!("Connection: close,{option}\r\n");
+        let tail = format!("{option}:\r\n\r\n");
+        let mut lines = 0;
+        while head.len() + line.len() + tail.len() <= size {
+            head.extend_from_slice(line.as_bytes());
+            lines += 1;
+        }
+        head.extend_from_slice(tail.as_bytes());
+        (head, lines)
+    }
+
+    /// The prefixes of the `distinct` shape's names: upper case against the
+    /// fields' lower case, and `^`, `_` and `` ` ``, which sort between `Z`
+    /// and `a`, so a lookup that ordered names differently from the sort
+    /// that built it would miss.
+    const CROWDED_PREFIXES: [&str; 4] = ["O", "^", "_", "`"];
+
+    /// The largest heads a client can send at the default buffer size and at
+    /// 64 KiB, against the strip's cost: HTTP/1 caps the number of fields
+    /// only through the buffer. Three shapes per size: thousands of
+    /// one-letter options (the most options a head holds) over one-letter
+    /// fields none names; distinct options, in mixed case and with the
+    /// characters that sort between the cases, naming every other field;
+    /// and as many `Connection: close,x` lines as fit. Each forwards only
+    /// Sōzu's own options, no nominated field, every other field compared
+    /// without case, and the forwarding headers Sōzu adds.
+    ///
+    /// The fastest of three parses of each head, which runs
+    /// `HttpContext::on_request_headers`, is printed beside a control head
+    /// of the same shape whose `Connection` names nothing, and the 64 KiB
+    /// time is printed as a multiple of the default-size one: run with
+    /// `--release --nocapture` to read the strip's own cost. Nothing here
+    /// asserts a time.
+    #[test]
+    fn a_crowded_nomination_is_stripped_whatever_the_buffer_size() {
+        const RUNS: usize = 3;
+        let shapes = ["one-letter", "distinct", "lines"];
+        let mut fastest = std::collections::HashMap::new();
+        for size in [16_393, 64 * 1024] {
+            for shape in shapes {
+                let (head, control, named, fields, want, count) = match shape {
+                    "one-letter" => {
+                        let (head, options, fields) =
+                            crowded_head(size, |_| "A".to_owned(), |_| "b".to_owned());
+                        let (control, _, _) =
+                            crowded_head(size, |_| "keep-alive".to_owned(), |_| "b".to_owned());
+                        let named = std::collections::HashSet::from(["a".to_owned()]);
+                        let fields = vec!["b".to_owned(); fields];
+                        (
+                            head,
+                            control,
+                            named,
+                            fields,
+                            vec!["Connection: keep-alive"; 1],
+                            options,
+                        )
+                    }
+                    "distinct" => {
+                        let option =
+                            |index: usize| format!("{}{index}", CROWDED_PREFIXES[index % 4]);
+                        let field = |index: usize| {
+                            let named = option(index / 2).to_ascii_lowercase();
+                            if index.is_multiple_of(2) {
+                                named
+                            } else {
+                                format!("{named}k")
+                            }
+                        };
+                        let (head, options, fields) = crowded_head(size, option, field);
+                        let (control, _, _) =
+                            crowded_head(size, |_| "keep-alive".to_owned(), field);
+                        let named = (0..options)
+                            .map(|index| option(index).to_ascii_lowercase())
+                            .collect();
+                        let fields = (0..fields).map(field).collect();
+                        (
+                            head,
+                            control,
+                            named,
+                            fields,
+                            vec!["Connection: keep-alive"; 1],
+                            options,
+                        )
+                    }
+                    _ => {
+                        let (head, lines) = crowded_lines(size, "X");
+                        let (control, _) = crowded_lines(size, "close");
+                        let named = std::collections::HashSet::from(["x".to_owned()]);
+                        (
+                            head,
+                            control,
+                            named,
+                            vec!["x".to_owned()],
+                            vec!["Connection: close"; lines],
+                            lines,
+                        )
+                    }
+                };
+                let mut timings = [std::time::Duration::MAX; 2];
+                for (index, bytes) in [&head, &control].into_iter().enumerate() {
+                    for _ in 0..RUNS {
+                        let mut pool = crate::pool::Pool::with_capacity(1, 1, size);
+                        let start = std::time::Instant::now();
+                        let (mut kawa, _ctx) = parse_request(&mut pool, bytes);
+                        timings[index] = timings[index].min(start.elapsed());
+                        if index > 0 {
+                            continue;
+                        }
+                        let wire = serialized_request(&mut kawa);
+                        assert_eq!(
+                            connection_lines(&wire),
+                            want,
+                            "{shape} at {size}: only Sōzu's own options are forwarded"
+                        );
+                        let lines = head_lines(&wire);
+                        let forwarded: std::collections::HashSet<&str> = lines
+                            .iter()
+                            .filter_map(|line| line.split_once(':'))
+                            .map(|(name, _)| name)
+                            .collect();
+                        for name in &fields {
+                            assert_eq!(
+                                forwarded.contains(name.as_str()),
+                                !named.contains(name),
+                                "{shape} at {size}: {name} is forwarded exactly when un-named"
+                            );
+                        }
+                        for own in [
+                            "x-forwarded-for",
+                            "forwarded",
+                            "x-forwarded-proto",
+                            "x-forwarded-port",
+                            "x-request-id",
+                            "sozu-id",
+                        ] {
+                            assert!(
+                                forwarded.contains(own),
+                                "{shape} at {size}: Sōzu's own {own} is forwarded"
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "{shape} at {size} bytes, {count} options or lines, {} fields: {:?} \
+                     (control without the nomination: {:?})",
+                    fields.len(),
+                    timings[0],
+                    timings[1]
+                );
+                fastest.insert((shape, size), timings[0]);
+            }
+        }
+        for shape in shapes {
+            println!(
+                "{shape}: 64 KiB takes {:.1} times the default size",
+                fastest[&(shape, 64 * 1024)].as_secs_f64()
+                    / fastest[&(shape, 16_393)].as_secs_f64()
+            );
+        }
+    }
+
+    /// Parse `head` on a fresh context and return the heap allocations the
+    /// parse made on this thread, `HttpContext::on_request_headers`
+    /// included. The first parse on a thread allocates once more than any
+    /// later one, for state it sets up once, so `head` is parsed twice and
+    /// the second parse is the one counted.
+    fn allocations_of_parse(head: &[u8]) -> usize {
+        let mut made = 0;
+        for _ in 0..2 {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 64 * 1024);
+            let mut ctx = make_context();
+            let mut kawa: GenericHttpStream = kawa::Kawa::new(
+                kawa::Kind::Request,
+                kawa::Buffer::new(
+                    pool.checkout()
+                        .expect("the test pool must hand out a buffer"),
+                ),
+            );
+            kawa.storage.space()[..head.len()].copy_from_slice(head);
+            kawa.storage.fill(head.len());
+            let before = crate::test_allocations::allocations();
+            kawa::h1::parse(&mut kawa, &mut ctx);
+            made = crate::test_allocations::allocations() - before;
+            assert!(!kawa.is_error(), "premise: the request must parse");
+        }
+        made
+    }
+
+    /// The strip's allocations do not depend on how many options a client
+    /// lists: the nominated names go to one arena and one index, sized
+    /// before they are filled, so a `Connection` listing 4000 options costs
+    /// what one listing 10 does. Copied one by one, a client controlled the
+    /// number of allocations a single head cost.
+    ///
+    /// TO SEE THIS RED, push `option.to_owned()` into a `Vec<Vec<u8>>` for
+    /// each nominated option in `strip_connection_nominated_fields`, as the
+    /// strip first did: the long list allocates thousands of times more.
+    #[test]
+    fn a_long_nomination_list_allocates_what_a_short_one_does() {
+        let head = |options: usize| {
+            let mut head =
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive".to_vec();
+            for index in 0..options {
+                head.extend_from_slice(format!(",O{index}").as_bytes());
+            }
+            head.extend_from_slice(b"\r\no1:\r\nk1:\r\n\r\n");
+            head
+        };
+        let (short, long) = (head(10), head(4000));
+        assert_eq!(
+            allocations_of_parse(&long),
+            allocations_of_parse(&short),
+            "a long nomination list allocates what a short one does"
+        );
+    }
+
+    /// The common case pays nothing: a `Connection` that lists only Sōzu's
+    /// own options adds no allocation to the parse, against a head of the
+    /// same blocks whose line is not `Connection`.
+    ///
+    /// TO SEE THIS RED, collect the options of each `Connection` line into a
+    /// `Vec` in the request walk of `HttpContext::on_request_headers`, as a
+    /// strip run on every line would: the head with `Connection` allocates
+    /// once more.
+    #[test]
+    fn a_connection_of_own_options_adds_no_allocation() {
+        let with = allocations_of_parse(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Keep-Alive, close\r\nX-One: 1\r\n\r\n",
+        );
+        let without = allocations_of_parse(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nXonnection: Keep-Alive, close\r\nX-One: 1\r\n\r\n",
+        );
+        assert_eq!(
+            with, without,
+            "a Connection of own options adds no allocation"
+        );
+    }
+
+    /// Basic auth reads the header blocks the strip has already elided
+    /// (`extract_authorization_header`, `lib/src/protocol/mux/auth.rs`), so
+    /// a client that names `Authorization` presents no credentials: the
+    /// router answers 401 where the frontend requires auth, never checking
+    /// a header the backend would not receive.
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_request_headers`: the credentials are read.
+    #[test]
+    fn a_nominated_authorization_is_gone_before_basic_auth_reads_it() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (kawa, _ctx) = parse_request(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Authorization\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n",
+        );
+        assert_eq!(
+            crate::protocol::mux::auth::extract_authorization_header(&kawa),
+            None,
+            "Basic auth finds no credentials"
+        );
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (kawa, _ctx) = parse_request(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n",
+        );
+        assert_eq!(
+            crate::protocol::mux::auth::extract_authorization_header(&kawa).as_deref(),
+            Some(&b"Basic dXNlcjpwYXNz"[..]),
+            "control: un-named credentials are read"
+        );
+    }
+
+    /// A `Connection` line that loses an option is rewritten where it was,
+    /// not moved after the fields the client sent behind it.
+    ///
+    /// TO SEE THIS RED, elide the rewritten line in
+    /// `strip_connection_nominated_fields` and push a new one at the end.
+    #[test]
+    fn a_rewritten_connection_line_keeps_its_place() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, _ctx) = parse_request(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\nAccept: */*\r\n\r\n",
+        );
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            wire.starts_with(
+                "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nAccept: */*\r\n"
+            ),
+            "the line is rewritten in place, got {wire:?}"
+        );
+    }
+
+    /// The attack: a client names the forwarding headers Sōzu adds, so that
+    /// a next hop honouring the forwarded `Connection` deletes them and
+    /// rebuilds `X-Forwarded-For` from Sōzu's address alone. The client's
+    /// own fields go with their nomination, and Sōzu still adds its own,
+    /// from the real peer, after them.
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_request_headers`: the client's list is
+    /// forwarded and `6.6.6.6` heads the chain. Move the call after the
+    /// forwarding walk instead and Sōzu's own `X-Forwarded-For` is missing.
+    #[test]
+    fn a_nominated_forwarding_header_gives_way_to_sozus_own() {
+        let (wire, ctx) = forwarded_in_mode(
+            ForwardedHeaders::Both,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\
+              Connection: keep-alive, X-Forwarded-For, Forwarded, X-Real-IP, X-Forwarded-Proto, X-Forwarded-Port\r\n\
+              X-Forwarded-For: 6.6.6.6\r\n\
+              Forwarded: for=6.6.6.6\r\n\
+              X-Real-IP: 6.6.6.6\r\n\
+              X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Port: 443\r\n\r\n",
+        );
+        let lines = head_lines(&wire);
+        let field = |name: &str| -> Vec<&str> {
+            lines
+                .iter()
+                .filter(|line| line.starts_with(&format!("{name}:")))
+                .map(String::as_str)
+                .collect()
+        };
+        assert_eq!(field("connection"), ["connection: keep-alive"], "{wire:?}");
+        assert_eq!(
+            field("x-forwarded-for"),
+            ["x-forwarded-for: 10.0.0.1"],
+            "{wire:?}"
+        );
+        assert_eq!(
+            field("forwarded"),
+            ["forwarded: proto=http;for=\"10.0.0.1:54321\";by=127.0.0.1"],
+            "{wire:?}"
+        );
+        assert_eq!(field("x-real-ip"), ["x-real-ip: 10.0.0.1"], "{wire:?}");
+        assert_eq!(
+            field("x-forwarded-proto"),
+            ["x-forwarded-proto: http"],
+            "{wire:?}"
+        );
+        assert_eq!(
+            field("x-forwarded-port"),
+            ["x-forwarded-port: 8080"],
+            "{wire:?}"
+        );
+        assert!(
+            !wire.contains("6.6.6.6"),
+            "no client claim survives, got {wire:?}"
+        );
+        assert_eq!(
+            ctx.xff_chain, None,
+            "the access log records no chain the request no longer carries"
+        );
+    }
+
+    /// `Host`, `Content-Length` and `Transfer-Encoding` carry the authority
+    /// and the framing Sōzu already applied, so a client naming one in
+    /// `Connection` loses the option, never the field: removing the field
+    /// would forward a body without the framing Sōzu read it with.
+    ///
+    /// TO SEE THIS RED, drop the `survives_nomination` test from
+    /// `strip_connection_nominated_fields`: the `Content-Length` and
+    /// `Transfer-Encoding` rows lose their framing (and trip its
+    /// postcondition in a debug build).
+    #[test]
+    fn host_and_the_framing_fields_survive_their_nomination() {
+        // (label, request, forwarded Connection lines, kept lines)
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 3] = [
+            (
+                "Host",
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Host, X-Hop\r\nX-Hop: 1\r\n\r\n",
+                &[],
+                &["host: example.com"],
+            ),
+            (
+                "Content-Length",
+                b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nConnection: keep-alive, Content-Length\r\n\r\nabcd",
+                &["Connection: keep-alive"],
+                &["content-length: 4"],
+            ),
+            (
+                "Transfer-Encoding",
+                b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding, close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+                &["Connection: close"],
+                &["transfer-encoding: chunked"],
+            ),
+        ];
+        for (label, bytes, want, kept) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, ctx) = parse_request(&mut pool, bytes);
+            assert_eq!(ctx.authority.as_deref(), Some("example.com"), "{label}");
+            let wire = serialized_request(&mut kawa);
+            assert_eq!(
+                connection_lines(&wire),
+                want,
+                "{label}: the option goes, got {wire:?}"
+            );
+            let lines = head_lines(&wire);
+            for line in kept {
+                assert!(
+                    lines.iter().any(|forwarded| forwarded == line),
+                    "{label}: {line} is forwarded, got {wire:?}"
+                );
+            }
+        }
+    }
+
+    /// The `upgrade` option is Sōzu's own: kept beside a dropped option, it
+    /// still asks for the upgrade and still nominates `Upgrade`, which is
+    /// forwarded.
+    ///
+    /// TO SEE THIS RED, drop `upgrade` from `is_own_connection_option`: the
+    /// upgrade is no longer requested.
+    #[test]
+    fn an_upgrade_option_survives_beside_a_dropped_one() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_request(
+            &mut pool,
+            b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: 1\r\n\r\n",
+        );
+        assert!(ctx.upgrade_requested, "the WebSocket upgrade is requested");
+        let wire = serialized_request(&mut kawa);
+        assert_eq!(
+            upgrade_lines(&wire),
+            (
+                vec!["upgrade: websocket".to_owned()],
+                vec!["connection: upgrade".to_owned()],
+                Vec::new()
+            ),
+            "the upgrade is forwarded without X-Hop's option, got {wire:?}"
+        );
+        assert!(
+            !has_field(&head_lines(&wire), "x-hop"),
+            "the nominated field is not forwarded, got {wire:?}"
+        );
+    }
+
+    /// kawa keeps request cookies apart from the header blocks, in the
+    /// cookie jar: a client naming `Cookie` loses every cookie, the sticky
+    /// one included, rather than a bare `Cookie:` line.
+    ///
+    /// TO SEE THIS RED, drop the jar clearing from
+    /// `strip_connection_nominated_fields`: the sticky session is found.
+    #[test]
+    fn a_nominated_cookie_takes_the_cookie_jar_with_it() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_request(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Cookie\r\nCookie: SERVERID=abc; a=b\r\n\r\n",
+        );
+        assert_eq!(ctx.sticky_session_found, None, "no sticky session is read");
+        let wire = serialized_request(&mut kawa);
+        assert!(
+            !has_field(&head_lines(&wire), "cookie"),
+            "no Cookie line is forwarded, got {wire:?}"
+        );
+        assert!(connection_lines(&wire).is_empty(), "got {wire:?}");
+    }
+
+    /// The mirror on the response: a field the backend's `Connection`
+    /// nominates is not forwarded and the line keeps only Sōzu's own
+    /// options, so a proxy between Sōzu and the client cannot be told to
+    /// delete the `Sozu-Id` Sōzu adds. `Content-Length` stays.
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_response_headers`.
+    #[test]
+    fn a_field_the_backend_connection_nominates_is_not_forwarded() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, ctx) = parse_response(
+            &mut pool,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive, X-Frame-Options, Sozu-Id, X-Hop, Content-Length\r\nX-Frame-Options: SAMEORIGIN\r\nX-Hop: 1\r\n\r\nabcd",
+        );
+        assert!(ctx.keep_alive_backend, "the backend connection is kept");
+        let wire = serialized_request(&mut kawa);
+        assert_eq!(
+            connection_lines(&wire),
+            ["Connection: keep-alive"],
+            "got {wire:?}"
+        );
+        let lines = head_lines(&wire);
+        assert!(!has_field(&lines, "x-frame-options"), "got {wire:?}");
+        assert!(!has_field(&lines, "x-hop"), "got {wire:?}");
+        assert!(
+            has_field(&lines, "sozu-id"),
+            "Sōzu's own id is added, got {wire:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "content-length: 4"),
+            "got {wire:?}"
+        );
+        assert!(
+            wire.ends_with("\r\n\r\nabcd"),
+            "the body follows, got {wire:?}"
+        );
     }
 
     /// RFC 9112 §6.1: an HTTP/1.0 message with `Transfer-Encoding` has
@@ -5594,17 +6571,17 @@ mod tests {
     }
 
     /// While Sōzu shuts down, the request it forwards announces the close
-    /// (RFC 9112 §9.6) without dropping the other options the client listed:
-    /// removing one would turn the field it nominates as hop-by-hop into an
-    /// end-to-end one (RFC 9110 §7.6.1). The options are merged into one
-    /// line ending in a single `close`, `keep-alive` is dropped as the close
-    /// contradicts it, and a client `close` still clears
-    /// `keep_alive_frontend`.
+    /// (RFC 9112 §9.6) in one line ending in a single `close`. The options
+    /// Sōzu does not act on went with the fields they nominate
+    /// (`strip_connection_nominated_fields`, RFC 9110 §7.6.1), `keep-alive`
+    /// is dropped as the close contradicts it, and a client `close` still
+    /// clears `keep_alive_frontend`.
     ///
-    /// TO SEE THIS RED, restore the whole-value overwrite of the `Connection`
-    /// field under `self.closing` in `HttpContext::on_request_headers`.
+    /// TO SEE THIS RED, skip `merge_connection_options_into_close` under
+    /// `self.closing` in `HttpContext::on_request_headers`: the rows without
+    /// a client `close` announce none.
     #[test]
-    fn a_shutting_down_request_keeps_its_connection_options() {
+    fn a_shutting_down_request_announces_only_the_close() {
         let cases: [(&str, &[u8], &str, bool); 6] = [
             (
                 "no Connection",
@@ -5615,13 +6592,13 @@ mod tests {
             (
                 "nominated field",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: x-custom\r\nX-Custom: 1\r\n\r\n",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
             (
                 "keep-alive dropped",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, x-custom\r\n\r\n",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
             (
@@ -5633,13 +6610,13 @@ mod tests {
             (
                 "two lines merged",
                 b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: x-one\r\nConnection: TE, Close \r\nTE: trailers\r\n\r\n",
-                "Connection: x-one, TE, close",
+                "Connection: close",
                 false,
             ),
             (
                 "HTTP/1.0",
                 b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive, x-custom\r\n\r\n",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
         ];
@@ -5654,7 +6631,7 @@ mod tests {
             assert_eq!(
                 connection_lines(&wire),
                 [want],
-                "{label}: the options survive beside one close, got {wire:?}"
+                "{label}: one Connection line announces the close, got {wire:?}"
             );
         }
     }
@@ -5667,7 +6644,8 @@ mod tests {
     /// `upgrade` option is dropped with the `Upgrade` field it nominates
     /// (RFC 9110 §7.6.1), so the backend answers in HTTP/1.1, which it may
     /// always do (RFC 9110 §7.8), and the client retries the upgrade on a
-    /// new connection. The other options are kept.
+    /// new connection. The options Sōzu does not act on went with the fields
+    /// they nominate (`strip_connection_nominated_fields`).
     ///
     /// TO SEE THIS RED, keep the `upgrade` option or the `Upgrade` field in
     /// the shutdown merge of `HttpContext::on_request_headers`.
@@ -5682,7 +6660,7 @@ mod tests {
             (
                 "upgrade among other options",
                 b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, Upgrade, x-custom\r\nUpgrade: websocket\r\nX-Custom: 1\r\n\r\n",
-                "Connection: x-custom, close",
+                "Connection: close",
             ),
         ];
         for (label, bytes, want) in cases {
@@ -5704,16 +6682,18 @@ mod tests {
     }
 
     /// While Sōzu shuts down, the final response it forwards announces the
-    /// close (RFC 9112 §9.6), in HTTP/1.1 as in HTTP/1.0, and keeps the
-    /// options the backend listed (RFC 9110 §7.6.1) apart from the
-    /// `keep-alive` the close contradicts. The backend's own `close` is
-    /// still recorded in `keep_alive_backend`, so that connection is not
-    /// pooled.
+    /// close (RFC 9112 §9.6), in HTTP/1.1 as in HTTP/1.0, in one line ending
+    /// in a single `close`. The options Sōzu does not act on went with the
+    /// fields they nominate (`strip_connection_nominated_fields`, RFC 9110
+    /// §7.6.1), and the `keep-alive` the close contradicts is dropped. The
+    /// backend's own `close` is still recorded in `keep_alive_backend`, so
+    /// that connection is not pooled.
     ///
-    /// TO SEE THIS RED, restore the whole-value overwrite of the `Connection`
-    /// field under `self.closing` in `HttpContext::on_response_headers`.
+    /// TO SEE THIS RED, skip `merge_connection_options_into_close` under
+    /// `self.closing` in `HttpContext::on_response_headers`: the HTTP/1.1
+    /// rows without a backend `close` announce none.
     #[test]
-    fn a_shutting_down_response_keeps_its_connection_options() {
+    fn a_shutting_down_response_announces_only_the_close() {
         let cases: [(&str, &[u8], &str, bool); 6] = [
             (
                 "no Connection",
@@ -5724,13 +6704,13 @@ mod tests {
             (
                 "nominated field",
                 b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: x-custom\r\nX-Custom: 1\r\n\r\nabcd",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
             (
                 "keep-alive dropped",
                 b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive, x-custom\r\n\r\nabcd",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
             (
@@ -5742,13 +6722,13 @@ mod tests {
             (
                 "two lines merged",
                 b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: x-one\r\nConnection: x-two, Close \r\n\r\nabcd",
-                "Connection: x-one, x-two, close",
+                "Connection: close",
                 false,
             ),
             (
                 "persistent HTTP/1.0",
                 b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive, x-custom\r\n\r\nabcd",
-                "Connection: x-custom, close",
+                "Connection: close",
                 true,
             ),
         ];
@@ -5764,7 +6744,7 @@ mod tests {
             assert_eq!(
                 connection_lines(&wire),
                 [want],
-                "{label}: the options survive beside one close, got {wire:?}"
+                "{label}: one Connection line announces the close, got {wire:?}"
             );
         }
     }
@@ -6006,7 +6986,8 @@ mod tests {
     /// it, and a WebSocket offered beside h2c still upgrades.
     ///
     /// TO SEE THIS RED: drop the `strip_h2c_upgrade` call from
-    /// `HttpContext::on_request_headers`; every row forwards what it got.
+    /// `HttpContext::on_request_headers`; the rows that offer h2c forward
+    /// it.
     #[test]
     fn an_h2c_upgrade_is_stripped_from_the_forwarded_request() {
         type Case = (
@@ -6138,6 +7119,67 @@ mod tests {
         }
     }
 
+    /// `strip_h2c_upgrade` drops the `http2-settings` option on its own,
+    /// without `strip_connection_nominated_fields` running first. From
+    /// `HttpContext::on_request_headers` that branch never fires, the
+    /// nomination strip having dropped the option already; it stays as
+    /// defence in depth, and this test calls the function directly on a
+    /// request parsed with no callback, so it cannot rot unseen.
+    ///
+    /// TO SEE THIS RED: make `lists_http2_settings` always false in
+    /// `strip_h2c_upgrade`; the option is forwarded and its debug
+    /// postcondition fires.
+    #[test]
+    fn a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone() {
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\
+            Connection: keep-alive, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n";
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut kawa: GenericHttpStream = kawa::Kawa::new(
+            kawa::Kind::Request,
+            kawa::Buffer::new(
+                pool.checkout()
+                    .expect("the test pool must hand out a buffer"),
+            ),
+        );
+        kawa.storage.space()[..REQUEST.len()].copy_from_slice(REQUEST);
+        kawa.storage.fill(REQUEST.len());
+        kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+        assert!(
+            !kawa.is_error()
+                && lists_field(&kawa, b"connection", |val| {
+                    has_connection_option(val, b"http2-settings")
+                }),
+            "premise: with no callback the option reaches the strip"
+        );
+
+        strip_h2c_upgrade(&mut kawa);
+        // Read from the blocks, not the wire: with no callback the head was
+        // already closed, so the rebuilt line is pushed after its end.
+        let buf = kawa.storage.buffer();
+        let connection = kawa
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                kawa::Block::Header(header)
+                    if !header.is_elided()
+                        && compare_no_case(header.key.data(buf), b"connection") =>
+                {
+                    Some(String::from_utf8_lossy(header.val.data(buf)).into_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            connection,
+            ["keep-alive"],
+            "only the http2-settings option goes"
+        );
+        assert!(
+            !lists_field(&kawa, b"http2-settings", |_| true),
+            "the HTTP2-Settings field goes too"
+        );
+    }
+
     /// The negative space of the strip: a request that offers no h2c and
     /// carries no `HTTP2-Settings` keeps its `Upgrade` and `Connection`
     /// lines byte for byte, in place.
@@ -6165,11 +7207,12 @@ mod tests {
     }
 
     /// A shutting-down Sōzu announces only the close on an h2c upgrade
-    /// request: the strip runs before the shutdown merge, so
+    /// request: both strips run before the shutdown merge, so
     /// `http2-settings` does not survive as an option nominating a field
     /// that is no longer there.
     ///
-    /// TO SEE THIS RED: drop the `strip_h2c_upgrade` call from
+    /// TO SEE THIS RED: drop both the `strip_h2c_upgrade` and the
+    /// `strip_connection_nominated_fields` calls from
     /// `HttpContext::on_request_headers`; the merge keeps `HTTP2-Settings`.
     #[test]
     fn a_shutting_down_h2c_request_announces_only_the_close() {

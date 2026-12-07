@@ -36,6 +36,7 @@ mod frontend_removal_tests;
 mod fuzz_tests;
 #[cfg(feature = "grpc-e2e")]
 mod grpc_tests;
+mod h1_connection_nomination_tests;
 mod h1_h2c_upgrade_tests;
 mod h1_security_tests;
 mod h1_unsolicited_upgrade_tests;

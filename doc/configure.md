@@ -2556,9 +2556,13 @@ listeners alike, and to HTTP/1 and HTTP/2 frontends alike, since both go through
 | Value         | Sōzu adds                                                                                                     | A client-supplied header                                                                                                                               |
 | ------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `both`        | Default, the historical behaviour: `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Port` and `Forwarded` | `X-Forwarded-For` and `Forwarded` chains are extended with this hop; an existing `X-Forwarded-Proto` / `X-Forwarded-Port` is kept as sent              |
-| `x_forwarded` | `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Port`                                                    | Same as `both` for the `X-Forwarded-*` family; `Forwarded` passes through untouched                                                                    |
+| `x_forwarded` | `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Port`                                                    | Same as `both` for the `X-Forwarded-*` family; `Forwarded` passes through untouched unless the client's `Connection` names it                          |
 | `rfc7239`     | `Forwarded` only (`proto=…;for="…";by=…`, RFC 7239 §4–§6)                                                     | `Forwarded` is extended with this hop (RFC 7239 §4); `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Port` and `X-Forwarded-Host` are **removed** |
-| `none`        | nothing                                                                                                       | Every forwarding header passes through untouched                                                                                                       |
+| `none`        | nothing                                                                                                       | Every forwarding header passes through untouched, except one the client's `Connection` names, which is removed                                         |
+
+In every mode, a forwarding header that the client's `Connection` names is
+removed before the mode applies (see *Fields a peer names in `Connection`*
+below): "passes through" holds for a header the client did not name.
 
 `rfc7239` removes the four `X-Forwarded-*` headers Sōzu itself manages rather
 than passing them through or converting them. RFC 7239 §8.1 states that a
@@ -2603,6 +2607,52 @@ A frontend `rewrite_host` sends the pre-rewrite authority as
 authority is not conveyed; under `none` a client `X-Forwarded-Host` passes
 through as sent. Sōzu's `Forwarded` element carries `proto`, `for` and `by` in
 every mode that emits it, never `host`.
+
+**Fields a peer names in `Connection`.** RFC 9110 §7.6.1 makes every field a
+`Connection` option names hop-by-hop, and asks an intermediary to remove those
+fields and to remove or replace `Connection`. On an HTTP/1.x frontend Sōzu
+removes every field the client's `Connection` names before routing, so neither a
+frontend's header predicates, nor Basic auth, nor the backend sees it, and
+forwards `Connection` with only the options it acts on itself: `close`,
+`keep-alive` and `upgrade`. The fields those kept options name, `Keep-Alive`
+and `Upgrade`, are forwarded with them, so the next hop still decides on them:
+they and `Host`, `Content-Length` and `Transfer-Encoding` (below) are the
+nominated fields Sōzu does not remove. Unknown options and the fields they name are no
+longer forwarded. Forwarded as sent, a client's
+`Connection: keep-alive, X-Forwarded-For, Forwarded, X-Real-IP` read as Sōzu's
+own to a compliant next hop (for example Go's `httputil.ReverseProxy` or Apache
+`mod_proxy_http`), which deleted the forwarding headers Sōzu appends after the
+client's fields (those its `forwarded_headers` mode selects, and `X-Real-IP`
+with `send_x_real_ip`) and the operator's request edits, appended later at
+routing, and rebuilt `X-Forwarded-For` from Sōzu's address alone, so the
+application lost the client address. A client forwarding header named that way
+is removed, and where the mode adds that header Sōzu adds its own from the real
+peer, as for a request without one; the access log's `xff_chain` is then empty.
+A nominated `User-Agent` is not recorded in the access log either, and a
+nominated `X-Request-Id` gives way to one Sōzu generates, which the access log
+records, as for a request without one. `Host`,
+`Content-Length` and `Transfer-Encoding` are never removed on a client's say-so:
+only the option naming them goes. A named `Cookie` takes every cookie with it,
+the sticky-session one included, and a named `Authorization` is gone before
+Basic auth reads it. A named `TE`, which RFC 9110 §10.1.4 asks every client
+sending `TE` to write, removes `TE: trailers` too, also towards an HTTP/2
+backend. The response is treated the same way: a backend's `Connection` cannot
+name away `Sozu-Id`, the response header edits or HSTS, towards an HTTP/1.x or
+an HTTP/2 client. A message whose `Connection` lists only `close`,
+`keep-alive` or `upgrade`, or that has none, takes no extra pass over its
+headers, and the removal's work grows with the number of options and fields,
+never with their product. An HTTP/2 client cannot
+send `Connection` at all (RFC 9113 §8.2.2). A `Connection` field in a backend's
+trailer section is forwarded unfiltered to an HTTP/1.x client (the HTTP/2
+converter drops it): that it cannot remove the headers Sōzu adds is an argument
+from RFC 9110 §6.5.1, which forbids a recipient to merge a trailer field into
+the header section unless the field's definition permits it, not a measurement.
+
+Deployment order: Sōzu now removes what its peer's `Connection` names. Behind an
+upstream proxy that forwards `Connection` as it received it, a client can
+therefore name that proxy's `X-Forwarded-For` or `Forwarded` and have Sōzu
+remove it, so the backend takes the proxy for the client. Upgrade the outermost
+hop first, or make it remove `Connection` as RFC 9110 §7.6.1 requires.
 
 > **Trust caveat.** With `none`, and with `x_forwarded` for `Forwarded`,
 > Sōzu passes client-supplied forwarding headers through without adding its

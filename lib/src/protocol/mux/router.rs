@@ -5748,7 +5748,7 @@ mod affinity_key_tests {
 mod upgrade_request_tests {
     use std::rc::Rc;
 
-    use super::apply_request_rewrites_and_headers;
+    use super::{FrontRequestHeaders, apply_request_rewrites_and_headers};
     use crate::{
         Protocol,
         pool::Pool,
@@ -5756,7 +5756,7 @@ mod upgrade_request_tests {
             http::editor::{HeaderEditMode, HttpContext},
             mux::GenericHttpStream,
         },
-        router::HeaderEdit,
+        router::{HeaderEdit, RequestHeaders},
     };
 
     const UPGRADE_REQUEST: &[u8] =
@@ -5799,6 +5799,102 @@ mod upgrade_request_tests {
             val: Rc::from(val.as_bytes()),
             mode: HeaderEditMode::Append,
         }
+    }
+
+    /// The head lines of `kawa`, lower-cased, serialised the way
+    /// `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) sends them.
+    fn forwarded_lines(kawa: &mut GenericHttpStream) -> Vec<String> {
+        kawa.prepare(&mut kawa::h1::BlockConverter);
+        let buffer = kawa.storage.buffer();
+        let bytes: Vec<u8> = kawa
+            .out
+            .iter()
+            .flat_map(|block| match block {
+                kawa::OutBlock::Store(store) => store.data(buffer).to_vec(),
+                kawa::OutBlock::Delimiter => Vec::new(),
+            })
+            .collect();
+        let wire = String::from_utf8(bytes).expect("the serialised request must be UTF-8");
+        let (head, _) = wire
+            .split_once("\r\n\r\n")
+            .expect("the head ends with an empty line");
+        head.split("\r\n").map(str::to_ascii_lowercase).collect()
+    }
+
+    /// The forwarded lines of the field `name`.
+    fn field<'a>(lines: &'a [String], name: &str) -> Vec<&'a str> {
+        lines
+            .iter()
+            .filter(|line| line.starts_with(&format!("{name}:")))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// A client that names an operator's request edit in `Connection` cannot
+    /// have the next hop delete it: its own field goes with the nomination
+    /// in `HttpContext::on_request_headers`
+    /// (`lib/src/protocol/kawa_h1/editor.rs`), the edit is added after it,
+    /// and the forwarded `Connection` no longer names it (RFC 9110 §7.6.1).
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_request_headers`: the client's value and its
+    /// nomination are forwarded beside the edit.
+    #[test]
+    fn an_operator_request_edit_named_by_the_client_is_still_forwarded() {
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, mut context) = parsed(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Edge-Verified\r\nX-Edge-Verified: forged\r\n\r\n",
+        );
+        apply_request_rewrites_and_headers(
+            &mut kawa,
+            &mut context,
+            None,
+            None,
+            &[edit("X-Edge-Verified", "sozu-edge")],
+        );
+        let lines = forwarded_lines(&mut kawa);
+        assert_eq!(
+            field(&lines, "x-edge-verified"),
+            ["x-edge-verified: sozu-edge"],
+            "only the operator's value is forwarded, got {lines:?}"
+        );
+        assert_eq!(
+            field(&lines, "connection"),
+            ["connection: keep-alive"],
+            "the forwarded Connection names no field, got {lines:?}"
+        );
+    }
+
+    /// The router evaluates a frontend's header predicates on the request
+    /// the backend receives (`FrontRequestHeaders`): the client's
+    /// nominations are removed before routing, so a field the backend never
+    /// sees cannot choose its frontend either.
+    ///
+    /// TO SEE THIS RED, drop the `strip_connection_nominated_fields` call
+    /// from `HttpContext::on_request_headers`: the predicate reads
+    /// `X-Canary`.
+    #[test]
+    fn a_header_predicate_reads_the_fields_the_backend_receives() {
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, _context) = parsed(
+            &mut pool,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: X-Canary\r\nX-Canary: 1\r\nX-Tenant: acme\r\n\r\n",
+        );
+        let routed = FrontRequestHeaders(&kawa);
+        let seen_by_router = (
+            routed.header(b"X-Canary").is_some(),
+            routed.header(b"X-Tenant").map(<[u8]>::to_vec),
+        );
+        let lines = forwarded_lines(&mut kawa);
+        let seen_by_backend = (
+            !field(&lines, "x-canary").is_empty(),
+            field(&lines, "x-tenant")
+                .first()
+                .map(|line| line.as_bytes()["x-tenant: ".len()..].to_vec()),
+        );
+        assert_eq!(seen_by_router, (false, Some(b"acme".to_vec())));
+        assert_eq!(seen_by_router, seen_by_backend, "got {lines:?}");
     }
 
     /// The upgrade fact a backend 101 is judged against describes the
