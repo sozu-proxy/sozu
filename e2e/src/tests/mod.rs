@@ -74,6 +74,7 @@ mod real_services_tcp;
 mod real_services_udp;
 mod redirect_rewrite_auth_tests;
 mod remove_cluster_tests;
+mod router_empty_label_tests;
 mod router_hostname_tests;
 mod router_path_rule_tests;
 mod shuffle_sharding_tests;

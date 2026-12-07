@@ -894,6 +894,44 @@ mod tests {
         );
     }
 
+    /// An SNI whose leftmost label is empty is no label for a `*.` route:
+    /// `.x.example.com` used to be routed by `*.example.com` as if it were
+    /// `x.example.com`. A bare `.` is a different case: `normalize_sni`
+    /// strips it as a trailing dot, so it is an empty SNI and `NoSni`.
+    ///
+    /// To SEE THIS RED: in `TrieNode::lookup_recursive`
+    /// (`lib/src/router/pattern_trie.rs`), delete the `pos == Some(0)` early
+    /// return. `.x.example.com` is then `Routed` to `cluster-wild`.
+    #[test]
+    fn an_sni_with_an_empty_leftmost_label_is_unmatched() {
+        let mut routes = TrieNode::root();
+        routes.domain_insert(
+            b"*.example.com".to_vec(),
+            vec![(AlpnMatcher::Any, "cluster-wild".into())],
+        );
+        let cfg = cfg(&routes);
+
+        let mut core = SniPrereadCore::new();
+        match feed(&mut core, &cfg, &hello_no_alpn("x.example.com")) {
+            Output::Routed { cluster, .. } => assert_eq!(&*cluster, "cluster-wild"),
+            other => panic!("expected Routed for x.example.com, got {other:?}"),
+        }
+
+        for (sni, expected) in [
+            (".x.example.com", RejectReason::SniUnmatched),
+            ("..example.com", RejectReason::SniUnmatched),
+            (".", RejectReason::NoSni),
+        ] {
+            let mut core = SniPrereadCore::new();
+            let out = feed(&mut core, &cfg, &hello_no_alpn(sni));
+            assert_eq!(
+                out,
+                Output::Reject(expected),
+                "expected {expected:?} for {sni:?}, got {out:?}",
+            );
+        }
+    }
+
     /// SNI routing resolves against the same `TrieNode` the HTTP/HTTPS
     /// router uses, so a regex hostname segment reaches TLS pre-read route
     /// selection too — and the ungrouped `\A{s}\z` wrapper this trie carried

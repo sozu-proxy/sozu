@@ -300,7 +300,8 @@ answers a query for `foo.example.com`. Consequences of that reading:
 - The lookup is **wildcard-aware but not a prefix or substring search.**
   `*.example.com` answers for `foo.example.com`, and not for the apex
   `example.com`, nor for `deep.foo.example.com` — `*` covers exactly one
-  label. Regex hostname labels resolve the same way they do at handshake.
+  label — nor for `.foo.example.com`, whose leftmost label is empty. Regex
+  hostname labels resolve the same way they do at handshake.
 - The host and the stored certificate names are compared **ASCII
   case-insensitively** (RFC 4343), so `--domain FOO.Example.COM` and
   `--domain foo.example.com` answer identically.

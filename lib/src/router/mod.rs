@@ -7764,6 +7764,153 @@ mod tests {
         );
     }
 
+    /// The tenant set-up the precedence order protects: an exact frontend
+    /// carrying `required_auth` beside a wildcard whose `rewrite_host`
+    /// maps the label to an internal name, and the same pair for a regex
+    /// segment. A `Host` with an empty leftmost label is none of these
+    /// hosts. `.secret.svc.example.com` used to reach the wildcard with
+    /// `$HOST[1] = secret`, so the backend received `secret.internal`,
+    /// exactly what an authenticated request sends, without the
+    /// authentication; `.admin.rx.example.com` reached the regex segment
+    /// past the exact `admin.rx.example.com`.
+    ///
+    /// To SEE THIS RED: in `TrieNode::lookup_recursive`
+    /// (`lib/src/router/pattern_trie.rs`), delete the `pos == Some(0)`
+    /// early return. The leading-dot hosts then resolve to `WILDCARD` and
+    /// `REGEX`.
+    #[test]
+    fn a_host_with_an_empty_leftmost_label_reaches_no_tree_wildcard_or_regex_segment() {
+        let mut router = Router::new();
+        for (hostname, cluster_id, required_auth, rewrite_host) in [
+            (
+                "*.svc.example.com",
+                "WILDCARD",
+                None,
+                Some("$HOST[1].internal"),
+            ),
+            (
+                "secret.svc.example.com",
+                "SECRET",
+                Some(true),
+                Some("secret.internal"),
+            ),
+            ("/[a-z]+/.rx.example.com", "REGEX", None, None),
+            ("admin.rx.example.com", "ADMIN", Some(true), None),
+        ] {
+            router
+                .add_http_front(&HttpFrontend {
+                    hostname: hostname.to_owned(),
+                    cluster_id: Some(cluster_id.into()),
+                    required_auth,
+                    rewrite_host: rewrite_host.map(str::to_owned),
+                    ..test_http_frontend()
+                })
+                .unwrap_or_else(|error| panic!("{hostname:?} must install: {error}"));
+        }
+        let route = |host: &str| {
+            router.lookup(host, "/", &Method::Get).ok().map(|result| {
+                (
+                    result.cluster_id,
+                    result.required_auth,
+                    result.rewritten_host,
+                )
+            })
+        };
+
+        // Controls: every legitimate host resolves as before.
+        for (host, cluster_id, required_auth, rewritten_host) in [
+            (
+                "foo.svc.example.com",
+                "WILDCARD",
+                false,
+                Some("foo.internal"),
+            ),
+            (
+                "secret.svc.example.com",
+                "SECRET",
+                true,
+                Some("secret.internal"),
+            ),
+            (
+                "SECRET.svc.example.com",
+                "SECRET",
+                true,
+                Some("secret.internal"),
+            ),
+            ("foo.rx.example.com", "REGEX", false, None),
+            ("admin.rx.example.com", "ADMIN", true, None),
+        ] {
+            assert_eq!(
+                route(host),
+                Some((
+                    Some(cluster_id.into()),
+                    required_auth,
+                    rewritten_host.map(str::to_owned),
+                )),
+                "{host:?} must keep its frontend",
+            );
+        }
+
+        for host in [
+            ".secret.svc.example.com",
+            ".SECRET.svc.example.com",
+            "..svc.example.com",
+            ".admin.rx.example.com",
+            ".foo.rx.example.com",
+        ] {
+            assert_eq!(
+                route(host),
+                None,
+                "{host:?} has an empty leftmost label and must reach no frontend",
+            );
+        }
+    }
+
+    /// The `Pre`/`Post` half of the same request, for comparison: those
+    /// rules never took an empty leftmost label. `DomainRule::matches`
+    /// requires a non-empty `*` label, and an anchored regex segment that
+    /// needs one character (`[a-z]+`) cannot start at a `.`. Green before
+    /// and after the trie change; it pins that the two paths agree.
+    #[test]
+    fn a_host_with_an_empty_leftmost_label_reaches_no_pre_or_post_rule_either() {
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            let mut router = Router::new();
+            for (hostname, cluster_id) in [
+                ("*.svc.example.com", "WILDCARD"),
+                ("/[a-z]+/.rx.example.com", "REGEX"),
+            ] {
+                router
+                    .add_http_front(&HttpFrontend {
+                        hostname: hostname.to_owned(),
+                        cluster_id: Some(cluster_id.into()),
+                        position,
+                        ..test_http_frontend()
+                    })
+                    .unwrap_or_else(|error| panic!("{hostname:?} must install: {error}"));
+            }
+            let cluster = |host: &str| {
+                router
+                    .lookup(host, "/", &Method::Get)
+                    .ok()
+                    .and_then(|result| result.cluster_id)
+            };
+
+            assert_eq!(cluster("foo.svc.example.com").as_deref(), Some("WILDCARD"));
+            assert_eq!(cluster("foo.rx.example.com").as_deref(), Some("REGEX"));
+            for host in [
+                ".secret.svc.example.com",
+                "..svc.example.com",
+                ".admin.rx.example.com",
+            ] {
+                assert_eq!(
+                    cluster(host),
+                    None,
+                    "{position:?}: {host:?} must reach no frontend",
+                );
+            }
+        }
+    }
+
     /// The precedence order above is a search order, not a filter: a more
     /// specific hostname candidate that serves no rule for THIS request
     /// hands the request to the next one instead of ending the lookup.
