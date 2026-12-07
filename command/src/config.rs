@@ -10245,7 +10245,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        if initial != expected {
+        // The state holds key order; the replay lists the `PRE` rules first.
+        let replayed_order = vec![("/pre".to_owned(), pre), ("/".to_owned(), tree)];
+        if initial != replayed_order {
             broken.push(format!("5: a restarted worker receives {initial:?}"));
         }
 
