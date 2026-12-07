@@ -81,7 +81,7 @@ fn headers_ok_response(frames: &[(u8, u8, u32, Vec<u8>)]) -> bool {
 /// Read a single counter metric from the worker. Returns 0 if the counter
 /// has never been emitted (the metric registry only materialises entries on
 /// first `incr!`).
-fn read_counter(worker: &mut Worker, name: &str) -> i64 {
+pub(super) fn read_counter(worker: &mut Worker, name: &str) -> i64 {
     worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
         list: false,
         cluster_ids: vec![],

@@ -1976,7 +1976,7 @@ fn test_silent_close_h1_writes_nothing() {
 /// HPACK block for `GET https://localhost{path}`: `:method GET` and
 /// `:scheme https` from the static table, `:path` as a literal without
 /// indexing on static name 4, `:authority localhost` as a literal.
-fn h2_get_headers_for_path(path: &str) -> Vec<u8> {
+pub(super) fn h2_get_headers_for_path(path: &str) -> Vec<u8> {
     let path_len = u8::try_from(path.len()).expect("test path must fit a 7-bit length");
     assert!(
         path_len < 0x7f,
