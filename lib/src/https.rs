@@ -70,7 +70,7 @@ use crate::{
         proxy_protocol::expect::ExpectProxyProtocol,
         rustls::TlsHandshake,
     },
-    router::{RequestHeaders, RouteResult, Router},
+    router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
     socket::{FrontRustls, RecvMemory, server_bind},
     timer::TimeoutContainer,
@@ -1490,9 +1490,14 @@ impl L7ListenerHandler for HttpsListener {
         let route = self
             .fronts
             .lookup_with_headers(host, uri, method, headers)
-            .map_err(|e| {
-                incr!(names::http::FAILED_BACKEND_MATCHING);
-                FrontendFromRequestError::NoClusterFound(e)
+            .map_err(|e| match e {
+                // Refused, not unmatched: `route_from_request` counts and
+                // logs it (`lib/src/protocol/mux/router.rs`).
+                RouterError::PathDivergence { .. } => FrontendFromRequestError::PathDivergence(e),
+                e => {
+                    incr!(names::http::FAILED_BACKEND_MATCHING);
+                    FrontendFromRequestError::NoClusterFound(e)
+                }
             })?;
 
         let now = Instant::now();

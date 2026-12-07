@@ -2881,6 +2881,162 @@ Both PREFIX rules match a request, but the longer prefix
 *why* that example is safe to declare in any order: it is built from `PREFIX`
 rules only. That is a property of `PREFIX`, not a general guarantee.
 
+### Non-canonical request paths
+
+Path rules match the request path **as it arrived**, byte for byte, and most
+backends do not: they decode `%61` into `a`, merge `//` and resolve `/./` and
+`/../` before they look the path up. Up to and including 2.3.8 that let a
+client reach a protected path through another frontend. With an open `path =
+"/"` frontend beside an `/admin` frontend carrying `required_auth = true`,
+`GET /%61dmin/secret.txt`, `//admin/secret.txt`, `/./admin/secret.txt` or
+`/x/../admin/secret.txt` was routed to `/`, and a normalizing backend served
+`/admin/secret.txt` without asking for credentials. A deny frontend (no
+`cluster_id`, or `redirect = "unauthorized"`) was skipped the same way. Envoy
+CVE-2019-9901 is the same class.
+
+Sōzu still routes on the bytes it received, and still forwards them unchanged.
+When a request path is not its own canonical form, the router looks the request
+up again under each **reading** of the path, the ways a backend may normalize
+it (below), and **answers 400 when one of them selects another frontend** than
+the path as received, or selects a frontend where the path as received selected
+none. Otherwise the request is served exactly as before. Every request
+therefore gets the frontend it got before this check existed, or a 400; the
+check never moves a request to another frontend. Each refusal increments
+`http.path_divergence` and logs a `warn` line ``rejecting request: the path
+does not start with `/`, or a reading of it selects another frontend``, with
+the lengths of the authority and the path and never the path itself.
+
+The cost, measured in `lib/benches/router_lookup.rs`: on a listener where no
+`PREFIX` or `EQUALS` value is rewritten by a reading (see below), a canonical
+path costs one scan of its bytes, and its lookup makes the same 2 allocations it
+made before this check, which the bench asserts. A path that is not canonical
+costs one more lookup per reading that reads it, or a rewritten value,
+differently from the readings already looked up, five at most, and the
+allocation of its forms: the bench's `/static/./js//app.min.js?v=3` takes four
+more lookups and 13 more allocations, 15 in all. A
+`REGEX` or `REGEX_PATH` rule is evaluated again in each of those lookups, and
+records a `regex_matching_time` sample each time.
+
+The path is checked up to its first `?` or `#`; the query and fragment are
+carried unchanged, so `EQUALS` and `REGEX` rules that read the query keep their
+meaning. HTTP/2 refuses a `#` in `:path`. Over HTTP/1.1 a request target
+carrying a `#` after its path is accepted and only its part before the `#` is
+checked, so `/x#/../admin/secret.txt`, which Go cleans to `/admin/secret.txt`,
+is routed on `/x` and served by an open `path = "/"` frontend. That variant
+stays open until sozu-proxy/sozu#1968, which refuses such a target, is merged;
+the two changes should ship together. The router receives the path of an
+absolute-form target, everything after its authority, so
+`GET http://example.com//admin/x HTTP/1.1` is checked exactly like
+`GET //admin/x`.
+
+A path that does not start with `/` is **refused the same way**, before any
+lookup, except an empty path, a bare query (the `?k=v` of
+`http://example.com?k=v`) and the `*` of `OPTIONS *`, which are routed as
+before. Such a path is what is left when the HTTP/1.1 parser ends an
+absolute-form authority at a `#` — `GET http://example.com#/../admin/secret.txt`
+reaches the router as `#/../admin/secret.txt` — or, with the
+`tolerant-http1-parser` feature, at a byte above 0x9F. No reading applies to it,
+a frontend whose `path` is omitted matches it, and the target would be forwarded
+as sent. A `CONNECT` request is routed on the path `/`, so it is unaffected.
+
+The canonical form follows RFC 3986 §6.2.2 and §5.2.4:
+
+1. a percent-escape of an unreserved character (`A`–`Z`, `a`–`z`, `0`–`9`, `-`,
+   `.`, `_`, `~`) is decoded, in either hex case, and every other escape is kept
+   with its hex digits upper-cased (`%2f` becomes `%2F`). Escapes are decoded
+   once: `%2561` stays `%2561`. A `%` not followed by two hex digits is kept as
+   it is;
+2. dot segments are removed (`%2e` is a `.`), a `..` above the root stays at
+   `/`, and runs of `/` are merged.
+
+Backends disagree on the order of the two halves of step 2 when a path holds an
+empty segment before a `..`: nginx, Go's `path.Clean` and Python's
+`posixpath.normpath` merge slashes first and read `/a//../admin` as `/admin`,
+while a WHATWG URL parser reads it as `/a/admin`. Both orders are readings.
+Some backends apply part of the canonical form only, and three more readings
+stand for them: escapes decoded and nothing else (a backend that decodes and
+dispatches on the decoded bytes reads `/%61dmin/../x` as `/admin/../x`, where
+both canonical forms read `/x`); escapes decoded and slashes merged (`//admin/../x`
+is `/admin/../x`); escapes decoded and dot segments removed with runs of `/`
+kept. Five readings in all, and the check looks the path up under each distinct
+one.
+
+| request path             | canonical forms               | partial readings that differ        |
+|--------------------------|-------------------------------|-------------------------------------|
+| `/%61dmin/secret.txt`    | `/admin/secret.txt`           |                                     |
+| `/%2e/admin/secret.txt`  | `/admin/secret.txt`           | `/./admin/secret.txt`               |
+| `/x/../admin/secret.txt` | `/admin/secret.txt`           | `/x/../admin/secret.txt`            |
+| `/a//../admin`           | `/admin` and `/a/admin`       | `/a//../admin`, `/a/../admin`       |
+| `/%61dmin/../x`          | `/x`                          | `/admin/../x`                       |
+| `/a%2fb`                 | `/a%2Fb`                      |                                     |
+| `/%2561dmin/secret.txt`  | unchanged (decoded once)      |                                     |
+| `/a/..?x=/../y`          | `/?x=/../y` (query untouched) | `/a/..?x=/../y`                     |
+
+Some bytes are **opaque** to every reading: `%2F` and `%5C` (an encoded `/` or
+`\`), `%00`, a raw `\`, a `;` segment parameter (so `/..;/` is not a dot
+segment), the case of the path, and every byte above 0x7F. None of them is
+decoded or read as a separator. A `#` is not opaque but ends the checked path,
+like `?`. A backend that does treat one of the opaque bytes as a separator — an
+encoded slash decoded before routing, Tomcat's `;` path parameters, a `\` on
+Windows — can still be reached through a frontend other than the one that
+protects the path it serves. An escape of any other reserved character, or of
+a byte above 0x7F, is opaque too: it is never decoded, and a path holding one is
+its own canonical form. With `path = "/"` open and `path = "/@admin"`
+protected, `GET /%40admin/x` is served by `/`, while Go and Python decode it and
+serve `/@admin/x`; `/%C3%A1rea/x` beside a protected `/área` is the same case.
+A path value holding a reserved or non-ASCII character is protected by the
+router under its literal spelling only: **protect it in the backend too**
+until those escapes are read. **Keep path-scoped access control in the backend
+as well**, or configure the backend to refuse those spellings, when it may read
+a path differently from these rules.
+
+`REGEX` and `REGEX_PATH` rules take part in the check as written: their pattern
+is matched against each reading of the path. A `PREFIX` or `EQUALS` value is
+read the way the path is, and keeps matching the bytes received and its value in
+the state and on removal. An `EQUALS` value is a whole path. A `PREFIX` value is
+a byte prefix whose last segment may be cut short, so only its complete
+segments, up to and including its last `/`, are read as segments, and its last
+segment only has its escapes normalized: `path = "/."` (every dotfile) and `path =
+"/a/.."` keep their meaning, while `path = "/a/./"` reads `/a/`. Beside an open
+`path = "/"`:
+
+| `PREFIX` value | request          | answer                                                          |
+|----------------|------------------|-----------------------------------------------------------------|
+| `/a/.`         | `/a/.x`, `/a/..x` | served by `/a/.`: canonical, so not checked                    |
+| `/a/.`         | `/a/./x`         | 400: selects `/a/.` as received, `/` read as `/a/x`             |
+| `/a/.`         | `/a/../admin/x`  | 400: selects `/a/.` as received, `/` read as `/admin/x`         |
+| `/a/..`        | `/a/.x`          | served by `/`: canonical, so not checked                        |
+| `/a/..`        | `/a/..x`         | served by `/a/..`: canonical, so not checked                    |
+| `/a/..`        | `/a/./x`         | served by `/`: every reading selects `/` too                    |
+| `/a/..`        | `/a/../admin/x`  | 400: selects `/a/..` as received, `/` read as `/admin/x`        |
+
+A value that a reading rewrites, such as `path = "/%61dmin"`, `path = "/a//b"`
+or `path = "/.%67it"`, is compared by its readings in the check, and while one
+listener holds such a value every request on that listener runs the check, a
+canonical path included, so `GET /admin/x` is refused rather than served by the
+`/` frontend that `/%61dmin` was meant to shadow. Adding such a value logs a
+`warn` line saying so, with the kind and length of the value and never the
+value. Write path values in canonical form to keep that listener on the fast
+path.
+
+What a client can see change:
+
+- On a host whose only frontend is a catch-all `path = "/"`, nothing changes:
+  every reading selects the same frontend, and `//a/./b` or `/%61/x` is
+  forwarded byte for byte, over HTTP/1.1 and HTTP/2 alike.
+- A request whose spelling crosses from one frontend to another under any
+  reading is answered 400 where it used to be served by the frontend its raw
+  bytes selected, in both directions: `/%61dmin/x` and `/%61dmin/../x` beside
+  an `/admin` frontend, and `/admin/../public/x`, which the `/admin` frontend
+  used to serve.
+- On a host without a catch-all frontend, a spelling that used to reach no
+  frontend and now has a reading that does is answered 400 instead of 404: with
+  only an `/api` frontend, `//api/x` was a 404 and is a 400, and `/api/../x`,
+  which the `/api` prefix used to serve, is a 400 too.
+- A path that does not start with `/`, other than an empty path, a bare query
+  and `OPTIONS *`, is a 400: `GET http://example.com#/../admin/secret.txt` was
+  served by a frontend whose `path` is omitted, and a 404 elsewhere.
+
 ### When declaration order decides
 
 Everything below describes the ordinary hostname-routed frontends this document
@@ -5202,6 +5358,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.infinite_loop.error`     | counter | proxy            | HTTP event loop safety breaker triggered                     |
 | `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while forwarding bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
+| `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization) selects another frontend than the path as received, or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `lib/src/protocol/mux/router.rs` |
 | `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |

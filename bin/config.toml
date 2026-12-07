@@ -727,6 +727,11 @@ load_balancing = "ROUND_ROBIN"
 # - path = "/api" # optional. A routing rule for incoming requests. The path of the request must match it. Can be a prefix (default), a regex, or a strictly equal path.
 # - path_type = PREFIX | REGEX | EQUALS | REGEX_PATH # defaults to PREFIX. REGEX matches the path
 #   together with its query string; REGEX_PATH matches the path up to its first `?` only
+#   The path is matched as received. A request one of whose readings (unreserved escapes
+#   decoded, dot segments removed, slashes merged, or only part of that) selects another
+#   frontend is answered 400, so `/%61dmin`, `//admin` or `/%61dmin/../x` cannot reach
+#   `/admin` through `/`. Write `path` in canonical form. See "Non-canonical request paths"
+#   in doc/configure.md
 # - position = TREE | PRE | POST # defaults to TREE, upper case only. PRE rules are tried before the
 #   routing tree, POST rules after it. `hostname = "*"` with `position = "POST"` is a catch-all
 #   that answers every request no other frontend matched (IP literals and single-label hosts included)

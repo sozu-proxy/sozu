@@ -409,6 +409,15 @@ pub mod http {
     /// bytes and yielded to the event loop, which resumes it on its next turn
     /// (sozu-proxy/sozu#1906). Not an error: a transfer whose peers keep up.
     pub const MUX_LOOP_BUDGET_YIELD: &str = "http.mux.loop_budget_yield";
+    /// Requests answered 400 because a reading of their path (a canonical
+    /// form, or a partial normalization) selects another frontend than the
+    /// path as received (`lib/src/router/canonical_path.rs`): `/%61dmin/x`,
+    /// `//admin/x`, `/x/../admin/x` or `/%61dmin/../x` beside an `/admin`
+    /// frontend; or because their path does not start with `/` (other than
+    /// an empty path, a bare query and `OPTIONS *`), such as the
+    /// `#/../admin/x` of `GET http://example.com#/../admin/x`. Not counted in
+    /// `FAILED_BACKEND_MATCHING`.
+    pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";
     pub const SNI_AUTHORITY_MISMATCH: &str = "http.sni_authority_mismatch";
