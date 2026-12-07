@@ -281,8 +281,8 @@ pub(super) enum RejectReason {
     InvalidMethod,
     /// `:scheme` value is not exactly `http` or `https` (RFC 9113 §8.3.1).
     InvalidScheme,
-    /// `:path` value contains a `#` (fragment identifier — RFC 9112 §3.2 forbids
-    /// fragments in request-targets).
+    /// `:path` value contains a `#` (fragment, RFC 9112 §3.2) or a space (SP, outside
+    /// the RFC 9113 §8.3.1 grammar and a splitter of the H1 request line).
     InvalidPath,
     /// `:status` value is not exactly three ASCII digits (RFC 9113 §8.3.2).
     InvalidStatus,
@@ -920,8 +920,16 @@ where
                         store_or_reject!(scheme, regular_headers, kawa, v, invalid_headers, events);
                     } else if compare_no_case(&k, b":path") {
                         // RFC 9112 §3.2: fragment identifiers (`#`) are
-                        // prohibited in request-targets.
-                        if v.contains(&b'#') {
+                        // prohibited in request-targets. A space (SP) is
+                        // too: RFC 9113 §8.3.1 makes `:path` an RFC 3986
+                        // `path-absolute [ "?" query ]`, which has none, and
+                        // the H1 converter copies `:path` verbatim between
+                        // the two SPs of the backend request line. A backend
+                        // that splits that line on whitespace would then
+                        // serve `/private` for a `:path` of `/private ` that
+                        // the router matched with its trailing space, past an
+                        // `EQUALS` or `REGEX_PATH` rule guarding `/private`.
+                        if v.iter().any(|&b| b == b'#' || b == b' ') {
                             metric_reject(RejectReason::InvalidPath, events);
                             *invalid_headers = true;
                             return;
@@ -2592,6 +2600,60 @@ mod tests {
             true,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_handle_header_rejects_space_and_fragment_in_path() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        // A space would land between the two SPs of the H1 request line, so
+        // `GET /private  HTTP/1.1` reaches the backend for a `:path` the
+        // router matched with its trailing space. Refused wherever it sits,
+        // like `#`.
+        for path in [
+            &b"/private "[..],
+            b"/private  ",
+            b"/open /private",
+            b"/open?q=a b",
+            b" /private",
+            b"/private#x",
+        ] {
+            let result = try_decode_request_headers(
+                &mut pool,
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":path", path),
+                    (b":authority", b"example.com"),
+                ],
+                true,
+            );
+            assert_eq!(
+                result,
+                Err((H2Error::ProtocolError, false)),
+                ":path {:?} must be a stream PROTOCOL_ERROR",
+                String::from_utf8_lossy(path)
+            );
+        }
+
+        // The same paths without the space, or with it percent-encoded, are
+        // still accepted.
+        for path in [&b"/private"[..], b"/open%20x", b"/open?q=a+b"] {
+            let result = try_decode_request_headers(
+                &mut pool,
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":path", path),
+                    (b":authority", b"example.com"),
+                ],
+                true,
+            );
+            assert!(
+                result.is_ok(),
+                ":path {:?} must be accepted, got {result:?}",
+                String::from_utf8_lossy(path)
+            );
+        }
     }
 
     #[test]
