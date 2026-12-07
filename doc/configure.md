@@ -372,30 +372,30 @@ tls_versions = ["TLS_V12", "TLS_V13"]
 
 HSTS = HTTP Strict Transport Security ([RFC 6797](https://datatracker.ietf.org/doc/html/rfc6797)). When configured on an HTTPS listener or frontend, Sōzu emits the `Strict-Transport-Security` response header so conformant browsers refuse to talk to the host over plaintext HTTP for the configured `max-age` duration.
 
-A `[hsts]` block under an HTTPS listener is the operator-default; per-frontend overrides live under `[clusters.<id>.frontends.hsts]`. Per-frontend `enabled = true` overrides the listener default; per-frontend `enabled = false` explicitly suppresses an inherited listener default for that frontend.
+An `hsts` table on an HTTPS listener is the operator-default; per-frontend overrides live under `[clusters.<id>.frontends.hsts]`. Per-frontend `enabled = true` overrides the listener default; per-frontend `enabled = false` explicitly suppresses an inherited listener default for that frontend.
 
-Per RFC 6797 §7.2 the `Strict-Transport-Security` header MUST NOT appear on plaintext-HTTP responses. Sōzu enforces this in three layers: (1) TOML config-load rejects `[hsts]` on a plain-HTTP listener (`ConfigError::HstsOnPlainHttp`), (2) the worker IPC entry rejects `AddHttpFrontend` carrying an enabled HSTS (`ProxyError::HstsOnPlainHttp` and the `http.hsts.suppressed_plaintext` counter), and (3) the runtime per-stream snapshot copy is gated on `context.protocol == Protocol::HTTPS` so plaintext connections never apply HSTS edits even when one slips through.
+Per RFC 6797 §7.2 the `Strict-Transport-Security` header MUST NOT appear on plaintext-HTTP responses. Sōzu enforces this in three layers: (1) TOML config-load rejects an `hsts` table on a plain-HTTP listener or frontend (`ConfigError::HstsOnPlainHttp`), (2) the worker IPC entry rejects `AddHttpFrontend` carrying an enabled HSTS (`ProxyError::HstsOnPlainHttp` and the `http.hsts.suppressed_plaintext` counter), and (3) the runtime per-stream snapshot copy is gated on `context.protocol == Protocol::HTTPS` so plaintext connections never apply HSTS edits even when one slips through.
 
-##### Is the `[hsts]` block required?
+##### Is an `hsts` table required?
 
 **No** — it is optional everywhere. Omitting the block on every listener and every frontend is a fully valid configuration: no `Strict-Transport-Security` header is ever emitted.
 
 | Surface                                                       | Required? | Notes                                                                                                                       |
 |---------------------------------------------------------------|-----------|-----------------------------------------------------------------------------------------------------------------------------|
-| `[hsts]` under a plain-HTTP listener / frontend               | **N/A**   | The field does not exist on the HTTP listener proto. Setting it on an HTTP frontend is rejected at config-load (RFC §7.2).  |
-| `[hsts]` under an HTTPS listener (operator default)           | Optional  | Omit the block and no listener-default HSTS is set. HTTPS frontends without their own block then carry no HSTS.             |
-| `[hsts]` under a per-frontend section                         | Optional  | Omit and the frontend inherits the listener default (or nothing if the listener has none).                                  |
-| `[hsts]` is **not** a cluster-level field                     | **N/A**   | HSTS lives on frontends (Caddy / Traefik shape), not on clusters.                                                           |
+| `hsts` on a plain-HTTP listener / frontend                    | **N/A**   | The field does not exist on the HTTP listener proto. Setting it on an HTTP frontend is rejected at config-load (RFC §7.2).  |
+| `hsts` on an HTTPS listener (operator default)                | Optional  | Omit the block and no listener-default HSTS is set. HTTPS frontends without their own block then carry no HSTS.             |
+| `[clusters.<id>.frontends.hsts]` (per frontend)              | Optional  | Omit and the frontend inherits the listener default (or nothing if the listener has none).                                  |
+| `hsts` directly under `[clusters.<id>]`                       | **N/A**   | HSTS lives on frontends (Caddy / Traefik shape), not on clusters.                                                           |
 | `UpdateHttpsListenerConfig.hsts` (hot-reconfig partial patch) | Optional  | Absent in the patch preserves the current listener HSTS value. Present = full-object replacement (see below).               |
 
-The only **conditional** required-field rule is inside the block itself: when the `[hsts]` block is present (TOML or partial-update patch), the `enabled` field must also be present. This disambiguates three otherwise-conflated semantics:
+The only **conditional** required-field rule is inside the block itself: when an `hsts` table is present (a listener's `hsts = { … }` or `[listeners.hsts]`, a frontend's `[clusters.<id>.frontends.hsts]`, or a partial-update patch), the `enabled` field must also be present. This disambiguates three otherwise-conflated semantics:
 
 | TOML / patch shape                          | Meaning                                                                                |
 |---------------------------------------------|----------------------------------------------------------------------------------------|
 | Block omitted                               | Inherit listener default (or no HSTS if the listener has none).                        |
-| `[hsts]` with `enabled = true`              | Explicitly enable HSTS at this scope. `max_age` defaults to `31_536_000` if omitted.   |
-| `[hsts]` with `enabled = false`             | Explicitly disable HSTS at this scope, suppressing any inherited listener default.     |
-| `[hsts]` without `enabled`                  | **Error** — `ConfigError::HstsEnabledRequired` (TOML); on a partial update, `StateError::InvalidValue` in the main process and `ListenerError::HstsEnabledRequired` on a worker. |
+| `hsts` table with `enabled = true`          | Explicitly enable HSTS at this scope. `max_age` defaults to `31_536_000` if omitted.   |
+| `hsts` table with `enabled = false`         | Explicitly disable HSTS at this scope, suppressing any inherited listener default.     |
+| `hsts` table without `enabled`              | **Error** — `ConfigError::HstsEnabledRequired` (TOML); on a partial update, `StateError::InvalidValue` in the main process and `ListenerError::HstsEnabledRequired` on a worker. |
 
 A minimal HTTPS deployment with no HSTS is therefore just:
 
@@ -403,37 +403,50 @@ A minimal HTTPS deployment with no HSTS is therefore just:
 [[listeners]]
 protocol = "https"
 address  = "0.0.0.0:443"
-# no [hsts] block — fine
+# no hsts table on the listener — fine
 
 [[clusters.api.frontends]]
 address  = "0.0.0.0:443"
 hostname = "api.example.com"
-# no [hsts] block — fine
+# no [clusters.api.frontends.hsts] table — fine
 ```
+
+The listener default is written inside the listener's `[[listeners]]` entry. A TOML table header ends the keys of the entry above it, so a bare `[hsts]` header after `[[listeners]]` does not nest under the listener: it opens a root table that also takes every key written after it, `client_auth` and `tls_versions` included, and Sōzu refuses such a file at config-load (`ConfigError::RootHstsTable`). Write the policy as an inline table among the listener's keys:
 
 ```toml
 # Listener-level default — every HTTPS frontend on this listener
-# inherits unless it declares its own [hsts] block. The `[hsts]`
-# table nests under the enclosing `[[listeners]]` entry.
+# inherits unless it declares its own hsts block.
 [[listeners]]
 protocol = "https"
 address  = "0.0.0.0:443"
+# - `enabled` is REQUIRED whenever `hsts` is present. `false` is the
+#   explicit-disable signal on a partial-update; new TOML deployments
+#   will normally set `true`.
+# - `max_age` renders `Strict-Transport-Security: max-age=<seconds>`.
+#   When omitted with `enabled = true`, sozu substitutes 31_536_000
+#   seconds (1 year — the Chrome HSTS preload list minimum) at
+#   config-load.
+# - `include_subdomains` appends `; includeSubDomains` to the header.
+# - `preload` appends `; preload` to the header. Opt-in only — once
+#   submitted to https://hstspreload.org/, removal is slow and partial
+#   (RFC 6797 §14.2). NEVER default-true.
+hsts = { enabled = true, max_age = 31536000, include_subdomains = true, preload = false }
+# ... the listener's other keys (client_auth, tls_versions, ...) ...
+```
 
-[hsts]
-# REQUIRED whenever the [hsts] block is present. `false` is the
-# explicit-disable signal on a partial-update; new TOML deployments
-# will normally set `true`.
-enabled = true
-# `Strict-Transport-Security: max-age=<seconds>`. When omitted with
-# `enabled = true`, sozu substitutes 31_536_000 seconds (1 year — the
-# Chrome HSTS preload list minimum) at config-load.
-max_age = 31536000
-# Append `; includeSubDomains` to the rendered header.
+or as a `[listeners.hsts]` sub-table of the last `[[listeners]]` entry, placed after that listener's last key, since any key written below the header belongs to the table:
+
+```toml
+[[listeners]]
+protocol = "https"
+address  = "0.0.0.0:443"
+# ... every other key of this listener comes before the header ...
+
+[listeners.hsts]
+enabled            = true
+max_age            = 31536000
 include_subdomains = true
-# Append `; preload` to the rendered header. Opt-in only — once
-# submitted to https://hstspreload.org/, removal is slow and partial
-# (RFC 6797 §14.2). NEVER default-true.
-preload = false
+preload            = false
 ```
 
 Per-frontend override or explicit disable:
@@ -465,8 +478,9 @@ enabled = false
 
 | Configuration                                                 | Outcome                                                                                                                                                  |
 |---------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `[hsts]` block without `enabled`                              | **Error** `HstsEnabledRequired` at config-load. `enabled` is the explicit-disambiguator between disable / enable on partial updates.                     |
-| `[hsts]` on a plain-HTTP listener or frontend                 | **Error** `HstsOnPlainHttp` at config-load (and `ProxyError::HstsOnPlainHttp` if it slipped through to the worker). RFC 6797 §7.2.                       |
+| An `hsts` table (listener or frontend) without `enabled`      | **Error** `HstsEnabledRequired` at config-load. `enabled` is the explicit-disambiguator between disable / enable on partial updates.                     |
+| An `hsts` table on a plain-HTTP listener or frontend          | **Error** `HstsOnPlainHttp` at config-load (and `ProxyError::HstsOnPlainHttp` if it slipped through to the worker). RFC 6797 §7.2.                       |
+| A root-level `hsts` key, such as a bare `[hsts]` header written after `[[listeners]]` | **Error** `RootHstsTable` at config-load (`sozu config check`, start, `sozu reload`, and every other `sozu` command that reads the file), naming `hsts`, the type of its value and the keys it holds, never a value. No listener reads a root `hsts`, and the keys written after the header belong to it, so the listener would start without the HSTS policy and without those keys. Use `hsts = { … }` among the listener's keys, or `[listeners.hsts]` after its last key. |
 | `enabled = true`, `max_age` omitted                           | Substituted to `DEFAULT_HSTS_MAX_AGE = 31_536_000` (1 year). Matches the HSTS preload list minimum.                                                      |
 | `max_age = 0`                                                 | **Allowed silently** — RFC 6797 §11.4 kill switch. Conformant UAs stop treating the host as a Known HSTS Host.                                           |
 | `0 < max_age < 86_400`                                        | **Warning** at config-load (likely misconfiguration — sub-day HSTS only makes sense for testing).                                                        |
@@ -502,7 +516,7 @@ Both surfaces share the same flag set: `--hsts-max-age`, `--hsts-include-subdoma
 
 `UpdateHttpsListenerConfig.hsts` follows full-object replacement semantics: when present in the patch, the entire HSTS block replaces the listener's current value. `enabled` is REQUIRED whenever `hsts` is present: the main process refuses an `enabled = None` block with `StateError::InvalidValue` before it reaches the workers, which refuse it with `ListenerError::HstsEnabledRequired`, and the whole patch is refused, its other fields included. Absent `hsts` field on the patch preserves the current value. The main process records the replacement in its state as the workers apply it, so `SaveState`, `ListListeners` and the state replayed to a restarted or upgraded worker carry the patched policy. The CLI surface above (`sozu listener https update --hsts-*`) feeds this same partial-update message; supplying any `--hsts-*` flag on the command line replaces the listener's HSTS policy and supplying `--hsts-disabled` substitutes the explicit-disable block (`enabled = Some(false)`).
 
-**Inheriting frontends are refreshed automatically.** Patching the listener-default HSTS reflows the new policy onto every existing frontend that inherited from the listener (i.e. has no per-frontend `[hsts]` block at add time). `Router::refresh_inheriting_hsts` walks the routing trie via two paths:
+**Inheriting frontends are refreshed automatically.** Patching the listener-default HSTS reflows the new policy onto every existing frontend that inherited from the listener (i.e. has no `[clusters.<id>.frontends.hsts]` table at add time). `Router::refresh_inheriting_hsts` walks the routing trie via two paths:
 
 1. Existing `Route::Frontend` entries with `inherits_listener_hsts == true` have their `headers_response` rebuilt — any prior `Strict-Transport-Security` entry is stripped and a freshly rendered one appended.
 2. Lightweight `Route::ClusterId` and `Route::Deny` entries — the routing fast path stores frontends without per-frontend policy fields (no redirect, no rewrite, no headers, no auth, no HSTS) under these compact variants, NOT as `Route::Frontend` — are **promoted in place** to a minimal `Route::Frontend` carrying just the HSTS edit on `headers_response`. The promoted entry is marked `inherits_listener_hsts = true` so subsequent patches refresh it through path 1. Routing semantics are preserved (the promoted Frontend forwards / denies identically to the original variant). When the new policy resolves to "no HSTS" (None / disabled) the lightweight routes are left untouched — no allocation is created just to hold an empty edit.
@@ -576,8 +590,11 @@ The configuration is rejected rather than silently degraded in every case below.
 | Two configured CRLs of one CA cover overlapping certificates (the same distribution point, or one of them has none) | **Error** `ListenerError::ClientAuth` when the listener is built. Only the first would be consulted, so the order alone would decide whether the second one's revocations apply. Partitions with distinct distribution points are accepted. |
 | `client_auth` / `client_ca_certificates` / `client_ca_crls` on an HTTP, TCP, or UDP listener | **Error** `ConfigError::ClientAuthOnNonHttps` at config-load. Those listeners have no field to carry the policy, so it would be discarded.  |
 | `client_ca_certificates` / `client_ca_crls` with no `client_auth` key | **Error** `ConfigError::ClientAuthModeMissing` at config-load. The mode would default to `none` and ignore the files, starting the listener without the client authentication they suggest. |
+| `client_auth` / `client_ca_certificates` / `client_ca_crls` written after a bare `[hsts]` header in the listener | **Error** `ConfigError::RootHstsTable` at config-load. The header ends the listener's keys, so these keys belong to a root `hsts` table instead, which no listener reads. See the HSTS section above for the two spellings that stay inside the listener. |
 | `client_auth = "none"` with stale CA/CRL paths still present         | **Allowed, with a warning** — the paths are not read at all in `none` mode, so a leftover path never blocks configuration loading.          |
 | A configured CRL already past its `nextUpdate`                       | **Error** `ListenerError::ClientAuth` when the main process accepts a listener or a policy patch an operator states (configuration load, reload, a client request): it would reject every client it covers. A CRL that lapses while the listener runs is **rejected at handshake**, since Sōzu enables `enforce_revocation_expiration()` (rustls defaults to ignoring expiration, which would keep trusting a stale CRL); workers, and the replay of a saved state, still build such a listener, so the reload that brings a current CRL can patch it. |
+
+One case is not refused: unknown top-level keys and tables are still ignored, so a table other than `hsts` written bare after a `[[listeners]]` entry, `[answers]` for example (the listener's own is `[listeners.answers]`), still takes every key written after it, `client_auth` included, away from the listener, and `sozu config check` accepts the file. Write the mTLS keys before the listener's first table header, and once Sōzu runs on the file, check with `sozu listener list` that the listener shows the client authentication you configured.
 
 The rejections above happen at two distinct stages, both in the main process. Reading the CA/CRL files and refusing mTLS keys on a non-HTTPS listener happen at config-load. Parsing the PEM bodies and building the verifier happen when the main process validates the listener (or a policy patch) before committing it to its state, so a listener it refuses never reaches a worker; each worker builds the verifier again when it creates the listener, as a second check. In every case the listener is never activated without its verifier: `create_rustls_context` returns an error, so there is no fallback to an unauthenticated listener.
 
@@ -3842,7 +3859,7 @@ address         = "0.0.0.0:80"
 hostname        = "api.example.com"
 redirect        = "permanent"     # 301 (or "permanent_redirect" for 308)
 redirect_scheme = "use-https"
-# NO [hsts] block here — Sōzu would reject it (RFC §7.2).
+# NO hsts table on this frontend — Sōzu would reject it (RFC §7.2).
 
 # HTTPS counterpart that serves traffic and pins HSTS.
 [[clusters.api.frontends]]
@@ -3857,17 +3874,15 @@ preload            = false        # opt-in only
 ```
 
 For convenience, declare HSTS once at the listener default and let every
-HTTPS frontend inherit:
+HTTPS frontend inherit. It is written among the listener's own keys (not
+as a bare `[hsts]` header, which would open a root table that Sōzu
+refuses; see "HSTS — HTTP Strict Transport Security" above):
 
 ```toml
 [[listeners]]
 protocol = "https"
 address  = "0.0.0.0:443"
-
-[hsts]
-enabled            = true
-max_age            = 31536000
-include_subdomains = true
+hsts     = { enabled = true, max_age = 31536000, include_subdomains = true }
 ```
 
 Per-frontend `hsts.enabled = false` suppresses the inherited default for

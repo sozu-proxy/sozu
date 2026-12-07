@@ -195,11 +195,11 @@ pub const DEFAULT_ZOMBIE_CHECK_INTERVAL: u32 = 1_800;
 pub const DEFAULT_ACCEPT_QUEUE_TIMEOUT: u32 = 60;
 
 /// Default `Strict-Transport-Security: max-age` value (1 year, 31_536_000
-/// seconds) substituted at config-load when an `[hsts]` block sets
-/// `enabled = true` but omits `max_age`. Matches the HSTS preload list
-/// minimum (<https://hstspreload.org/>) and the Caddy / Nginx community
-/// recommendation. Operators can override with any `u32`; `max_age = 0`
-/// is the RFC 6797 §11.4 kill switch and is allowed silently.
+/// seconds) substituted at config-load when an `hsts` table (a listener's
+/// or a frontend's) sets `enabled = true` but omits `max_age`. Matches the
+/// HSTS preload list minimum (<https://hstspreload.org/>) and the Caddy /
+/// Nginx community recommendation. Operators can override with any `u32`;
+/// `max_age = 0` is the RFC 6797 §11.4 kill switch and is allowed silently.
 pub const DEFAULT_HSTS_MAX_AGE: u32 = 31_536_000;
 
 /// whether to evict least-recently-active sessions when the accept queue is
@@ -666,14 +666,16 @@ pub enum ConfigError {
     /// router, exactly as a `path_type = "regex"` path is.
     #[error("invalid header predicate at header_predicates[{index}]: {reason}")]
     InvalidHeaderPredicate { index: usize, reason: &'static str },
-    /// An `[hsts]` block populated `max_age`, `include_subdomains`, or
-    /// `preload` but did not set `enabled`. The TOML representation requires
-    /// `enabled` to be present whenever the block is — that single field
-    /// disambiguates "preserve current" / "explicit disable" / "enable" on
-    /// hot-reconfig partial updates.
+    /// An `hsts` table, a listener's (`hsts = { … }` or `[listeners.hsts]`)
+    /// or a frontend's (`[clusters.<id>.frontends.hsts]`), populated
+    /// `max_age`, `include_subdomains`, or `preload` but did not set
+    /// `enabled`. The TOML representation requires `enabled` to be present
+    /// whenever the block is — that single field disambiguates "preserve
+    /// current" / "explicit disable" / "enable" on hot-reconfig partial
+    /// updates.
     #[error("invalid HSTS config at {0}: `enabled` is required when an [hsts] block is present")]
     HstsEnabledRequired(String),
-    /// An `[hsts]` block on an HTTP-only listener or frontend. RFC 6797
+    /// An `hsts` table on an HTTP-only listener or frontend. RFC 6797
     /// §7.2 forbids emitting `Strict-Transport-Security` over plaintext
     /// HTTP; sozu rejects the configuration at load time so the
     /// non-conformant policy never ships to a worker.
@@ -682,6 +684,19 @@ pub enum ConfigError {
          (RFC 6797 §7.2 forbids the header over plaintext HTTP)"
     )]
     HstsOnPlainHttp(String),
+    /// The file has a root-level `hsts` key, of any TOML type, which Sōzu
+    /// never reads. A bare `[hsts]` header written under a `[[listeners]]`
+    /// entry opens one: a TOML table header ends the listener's own keys, so
+    /// the HSTS policy and every listener key written after it
+    /// (`client_auth`, `tls_versions`, …) belong to a root table that no
+    /// listener reads. `found` names the type and the keys, never a value,
+    /// and its advice depends on how the value was written.
+    #[error(
+        "invalid configuration file '{path}': it has a root-level `hsts` key, {found}, which \
+         Sōzu does not read. {}",
+        .found.advice()
+    )]
+    RootHstsTable { path: String, found: RootHsts },
     /// A client-certificate-authentication (mTLS) field was set on a non-HTTPS
     /// listener. Client auth is a TLS-termination control; HTTP/TCP/UDP
     /// listeners discard it, so sozu rejects it at load time rather than
@@ -1045,10 +1060,13 @@ pub struct ListenerBuilder {
     /// in this map; new configs should prefer `[listeners.answers]`.
     pub answers: Option<BTreeMap<String, String>>,
     /// Listener-default HSTS (RFC 6797) policy. When set, every HTTPS
-    /// frontend on this listener that does not declare its own `[hsts]`
-    /// block inherits this value. Per RFC 6797 §7.2 HSTS is rejected on
-    /// HTTP listeners at config-load time; this field is only meaningful
-    /// for HTTPS listeners. Defaults to `None` (no HSTS).
+    /// frontend on this listener that does not declare its own
+    /// `[clusters.<id>.frontends.hsts]` table inherits this value. Per RFC
+    /// 6797 §7.2 HSTS is rejected on HTTP listeners at config-load time;
+    /// this field is only meaningful for HTTPS listeners. Defaults to
+    /// `None` (no HSTS). In TOML it is
+    /// `hsts = { … }` among the listener's keys or `[listeners.hsts]` after
+    /// the last one; a bare `[hsts]` header is a root table instead.
     pub hsts: Option<FileHstsConfig>,
     /// UDP listener only: maximum received datagram size, in bytes. Capped
     /// at the effective `buffer_size` at config-load (clamp + warn when
@@ -1507,7 +1525,7 @@ impl ListenerBuilder {
         self.validate_h2_thresholds()?;
 
         // RFC 6797 §7.2: `Strict-Transport-Security` MUST NOT appear on
-        // plaintext-HTTP responses. Reject an `[hsts]` block on an HTTP
+        // plaintext-HTTP responses. Reject an `hsts` table on an HTTP
         // listener at config-load — `HttpListenerConfig` has no `hsts`
         // field, so silently dropping the operator's intent would be a
         // worse failure mode than a typed error here.
@@ -2332,8 +2350,10 @@ pub struct HeaderEditConfig {
 }
 
 /// HSTS (HTTP Strict Transport Security, RFC 6797) policy as serialised
-/// under `[https.listeners.default.hsts]` (listener default) or
-/// `[clusters.<id>.frontends.hsts]` (per-frontend override).
+/// on an HTTPS `[[listeners]]` entry, as `hsts = { … }` among its keys or a
+/// `[listeners.hsts]` table after its last key (listener default), or
+/// under `[clusters.<id>.frontends.hsts]` (per-frontend override). A root
+/// `hsts` is refused, see [`ConfigError::RootHstsTable`].
 ///
 /// `enabled` is REQUIRED whenever the block is present — its presence vs
 /// absence disambiguates "preserve current" / "explicit disable" / "enable"
@@ -4840,6 +4860,19 @@ pub struct FileConfig {
     pub metrics: Option<MetricsConfig>,
     pub disable_cluster_metrics: Option<bool>,
     pub listeners: Option<Vec<ListenerBuilder>>,
+    /// A root-level `hsts` key, never a value of it. HSTS is not a root
+    /// setting; a bare `[hsts]` header under a `[[listeners]]` entry is what
+    /// produces one, along with every listener key written after it. Read
+    /// only so that [`ConfigBuilder::into_config`] refuses the file with
+    /// [`ConfigError::RootHstsTable`] rather than build a listener without
+    /// those keys.
+    #[serde(
+        default,
+        rename = "hsts",
+        skip_serializing,
+        deserialize_with = "deserialize_root_hsts"
+    )]
+    pub root_hsts: Option<RootHsts>,
     pub clusters: Option<HashMap<String, FileClusterConfig>>,
     pub handle_process_affinity: Option<bool>,
     pub ctl_command_timeout: Option<u64>,
@@ -4864,10 +4897,17 @@ pub struct FileConfig {
 }
 
 impl FileConfig {
+    /// Reads and parses the TOML file at `path`. A root-level `hsts` key does
+    /// not fail this call: it returns `Ok` with [`FileConfig::root_hsts`] set,
+    /// and [`RootHsts::opened_by_header`] filled from the file's text. The
+    /// refusal, [`ConfigError::RootHstsTable`], comes from
+    /// [`ConfigBuilder::into_config`], which [`Config::load_from_path`] and
+    /// [`Config::load_from_path_for_control`] call; a caller that uses this
+    /// function alone must call it too, or check `root_hsts` itself.
     pub fn load_from_path(path: &str) -> Result<FileConfig, ConfigError> {
         let data = Config::load_file(path)?;
 
-        let config: FileConfig = match toml::from_str(&data) {
+        let mut config: FileConfig = match toml::from_str(&data) {
             Ok(config) => config,
             Err(e) => {
                 return Err(ConfigError::DeserializeToml(toml_error_diagnostic(
@@ -4875,6 +4915,12 @@ impl FileConfig {
                 )));
             }
         };
+        // Only the text tells a root `hsts` opened by a table header, the
+        // one that takes the listener keys written after it, from one
+        // written in place.
+        if let Some(found) = config.root_hsts.as_mut() {
+            found.opened_by_header = root_hsts_opened_by_header(&data);
+        }
 
         let mut reserved_address: HashSet<ListenerKey> = HashSet::new();
 
@@ -5267,6 +5313,16 @@ impl ConfigBuilder {
 
     /// Builds a [`Config`], populated with listeners and clusters
     pub fn into_config(&mut self) -> Result<Config, ConfigError> {
+        // A root `hsts` table is read by nothing, and it holds every listener
+        // key written after a bare `[hsts]` header (`client_auth` among
+        // them): refuse it before building a listener that lost them.
+        if let Some(found) = &self.file.root_hsts {
+            return Err(ConfigError::RootHstsTable {
+                path: self.built.config_path.to_owned(),
+                found: found.to_owned(),
+            });
+        }
+
         // Subnet prefix lengths must fit their address family. Checked
         // here rather than clamped in `ConfigBuilder::new` (which cannot
         // fail) so a typo such as `subnet_ipv4_prefix = 64` stops the
@@ -6111,6 +6167,153 @@ fn toml_error_diagnostic(path: &str, error: &toml::de::Error) -> String {
     }
 }
 
+/// What a root-level `hsts` key of a configuration file holds
+/// ([`FileConfig::root_hsts`]), kept only to name it in
+/// [`ConfigError::RootHstsTable`]: the TOML type of its value and the names
+/// of the keys it holds, never a value, which may be a credential the error
+/// must not repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootHsts {
+    /// The TOML type of the value, as `toml::Value::type_str` names it:
+    /// `table`, `array`, `string`, `integer`, `float`, `boolean` or
+    /// `datetime`.
+    pub kind: &'static str,
+    /// The keys of the table, or of every table of the array, each once.
+    /// They are in file order only because the workspace enables the `toml`
+    /// crate's `preserve_order` feature.
+    pub keys: Vec<String>,
+    /// Whether a table header (`[hsts]`, `[[hsts]]`, `[hsts.<key>]`) opened
+    /// the value or a table under it, so that the keys written after that
+    /// header, a listener's included, are in it. Only
+    /// [`FileConfig::load_from_path`] can tell, from the file's text: a
+    /// `FileConfig` deserialized another way carries `false`, and the error
+    /// then gives the advice that holds for every spelling.
+    pub opened_by_header: bool,
+}
+
+impl RootHsts {
+    /// Where an `hsts` table belongs, the sentence every advice ends with.
+    const PLACES: &'static str = "an `hsts` table belongs on a listener, as an inline table among \
+         its keys, `hsts = { enabled = true, max_age = 31536000 }`, or as a `[listeners.hsts]` \
+         table after its last key, or on a frontend, as `[clusters.<id>.frontends.hsts]`";
+
+    /// What to do about the value, true for the way it was written.
+    fn advice(&self) -> String {
+        if self.opened_by_header {
+            format!(
+                "A table header written after a `[[listeners]]` entry does not nest under it: it \
+                 ends the listener's own keys, so every key written after that header, up to the \
+                 next one, is in this root value and applies to no listener. Write the HSTS \
+                 policy where it is read, {}, and move every other key back into the listener",
+                Self::PLACES
+            )
+        } else if matches!(self.kind, "table" | "array") {
+            format!("Write it where it is read: {}", Self::PLACES)
+        } else {
+            format!("HSTS is a table, and {}", Self::PLACES)
+        }
+    }
+
+    /// The error names at most this many keys, and how many it left out:
+    /// the names come from the file, and the error goes to the logs.
+    const KEYS_SHOWN: usize = 16;
+    /// A longer key name, possible when quoted, is cut to this many
+    /// characters in the error.
+    const KEY_CHARS_SHOWN: usize = 64;
+
+    fn write_keys(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, key) in self.keys.iter().take(Self::KEYS_SHOWN).enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            // A quoted key may hold any character, a line break included.
+            let shown: String = key.chars().take(Self::KEY_CHARS_SHOWN).collect();
+            write!(f, "{}", shown.escape_debug())?;
+            if shown.len() < key.len() {
+                f.write_str("…")?;
+            }
+        }
+        if self.keys.len() > Self::KEYS_SHOWN {
+            write!(f, " and {} more", self.keys.len() - Self::KEYS_SHOWN)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for RootHsts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.kind, self.keys.is_empty()) {
+            ("table", true) => f.write_str("an empty table"),
+            ("table", false) => {
+                f.write_str("a table holding ")?;
+                self.write_keys(f)
+            }
+            ("array", true) => f.write_str("an array holding no table"),
+            ("array", false) => {
+                f.write_str("an array whose tables hold ")?;
+                self.write_keys(f)
+            }
+            ("integer", _) => f.write_str("an integer, not a table"),
+            (kind, _) => write!(f, "a {kind}, not a table"),
+        }
+    }
+}
+
+/// Deserializes [`FileConfig::root_hsts`] from any TOML value, so that every
+/// shape of a root `hsts` key reaches [`ConfigError::RootHstsTable`] rather
+/// than a type error that names no key. Keeps the type and the key names,
+/// and drops every value.
+fn deserialize_root_hsts<'de, D>(deserializer: D) -> Result<Option<RootHsts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <toml::Value as serde::Deserialize>::deserialize(deserializer)?;
+    let tables: Vec<&toml::Table> = match &value {
+        toml::Value::Table(table) => vec![table],
+        toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_table).collect(),
+        _ => Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    let keys = tables
+        .into_iter()
+        .flat_map(|table| table.keys())
+        .filter(|key| seen.insert(key.as_str()))
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(Some(RootHsts {
+        kind: value.type_str(),
+        keys,
+        opened_by_header: false,
+    }))
+}
+
+/// Whether a table header opened the root `hsts` value of `text`, or a table
+/// under it ([`RootHsts::opened_by_header`]). `toml` gives a table opened by
+/// a header the span of that header, which starts with `[`, where an inline
+/// table's starts with `{` and an implicit one's with its key. An array is
+/// judged by its tables alone, since an inline array's own span also starts
+/// with `[`.
+fn root_hsts_opened_by_header(text: &str) -> bool {
+    fn opened_by_header(value: &toml::Spanned<toml::de::DeValue<'_>>, text: &str) -> bool {
+        match value.get_ref() {
+            toml::de::DeValue::Table(table) => {
+                text.get(value.span())
+                    .is_some_and(|written| written.starts_with('['))
+                    || table.values().any(|value| opened_by_header(value, text))
+            }
+            toml::de::DeValue::Array(array) => {
+                array.iter().any(|value| opened_by_header(value, text))
+            }
+            _ => false,
+        }
+    }
+    toml::de::DeTable::parse(text).is_ok_and(|root| {
+        root.get_ref()
+            .iter()
+            .any(|(key, value)| key.get_ref() == "hsts" && opened_by_header(value, text))
+    })
+}
+
 impl ServerConfig {
     /// Default number of slab entries per connection. Set to 4 to accommodate
     /// H2 multiplexing (1 frontend + up to 3 backend connections per
@@ -6484,7 +6687,7 @@ mod tests {
 
     #[test]
     fn hsts_rejected_on_http_listener() {
-        // RFC 6797 §7.2: an [hsts] block on an HTTP listener must be
+        // RFC 6797 §7.2: an `hsts` table on an HTTP listener must be
         // rejected at TOML config-load — `HttpListenerConfig` carries no
         // `hsts` field and silently dropping the operator's intent
         // would be a worse failure mode than a typed error.
@@ -6610,8 +6813,9 @@ mod tests {
         // A `FileClusterFrontendConfig` without a key+certificate pair
         // generates `RequestType::AddHttpFrontend` in
         // `HttpFrontendConfig::generate_requests`. RFC 6797 §7.2 forbids
-        // HSTS on plaintext HTTP, so an `[hsts]` block on a cert-less
-        // (HTTP-bound) frontend must be rejected at TOML config-load.
+        // HSTS on plaintext HTTP, so a `[clusters.<id>.frontends.hsts]`
+        // table on a cert-less (HTTP-bound) frontend must be rejected at
+        // TOML config-load.
         let frontend = FileClusterFrontendConfig {
             address: "127.0.0.1:8080".parse().unwrap(),
             hostname: Some("example.com".to_owned()),
@@ -6651,6 +6855,481 @@ mod tests {
             }
             other => panic!("expected HstsOnPlainHttp, got {other:?}"),
         }
+    }
+
+    /// The HSTS policy every test below expects on the listener: the four
+    /// keys the documentation writes, `force_replace_backend` left out.
+    fn documented_listener_hsts() -> HstsConfig {
+        HstsConfig {
+            enabled: Some(true),
+            max_age: Some(31_536_000),
+            include_subdomains: Some(true),
+            preload: Some(false),
+            force_replace_backend: None,
+        }
+    }
+
+    /// Builds `toml_content` the way `Config::load_from_path` does, without
+    /// the file and without resolving backend names.
+    fn build_toml(toml_content: &str) -> Result<Config, ConfigError> {
+        let file_config: FileConfig =
+            toml::from_str(toml_content).expect("Could not parse TOML config");
+        ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+            .without_backend_resolution()
+            .into_config()
+    }
+
+    /// Loads `toml_content` from a file the way `Config::load_from_path`
+    /// does, the header detection of `FileConfig::load_from_path` included,
+    /// without resolving backend names. Returns the result and the path.
+    fn build_file(toml_content: &str) -> (Result<Config, ConfigError>, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml_content).expect("write config");
+        let path = path.to_str().expect("utf-8 path").to_owned();
+        let result = FileConfig::load_from_path(&path).and_then(|file_config| {
+            ConfigBuilder::new(file_config, &path)
+                .without_backend_resolution()
+                .into_config()
+        });
+        (result, path)
+    }
+
+    /// A bare `[hsts]` header after `[[listeners]]` opens a ROOT table, since a
+    /// TOML table header ends the listener's own keys, and nothing reads a
+    /// root `hsts`. The file is refused, whatever the shape of the root value,
+    /// with an error that names `hsts`, the file, the type of the value and
+    /// the keys it holds, and the places an `hsts` table belongs. Only a
+    /// value a table header opened is said to hold the keys written after
+    /// it. No value written under the key reaches the error, and the key list
+    /// it writes is bounded.
+    #[test]
+    fn a_root_hsts_table_is_refused_naming_hsts() {
+        // A value that must never be repeated by the error, which goes to
+        // the logs: it stands for a credential or a private path.
+        const SENTINEL: &str = "SENTINEL-VALUE-3f9c";
+        let listener = "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n";
+        let documented = "[hsts]\nenabled = true\nmax_age = 31536000\ninclude_subdomains = true\npreload = false\n";
+        // (file, TOML type, keys, how the error describes the value, opened
+        // by a table header). The keys are compared sorted: their order in
+        // `RootHsts::keys` is the file's only because the workspace enables
+        // the `toml` crate's `preserve_order` feature, which this test does
+        // not hold.
+        let cases: [(String, &str, &[&str], &str, bool); 12] = [
+            (
+                format!("{listener}\n{documented}"),
+                "table",
+                &["enabled", "include_subdomains", "max_age", "preload"],
+                "a table holding ",
+                true,
+            ),
+            (
+                format!("hsts = {{ enabled = true }}\n{listener}"),
+                "table",
+                &["enabled"],
+                "a table holding enabled,",
+                false,
+            ),
+            (
+                format!("\"hsts\" = {{ enabled = true }}\n{listener}"),
+                "table",
+                &["enabled"],
+                "a table holding enabled,",
+                false,
+            ),
+            (
+                format!("hsts.enabled = true\n{listener}"),
+                "table",
+                &["enabled"],
+                "a table holding enabled,",
+                false,
+            ),
+            (
+                format!("{listener}\n[hsts.sub]\nenabled = true\n"),
+                "table",
+                &["sub"],
+                "a table holding sub,",
+                true,
+            ),
+            (
+                format!(
+                    "{listener}\n[hsts]\nenabled = true\nclient_ca_certificates = [\"/etc/{SENTINEL}.pem\"]\n"
+                ),
+                "table",
+                &["client_ca_certificates", "enabled"],
+                "a table holding ",
+                true,
+            ),
+            (
+                format!(
+                    "{listener}\n[[hsts]]\nenabled = true\n[[hsts]]\nenabled = false\nmax_age = 1\n"
+                ),
+                "array",
+                &["enabled", "max_age"],
+                "an array whose tables hold ",
+                true,
+            ),
+            (
+                format!("hsts = [ {{ enabled = true }} ]\n{listener}"),
+                "array",
+                &["enabled"],
+                "an array whose tables hold enabled,",
+                false,
+            ),
+            (
+                format!("hsts = []\n{listener}"),
+                "array",
+                &[],
+                "an array holding no table,",
+                false,
+            ),
+            (
+                format!("hsts = true\n{listener}"),
+                "boolean",
+                &[],
+                "a boolean, not a table,",
+                false,
+            ),
+            (
+                format!("hsts = 1\n{listener}"),
+                "integer",
+                &[],
+                "an integer, not a table,",
+                false,
+            ),
+            (
+                format!("hsts = \"{SENTINEL}\"\n{listener}"),
+                "string",
+                &[],
+                "a string, not a table,",
+                false,
+            ),
+        ];
+        for (toml_content, expected_kind, expected_keys, description, header) in cases {
+            let (result, file) = build_file(&toml_content);
+            let error = result.expect_err("a root-level hsts key must be refused, not dropped");
+            let message = error.to_string();
+            match error {
+                ConfigError::RootHstsTable { path, found } => {
+                    assert_eq!(path, file, "{toml_content}");
+                    assert_eq!(found.kind, expected_kind, "{toml_content}");
+                    assert_eq!(found.opened_by_header, header, "{toml_content}");
+                    let mut keys = found.keys;
+                    keys.sort();
+                    assert_eq!(keys, expected_keys, "{toml_content}");
+                }
+                other => panic!("expected RootHstsTable for {toml_content:?}, got {other:?}"),
+            }
+            for needle in [
+                file.as_str(),
+                "root-level `hsts` key, ",
+                description,
+                "`hsts = { enabled = true, max_age = 31536000 }`",
+                "`[listeners.hsts]`",
+                "`[clusters.<id>.frontends.hsts]`",
+            ] {
+                assert!(message.contains(needle), "{needle:?} not in {message}");
+            }
+            for key in expected_keys {
+                assert!(message.contains(key), "{key:?} not in {message}");
+            }
+            assert!(!message.contains(SENTINEL), "a value leaked: {message}");
+            if header {
+                assert!(
+                    message.contains("every key written after that header")
+                        && message.contains("move every other key back into the listener"),
+                    "{message}"
+                );
+            } else {
+                assert!(
+                    !message.contains("header") && !message.contains("written after"),
+                    "a value no header opened is told about one: {message}"
+                );
+            }
+            if !matches!(expected_kind, "table" | "array") {
+                assert!(message.contains("HSTS is a table, and "), "{message}");
+            }
+        }
+
+        // Deserialized without the file's text, the same header-opened table
+        // gets the advice that holds for every spelling.
+        let message = build_toml(&format!("{listener}\n{documented}"))
+            .expect_err("a root-level hsts key must be refused")
+            .to_string();
+        assert!(!message.contains("header"), "{message}");
+
+        // The key list is bounded and escaped: 16 names, then how many more,
+        // and a quoted key's line break stays on the error's one line.
+        let many: String = (0..20).map(|n| format!("k{n:02} = {n}\n")).collect();
+        let message = build_toml(&format!("{listener}\n[hsts]\n{many}"))
+            .expect_err("a root-level hsts key must be refused")
+            .to_string();
+        let shown = (0..20)
+            .filter(|n| message.contains(&format!("k{n:02}")))
+            .count();
+        assert_eq!(shown, 16, "{message}");
+        assert!(message.contains(" and 4 more"), "{message}");
+        let long = "x".repeat(100);
+        let message = build_toml(&format!(
+            "{listener}\n[hsts]\n\"line\\nbreak\" = 1\n\"{long}\" = 2\n"
+        ))
+        .expect_err("a root-level hsts key must be refused")
+        .to_string();
+        assert!(!message.contains('\n'), "{message}");
+        assert!(message.contains("line\\nbreak"), "{message}");
+        assert!(
+            message.contains(&format!("{}…", "x".repeat(64))) && !message.contains(&"x".repeat(65)),
+            "{message}"
+        );
+    }
+
+    /// The case that makes the silent drop a security bug: in the order of
+    /// the shipped `bin/config.toml`, the listener's mTLS and TLS keys come
+    /// after the HSTS block, so a bare `[hsts]` takes `client_auth` and
+    /// `tls_versions` away from the listener. The refusal names them; the
+    /// same keys without the header stay on the listener and load.
+    #[test]
+    fn a_root_hsts_table_holding_client_auth_is_refused() {
+        let ca = format!(
+            "{}/../lib/assets/mtls/ca-cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let listener_keys = format!(
+            "client_auth = \"required\"\nclient_ca_certificates = [\"{ca}\"]\ntls_versions = [\"TLS_V13\"]\n"
+        );
+        let swallowed = format!(
+            "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n\
+             [hsts]\nenabled = true\n{listener_keys}"
+        );
+
+        // The TOML rule itself: these keys are not the listener's.
+        let file_config: FileConfig = toml::from_str(&swallowed).expect("valid TOML");
+        let parsed = &file_config.listeners.as_ref().expect("one listener")[0];
+        assert!(parsed.client_auth.is_none() && parsed.tls_versions.is_none());
+        // Sorted: the file order of `RootHsts::keys` comes from the `toml`
+        // crate's `preserve_order` feature, which this test does not hold.
+        let found = file_config.root_hsts.as_ref().expect("a root hsts");
+        let mut keys = found.keys.to_owned();
+        keys.sort();
+        assert_eq!(
+            (found.kind, keys.as_slice()),
+            (
+                "table",
+                &[
+                    "client_auth".to_owned(),
+                    "client_ca_certificates".to_owned(),
+                    "enabled".to_owned(),
+                    "tls_versions".to_owned(),
+                ][..]
+            )
+        );
+
+        let message = build_toml(&swallowed)
+            .expect_err("a listener that lost client_auth must not load")
+            .to_string();
+        assert!(
+            message.contains("`hsts`")
+                && message.contains("client_auth")
+                && message.contains("tls_versions"),
+            "{message}"
+        );
+
+        // Positive space: the same keys inside the listener load and apply.
+        let config = build_toml(&format!(
+            "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n{listener_keys}"
+        ))
+        .expect("the mTLS keys inside the listener must load");
+        let listener = &config.https_listeners[0];
+        assert_eq!(
+            listener.client_auth,
+            Some(ClientAuthMode::ClientAuthRequired as i32)
+        );
+        assert_eq!(listener.versions, vec![TlsVersion::TlsV13 as i32]);
+        assert_eq!(listener.hsts, None);
+    }
+
+    /// Both spellings the documentation gives put the policy on the
+    /// listener, and keep the listener keys written before or after them.
+    #[test]
+    fn listener_hsts_inline_or_after_the_last_key_reaches_the_listener() {
+        let ca = format!(
+            "{}/../lib/assets/mtls/ca-cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mtls = format!("client_auth = \"required\"\nclient_ca_certificates = [\"{ca}\"]\n");
+        let listener = "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n";
+        for toml_content in [
+            format!(
+                "{listener}hsts = {{ enabled = true, max_age = 31536000, include_subdomains = true, preload = false }}\n{mtls}"
+            ),
+            format!(
+                "{listener}{mtls}\n[listeners.hsts]\nenabled = true\nmax_age = 31536000\ninclude_subdomains = true\npreload = false\n"
+            ),
+        ] {
+            let file_config: FileConfig = toml::from_str(&toml_content).expect("valid TOML");
+            assert_eq!(file_config.root_hsts, None, "{toml_content}");
+            assert_eq!(
+                file_config.listeners.as_ref().expect("one listener")[0]
+                    .hsts
+                    .as_ref()
+                    .and_then(|hsts| hsts.enabled),
+                Some(true),
+                "{toml_content}"
+            );
+            let config = build_toml(&toml_content).expect("a listener hsts must load");
+            let built = &config.https_listeners[0];
+            assert_eq!(
+                built.hsts,
+                Some(documented_listener_hsts()),
+                "{toml_content}"
+            );
+            assert_eq!(
+                built.client_auth,
+                Some(ClientAuthMode::ClientAuthRequired as i32),
+                "{toml_content}"
+            );
+        }
+    }
+
+    /// The ```toml blocks of the `heading` section of `doc/configure.md`, read
+    /// from the file, up to the next heading of the same or a higher level.
+    fn configure_md_toml_blocks(heading: &str) -> Vec<String> {
+        const CONFIGURE_MD: &str = include_str!("../../doc/configure.md");
+        let level = heading.chars().take_while(|&c| c == '#').count();
+        let mut lines = CONFIGURE_MD.lines().skip_while(|&line| line != heading);
+        assert_eq!(
+            lines.next(),
+            Some(heading),
+            "not a heading of doc/configure.md"
+        );
+        let (mut blocks, mut block, mut fenced) = (Vec::new(), None::<String>, false);
+        for line in lines {
+            if line.starts_with("```") {
+                if fenced {
+                    blocks.extend(block.take());
+                } else if line == "```toml" {
+                    block = Some(String::new());
+                }
+                fenced = !fenced;
+            } else if let Some(block) = block.as_mut() {
+                block.push_str(line);
+                block.push('\n');
+            } else if !fenced {
+                let hashes = line.chars().take_while(|&c| c == '#').count();
+                if (1..=level).contains(&hashes) && line[hashes..].starts_with(' ') {
+                    break;
+                }
+            }
+        }
+        blocks
+    }
+
+    /// Every TOML example of the two HSTS sections of `doc/configure.md`,
+    /// read from the file: none writes a root-level `hsts`, and each listener
+    /// example (the inline form, the `[listeners.hsts]` sub-table, and the
+    /// redirect section's listener default) loads with its policy on the
+    /// listener. An example edited back into a bare `[hsts]` header after
+    /// `[[listeners]]` fails here.
+    #[test]
+    fn the_documented_listener_hsts_snippets_load() {
+        let mut listener_examples = 0;
+        for heading in [
+            "#### HSTS — HTTP Strict Transport Security (RFC 6797)",
+            "### HSTS for the HTTPS counterpart of an automatic redirect",
+        ] {
+            let blocks = configure_md_toml_blocks(heading);
+            assert!(!blocks.is_empty(), "no TOML example under {heading:?}");
+            for block in blocks {
+                let table: toml::Table = toml::from_str(&block)
+                    .unwrap_or_else(|error| panic!("{block}\nmust be valid TOML: {error}"));
+                assert!(
+                    !table.contains_key("hsts"),
+                    "{block}\nwrites a root-level hsts"
+                );
+                if table.len() != 1 || !table.contains_key("listeners") {
+                    continue;
+                }
+                let config = build_toml(&block)
+                    .unwrap_or_else(|error| panic!("{block}\nmust load, got {error}"));
+                let hsts = config.https_listeners[0]
+                    .hsts
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{block}\nmust put HSTS on its listener"));
+                assert_eq!(
+                    (hsts.enabled, hsts.max_age, hsts.include_subdomains),
+                    (Some(true), Some(31_536_000), Some(true)),
+                    "{block}"
+                );
+                listener_examples += 1;
+            }
+        }
+        assert_eq!(
+            listener_examples, 3,
+            "the inline, sub-table and redirect examples"
+        );
+    }
+
+    /// The three configuration files the repository ships carry no root
+    /// `hsts` and still load, and the commented listener HSTS example of
+    /// `bin/config.toml`, uncommented where it stands, puts the policy on its
+    /// listener without taking the listener keys written after it.
+    #[test]
+    fn the_shipped_configuration_files_load_and_their_hsts_example_works() {
+        let load = |path: &str| {
+            let file_config = FileConfig::load_from_path(path)
+                .unwrap_or_else(|error| panic!("{path} must parse: {error}"));
+            assert_eq!(file_config.root_hsts, None, "{path}");
+            ConfigBuilder::new(file_config, path)
+                .without_backend_resolution()
+                .into_config()
+                .unwrap_or_else(|error| panic!("{path} must load: {error}"))
+        };
+        // Paths inside these files are relative to this crate's directory,
+        // the working directory of its tests.
+        for path in [
+            "../bin/config.toml",
+            "../os-build/config.toml",
+            "assets/config.toml",
+        ] {
+            load(path);
+        }
+
+        let shipped = std::fs::read_to_string("../bin/config.toml").expect("read bin/config.toml");
+        let commented = "# hsts = { enabled = true,";
+        assert_eq!(
+            shipped.matches(commented).count(),
+            1,
+            "bin/config.toml must carry its commented listener HSTS example once"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            shipped.replace(commented, "hsts = { enabled = true,"),
+        )
+        .expect("write the uncommented copy");
+        let config = load(path.to_str().expect("utf-8 path"));
+        let listener = config
+            .https_listeners
+            .iter()
+            .find(|listener| listener.hsts.is_some())
+            .expect("the uncommented example must reach an HTTPS listener");
+        assert_eq!(
+            listener.hsts,
+            Some(HstsConfig {
+                force_replace_backend: Some(false),
+                ..documented_listener_hsts()
+            })
+        );
+        assert_eq!(
+            listener.versions,
+            vec![TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32],
+            "the listener keeps the tls_versions written after the example"
+        );
+        assert!(
+            !listener.cipher_list.is_empty(),
+            "the listener keeps the cipher_list written after the example"
+        );
     }
 
     /// `path_type = "REGEX_PATH"` (sozu-proxy/sozu#1909) parses to the
