@@ -43,6 +43,7 @@ mod h2_correctness_tests;
 mod h2_flood_threshold_tests;
 mod h2_hpack_tests;
 mod h2_log_context_tests;
+mod h2_path_space_tests;
 mod h2_priority_rearm_tests;
 mod h2_security_header_injection;
 mod h2_security_parser;

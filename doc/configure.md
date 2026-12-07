@@ -5098,7 +5098,7 @@ request-smuggling probes, HPACK fuzzing, and H2-specific protocol abuse.
 | `h2.headers.rejected.empty_pseudo`               | counter | proxy | Pseudo-header value was empty (RFC 9113 §8.3.1)                                                  |
 | `h2.headers.rejected.invalid_method`             | counter | proxy | `:method` value was not a valid RFC 9110 §9 token                                                |
 | `h2.headers.rejected.invalid_scheme`             | counter | proxy | `:scheme` was not `http` or `https`                                                              |
-| `h2.headers.rejected.invalid_path`               | counter | proxy | `:path` contained a `#` fragment (not allowed on the wire)                                       |
+| `h2.headers.rejected.invalid_path`               | counter | proxy | `:path` contained a `#` fragment or a space (SP), neither allowed on the wire                    |
 | `h2.headers.rejected.invalid_status`             | counter | proxy | Response `:status` was not three ASCII digits                                                    |
 | `h2.headers.rejected.header_list_size`           | counter | proxy | HEADERS/trailer block exceeded `SETTINGS_MAX_HEADER_LIST_SIZE` (name + value + 32 octets/field, RFC 9113 §6.5.2) — the indexed-reference "header bomb" byte budget. Block-level reject (`ENHANCE_YOUR_CALM`) |
 | `h2.headers.rejected.header_fields`              | counter | proxy | HEADERS/trailer block exceeded `h2_max_header_fields` materialized fields (cookie crumbs counted individually, RFC 9113 §8.2.3). Block-level reject (`ENHANCE_YOUR_CALM`) |
