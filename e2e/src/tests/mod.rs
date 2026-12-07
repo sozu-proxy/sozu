@@ -64,6 +64,7 @@ mod listener_reactivation_tests;
 mod listener_update_tests;
 mod metrics_lifecycle_tests;
 mod mux_tests;
+mod path_canonicalization_tests;
 mod protocol_pair_matrix;
 mod proxy_protocol_local_tests;
 mod proxy_protocol_payload_tests;

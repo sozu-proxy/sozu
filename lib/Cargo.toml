@@ -85,6 +85,10 @@ harness = false
 name = "local_drain"
 harness = false
 
+[[bench]]
+name = "router_lookup"
+harness = false
+
 [features]
 # `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
 # sozu-lib` (no explicit features) compiles out of the box, with the same

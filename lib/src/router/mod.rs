@@ -1,3 +1,4 @@
+mod canonical_path;
 pub mod pattern_trie;
 
 use std::{
@@ -26,6 +27,8 @@ use crate::{
     router::pattern_trie::{InlineTrieMatches, InsertResult, TrieNode, TrieSubMatch},
     sozu_command::logging::ansi_palette,
 };
+pub(crate) use canonical_path::is_routable;
+use canonical_path::{PatternCensus, PatternForms};
 
 /// Module-level prefix tag for `lib/src/router/`. Honours the runtime
 /// colored-output flag via [`ansi_palette`]; consumed by the single
@@ -55,6 +58,29 @@ macro_rules! log_module_context {
 /// limit rejects it).
 pub const MAX_HOSTNAME_LENGTH: usize = 4096;
 
+/// Count a rule being added in `census`, and warn when a reading rewrites its
+/// pattern: from then on every request of the listener runs the divergence
+/// check (`lib/src/router/canonical_path.rs`), canonical targets included, and
+/// leaves the one-scan fast path. The kind and length of the pattern only,
+/// never its bytes.
+fn count_added_pattern(census: &mut PatternCensus, path: &PathRule, forms: &PatternForms) {
+    if forms.is_rewritten() {
+        let (path_kind, path_bytes) = match path {
+            PathRule::Prefix(value) => ("prefix", value.len()),
+            PathRule::Equals(value) => ("equals", value.len()),
+            PathRule::Regex(value) => ("regex", value.as_str().len()),
+            PathRule::RegexPath(value) => ("regex_path", value.as_str().len()),
+        };
+        warn!(
+            "{} a reading rewrites the path pattern of an added rule (path_kind={}, path_bytes={}): every request of this listener now runs the path divergence check",
+            log_module_context!(),
+            path_kind,
+            path_bytes,
+        );
+    }
+    census.add(forms);
+}
+
 #[derive(thiserror::Error, PartialEq)]
 pub enum RouterError {
     #[error("Could not parse rule from frontend path, path_bytes={}", .0.len())]
@@ -80,6 +106,20 @@ pub enum RouterError {
         path: String,
         method: Method,
     },
+    /// A reading of the request path (a canonical form, or a partial
+    /// normalization) selects another rule than the path as received, so the
+    /// frontend a normalizing backend serves the request for is not the one
+    /// the router would apply (see `lib/src/router/canonical_path.rs`). The
+    /// mux refuses with it too a path that does not start with `/`, other
+    /// than an empty path, a bare query and `OPTIONS *`, before the lookup
+    /// (`is_routable` in `lib/src/router/canonical_path.rs`). Answered 400.
+    /// Carries lengths only, never the path.
+    #[error("path_divergence method={method:?} host_bytes={host_bytes} path_bytes={path_bytes}")]
+    PathDivergence {
+        method: Method,
+        host_bytes: usize,
+        path_bytes: usize,
+    },
 }
 
 impl fmt::Debug for RouterError {
@@ -88,18 +128,81 @@ impl fmt::Debug for RouterError {
     }
 }
 
+/// One rule of a trie leaf, with the readings of its path pattern
+/// (`lib/src/router/canonical_path.rs`).
+pub type TreeRule = (PathRule, MethodRule, HeaderRules, Route, PatternForms);
+
 /// `Clone` lets a listener added next to a sibling on the same address take
 /// over its routes (`HttpProxy::add_listener`, `lib/src/http.rs`).
 #[derive(Clone)]
 pub struct Router {
-    pre: Vec<(DomainRule, PathRule, MethodRule, HeaderRules, Route)>,
-    pub tree: TrieNode<Vec<(PathRule, MethodRule, HeaderRules, Route)>>,
-    post: Vec<(DomainRule, PathRule, MethodRule, HeaderRules, Route)>,
+    /// Each rule carries the readings of its pattern, computed when it is
+    /// added (`lib/src/router/canonical_path.rs`).
+    pre: Vec<(
+        DomainRule,
+        PathRule,
+        MethodRule,
+        HeaderRules,
+        Route,
+        PatternForms,
+    )>,
+    pub tree: TrieNode<Vec<TreeRule>>,
+    post: Vec<(
+        DomainRule,
+        PathRule,
+        MethodRule,
+        HeaderRules,
+        Route,
+        PatternForms,
+    )>,
+    /// What the installed patterns ask of the divergence check: while one of
+    /// them is rewritten by a reading, every lookup runs it. Kept by the add
+    /// and remove methods; a rule pushed into `tree` directly is not counted.
+    patterns: PatternCensus,
 }
 
 impl Default for Router {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How a lookup reads `PREFIX` and `EQUALS` patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Patterns {
+    /// The configured bytes: the raw lookup, and every lookup of a router
+    /// without a non-canonical pattern.
+    AsConfigured,
+    /// Their form under this reading, precomputed when the rule was added:
+    /// the lookups of the divergence check.
+    Read(canonical_path::Reading),
+}
+
+/// The rule a lookup selected, borrowed from the router.
+enum Selected<'r> {
+    /// A pre or post rule.
+    Listed(
+        &'r (
+            DomainRule,
+            PathRule,
+            MethodRule,
+            HeaderRules,
+            Route,
+            PatternForms,
+        ),
+    ),
+    /// A rule of the trie leaf serving the hostname.
+    Tree(&'r PathRule, &'r Route),
+}
+
+impl<'r> Selected<'r> {
+    /// The selected rule's `PathRule`, whose address identifies the rule: each
+    /// rule owns its own.
+    fn rule(&self) -> &'r PathRule {
+        match self {
+            Selected::Listed((_, path_rule, _, _, _, _)) => path_rule,
+            Selected::Tree(path_rule, _) => path_rule,
+        }
     }
 }
 
@@ -109,6 +212,7 @@ impl Router {
             pre: Vec::new(),
             tree: TrieNode::root(),
             post: Vec::new(),
+            patterns: PatternCensus::default(),
         }
     }
 
@@ -172,16 +276,80 @@ impl Router {
         let normalized_hostname = normalize_hostname(hostname);
         let hostname_b = normalized_hostname.as_bytes();
         let path_b = path.as_bytes();
-        if let Some((domain_rule, path_rule, _, _, route)) =
-            select_listed_rule(&self.pre, hostname_b, path_b, method, headers)
-        {
-            return Ok(RouteResult::new_no_trie(
+        let mut trie_matches = InlineTrieMatches::new();
+        let selected = self.select(
+            hostname_b,
+            path_b,
+            method,
+            headers,
+            Patterns::AsConfigured,
+            &mut trie_matches,
+        );
+
+        // Routing stays on the bytes received. A target that is not its own
+        // canonical form is looked up again under each reading of it, and
+        // refused when one of them selects another rule
+        // (`lib/src/router/canonical_path.rs`). The readings are the two
+        // canonical forms (escapes decoded, slashes merged and dot segments
+        // removed, in either order) and three partial ones (escapes decoded
+        // only; decoded and slashes merged; decoded and dot segments removed),
+        // so a backend that normalizes in one of those ways does not serve a
+        // request under a frontend the router did not apply. One that decodes
+        // `%2F`, `%5C` or `%00`, reads `\` or `;` as a separator, or folds
+        // case is not covered, and neither is one that decodes the escape of
+        // another reserved character or of a byte above 0x7F: with `/` open
+        // and `/@admin` protected, `/%40admin/x` is canonical here and served
+        // by `/`, while Go and Python serve `/@admin/x`. A path value holding
+        // a reserved or non-ASCII character must be protected in the backend
+        // too until those escapes are read. For a canonical target on a
+        // router whose patterns no reading rewrites, this is one scan of the
+        // path and no allocation.
+        if self.patterns.any_rewritten() || !canonical_path::is_canonical(path_b) {
+            self.refuse_divergent_path(
                 hostname_b,
-                domain_rule,
+                path_b,
+                method,
+                headers,
+                selected.as_ref().map(Selected::rule),
+            )?;
+        }
+
+        match selected {
+            Some(Selected::Listed((domain_rule, path_rule, _, _, route, _))) => Ok(
+                RouteResult::new_no_trie(hostname_b, domain_rule, path_b, path_rule, route),
+            ),
+            Some(Selected::Tree(path_rule, route)) => Ok(RouteResult::new_with_trie(
+                hostname_b,
+                &trie_matches,
                 path_b,
                 path_rule,
                 route,
-            ));
+            )),
+            None => Err(RouterError::RouteNotFound {
+                host: hostname.to_owned(),
+                path: path.to_owned(),
+                method: method.to_owned(),
+            }),
+        }
+    }
+
+    /// The rule serving `(hostname, path, method, headers)`, with `PREFIX` and
+    /// `EQUALS` patterns read as `patterns` says: the pre list in declaration
+    /// order, then the trie, then the post list. `hostname` is already
+    /// normalised; `trie_matches` receives the segments the trie walk matched.
+    fn select<'r, 'h>(
+        &'r self,
+        hostname: &'h [u8],
+        path: &[u8],
+        method: &Method,
+        headers: &dyn RequestHeaders,
+        patterns: Patterns,
+        trie_matches: &mut InlineTrieMatches<'h, 'r>,
+    ) -> Option<Selected<'r>> {
+        if let Some(entry) =
+            select_listed_rule(&self.pre, hostname, path, method, headers, patterns)
+        {
+            return Some(Selected::Listed(entry));
         }
 
         // The hostname candidates the trie holds are tried
@@ -195,13 +363,13 @@ impl Router {
         //
         // The segments the walk matched are recorded on the stack, so a
         // lookup allocates nothing of its own; see `InlineTrieMatches`.
-        let mut trie_matches = InlineTrieMatches::new();
-        if let Some((_, path_rules)) = self.tree.lookup_with_inline_path(
-            hostname_b,
-            true,
-            &mut trie_matches,
-            &mut |(_, path_rules)| select_tree_rule(path_rules, path_b, method, headers).is_some(),
-        ) && let Some((path_rule, route)) = select_tree_rule(path_rules, path_b, method, headers)
+        if let Some((_, path_rules)) =
+            self.tree
+                .lookup_with_inline_path(hostname, true, trie_matches, &mut |(_, path_rules)| {
+                    select_tree_rule(path_rules, path, method, headers, patterns).is_some()
+                })
+            && let Some((path_rule, route)) =
+                select_tree_rule(path_rules, path, method, headers, patterns)
         {
             // The second call cannot disagree with the predicate: same
             // pure function, same leaf, same request. Re-running it is how
@@ -216,32 +384,11 @@ impl Router {
             // borrow for the trie's own `'b`, which ties the predicate to
             // the tree borrow for a saving of one pass over a short Vec.
             // Revisit if a leaf ever holds enough rules to matter.
-            return Ok(RouteResult::new_with_trie(
-                hostname_b,
-                &trie_matches,
-                path_b,
-                path_rule,
-                route,
-            ));
+            return Some(Selected::Tree(path_rule, route));
         }
 
-        if let Some((domain_rule, path_rule, _, _, route)) =
-            select_listed_rule(&self.post, hostname_b, path_b, method, headers)
-        {
-            return Ok(RouteResult::new_no_trie(
-                hostname_b,
-                domain_rule,
-                path_b,
-                path_rule,
-                route,
-            ));
-        }
-
-        Err(RouterError::RouteNotFound {
-            host: hostname.to_owned(),
-            path: path.to_owned(),
-            method: method.to_owned(),
-        })
+        select_listed_rule(&self.post, hostname, path, method, headers, patterns)
+            .map(Selected::Listed)
     }
 
     /// Add an HTTP/HTTPS frontend whose `hsts` field (if any) came from
@@ -456,13 +603,16 @@ impl Router {
                     let before = paths.len();
                     if !paths
                         .iter()
-                        .any(|(p, m, h, _)| p == path && m == method && h == headers)
+                        .any(|(p, m, h, _, _)| p == path && m == method && h == headers)
                     {
+                        let forms = PatternForms::of(path);
+                        count_added_pattern(&mut self.patterns, path, &forms);
                         paths.push((
                             path.to_owned(),
                             method.to_owned(),
                             headers.to_owned(),
                             cluster.to_owned(),
+                            forms,
                         ));
                         // Append must add exactly one (path, method) leaf
                         // and the new rule must now be present.
@@ -474,7 +624,7 @@ impl Router {
                         debug_assert!(
                             paths
                                 .iter()
-                                .any(|(p, m, h, _)| p == path && m == method && h == headers),
+                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers),
                             "the freshly appended (path, method, headers) rule must be present after insert",
                         );
                         return true;
@@ -487,6 +637,8 @@ impl Router {
                     // domain. Ungated `let` (read only inside the gated
                     // assert) → dropped by the optimizer in release.
                     let inserted_host = hostname.clone().into_bytes();
+                    let forms = PatternForms::of(path);
+                    let counted = forms.clone();
                     let insert_result = self.tree.domain_insert(
                         hostname.into_bytes(),
                         vec![(
@@ -494,6 +646,7 @@ impl Router {
                             method.to_owned(),
                             headers.to_owned(),
                             cluster.to_owned(),
+                            forms,
                         )],
                     );
                     // A malformed hostname reaches us straight from the
@@ -535,9 +688,13 @@ impl Router {
                             .domain_lookup_mut(&inserted_host, false)
                             .is_some_and(|(_, paths)| paths
                                 .iter()
-                                .any(|(p, m, h, _)| p == path && m == method && h == headers)),
+                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers)),
                         "a freshly inserted tree domain must resolve to its inserted rule",
                     );
+                    // `Existing` stored nothing, so there is nothing to count.
+                    if insert_result == InsertResult::Ok {
+                        count_added_pattern(&mut self.patterns, path, &counted);
+                    }
                     return true;
                 }
 
@@ -579,13 +736,20 @@ impl Router {
                     let paths_opt = self.tree.domain_lookup_mut(hostname.as_bytes(), false);
 
                     if let Some((_, paths)) = paths_opt {
-                        paths.retain(|(p, m, h, _)| p != path || m != method || h != headers);
+                        let census = &mut self.patterns;
+                        paths.retain(|(p, m, h, _, forms)| {
+                            let kept = p != path || m != method || h != headers;
+                            if !kept {
+                                census.remove(forms);
+                            }
+                            kept
+                        });
                         // `retain` evicts every matching (path, method,
                         // headers) rule; none may survive the filter.
                         debug_assert!(
                             !paths
                                 .iter()
-                                .any(|(p, m, h, _)| p == path && m == method && h == headers),
+                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers),
                             "remove must evict every matching (path, method, headers) rule from the leaf",
                         );
                     }
@@ -706,15 +870,15 @@ impl Router {
             }
         };
 
-        for (_, _, _, _, route) in self.pre.iter_mut() {
+        for (_, _, _, _, route, _) in self.pre.iter_mut() {
             visit(route);
         }
         self.tree.for_each_value_mut(&mut |paths| {
-            for (_, _, _, route) in paths.iter_mut() {
+            for (_, _, _, route, _) in paths.iter_mut() {
                 visit(route);
             }
         });
-        for (_, _, _, _, route) in self.post.iter_mut() {
+        for (_, _, _, _, route, _) in self.post.iter_mut() {
             visit(route);
         }
         refreshed
@@ -746,14 +910,17 @@ impl Router {
         if !self
             .pre
             .iter()
-            .any(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers)
+            .any(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
         {
+            let forms = PatternForms::of(path);
+            count_added_pattern(&mut self.patterns, path, &forms);
             self.pre.push((
                 domain.to_owned(),
                 path.to_owned(),
                 method.to_owned(),
                 headers.to_owned(),
                 cluster_id.to_owned(),
+                forms,
             ));
             // A new pre-rule grows the list by exactly one and is now
             // present (dedup of the same triple is the caller's `false`
@@ -764,9 +931,10 @@ impl Router {
                 "adding a unique pre-rule must push exactly one entry",
             );
             debug_assert!(
-                self.pre
-                    .iter()
-                    .any(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers),
+                self.pre.iter().any(|(d, p, m, h, _, _)| d == domain
+                    && p == path
+                    && m == method
+                    && h == headers),
                 "the freshly added pre-rule must be present",
             );
             true
@@ -806,14 +974,17 @@ impl Router {
         if !self
             .post
             .iter()
-            .any(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers)
+            .any(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
         {
+            let forms = PatternForms::of(path);
+            count_added_pattern(&mut self.patterns, path, &forms);
             self.post.push((
                 domain.to_owned(),
                 path.to_owned(),
                 method.to_owned(),
                 headers.to_owned(),
                 cluster_id.to_owned(),
+                forms,
             ));
             debug_assert_eq!(
                 self.post.len(),
@@ -821,9 +992,10 @@ impl Router {
                 "adding a unique post-rule must push exactly one entry",
             );
             debug_assert!(
-                self.post
-                    .iter()
-                    .any(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers),
+                self.post.iter().any(|(d, p, m, h, _, _)| d == domain
+                    && p == path
+                    && m == method
+                    && h == headers),
                 "the freshly added post-rule must be present",
             );
             true
@@ -861,7 +1033,7 @@ impl Router {
         match self
             .pre
             .iter()
-            .position(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers)
+            .position(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
         {
             None => {
                 debug_assert_eq!(
@@ -873,7 +1045,8 @@ impl Router {
             }
             Some(index) => {
                 debug_assert!(index < self.pre.len(), "found index must be in bounds");
-                self.pre.remove(index);
+                let (.., forms) = self.pre.remove(index);
+                self.patterns.remove(&forms);
                 // Exactly one entry left, and the triple is now gone.
                 debug_assert_eq!(
                     self.pre.len() + 1,
@@ -881,7 +1054,7 @@ impl Router {
                     "removing a pre-rule must drop exactly one entry",
                 );
                 debug_assert!(
-                    !self.pre.iter().any(|(d, p, m, h, _)| d == domain
+                    !self.pre.iter().any(|(d, p, m, h, _, _)| d == domain
                         && p == path
                         && m == method
                         && h == headers),
@@ -916,7 +1089,7 @@ impl Router {
         match self
             .post
             .iter()
-            .position(|(d, p, m, h, _)| d == domain && p == path && m == method && h == headers)
+            .position(|(d, p, m, h, _, _)| d == domain && p == path && m == method && h == headers)
         {
             None => {
                 debug_assert_eq!(
@@ -928,14 +1101,15 @@ impl Router {
             }
             Some(index) => {
                 debug_assert!(index < self.post.len(), "found index must be in bounds");
-                self.post.remove(index);
+                let (.., forms) = self.post.remove(index);
+                self.patterns.remove(&forms);
                 debug_assert_eq!(
                     self.post.len() + 1,
                     before,
                     "removing a post-rule must drop exactly one entry",
                 );
                 debug_assert!(
-                    !self.post.iter().any(|(d, p, m, h, _)| d == domain
+                    !self.post.iter().any(|(d, p, m, h, _, _)| d == domain
                         && p == path
                         && m == method
                         && h == headers),
@@ -961,7 +1135,7 @@ impl Router {
         let hostname_b = hostname.as_bytes();
 
         // Check pre rules
-        for (domain_rule, _, _, _, _) in &self.pre {
+        for (domain_rule, _, _, _, _, _) in &self.pre {
             if domain_rule.matches(hostname_b) {
                 return true;
             }
@@ -978,7 +1152,7 @@ impl Router {
         }
 
         // Check post rules
-        for (domain_rule, _, _, _, _) in &self.post {
+        for (domain_rule, _, _, _, _, _) in &self.post {
             if domain_rule.matches(hostname_b) {
                 return true;
             }
@@ -1011,15 +1185,16 @@ impl Router {
 /// copies of this would drift, and the drift would be a route that the trie
 /// accepted and the router then refused to serve.
 fn select_tree_rule<'a>(
-    path_rules: &'a [(PathRule, MethodRule, HeaderRules, Route)],
+    path_rules: &'a [(PathRule, MethodRule, HeaderRules, Route, PatternForms)],
     path: &[u8],
     method: &Method,
     headers: &dyn RequestHeaders,
+    patterns: Patterns,
 ) -> Option<(&'a PathRule, &'a Route)> {
     let mut predicated = TreeSelection::default();
     let mut unpredicated = TreeSelection::default();
 
-    for (rule, method_rule, header_rules, route) in path_rules {
+    for (rule, method_rule, header_rules, route, forms) in path_rules {
         let class = if header_rules.is_empty() {
             &mut unpredicated
         } else {
@@ -1030,7 +1205,7 @@ fn select_tree_rule<'a>(
         if class.exact {
             continue;
         }
-        let path_result = rule.matches(path);
+        let path_result = rule.matches_as(forms, path, patterns);
         if path_result == PathRuleResult::None {
             continue;
         }
@@ -1124,22 +1299,37 @@ impl<'a> TreeSelection<'a> {
 /// precedence [`select_tree_rule`] applies to a trie leaf. A rule whose
 /// predicates do not all hold is skipped.
 fn select_listed_rule<'a>(
-    rules: &'a [(DomainRule, PathRule, MethodRule, HeaderRules, Route)],
+    rules: &'a [(
+        DomainRule,
+        PathRule,
+        MethodRule,
+        HeaderRules,
+        Route,
+        PatternForms,
+    )],
     hostname: &[u8],
     path: &[u8],
     method: &Method,
     headers: &dyn RequestHeaders,
-) -> Option<&'a (DomainRule, PathRule, MethodRule, HeaderRules, Route)> {
+    patterns: Patterns,
+) -> Option<&'a (
+    DomainRule,
+    PathRule,
+    MethodRule,
+    HeaderRules,
+    Route,
+    PatternForms,
+)> {
     let mut unpredicated = None;
     for entry in rules {
-        let (domain_rule, path_rule, method_rule, header_rules, _) = entry;
+        let (domain_rule, path_rule, method_rule, header_rules, _, forms) = entry;
         // Once a predicate-free rule is held, only a predicated one can
         // still change the answer.
         if unpredicated.is_some() && header_rules.is_empty() {
             continue;
         }
         if !(domain_rule.matches(hostname)
-            && path_rule.matches(path) != PathRuleResult::None
+            && path_rule.matches_as(forms, path, patterns) != PathRuleResult::None
             && method_rule.matches(method) != MethodRuleResult::None)
         {
             continue;
@@ -1151,7 +1341,7 @@ fn select_listed_rule<'a>(
         }
     }
     debug_assert!(
-        unpredicated.is_none_or(|(_, _, _, header_rules, _)| header_rules.is_empty()),
+        unpredicated.is_none_or(|(_, _, _, header_rules, _, _)| header_rules.is_empty()),
         "the fallback of a listed selection must be a predicate-free rule",
     );
     unpredicated
@@ -1757,23 +1947,48 @@ pub enum PathRuleResult {
     None,
 }
 
+/// How a `PREFIX` pattern matches a request target: byte for byte, at its
+/// start. Shared by [`PathRule::matches`] and the canonical lookups of
+/// `lib/src/router/canonical_path.rs`, which hand it a canonical pattern.
+fn match_prefix(prefix: &[u8], path: &[u8]) -> PathRuleResult {
+    if path.starts_with(prefix) {
+        // The reported prefix length is the matched-byte count
+        // the router uses for longest-prefix tie-breaking; it
+        // must equal the prefix and never exceed the path.
+        debug_assert!(
+            prefix.len() <= path.len(),
+            "a matching prefix cannot be longer than the path it matched",
+        );
+        PathRuleResult::Prefix(prefix.len())
+    } else {
+        PathRuleResult::None
+    }
+}
+
+/// How an `EQUALS` pattern matches a request target: the whole target, byte
+/// for byte. Shared like [`match_prefix`].
+fn match_equals(pattern: &[u8], path: &[u8]) -> PathRuleResult {
+    if path == pattern {
+        PathRuleResult::Equals
+    } else {
+        PathRuleResult::None
+    }
+}
+
 impl PathRule {
+    /// [`Self::matches`] with `PREFIX` and `EQUALS` patterns read as
+    /// `patterns` says: as configured, or under one reading, through the
+    /// rule's precomputed `forms` (`lib/src/router/canonical_path.rs`).
+    fn matches_as(&self, forms: &PatternForms, path: &[u8], patterns: Patterns) -> PathRuleResult {
+        match patterns {
+            Patterns::AsConfigured => self.matches(path),
+            Patterns::Read(reading) => self.matches_read(forms, path, reading),
+        }
+    }
+
     pub fn matches(&self, path: &[u8]) -> PathRuleResult {
         match self {
-            PathRule::Prefix(prefix) => {
-                if path.starts_with(prefix.as_bytes()) {
-                    // The reported prefix length is the matched-byte count
-                    // the router uses for longest-prefix tie-breaking; it
-                    // must equal the prefix and never exceed the path.
-                    debug_assert!(
-                        prefix.len() <= path.len(),
-                        "a matching prefix cannot be longer than the path it matched",
-                    );
-                    PathRuleResult::Prefix(prefix.len())
-                } else {
-                    PathRuleResult::None
-                }
-            }
+            PathRule::Prefix(prefix) => match_prefix(prefix.as_bytes(), path),
             PathRule::Regex(regex) => {
                 let start = Instant::now();
                 let is_a_match = regex.is_match(path);
@@ -1805,13 +2020,7 @@ impl PathRule {
                     PathRuleResult::None
                 }
             }
-            PathRule::Equals(pattern) => {
-                if path == pattern.as_bytes() {
-                    PathRuleResult::Equals
-                } else {
-                    PathRuleResult::None
-                }
-            }
+            PathRule::Equals(pattern) => match_equals(pattern.as_bytes(), path),
         }
     }
 
@@ -3465,6 +3674,7 @@ mod tests {
             pre: Vec::new(),
             tree: TrieNode::root(),
             post: Vec::new(),
+            patterns: PatternCensus::default(),
         };
         let inheriting = Frontend {
             cluster_id: Some("api".into()),
@@ -3512,6 +3722,7 @@ mod tests {
             MethodRule::new(None),
             HeaderRules::default(),
             Route::Frontend(Rc::new(inheriting)),
+            PatternForms::default(),
         ));
         router.post.push((
             DomainRule::Any,
@@ -3519,6 +3730,7 @@ mod tests {
             MethodRule::new(None),
             HeaderRules::default(),
             Route::Frontend(Rc::new(explicit)),
+            PatternForms::default(),
         ));
 
         let new_hsts = HstsConfig {
@@ -3574,7 +3786,9 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::ClusterId("api".into()),
+                PatternForms::default(),
             )],
+            patterns: PatternCensus::default(),
         };
 
         let new_hsts = HstsConfig {
@@ -3630,7 +3844,9 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::Deny,
+                PatternForms::default(),
             )],
+            patterns: PatternCensus::default(),
         };
 
         let new_hsts = HstsConfig {
@@ -3678,6 +3894,7 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::ClusterId("api".into()),
+                PatternForms::default(),
             )],
             tree: TrieNode::root(),
             post: vec![(
@@ -3686,7 +3903,9 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::Deny,
+                PatternForms::default(),
             )],
+            patterns: PatternCensus::default(),
         };
 
         for (label, hsts) in [
@@ -3742,7 +3961,9 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::ClusterId("api".into()),
+                PatternForms::default(),
             )],
+            patterns: PatternCensus::default(),
         };
 
         let first_patch = HstsConfig {
@@ -3798,9 +4019,11 @@ mod tests {
                 MethodRule::new(None),
                 HeaderRules::default(),
                 Route::ClusterId("api".into()),
+                PatternForms::default(),
             )],
             tree: TrieNode::root(),
             post: Vec::new(),
+            patterns: PatternCensus::default(),
         };
 
         let enable = HstsConfig {
@@ -3849,6 +4072,7 @@ mod tests {
             pre: Vec::new(),
             tree: TrieNode::root(),
             post: Vec::new(),
+            patterns: PatternCensus::default(),
         };
         let path_rule = PathRule::Prefix("/".to_owned());
         let method_rule = MethodRule::new(None);

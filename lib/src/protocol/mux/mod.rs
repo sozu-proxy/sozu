@@ -4007,7 +4007,8 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 // historical 404 path.
                                 let code = match err {
                                     FrontendFromRequestError::HostParse { .. }
-                                    | FrontendFromRequestError::InvalidCharsAfterHost(_) => 400,
+                                    | FrontendFromRequestError::InvalidCharsAfterHost(_)
+                                    | FrontendFromRequestError::PathDivergence(_) => 400,
                                     FrontendFromRequestError::NoClusterFound(_) => 404,
                                 };
                                 set_default_answer(stream, front_readiness, code, &answers);

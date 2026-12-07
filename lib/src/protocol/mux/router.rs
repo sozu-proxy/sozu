@@ -115,7 +115,8 @@ use super::{
     StreamState,
 };
 use crate::{
-    BackendConnectionError, L7ListenerHandler, ListenerHandler, Readiness, RetrieveClusterError,
+    BackendConnectionError, FrontendFromRequestError, L7ListenerHandler, ListenerHandler,
+    Readiness, RetrieveClusterError,
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
     protocol::http::{
@@ -124,7 +125,7 @@ use crate::{
         },
         parser::compare_no_case,
     },
-    router::{HeaderEdit, RequestHeaders, RouteResult},
+    router::{HeaderEdit, RequestHeaders, RouteResult, RouterError, is_routable},
     socket::SessionTcpStream,
 };
 
@@ -204,6 +205,19 @@ fn log_sni_authority_mismatch(
         sni.len(),
         certificate_sans_count,
         certificate_sans_bytes,
+    );
+}
+
+/// A request refused because its path does not start with `/`, or because a
+/// reading of it (a canonical form, or a partial normalization) selects
+/// another frontend than the path as received. Lengths only: the path is
+/// client-chosen and may carry a credential in its query.
+fn log_path_divergence(context: &HttpContext, authority: &str, path: &str) {
+    warn!(
+        "{} rejecting request: the path does not start with `/`, or a reading of it selects another frontend (authority_bytes={}, path_bytes={})",
+        log_module_context!(context),
+        authority.len(),
+        path.len(),
     );
 }
 
@@ -1207,15 +1221,35 @@ impl Router {
             }
         }
 
-        let route_result =
+        // A path that does not start with `/` (other than an empty path, a
+        // bare query and the `*` of `OPTIONS *`) is what kawa leaves when it
+        // ends an absolute-form authority at `#`, or above 0x9F under
+        // `tolerant-http1-parser`. No reading applies to it and a frontend
+        // whose `path` is omitted matches it, so it gets the divergence
+        // refusal, counted and logged below, before any lookup.
+        let route_result = if is_routable(uri.as_bytes(), method) {
             listener
                 .borrow()
-                .frontend_from_request(host, uri, method, &FrontRequestHeaders(front));
+                .frontend_from_request(host, uri, method, &FrontRequestHeaders(front))
+        } else {
+            Err(FrontendFromRequestError::PathDivergence(
+                RouterError::PathDivergence {
+                    method: method.to_owned(),
+                    host_bytes: host.len(),
+                    path_bytes: uri.len(),
+                },
+            ))
+        };
 
         let route = match route_result {
             Ok(route) => route,
             Err(frontend_error) => {
-                trace!("{} {}", log_module_context!(context), frontend_error);
+                if let FrontendFromRequestError::PathDivergence(_) = frontend_error {
+                    incr!(names::http::PATH_DIVERGENCE);
+                    log_path_divergence(context, host, uri);
+                } else {
+                    trace!("{} {}", log_module_context!(context), frontend_error);
+                }
                 return Err(RetrieveClusterError::RetrieveFrontend(frontend_error));
             }
         };
@@ -2453,6 +2487,110 @@ mod tests {
                 split.context.redirect_status, None,
                 "{authority}: a silent close must not stage a redirect answer",
             );
+        }
+    }
+
+    /// A request path that does not start with `/` is refused with
+    /// `FrontendFromRequestError::PathDivergence`, before the lookup, unless it
+    /// is empty, a bare query or the `*` of `OPTIONS *`. kawa ends an
+    /// absolute-form authority at `#`, so `GET http://lolcatho.st#/../admin/x`
+    /// reaches the router as `#/../admin/x`, which a frontend whose `path` is
+    /// omitted matches beside a protected `/admin`; the target is forwarded as
+    /// sent.
+    ///
+    /// To SEE THIS RED: delete the `is_routable` refusal in
+    /// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`). The
+    /// refused rows then route to the open frontend.
+    #[test]
+    fn a_path_without_a_leading_slash_is_refused_before_the_lookup() {
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        for (path, cluster_id) in [("/admin", "cluster-protected"), ("", "cluster-open")] {
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    cluster_id: Some(cluster_id.to_owned()),
+                    address,
+                    hostname: "lolcatho.st".to_owned(),
+                    path: PathRule::prefix(path.to_owned()),
+                    position: RulePosition::Tree.into(),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|error| panic!("{path:?} must register: {error}"));
+        }
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+
+        for (method, path, routed) in [
+            (Method::Get, "#/../admin/secret.txt", None),
+            (Method::Options, "#/../admin/secret.txt", None),
+            (Method::Get, "~/../admin/secret.txt", None),
+            (Method::Get, "\u{e1}/../admin/secret.txt", None),
+            (Method::Get, "*", None),
+            (Method::Options, "*", Some("cluster-open")),
+            (Method::Get, "?/../admin/secret.txt", Some("cluster-open")),
+            (Method::Get, "", Some("cluster-open")),
+            (Method::Get, "/", Some("cluster-open")),
+            (Method::Get, "/admin/secret.txt", Some("cluster-protected")),
+        ] {
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            context.authority = Some("lolcatho.st".to_owned());
+            context.path = Some(path.to_owned());
+            context.method = Some(method.to_owned());
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let split = &mut stream;
+            let proxy_ref = proxy.borrow();
+            let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+            let result =
+                router.route_from_request(&mut split.context, &mut split.front, &listener, &view);
+
+            match routed {
+                Some(cluster_id) => assert_eq!(
+                    result.as_deref().ok(),
+                    Some(cluster_id),
+                    "{method:?} {path:?} must route, got {result:?}",
+                ),
+                None => assert!(
+                    matches!(
+                        result,
+                        Err(crate::RetrieveClusterError::RetrieveFrontend(
+                            crate::FrontendFromRequestError::PathDivergence(_)
+                        ))
+                    ),
+                    "{method:?} {path:?} must be refused as a path divergence, got {result:?}",
+                ),
+            }
         }
     }
 
