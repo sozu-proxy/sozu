@@ -2244,7 +2244,9 @@ pub struct FileClusterFrontendConfig {
     pub certificate_chain: Option<String>,
     #[serde(default)]
     pub tls_versions: Vec<TlsVersion>,
-    #[serde(default)]
+    /// `PRE`, `POST` or `TREE`; absent means `TREE`, see
+    /// `default_frontend_position`.
+    #[serde(default = "default_frontend_position")]
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Frontend-level redirect policy. Accepted values are `forward`
@@ -2283,6 +2285,20 @@ pub struct FileClusterFrontendConfig {
     /// Header predicates the request must all satisfy for this frontend to
     /// match (sozu-proxy/sozu#1253). See [`HeaderPredicateConfig`].
     pub header_predicates: Option<Vec<HeaderPredicateConfig>>,
+}
+
+/// The position of a frontend that names none, wherever one is deserialized
+/// (`FileClusterFrontendConfig`, `HttpFrontendConfig`, and `HttpFrontend` in
+/// `command/src/response.rs`): [`RulePosition::Tree`], as `doc/configure.md`
+/// documents and as `RequestHttpFrontend.position` declares
+/// (`[default = TREE]` in `command/src/command.proto`).
+///
+/// Not `RulePosition::default()`: prost derives it from the first variant of
+/// the enum, `PRE`. `PRE` rules are consulted before the routing trie, so a
+/// frontend on `path = "/"` declared before one on `path = "/admin"` with
+/// `required_auth` answered `/admin` without credentials.
+pub(crate) fn default_frontend_position() -> RulePosition {
+    RulePosition::Tree
 }
 
 /// A routing condition on one request header, as serialised under
@@ -4139,7 +4155,9 @@ pub struct HttpFrontendConfig {
     pub certificate_chain: Option<Vec<String>>,
     #[serde(default)]
     pub tls_versions: Vec<TlsVersion>,
-    #[serde(default)]
+    /// Every release writes it into the upgrade payload; one without it
+    /// reads as `TREE`, see `default_frontend_position`.
+    #[serde(default = "default_frontend_position")]
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Resolved redirect policy. `None` keeps the proto-default `FORWARD`.
@@ -9277,6 +9295,304 @@ mod tests {
             error.contains("unknown variant `Post`, expected one of `PRE`, `POST`, `TREE`"),
             "unexpected error: {error}",
         );
+    }
+
+    /// A file frontend without `position` reaches the worker as a `TREE`
+    /// rule, the documented default, on an HTTP and an HTTPS frontend alike,
+    /// and an explicit `PRE`, `POST` or `TREE` is kept. Up to 2.3.8 the
+    /// absent key took `RulePosition::default()`, prost's first variant
+    /// `PRE`, which let a broad `path = "/"` answer a `required_auth`
+    /// frontend declared after it;
+    /// `test_a_frontend_without_position_keeps_path_scoped_auth_and_deny`
+    /// (`e2e/src/tests/frontend_position_tests.rs`) replays that bypass.
+    ///
+    /// To SEE THIS RED: on `FileClusterFrontendConfig::position`, replace
+    /// `#[serde(default = "default_frontend_position")]` with
+    /// `#[serde(default)]`. Both frontends of the absent arm then reach the
+    /// worker as `PRE` (`0`).
+    #[test]
+    fn a_frontend_without_position_is_a_tree_rule_and_an_explicit_one_is_kept() {
+        let toml_text = |position: Option<&str>| {
+            let position = position
+                .map(|position| format!(r#", position = "{position}""#))
+                .unwrap_or_default();
+            format!(
+                r#"
+            command_socket = "/tmp/sozu_test.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address  = "127.0.0.1:8080"
+
+            [[listeners]]
+            protocol = "https"
+            address  = "127.0.0.1:8443"
+
+            [clusters.app]
+            protocol = "http"
+            frontends = [
+              {{ address = "127.0.0.1:8080", hostname = "example.com", path = "/"{position} }},
+              {{ address = "127.0.0.1:8443", hostname = "example.com", path = "/", certificate = "assets/certificate.pem", key = "assets/key.pem"{position} }},
+            ]
+            backends = [
+              {{ address = "10.0.0.1:8000" }}
+            ]
+        "#
+            )
+        };
+
+        for (position, expected) in [
+            (None, RulePosition::Tree),
+            (Some("PRE"), RulePosition::Pre),
+            (Some("POST"), RulePosition::Post),
+            (Some("TREE"), RulePosition::Tree),
+        ] {
+            let file_config: FileConfig =
+                toml::from_str(&toml_text(position)).expect("the configuration must parse");
+            let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .expect("the configuration must load");
+            let messages = config
+                .generate_config_messages()
+                .expect("Could not generate config messages");
+            let positions: Vec<(&'static str, i32)> = messages
+                .iter()
+                .filter_map(|m| match &m.content.request_type {
+                    Some(RequestType::AddHttpFrontend(f)) => Some(("http", f.position)),
+                    Some(RequestType::AddHttpsFrontend(f)) => Some(("https", f.position)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                positions,
+                vec![("http", expected as i32), ("https", expected as i32)],
+                "position {position:?} must reach the worker as {expected:?}",
+            );
+            if position.is_none() {
+                assert!(
+                    positions
+                        .iter()
+                        .all(|(_, p)| *p != RulePosition::Pre as i32),
+                    "a frontend without position must never be a PRE rule: {positions:?}",
+                );
+            }
+        }
+    }
+
+    /// What `CHANGELOG.md` says about each place a frontend's position is
+    /// read when the key is absent, held claim by claim:
+    ///
+    /// 1. a protobuf `RequestHttpFrontend` without field 6 decodes to `TREE`
+    ///    (`[default = TREE]` in `command/src/command.proto`);
+    /// 2. an explicit `PRE` is saved as `"position":0` by
+    ///    `ConfigState::write_requests_to_file` and read back as `PRE`;
+    /// 3. that saved record without `position` does not parse;
+    /// 4. an `HttpFrontendConfig` and an `HttpFrontend`
+    ///    (`command/src/response.rs`), the two carried by a hot upgrade,
+    ///    read as `TREE` without `position` and stay `PRE` with `"PRE"`;
+    /// 5. a TOML frontend without `position` is `TREE` in the `ConfigState`
+    ///    it is dispatched into, in the initial state a restarted worker
+    ///    receives (`ConfigState::produce_initial_state`) and in a saved
+    ///    state read back.
+    ///
+    /// Claims 1, 2 and 3 characterise behaviour the fix left unchanged. To
+    /// SEE THIS RED: replace `#[serde(default = "default_frontend_position")]`
+    /// with `#[serde(default)]` on `HttpFrontendConfig::position` or on
+    /// `HttpFrontend::position` (claim 4), or on
+    /// `FileClusterFrontendConfig::position` (claim 5).
+    #[test]
+    fn a_missing_position_reads_as_tree_or_is_refused_and_an_explicit_pre_is_kept() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        use prost::Message;
+
+        use crate::{parser::parse_several_requests, response::HttpFrontend, state::ConfigState};
+
+        let tree = RulePosition::Tree as i32;
+        let pre = RulePosition::Pre as i32;
+        // Every claim that fails, so one run names all a mutation breaks.
+        let mut broken: Vec<String> = Vec::new();
+
+        // 1. Protobuf, field 6 absent.
+        let mut encoded = Vec::new();
+        prost::encoding::string::encode(3, &"example.com".to_owned(), &mut encoded);
+        let decoded = RequestHttpFrontend::decode(encoded.as_slice())
+            .expect("a frontend without position must decode");
+        assert_eq!(
+            decoded.hostname, "example.com",
+            "the encoded field must decode"
+        );
+        if decoded.position != tree {
+            broken.push(format!(
+                "1: protobuf without position decoded to {}",
+                decoded.position
+            ));
+        }
+
+        let file_config: FileConfig = toml::from_str(
+            r#"
+            command_socket = "/tmp/sozu_test.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address  = "127.0.0.1:8080"
+
+            [clusters.app]
+            protocol = "http"
+            frontends = [
+              { address = "127.0.0.1:8080", hostname = "example.com", path = "/" },
+              { address = "127.0.0.1:8080", hostname = "example.com", path = "/pre", position = "PRE" },
+            ]
+            backends = [
+              { address = "10.0.0.1:8000" }
+            ]
+        "#,
+        )
+        .expect("the configuration must parse");
+        let loaded = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+            .into_config()
+            .expect("the configuration must load");
+        let mut state = ConfigState::new();
+        for message in loaded
+            .generate_config_messages()
+            .expect("the configuration must yield requests")
+        {
+            state
+                .dispatch(&message.content)
+                .expect("the state must accept the configuration");
+        }
+
+        // Positions by path, as a state holds them.
+        let fronts = |state: &ConfigState| -> Vec<(String, i32)> {
+            state
+                .http_fronts
+                .values()
+                .map(|front| (front.path.value.to_owned(), front.position as i32))
+                .collect()
+        };
+        let expected = vec![("/".to_owned(), tree), ("/pre".to_owned(), pre)];
+        if fronts(&state) != expected {
+            broken.push(format!("5: dispatched state holds {:?}", fronts(&state)));
+        }
+        let initial: Vec<(String, i32)> = state
+            .produce_initial_state()
+            .requests
+            .iter()
+            .filter_map(|request| match &request.content.request_type {
+                Some(RequestType::AddHttpFrontend(front)) => {
+                    Some((front.path.value.to_owned(), front.position))
+                }
+                _ => None,
+            })
+            .collect();
+        if initial != expected {
+            broken.push(format!("5: a restarted worker receives {initial:?}"));
+        }
+
+        // 2. and 5. A state save read back.
+        let mut file = tempfile::tempfile().expect("create the saved state file");
+        state
+            .write_requests_to_file(&mut file)
+            .expect("the state must save");
+        file.seek(SeekFrom::Start(0))
+            .expect("rewind the saved state");
+        let mut saved = Vec::new();
+        file.read_to_end(&mut saved).expect("read the saved state");
+        let (remaining, requests) =
+            parse_several_requests::<WorkerRequest>(&saved).expect("the saved state must parse");
+        assert!(remaining.is_empty(), "the saved state must parse whole");
+        let mut replayed = ConfigState::new();
+        for request in &requests {
+            replayed
+                .dispatch(&request.content)
+                .expect("the saved state must load");
+        }
+        if fronts(&replayed) != expected {
+            broken.push(format!(
+                "2/5: a saved state reads back {:?}",
+                fronts(&replayed)
+            ));
+        }
+
+        // 3. The saved `PRE` record, without its position.
+        let saved = String::from_utf8(saved).expect("a saved state is UTF-8");
+        let record = saved
+            .split("\n\0")
+            .find(|record| record.contains(r#""value":"/pre""#))
+            .expect("the PRE frontend must be saved");
+        assert!(
+            record.contains(r#""position":0,"#),
+            "an explicit PRE must be saved as 0: {record}"
+        );
+        let stripped = format!("{}\n\0", record.replacen(r#""position":0,"#, "", 1));
+        match parse_several_requests::<WorkerRequest>(stripped.as_bytes()) {
+            Ok((rest, parsed)) if parsed.is_empty() && !rest.is_empty() => {}
+            outcome => broken.push(format!(
+                "3: a saved record without position parsed: {:?}",
+                outcome.map(|(rest, parsed)| (rest.len(), parsed.len()))
+            )),
+        }
+
+        // 4. The configuration and the state a hot upgrade carries.
+        let Some(ClusterConfig::Http(cluster)) = loaded.clusters.get("app") else {
+            panic!("the cluster must be an HTTP cluster");
+        };
+        let frontend_config = cluster
+            .frontends
+            .iter()
+            .find(|front| front.position == RulePosition::Pre)
+            .expect("the PRE frontend must be configured");
+        let frontend = state
+            .http_fronts
+            .values()
+            .find(|front| front.position == RulePosition::Pre)
+            .expect("the PRE frontend must be held");
+        let configuration = serde_json::to_value(frontend_config).expect("serialize");
+        let held = serde_json::to_value(frontend).expect("serialize");
+        assert_eq!(
+            configuration["position"], "PRE",
+            "an explicit PRE must be written"
+        );
+        assert_eq!(held["position"], "PRE", "an explicit PRE must be written");
+        let without = |mut value: serde_json::Value| {
+            value
+                .as_object_mut()
+                .expect("a frontend is an object")
+                .remove("position")
+                .expect("the position must be written");
+            value
+        };
+        let read: HttpFrontendConfig =
+            serde_json::from_value(configuration.clone()).expect("deserialize");
+        if read.position != RulePosition::Pre {
+            broken.push(format!(
+                "4: HttpFrontendConfig with PRE read {:?}",
+                read.position
+            ));
+        }
+        let read: HttpFrontendConfig =
+            serde_json::from_value(without(configuration)).expect("deserialize");
+        if read.position != RulePosition::Tree {
+            broken.push(format!(
+                "4: HttpFrontendConfig without position read {:?}",
+                read.position
+            ));
+        }
+        let read: HttpFrontend = serde_json::from_value(held.clone()).expect("deserialize");
+        if read.position != RulePosition::Pre {
+            broken.push(format!("4: HttpFrontend with PRE read {:?}", read.position));
+        }
+        let read: HttpFrontend = serde_json::from_value(without(held)).expect("deserialize");
+        if read.position != RulePosition::Tree {
+            broken.push(format!(
+                "4: HttpFrontend without position read {:?}",
+                read.position
+            ));
+        }
+
+        assert!(broken.is_empty(), "claims that do not hold: {broken:#?}");
     }
 
     /// sozu#322: `forwarded_headers` is a per-listener enum spelled

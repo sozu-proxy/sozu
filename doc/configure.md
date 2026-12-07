@@ -3028,6 +3028,23 @@ matched. The value is an enum spelled in upper case: `"PRE"`, `"POST"` or
 `"TREE"`. Any other spelling, `"Post"` included, fails the configuration load
 with ``unknown variant `Post`, expected one of `PRE`, `POST`, `TREE` ``.
 
+A frontend that sets no `position` is a `TREE` rule: in the configuration file
+and in the upgrade payload an absent `position` reads as `TREE`, and a
+saved-state record without it is refused.
+`a_frontend_without_position_is_a_tree_rule_and_an_explicit_one_is_kept`,
+`a_missing_position_reads_as_tree_or_is_refused_and_an_explicit_pre_is_kept`
+and `test_a_frontend_without_position_keeps_path_scoped_auth_and_deny` pin it.
+Up to and including 2.3.8 the configuration file made it a `PRE` rule instead
+(`CHANGELOG.md` has the consequences). A running Sōzu keeps such a rule through
+a reload (which refuses a frontend it already holds, see below), `sozu upgrade`,
+and `sozu state save` and `sozu state load`, which write and restore the
+position. Stop Sōzu and start it again to apply the default: the configuration
+file is loaded before `saved_state`, whose copy of the same frontend is then
+skipped. A configuration that relied on the implicit `PRE` must now say
+`position = "PRE"`, or `"POST"` for a bare `*` catch-all (below); a hostname
+the routing trie refuses, such as `.example.com`, is now skipped at load with
+`Skipping invalid config entry` at `warn`.
+
 A bare `*` means something different in each place. On `PRE` or `POST` it is the
 catch-all: it matches every host. On the trie it is the single-label wildcard of
 "Hostname precedence" above, so a `TREE` frontend on `*` answers `localhost`

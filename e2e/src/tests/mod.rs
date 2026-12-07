@@ -31,6 +31,7 @@ mod close_sessions_tests;
 mod cluster_ip_limit_tests;
 mod command_channel_security_tests;
 mod eviction_tests;
+mod frontend_position_tests;
 mod fuzz_tests;
 #[cfg(feature = "grpc-e2e")]
 mod grpc_tests;

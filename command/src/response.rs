@@ -36,7 +36,10 @@ pub struct HttpFrontend {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    #[serde(default)]
+    /// Every release writes it into the upgrade payload; one without it
+    /// reads as `TREE`, see `default_frontend_position`
+    /// (`command/src/config.rs`).
+    #[serde(default = "crate::config::default_frontend_position")]
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Resolved frontend-level policy carried over from
