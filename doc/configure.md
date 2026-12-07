@@ -3012,12 +3012,13 @@ records a `regex_matching_time` sample each time.
 
 The path is checked up to its first `?` or `#`; the query and fragment are
 carried unchanged, so `EQUALS` and `REGEX` rules that read the query keep their
-meaning. HTTP/2 refuses a `#` in `:path`. Over HTTP/1.1 a request target
-carrying a `#` after its path is accepted and only its part before the `#` is
-checked, so `/x#/../admin/secret.txt`, which Go cleans to `/admin/secret.txt`,
-is routed on `/x` and served by an open `path = "/"` frontend. That variant
-stays open until sozu-proxy/sozu#1968, which refuses such a target, is merged;
-the two changes should ship together. The router receives the path of an
+meaning. No request reaches the check with a `#`, though: HTTP/2 refuses one
+in `:path`, and over HTTP/1.1 a request target holding one is answered 400
+before routing (see "Path matching precedence within a frontend" above) and
+counted in `http.frontend.request_target_fragment`, not in
+`http.path_divergence`. So `/x#/../admin/secret.txt`, which Go cleans to
+`/admin/secret.txt`, is refused rather than routed on `/x` and served by an
+open `path = "/"` frontend. The router receives the path of an
 absolute-form target, everything after its authority, so
 `GET http://example.com//admin/x HTTP/1.1` is checked exactly like
 `GET //admin/x`.
@@ -3025,12 +3026,14 @@ absolute-form target, everything after its authority, so
 A path that does not start with `/` is **refused the same way**, before any
 lookup, except an empty path, a bare query (the `?k=v` of
 `http://example.com?k=v`) and the `*` of `OPTIONS *`, which are routed as
-before. Such a path is what is left when the HTTP/1.1 parser ends an
-absolute-form authority at a `#` — `GET http://example.com#/../admin/secret.txt`
-reaches the router as `#/../admin/secret.txt` — or, with the
-`tolerant-http1-parser` feature, at a byte above 0x9F. No reading applies to it,
-a frontend whose `path` is omitted matches it, and the target would be forwarded
-as sent. A `CONNECT` request is routed on the path `/`, so it is unaffected.
+before. Such a path is what is left when the HTTP/1.1 parser, with the
+`tolerant-http1-parser` feature, ends an absolute-form authority at a byte above
+0x9F. The parser also ends one at a `#`, which would hand the router
+`#/../admin/secret.txt` for `GET http://example.com#/../admin/secret.txt`, but
+that target holds a `#` and is refused before routing, so this refusal is only
+a second line behind it there. No reading applies to such a path, a frontend
+whose `path` is omitted matches it, and the target would be forwarded as sent.
+A `CONNECT` request is routed on the path `/`, so it is unaffected.
 
 The canonical form follows RFC 3986 §6.2.2 and §5.2.4:
 
@@ -3127,8 +3130,10 @@ What a client can see change:
   only an `/api` frontend, `//api/x` was a 404 and is a 400, and `/api/../x`,
   which the `/api` prefix used to serve, is a 400 too.
 - A path that does not start with `/`, other than an empty path, a bare query
-  and `OPTIONS *`, is a 400: `GET http://example.com#/../admin/secret.txt` was
-  served by a frontend whose `path` is omitted, and a 404 elsewhere.
+  and `OPTIONS *`, is a 400. `GET http://example.com#/../admin/secret.txt` was
+  served by a frontend whose `path` is omitted, and a 404 elsewhere; it is a 400
+  too, refused before routing because its target holds a `#`, and counted in
+  `http.frontend.request_target_fragment` rather than `http.path_divergence`.
 
 ### When declaration order decides
 

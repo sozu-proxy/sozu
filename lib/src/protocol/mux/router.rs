@@ -1224,7 +1224,9 @@ impl Router {
         // ends an absolute-form authority at `#`, or above 0x9F under
         // `tolerant-http1-parser`. No reading applies to it and a frontend
         // whose `path` is omitted matches it, so it gets the divergence
-        // refusal, counted and logged below, before any lookup.
+        // refusal, counted and logged below, before any lookup. An HTTP/1.1
+        // target holding `#` is refused earlier, by
+        // `HttpContext::on_request_headers`, so for it this is a second line.
         let route_result = if is_routable(uri.as_bytes(), method) {
             listener
                 .borrow()
@@ -2581,9 +2583,11 @@ mod tests {
     /// `FrontendFromRequestError::PathDivergence`, before the lookup, unless it
     /// is empty, a bare query or the `*` of `OPTIONS *`. kawa ends an
     /// absolute-form authority at `#`, so `GET http://lolcatho.st#/../admin/x`
-    /// reaches the router as `#/../admin/x`, which a frontend whose `path` is
-    /// omitted matches beside a protected `/admin`; the target is forwarded as
-    /// sent.
+    /// leaves `#/../admin/x`, which a frontend whose `path` is omitted matches
+    /// beside a protected `/admin`; the target is forwarded as sent.
+    /// `HttpContext::on_request_headers` refuses that target before routing
+    /// for its `#`, and this test calls the router directly, so it holds the
+    /// refusal that stays behind it.
     ///
     /// To SEE THIS RED: delete the `is_routable` refusal in
     /// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`). The

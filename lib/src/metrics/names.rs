@@ -424,9 +424,10 @@ pub mod http {
     /// path as received (`lib/src/router/canonical_path.rs`): `/%61dmin/x`,
     /// `//admin/x`, `/x/../admin/x` or `/%61dmin/../x` beside an `/admin`
     /// frontend; or because their path does not start with `/` (other than
-    /// an empty path, a bare query and `OPTIONS *`), such as the
-    /// `#/../admin/x` of `GET http://example.com#/../admin/x`. Not counted in
-    /// `FAILED_BACKEND_MATCHING`.
+    /// an empty path, a bare query and `OPTIONS *`). The `#/../admin/x` of
+    /// `GET http://example.com#/../admin/x` is refused before routing for its
+    /// `#` and counted in `FRONTEND_REQUEST_TARGET_FRAGMENT` instead. Not
+    /// counted in `FAILED_BACKEND_MATCHING`.
     pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";

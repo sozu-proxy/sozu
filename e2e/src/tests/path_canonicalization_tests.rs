@@ -17,7 +17,9 @@
 //! host — `/` open, `/admin` with `required_auth`, `/internal` with
 //! `redirect = "unauthorized"`. Every assertion is on the wire: the status the
 //! client reads, the `http.path_divergence` counter, and what the backend
-//! received.
+//! received. An HTTP/1.1 target holding a `#` is refused by the parser before
+//! routing, so the one bypass spelled with a fragment is counted in
+//! `http.frontend.request_target_fragment` instead.
 //!
 //! ## Test list
 //! 1. [`test_h1_non_canonical_spellings_of_a_protected_path_are_refused`]
@@ -90,12 +92,19 @@ const BYPASSES: &[&str] = &[
 const ABSOLUTE_FORM_BYPASSES: &[&str] = &[
     "http://localhost//admin/secret.txt",
     "http://localhost/%61dmin/../x",
-    // kawa ends the authority at `#`, so the router reads `#/../admin/…`, a
-    // path that does not start with `/`, refused before the lookup. The open
-    // frontend here is `path = "/"`, which does not match it, so without the
-    // refusal this is a 404; a frontend whose `path` is omitted serves it.
-    "http://localhost#/../admin/secret.txt",
 ];
+
+/// The same bypass spelled with a fragment. It never reaches the divergence
+/// check: RFC 9112 §3.2 has no fragment in a request-target, so the HTTP/1.1
+/// parser answers 400 to a target holding a `#` before routing
+/// (`HttpContext::on_request_headers`, `lib/src/protocol/kawa_h1/editor.rs`)
+/// and counts it in `http.frontend.request_target_fragment`, not in
+/// `http.path_divergence`. Without that refusal kawa ends the authority at
+/// `#` and the router reads `#/../admin/…`, a path that does not start with
+/// `/`, which the divergence check refuses before the lookup; a frontend
+/// whose `path` is omitted would serve it.
+const FRAGMENT_BYPASSES: &[&str] = &["http://localhost#/../admin/secret.txt"];
+const FRAGMENT_COUNTER: &str = "http.frontend.request_target_fragment";
 
 /// The report's cluster: Basic auth for `admin` / `secret`, salted.
 fn auth_cluster() -> Cluster {
@@ -214,9 +223,13 @@ fn read_counter(worker: &mut Worker, name: &str) -> i64 {
 /// in 2.3.8. To see only the partial readings go: in
 /// `Router::refuse_divergent_path` (`lib/src/router/canonical_path.rs`)
 /// iterate over `Reading::ALL` with `.take(2)`, and the last three bypass
-/// lines and `http://localhost/%61dmin/../x` are served. To see the `#` line
-/// go: delete the `is_routable` refusal in `Router::route_from_request`
-/// (`lib/src/protocol/mux/router.rs`), and it answers 404.
+/// lines and `http://localhost/%61dmin/../x` are served. Each counter is held
+/// to the check that refuses its lines: delete the request-target clause of
+/// `HttpContext::on_request_headers` (`lib/src/protocol/kawa_h1/editor.rs`)
+/// and the `#` line is still answered 400, by the `is_routable` refusal in
+/// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`), but it is
+/// counted as a divergence and no longer as a fragment, so both counter
+/// comparisons fail.
 fn try_h1_non_canonical_spellings_of_a_protected_path_are_refused() -> State {
     let front_address = create_local_address();
     let back_address = create_local_address();
@@ -240,7 +253,11 @@ fn try_h1_non_canonical_spellings_of_a_protected_path_are_refused() -> State {
     );
 
     let mut failed = false;
-    for path in BYPASSES.iter().chain(ABSOLUTE_FORM_BYPASSES) {
+    for path in BYPASSES
+        .iter()
+        .chain(ABSOLUTE_FORM_BYPASSES)
+        .chain(FRAGMENT_BYPASSES)
+    {
         let status = h1_status(front_address, path, None);
         println!("CANONICAL-H1 GET {path} -> {status}");
         failed |= status != "400";
@@ -260,17 +277,24 @@ fn try_h1_non_canonical_spellings_of_a_protected_path_are_refused() -> State {
     }
 
     let divergences = read_counter(&mut worker, DIVERGENCE_COUNTER);
+    let fragments = read_counter(&mut worker, FRAGMENT_COUNTER);
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
     let forwarded = backend
         .stop_and_get_aggregator()
         .map_or(usize::MAX, |aggregator| aggregator.requests_received);
     println!(
-        "CANONICAL-H1: divergences={divergences} forwarded={forwarded} stopped={stopped} failed={failed}"
+        "CANONICAL-H1: divergences={divergences} fragments={fragments} forwarded={forwarded} stopped={stopped} failed={failed}"
     );
-    // Only the three forwarded controls reached the backend.
+    // Every refusal is counted by the check that made it, and only the three
+    // forwarded controls reached the backend.
     let refusals = (BYPASSES.len() + ABSOLUTE_FORM_BYPASSES.len()) as i64;
-    if !failed && divergences == refusals && forwarded == 3 && stopped {
+    if !failed
+        && divergences == refusals
+        && fragments == FRAGMENT_BYPASSES.len() as i64
+        && forwarded == 3
+        && stopped
+    {
         State::Success
     } else {
         State::Fail

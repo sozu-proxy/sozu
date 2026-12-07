@@ -210,8 +210,10 @@ const STOPS: [bool; 256] = {
 /// `/`, an empty path, a bare query (`http://h?k=v` hands the router `?k=v`),
 /// or the `*` of `OPTIONS *`. Any other first byte is what is left when kawa
 /// ends an absolute-form authority at `#`, or, with `tolerant-http1-parser`,
-/// at a byte above 0x9F: `GET http://h#/../admin/x` reaches the router as
-/// `#/../admin/x`. No reading applies to such a path, a frontend whose `path`
+/// at a byte above 0x9F: `GET http://h#/../admin/x` leaves `#/../admin/x`,
+/// though `HttpContext::on_request_headers`
+/// (`lib/src/protocol/kawa_h1/editor.rs`) refuses a target holding `#` before
+/// routing. No reading applies to such a path, a frontend whose `path`
 /// is omitted matches it, and the target is forwarded as sent, so
 /// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`) refuses it
 /// like a divergent path.
