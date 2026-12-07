@@ -435,10 +435,16 @@ address = "0.0.0.0:8443"
 
 # HSTS = HTTP Strict Transport Security (RFC 6797). Listener-level default
 # inherited by every HTTPS frontend on this listener that does not declare
-# its own `[hsts]` block. Per RFC 6797 §7.2 this section is only valid on
-# HTTPS listeners — sozu refuses HSTS on a plain-HTTP listener at config
-# load. Per-frontend overrides live under
-# `[clusters.<id>.frontends.hsts]`.
+# its own `[clusters.<id>.frontends.hsts]` table. Per RFC 6797 §7.2 it is
+# only valid on HTTPS listeners — sozu refuses HSTS on a plain-HTTP
+# listener at config load.
+#
+# Write it as the inline table below, among the listener's keys. A bare
+# `[hsts]` header here would not nest under this listener: a TOML table
+# header ends the listener's keys, so it would open a root table taking
+# every key after it (`client_auth`, `tls_versions`, ...), and sozu refuses
+# such a file. A `[listeners.hsts]` table works too, placed after the
+# listener's last key.
 #
 # `enabled` is REQUIRED whenever the block is present so partial-update
 # semantics can distinguish "preserve current" / "explicit disable" /
@@ -456,16 +462,12 @@ address = "0.0.0.0:8443"
 # `include_subdomains != true` or with `max_age < 31_536_000` because the
 # preload list will reject the host.
 #
-# [hsts]
-# enabled = true
-# max_age = 31536000
-# include_subdomains = true
-# preload = false
-# # Operator opt-in to override any backend-supplied
-# # `Strict-Transport-Security` header (instead of preserving it per
-# # RFC 6797 §6.1). Use when upstream backends emit a stale or weak
-# # HSTS policy that the operator wants to harden centrally.
-# force_replace_backend = false
+# `force_replace_backend = true` is the operator opt-in to override any
+# backend-supplied `Strict-Transport-Security` header (instead of
+# preserving it per RFC 6797 §6.1). Use when upstream backends emit a
+# stale or weak HSTS policy that the operator wants to harden centrally.
+#
+# hsts = { enabled = true, max_age = 31536000, include_subdomains = true, preload = false, force_replace_backend = false }
 
 # Client certificate authentication (mTLS), see "mTLS — client certificate
 # authentication" in `doc/configure.md`. `none` (the default) asks for no

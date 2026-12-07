@@ -21,6 +21,9 @@
 //!   is unreachable. Confirms the snapshot-copy hoist in `mux/router.rs`
 //!   and the `set_default_answer_with_retry_after` chokepoint both
 //!   thread the per-frontend HSTS edit through to the wire.
+//! - **Listener-default HSTS written in a configuration file** reaches the
+//!   wire over HTTP/1.1 and HTTP/2 when written inside the listener, and a
+//!   bare `[hsts]` header (a root TOML table) is refused at load.
 //!
 //! All HTTPS tests use the `local-certificate.pem` shipped under
 //! `lib/assets/`, the `build_h2_or_h1_client` Hyper client, and the
@@ -28,7 +31,7 @@
 //! the status line and the `Strict-Transport-Security` header.
 
 use sozu_command_lib::{
-    config::ListenerBuilder,
+    config::{Config, ListenerBuilder},
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, HstsConfig, ListenerType,
         RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend, ResponseStatus,
@@ -40,7 +43,10 @@ use crate::{
     mock::{
         aggregator::SimpleAggregator,
         async_backend::BackendHandle as AsyncBackend,
-        https_client::{build_h2_or_h1_client, resolve_request_with_headers},
+        https_client::{
+            build_h2_client, build_h2_or_h1_client, build_https_client,
+            resolve_request_with_headers,
+        },
     },
     sozu::worker::Worker,
     tests::{
@@ -707,6 +713,157 @@ fn test_hsts_on_https_unreachable_503() {
             2,
             "HSTS on HTTPS 5xx default answer",
             try_hsts_on_https_unreachable_503
+        ),
+        State::Success
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// Listener-default HSTS written in a configuration file
+// ═════════════════════════════════════════════════════════════════════
+
+/// Writes `name` under `dir`: one cluster with a TLS frontend on `front`
+/// served by `back`, then one HTTPS listener on `front` ending with
+/// `listener_tail`. Returns the path.
+fn write_listener_hsts_config(
+    dir: &std::path::Path,
+    name: &str,
+    front: std::net::SocketAddr,
+    back: std::net::SocketAddr,
+    listener_tail: &str,
+) -> String {
+    let asset = |file: &str| format!("{}/../lib/assets/{file}", env!("CARGO_MANIFEST_DIR"));
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+activate_listeners = true
+
+[clusters.hsts_file]
+protocol = "http"
+frontends = [{{ address = "{front}", hostname = "localhost", certificate = "{certificate}", key = "{key}" }}]
+backends = [{{ address = "{back}" }}]
+
+[[listeners]]
+protocol = "https"
+address = "{front}"
+{listener_tail}
+"#,
+            certificate = asset("local-certificate.pem"),
+            key = asset("local-key.pem"),
+        ),
+    )
+    .expect("write the configuration file");
+    path.to_str().expect("UTF-8 configuration path").to_owned()
+}
+
+/// The listener-default HSTS policy as `doc/configure.md` writes it, an
+/// inline `hsts` table among the listener's keys, loaded by
+/// `Config::load_from_path` as `sozu start` loads it, reaches the wire on
+/// HTTP/1.1 and on HTTP/2. The same policy behind a bare `[hsts]` header,
+/// which TOML reads as a root table and not as part of the listener, is
+/// refused by the loader with an error naming `hsts`, instead of starting a
+/// listener without it.
+pub fn try_hsts_listener_default_from_a_configuration_file() -> State {
+    let front_port = provide_port();
+    let front: std::net::SocketAddr = format!("127.0.0.1:{front_port}")
+        .parse()
+        .expect("valid front address");
+    let back = create_local_address();
+    let dir = tempfile::tempdir().expect("create the configuration directory");
+
+    let root = write_listener_hsts_config(
+        dir.path(),
+        "root.toml",
+        front,
+        back,
+        "[hsts]\nenabled = true\nmax_age = 31536000\ninclude_subdomains = true",
+    );
+    let refused = match Config::load_from_path(&root) {
+        Err(error) => error.to_string().contains("root-level `hsts` key"),
+        Ok(_) => {
+            eprintln!("a root [hsts] table loaded instead of being refused");
+            false
+        }
+    };
+
+    let inline = write_listener_hsts_config(
+        dir.path(),
+        "inline.toml",
+        front,
+        back,
+        "hsts = { enabled = true, max_age = 31536000, include_subdomains = true }",
+    );
+    let config = Config::load_from_path(&inline).expect("the inline listener hsts must load");
+    let (server_config, listeners, state) = Worker::empty_https_config(front);
+    let mut worker =
+        Worker::start_new_worker_owned("HSTS-LISTENER-FILE", server_config, listeners, state);
+    for request in config
+        .generate_config_messages()
+        .expect("generate the configuration requests")
+    {
+        worker.send_proxy_request(request.content);
+    }
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "BACKEND_LISTENER_HSTS",
+        back,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong-listener-hsts"),
+    );
+    worker.read_to_last();
+
+    let uri = || -> hyper::Uri {
+        format!("https://localhost:{front_port}/")
+            .parse()
+            .expect("valid uri")
+    };
+    let responses = [
+        (
+            "HTTP/1.1",
+            resolve_request_with_headers(&build_https_client(), uri()),
+        ),
+        (
+            "HTTP/2",
+            resolve_request_with_headers(&build_h2_client(), uri()),
+        ),
+    ];
+
+    worker.soft_stop();
+    let _ = worker.wait_for_server_stop();
+    let _ = backend.stop_and_get_aggregator();
+
+    let mut served = true;
+    for (version, response) in responses {
+        let ok = response.as_ref().is_some_and(|(status, headers, body)| {
+            status.is_success()
+                && body.contains("pong-listener-hsts")
+                && headers
+                    .get("strict-transport-security")
+                    .is_some_and(|value| value.as_bytes() == EXPECTED_HSTS_VALUE.as_bytes())
+        });
+        if !ok {
+            eprintln!(
+                "{version}: expected 2xx + STS = {EXPECTED_HSTS_VALUE:?} from the listener \
+                 default, got {response:?}"
+            );
+            served = false;
+        }
+    }
+    if refused && served {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_hsts_listener_default_from_a_configuration_file() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "listener-default HSTS from a configuration file",
+            try_hsts_listener_default_from_a_configuration_file
         ),
         State::Success
     );

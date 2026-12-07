@@ -8472,6 +8472,50 @@ mod load_state_rollback_tests {
         );
     }
 
+    /// `sozu reload --file` refuses a file whose listener HSTS was written as
+    /// a bare `[hsts]` header, a root TOML table that took the listener's
+    /// `client_auth` with it: the client is told why, naming `hsts`, and the
+    /// state gains no listener that would run without client authentication.
+    #[test]
+    fn a_reload_refuses_a_root_hsts_table_and_leaves_the_state_unchanged() {
+        let (mut hub, dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let path = dir.path().join("root-hsts.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "command_socket = \"{socket}\"\n\
+                 [[listeners]]\n\
+                 protocol = \"https\"\n\
+                 address  = \"127.0.0.1:8443\"\n\
+                 [hsts]\n\
+                 enabled = true\n\
+                 client_auth = \"required\"\n\
+                 client_ca_certificates = [\"{manifest}/../lib/assets/mtls/ca-cert.pem\"]\n",
+                socket = dir.path().join("test.sock").display(),
+                manifest = env!("CARGO_MANIFEST_DIR"),
+            ),
+        )
+        .expect("write the config file");
+        let path = path.to_str().expect("a UTF-8 temp path");
+
+        load_static_config(&mut hub.server, Some(&mut client), Some(path));
+
+        let responses = queued_responses(&client);
+        assert!(
+            responses
+                .iter()
+                .any(|response| response.status == ResponseStatus::Failure as i32
+                    && response.message.contains("root-level `hsts` key")
+                    && response.message.contains("client_auth")),
+            "the reload must fail naming hsts and the key it took, got {responses:?}"
+        );
+        assert!(
+            hub.server.state.https_listeners.is_empty(),
+            "a refused reload must not add the listener"
+        );
+    }
+
     #[test]
     fn an_entry_no_worker_acknowledged_is_reverted_while_an_acknowledged_one_stays() {
         let (mut hub, _dir) = create_test_hub();
