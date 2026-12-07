@@ -574,6 +574,17 @@ fn store_pseudo_header(
 
 /// Write a regular (non-pseudo) header into kawa storage and push a `Block::Header`.
 ///
+/// The value is stored without its leading and trailing SP / HTAB
+/// (`trim_ows`), the optional whitespace kawa's HTTP/1.1 parser already
+/// strips around a field value (RFC 9112 §5). RFC 9113 §8.2.1 forbids that
+/// whitespace in an HTTP/2 field value; stored raw, it made a header
+/// predicate (`HeaderRule::matches`, `lib/src/router/mod.rs`), the Basic-auth
+/// check and every other reader of the block see `1 ` where the HTTP/1.1
+/// path and a backend that trims see `1`. Inner whitespace is kept, and a
+/// value made only of whitespace is stored empty, as HTTP/1.1 stores it.
+/// Request and response blocks both come here, so an H2 backend's response
+/// values are trimmed the same way.
+///
 /// Also handles `content-length` validation: if the header is `content-length`, its
 /// value is parsed and checked for consistency with any previously seen value.
 ///
@@ -589,18 +600,30 @@ fn write_regular_header(
     key: &[u8],
     value: &[u8],
 ) -> Result<(), RejectReason> {
+    let stored = trim_ows(value);
+    // Pair assertion: the stored value is a sub-slice of what arrived, and it
+    // keeps no leading or trailing whitespace a predicate could trip on.
+    debug_assert!(
+        stored.len() <= value.len(),
+        "trimming must never grow a field value"
+    );
+    debug_assert_eq!(
+        trim_ows(stored).len(),
+        stored.len(),
+        "a stored field value must carry no leading or trailing SP / HTAB"
+    );
     let len_key = key.len() as u32;
-    let len_val = value.len() as u32;
+    let len_val = stored.len() as u32;
     let start = kawa.storage.end as u32;
     let end_before_val = kawa.storage.end;
-    if kawa.storage.write_all(value).is_err() {
+    if kawa.storage.write_all(stored).is_err() {
         return Err(RejectReason::OversizedPseudoValue);
     }
-    // All-or-nothing write_all: storage.end advanced by exactly the value length.
+    // All-or-nothing write_all: storage.end advanced by exactly the stored length.
     debug_assert_eq!(
         kawa.storage.end,
-        end_before_val + value.len(),
-        "regular header value write must advance storage.end by value.len()"
+        end_before_val + stored.len(),
+        "regular header value write must advance storage.end by the trimmed value length"
     );
     let val = Store::Slice(Slice {
         start,
@@ -610,7 +633,9 @@ fn write_regular_header(
         // RFC 9110 §8.6: Content-Length is 1*DIGIT. `usize::from_str` would
         // accept leading whitespace, a leading `+`, or trailing garbage — all
         // of which create a parser-divergence vector against backends. Require
-        // every byte to be an ASCII digit before parsing.
+        // every byte to be an ASCII digit before parsing. The value is judged
+        // as it arrived, not trimmed: a padded Content-Length stays refused,
+        // stricter than HTTP/1.1 and never forwarded.
         if value.is_empty() || !value.iter().all(|b| b.is_ascii_digit()) {
             return Err(RejectReason::DuplicateCl);
         }
@@ -1646,9 +1671,17 @@ pub fn handle_trailer(
             events.push(MetricEvent::TrailerForbiddenFieldElided);
             return;
         }
+        // Stored without its leading and trailing SP / HTAB, as
+        // `write_regular_header` stores a header value and kawa's HTTP/1.1
+        // parser stores a chunked trailer value (RFC 9113 §8.2.1).
+        let value = trim_ows(&v);
+        debug_assert!(
+            value.len() <= v.len() && trim_ows(value).len() == value.len(),
+            "a stored trailer value is the received one without surrounding SP / HTAB"
+        );
         let start = kawa.storage.end as u32;
         let end_before = kawa.storage.end;
-        if kawa.storage.write_all(&k).is_err() || kawa.storage.write_all(&v).is_err() {
+        if kawa.storage.write_all(&k).is_err() || kawa.storage.write_all(value).is_err() {
             metric_reject(RejectReason::OversizedPseudoValue, events);
             invalid_trailers = true;
             return;
@@ -1658,11 +1691,11 @@ pub fn handle_trailer(
         // value at `start + len_key`).
         debug_assert_eq!(
             kawa.storage.end,
-            end_before + k.len() + v.len(),
-            "trailer write must advance storage.end by key.len() + value.len()"
+            end_before + k.len() + value.len(),
+            "trailer write must advance storage.end by key.len() + the trimmed value length"
         );
         let len_key = k.len() as u32;
-        let len_val = v.len() as u32;
+        let len_val = value.len() as u32;
         debug_assert!(
             (start + len_key + len_val) as usize <= kawa.storage.end,
             "trailer key+val slices must stay within the written storage region"
@@ -2845,6 +2878,262 @@ mod tests {
             kawa::BodySize::Length(42),
             "body_size must be Length(42) after parsing '42'",
         );
+    }
+
+    // ── field values: leading / trailing SP / HTAB (RFC 9113 §8.2.1) ─────
+
+    /// The `(name, value)` of every header a decoded block stored, and the
+    /// HTTP/1.1 head kawa serializes from it — what a predicate, the
+    /// Basic-auth check and an H1 peer read.
+    type StoredBlock = (Vec<(Vec<u8>, Vec<u8>)>, String);
+
+    /// Decode `headers` as a `kind` field block (END_STREAM set) through
+    /// `handle_header`, then serialize it for an HTTP/1.1 peer.
+    fn stored_block(
+        pool: &mut crate::pool::Pool,
+        kind: Kind,
+        headers: &[(&[u8], &[u8])],
+    ) -> StoredBlock {
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut encoded = Vec::new();
+        for &(name, value) in headers {
+            encoder.encode_header_into((name, value), &mut encoded);
+        }
+        let mut kawa = make_generic_kawa(pool, kind);
+        struct NoOpCallbacks;
+        impl kawa::h1::ParserCallbacks<crate::pool::Checkout> for NoOpCallbacks {
+            fn on_headers(&mut self, _kawa: &mut GenericHttpStream) {}
+        }
+        let (_events, result) = handle_header(
+            &mut crate::protocol::mux::hpack::Decoder::new(),
+            &mut Prioriser::default(),
+            1,
+            &mut kawa,
+            &encoded,
+            true,
+            &mut NoOpCallbacks,
+            crate::protocol::mux::h2::MAX_HEADER_LIST_SIZE as u32,
+            u32::MAX,
+            false,
+        );
+        assert!(result.is_ok(), "handle_header failed: {:?}", result.err());
+        let buffer = kawa.storage.buffer();
+        let stored = kawa
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Header(pair) if !pair.is_elided() => Some((
+                    pair.key.data(buffer).to_vec(),
+                    pair.val.data(buffer).to_vec(),
+                )),
+                _ => None,
+            })
+            .collect();
+        kawa.prepare(&mut kawa::h1::BlockConverter);
+        let buffer = kawa.storage.buffer();
+        let head: Vec<u8> = kawa
+            .out
+            .iter()
+            .flat_map(|block| match block {
+                kawa::OutBlock::Store(store) => store.data(buffer).to_vec(),
+                kawa::OutBlock::Delimiter => Vec::new(),
+            })
+            .collect();
+        (
+            stored,
+            String::from_utf8(head).expect("the serialized head must be UTF-8"),
+        )
+    }
+
+    /// The first stored value of `name`, as `FrontRequestHeaders::header`
+    /// (`lib/src/protocol/mux/router.rs`) hands it to a header predicate.
+    fn stored_value(stored: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<Vec<u8>> {
+        stored
+            .iter()
+            .find(|(key, _)| key.as_slice() == name)
+            .map(|(_, value)| value.to_owned())
+    }
+
+    fn request_with(
+        name: &'static [u8],
+        value: &'static [u8],
+    ) -> [(&'static [u8], &'static [u8]); 5] {
+        [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"example.com"),
+            (name, value),
+        ]
+    }
+
+    /// RFC 9113 §8.2.1: an HTTP/2 field value that starts or ends with SP or
+    /// HTAB is malformed. Stored raw, `x-debug: 1 ` missed a frontend whose
+    /// predicate is `exact X-Debug=1` and reached a backend that trims it to
+    /// `1`, while kawa's HTTP/1.1 parser stores `1` for the same line. Every
+    /// padding is stored, and forwarded to an H1 peer, as `1`; whitespace
+    /// inside a value is kept.
+    ///
+    /// TO SEE THIS RED: store `value` instead of `trim_ows(value)` in
+    /// `write_regular_header`.
+    #[test]
+    fn a_padded_header_value_is_stored_and_forwarded_trimmed() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let cases: [(&'static [u8], &[u8]); 9] = [
+            (b" 1", b"1"),
+            (b"1 ", b"1"),
+            (b"\t1", b"1"),
+            (b"1\t", b"1"),
+            (b" 1 ", b"1"),
+            (b" \t1\t ", b"1"),
+            (b"1", b"1"),
+            (b"a b", b"a b"),
+            (b" a\tb ", b"a\tb"),
+        ];
+        for (sent, expected) in cases {
+            let (stored, head) =
+                stored_block(&mut pool, Kind::Request, &request_with(b"x-debug", sent));
+            assert_eq!(
+                stored_value(&stored, b"x-debug").as_deref(),
+                Some(expected),
+                "x-debug sent as {sent:?}"
+            );
+            let line = format!("\r\nx-debug: {}\r\n", String::from_utf8_lossy(expected));
+            assert!(
+                head.contains(&line),
+                "x-debug sent as {sent:?} must reach an H1 peer as {line:?}, got {head:?}"
+            );
+        }
+    }
+
+    /// A value made only of SP / HTAB is stored empty, as kawa's HTTP/1.1
+    /// parser stores `X-Empty: \t` — the header stays (it is not elided, so
+    /// a `present` predicate still holds) and an H1 peer receives
+    /// `x-empty: `, exactly as for an HPACK field sent with an empty value.
+    ///
+    /// TO SEE THIS RED: store `value` instead of `trim_ows(value)` in
+    /// `write_regular_header`.
+    #[test]
+    fn a_whitespace_only_header_value_is_stored_empty() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for sent in [&b""[..], b" ", b"\t", b" \t "] {
+            let (stored, head) =
+                stored_block(&mut pool, Kind::Request, &request_with(b"x-empty", sent));
+            assert_eq!(
+                stored_value(&stored, b"x-empty").as_deref(),
+                Some(&b""[..]),
+                "x-empty sent as {sent:?}"
+            );
+            assert!(
+                head.contains("\r\nx-empty: \r\n"),
+                "x-empty sent as {sent:?} must reach an H1 peer empty, got {head:?}"
+            );
+        }
+    }
+
+    /// The Basic-auth check (`decode_basic_credentials`,
+    /// `lib/src/protocol/mux/auth.rs`) reads the stored value and assumes the
+    /// parser removed the whitespace around it. A trailing SP or a leading
+    /// HTAB used to refuse, over HTTP/2 only, a credential HTTP/1.1 accepts.
+    ///
+    /// TO SEE THIS RED: store `value` instead of `trim_ows(value)` in
+    /// `write_regular_header`.
+    #[test]
+    fn a_padded_authorization_value_authenticates_as_on_http1() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for sent in [
+            &b"Basic YWRtaW46c2VjcmV0"[..],
+            b"Basic YWRtaW46c2VjcmV0 ",
+            b"\tBasic YWRtaW46c2VjcmV0",
+            b" Basic YWRtaW46c2VjcmV0\t",
+        ] {
+            let (stored, _) = stored_block(
+                &mut pool,
+                Kind::Request,
+                &request_with(b"authorization", sent),
+            );
+            let value = stored_value(&stored, b"authorization").expect("authorization is stored");
+            let credentials = crate::protocol::mux::auth::decode_basic_credentials(&value);
+            assert_eq!(
+                credentials.map(|(username, _)| username).as_deref(),
+                Some("admin"),
+                "authorization sent as {sent:?}"
+            );
+        }
+    }
+
+    /// An H2 backend's response values come through `write_regular_header`
+    /// too, and are trimmed the same way rather than refused: a sloppy
+    /// backend keeps working, and the client reads what an H1 backend's
+    /// identical response would give it.
+    ///
+    /// TO SEE THIS RED: store `value` instead of `trim_ows(value)` in
+    /// `write_regular_header`.
+    #[test]
+    fn a_padded_response_header_value_is_stored_trimmed() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let (stored, head) = stored_block(
+            &mut pool,
+            Kind::Response,
+            &[(b":status", b"200"), (b"x-backend", b" \tv 1\t ")],
+        );
+        assert_eq!(
+            stored_value(&stored, b"x-backend").as_deref(),
+            Some(&b"v 1"[..])
+        );
+        assert!(head.contains("\r\nx-backend: v 1\r\n"), "got {head:?}");
+    }
+
+    /// A trailer value is stored without its surrounding SP / HTAB as well,
+    /// in both directions, as kawa's HTTP/1.1 parser stores a chunked
+    /// trailer value.
+    ///
+    /// TO SEE THIS RED: store `v` instead of `trim_ows(&v)` in the decode
+    /// closure of `handle_trailer`.
+    #[test]
+    fn a_padded_trailer_value_is_stored_trimmed() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for kind in [Kind::Request, Kind::Response] {
+            let mut kawa = kawa_past_headers(&mut pool, kind);
+            let (result, _events, kept) = run_trailer(
+                &mut kawa,
+                &[(b"x-checksum", b" abc\t"), (b"x-inner", b"a b")],
+            );
+            assert_eq!(result, Ok(()), "{kind:?}");
+            assert_eq!(kept, vec![b"x-checksum".to_vec(), b"x-inner".to_vec()]);
+            let buffer = kawa.storage.buffer();
+            let values: Vec<&[u8]> = kawa
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Header(pair) => Some(pair.val.data(buffer)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(values, vec![&b"abc"[..], &b"a b"[..]], "{kind:?}");
+        }
+    }
+
+    /// Non-regression: the fields whose padded value was refused before the
+    /// values were trimmed stay refused, stricter than HTTP/1.1 and never
+    /// forwarded — `content-length` and `te` are judged as they arrived, and
+    /// a padded `host` still disagrees with `:authority`.
+    #[test]
+    fn padded_values_refused_before_trimming_stay_refused() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (name, value) in [
+            (&b"content-length"[..], &b" 0"[..]),
+            (b"content-length", b"0\t"),
+            (b"te", b" trailers"),
+            (b"host", b"example.com "),
+        ] {
+            assert_eq!(
+                try_decode_request_headers(&mut pool, &request_with(name, value), true),
+                Err((H2Error::ProtocolError, false)),
+                "{} sent as {value:?}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     /// RFC 9113 §8.6: HTTP/2 has no 101 (Switching Protocols), so a backend
