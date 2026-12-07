@@ -378,6 +378,13 @@ pub mod http {
     /// Defense in depth: kawa >= 0.7.2 refuses such a value first, counted in
     /// `FRONTEND_PARSE_ERRORS`, so this stays at zero unless kawa regresses.
     pub const FRONTEND_CONTENT_LENGTH_INVALID: &str = "http.frontend.content_length_invalid";
+    /// H1 requests rejected (400) because their request-target carries a `#`,
+    /// which RFC 9112 §3.2 leaves out of every form of request-target: routed
+    /// raw, `/panel#` missed an exact path rule for `/panel` and reached a
+    /// broader frontend. Also counted in `FRONTEND_PARSE_ERRORS`, except for a
+    /// request read pipelined behind the previous one on a keep-alive
+    /// connection. The H2 counterpart is `h2.headers.rejected.invalid_path`.
+    pub const FRONTEND_REQUEST_TARGET_FRAGMENT: &str = "http.frontend.request_target_fragment";
     /// Backend responses rejected (502) because their Content-Length value was
     /// not `1*DIGIT` (RFC 9110 §8.6, RFC 9112 §6.3). Defense in depth:
     /// kawa >= 0.7.2 refuses such a response first, counted in

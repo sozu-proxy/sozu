@@ -22,7 +22,7 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, Cluster, ListenerType, PathRule,
-        Request, RequestHttpFrontend, request::RequestType,
+        RedirectPolicy, Request, RequestHttpFrontend, RulePosition, request::RequestType,
     },
 };
 
@@ -4037,6 +4037,265 @@ fn test_h1_unframed_request_then_auth_gated_cluster_tls() {
             2,
             "H1 security: an unframed request cannot carry a pipelined one past Basic auth (TLS)",
             || try_h1_unframed_request_has_no_body(UnframedFront::Tls, UnframedTarget::AuthGated),
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test: a request-target carrying `#` is refused before routing
+//
+// RFC 9112 §3.2: a request-target has no fragment, so it never holds a `#`.
+// kawa admits one in the request line, and Sōzu used to route on the target
+// raw and forward it as received. The router cuts the query at `?` only, so
+// `GET /panel#` missed a `REGEX_PATH /panel` frontend requiring Basic auth,
+// `GET /internal#x` an `EQUALS /internal` frontend answering 401, and both
+// reached the open `/` frontend of the same host: a backend that drops the
+// fragment, such as a Node.js handler that reads `req.url` with the WHATWG
+// `URL` parser, then served `/panel` or `/internal`.
+// `HttpContext::on_request_headers` now answers 400 to an HTTP/1.1 request
+// whose target carries `#`, in every form, before routing, on the first
+// request of a connection as on a later keep-alive one. HTTP/2 already refuses `#` in `:path`
+// (`RejectReason::InvalidPath`), so this test covers HTTP/1.1 only.
+// =========================================================================
+
+/// Start a worker whose one cluster has three frontends on `localhost`, all
+/// in the routing tree: `/` (PREFIX, open), `/panel` (REGEX_PATH, Basic auth
+/// required) and `/internal` (EQUALS, `redirect = unauthorized`).
+fn spawn_fragment_worker(front_address: SocketAddr, back_address: SocketAddr) -> Worker {
+    let (config, mut listeners, state) = Worker::empty_config();
+    attach_reserved_http_listener(&mut listeners, front_address);
+    let mut worker = Worker::start_new_worker_owned("FRAGMENT", config, listeners, state);
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        ListenerBuilder::new_http(front_address.into())
+            .to_http(None)
+            .expect("default HTTP listener must build"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: true,
+    }));
+    worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
+        authorized_hashes: vec![format!("admin:{AUTH_BYPASS_SECRET_SHA256_HEX}")],
+        www_authenticate: Some("Basic realm=\"sozu\"".to_owned()),
+        ..Worker::default_cluster("fragment_cluster")
+    }));
+    for frontend in [
+        RequestHttpFrontend {
+            path: PathRule::prefix("/".to_owned()),
+            ..Worker::default_http_frontend("fragment_cluster", front_address)
+        },
+        RequestHttpFrontend {
+            path: PathRule::regex_path("/panel"),
+            required_auth: Some(true),
+            ..Worker::default_http_frontend("fragment_cluster", front_address)
+        },
+        RequestHttpFrontend {
+            path: PathRule::equals("/internal"),
+            redirect: Some(RedirectPolicy::Unauthorized as i32),
+            ..Worker::default_http_frontend("fragment_cluster", front_address)
+        },
+    ] {
+        worker.send_proxy_request_type(RequestType::AddHttpFrontend(RequestHttpFrontend {
+            position: RulePosition::Tree.into(),
+            ..frontend
+        }));
+    }
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "fragment_cluster",
+        "fragment_back_0",
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+    worker
+}
+
+fn try_h1_request_target_fragment_refused() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = spawn_fragment_worker(front_address, back_address);
+    // `Connection: close` on both sides: every forwarded request opens a
+    // backend connection of its own, so each case reads only its own bytes.
+    let mut backend = SyncBackend::new(
+        "fragment_back_0",
+        back_address,
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+    );
+    backend.connect();
+
+    let token = base64::engine::general_purpose::STANDARD.encode(b"admin:s3cr3t");
+    let get = |target: &str| {
+        format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    };
+    // (label, request, expected status line prefix, what the backend must
+    // receive: `None` when nothing may reach it).
+    let cases: Vec<(&str, String, &str, Option<Vec<&str>>)> = vec![
+        ("fragment, REGEX_PATH", get("/panel#"), "HTTP/1.1 400", None),
+        ("fragment, REGEX_PATH", get("/panel#x"), "HTTP/1.1 400", None),
+        ("fragment, EQUALS deny", get("/internal#x"), "HTTP/1.1 400", None),
+        (
+            "absolute-form fragment",
+            get("http://localhost/panel#"),
+            "HTTP/1.1 400",
+            None,
+        ),
+        (
+            "absolute-form fragment after the authority",
+            get("http://localhost#/panel"),
+            "HTTP/1.1 400",
+            None,
+        ),
+        ("no credentials", get("/panel"), "HTTP/1.1 401", None),
+        ("query", get("/panel?x=1"), "HTTP/1.1 401", None),
+        ("deny frontend", get("/internal"), "HTTP/1.1 401", None),
+        (
+            "credentials",
+            format!(
+                "GET /panel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nConnection: close\r\n\r\n"
+            ),
+            "HTTP/1.1 200",
+            Some(vec!["GET /panel HTTP/1.1\r\n"]),
+        ),
+        (
+            "public",
+            get("/open"),
+            "HTTP/1.1 200",
+            Some(vec!["GET /open HTTP/1.1\r\n"]),
+        ),
+        (
+            "percent-encoded #",
+            get("/open%23x"),
+            "HTTP/1.1 200",
+            Some(vec!["GET /open%23x HTTP/1.1\r\n"]),
+        ),
+        (
+            "# in a header value",
+            "GET /open HTTP/1.1\r\nHost: localhost\r\nX-Note: a#b\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+            "HTTP/1.1 200",
+            Some(vec!["GET /open HTTP/1.1\r\n", "X-Note: a#b\r\n"]),
+        ),
+        (
+            "# in the body",
+            "POST /open HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\na#b"
+                .to_owned(),
+            "HTTP/1.1 200",
+            Some(vec!["POST /open HTTP/1.1\r\n", "\r\n\r\na#b"]),
+        ),
+    ];
+
+    let mut passed = true;
+    for (label, request, status, expected) in cases {
+        let request_line = request.split("\r\n").next().unwrap_or_default().to_owned();
+        let mut stream = raw_connect(front_address);
+        stream
+            .write_all(request.as_bytes())
+            .expect("write the request");
+
+        let mut forwarded = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            if backend.accept(0) {
+                forwarded = Some(backend_drain(&mut backend, 0, Duration::from_millis(300)));
+                backend.send(0);
+                break;
+            }
+        }
+        let response = raw_read(&mut stream);
+        drop(stream);
+
+        let answered = matches!(&response, Some(r) if r.starts_with(status));
+        let backend_ok = match (&expected, &forwarded) {
+            (None, None) => true,
+            (Some(wants), Some(bytes)) => wants.iter().all(|want| bytes.contains(want)),
+            _ => false,
+        };
+        println!(
+            "FRAGMENT: {request_line:?} ({label}): client received {:?}, backend received {forwarded:?}",
+            response
+                .as_deref()
+                .and_then(|r| r.split("\r\n").next())
+                .unwrap_or("nothing"),
+        );
+        if !answered || !backend_ok {
+            println!(
+                "FRAGMENT: FAIL — {request_line:?} ({label}): expected {status:?} and backend {expected:?}"
+            );
+            passed = false;
+        }
+    }
+
+    // A second request on a keep-alive connection: the first is served, the
+    // second carries `#` and is answered 400 with nothing forwarded. The
+    // backend keeps its connection open, so a forwarded second request could
+    // arrive on that connection or on a new one: both are watched.
+    backend.set_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+    let mut stream = raw_connect(front_address);
+    stream
+        .write_all(b"GET /open HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write the first keep-alive request");
+    let mut first_forwarded = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        if backend.accept(0) {
+            first_forwarded = Some(backend_drain(&mut backend, 0, Duration::from_millis(300)));
+            backend.send(0);
+            break;
+        }
+    }
+    let first = raw_read(&mut stream);
+    stream
+        .write_all(b"GET /panel# HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write the second keep-alive request");
+    let mut second_forwarded = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        if let Some(chunk) = backend.receive(0) {
+            second_forwarded.push_str(&chunk);
+        }
+        if backend.accept(1) {
+            second_forwarded.push_str(&backend_drain(&mut backend, 1, Duration::from_millis(300)));
+        }
+    }
+    let second = raw_read(&mut stream);
+    drop(stream);
+    let status_line = |r: &Option<String>| {
+        r.as_deref()
+            .and_then(|r| r.split("\r\n").next())
+            .unwrap_or("nothing")
+            .to_owned()
+    };
+    println!(
+        "FRAGMENT: keep-alive: first {:?} forwarded {first_forwarded:?}; second {:?} forwarded {second_forwarded:?}",
+        status_line(&first),
+        status_line(&second),
+    );
+    let first_ok = matches!(&first, Some(r) if r.starts_with("HTTP/1.1 200"))
+        && matches!(&first_forwarded, Some(bytes) if bytes.contains("GET /open HTTP/1.1\r\n"));
+    let second_ok =
+        matches!(&second, Some(r) if r.starts_with("HTTP/1.1 400")) && second_forwarded.is_empty();
+    if !first_ok || !second_ok {
+        println!(
+            "FRAGMENT: FAIL — keep-alive: expected 200 then 400 with only `GET /open` forwarded"
+        );
+        passed = false;
+    }
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    if passed { State::Success } else { State::Fail }
+}
+
+#[test]
+fn test_h1_request_target_fragment_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H1 security: a request-target carrying `#` is answered 400 and never routed",
+            try_h1_request_target_fragment_refused,
         ),
         State::Success,
     );

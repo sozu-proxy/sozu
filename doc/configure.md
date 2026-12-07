@@ -2892,6 +2892,15 @@ and not `/static/app.json`. That last point is not new — `\.js$` did not match
 `/static/app.js?v=2` before this release either. It also changes which rule
 wins in the whole-path case below.
 
+A request path never carries a fragment: RFC 9112 §3.2 leaves it out of every
+form of request-target, and Sōzu refuses a target holding a `#` before any rule
+is matched. An HTTP/1.1 request such as `GET /panel#`, `GET /panel?x=1#y` or
+`GET http://example.com/panel#` is answered `400 Bad Request` and counted in
+`http.frontend.request_target_fragment`; an HTTP/2 stream whose `:path` holds a
+`#` is reset and counted in `h2.headers.rejected.invalid_path`. No rule has to
+account for a `#` therefore, and none can be sidestepped by appending one. A
+percent-encoded `%23` is not a fragment: it is matched and forwarded as sent.
+
 #### Matching the path alone: `REGEX_PATH`
 
 `path_type = "REGEX_PATH"` is a `REGEX` matched against the path **without** its
@@ -2902,7 +2911,8 @@ is anchored at both ends the same way, compiled and validated the same way, and
 takes the same place in the precedence above, so a `REGEX_PATH` and a `REGEX`
 rule rank exactly as two `REGEX` rules would. `REGEX` itself is unchanged and
 keeps matching the path together with its query — use it when the rule has to
-read the query.
+read the query. A request-target holding a `#` reaches neither, being refused
+before any rule is matched (see above).
 
 | pattern     | request path    | `REGEX` | `REGEX_PATH` |
 |-------------|-----------------|---------|--------------|
@@ -4906,6 +4916,7 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.frontend_parse_errors`                 | counter | proxy | Frontend request parsing failures (malformed HTTP/1.1 or HPACK decode errors in HTTP/2)                                                                                                        |
 | `http.frontend.transfer_encoding_smuggling`  | counter | proxy | H1 request rejected (400) for ambiguous `Transfer-Encoding` framing: more than one non-elided `Transfer-Encoding` header, or one whose final coding is not `chunked` (e.g. `chunked, gzip`), or one present without kawa adopting chunked framing (RFC 9110 §7.6 / RFC 9112 §6.1; #726). Whitespace around a coding is not ambiguity — kawa >= 0.7.1 excludes it from the field value (RFC 9112 §5), so `chunked\t` frames as chunked and is forwarded canonically rather than counted here |
 | `http.frontend.content_length_invalid`      | counter | proxy | H1 request rejected (400) by Sōzu's own check because its forwarded `Content-Length` value is not `1*DIGIT` — e.g. `+5`, which kawa 0.7.1 framed as 5 and forwarded verbatim (RFC 9110 §8.6 / RFC 9112 §6.3; #1652). Since kawa 0.7.2 the parser refuses such a value first, so the request is still answered 400 but this counter stays at zero unless kawa regresses (defense in depth). A leading-zero value such as `005` is `1*DIGIT` and is not counted. Also counted in `http.frontend_parse_errors` |
+| `http.frontend.request_target_fragment`     | counter | proxy | H1 request rejected (400) before routing because its request-target carries a `#`, in any form: `/panel#`, `/a?b#c`, `http://host/panel#`, `http://host#/x`. RFC 9112 §3.2 leaves the fragment out of a request-target; routed raw, `/panel#` missed an `EQUALS`, an anchored `REGEX` or a `REGEX_PATH` rule for `/panel` and reached a broader frontend of the same host without its `required_auth` or deny. A percent-encoded `%23` is not a fragment and is not counted. The HTTP/2 counterpart is `h2.headers.rejected.invalid_path`. Also counted in `http.frontend_parse_errors`, except for a request read pipelined behind the previous one on a keep-alive connection, which is answered 400 without that increment |
 | `http.backend_parse_errors`                  | counter | proxy | Backend response parsing failures                                                                                                                                                              |
 | `http.trailer.field_limit_exceeded`       | counter | proxy | H1 chunked requests refused because their trailer section carried more fields than the listener's `h2_max_header_fields`, elided fields included (#1701). One increment per request; the request is answered 400, or its response cut if the backend already started it |
 | `http.trailer.forbidden_field_elided`     | counter | proxy | Trailer fields elided from an H1 chunked request because RFC 9110 §6.5.1 keeps their name out of trailers: framing, routing, request modifiers, authentication, content processing or connection-specific fields, the list `TRAILER_FORBIDDEN_FIELDS` (#1701). One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.forbidden_field_elided` |
