@@ -362,7 +362,13 @@ impl Worker {
         worker
     }
 
-    pub fn send_proxy_request(&mut self, request: Request) {
+    pub fn send_proxy_request(&mut self, mut request: Request) {
+        // As the main process does in `worker_request`
+        // (`bin/src/command/requests.rs`): a frontend removal reaches the
+        // worker with the position of the frontend the state holds.
+        if let Some(request_type) = request.request_type.as_mut() {
+            self.state.align_frontend_removal(request_type);
+        }
         let _ = self.state.dispatch(&request);
         self.command_channel
             .write_message(&WorkerRequest {

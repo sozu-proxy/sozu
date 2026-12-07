@@ -3240,6 +3240,15 @@ The `sozu frontend http add` and `sozu frontend https add` commands always
 create a `TREE` rule and take no position argument, so a catch-all frontend can
 only be declared in the configuration file.
 
+`sozu frontend http remove` and `sozu frontend https remove` take no position
+argument either, and need none: they name a frontend by its address, hostname,
+path, method, header predicates and cluster, and the main process sends the
+workers the position of the frontend it holds under that name
+(`ConfigState::align_frontend_removal`). A `PRE` or `POST` frontend is removed
+from every running worker as a `TREE` one is. A removal sent over the command
+socket with a `position` of its own, or read by `sozu state load` from a
+file, has it replaced the same way.
+
 ### Rule order within `PRE` and `POST`
 
 The three positions are consulted in a fixed order: every `PRE` rule, then the

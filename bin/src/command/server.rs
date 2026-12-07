@@ -13274,4 +13274,166 @@ mod tests {
             "the cancelled replay holds no claim"
         );
     }
+
+    /// A frontend removal reaches the workers with the position of the
+    /// frontend the main process state held, not the one it was sent with:
+    /// the state names a frontend by a route key without its position, and a
+    /// worker removes the rule by it. `sozu frontend http|https remove` sends
+    /// `TREE`, the proto default, so a removal forwarded unchanged left a
+    /// `PRE` or `POST` rule serving on every worker, which acknowledged a
+    /// `TREE` lookup that found nothing, while `frontend list` dropped it.
+    ///
+    /// TO SEE THIS RED: drop the `ConfigState::align_frontend_removal`
+    /// (`command/src/state.rs`) call from `worker_request`
+    /// (`bin/src/command/requests.rs`): the workers are sent `TREE` for the
+    /// `PRE` and `POST` frontends and `PRE` for the `TREE` one.
+    #[test]
+    fn a_frontend_removal_reaches_the_workers_with_the_stored_position() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, _client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let frontend = |hostname: &str, position: RulePosition| RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_1")),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: hostname.to_owned(),
+            path: PathRule::prefix(String::from("/")),
+            position: position.into(),
+            ..Default::default()
+        };
+        // (hostname, position stored, position sent): what the CLI sends for
+        // a PRE and a POST frontend, a client naming the wrong position for a
+        // TREE one, and the TREE frontend the CLI always removed.
+        let cases = [
+            ("pre.example", RulePosition::Pre, RulePosition::Tree),
+            ("post.example", RulePosition::Post, RulePosition::Tree),
+            ("tree.example", RulePosition::Tree, RulePosition::Pre),
+            ("control.example", RulePosition::Tree, RulePosition::Tree),
+        ];
+        for (hostname, stored, _) in cases {
+            for add in [
+                RequestType::add_http_frontend(frontend(hostname, stored)),
+                RequestType::add_https_frontend(frontend(hostname, stored)),
+            ] {
+                hub.server
+                    .state
+                    .dispatch(&add.into())
+                    .expect("the frontend is added");
+            }
+        }
+
+        for (hostname, stored, sent) in cases {
+            for (removal, forwarded) in [
+                (
+                    RequestType::remove_http_frontend(frontend(hostname, sent)),
+                    RequestType::remove_http_frontend(frontend(hostname, stored)),
+                ),
+                (
+                    RequestType::remove_https_frontend(frontend(hostname, sent)),
+                    RequestType::remove_https_frontend(frontend(hostname, stored)),
+                ),
+            ] {
+                crate::command::requests::worker_request(
+                    &mut hub.server,
+                    hub.clients
+                        .get_mut(&client_token)
+                        .expect("the client is live"),
+                    removal.to_owned(),
+                );
+                let orders = drain_worker_requests(&mut hub.server, &mut worker_side);
+                let sent_to_worker: Vec<_> = orders
+                    .iter()
+                    .map(|order| order.content.request_type.to_owned())
+                    .collect();
+                assert_eq!(
+                    sent_to_worker,
+                    vec![Some(forwarded)],
+                    "{removal:?} of a {stored:?} frontend must reach the worker as {stored:?}"
+                );
+            }
+        }
+        assert!(
+            hub.server.state.http_fronts.is_empty() && hub.server.state.https_fronts.is_empty(),
+            "every removal was accepted by the main process state"
+        );
+    }
+
+    /// `sozu state load` of a file holding a frontend removal forwards it as a
+    /// live removal is forwarded: with the position of the frontend the state
+    /// held. A state Sōzu saved holds no removal, but a written one can, and
+    /// a removal left at the proto default `TREE` dropped a `PRE` or `POST`
+    /// frontend from the state while every worker kept serving it.
+    ///
+    /// TO SEE THIS RED: drop the `ConfigState::align_frontend_removal`
+    /// (`command/src/state.rs`) call from `apply_saved_entry`
+    /// (`bin/src/command/requests.rs`): the workers are sent `TREE` for both
+    /// frontends.
+    #[test]
+    fn a_frontend_removal_loaded_from_a_state_file_reaches_the_workers_with_the_stored_position() {
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (mut worker_side, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+        let frontend = |hostname: &str, position: RulePosition| RequestHttpFrontend {
+            cluster_id: Some(String::from("cluster_1")),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: hostname.to_owned(),
+            path: PathRule::prefix(String::from("/")),
+            position: position.into(),
+            ..Default::default()
+        };
+        for add in [
+            RequestType::add_http_frontend(frontend("pre.example", RulePosition::Pre)),
+            RequestType::add_https_frontend(frontend("post.example", RulePosition::Post)),
+        ] {
+            hub.server
+                .state
+                .dispatch(&add.into())
+                .expect("the frontend is added");
+        }
+
+        let dir = tempfile::tempdir().expect("could not create temp dir");
+        let state_path = dir.path().join("removals.state");
+        let mut records = Vec::new();
+        for (index, removal) in [
+            RequestType::remove_http_frontend(frontend("pre.example", RulePosition::Tree)),
+            RequestType::remove_https_frontend(frontend("post.example", RulePosition::Tree)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message = WorkerRequest::new(format!("SAVE-{index}"), removal.into());
+            records.extend(serde_json::to_vec(&message).expect("a serializable request"));
+            records.extend_from_slice(b"\n\0");
+        }
+        std::fs::write(&state_path, records).expect("writing the state file");
+
+        crate::command::requests::load_state(
+            &mut hub.server,
+            None,
+            state_path.to_str().expect("a UTF-8 temp path"),
+        );
+
+        let sent_to_worker: Vec<_> = drain_worker_requests(&mut hub.server, &mut worker_side)
+            .into_iter()
+            .map(|order| order.content.request_type)
+            .collect();
+        assert_eq!(
+            sent_to_worker,
+            vec![
+                Some(RequestType::remove_http_frontend(frontend(
+                    "pre.example",
+                    RulePosition::Pre
+                ))),
+                Some(RequestType::remove_https_frontend(frontend(
+                    "post.example",
+                    RulePosition::Post
+                ))),
+            ],
+            "each removal must reach the worker with the position the state held"
+        );
+        assert!(
+            hub.server.state.http_fronts.is_empty() && hub.server.state.https_fronts.is_empty(),
+            "both removals were applied to the main process state"
+        );
+    }
 }
