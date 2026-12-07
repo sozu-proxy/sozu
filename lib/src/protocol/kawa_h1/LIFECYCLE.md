@@ -112,6 +112,69 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   which is request-scoped, is extended into an exact-size copy of its own.
   It also ends a request that declares no body after its headers should
   kawa not have done so already — defense in depth since kawa 0.7.2 (§2.2).
+  Right after the framing checks, and before the sticky cookie, the
+  forwarding walk, the router (header predicates, Basic auth, affinity) or
+  the backend read the head, `strip_connection_nominated_fields`
+  (`editor.rs`) acts as the intermediary RFC 9110 §7.6.1 describes: every
+  field a `Connection` option nominates is elided, wherever it lies, and
+  `Connection` keeps only the options Sōzu acts on itself, `close`,
+  `keep-alive` and `upgrade` (`is_own_connection_option`, `editor.rs`). A
+  line whose options are all Sōzu's own is left as the client spelled it,
+  one that loses an option is rewritten in place, and one that loses them
+  all, an empty line included, is elided. Forwarded verbatim, a client's
+  `Connection: keep-alive, X-Forwarded-For, Forwarded, X-Real-IP` read as
+  Sōzu's own to a compliant next hop, which deleted the forwarding headers
+  Sōzu pushes after the client's fields, in this callback, and the operator's
+  request edits, appended later at routing, and rebuilt `X-Forwarded-For`
+  from Sōzu's address alone. Which forwarding headers exist depends on the
+  listener: `X-Forwarded-For`, `-Proto` and `-Port` under the
+  `forwarded_headers` modes `both` (the default) and `x_forwarded`,
+  `Forwarded` under `both` and `rfc7239`, none under `none`, and `X-Real-IP`
+  with `send_x_real_ip`. It runs before the
+  walk because the walk records a client `X-Forwarded-For`, `Forwarded`,
+  `X-Forwarded-Proto` or `X-Forwarded-Port` and then skips synthesising
+  Sōzu's own. `Host`, `Content-Length` and `Transfer-Encoding` never go on
+  a client's say-so (`survives_nomination`, `editor.rs`): only the option
+  naming them is dropped, so the framing and the authority Sōzu read are the
+  ones it forwards. A nominated `Cookie` empties the cookie jar, so no
+  cookie, the sticky one included, is read or forwarded. The fields named
+  by a kept option (`Keep-Alive`, `Upgrade`) stay nominated for the next
+  hop, and the upgrade decisions below still apply to them: they are
+  forwarded. The `Transfer-Encoding` walk of the framing checks also flags
+  a `Connection` line to rewrite, one `keeps_connection_line` (`editor.rs`)
+  refuses, testing the field name before it reads the value, and the strip
+  runs only then: a request whose every `Connection` line lists only Sōzu's
+  own options, or that has none, is left byte for byte and pays no header
+  walk and no allocation for it. The client chooses how many options and
+  fields it sends, bounded only by the buffer, so the strip copies the
+  nominated names into one arena sized beforehand, sorts and de-duplicates
+  them without case (`cmp_no_case`, `editor.rs`) and finds each header name
+  by binary search: with k nominated options the work is
+  O((name bytes + header-name bytes) × log k) byte comparisons, both byte
+  counts bounded by the head, never the product of the two counts. Whatever
+  k, it allocates the arena and its index, each only when a field is
+  nominated, and one buffer per rewritten line that keeps an option, sized
+  before it is filled. Operator request edits run after the strip
+  (`apply_request_rewrites_and_headers`, `lib/src/protocol/mux/router.rs`),
+  so the client cannot nominate them. Covered by
+  `a_field_the_client_connection_nominates_is_not_forwarded`,
+  `a_nominated_forwarding_header_gives_way_to_sozus_own`,
+  `host_and_the_framing_fields_survive_their_nomination`,
+  `a_nominated_authorization_is_gone_before_basic_auth_reads_it`,
+  `an_upgrade_option_survives_beside_a_dropped_one`,
+  `a_rewritten_connection_line_keeps_its_place`,
+  `a_nominated_cookie_takes_the_cookie_jar_with_it`,
+  `a_crowded_nomination_is_stripped_whatever_the_buffer_size`,
+  `a_long_nomination_list_allocates_what_a_short_one_does`,
+  `a_connection_of_own_options_adds_no_allocation` (unit, in `editor.rs`),
+  `an_operator_request_edit_named_by_the_client_is_still_forwarded`,
+  `a_header_predicate_reads_the_fields_the_backend_receives` (unit, in
+  `lib/src/protocol/mux/router.rs`),
+  `test_h1_client_connection_cannot_nominate_sozus_forwarding_headers`,
+  `test_https_client_connection_cannot_nominate_sozus_forwarding_headers`,
+  `test_h1_header_predicate_sees_the_fields_the_backend_receives` and
+  `test_h1_websocket_upgrade_survives_a_dropped_connection_option`
+  (`e2e/src/tests/h1_connection_nomination_tests.rs`).
   A request whose `Connection` lines list the `close` option clears
   `keep_alive_frontend`, so `ConnectionH1::writable`
   (`lib/src/protocol/mux/h1.rs`) closes the client connection after the
@@ -119,7 +182,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   token across every `Connection` line (RFC 9110 §7.6.1), as
   `on_response_headers` matches it, so `Connection: keep-alive, close` and
   `Connection: close, TE` close too and `closed` does not; the lines are
-  forwarded as sent. Covered by
+  forwarded with Sōzu's own options only (above), so `Connection: close, TE`
+  is forwarded as `Connection: close`. Covered by
   `a_close_option_in_a_request_connection_list_closes_the_client` (unit, in
   `editor.rs`) and
   `test_h1_client_connection_close_option_in_a_list_closes_client`
@@ -129,18 +193,20 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `ConnectionH1::writable` closes the client connection after the response
   whatever the flags say, and the request announces it (sozu-proxy/sozu#1690):
   `merge_connection_options_into_close` (`editor.rs`) elides every
-  `Connection` line and pushes one that lists the client's other options
-  followed by a single `close`, dropping only the `keep-alive` the close
-  contradicts, so a field the client nominated as hop-by-hop stays
-  hop-by-hop (RFC 9110 §7.6.1). A request without `Connection` gets
-  `Connection: close`. A client `close` still clears `keep_alive_frontend`.
+  `Connection` line and pushes one that lists the remaining options
+  followed by a single `close`, dropping the `keep-alive` the close
+  contradicts. Only Sōzu's own options remain by then: the others went
+  with the fields they nominate (above), so the merged line is
+  `Connection: close` once the upgrade is refused. A request without
+  `Connection` gets `Connection: close`. A client `close` still clears
+  `keep_alive_frontend`.
   The shutdown refuses a protocol upgrade: the `upgrade` option is dropped
   with every `Upgrade` field it nominates, so the backend answers in
   HTTP/1.1, which it always may (RFC 9110 §7.8), and the client retries
   the upgrade on a new connection. Keeping it would not upgrade either:
   `ConnectionH1::writable` tests `closing` before it handles a 101, so the
   client would be switched to a connection that closes at once. Covered by
-  `a_shutting_down_request_keeps_its_connection_options` and
+  `a_shutting_down_request_announces_only_the_close` and
   `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
   request-side shutdown branch is unreachable today, and the response-side
   one is not reached by any known sequence: `Mux::shutting_down_inner`
@@ -156,8 +222,37 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   for the access log as the `'static` phrase RFC 9110 §15 registers for the
   code (`standard_reason`, `editor.rs`) when the backend sent exactly that
   phrase, and copied otherwise; the forwarded status line is kawa's own and
-  never reads it. It also clears `keep_alive_backend` on a backend
-  `Connection: close`, and forwards that header unchanged, and on a
+  never reads it. The walk that reads the response's `Connection` lines for
+  `close` and `keep-alive` also flags one to rewrite, and right after it,
+  before anything edits the head, `strip_connection_nominated_fields`
+  (`editor.rs`) applies to the response as on the request side: every field
+  the backend's `Connection` nominates is elided, `Content-Length` and
+  `Transfer-Encoding` excepted, and the line keeps only `close`,
+  `keep-alive` and `upgrade`, so a proxy between Sōzu and the client cannot
+  be told to delete the `Sozu-Id` pushed here or the response edits and
+  HSTS `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) adds after
+  the callback. The walk's reading stands, since the strip keeps both
+  options, and a response that needs no strip pays no walk for it. A 101
+  keeps its `Connection: Upgrade`. A backend's trailer section is not
+  filtered (`HttpContext::filter_request_trailers` reads only requests, and
+  kawa calls no callback for trailers), so a `Connection` trailer is
+  forwarded unfiltered to an HTTP/1.x client. That it removes nothing Sōzu
+  adds is an argument from RFC 9110 §6.5.1, not a measurement: Sōzu never
+  reads it, and the RFC forbids a recipient to merge a trailer field into
+  the header section, where `Sozu-Id`, the response edits and HSTS travel,
+  unless the field's definition permits it, which that of `Connection` does
+  not; no test sends such a trailer. The HTTP/2 converter
+  drops it with every connection-specific field
+  (`is_connection_specific_header`, `lib/src/protocol/mux/pkawa.rs`, read by
+  `lib/src/protocol/mux/converter.rs`). Covered by
+  `a_field_the_backend_connection_nominates_is_not_forwarded` (unit, in
+  `editor.rs`),
+  `test_h1_backend_connection_cannot_nominate_sozus_response_headers`,
+  `test_https_backend_connection_cannot_nominate_hsts_or_sozus_headers` and
+  `test_h2_client_never_receives_a_field_the_backend_connection_nominates`
+  (`e2e/src/tests/h1_connection_nomination_tests.rs`). It also clears
+  `keep_alive_backend` on a backend `Connection: close`, which is forwarded
+  with Sōzu's own options only, and on a
   close-delimited response of any version: one with neither `Content-Length`
   nor a chunked `Transfer-Encoding` is delimited by the close (RFC 9112
   §6.3 rule 8), whether or not it also says `Connection: close`, because
@@ -166,7 +261,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   a 304 arrive as `Length(0)`, a response to HEAD is `Terminated` by the
   callback itself, and an H2 response reaches it in the initial phase, so
   none of them is mistaken for one. An HTTP/1.1 close-delimited response is
-  forwarded as the backend sent it, with no `Connection` line added: its
+  forwarded as the backend sent it, its `Connection` options aside (above),
+  with no `Connection` line added: its
   framing already tells the client the body ends with the close. That flag
   is what sends a backend EOF into
   `ConnectionH1::terminate_close_delimited` (`lib/src/protocol/mux/h1.rs`),
@@ -191,10 +287,9 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   connection option or carries `Transfer-Encoding` (faulty framing in
   HTTP/1.0, RFC 9112 §6.1), on top of the close-delimited body that clears
   it for every version (above). For any of the three it then
-  merges the response's `Connection` options into one line ending in
-  `close` (RFC 9112 §9.6): every option that nominates a hop-by-hop field
-  survives (RFC 9110 §7.6.1), and only the `keep-alive` the close
-  contradicts is dropped. That flag then does what a backend
+  merges the response's `Connection` options, Sōzu's own only since the
+  strip above, into one line ending in `close` (RFC 9112 §9.6), dropping
+  the `keep-alive` the close contradicts. That flag then does what a backend
   `Connection: close` does above: the backend EOF ends a close-delimited
   body, and the H1 client connection closes after the response, so a
   backend that answers HTTP/1.0 without `keep-alive` costs its H1 clients a
@@ -211,12 +306,12 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   its own, since `ConnectionH1::writable` closes the client connection after
   it; the backend's own `close` still clears `keep_alive_backend`, and a 1xx
   is left alone as above (sozu-proxy/sozu#1690, covered by
-  `a_shutting_down_response_keeps_its_connection_options` and
+  `a_shutting_down_response_announces_only_the_close` and
   `a_shutting_down_interim_response_is_left_alone`). Covered by
   `an_http10_keep_alive_response_is_forwarded_as_http11`,
   `an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close`,
   `a_close_option_in_a_connection_list_closes_the_backend`,
-  `a_non_persistent_http10_response_keeps_its_connection_options`,
+  `a_non_persistent_http10_response_announces_only_the_close`,
   `a_chunked_http10_response_closes_the_backend`,
   `an_http10_101_keeps_its_connection_upgrade`,
   `an_http10_100_leaves_persistence_to_the_final_response` (unit, in
@@ -817,7 +912,15 @@ before the shutdown merge of §2.4, whatever the version and whether or not
   none when nothing is left;
 - `Connection` loses its `http2-settings` option and, when h2c was offered
   and no protocol is left, its `upgrade` option. Its lines are merged into
-  one pushed line, or none when nothing is left.
+  one pushed line, or none when nothing is left. A nominated
+  `HTTP2-Settings` is already gone by then with its option
+  (`strip_connection_nominated_fields`, `editor.rs`, above); the strip
+  still removes one `Connection` does not nominate. Its own removal of the
+  `http2-settings` option therefore never fires from `on_request_headers`,
+  and is kept as defence in depth, so the h2c strip holds on its own
+  whatever runs before it
+  (`a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`,
+  unit, in `editor.rs`).
 
 Both rebuilds go through `rebuild_list_field` (`editor.rs`), the
 elide-and-push of the shutdown merge (`merge_connection_options_into_close`

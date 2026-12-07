@@ -363,6 +363,8 @@ address = "0.0.0.0:8080"
 # - "x_forwarded": only X-Forwarded-*; a client Forwarded passes through
 # - "rfc7239": only Forwarded; client X-Forwarded-For/-Proto/-Port/-Host removed
 # - "none": nothing added; client headers pass through untrusted and untouched
+# In every mode a forwarding header the client's Connection names is removed
+# first ("Fields a peer names in `Connection`" in doc/configure.md).
 # Independent of `elide_x_real_ip` and `send_x_real_ip`.
 # forwarded_headers = "both"
 
@@ -430,6 +432,8 @@ address = "0.0.0.0:8443"
 # - "x_forwarded": only X-Forwarded-*; a client Forwarded passes through
 # - "rfc7239": only Forwarded; client X-Forwarded-For/-Proto/-Port/-Host removed
 # - "none": nothing added; client headers pass through untrusted and untouched
+# In every mode a forwarding header the client's Connection names is removed
+# first ("Fields a peer names in `Connection`" in doc/configure.md).
 # Independent of `elide_x_real_ip` and `send_x_real_ip`.
 # forwarded_headers = "both"
 
