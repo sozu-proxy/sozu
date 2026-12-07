@@ -4198,6 +4198,14 @@ pub fn worker_request(
     // audit log would be an offline oracle for a weak password. Salt reuse
     // keeps the fingerprint of an unchanged replay stable.
     let request_sha256 = compute_request_sha256(&request);
+    // A frontend removal names its frontend by a route key that holds no
+    // position, while the workers remove the rule by its position: send them
+    // the position of the frontend the state holds, read before the dispatch
+    // below evicts it. After the fingerprint, which names the order as the
+    // client sent it, so a repeated removal keeps the same fingerprint.
+    if let Some(request_type) = request.request_type.as_mut() {
+        server.state.align_frontend_removal(request_type);
+    }
     // Snapshot before dispatch: frontend removal requests are selectors and
     // do not carry all fields needed to restore the stored frontend if every
     // worker refuses the runtime mutation.
@@ -5563,11 +5571,18 @@ fn align_protected_journal(server: &mut Server, request: &Request) {
 /// never scattered.
 fn apply_saved_entry(
     server: &mut Server,
-    request: Request,
+    mut request: Request,
     task_id: usize,
     scatter_request_counter: &mut usize,
     skipped_invalid: &mut usize,
 ) {
+    // A frontend removal in the file reaches the workers with the position of
+    // the frontend the state holds, as a live one does in `worker_request`. A
+    // state Sōzu saved holds no removal, so a saved state is replayed as it
+    // was written.
+    if let Some(request_type) = request.request_type.as_mut() {
+        server.state.align_frontend_removal(request_type);
+    }
     if let Err(error) = server.state.dispatch(&request) {
         // Say so, because at startup there is no client to carry the reason.
         warn!("load_state: skipping an entry the state refused: {}", error);

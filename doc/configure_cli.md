@@ -112,7 +112,9 @@ sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hos
 
 Predicates are part of the frontend's identity, so `frontend http remove` takes
 the same `--match-header` flags. See "Header predicates" in
-[`configure.md`](./configure.md) for the full rules.
+[`configure.md`](./configure.md) for the full rules. The position is not:
+`frontend http remove` removes the frontend at the position it holds, `PRE`,
+`POST` or `TREE`.
 
 ### Add https frontend
 

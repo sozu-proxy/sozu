@@ -698,6 +698,47 @@ impl ConfigState {
         inverse.map(Into::into)
     }
 
+    /// Give an HTTP or HTTPS frontend removal the `position` of the frontend
+    /// this state holds under its route key, so that the workers remove the
+    /// rule the state held.
+    ///
+    /// The route key holds no position, so [`Self::dispatch`] removes a `PRE`
+    /// or `POST` frontend for a removal that says `TREE`: the proto default,
+    /// and what `sozu frontend http|https remove` always sends, the CLI having
+    /// no position flag. A worker looks the rule up by its position, and a
+    /// `TREE` lookup that finds nothing is acknowledged: forwarded unchanged,
+    /// the removal left the `PRE` or `POST` rule serving on every worker.
+    ///
+    /// Call it before [`Self::dispatch`], which evicts the stored frontend. It
+    /// matches it as `ConfigState::remove_frontend_from` does (same route key,
+    /// same cluster), and leaves every other request, and a removal this
+    /// state does not hold, unchanged.
+    pub fn align_frontend_removal(&self, request: &mut RequestType) {
+        let (fronts, selector) = match request {
+            RequestType::RemoveHttpFrontend(selector)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(selector) => {
+                (&self.http_fronts, selector)
+            }
+            RequestType::RemoveHttpsFrontend(selector)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(selector) => {
+                (&self.https_fronts, selector)
+            }
+            _ => return,
+        };
+        let key = selector.to_string();
+        if let Some(stored) = fronts
+            .get(&key)
+            .filter(|stored| stored.cluster_id.as_deref() == selector.cluster_id.as_deref())
+        {
+            selector.position = stored.position.into();
+        }
+        debug_assert_eq!(
+            selector.to_string(),
+            key,
+            "the position is not part of the route key: aligning it must not change which frontend the removal names"
+        );
+    }
+
     pub fn dispatch(&mut self, request: &Request) -> Result<(), StateError> {
         let request_type = match &request.request_type {
             Some(t) => t,
@@ -12303,6 +12344,126 @@ mod tests {
         // Anything else is not an inverse the main process stacks.
         assert_eq!(key(RequestType::Logging("info".to_owned())), None);
         assert_eq!(rollback_key(&Request::default()), None);
+    }
+
+    /// A frontend removal takes the position of the frontend the state holds
+    /// under its route key, whatever position it was sent with: the key holds
+    /// none, and a worker removes the rule by it. `sozu frontend http|https
+    /// remove` always sends `TREE`, the proto default, so a `PRE` or `POST`
+    /// frontend left the state and kept serving on every worker.
+    ///
+    /// TO SEE THIS RED: drop the `position` assignment in
+    /// `ConfigState::align_frontend_removal`: every removal keeps the position
+    /// it was sent with.
+    #[test]
+    fn a_frontend_removal_takes_the_position_of_the_stored_frontend() {
+        use crate::proto::command::{HeaderMatchKind, HeaderPredicate};
+
+        let frontend =
+            |hostname: &str, position: RulePosition, cluster: &str| RequestHttpFrontend {
+                cluster_id: Some(cluster.to_owned()),
+                address: SocketAddress::new_v4(0, 0, 0, 0, 8080),
+                hostname: hostname.to_owned(),
+                path: PathRule::prefix("/".to_owned()),
+                position: position.into(),
+                ..Default::default()
+            };
+        let canary = |hostname: &str, position: RulePosition| RequestHttpFrontend {
+            header_predicates: vec![HeaderPredicate {
+                name: "X-Canary".to_owned(),
+                kind: HeaderMatchKind::Present.into(),
+                value: None,
+            }],
+            ..frontend(hostname, position, "cluster_1")
+        };
+        let position_of = |request: &RequestType| match request {
+            RequestType::RemoveHttpFrontend(front)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(front)
+            | RequestType::RemoveHttpsFrontend(front)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => front.position,
+            other => panic!("not a frontend removal: {other:?}"),
+        };
+
+        let stored = [
+            ("pre.example", RulePosition::Pre),
+            ("post.example", RulePosition::Post),
+            ("tree.example", RulePosition::Tree),
+        ];
+        let mut state = ConfigState::default();
+        for (hostname, position) in stored {
+            for add in [
+                RequestType::add_http_frontend(frontend(hostname, position, "cluster_1")),
+                RequestType::add_https_frontend(frontend(hostname, position, "cluster_1")),
+                RequestType::add_http_frontend(canary(hostname, position)),
+                RequestType::add_https_frontend(canary(hostname, position)),
+            ] {
+                state.dispatch(&add.into()).expect("the frontend is added");
+            }
+        }
+        let stored_before = (state.http_fronts.to_owned(), state.https_fronts.to_owned());
+
+        for (hostname, position) in stored {
+            for sent in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+                for mut removal in [
+                    RequestType::remove_http_frontend(frontend(hostname, sent, "cluster_1")),
+                    RequestType::remove_https_frontend(frontend(hostname, sent, "cluster_1")),
+                    RequestType::remove_http_frontend(canary(hostname, sent)),
+                    RequestType::remove_https_frontend(canary(hostname, sent)),
+                ] {
+                    let key = rollback_key(&removal.to_owned().into());
+                    state.align_frontend_removal(&mut removal);
+                    assert_eq!(
+                        position_of(&removal),
+                        i32::from(position),
+                        "a removal of the {position:?} frontend of {hostname} sent as {sent:?} \
+                         must reach the workers as {position:?}: {removal:?}"
+                    );
+                    assert_eq!(
+                        rollback_key(&removal.to_owned().into()),
+                        key,
+                        "aligning the position must not change the frontend the removal names"
+                    );
+                }
+            }
+        }
+
+        // Not this state's frontend: another cluster's under the same key, a
+        // key the state does not hold, and any other request keep what they
+        // were sent with.
+        for (sent, mut request) in [
+            (
+                Some(RulePosition::Tree),
+                RequestType::remove_http_frontend(frontend(
+                    "pre.example",
+                    RulePosition::Tree,
+                    "cluster_2",
+                )),
+            ),
+            (
+                Some(RulePosition::Post),
+                RequestType::remove_https_frontend(frontend(
+                    "absent.example",
+                    RulePosition::Post,
+                    "cluster_1",
+                )),
+            ),
+            (None, RequestType::Logging("info".to_owned())),
+        ] {
+            let before = request.to_owned();
+            state.align_frontend_removal(&mut request);
+            assert_eq!(request, before, "{sent:?}: nothing to align with");
+            if let Some(sent) = sent {
+                assert_eq!(position_of(&request), i32::from(sent));
+            }
+        }
+
+        // Reading the state never changes it.
+        assert_eq!(
+            (state.http_fronts.to_owned(), state.https_fronts.to_owned()),
+            stored_before
+        );
+        assert_eq!(state.http_fronts.len(), 6);
+        assert_eq!(state.https_fronts.len(), 6);
     }
 
     /// `CloseSessions` acts on live sessions only: the state accepts it,
