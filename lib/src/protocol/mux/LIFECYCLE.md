@@ -1740,7 +1740,9 @@ Only a 101 answering a request that asked to switch reaches the upgrade. An
 HTTP/1.1 request asks when its `Upgrade` offers a protocol other than h2c and
 its `Connection` lists `upgrade` (RFC 9110 §7.8); a client's h2c upgrade is
 stripped before forwarding, and a 101 whose own `Upgrade` lists h2c never
-answers a request that asked. `HttpContext::on_response_headers`
+answers a request that asked. A 101 to a request that asked must also name,
+in its `Upgrade`, at least one protocol and only protocols that request
+offered (`HttpContext::upgrade_offer`). `HttpContext::on_response_headers`
 (`lib/src/protocol/kawa_h1/editor.rs`) fails the parse of any other 101, which
 `ConnectionH1::readable` and `shared::end_stream_decision` answer 502, closing
 that backend connection. The decision is made there because the 101 arm of

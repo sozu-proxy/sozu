@@ -2548,6 +2548,7 @@ mod tests {
             access_log_message: None,
             backends_unavailable: false,
             upgrade_requested: false,
+            upgrade_offer: Vec::new(),
         }
     }
 

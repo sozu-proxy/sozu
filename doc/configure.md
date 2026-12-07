@@ -329,7 +329,19 @@ h2c_prior_knowledge = true
   `Forwarded: proto=http`. The TLS-only routing rules (`strict_sni_binding`,
   connection coalescing) never apply: there is no SNI.
 - **No `Upgrade: h2c`.** The HTTP/1.1 `Upgrade: h2c` mechanism, which RFC 9113
-  deprecates, is not supported with or without this option.
+  deprecates, is not supported with or without this option. Sōzu strips an h2c
+  offer from the request it forwards and refuses a backend `101` that names
+  h2c. Any other upgrade, a WebSocket for instance, is honoured only when the
+  backend's `101` carries an `Upgrade` field and every protocol it names, each
+  written as a token with an optional `/version` token, was offered by the
+  request as forwarded (RFC 9110 §7.8); otherwise the backend connection is
+  closed and the client is answered `502` (`http.backend.unsolicited_upgrade`).
+  This narrows the class of backends that can be turned into a tunnel without
+  closing it: a backend that answers `101` with `Upgrade: <offered protocol>`
+  and keeps reading HTTP still receives the client's later requests unrouted,
+  so path-scoped access control (`required_auth`, a frontend that denies a
+  path) in front of a backend that can be made to answer `101` must also be
+  enforced by the backend itself.
 - **Off by default.** With `h2c_prior_knowledge` unset or `false`, no sniff
   runs and a client that sends the preface gets `400 Bad Request`, as on every
   release before the option existed.
@@ -4684,7 +4696,7 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.trailer.forbidden_field_elided`     | counter | proxy | Trailer fields elided from an H1 chunked request because RFC 9110 §6.5.1 keeps their name out of trailers: framing, routing, request modifiers, authentication, content processing or connection-specific fields, the list `TRAILER_FORBIDDEN_FIELDS` (#1701). One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.forbidden_field_elided` |
 | `http.trailer.spoof_vector_elided`          | counter | proxy | Trailer fields elided from an H1 chunked request because their name is a forwarding header a trailer must not carry — `X-Real-IP`, `X-Forwarded-For`, `Forwarded`, `X-Request-Id`, `X-Forwarded-Proto`, `X-Forwarded-Port` or `X-Forwarded-Host`, in any case (RFC 9110 §6.5.1; #1689). One increment per field; the request is still forwarded. The H2 frontend counts the same drop in `h2.trailer.spoof_vector_elided` |
 | `http.backend.content_length_invalid`       | counter | proxy | H1 backend response discarded and answered 502 by Sōzu's own check because its `Content-Length` value is not `1*DIGIT` (RFC 9112 §6.3; #1652). Since kawa 0.7.2 the parser refuses such a response first — still 502 — so this counter stays at zero unless kawa regresses (defense in depth). Also counted in `http.backend_parse_errors` |
-| `http.backend.unsolicited_upgrade`          | counter | proxy | H1 backend `101 Switching Protocols` refused and answered 502 because the request Sōzu forwarded did not ask for an upgrade: not HTTP/1.1, no `Upgrade` field offering a protocol other than h2c, or no `upgrade` option in `Connection` (RFC 9110 §7.8). A 101 whose own `Upgrade` lists h2c counts too, even when the request asked, because it can only answer an h2c offer and Sōzu never forwards one (h2c smuggling). A request from an HTTP/2 client never asks, since HTTP/2 has no 101 (RFC 9113 §8.6), so a backend's 101 to one always counts. Honouring it would pipe the client's later requests to that backend unrouted. The backend connection is closed. Also counted in `http.backend_parse_errors`. A defence-in-depth check that no response is expected to reach also counts here: should a 101 ever be written to an HTTP/1.1 client for a request that did not ask, the client connection is closed instead of tunnelled, with no 502 |
+| `http.backend.unsolicited_upgrade`          | counter | proxy | H1 backend `101 Switching Protocols` refused and answered 502 because the request Sōzu forwarded did not ask for an upgrade: not HTTP/1.1, no `Upgrade` field offering a protocol other than h2c, or no `upgrade` option in `Connection` (RFC 9110 §7.8). A 101 whose own `Upgrade` lists h2c counts too, even when the request asked, because it can only answer an h2c offer and Sōzu never forwards one (h2c smuggling). A 101 to a request that asked counts too when it names no protocol (no `Upgrade` field, or one with no element), names one that is not a token with an optional `/version` token (`"h2c"`, `h2c;q=1`), or names one the request did not offer, since a server MUST send `Upgrade` and MUST NOT switch to a protocol the client did not indicate (RFC 9110 §7.8): each protocol is compared by its name before any `/version`, ASCII case-insensitively, against the first eight distinct names the `Upgrade` lines of the request offer as forwarded, after the h2c strip and the operator's request edits. RFC 2817's `Upgrade: TLS/1.0, HTTP/1.1` answering a `TLS/1.0` offer counts, since `HTTP` was not offered. A backend that answers with the offered protocol and keeps reading HTTP is not detected: path-scoped access control in front of a backend that can be made to answer 101 must also live in the backend. A request from an HTTP/2 client never asks, since HTTP/2 has no 101 (RFC 9113 §8.6), so a backend's 101 to one always counts. Honouring it would pipe the client's later requests to that backend unrouted. The backend connection is closed. Also counted in `http.backend_parse_errors`. A defence-in-depth check that no response is expected to reach also counts here: should a 101 ever be written to an HTTP/1.1 client for a request that did not ask, the client connection is closed instead of tunnelled, with no 502 |
 
 #### Backend health
 

@@ -75,12 +75,12 @@ const B_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nfrom-b";
 pub(super) const MARKER: &str = "victim-secret";
 
 /// How long to wait for something that must happen.
-const ARRIVAL: Duration = Duration::from_secs(2);
+pub(super) const ARRIVAL: Duration = Duration::from_secs(2);
 
 /// How long to watch for something that must NOT happen. The full window is
 /// always drained (or until EOF): stopping early would let a late segment
 /// carry the forbidden bytes past the assertion.
-const WINDOW: Duration = Duration::from_millis(700);
+pub(super) const WINDOW: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Front {
@@ -103,7 +103,12 @@ pub(super) struct Route {
 
 /// A worker with one listener of `front` kind on `front_address` and one
 /// cluster, frontend and backend per route.
-fn spawn_worker(label: &str, front: Front, front_address: SocketAddr, routes: &[Route]) -> Worker {
+pub(super) fn spawn_worker(
+    label: &str,
+    front: Front,
+    front_address: SocketAddr,
+    routes: &[Route],
+) -> Worker {
     let mut worker = match front {
         Front::Http => {
             let (config, listeners, state) = Worker::empty_http_config(front_address);
@@ -184,13 +189,13 @@ fn spawn_worker(label: &str, front: Front, front_address: SocketAddr, routes: &[
     worker
 }
 
-trait Duplex: Read + Write {}
+pub(super) trait Duplex: Read + Write {}
 impl<T: Read + Write> Duplex for T {}
 
 /// A client connection to `front_address`, cleartext or TLS with ALPN
 /// `http/1.1` and SNI `localhost` (the test certificate's only name). Reads
 /// time out after 100 ms so the bounded read loops pace themselves.
-fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn Duplex> {
+pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn Duplex> {
     let tcp = TcpStream::connect(front_address).expect("could not connect to sozu");
     tcp.set_write_timeout(Some(ARRIVAL))
         .expect("set write timeout");
@@ -228,7 +233,7 @@ fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn Duplex> {
 
 /// Accept one connection on `backend` as `client_id` before `within` elapses.
 /// Each `accept` blocks at most the listener's 100 ms `SO_RCVTIMEO`.
-fn accept_within(backend: &mut SyncBackend, client_id: usize, within: Duration) -> bool {
+pub(super) fn accept_within(backend: &mut SyncBackend, client_id: usize, within: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < within {
         if backend.accept(client_id) {
@@ -238,14 +243,14 @@ fn accept_within(backend: &mut SyncBackend, client_id: usize, within: Duration) 
     false
 }
 
-fn backend_stream(backend: &mut SyncBackend, client_id: usize) -> &mut TcpStream {
+pub(super) fn backend_stream(backend: &mut SyncBackend, client_id: usize) -> &mut TcpStream {
     backend
         .clients
         .get_mut(&client_id)
         .expect("the backend accepted this connection")
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(super) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -253,7 +258,7 @@ fn text(bytes: &[u8]) -> String {
 /// `true` when the peer closed the connection (EOF or reset), `false` when
 /// the window ran out with the connection still open. `read_all_available`
 /// cannot tell the two apart. The stream's own read timeout paces the loop.
-fn read_to_eof(stream: &mut impl Read, window: Duration) -> (Vec<u8>, bool) {
+pub(super) fn read_to_eof(stream: &mut impl Read, window: Duration) -> (Vec<u8>, bool) {
     let start = Instant::now();
     let mut data = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -271,7 +276,11 @@ fn read_to_eof(stream: &mut impl Read, window: Duration) -> (Vec<u8>, bool) {
 }
 
 /// Read `stream` until `done` holds for what was read, EOF, or `within`.
-fn read_until(stream: &mut impl Read, within: Duration, done: impl Fn(&str) -> bool) -> String {
+pub(super) fn read_until(
+    stream: &mut impl Read,
+    within: Duration,
+    done: impl Fn(&str) -> bool,
+) -> String {
     let start = Instant::now();
     let mut data = Vec::new();
     let mut buffer = [0u8; 4096];
