@@ -3965,6 +3965,34 @@ Host captures are numbered left to right in the hostname, whatever the rule's
 host is rewritten, Sōzu injects the original host into `X-Forwarded-Host` so
 backends can reconstruct the request URL.
 
+When the authority is rewritten, by `rewrite_host` or by a `Host` request
+header (below), an HTTP/1.1 request whose target is in absolute form
+(`GET http://admin.example.com/x HTTP/1.1`) reaches an HTTP/1.1 backend in
+origin form (`GET /x HTTP/1.1`). RFC 9112 §3.2.2 has a server take the
+authority of an absolute-form target over `Host`, and Go's `net/http` does, so
+a target kept as sent would let the client, not the rewrite, choose the
+backend's virtual host. The origin form is what follows the authority, which
+ends at the first `/`, `?` or `#`; the scheme, any userinfo and the port leave
+with it. A target with nothing after the authority becomes `/`, a remainder
+that does not start with `/` gets a `/` in front (`http://host?k=v` becomes
+`/?k=v`, `http://host#f` becomes `/#f`), and `OPTIONS http://host` becomes
+`OPTIONS *`; `rewrite_path` still replaces the whole target. The backend
+learns the listener's own scheme, not the one the client wrote, from
+`Forwarded` (`proto`) under `forwarded_headers` `both` and `rfc7239`, and from
+`X-Forwarded-Proto` under `both` and `x_forwarded`, which keep a client's
+`X-Forwarded-Proto` in its place; under `none` Sōzu adds neither. Toward an
+HTTP/2 backend nothing changes: `:authority` and `:path` were already built
+from the rewritten authority and the parsed path, never from the request
+target. The asterisk form of `OPTIONS` is forwarded as sent, and so is an
+absolute-form target on a frontend that rewrites no authority, where it names
+the same authority as `Host`. HTTP/2 requests have no absolute form and are
+unchanged.
+
+This does not cover `CONNECT`. Its target is in authority form, the client's
+authority and nothing else, and it still reaches the backend on the request
+line beside the rewritten `Host`, so a server that reads it (Go's `net/http`
+sets `r.Host` from it) still sees the client's name.
+
 Custom headers attach to the same frontend:
 
 ```toml
@@ -3985,7 +4013,8 @@ A request header named `Host` is not a header block: the backend's one `Host`
 therefore replaces that authority, the last such entry winning, unless the
 frontend also sets `rewrite_host`, which takes precedence; an empty `Host`
 value cannot remove the authority. The backend never receives two `Host`
-lines (#1908).
+lines (#1908), and a non-empty `Host` value turns an absolute-form HTTP/1.1
+target into its origin form toward an HTTP/1.1 backend, as `rewrite_host` does.
 
 HAProxy parallels: `http-request redirect` (permanent / scheme), `set-uri` and
 `set-path` (rewrite), `http-request set-header` and `http-request del-header`

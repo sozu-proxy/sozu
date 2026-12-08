@@ -1802,7 +1802,16 @@ pub struct SelectedBackend {
 ///    precedence; it adds no header block, for the reason above. A `Host`
 ///    delete-edit drops header blocks only: the authority itself always
 ///    reaches the backend.
-/// 4. For every other `headers_request` edit:
+/// 4. When step 1 or 3 replaced the authority and step 2 left the target
+///    alone, an HTTP/1.1 absolute-form request-line URI
+///    (`GET http://client.example/x`) becomes its origin form (`GET /x`),
+///    see [`origin_form_target`]. The H1 converter writes the URI
+///    verbatim, and RFC 9112 §3.2.2 has the backend take the authority of
+///    an absolute-form target over `Host`, so keeping it would let the
+///    client, not the rewrite, pick the backend's virtual host. The
+///    abstract path is unchanged, and so is a URI when no authority is
+///    rewritten.
+/// 5. For every other `headers_request` edit:
 ///    - empty `val` → remove every existing header with the matching
 ///      name from `kawa.blocks` (HAProxy `del-header` parity);
 ///    - non-empty `val` → append the header before the `end_header`
@@ -1851,6 +1860,7 @@ fn apply_request_rewrites_and_headers(
 
     if (new_authority.is_some() || rewritten_path.is_some())
         && let kawa::StatusLine::Request {
+            method,
             authority,
             path,
             uri,
@@ -1863,6 +1873,14 @@ fn apply_request_rewrites_and_headers(
         if let Some(new_path) = rewritten_path {
             *path = Store::from_string(new_path.to_owned());
             *uri = Store::from_string(new_path.to_owned());
+        } else if new_authority.is_some()
+            && let Some(target) = origin_form_target(kawa.storage.buffer(), method, uri, path)
+        {
+            // An HTTP/1.1 absolute-form target names its own authority, and
+            // RFC 9112 §3.2.2 has the backend take that one over `Host`: the
+            // H1 converter writes `uri` verbatim, so a kept target would
+            // undo the rewrite above.
+            *uri = target;
         }
     }
 
@@ -1975,6 +1993,69 @@ fn apply_request_rewrites_and_headers(
     // request asks, and only when the 101 names protocols it offers (RFC
     // 9110 §7.8).
     context.record_upgrade_request(kawa);
+}
+
+/// The origin-form request target (RFC 9112 §3.2.1) that replaces an
+/// absolute-form `uri` once the frontend rewrote the authority, or `None`
+/// when `uri` is in another form and is forwarded as it is.
+///
+/// The forms are the ones `kawa::protocol::h1::parser::primitives::parse_url`
+/// told apart when it parsed `uri` into `path`:
+/// - the origin form (`/x?k=v`), the asterisk form of `OPTIONS` (`*`) and an
+///   empty target name no authority;
+/// - the authority form of `CONNECT` (`host:port`) is nothing but an
+///   authority, the client's, and stays on the request line beside the
+///   rewritten `Host`: a server that reads it (Go's `net/http` sets `r.Host`
+///   from it) still sees the client's name. It is left alone here, because
+///   what a frontend that rewrites the authority should do with a `CONNECT`
+///   is a decision of its own;
+/// - anything else is the absolute form (`http://host/x`), whose `path` is
+///   what follows the authority, which kawa ends at the first `/`, `?` or `#`
+///   and strips of any userinfo. A `path` that does not start with `/`
+///   (`?k=v`, `#f`) gets a `/` in front, so that the target is in origin form
+///   whatever the client put after the authority. A target with nothing after
+///   the authority has the path `/`, or `*` for `OPTIONS`, which is what RFC
+///   9112 §3.2.4 has a proxy send.
+///
+/// An HTTP/2 request carries a `uri` equal to its `:path`, which
+/// `handle_header` (`lib/src/protocol/mux/pkawa.rs`) only accepts as `*` or
+/// starting with `/`, so its target is never replaced.
+fn origin_form_target(
+    buffer: &[u8],
+    method: &kawa::Store,
+    uri: &kawa::Store,
+    path: &kawa::Store,
+) -> Option<kawa::Store> {
+    let uri_bytes = uri.data_opt(buffer)?;
+    let is_connect = method
+        .data_opt(buffer)
+        .is_some_and(|method| method.eq_ignore_ascii_case(b"CONNECT"));
+    if uri_bytes.is_empty() || uri_bytes[0] == b'/' || uri_bytes == b"*" || is_connect {
+        return None;
+    }
+    let path_bytes = path.data_opt(buffer);
+    // kawa fills `path` whenever it accepts a request line, and gives an
+    // absolute-form target with an empty path `/` (or `*` for `OPTIONS`).
+    debug_assert!(
+        path_bytes.is_some_and(|path| !path.is_empty()),
+        "an absolute-form target must come with the path kawa parsed from it"
+    );
+    let path_bytes = path_bytes?;
+    let target = if path_bytes.first() == Some(&b'/') || path_bytes == b"*" {
+        path.clone()
+    } else {
+        let mut target = Vec::with_capacity(path_bytes.len() + 1);
+        target.push(b'/');
+        target.extend_from_slice(path_bytes);
+        kawa::Store::from_vec(target)
+    };
+    debug_assert!(
+        target
+            .data_opt(buffer)
+            .is_some_and(|target| target.first() == Some(&b'/') || target == b"*"),
+        "an origin-form target starts with `/`, or is `*` for OPTIONS"
+    );
+    Some(target)
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -5765,7 +5846,7 @@ mod upgrade_request_tests {
 
     /// `request` parsed through `HttpContext::on_request_headers`, as the
     /// H1 frontend parses it, with the context that recorded it.
-    fn parsed(pool: &mut Pool, request: &[u8]) -> (GenericHttpStream, HttpContext) {
+    pub(super) fn parsed(pool: &mut Pool, request: &[u8]) -> (GenericHttpStream, HttpContext) {
         let mut context = HttpContext::new(
             rusty_ulid::Ulid::generate(),
             rusty_ulid::Ulid::generate(),
@@ -5793,7 +5874,7 @@ mod upgrade_request_tests {
         (kawa, context)
     }
 
-    fn edit(key: &str, val: &str) -> HeaderEdit {
+    pub(super) fn edit(key: &str, val: &str) -> HeaderEdit {
         HeaderEdit {
             key: Rc::from(key.as_bytes()),
             val: Rc::from(val.as_bytes()),
@@ -6037,6 +6118,365 @@ mod upgrade_request_tests {
                 !context.upgrade_requested,
                 "an Upgrade the operator set to h2c asks for nothing, from {:?}",
                 String::from_utf8_lossy(request)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_target_rewrite_tests {
+    use super::{
+        apply_request_rewrites_and_headers,
+        upgrade_request_tests::{edit, parsed},
+    };
+    use crate::{
+        pool::Pool,
+        protocol::mux::{
+            GenericHttpStream,
+            converter::H2ConverterPass,
+            hpack::{Decoder, Encoder},
+            parser::FRAME_HEADER_SIZE,
+        },
+        router::HeaderEdit,
+    };
+
+    /// The abstract path, which the H2 converter sends as `:path`, and the
+    /// request line plus `Host` line the H1 converter writes to a backend,
+    /// after the frontend's rewrites.
+    fn forwarded(
+        request: &[u8],
+        rewritten_host: Option<&str>,
+        rewritten_path: Option<&str>,
+        headers_request: &[HeaderEdit],
+    ) -> (String, String) {
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, mut context) = parsed(&mut pool, request);
+        apply_request_rewrites_and_headers(
+            &mut kawa,
+            &mut context,
+            rewritten_host,
+            rewritten_path,
+            headers_request,
+        );
+        let path = match &kawa.detached.status_line {
+            kawa::StatusLine::Request { path, .. } => String::from_utf8_lossy(
+                path.data_opt(kawa.storage.buffer())
+                    .expect("a parsed request line has a path"),
+            )
+            .into_owned(),
+            other => panic!("premise: a request status line, got {other:?}"),
+        };
+        (path, request_head(&mut kawa))
+    }
+
+    /// The request line and the `Host` line, serialised the way
+    /// `ConnectionH1::writable` serialises them.
+    fn request_head(kawa: &mut GenericHttpStream) -> String {
+        kawa.prepare(&mut kawa::h1::BlockConverter);
+        let buffer = kawa.storage.buffer();
+        let bytes = kawa
+            .out
+            .iter()
+            .flat_map(|block| match block {
+                kawa::OutBlock::Store(store) => store.data(buffer).to_vec(),
+                kawa::OutBlock::Delimiter => Vec::new(),
+            })
+            .collect::<Vec<u8>>();
+        let text = String::from_utf8(bytes).expect("the serialised request must be UTF-8");
+        text.split("\r\n").take(2).collect::<Vec<_>>().join("\r\n")
+    }
+
+    /// When the frontend rewrites the authority, with `rewrite_host` or a
+    /// `Host` request header edit, an HTTP/1.1 absolute-form target reaches
+    /// the backend in origin form, so the request line names no authority
+    /// that contradicts `Host` (RFC 9112 §3.2.2 has the backend take the
+    /// target's). What follows the authority gets a `/` in front when it
+    /// does not start with one (a query, a fragment), the port and any
+    /// userinfo leave with the authority, and `OPTIONS http://host` becomes
+    /// `OPTIONS *` (RFC 9112 §3.2.4). The abstract path, which an H2 backend
+    /// receives as `:path`, is the one kawa parsed and is not changed.
+    ///
+    /// TO SEE THIS RED: drop the `origin_form_target` branch of
+    /// `apply_request_rewrites_and_headers`; the backend then receives
+    /// `GET http://admin.c.test/x HTTP/1.1` beside `Host: pinned.internal`.
+    #[test]
+    fn an_authority_rewrite_forwards_an_absolute_form_target_in_origin_form() {
+        let host_edit = [edit("Host", "pinned.internal")];
+        for (label, request, rewritten_host, edits, expected_head, expected_path) in [
+            (
+                "rewrite_host",
+                &b"GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n"[..],
+                Some("pinned.internal"),
+                &[][..],
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+            (
+                "Host set-edit",
+                b"GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                None,
+                &host_edit,
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+            (
+                "query-only target",
+                b"GET http://admin.c.test?k=v HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /?k=v HTTP/1.1\r\nHost: pinned.internal",
+                "?k=v",
+            ),
+            (
+                "no path",
+                b"GET http://admin.c.test HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET / HTTP/1.1\r\nHost: pinned.internal",
+                "/",
+            ),
+            (
+                "https scheme, userinfo and a Host naming another authority",
+                b"GET https://u:p@admin.c.test/x?k=v HTTP/1.1\r\nHost: public.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /x?k=v HTTP/1.1\r\nHost: pinned.internal",
+                "/x?k=v",
+            ),
+            (
+                "OPTIONS absolute form",
+                b"OPTIONS http://admin.c.test HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "OPTIONS * HTTP/1.1\r\nHost: pinned.internal",
+                "*",
+            ),
+            (
+                "a fragment right after the authority",
+                b"GET http://admin.c.test#f HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /#f HTTP/1.1\r\nHost: pinned.internal",
+                "#f",
+            ),
+            (
+                // `~` is an authority byte to kawa, so the authority is
+                // `admin.c.test~` and the path `/x`.
+                "a `~` before the path",
+                b"GET http://admin.c.test~/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+            (
+                "a port, dropped with the authority",
+                b"GET http://admin.c.test:8080/x HTTP/1.1\r\nHost: admin.c.test:8080\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+            (
+                "userinfo without a password, dropped by kawa",
+                b"GET http://user@admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                Some("pinned.internal"),
+                &[],
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+            (
+                "https scheme",
+                b"GET https://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                None,
+                &host_edit,
+                "GET /x HTTP/1.1\r\nHost: pinned.internal",
+                "/x",
+            ),
+        ] {
+            let (path, head) = forwarded(request, rewritten_host, None, edits);
+            assert_eq!(head, expected_head, "{label}: the backend request line");
+            assert_eq!(path, expected_path, "{label}: the abstract path is kawa's");
+        }
+    }
+
+    /// Without an authority rewrite the target is forwarded as the client
+    /// sent it, absolute form included: an unrelated edit, and a `Host`
+    /// delete-edit, which drops header blocks but never the authority,
+    /// leave the request line alone.
+    #[test]
+    fn a_target_without_an_authority_rewrite_is_forwarded_as_sent() {
+        const ABSOLUTE: &[u8] = b"GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n";
+        for (label, edits) in [
+            ("no edit", vec![]),
+            ("an unrelated edit", vec![edit("X-Tenant", "acme")]),
+            ("a Host delete-edit", vec![edit("Host", "")]),
+        ] {
+            let (path, head) = forwarded(ABSOLUTE, None, None, &edits);
+            assert_eq!(
+                head, "GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test",
+                "{label}: the absolute-form target is forwarded unchanged"
+            );
+            assert_eq!(path, "/x", "{label}");
+        }
+    }
+
+    /// A target that is not in absolute form is forwarded as sent when the
+    /// authority is rewritten: the origin form and the asterisk form of
+    /// `OPTIONS`, which name no authority, and the authority form of
+    /// `CONNECT`, which names only one, the client's. That last row records
+    /// a residual rather than a guarantee: a backend that reads the
+    /// `CONNECT` target still sees the client's name beside the rewritten
+    /// `Host`, and this change leaves `CONNECT` as it was.
+    #[test]
+    fn an_authority_rewrite_keeps_a_target_that_is_not_in_absolute_form() {
+        for (request, expected_head) in [
+            (
+                &b"GET /x?k=v HTTP/1.1\r\nHost: admin.c.test\r\n\r\n"[..],
+                "GET /x?k=v HTTP/1.1\r\nHost: pinned.internal",
+            ),
+            (
+                b"OPTIONS * HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+                "OPTIONS * HTTP/1.1\r\nHost: pinned.internal",
+            ),
+            (
+                b"CONNECT admin.c.test:443 HTTP/1.1\r\nHost: admin.c.test:443\r\n\r\n",
+                "CONNECT admin.c.test:443 HTTP/1.1\r\nHost: pinned.internal",
+            ),
+        ] {
+            let (_, head) = forwarded(request, Some("pinned.internal"), None, &[]);
+            assert_eq!(
+                head,
+                expected_head,
+                "from {:?}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
+
+    /// A `rewrite_path` on the same frontend still replaces the whole
+    /// target, absolute form included, with or without a host rewrite.
+    #[test]
+    fn a_path_rewrite_still_replaces_an_absolute_form_target() {
+        const ABSOLUTE: &[u8] = b"GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n";
+        for (rewritten_host, expected_head) in [
+            (
+                Some("pinned.internal"),
+                "GET /rewritten HTTP/1.1\r\nHost: pinned.internal",
+            ),
+            (None, "GET /rewritten HTTP/1.1\r\nHost: admin.c.test"),
+        ] {
+            let (path, head) = forwarded(ABSOLUTE, rewritten_host, Some("/rewritten"), &[]);
+            assert_eq!(head, expected_head, "rewrite_host {rewritten_host:?}");
+            assert_eq!(path, "/rewritten", "rewrite_host {rewritten_host:?}");
+        }
+    }
+
+    /// The fields of the HEADERS frame an HTTP/2 backend receives for
+    /// `request`, encoded by `H2BlockConverter`
+    /// (`lib/src/protocol/mux/converter.rs`) after the frontend's rewrites
+    /// and decoded as the backend decodes them.
+    fn forwarded_to_h2(
+        request: &[u8],
+        rewritten_host: Option<&str>,
+        headers_request: &[HeaderEdit],
+    ) -> Vec<(String, String)> {
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (mut kawa, mut context) = parsed(&mut pool, request);
+        apply_request_rewrites_and_headers(
+            &mut kawa,
+            &mut context,
+            rewritten_host,
+            None,
+            headers_request,
+        );
+        let mut encoder = Encoder::new();
+        let mut pass = H2ConverterPass::new(
+            16384,
+            b"http",
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let mut converter = pass.converter(&mut encoder, 1, 65535, false, 0);
+        kawa.prepare(&mut converter);
+        pass.reclaim(converter, &mut Vec::new());
+
+        let buffer = kawa.storage.buffer();
+        let wire = kawa
+            .out
+            .iter()
+            .flat_map(|block| match block {
+                kawa::OutBlock::Store(store) => store.data(buffer).to_vec(),
+                kawa::OutBlock::Delimiter => Vec::new(),
+            })
+            .collect::<Vec<u8>>();
+        assert!(
+            wire.len() >= FRAME_HEADER_SIZE && wire[3] == 0x1,
+            "premise: the request opens with a HEADERS frame"
+        );
+        let length = usize::from(wire[0]) << 16 | usize::from(wire[1]) << 8 | usize::from(wire[2]);
+        let mut fields = Vec::new();
+        Decoder::new()
+            .decode_with_cb(
+                &wire[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + length],
+                |name, value| {
+                    fields.push((
+                        String::from_utf8_lossy(&name).into_owned(),
+                        String::from_utf8_lossy(&value).into_owned(),
+                    ));
+                },
+            )
+            .expect("the backend decodes the field block");
+        fields
+    }
+
+    /// Toward an HTTP/2 backend the rewritten authority already held before
+    /// `origin_form_target`: the converter builds `:authority` from the
+    /// rewritten authority and `:path` from the path, never from the
+    /// request target, and drops `Host`. So an HTTP/1.1 client's
+    /// absolute-form target leaves no trace of the client's name, except
+    /// in the `X-Forwarded-Host` that `rewrite_host` adds on purpose.
+    ///
+    /// This case does not turn red without the `origin_form_target` branch,
+    /// and is not meant to: it pins the H2 side the fix leaves alone.
+    #[test]
+    fn an_h2_backend_receives_the_rewritten_authority_and_the_path() {
+        const ABSOLUTE: &[u8] = b"GET http://admin.c.test/x HTTP/1.1\r\nHost: admin.c.test\r\n\r\n";
+        let host_edit = [edit("Host", "pinned.internal")];
+        for (label, rewritten_host, edits, carriers) in [
+            ("Host set-edit", None, &host_edit[..], &[][..]),
+            (
+                "rewrite_host",
+                Some("pinned.internal"),
+                &[][..],
+                &["x-forwarded-host"][..],
+            ),
+        ] {
+            let fields = forwarded_to_h2(ABSOLUTE, rewritten_host, edits);
+            let field = |wanted: &str| {
+                fields
+                    .iter()
+                    .filter(|(name, _)| name == wanted)
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(field(":authority"), ["pinned.internal"], "{label}");
+            assert_eq!(field(":path"), ["/x"], "{label}");
+            assert_eq!(field(":method"), ["GET"], "{label}");
+            assert!(field("host").is_empty(), "{label}: no Host field");
+            let naming_the_client = fields
+                .iter()
+                .filter(|(name, value)| {
+                    value.contains("admin.c.test") || name.contains("admin.c.test")
+                })
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                naming_the_client, carriers,
+                "{label}: the fields that carry the client's name, in {fields:?}"
             );
         }
     }
