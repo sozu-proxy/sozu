@@ -5284,7 +5284,9 @@ fn regex_segments(front: &HttpFrontend) -> Vec<String> {
 }
 
 /// The regex segments ([`regex_segments`]) the trie rules among `fronts`
-/// cross.
+/// cross. Only the debug-only [`ConfigState::check_invariants`] and the tests
+/// read it, so it is compiled for them alone.
+#[cfg(any(debug_assertions, test))]
 fn crossed_segments<'a>(fronts: impl Iterator<Item = &'a HttpFrontend>) -> HashSet<String> {
     fronts.flat_map(regex_segments).collect()
 }
