@@ -60,7 +60,7 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-const CLUSTER: &str = "state_replay_cluster";
+pub(super) const CLUSTER: &str = "state_replay_cluster";
 
 /// The hostnames, each with the path a client may reach without credentials.
 const HOSTNAMES: [(&str, &str); 6] = [
@@ -73,7 +73,7 @@ const HOSTNAMES: [(&str, &str); 6] = [
 ];
 
 /// A frontend of [`CLUSTER`] on `front_address`, protected or open.
-fn front(
+pub(super) fn front(
     front_address: SocketAddr,
     hostname: &str,
     path: PathRule,
@@ -184,7 +184,7 @@ fn frontends(front_address: SocketAddr) -> [RequestHttpFrontend; 12] {
 }
 
 /// The cluster every frontend routes to: Basic auth `admin:secret`.
-fn protected_cluster() -> Cluster {
+pub(super) fn protected_cluster() -> Cluster {
     Cluster {
         authorized_hashes: vec![
             sozu_command_lib::basic_auth::hash_password("admin", b"secret")
@@ -200,7 +200,12 @@ fn authorization() -> String {
 }
 
 /// The status line of `GET path` on `hostname`, on a fresh connection.
-fn status(front_address: SocketAddr, hostname: &str, path: &str, credentials: bool) -> String {
+pub(super) fn status(
+    front_address: SocketAddr,
+    hostname: &str,
+    path: &str,
+    credentials: bool,
+) -> String {
     let authorization = if credentials {
         format!("Authorization: {}\r\n", authorization())
     } else {
@@ -275,7 +280,7 @@ fn http_worker(name: &str, front_address: SocketAddr, back_address: SocketAddr) 
 /// `add` and activate it, the way `sozu listener <protocol> deactivate`,
 /// `remove`, `add` and `activate` do. Returns `true` when the worker answered
 /// every order `Ok`.
-fn remove_and_add_back(
+pub(super) fn remove_and_add_back(
     worker: &mut Worker,
     front_address: SocketAddr,
     proxy: ListenerType,
@@ -418,7 +423,11 @@ fn test_an_http_listener_added_back_keeps_protecting_admin() {
 
 /// The status of `GET path` on `https://localhost:<port>`, on a fresh
 /// connection, with or without credentials.
-fn https_status(front_address: SocketAddr, path: &str, credentials: bool) -> Option<u16> {
+pub(super) fn https_status(
+    front_address: SocketAddr,
+    path: &str,
+    credentials: bool,
+) -> Option<u16> {
     let mut builder = hyper::Request::builder()
         .method("GET")
         .uri(format!("https://localhost:{}{path}", front_address.port()));

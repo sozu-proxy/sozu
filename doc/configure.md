@@ -3355,9 +3355,9 @@ matches. A worker appends each new rule to the end of its list and ignores a
 second rule on the same hostname, path and method (`Router::add_pre_rule`,
 `Router::add_post_rule`).
 
-What decides that order, for the path rules of one trie hostname as for a `PRE`
-or `POST` list, is when each rule reached the worker, and that is not always the
-order of the configuration file:
+What decides that order, for the path rules of one trie hostname, for two regex
+segments that overlap, and for a `PRE` or `POST` list, is when each rule reached
+the worker, and that is not always the order of the configuration file:
 
 - **A reload does not re-apply existing frontends.** `sozu reload` re-sends
   every frontend of the file, and the main process refuses each one whose
@@ -3391,9 +3391,29 @@ order of the configuration file:
   `POST` rules of each address in the order they were added. The main process
   numbers every frontend when it is added, so the next worker gets them in the
   order the running ones did. Removing a frontend and adding it again moves it
-  to the end, on the running workers and on the next one alike. Hostnames that
-  differ only in ASCII case count as one trie hostname. `sozu state save`
-  writes the frontends in that order. `sozu state load` is not a replay of the
+  to the end, on the running workers and on the next one alike. The trie
+  hostnames follow their key order, except those with a regex label: the next
+  worker creates their regex segments in the order the running ones did, which
+  is the order each segment entered the trie. A segment, such as `/app[0-9]+/`
+  under `example.com`, enters the trie with the first rule of a hostname that
+  crosses it (`/app[0-9]+/.example.com`, or `foo./app[0-9]+/.example.com`)
+  while no other rule of that address does, and leaves it with the last such
+  rule; in between it keeps its place, whichever of its rules are removed, and
+  one that left and comes back is created last. With a protected `/admin` rule
+  on `/app[0-9]+/.example.com` added before an open `REGEX /.*` on
+  `/[a-z0-9]+/.example.com`, the running workers and the next one alike send
+  `app1.example.com/admin` to the protected rule. Hostnames that differ only in
+  the ASCII case of their literal labels count as one trie hostname; a regex
+  label is kept as written, as the router keeps it. The main process and each
+  worker record a regex segment under its hostname from its regex label to the
+  end, so a hostname takes a number of bytes quadratic in its regex labels: one
+  at the 4,096-byte bound the main process checks, holding 1,365 empty regex
+  labels (`//`), takes 2,815,995 bytes of keys in the main process and in each
+  worker, as many again once a removal has counted the rules crossing its
+  segments, and 2,822,821 bytes in the `sozu upgrade` payload
+  (`the_regex_segments_of_the_longest_hostname_hold_a_quadratic_number_of_bytes`,
+  `command/src/state.rs`). `sozu state save` writes the frontends in that
+  order. `sozu state load` is not a replay of the
   main process's state: it applies the requests of the file in the order the
   file lists them, to the main process and to every worker, as if they were
   added in that order.
@@ -3414,36 +3434,35 @@ order of the configuration file:
   in that sorted order, ahead of the frontends added since. The workers that
   `sozu upgrade` builds get that order, which is the order a restarted worker
   of the earlier release got, not necessarily the order its running workers
-  had. Where a list or a hostname depends on its order, either stop and start
-  Sōzu from its configuration file, which numbers the file's frontends in
-  cluster id order and file order, or remove every rule of that list or
-  hostname and add them again in the intended order. A frontend added outside
-  the configuration file has no other record of its order. A `sozu state load`
-  of a file an earlier release saved numbers its frontends in the sorted order
-  that file lists them.
+  had. Its regex segments have no order either: they are created in the
+  sorted order of the first hostname crossing each, which is where that
+  release's replay created them. The first add or removal of a rule with a
+  regex label numbers them all in that order, ahead of every segment created
+  since, so a hostname that later joins or leaves one of them leaves it in
+  place, as the running workers' trie does. Where a
+  list, a hostname or two overlapping regex hostnames depend on their order,
+  either stop and start Sōzu from its configuration file, which numbers the
+  file's frontends in cluster id order and file order, or remove every rule of
+  that list or of those hostnames and add them again in the intended order. A
+  frontend added outside the configuration file has no other record of its
+  order. A `sozu state load` of a file an earlier release saved numbers its
+  frontends in the sorted order that file lists them.
 
 Still open, with one example each:
 
-- **Two regex hostnames that overlap are replayed in key order.** The trie tries
-  them in the order they were declared, and the replay lists trie hostnames
-  sorted by address and hostname. With a protected `/admin` rule on
-  `/app[0-9]+/.example.com` declared before an open `REGEX /.*` on
-  `/[a-z0-9]+/.example.com`, the running workers send `app1.example.com/admin`
-  to the protected rule, and a new worker, or a listener added back, to the
-  open one, because `[` sorts before `a`. Keep overlapping regex hostnames
-  mutually exclusive. The replay order is pinned by
-  `overlapping_regex_hostnames_are_replayed_in_key_order_not_in_added_order`
-  (`command/src/state.rs`); the trie's declaration order was run in a router
-  test outside this change, and what each worker answers was read in the
-  code, not run.
 - **Hostnames are grouped by ASCII case only.** The router treats two
   spellings of one internationalized hostname as one trie hostname
   (`bücher.test`, `BÜCHER.test` and `xn--bcher-kva.test` share their routes),
   but the state keeps each spelling apart and replays them one after the
   other, sorted by key. An open `REGEX /.*` on `xn--bcher-kva.test` added before
   a protected `EQUALS /admin` on `bücher.test` is replayed after it, because
-  `b` sorts before `x`, and then answers `/admin`. Write every rule of a
-  hostname with one spelling. Read in the code, not run.
+  `b` sorts before `x`, and then answers `/admin`. The same holds to the right
+  of a regex label: `/app[0-9]+/.bücher.test` and `/app[0-9]+/.xn--bcher-kva.test`
+  share one regex segment in the router and are two in the state, so removing
+  every rule of the older spelling replays the other after the regex segments
+  of its trie node created since the older one, where the running workers keep
+  it ahead of them. Write every rule of a hostname with one spelling. Read in
+  the code, not run.
 - **A removal no worker applies puts the frontend back last.** When every
   worker refuses the removal of a frontend, or none answers it within
   `worker_timeout`, the main process puts the frontend back in its state, and a
@@ -3599,12 +3618,13 @@ no worker acknowledged never fired — it only triggers when *no* worker answers
 state, which is exactly why `sozu query frontends` lists it, and that state is
 what is replayed into every worker at launch.
 
-That replay walks the trie hostnames in map-key order, and the key begins with
-the address and hostname — so `/test[0-9]/.example.com` is replayed **before**
-`foo./test[0-9]/.example.com`, which is the insertion order that always worked.
-(Within one hostname the trie rules follow the order they were added, and the
-`PRE` and `POST` rules follow it whatever their hostname, see "Rule order within
-`PRE` and `POST`".)
+That replay walks the trie hostnames that cross one regex segment in map-key
+order, and the key begins with the address and hostname — so
+`/test[0-9]/.example.com` is replayed **before** `foo./test[0-9]/.example.com`,
+which is the insertion order that always worked. (Overlapping regex segments
+are created in the order they entered the trie, within one hostname the trie
+rules follow the order they were added, and the `PRE` and `POST` rules follow
+it whatever their hostname, see "Rule order within `PRE` and `POST`".)
 That is why the divergence never survives a restart: it lasts exactly as long as
 the worker that took the adds in the unlucky order. A `sozu worker upgrade`, a
 `sozu upgrade`, an automatic respawn after a worker death, or a full restart all

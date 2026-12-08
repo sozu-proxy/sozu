@@ -747,7 +747,8 @@ load_balancing = "ROUND_ROBIN"
 #   with its frontends in file order. The ids sort bytewise ("10-web" before "20-static", "10-x"
 #   before "9-x"), so name the clusters of rules whose order matters accordingly, and keep
 #   overlapping PRE (or POST) rules mutually exclusive. TREE rules follow hostname specificity,
-#   then the path rules of one hostname, where the same order decides between method-less
+#   where the same order decides between two regex hostnames that overlap, then the path rules
+#   of one hostname, where it decides between method-less
 #   EQUALS / REGEX / REGEX_PATH rules. See "Rule order within `PRE` and `POST`" in
 #   doc/configure.md
 # - sticky_session = false # activates sticky sessions for this cluster
