@@ -11,7 +11,9 @@
 //! partial normalizations a backend may apply instead — selects another
 //! frontend than its raw target, and any request whose path does not start
 //! with `/` (other than an empty path, a bare query and `OPTIONS *`), and
-//! forwards every other request exactly as before.
+//! forwards every other request exactly as before. The readings follow each
+//! of the decodings a backend may apply first: escapes of reserved and
+//! non-ASCII bytes, an encoded `/`, and an encoded or raw `\` read as `/`.
 //!
 //! The configuration is the report's: one cluster, three frontends on one
 //! host — `/` open, `/admin` with `required_auth`, `/internal` with
@@ -26,6 +28,9 @@
 //! 2. [`test_h2_non_canonical_spellings_of_a_protected_path_are_refused`]
 //! 3. [`test_a_single_catch_all_frontend_forwards_every_spelling_unchanged`]
 //! 4. [`test_h2_a_single_catch_all_frontend_forwards_every_spelling_unchanged`]
+//! 5. [`test_h1_encoded_and_backslash_separators_are_refused`]
+//! 6. [`test_h2_encoded_and_backslash_separators_are_refused`]
+//! 7. [`test_h1_a_bare_query_is_routed_under_the_root`]
 
 use std::{
     io::{Read, Write},
@@ -486,9 +491,10 @@ fn accept_within(backend: &mut SyncBackend, client_id: usize) -> bool {
     }
 }
 
-/// On a host whose only frontend is `/`, every canonical form selects the
-/// same frontend, so a non-canonical target is forwarded, and forwarded byte
-/// for byte: the router never rewrites the path it checks.
+/// On a host whose only frontend is `/`, every reading selects the same
+/// frontend, so a non-canonical target is forwarded, and forwarded byte for
+/// byte, encoded and backslash separators included: the router never rewrites
+/// the path it checks.
 fn try_a_single_catch_all_frontend_forwards_every_spelling_unchanged() -> State {
     let front_address = create_local_address();
     let back_address = create_local_address();
@@ -513,9 +519,18 @@ fn try_a_single_catch_all_frontend_forwards_every_spelling_unchanged() -> State 
     worker.read_to_last();
 
     let mut failed = false;
-    for (client_id, path) in ["//a/./b", "/%61/x", "/a/../../b?c=/../d"]
-        .into_iter()
-        .enumerate()
+    for (client_id, path) in [
+        "//a/./b",
+        "/%61/x",
+        "/a/../../b?c=/../d",
+        "/files/a%2Fb.txt",
+        "/x%2F..%2F..%2Fy",
+        "/a%5Cb",
+        "/x\\..\\..\\y",
+        "/%40admin/x",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut client = Client::new(
             "CANONICAL-ONE",
@@ -615,7 +630,17 @@ fn try_h2_a_single_catch_all_frontend_forwards_every_spelling_unchanged() -> Sta
         recording_handler(),
     );
 
-    let paths = ["//a/./b", "/%61/x", "/a/../../b?c=/../d", "/%61dmin/../x"];
+    let paths = [
+        "//a/./b",
+        "/%61/x",
+        "/a/../../b?c=/../d",
+        "/%61dmin/../x",
+        "/files/a%2Fb.txt",
+        "/x%2F..%2F..%2Fy",
+        "/a%5Cb",
+        "/x\\..\\..\\y",
+        "/%40admin/x",
+    ];
     let frames = h2_streams(front_socket, &paths);
     log_frames("CANONICAL-H2-ONE", &frames);
     let mut failed = contains_goaway(&frames);
@@ -655,6 +680,329 @@ fn test_h2_a_single_catch_all_frontend_forwards_every_spelling_unchanged() {
             2,
             "path canonicalization: H2 single catch-all frontend forwards every spelling unchanged",
             try_h2_a_single_catch_all_frontend_forwards_every_spelling_unchanged,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test 5: encoded and backslash separators, reserved and non-ASCII escapes
+// =========================================================================
+
+/// Spellings a decoding backend reads under a protected frontend: an encoded
+/// `/` (Python's `unquote`, Go's `URL.Path`, Node's `decodeURIComponent`), a
+/// raw `\` (Node's `URL`), an encoded `\` (IIS, by its documentation), the
+/// escape of a reserved or non-ASCII byte (Go's `ParseRequestURI`, Python's
+/// `unquote`), in either hex case, and the dot segments Node's `URL` reads
+/// before it decodes anything. None of them may reach the backend.
+const SEPARATOR_BYPASSES: &[&str] = &[
+    "/%2Fadmin/secret.txt",
+    "/x%2F..%2Fadmin/secret.txt",
+    "/x%2f..%2fadmin/secret.txt",
+    "/%5Cadmin/secret.txt",
+    "/x%5C..%5Cadmin/secret.txt",
+    "/x%5c..%5cadmin/secret.txt",
+    "/x\\..\\admin/secret.txt",
+    "/\\admin/secret.txt",
+    // A WHATWG URL parser reads `\` as `/` and removes the dot segment
+    // before anything decodes the escape: `/admin/secret.txt`.
+    "/a%2Fa/..\\admin/secret.txt",
+    "/a%2Fa\\..\\admin/secret.txt",
+    "/a%5Ca/..\\admin/secret.txt",
+    "/a%5Ca\\..\\admin/secret.txt",
+    // The same parser, then decoding, then normalizing again.
+    "/a%2Fa/../x%2F..%2Fadmin/secret.txt",
+    "/%2Finternal/data.txt",
+    "/x%2F..%2Finternal/data.txt",
+    "/x%2f..%2finternal/data.txt",
+    "/%5Cinternal/data.txt",
+    "/x%5C..%5Cinternal/data.txt",
+    "/x\\..\\internal/data.txt",
+    // A backend that decodes `%2F` and merges slashes, and dispatches
+    // without resolving dot segments, reads `/admin/../x`.
+    "/%2Fadmin/../x",
+    // From `/api` into `/admin`.
+    "/api/a%2F..%2F..%2Fadmin/secret.txt",
+    "/%40admin/x",
+    "/%40admin/../x",
+    "/%C3%A1rea/x",
+    "/%c3%a1rea/x",
+    "/%C3%a1rea/x",
+];
+
+/// The report's frontends, with `/@admin` and `/área` behind Basic auth too,
+/// and `/api` open.
+fn separator_frontends(front_address: SocketAddr) -> Vec<RequestHttpFrontend> {
+    let mut frontends = report_frontends(front_address).to_vec();
+    for path in ["/@admin", "/\u{e1}rea"] {
+        frontends.push(RequestHttpFrontend {
+            path: PathRule::prefix(path.to_owned()),
+            required_auth: Some(true),
+            ..Worker::default_http_frontend(CLUSTER, front_address)
+        });
+    }
+    frontends.push(RequestHttpFrontend {
+        path: PathRule::prefix("/api".to_owned()),
+        ..Worker::default_http_frontend(CLUSTER, front_address)
+    });
+    frontends
+}
+
+/// The requests forwarded among the controls of tests 5 and 6, as the
+/// backend must receive them: byte for byte.
+const FORWARDED_CONTROLS: [&str; 5] = [
+    "/files/a%2Fb.txt",
+    "/api/items/a%2Fb",
+    "/%252Fadmin/secret.txt",
+    "/files/a\\b.txt",
+    "//cdn/img.png",
+];
+
+/// To SEE THIS RED: in `Decoding::writes` (`lib/src/router/canonical_path.rs`)
+/// return `None` for every byte that is not unreserved, make
+/// `Decoding::reads_backslash` return `false`, and make `stage_reads` answer
+/// `stage == Stage::AsSent`: every line answers 200 and reaches the backend,
+/// as on the parent fix.
+fn try_h1_encoded_and_backslash_separators_are_refused() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = http_worker("SEPARATOR-H1", front_address);
+    worker.send_proxy_request_type(RequestType::AddCluster(auth_cluster()));
+    for frontend in separator_frontends(front_address) {
+        worker.send_proxy_request_type(RequestType::AddHttpFrontend(frontend));
+    }
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        CLUSTER,
+        format!("{CLUSTER}-0"),
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "SEPARATOR_BACKEND",
+        back_address,
+        RequestLines::default(),
+        recording_handler(),
+    );
+
+    let mut failed = false;
+    for path in SEPARATOR_BYPASSES {
+        let status = h1_status(front_address, path, None);
+        println!("SEPARATOR-H1 GET {path} -> {status}");
+        failed |= status != "400";
+    }
+    for (path, authorization, expected) in [
+        ("/admin/secret.txt", None, "401"),
+        ("/internal/data.txt", None, "401"),
+        ("/@admin/x", None, "401"),
+        ("/admin/secret.txt", Some("admin:secret"), "200"),
+    ]
+    .into_iter()
+    .chain(FORWARDED_CONTROLS.iter().map(|path| (*path, None, "200")))
+    {
+        let status = h1_status(front_address, path, authorization);
+        println!("SEPARATOR-H1 GET {path} ({authorization:?}) -> {status}, expected {expected}");
+        failed |= status != expected;
+    }
+
+    let divergences = read_counter(&mut worker, DIVERGENCE_COUNTER);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let mut received = backend
+        .stop_and_get_aggregator()
+        .map(|lines| lines.0)
+        .unwrap_or_default();
+    received.sort();
+    let mut expected: Vec<String> = std::iter::once("/admin/secret.txt")
+        .chain(FORWARDED_CONTROLS)
+        .map(|path| format!("GET {path} HTTP/1.1"))
+        .collect();
+    expected.sort();
+    println!(
+        "SEPARATOR-H1: divergences={divergences} received={received:?} stopped={stopped} failed={failed}"
+    );
+    if !failed && divergences == SEPARATOR_BYPASSES.len() as i64 && received == expected && stopped
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_encoded_and_backslash_separators_are_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "path canonicalization: H1 encoded and backslash separators are refused",
+            try_h1_encoded_and_backslash_separators_are_refused,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test 6: the same over HTTP/2
+// =========================================================================
+
+/// Test 5 as HTTP/2 streams on one connection. The HTTP/2 decoder accepts a
+/// raw `\` in `:path` (it refuses control bytes only), so the backslash lines
+/// reach the router and are refused there, like over HTTP/1.1.
+fn try_h2_encoded_and_backslash_separators_are_refused() -> State {
+    let front_port = provide_port();
+    let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
+    let front_socket: SocketAddr = front_address.clone().into();
+    let back_address = create_local_address();
+    let mut worker = https_worker(
+        "SEPARATOR-H2",
+        auth_cluster(),
+        &separator_frontends(front_socket),
+        front_address,
+        back_address,
+    );
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "SEPARATOR_H2_BACKEND",
+        back_address,
+        RequestLines::default(),
+        recording_handler(),
+    );
+
+    let controls = [
+        ("/admin/secret.txt", 401),
+        ("/internal/data.txt", 401),
+        ("/@admin/x", 401),
+    ]
+    .into_iter()
+    .chain(FORWARDED_CONTROLS.iter().map(|path| (*path, 200)));
+    let requests: Vec<(u32, &str, u16)> = SEPARATOR_BYPASSES
+        .iter()
+        .map(|path| (*path, 400))
+        .chain(controls)
+        .zip((1u32..).step_by(2))
+        .map(|((path, status), stream_id)| (stream_id, path, status))
+        .collect();
+    let paths: Vec<&str> = requests.iter().map(|(_, path, _)| *path).collect();
+    let frames = h2_streams(front_socket, &paths);
+    log_frames("SEPARATOR-H2", &frames);
+
+    let mut failed = contains_goaway(&frames);
+    for (stream_id, path, status) in &requests {
+        let answered = stream_status_matches(&frames, *stream_id, *status);
+        println!("SEPARATOR-H2 stream {stream_id} GET {path} -> expected {status}: {answered}");
+        failed |= !answered;
+    }
+
+    let divergences = read_counter(&mut worker, DIVERGENCE_COUNTER);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let mut received = backend
+        .stop_and_get_aggregator()
+        .map(|lines| lines.0)
+        .unwrap_or_default();
+    received.sort();
+    let mut expected: Vec<String> = FORWARDED_CONTROLS
+        .iter()
+        .map(|path| format!("GET {path} HTTP/1.1"))
+        .collect();
+    expected.sort();
+    println!(
+        "SEPARATOR-H2: divergences={divergences} received={received:?} stopped={stopped} failed={failed}"
+    );
+    if !failed && divergences == SEPARATOR_BYPASSES.len() as i64 && received == expected && stopped
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_encoded_and_backslash_separators_are_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "path canonicalization: H2 encoded and backslash separators are refused",
+            try_h2_encoded_and_backslash_separators_are_refused,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test 7: an absolute-form target with an empty path and a query
+// =========================================================================
+
+/// kawa hands the router `?x` for `GET http://localhost?x`, and forwards the
+/// target as sent. With a frontend whose `path` is omitted beside a protected
+/// `path = "/"`, the router now looks the request up as `/?x`: it gets the
+/// protected frontend's 401 and never reaches the backend.
+///
+/// To SEE THIS RED: in `Router::lookup_with_headers` (`lib/src/router/mod.rs`)
+/// make the `rooted` condition `false`: the request is served by the
+/// path-less frontend, 200, without credentials.
+fn try_h1_a_bare_query_is_routed_under_the_root() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = http_worker("BARE-QUERY-H1", front_address);
+    worker.send_proxy_request_type(RequestType::AddCluster(auth_cluster()));
+    for frontend in [
+        RequestHttpFrontend {
+            required_auth: Some(true),
+            ..Worker::default_http_frontend(CLUSTER, front_address)
+        },
+        RequestHttpFrontend {
+            path: PathRule::prefix(String::new()),
+            ..Worker::default_http_frontend(CLUSTER, front_address)
+        },
+    ] {
+        worker.send_proxy_request_type(RequestType::AddHttpFrontend(frontend));
+    }
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        CLUSTER,
+        format!("{CLUSTER}-0"),
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "BARE_QUERY_BACKEND",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+
+    let mut failed = false;
+    for (path, authorization, expected) in [
+        ("http://localhost?x", None, "401"),
+        ("http://localhost?/../admin/secret.txt", None, "401"),
+        ("/", None, "401"),
+        ("http://localhost?x", Some("admin:secret"), "200"),
+    ] {
+        let status = h1_status(front_address, path, authorization);
+        println!("BARE-QUERY-H1 GET {path} ({authorization:?}) -> {status}, expected {expected}");
+        failed |= status != expected;
+    }
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    let forwarded = backend
+        .stop_and_get_aggregator()
+        .map_or(usize::MAX, |aggregator| aggregator.requests_received);
+    println!("BARE-QUERY-H1: forwarded={forwarded} stopped={stopped} failed={failed}");
+    if !failed && forwarded == 1 && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_a_bare_query_is_routed_under_the_root() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "path canonicalization: H1 a bare query is routed under the root",
+            try_h1_a_bare_query_is_routed_under_the_root,
         ),
         State::Success,
     );

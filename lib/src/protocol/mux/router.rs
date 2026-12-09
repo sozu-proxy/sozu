@@ -3341,14 +3341,16 @@ mod tests {
     ///
     /// The divergence check runs first, in the lookup: a `..` or `%2e%2e`
     /// that takes the request out of its frontend under a reading is refused
-    /// there and never reaches the rewrite, on every frontend alike. The
-    /// `..;` spelling, an ordinary name to every reading, selects the same
-    /// frontend and is refused by the rewrite check, so each frontend that
-    /// pins the order of the rewrite check against its own policy carries
-    /// both spellings. A `..` that every reading resolves back into the same
-    /// frontend (`/files/../files/x`, `/go/../go/x`, any `..` on a host whose
-    /// only frontend is a catch-all) reaches the rewrite check too, in each of
-    /// its spellings.
+    /// there and never reaches the rewrite, on every frontend alike, and so is
+    /// a `..` followed by `%2f` or `\`, which a reading decodes or reads as
+    /// `/`. The `..;` spelling, an ordinary name to every reading, selects the
+    /// same frontend and is refused by the rewrite check, so each frontend
+    /// that pins the order of the rewrite check against its own policy
+    /// carries both spellings. A `..` that every reading resolves back into
+    /// the same frontend (`/files/../files/x`, `/files/..%2ffiles/x`,
+    /// `/files/..\files/x`, `/go/../go/x`, any `..` on a host whose only
+    /// frontend is a catch-all) reaches the rewrite check too, in each of its
+    /// spellings.
     ///
     /// To SEE THIS RED: delete the rewritten-path check that follows the
     /// HSTS hoist in `Router::route_from_request`. The forwarding bypasses
@@ -3359,7 +3361,14 @@ mod tests {
     /// `/strip?q`, `/old` and `/old?x=1`, which are then refused. Making
     /// `Router::refuse_divergent_path` (`lib/src/router/canonical_path.rs`)
     /// return `Ok(())` at once reddens every `Diverged` row: the rewrite
-    /// check then refuses them, or a deny frontend answers its 401.
+    /// check then refuses them, or a deny frontend answers its 401. Making
+    /// `Decoding::writes` keep `%2F` and `%5C` encoded, `Decoding::reads_backslash`
+    /// answer `false` and `stage_reads` answer `stage == Stage::AsSent` (all
+    /// in `lib/src/router/canonical_path.rs`) reddens the `/files/..%2f` and
+    /// `/files/..\` rows that leave `/files/`, which the rewrite check then
+    /// refuses instead. Making `separator_len` count `/` alone reddens the
+    /// `/files/..%2ffiles/x` and `/files/..\files/x` rows, which are then
+    /// forwarded.
     #[test]
     fn a_rewritten_path_that_leaves_its_template_is_refused_before_redirect_or_forward() {
         use Expect::{Diverged, Forwarded, LegacyHttpsRedirect, Redirected, Refused, Unauthorized};
@@ -3539,8 +3548,10 @@ mod tests {
                 "/files/%2e%2e/tenant-b/secret",
                 Diverged,
             ),
-            ("files.example.com", "/files/..%2ftenant-b/secret", Refused),
-            ("files.example.com", "/files/..\\tenant-b/secret", Refused),
+            // `%2f` and `\` are separators to a reading too, so these leave
+            // `/files/` there and never reach the rewrite.
+            ("files.example.com", "/files/..%2ftenant-b/secret", Diverged),
+            ("files.example.com", "/files/..\\tenant-b/secret", Diverged),
             ("files.example.com", "/files/./secret", Refused),
             (
                 "files.example.com",
@@ -3563,6 +3574,8 @@ mod tests {
             ("files.example.com", "/files/.%2e/files/x", Refused),
             ("files.example.com", "/files/%2e./files/x", Refused),
             ("files.example.com", "/files/%2e%2e/files/x", Refused),
+            ("files.example.com", "/files/..%2ffiles/x", Refused),
+            ("files.example.com", "/files/..\\files/x", Refused),
             ("files.example.com", "/files/x/..?x=1", Refused),
             ("strip.example.com", "/strip.evil/x", Refused),
             ("strip.example.com", "/strip@evil/x", Refused),

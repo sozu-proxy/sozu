@@ -109,9 +109,11 @@ const INVALID_PATH_COUNTER: &str = "h2.headers.rejected.invalid_path";
 /// into `/tenant-a/…` with a segment named `.` or `..` — raw or `%2e`-encoded
 /// in either case or mixed, followed or preceded by `/`, `%2f`, `%2F`, `\`,
 /// `%5c` or `%5C`, at the end of the path, before the query, or before a path
-/// parameter `;`, `%3b` or `%3B`; the last six of them are a `..` that leaves
-/// `/files/` and comes back, or stays inside it, which every reading resolves
-/// into `/files/` again. Frontend (b) turns the next three into a path that
+/// parameter `;`, `%3b` or `%3B`; the last twelve of them are a `..` that
+/// leaves `/files/` and comes back, or stays inside it, which every reading
+/// resolves into `/files/` again: a reading decodes `%2f` and `%5c` and reads
+/// `\` as `/`, so a `..` next to one of them that does not come back is a
+/// [`DIVERGED`] line. Frontend (b) turns the next three into a path that
 /// does not start with `/`: `.evil/x`, `@evil/x` and the absolute-form
 /// `http://internal.example/x`. Frontend (c) turns the next three into the
 /// `Location` paths `.evil.example/`, `@evil.example/x` and `/../go/x`,
@@ -119,12 +121,6 @@ const INVALID_PATH_COUNTER: &str = "h2.headers.rejected.invalid_path";
 /// `http://localhostx`, and frontend (f) turns the last one into
 /// `/tenant a/x`, whose SP the template wrote and the request does not carry.
 const REFUSED: &[&str] = &[
-    "/files/..%2ftenant-b/secret",
-    "/files/..%2Ftenant-b/secret",
-    "/files/a%2f..%2f..%2ftenant-b/secret",
-    "/files/..\\tenant-b/secret",
-    "/files/..%5ctenant-b/secret",
-    "/files/..%5Ctenant-b/secret",
     "/files/./secret",
     "/files/%2e/secret",
     "/files/x/..",
@@ -139,6 +135,12 @@ const REFUSED: &[&str] = &[
     "/files/.%2e/files/x",
     "/files/%2e./files/x",
     "/files/%2e%2e/files/x",
+    "/files/..%2ffiles/x",
+    "/files/..%2Ffiles/x",
+    "/files/a%2f..%2ffiles/x",
+    "/files/..\\files/x",
+    "/files/..%5cfiles/x",
+    "/files/..%5Cfiles/x",
     "/files/x/..?x=1",
     "/strip.evil/x",
     "/strip@evil/x",
@@ -161,12 +163,19 @@ const REFUSED_ON_ROOT_HOST: &[&str] = &["/../tenant-b/secret"];
 
 /// Request paths with a dot segment that a reading resolves out of the
 /// frontend their raw path selects: frontend (a)'s `..`, raw or `%2e`-encoded
-/// in either case or mixed, and before the query, read `/tenant-b/secret` and
-/// `/`, and frontend (c)'s `/go/../admin` reads `/admin`, none of which a
-/// frontend of this host matches. The divergence check refuses each with a
-/// 400 in the lookup, so its rewrite is never built and never counted in
-/// [`REFUSED_COUNTER`].
+/// in either case or mixed, before the query, or followed or preceded by
+/// `%2f`, `%2F`, `\`, `%5c` or `%5C`, which a reading decodes or reads as
+/// `/`, read `/tenant-b/secret` and `/`, and frontend (c)'s `/go/../admin`
+/// reads `/admin`, none of which a frontend of this host matches. The
+/// divergence check refuses each with a 400 in the lookup, so its rewrite is
+/// never built and never counted in [`REFUSED_COUNTER`].
 const DIVERGED: &[&str] = &[
+    "/files/..%2ftenant-b/secret",
+    "/files/..%2Ftenant-b/secret",
+    "/files/a%2f..%2f..%2ftenant-b/secret",
+    "/files/..\\tenant-b/secret",
+    "/files/..%5ctenant-b/secret",
+    "/files/..%5Ctenant-b/secret",
     "/files/../tenant-b/secret",
     "/files/%2e%2e/tenant-b/secret",
     "/files/%2E%2E/tenant-b/secret",
@@ -346,7 +355,17 @@ fn h1_request(front_address: SocketAddr, host: &str, path: &str) -> String {
 /// (`lib/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
 /// still answered 400, by the rewritten-path check, but it is counted in
 /// [`REFUSED_COUNTER`] and no longer in [`FRAGMENT_COUNTER`], so both counter
-/// comparisons fail.
+/// comparisons fail. Make `Decoding::writes` keep `%2F` and `%5C` encoded,
+/// `Decoding::reads_backslash` answer `false` and `stage_reads` answer
+/// `stage == Stage::AsSent` (`lib/src/router/canonical_path.rs`) and, in a
+/// debug build, the worker panics on `/files/..%2Ffiles/x`: the
+/// `debug_assert!` that ends `Router::refuse_divergent_path`
+/// (`lib/src/router/canonical_path.rs`), which asserts that the check made
+/// between one and `MAX_CHECK_LOOKUPS` lookups, fails, and every request
+/// after it goes unanswered. Make
+/// `separator_len` (`lib/src/protocol/mux/router.rs`) count `/` alone and the
+/// six (a) lines that come back through `%2f`, `\` or `%5c` are answered 200
+/// and reach the backend.
 fn try_rewritten_path_is_validated_h1() -> State {
     const CLUSTER: &str = "rewrite_path_h1_cluster";
     let front_address = create_local_address();
@@ -551,7 +570,11 @@ pub(super) fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, 
 /// (`lib/src/protocol/mux/pkawa.rs`) and the SP stream reaches the
 /// rewritten-path check, which answers it 400 and counts it in
 /// [`REFUSED_COUNTER`]: it is no longer reset, and no longer counted in
-/// [`INVALID_PATH_COUNTER`].
+/// [`INVALID_PATH_COUNTER`]. The two edits that redden the HTTP/1.1 test
+/// redden this one too: the `lib/src/router/canonical_path.rs` edit panics
+/// the worker on the same `debug_assert!`, in a debug build, and the test
+/// then fails when it opens its next connection; the `separator_len` edit
+/// makes the separator (a) streams that come back answer 200.
 fn try_rewritten_path_is_validated_h2() -> State {
     /// The stream whose `:path` carries SP. RFC 9113 §8.3.1 makes `:path` an
     /// RFC 3986 `path-absolute [ "?" query ]`, which holds none, so the
