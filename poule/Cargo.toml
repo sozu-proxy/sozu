@@ -1,0 +1,45 @@
+[package]
+name = "poule"
+description = "A pool of reusable values"
+# Vendored from https://github.com/sozu-proxy/poule at commit de9aaa8e (upstream
+# `master`, ahead of the published 0.3.2 on crates.io: edition 2024 + the
+# windows-sys mmap backend). `repository`/`homepage` keep pointing at the
+# upstream project so the crate's provenance survives the move; the source of
+# truth is now this workspace.
+repository = "https://github.com/sozu-proxy/poule"
+documentation = "https://docs.rs/poule"
+homepage = "https://github.com/sozu-proxy/poule"
+readme = "README.md"
+keywords = ["pool"]
+# MIT, NOT sozu's AGPL/LGPL. This is third-party code (Carl Lerche's `pool`,
+# forked); vendoring it into an AGPL workspace does not and must not relicense
+# it. Keep `LICENSE` beside this manifest.
+license = "MIT"
+authors = [
+  "Carl Lerche <me@carllerche.com>",
+  "Geoffroy Couprie <contact@geoffroycouprie.com>",
+]
+# Aligned with the other workspace members rather than kept at upstream's
+# 0.3.2 / MSRV 1.85.0 — the `rust-toolchain` pin is 1.95.0 anyway, so a lower
+# declared MSRV here would only be misleading.
+version = "2.3.8"
+edition = "2024"
+rust-version = "1.95.0"
+
+[dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+# Upstream keeps its integration tests in `test/`, not `tests/`, so both need an
+# explicit target declaration. Upstream also `exclude`s `test/**/*` from the
+# packaged crate; that exclusion is dropped here so `cargo test --workspace`
+# picks these up like any other member's tests.
+[[test]]
+name = "test"
+path = "test/test.rs"
+
+[[test]]
+name = "buffer"
+path = "test/buffer.rs"

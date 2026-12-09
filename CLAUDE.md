@@ -4,7 +4,7 @@ This file is the primary agent instruction for the repo. It is symlinked to `AGE
 
 # Workspace
 
-Cargo workspace with five members (`resolver = "2"`):
+Cargo workspace with ten members (`resolver = "2"`). The first five are sozu proper; the last five are vendored crates that used to live in their own repos (`sozu-proxy/poule`, and `CleverCloud/sozu-{client,prometheus-connector,pulsar-connector,pki-connector}`) and were moved in-tree, with their versions aligned onto sozu's release train:
 
 - `command/` — `sozu-command-lib` (LGPL-3.0). Protobuf IPC schema, config parser, state, logging macros, channel + SCM FD passing. Control-plane library.
 - `lib/` — `sozu-lib` (AGPL-3.0). Event loop, protocols (H1, H2, TCP, TLS, proxy-protocol), routing, sockets, metrics, buffer pool. Single-threaded mio runtime.
@@ -12,9 +12,15 @@ Cargo workspace with five members (`resolver = "2"`):
 - `e2e/` — `sozu-e2e`. Integration tests that spawn real workers + mock clients/backends. Enables `sozu-lib`'s `e2e-hooks` feature.
 - `sim/` — `sozu-sim` (AGPL-3.0, `publish = false`). Test-only home for moonpool-sim-driven deterministic simulations of the sans-io cores. The harness lives in `sim/tests/udp_simulation.rs`; moonpool-sim + tokio are **dev-dependencies** so the async closure never enters `sozu-lib`/`sozu` (the no-`async fn`-in-`lib/` rule holds). Requires `--cfg tokio_unstable` (moonpool's `RngSeed` runtime seeding), but **scoped to the sim build only** — the moonpool dev-deps live under `[target.'cfg(tokio_unstable)'.dev-dependencies]` and the test is `#![cfg(tokio_unstable)]`-gated, so a plain `cargo test --workspace` compiles `sozu-sim` to an empty 0-test binary and never sets the flag anywhere else. Run the sweep with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
 
+- `poule/` — `poule` (**MIT**, third-party). The slab/mmap buffer pool `lib/src/pool.rs` wraps, vendored from `github.com/sozu-proxy/poule` at commit `de9aaa8e` (upstream `master`, ahead of the published 0.3.2: edition 2024, `compare_and_swap` → `compare_exchange`, and a `windows-sys` mmap backend beside the `libc` one). Not sozu's code and not AGPL — keep `poule/LICENSE` and the MIT header in its manifest. Its version/edition/MSRV track the other members; its upstream `exclude` of `test/**` is dropped so `test/{test,buffer}.rs` build as normal workspace test targets.
+- `sozu-client/` — `sozu-client`. Async (tokio + `bb8` pool) client over sozu's unix command socket; the library the three connectors are built on. **It is async, and that is fine** — the no-`async fn` rule is a constraint on `lib/` and `bin/` only, exactly as it already is for `e2e/` and `sim/`. Vendored from `CleverCloud/sozu-client`.
+- `sozu-prometheus-connector/`, `sozu-pulsar-connector/`, `sozu-pki-connector/` — **Apache-2.0**, the official companion connectors (metrics over HTTP, Pulsar-driven hot reload, filesystem certificate loading). Each is an application built on `sozu-client` + `sozu-command-lib`, talking to a running sozu over its command socket rather than linking the proxy. They do NOT link `sozu-lib`. Vendored from the `CleverCloud` org; keep their Apache-2.0 licenses — the workspace is otherwise AGPL/LGPL and these must not be relicensed. `sozu-pulsar-connector` and `sozu-pki-connector` are still `edition = "2021"` while everything else is 2024; that is deliberate (an edition bump is a separate, testable change) and harmless, since `resolver = "2"` is set workspace-wide.
+
+**`default-members` excludes `sozu-client` and the three connectors.** A bare `cargo build`/`test`/`clippy` at the root therefore still covers only the proxy and `poule`, exactly as before they moved in-tree — reach them with `-p`, e.g. `cargo clippy -p sozu-pki-connector --all-targets -- -D warnings`. They have never been run through this workspace's `-D warnings` gate, and upstream used its own lint settings, so expect drift the first time. Note `cargo +nightly fmt --all` ignores `default-members` and DOES cover them.
+
 `fuzz/` is an out-of-workspace cargo-fuzz crate with six targets: `fuzz_frame_parser`, `fuzz_hpack_decoder`, `fuzz_hpack_roundtrip`, `fuzz_udp_flow`, `fuzz_tcp_clienthello`, `fuzz_command_channel`.
 
-Dependency graph: `lib → command`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → lib` (dev-only, + moonpool-sim).
+Dependency graph: `lib → command + poule`; `command → poule`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → lib` (dev-only, + moonpool-sim); `sozu-client → command`; each connector `→ sozu-client + command`. `poule` is a leaf: `libc` only (plus `windows-sys` on Windows). Note the connector half of the graph never reaches `lib`, so a change to the proxy's protocol code cannot break them, and a connector's async dependency tree never enters the proxy.
 
 # Build
 
@@ -148,6 +154,7 @@ Crypto-provider features (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `
 # Gotchas
 
 - **`protoc` missing** = `command/build.rs` fails before any Rust compiles. CI installs `protobuf-compiler` explicitly.
+- **`sozu-pulsar-connector` needs a system OpenSSL.** `pulsar` → `native-tls` → `openssl-sys`, which fails its build script with "Could not find directory of OpenSSL installation" unless the dev headers are discoverable (`OPENSSL_DIR`, or `OPENSSL_INCLUDE_DIR` + `OPENSSL_LIB_DIR`). This is a *new* system prerequisite that sozu proper never had — the proxy's own OpenSSL path (`crypto-openssl`/`rustls-openssl`) is opt-in and off by default. It does not affect a normal build, because `default-members` excludes the connectors, but `cargo build --workspace` and any CI job that adds them will need it.
 - **`rust-toolchain` pins `1.95.0`** — local builds must match the minimum required by the Pulsar test client. CI still exercises stable/beta/nightly.
 - **Release strips `DEBUG`/`TRACE` logs** unless built with `--features logs-debug,logs-trace`.
 - **Repro for event-loop / zombie bugs**: `worker_count = 1`, `worker_automatic_restart = false`, `RUST_BACKTRACE=1`.

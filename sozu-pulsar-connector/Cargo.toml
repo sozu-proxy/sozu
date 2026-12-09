@@ -1,0 +1,40 @@
+# Vendored from https://github.com/CleverCloud/sozu-pulsar-connector at commit
+# 2412e2d. The version was aligned to the Sōzu workspace release train
+# (upstream was 0.3.0); dependency versions and features now come from the
+# root [workspace.dependencies] table. Still Apache-2.0, unlike the rest of
+# this workspace — do not relicense.
+
+[package]
+name = "sozu-pulsar-connector"
+description = "Consume Sōzu configuration requests from Apache Pulsar and send them to Sōzu in batches"
+homepage = "https://github.com/CleverCloud/sozu-pulsar-connector"
+documentation = "https://github.com/CleverCloud/sozu-pulsar-connector/blob/main/README.md"
+version = "2.3.8"
+rust-version = "1.95.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/CleverCloud/sozu-pulsar-connector"
+authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+
+[dependencies]
+axum = { workspace = true, features = ["http2", "tokio"] }
+config = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+futures = { workspace = true }
+hostname = { workspace = true }
+mime = { workspace = true }
+paw = { workspace = true }
+prometheus = { workspace = true }
+prost = { workspace = true }
+pulsar = { workspace = true, features = ["compression", "telemetry", "tokio-runtime"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sentry = { workspace = true, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry-tracing = { workspace = true }
+sozu-client = { workspace = true }
+sozu-command-lib = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "signal", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

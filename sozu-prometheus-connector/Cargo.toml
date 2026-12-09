@@ -1,0 +1,37 @@
+# Vendored from https://github.com/CleverCloud/sozu-prometheus-connector at
+# commit 6691eec. `version` was aligned to the workspace release train
+# (upstream was 0.5.4); every dependency now resolves through the root
+# [workspace.dependencies] table.
+
+[package]
+name = "sozu-prometheus-connector"
+description = "This application retrieve internals metrics of Sōzu and format them into prometheus"
+homepage = "https://github.com/CleverCloud/sozu-prometheus-connector"
+documentation = "https://github.com/CleverCloud/sozu-prometheus-connector/blob/main/README.md"
+version = "2.3.8"
+rust-version = "1.95.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/CleverCloud/sozu-prometheus-connector"
+authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+axum = { workspace = true, features = ["tokio"] }
+config = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+mime = { workspace = true }
+paw = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sentry = { workspace = true }
+sentry-tracing = { workspace = true }
+sozu-client = { workspace = true }
+sozu-command-lib = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+urlencoding = { workspace = true }

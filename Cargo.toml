@@ -1,12 +1,43 @@
 [workspace]
-members = ["lib", "command", "bin", "e2e", "sim"]
+members = [
+  "lib",
+  "command",
+  "bin",
+  "e2e",
+  "sim",
+  # Vendored third-party / companion crates (see CLAUDE.md).
+  "poule",
+  "sozu-client",
+  "sozu-prometheus-connector",
+  "sozu-pulsar-connector",
+  "sozu-pki-connector",
+]
+# Keeps a bare `cargo build`/`test`/`clippy` at the workspace root meaning what
+# it meant before the connectors moved in-tree: the proxy and the crates it
+# links. Without this, the `Dockerfile`'s root `cargo vendor --locked` +
+# `cargo build --release --frozen` would pull the connectors' async trees
+# (axum, pulsar, sentry/reqwest, tracing-subscriber) into every release image
+# build — for binaries that image does not even copy out, since it ships only
+# `target/release/sozu`.
+#
+# `poule` is in here because `sozu-lib`/`sozu-command-lib` link it, so it is
+# compiled either way and should stay under the clippy/test gates. The
+# connectors and `sozu-client` are NOT: they are separate applications that
+# never link `sozu-lib`. Build or test them explicitly with `-p`, e.g.
+# `cargo clippy -p sozu-pki-connector --all-targets`. Add them here (or give
+# them their own CI job) once they have been run through this workspace's
+# `-D warnings` gate — see the note in CLAUDE.md.
+default-members = ["lib", "command", "bin", "e2e", "sim", "poule"]
 resolver = "2" # consistent with rust edition 2024, see https://doc.rust-lang.org/cargo/reference/resolver.html#features
 
 [workspace.dependencies]
 anyhow = "^1.0.105"
 async-trait = "^0.1.92"
+axum = "^0.8.9"
 base64 = "^0.23.1"
+bb8 = "^0.9.1"
 clap = "^4.6.10"
+config = "^0.15.27"
 cookie-factory = "^0.3.3"
 flate2 = "^1.1.11"
 futures = "^0.3.34"
@@ -15,6 +46,7 @@ hdrhistogram = "^7.6.0"
 hex = "^0.4.3"
 hickory-proto = "^0.26.4"
 hmac = { version = "^0.13.0", features = ["zeroize"] }
+hostname = "^0.4.2"
 http-body-util = "^0.1.5"
 hyper = "^1.13.0"
 hyper-rustls = { version = "^0.27.10", default-features = false }
@@ -28,6 +60,7 @@ libc = "^0.2.191"
 log = "^0.4.35"
 magnetar = { package = "magnetar-driver", version = "^2.2.0", default-features = false }
 memchr = "^2.8.3"
+mime = "^0.3.18"
 mio = "^1.2.5"
 mongodb = { version = "^3.10.2", default-features = false }
 moonpool-sim = "^0.8.0"
@@ -37,10 +70,16 @@ nom = "^8.0.0"
 num_cpus = "^1.17.0"
 paw = "^1.0.0"
 pool = "^0.1.4"
-poule = "^0.3.2"
+poule = { version = "^2.3.8", path = "poule" }
 prettytable-rs = { version = "^0.10.0", default-features = false }
+prometheus = "^0.14.0"
 prost = "^0.14.6"
 prost-build = "^0.14.6"
+pulsar = { version = "^6.9.1", default-features = false, features = [
+  "compression",
+  "telemetry",
+  "tokio-runtime",
+] }
 criterion = { version = "^0.8.2", features = ["html_reports"] }
 quickcheck = "^1.1.0"
 rand = "^0.10.4"
@@ -57,12 +96,21 @@ rustls = { version = "^0.23.48", default-features = false, features = [
   "tls12",
 ] }
 rusty_ulid = "^2.0.2"
+sentry = { version = "^0.49.6", default-features = false, features = [
+  "backtrace",
+  "contexts",
+  "panic",
+  "reqwest",
+  "rustls",
+] }
+sentry-tracing = "^0.49.6"
 serde = "^1.0.229"
 serde_json = "^1.0.154"
 serial_test = "^4.0.1"
 sha2 = "^0.11.3"
 slab = "^0.4.12"
 socket2 = "^0.6.5"
+sozu-client = { version = "^2.3.8", path = "sozu-client" }
 sozu-command-lib = { version = "^2.3.8", path = "command" }
 sozu-lib = { version = "^2.3.8", path = "lib", default-features = false }
 subtle = "^2.6.1"
@@ -77,6 +125,12 @@ toml = { version = "^1.2.3", features = ["preserve_order"] }
 tonic = { version = "^0.14.9", default-features = false }
 tonic-prost = "^0.14.9"
 tonic-prost-build = "^0.14.9"
+tracing = "^0.1.44"
+tracing-subscriber = "^0.3.23"
+urlencoding = "^2.1.3"
+# Only `poule` needs it (its Windows mmap backend), but every member declares
+# its deps through the workspace, so it is declared here too.
+windows-sys = { version = "^0.61.0", features = ["Win32_System_Memory"] }
 x509-parser = "^0.18.1"
 zeroize = "^1.9.2"
 
