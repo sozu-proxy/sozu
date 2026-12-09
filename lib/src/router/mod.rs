@@ -2800,6 +2800,128 @@ impl RewriteParts {
     }
 }
 
+/// Upper bound, in bytes, on the name a `rewrite_host` template may produce,
+/// an optional trailing dot not counted: the 253 octets of a domain name's
+/// dotted text form (255 on the wire, RFC 1035 §2.3.4). It bounds what a
+/// capture can put in the authority, not what DNS resolves: a label is not
+/// held to 63 bytes.
+pub(crate) const MAX_REWRITTEN_HOST_NAME_LENGTH: usize = 253;
+
+/// Why [`check_rewritten_host`] refused the host a frontend's `rewrite_host`
+/// template produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RewrittenHostRefusal {
+    /// The part before the port is neither a name of labels of ASCII
+    /// letters, digits, `-` and `_` separated by single dots, nor a bracketed
+    /// IPv6 literal: empty, an empty label, userinfo, a path, a query, a
+    /// fragment, a percent-encoding, a space, a quote, a byte above 0x7E.
+    NotAHostname,
+    /// The name is longer than [`MAX_REWRITTEN_HOST_NAME_LENGTH`] bytes.
+    TooLong,
+    /// What follows the host is not `:` and a port 1..=65535 written with 1
+    /// to 5 digits: `a:`, `a:0`, `a:65536`, `a:1:2`, `[::1]x`.
+    InvalidPort,
+}
+
+impl RewrittenHostRefusal {
+    /// The closed word logged and carried by
+    /// `RetrieveClusterError::RewrittenHostRefused`; never request bytes.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAHostname => "not_a_hostname",
+            Self::TooLong => "too_long",
+            Self::InvalidPort => "invalid_port",
+        }
+    }
+}
+
+/// Whether `name` is a non-empty sequence of labels of ASCII letters, digits,
+/// `-` and `_` separated by single dots, an optional single trailing dot
+/// included, no longer than [`MAX_REWRITTEN_HOST_NAME_LENGTH`] bytes without
+/// it. `_` is accepted: an operator literal such as `a_b.internal` is a valid
+/// backend name although the inbound `Host` parser only admits it under
+/// `tolerant-http1-parser`.
+fn check_rewritten_host_name(name: &[u8]) -> Result<(), RewrittenHostRefusal> {
+    let unrooted = name.strip_suffix(b".").unwrap_or(name);
+    let well_formed = !unrooted.is_empty()
+        && unrooted.split(|byte| *byte == b'.').all(|label| {
+            !label.is_empty()
+                && label
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        });
+    if !well_formed {
+        return Err(RewrittenHostRefusal::NotAHostname);
+    }
+    debug_assert!(
+        unrooted.is_ascii() && !unrooted.starts_with(b".") && !unrooted.ends_with(b"."),
+        "a well-formed name is ASCII and neither starts nor ends with a dot",
+    );
+    if unrooted.len() > MAX_REWRITTEN_HOST_NAME_LENGTH {
+        return Err(RewrittenHostRefusal::TooLong);
+    }
+    Ok(())
+}
+
+/// Whether `port` (what follows the host, `:` included) is empty, or `:`
+/// and 1 to 5 digits whose value is 1..=65535.
+fn check_rewritten_host_port(port: &[u8]) -> Result<(), RewrittenHostRefusal> {
+    let Some(digits) = port.strip_prefix(b":") else {
+        return if port.is_empty() {
+            Ok(())
+        } else {
+            Err(RewrittenHostRefusal::InvalidPort)
+        };
+    };
+    if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(RewrittenHostRefusal::InvalidPort);
+    }
+    let value = digits
+        .iter()
+        .fold(0u32, |value, digit| value * 10 + u32::from(digit - b'0'));
+    debug_assert!(value <= 99_999, "five digits never exceed 99999");
+    if !(1..=u32::from(u16::MAX)).contains(&value) {
+        return Err(RewrittenHostRefusal::InvalidPort);
+    }
+    Ok(())
+}
+
+/// Check the host a frontend's `rewrite_host` template produced before it
+/// becomes the authority sent to the backend or the authority of a redirect
+/// `Location`: it must be `host[:port]`.
+///
+/// `host` is a name [`check_rewritten_host_name`] accepts, or `[`, an address
+/// [`std::net::Ipv6Addr`] parses (hex digits, `:` and `.` only, no zone), and
+/// `]`. `port`, when present, is `:` and 1 to 5 digits whose value is
+/// 1..=65535. Nothing is decoded or normalized, so userinfo (`@`), a path
+/// (`/`, `\`), a query (`?`), a fragment (`#`), a percent-encoding, a space, a
+/// quote and any byte above 0x7E are refused wherever a capture put them.
+pub(crate) fn check_rewritten_host(host: &str) -> Result<(), RewrittenHostRefusal> {
+    let bytes = host.as_bytes();
+    let port = if let Some(bracketed) = bytes.strip_prefix(b"[") {
+        let Some(close) = bracketed.iter().position(|byte| *byte == b']') else {
+            return Err(RewrittenHostRefusal::NotAHostname);
+        };
+        let literal = &host[1..=close];
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(RewrittenHostRefusal::NotAHostname);
+        }
+        &bracketed[close + 1..]
+    } else {
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == b':')
+            .unwrap_or(bytes.len());
+        check_rewritten_host_name(&bytes[..end])?;
+        &bytes[end..]
+    };
+    debug_assert!(
+        port.len() < bytes.len(),
+        "the port part never holds the whole authority once a host was accepted",
+    );
+    check_rewritten_host_port(port)
+}
+
 /// What to do with the traffic for a routed frontend.
 ///
 /// Built once at frontend registration time. The expensive work (parsing
@@ -2939,7 +3061,9 @@ impl Frontend {
     ///
     /// Returns [`RouterError::InvalidHostRewrite`] /
     /// [`RouterError::InvalidPathRewrite`] when a rewrite template fails to
-    /// parse against the rule's capture caps.
+    /// parse against the rule's capture caps. A `rewrite_host` with no
+    /// placeholder that is not `host[:port]` registers with a `warn`: every
+    /// request to the frontend is then answered 400.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         domain_rule: &DomainRule,
@@ -3068,6 +3192,23 @@ impl Frontend {
         let mut used_capture_host = 0usize;
         let mut used_capture_path = 0usize;
         let rewrite_host_parts = if let Some(p) = rewrite_host {
+            // A template with no `$` placeholder is a literal: every request
+            // gets exactly this host, so one `check_rewritten_host` refuses
+            // is answered 400 on every request by `Router::route_from_request`
+            // (`lib/src/protocol/mux/router.rs`). Say so once, and register
+            // the frontend anyway: refusing it would make the loaders that
+            // skip a refused frontend hand its paths to a broader one. A
+            // `silent_close` frontend closes before that check and is not told.
+            if !p.contains('$')
+                && redirect != RedirectPolicy::SilentClose
+                && check_rewritten_host(&p).is_err()
+            {
+                warn!(
+                    "{} Frontend[rewrite_host_bytes={}]: this literal rewrite_host is not host[:port]; every request to this frontend will be answered 400",
+                    log_module_context!(),
+                    p.len(),
+                );
+            }
             Some(
                 RewriteParts::parse(
                     &p,
@@ -7599,6 +7740,208 @@ mod tests {
                 Err(RouterError::InvalidHostRewrite(_)),
             ),
             "a $HOST index past captures_len must be refused at registration",
+        );
+    }
+
+    /// The shape a rewritten host must have: `host[:port]`, where `host` is
+    /// labels of ASCII letters, digits, `-` and `_` separated by single dots
+    /// (one trailing dot allowed, at most 253 bytes without it) or a bracketed
+    /// IPv6 literal, and `port` is 1 to 5 digits valued 1..=65535. Every value
+    /// a `rewrite_host` in the tree or the documentation produces is accepted.
+    ///
+    /// To SEE THIS RED: make `check_rewritten_host` return `Ok(())` at once.
+    #[test]
+    fn a_rewritten_host_must_be_a_name_or_an_ipv6_literal_with_an_optional_port() {
+        use RewrittenHostRefusal::{InvalidPort, NotAHostname, TooLong};
+        let longest = format!("{}.{}", "a".repeat(126), "b".repeat(126));
+        assert_eq!(longest.len(), MAX_REWRITTEN_HOST_NAME_LENGTH);
+        let too_long = format!("{longest}c");
+        for (host, refusal) in [
+            // Userinfo, path, query, fragment, space, percent-encoding.
+            ("a@b", NotAHostname),
+            ("a@evil.example/x.internal", NotAHostname),
+            ("a/b", NotAHostname),
+            ("evil.example/.internal", NotAHostname),
+            ("a?b", NotAHostname),
+            ("evil.example?.internal", NotAHostname),
+            ("a#b", NotAHostname),
+            ("a b", NotAHostname),
+            ("a%2Fb", NotAHostname),
+            ("a\\b", NotAHostname),
+            ("a\"b", NotAHostname),
+            ("<x>.internal", NotAHostname),
+            ("\u{e9}.internal", NotAHostname),
+            ("a\rb", NotAHostname),
+            // Empty, empty labels, a lone or doubled dot.
+            ("", NotAHostname),
+            (".", NotAHostname),
+            ("a..b", NotAHostname),
+            (".a", NotAHostname),
+            ("a..", NotAHostname),
+            (":80", NotAHostname),
+            // Bracketed literals that are not IPv6 addresses.
+            ("[::1", NotAHostname),
+            ("[]", NotAHostname),
+            ("[::g]", NotAHostname),
+            ("[::1%25eth0]", NotAHostname),
+            ("[127.0.0.1]", NotAHostname),
+            // An unbracketed IPv6 address: the name before its first `:` is
+            // empty.
+            ("::1", NotAHostname),
+            // Ports.
+            ("a:", InvalidPort),
+            ("a:0", InvalidPort),
+            ("a:65536", InvalidPort),
+            ("a:100000", InvalidPort),
+            ("a:1:2", InvalidPort),
+            ("a:+1", InvalidPort),
+            ("a:8080.internal", InvalidPort),
+            ("[::1]:", InvalidPort),
+            ("[::1]:0", InvalidPort),
+            ("[::1]x", InvalidPort),
+            ("[::1]]", InvalidPort),
+            // Length, the trailing dot not counted.
+            (too_long.as_str(), TooLong),
+        ] {
+            assert_eq!(
+                check_rewritten_host(host),
+                Err(refusal),
+                "{host:?} must be refused as {refusal:?}",
+            );
+        }
+        let longest_rooted = format!("{longest}.");
+        for host in [
+            "backend.local",
+            "new.example.com",
+            "internal.example.com",
+            "internal.test",
+            "backend.internal",
+            "backend.example.com",
+            "42.internal",
+            "cdn42.example.com",
+            "x-9-1",
+            "tenant1.internal",
+            "a",
+            "a_b.internal",
+            "a.internal.",
+            "-a.internal",
+            "Backend.Internal",
+            "127.0.0.1",
+            "a:1",
+            "a:65535",
+            "a:08080",
+            "backend.internal:8080",
+            "[::1]",
+            "[::1]:8080",
+            "[2001:db8::1]:443",
+            "[::ffff:192.0.2.1]",
+            longest.as_str(),
+            longest_rooted.as_str(),
+        ] {
+            assert_eq!(
+                check_rewritten_host(host),
+                Ok(()),
+                "{host:?} must be accepted"
+            );
+        }
+    }
+
+    /// A `rewrite_host` with no placeholder that is not `host[:port]` still
+    /// registers. Refusing it here would skip the frontend wherever
+    /// `validate_frontend_request` (`bin/src/command/requests.rs`) skips a
+    /// refused one — the configuration file and a saved state — and its
+    /// requests would fall to a broader frontend; registered, every request to
+    /// it is answered 400 by `Router::route_from_request`
+    /// (`lib/src/protocol/mux/router.rs`). Literals that pass and templates
+    /// register as before, and a deny frontend drops its rewrite.
+    ///
+    /// To SEE THIS RED: make `Frontend::new` return
+    /// `RouterError::InvalidHostRewrite` for a literal `check_rewritten_host`
+    /// refuses.
+    #[test]
+    fn a_literal_rewrite_host_that_is_not_a_host_still_registers() {
+        let register = |rewrite_host: &str, redirect: Option<RedirectPolicy>| {
+            let mut front = test_http_frontend();
+            front.path = CommandPathRule::regex("/t/(.*)".to_owned());
+            front.rewrite_host = Some(rewrite_host.to_owned());
+            front.redirect = redirect.map(|policy| policy as i32);
+            Router::new().add_http_front(&front)
+        };
+        for literal in [
+            "a b",
+            "a@evil.example",
+            "evil.example/x",
+            "a..b",
+            "backend:0",
+            "a:1:2",
+        ] {
+            assert!(
+                check_rewritten_host(literal).is_err(),
+                "{literal:?} must be a literal the request-time check refuses",
+            );
+            assert!(
+                register(literal, None).is_ok(),
+                "the literal {literal:?} must register, to be answered 400 per request",
+            );
+            assert!(
+                register(literal, Some(RedirectPolicy::Unauthorized)).is_ok(),
+                "a deny frontend drops {literal:?} with its rewrite and still registers",
+            );
+        }
+        for template in [
+            "backend.local",
+            "new.example.com",
+            "backend.internal:8080",
+            "a_b.internal",
+            "[::1]:8080",
+            "$PATH[1].internal",
+            "$PATH[1]",
+            "$HOST[0].internal",
+        ] {
+            assert!(
+                register(template, None).is_ok(),
+                "{template:?} must register",
+            );
+        }
+    }
+
+    /// The warning a literal `rewrite_host` that is not a host raises when its
+    /// frontend is added names the literal's length, never its bytes, and a
+    /// `silent_close` frontend, which closes before the request-time check,
+    /// raises none.
+    ///
+    /// To SEE THIS RED: log the literal itself in that warning in
+    /// `Frontend::new`, or drop its `silent_close` condition.
+    #[test]
+    fn a_literal_rewrite_host_warning_names_its_length_not_its_bytes() {
+        const LITERAL_SECRET: &str = "REWRITE_HOST_LITERAL_SECRET_SENTINEL";
+        const WARNING: &str = "this literal rewrite_host is not host[:port]";
+
+        let literal = format!("{LITERAL_SECRET} @evil.example");
+        let literal_len = literal.len();
+        let output = crate::capture_test_logs(move || {
+            for redirect in [RedirectPolicy::Forward, RedirectPolicy::SilentClose] {
+                let mut front = test_http_frontend();
+                front.rewrite_host = Some(literal.clone());
+                front.redirect = Some(redirect as i32);
+                Router::new()
+                    .add_http_front(&front)
+                    .expect("a literal rewrite_host that is not a host must register");
+            }
+        });
+
+        assert!(
+            !output.contains(LITERAL_SECRET),
+            "the literal rewrite_host warning leaked the literal: {output}"
+        );
+        assert!(
+            output.contains(&format!("rewrite_host_bytes={literal_len}")),
+            "the literal rewrite_host warning omitted its length: {output}"
+        );
+        assert_eq!(
+            output.matches(WARNING).count(),
+            1,
+            "one warning for the forwarding frontend, none for the silent_close one: {output}"
         );
     }
 

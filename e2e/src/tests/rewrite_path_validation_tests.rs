@@ -457,7 +457,7 @@ fn test_rewritten_path_is_validated_h1() {
 // =========================================================================
 
 /// Every HEADERS block Sōzu sent on `stream_id`, concatenated.
-fn stream_headers(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Vec<u8> {
+pub(super) fn stream_headers(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Vec<u8> {
     frames
         .iter()
         .filter(|(ft, _, sid, _)| *ft == H2_FRAME_HEADERS && *sid == stream_id)
@@ -466,14 +466,14 @@ fn stream_headers(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Vec<u8> 
 }
 
 /// The decoded `:status` of the first HEADERS block on `stream_id`.
-fn stream_status(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Option<u16> {
+pub(super) fn stream_status(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Option<u16> {
     frames
         .iter()
         .find(|(ft, _, sid, _)| *ft == H2_FRAME_HEADERS && *sid == stream_id)
         .and_then(|(_, _, _, payload)| decode_status(payload))
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
@@ -483,7 +483,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// one-byte length prefix (Sōzu sends strings without Huffman coding, and
 /// every value here is shorter than 127 bytes) followed by its bytes, so
 /// `https://localhost/` does not match inside `https://localhost/?x=1`.
-fn carries_literal(headers: &[u8], value: &str) -> bool {
+pub(super) fn carries_literal(headers: &[u8], value: &str) -> bool {
     let length = u8::try_from(value.len())
         .ok()
         .filter(|length| *length < 127)
@@ -514,7 +514,7 @@ fn h2_get_headers_for(authority: &str, path: &str) -> Vec<u8> {
 /// Read frames until every stream of `ids` has ended — a HEADERS or DATA
 /// frame carrying END_STREAM, or an RST_STREAM — or [`H2_ANSWER_BUDGET`]
 /// elapses, and return every frame read.
-fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+pub(super) fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, u8, u32, Vec<u8>)> {
     let deadline = Instant::now() + H2_ANSWER_BUDGET;
     let mut data = Vec::new();
     loop {

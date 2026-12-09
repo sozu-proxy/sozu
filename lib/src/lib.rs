@@ -878,6 +878,13 @@ pub enum RetrieveClusterError {
     /// redirect `Location` ever sees it.
     #[error("rewritten path refused: {0}")]
     RewrittenPathRefused(&'static str),
+    /// The host the frontend's `rewrite_host` template produced for this
+    /// request is not `host[:port]`: a name of letter, digit, `-` and `_`
+    /// labels or a bracketed IPv6 literal, then an optional port 1..=65535.
+    /// Maps to HTTP 400 (RFC 9110 §15.5.1); neither the backend nor a
+    /// redirect `Location` ever sees it.
+    #[error("rewritten host refused: {0}")]
+    RewrittenHostRefused(&'static str),
 }
 
 impl fmt::Debug for RetrieveClusterError {

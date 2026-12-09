@@ -4017,12 +4017,15 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 set_default_answer(stream, front_readiness, 401, &answers);
                             }
                             BE::RetrieveClusterError(
-                                RetrieveClusterError::RewrittenPathRefused(_),
+                                RetrieveClusterError::RewrittenPathRefused(_)
+                                | RetrieveClusterError::RewrittenHostRefused(_),
                             ) => {
                                 // RFC 9110 §15.5.1: the target the frontend's
-                                // `rewrite_path` built from this request is not
+                                // `rewrite_path`, or the authority its
+                                // `rewrite_host`, built from this request is not
                                 // one Sōzu forwards or redirects to. The
-                                // http.rewritten_path_refused metric and the
+                                // http.rewritten_path_refused or
+                                // http.rewritten_host_refused metric and the
                                 // log line are emitted in `route_from_request`.
                                 set_default_answer(stream, front_readiness, 400, &answers);
                             }

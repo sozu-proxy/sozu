@@ -431,6 +431,10 @@ pub mod http {
     pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";
+    /// Requests answered 400 because the host their frontend's `rewrite_host`
+    /// produced is not `host[:port]` (`Router::route_from_request`,
+    /// `lib/src/protocol/mux/router.rs`). Also counted in `ERR_400`.
+    pub const REWRITTEN_HOST_REFUSED: &str = "http.rewritten_host_refused";
     /// Requests answered 400 because the path their frontend's `rewrite_path`
     /// produced does not start with `/`, carries a `.` or `..` segment
     /// (`%2e`-encoded included), or holds a CR, LF, NUL or SP byte
