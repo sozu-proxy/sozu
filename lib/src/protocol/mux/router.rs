@@ -4019,17 +4019,28 @@ mod tests {
     /// frontend without `rewrite_host`. `rewrite_port` is read by the redirect
     /// alone, which replaces the `:port` of the rewritten host with it, so
     /// `a:1` with `rewrite_port = 2` redirects to `a:2` and is forwarded as
-    /// `a:1`; `a:1:2` is refused. `$HOST[0].internal` on a frontend declared
-    /// as `dot.example.com.` makes `dot.example.com..internal`, an empty
-    /// label, and is refused. A literal `rewrite_host = "a b"` on `/l/`
-    /// registers and is refused, not served by the `/` frontend beside it.
+    /// `a:1`; `a:1:2` is refused. `$HOST[n]` is taken from the host routing
+    /// looked up, without the trailing dot of its absolute form
+    /// (`normalize_hostname`, `lib/src/router/mod.rs`), so
+    /// `$HOST[0].internal` makes `abs.example.com.internal` of
+    /// `Host: abs.example.com.`, as of `Host: abs.example.com`, on a frontend
+    /// declared only as `abs.example.com.`, the same on `dot.example.com.`
+    /// beside its relative twin, and `empty..example.com.internal`, an empty
+    /// label, of `Host: empty..example.com`, which a regex segment that accepts
+    /// the empty string takes; that one is refused. A literal
+    /// `rewrite_host = "a b"` on `/l/` registers and is refused, not served by
+    /// the `/` frontend beside it.
     ///
     /// To SEE THIS RED: delete the rewritten-host check that follows the
     /// rewritten-path check in `Router::route_from_request`. The redirect
     /// bypasses then stage `http://a@evil.example/x.internal/t/…` and the
     /// like, the forwarding ones answer `Ok`, and the `required_auth` one
     /// answers `UnauthorizedRoute`. Refusing the literal in `Frontend::new`
-    /// (`lib/src/router/mod.rs`) instead fails its registration here.
+    /// (`lib/src/router/mod.rs`) instead fails its registration here. Handing
+    /// `RouteResult` the raw host instead of the normalised one in
+    /// `Router::lookup` (`lib/src/router/mod.rs`) makes
+    /// `abs.example.com..internal` of `Host: abs.example.com.`, which is
+    /// refused.
     #[test]
     fn a_rewritten_host_that_is_not_a_host_is_refused_before_redirect_or_forward() {
         /// What `Router::route_from_request` must make of one request.
@@ -4162,8 +4173,20 @@ mod tests {
                 RulePosition::Tree,
                 false,
             ),
-            // `$HOST[0]` of a frontend declared in the absolute form keeps its
-            // trailing dot, beside the same template on the relative form.
+            // The same template on a frontend declared only in the absolute
+            // form, which answers both spellings.
+            (
+                "abs.example.com.",
+                PathRule::prefix("/".to_owned()),
+                Some("$HOST[0].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            // The same template on a frontend declared in the absolute form
+            // and on its relative twin: the twin answers both spellings, and
+            // `$HOST[0]` carries no trailing dot.
             (
                 "dot.example.com.",
                 PathRule::prefix("/".to_owned()),
@@ -4175,6 +4198,17 @@ mod tests {
             ),
             (
                 "dot.example.com",
+                PathRule::prefix("/".to_owned()),
+                Some("$HOST[0].internal"),
+                None,
+                RedirectPolicy::Forward,
+                RulePosition::Tree,
+                false,
+            ),
+            // A regex segment that accepts the empty string takes a host with
+            // an empty label, which `$HOST[0]` keeps.
+            (
+                "empty./[a-z]*/.example.com",
                 PathRule::prefix("/".to_owned()),
                 Some("$HOST[0].internal"),
                 None,
@@ -4270,12 +4304,27 @@ mod tests {
             ("auth.example.com", "/f/evil.example?", Refused),
             ("auth.example.com", "/f/tenant1", Unauthorized),
             ("plain.example.com", "/x", Forwarded("client.example")),
-            ("dot.example.com.", "/x", Refused),
+            (
+                "abs.example.com.",
+                "/x",
+                Forwarded("abs.example.com.internal"),
+            ),
+            (
+                "abs.example.com",
+                "/x",
+                Forwarded("abs.example.com.internal"),
+            ),
+            (
+                "dot.example.com.",
+                "/x",
+                Forwarded("dot.example.com.internal"),
+            ),
             (
                 "dot.example.com",
                 "/x",
                 Forwarded("dot.example.com.internal"),
             ),
+            ("empty..example.com", "/x", Refused),
             ("l.example.com", "/l/x", Refused),
             ("l.example.com", "/x", Forwarded("client.example")),
         ] {

@@ -4279,10 +4279,14 @@ or `tenant-$PATH[1]` still lets the client name any host that passes. A
 `$HOST[n]` capture comes from the request's own host, which routing already
 restricts to letters, digits, `-` and `.` (and `_` under the
 `tolerant-http1-parser` feature), but its result is held to the same shape: an
-empty capture, an empty label or a name over 253 bytes is a 400 too. A frontend
-declared in the absolute form `x.example.com.` with
-`rewrite_host = "$HOST[0].internal"` makes `x.example.com..internal` of
-`Host: x.example.com.`, an empty label, and answers it 400.
+empty capture, an empty label or a name over 253 bytes is a 400 too. Routing
+looks the host up without the trailing dot of its absolute form, and `$HOST[n]`
+is taken from what it looked up, so a frontend declared as `x.example.com.` with
+`rewrite_host = "$HOST[0].internal"` makes `x.example.com.internal` of
+`Host: x.example.com.` as of `Host: x.example.com`. An empty label inside the
+host is kept: the same template on `a./[a-z]*/.example.com`, whose regex segment
+accepts the empty string, makes `a..example.com.internal` of
+`Host: a..example.com` and answers it 400.
 
 A `rewrite_host` with no `$` placeholder is the host of every request. One that
 is not `host[:port]` is still accepted when the frontend is added, from the

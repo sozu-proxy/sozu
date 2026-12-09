@@ -15,9 +15,14 @@
 //! Every such request is now answered 400 by `Router::route_from_request`
 //! (`lib/src/protocol/mux/router.rs`), counted in
 //! `http.rewritten_host_refused`, and reaches neither the backend nor a
-//! `Location`. Each test sends every refused spelling its protocol can carry
-//! and a set of control requests through one worker carrying ten frontends
-//! on `localhost`:
+//! `Location`. A `#` or SP the request carries never reaches the rewrite: the
+//! HTTP/1.1 parser answers 400 to a target holding a `#`, counted in
+//! `http.frontend.request_target_fragment`, and the HTTP/2 `:path` check
+//! resets a stream whose `:path` holds SP, counted in
+//! `h2.headers.rejected.invalid_path`, so the one such line of each test is
+//! counted there. Each test sends every refused spelling its protocol can
+//! carry and a set of control requests through one worker carrying ten
+//! frontends on `localhost`:
 //!
 //! * (a) regex `/t/(.*)` as a permanent redirect and (b) regex `/f/(.*)`
 //!   forwarding, both `$PATH[1].internal`: an unanchored capture;
@@ -59,8 +64,8 @@ use sozu_command_lib::{
 use super::{
     h2_security_sni::read_counter,
     h2_utils::{
-        H2Frame, contains_goaway, h2_handshake, log_frames, raw_h2_connection,
-        setup_h2_listener_only,
+        H2_ERROR_PROTOCOL_ERROR, H2Frame, contains_goaway, extract_rst_streams, h2_handshake,
+        log_frames, raw_h2_connection, setup_h2_listener_only,
     },
     redirect_rewrite_auth_tests::h2_get_headers_for_path,
     rewrite_path_validation_tests::{
@@ -78,6 +83,14 @@ use crate::{
 
 /// The counter `Router::route_from_request` bumps on every refusal.
 const REFUSED_COUNTER: &str = "http.rewritten_host_refused";
+
+/// The counter the HTTP/1.1 parser bumps on every request-target holding a
+/// `#`.
+const FRAGMENT_COUNTER: &str = "http.frontend.request_target_fragment";
+
+/// The counter the HTTP/2 `:path` check bumps on every `:path` holding a `#`
+/// or SP.
+const INVALID_PATH_COUNTER: &str = "h2.headers.rejected.invalid_path";
 
 /// Request paths whose rewritten host must be refused with a 400. Frontend (a)
 /// turns the first four into the hosts `a@evil.example/x.internal`,
@@ -107,14 +120,29 @@ const REFUSED: &[&str] = &[
     "/p/a@evil.example/x",
 ];
 
-/// Refused over HTTP/1.1 only: a request line can carry `#`, which an HTTP/2
-/// `:path` cannot reach routing with. Frontend (a) turns it into
-/// `evil.example#.internal`, which would redirect to `evil.example`.
-const REFUSED_H1_ONLY: &[&str] = &["/t/evil.example#"];
+/// Refused over HTTP/1.1 before routing: RFC 9112 §3.2 has no fragment in a
+/// request-target, so the parser answers 400 to a target holding a `#`
+/// (`HttpContext::on_request_headers`, `lib/src/protocol/kawa_h1/editor.rs`)
+/// and counts it in [`FRAGMENT_COUNTER`], not in [`REFUSED_COUNTER`]. Without
+/// that refusal frontend (a) turns it into `evil.example#.internal`, which
+/// would redirect to `evil.example`, and the rewritten-host check refuses it.
+/// An HTTP/2 `:path` holding `#` is refused before routing too, so the HTTP/2
+/// test does not send it.
+const FRAGMENT_REFUSED: &[&str] = &["/t/evil.example#"];
 
-/// Refused over HTTP/2 only: an HTTP/2 `:path` carries a raw space, `<` `>`
-/// and UTF-8 to routing, which an HTTP/1.1 request line does not.
-const REFUSED_H2_ONLY: &[&str] = &["/f/a b", "/f/<x>", "/f/\u{e9}"];
+/// Refused over HTTP/2 only: an HTTP/2 `:path` carries `<` `>` and UTF-8 to
+/// routing, which an HTTP/1.1 request line does not.
+const REFUSED_H2_ONLY: &[&str] = &["/f/<x>", "/f/\u{e9}"];
+
+/// Refused over HTTP/2 before routing: RFC 9113 §8.3.1 makes `:path` an
+/// RFC 3986 `path-absolute [ "?" query ]`, which holds no SP, so the `:path`
+/// check of `pkawa::handle_header` (`lib/src/protocol/mux/pkawa.rs`) resets the
+/// stream with `PROTOCOL_ERROR` and counts it in [`INVALID_PATH_COUNTER`], not
+/// in [`REFUSED_COUNTER`]: it gets no status and reaches no backend. Without
+/// that reset frontend (b) turns it into `a b.internal`, which the
+/// rewritten-host check refuses. An HTTP/1.1 request line does not carry a raw
+/// space in its target, so the HTTP/1.1 test does not send it.
+const INVALID_PATH_REFUSED: &[&str] = &["/f/a b"];
 
 /// Control requests that must still be forwarded, with the `Host` the backend
 /// must receive: a one-label capture on (b) and (c), the anchored capture of
@@ -286,7 +314,12 @@ fn h1_request(front_address: SocketAddr, path: &str) -> String {
 /// and (c) line answers 200 and the backend receives its client-chosen
 /// `Host`, and the counter stays at zero. Or make `Frontend::new`
 /// (`lib/src/router/mod.rs`) refuse the literal of (i): `/l/x` then reaches
-/// (j) and answers 200.
+/// (j) and answers 200. Each counter is held to the check that refuses its
+/// lines: delete the request-target clause of `HttpContext::on_request_headers`
+/// (`lib/src/protocol/kawa_h1/editor.rs`) and the [`FRAGMENT_REFUSED`] line is
+/// still answered 400, by the rewritten-host check, but it is counted in
+/// [`REFUSED_COUNTER`] and no longer in [`FRAGMENT_COUNTER`], so both counter
+/// comparisons fail.
 fn try_rewritten_host_is_validated_h1() -> State {
     const CLUSTER: &str = "rewrite_host_h1_cluster";
     let front_address = create_local_address();
@@ -320,8 +353,9 @@ fn try_rewritten_host_is_validated_h1() -> State {
     let mut backend = recording_backend("REWRITE-HOST-H1-BACKEND", back_address);
 
     let refused_before = read_counter(&mut worker, REFUSED_COUNTER);
+    let fragments_before = read_counter(&mut worker, FRAGMENT_COUNTER);
     let mut answers_ok = true;
-    for path in REFUSED.iter().chain(REFUSED_H1_ONLY) {
+    for path in REFUSED.iter().chain(FRAGMENT_REFUSED) {
         let response = h1_request(front_address, path);
         let ok = response.starts_with("HTTP/1.1 400 ")
             && !response.to_ascii_lowercase().contains("\r\nlocation:");
@@ -344,6 +378,7 @@ fn try_rewritten_host_is_validated_h1() -> State {
         answers_ok &= ok;
     }
     let refused = read_counter(&mut worker, REFUSED_COUNTER) - refused_before;
+    let fragments = read_counter(&mut worker, FRAGMENT_COUNTER) - fragments_before;
 
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();
@@ -353,11 +388,13 @@ fn try_rewritten_host_is_validated_h1() -> State {
         .unwrap_or_default();
     received.sort();
     let backend_ok = received == expected_backend_lines();
-    let counted = refused == (REFUSED.len() + REFUSED_H1_ONLY.len()) as i64;
+    // Every refusal is counted by the check that made it.
+    let counted = refused == REFUSED.len() as i64 && fragments == FRAGMENT_REFUSED.len() as i64;
 
     println!(
         "REWRITE-HOST-H1: answers_ok={answers_ok} backend_ok={backend_ok} counted={counted} \
-         (refused={refused}) stopped={stopped} backend received {received:?}"
+         (refused={refused} fragments={fragments}) stopped={stopped} backend received \
+         {received:?}"
     );
     if answers_ok && backend_ok && counted && stopped {
         State::Success
@@ -382,15 +419,22 @@ fn test_rewritten_host_is_validated_h1() {
 // Test 2: HTTP/2
 // =========================================================================
 
-/// The same requests as the HTTP/1.1 test but the `#` one, plus a raw space,
-/// `<` `>` and UTF-8 that only an HTTP/2 `:path` carries to routing, each on
-/// its own stream of one HTTP/2 connection (`:authority localhost`,
-/// `:scheme https`).
+/// The same requests as the HTTP/1.1 test but the `#` one, plus `<` `>` and
+/// UTF-8, which only an HTTP/2 `:path` carries to routing, and a raw space,
+/// which the `:path` check refuses first, each on its own stream of one
+/// HTTP/2 connection (`:authority localhost`, `:scheme https`).
 ///
 /// To SEE THIS RED: as for the HTTP/1.1 test. Every (a) and (d) stream then
 /// answers 301 with a client-chosen `https://` `Location`, every (b) and (c)
 /// stream answers 200 and the backend receives its client-chosen `Host`; a
-/// refused literal sends `/l/x` to (j), which answers 200.
+/// refused literal sends `/l/x` to (j), which answers 200; the
+/// [`INVALID_PATH_REFUSED`] stream is still reset by the `:path` check. Each
+/// counter is held to the check that refuses its streams: delete the SP
+/// clause of the `:path` check in `pkawa::handle_header`
+/// (`lib/src/protocol/mux/pkawa.rs`) and the SP stream reaches the
+/// rewritten-host check, which answers it 400 and counts it in
+/// [`REFUSED_COUNTER`]: it is no longer reset, and no longer counted in
+/// [`INVALID_PATH_COUNTER`].
 fn try_rewritten_host_is_validated_h2() -> State {
     let (mut worker, front_port, _) = setup_h2_listener_only("REWRITE-HOST-H2");
     let front_address: SocketAddr = format!("127.0.0.1:{front_port}")
@@ -410,6 +454,7 @@ fn try_rewritten_host_is_validated_h2() -> State {
     let mut backend = recording_backend("REWRITE-HOST-H2-BACKEND", back_address);
 
     let refused_before = read_counter(&mut worker, REFUSED_COUNTER);
+    let invalid_paths_before = read_counter(&mut worker, INVALID_PATH_COUNTER);
     let mut tls = raw_h2_connection(front_address);
     h2_handshake(&mut tls);
     // Short reads, so `collect_until_ended` returns as soon as the last
@@ -421,6 +466,7 @@ fn try_rewritten_host_is_validated_h2() -> State {
     let paths: Vec<&str> = refused_paths
         .iter()
         .copied()
+        .chain(INVALID_PATH_REFUSED.iter().copied())
         .chain(FORWARDED.iter().map(|(path, _)| *path))
         .chain(REDIRECTED.iter().map(|(path, _)| *path))
         .collect();
@@ -435,7 +481,9 @@ fn try_rewritten_host_is_validated_h2() -> State {
     let frames = collect_until_ended(&mut tls, &ids);
     log_frames("REWRITE-HOST-H2", &frames);
     let refused = read_counter(&mut worker, REFUSED_COUNTER) - refused_before;
+    let invalid_paths = read_counter(&mut worker, INVALID_PATH_COUNTER) - invalid_paths_before;
 
+    let resets = extract_rst_streams(&frames);
     let mut answers_ok = true;
     for (index, path) in paths.iter().enumerate() {
         let id = stream_id(index);
@@ -444,6 +492,13 @@ fn try_rewritten_host_is_validated_h2() -> State {
         let redirect = REDIRECTED.iter().find(|(redirected, _)| redirected == path);
         let ok = if index < refused_paths.len() {
             status == Some(400) && !contains(&headers, b".internal")
+        } else if INVALID_PATH_REFUSED.contains(path) {
+            let stream_resets: Vec<u32> = resets
+                .iter()
+                .filter(|(sid, _)| *sid == id)
+                .map(|(_, error_code)| *error_code)
+                .collect();
+            status.is_none() && stream_resets == [H2_ERROR_PROTOCOL_ERROR]
         } else if let Some((_, location)) = redirect {
             status == Some(301) && carries_literal(&headers, &format!("https://{location}"))
         } else {
@@ -463,11 +518,15 @@ fn try_rewritten_host_is_validated_h2() -> State {
         .unwrap_or_default();
     received.sort();
     let backend_ok = received == expected_backend_lines();
-    let counted = refused == refused_paths.len() as i64;
+    // Every refusal is counted by the check that made it, the SP stream by
+    // the `:path` check alone.
+    let counted =
+        refused == refused_paths.len() as i64 && invalid_paths == INVALID_PATH_REFUSED.len() as i64;
 
     println!(
         "REWRITE-HOST-H2: answers_ok={answers_ok} no_goaway={no_goaway} backend_ok={backend_ok} \
-         counted={counted} (refused={refused}) stopped={stopped} backend received {received:?}"
+         counted={counted} (refused={refused} invalid_paths={invalid_paths}) stopped={stopped} \
+         backend received {received:?}"
     );
     if answers_ok && no_goaway && backend_ok && counted && stopped {
         State::Success
