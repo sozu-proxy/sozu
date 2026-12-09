@@ -1224,7 +1224,9 @@ impl Router {
         // ends an absolute-form authority at `#`, or above 0x9F under
         // `tolerant-http1-parser`. No reading applies to it and a frontend
         // whose `path` is omitted matches it, so it gets the divergence
-        // refusal, counted and logged below, before any lookup.
+        // refusal, counted and logged below, before any lookup. An HTTP/1.1
+        // target holding `#` is refused earlier, by
+        // `HttpContext::on_request_headers`, so for it this is a second line.
         let route_result = if is_routable(uri.as_bytes(), method) {
             listener
                 .borrow()
@@ -2012,10 +2014,12 @@ fn apply_request_rewrites_and_headers(
 /// - anything else is the absolute form (`http://host/x`), whose `path` is
 ///   what follows the authority, which kawa ends at the first `/`, `?` or `#`
 ///   and strips of any userinfo. A `path` that does not start with `/`
-///   (`?k=v`, `#f`) gets a `/` in front, so that the target is in origin form
-///   whatever the client put after the authority. A target with nothing after
-///   the authority has the path `/`, or `*` for `OPTIONS`, which is what RFC
-///   9112 §3.2.4 has a proxy send.
+///   (`?k=v`) gets a `/` in front, so that the target is in origin form
+///   whatever the client put after the authority. A `#` never gets here:
+///   `HttpContext::on_request_headers` (`lib/src/protocol/kawa_h1/editor.rs`)
+///   refuses a request-target holding one before routing. A target with
+///   nothing after the authority has the path `/`, or `*` for `OPTIONS`,
+///   which is what RFC 9112 §3.2.4 has a proxy send.
 ///
 /// An HTTP/2 request carries a `uri` equal to its `:path`, which
 /// `handle_header` (`lib/src/protocol/mux/pkawa.rs`) only accepts as `*` or
@@ -2581,9 +2585,11 @@ mod tests {
     /// `FrontendFromRequestError::PathDivergence`, before the lookup, unless it
     /// is empty, a bare query or the `*` of `OPTIONS *`. kawa ends an
     /// absolute-form authority at `#`, so `GET http://lolcatho.st#/../admin/x`
-    /// reaches the router as `#/../admin/x`, which a frontend whose `path` is
-    /// omitted matches beside a protected `/admin`; the target is forwarded as
-    /// sent.
+    /// leaves `#/../admin/x`, which a frontend whose `path` is omitted matches
+    /// beside a protected `/admin`; the target is forwarded as sent.
+    /// `HttpContext::on_request_headers` refuses that target before routing
+    /// for its `#`, and this test calls the router directly, so it holds the
+    /// refusal that stays behind it.
     ///
     /// To SEE THIS RED: delete the `is_routable` refusal in
     /// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`). The
@@ -5847,6 +5853,15 @@ mod upgrade_request_tests {
     /// `request` parsed through `HttpContext::on_request_headers`, as the
     /// H1 frontend parses it, with the context that recorded it.
     pub(super) fn parsed(pool: &mut Pool, request: &[u8]) -> (GenericHttpStream, HttpContext) {
+        let (kawa, context) = parse(pool, request);
+        assert!(kawa.is_main_phase(), "premise: the request must parse");
+        (kawa, context)
+    }
+
+    /// `request` run through `kawa::h1::parse` and so through
+    /// `HttpContext::on_request_headers`, as the H1 frontend runs it,
+    /// whether the request parses or is refused.
+    pub(super) fn parse(pool: &mut Pool, request: &[u8]) -> (GenericHttpStream, HttpContext) {
         let mut context = HttpContext::new(
             rusty_ulid::Ulid::generate(),
             rusty_ulid::Ulid::generate(),
@@ -5870,7 +5885,6 @@ mod upgrade_request_tests {
         kawa.storage.space()[..request.len()].copy_from_slice(request);
         kawa.storage.fill(request.len());
         kawa::h1::parse(&mut kawa, &mut context);
-        assert!(kawa.is_main_phase(), "premise: the request must parse");
         (kawa, context)
     }
 
@@ -6127,7 +6141,7 @@ mod upgrade_request_tests {
 mod request_target_rewrite_tests {
     use super::{
         apply_request_rewrites_and_headers,
-        upgrade_request_tests::{edit, parsed},
+        upgrade_request_tests::{edit, parse, parsed},
     };
     use crate::{
         pool::Pool,
@@ -6191,7 +6205,7 @@ mod request_target_rewrite_tests {
     /// the backend in origin form, so the request line names no authority
     /// that contradicts `Host` (RFC 9112 §3.2.2 has the backend take the
     /// target's). What follows the authority gets a `/` in front when it
-    /// does not start with one (a query, a fragment), the port and any
+    /// does not start with one (a query), the port and any
     /// userinfo leave with the authority, and `OPTIONS http://host` becomes
     /// `OPTIONS *` (RFC 9112 §3.2.4). The abstract path, which an H2 backend
     /// receives as `:path`, is the one kawa parsed and is not changed.
@@ -6252,14 +6266,6 @@ mod request_target_rewrite_tests {
                 "*",
             ),
             (
-                "a fragment right after the authority",
-                b"GET http://admin.c.test#f HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
-                Some("pinned.internal"),
-                &[],
-                "GET /#f HTTP/1.1\r\nHost: pinned.internal",
-                "#f",
-            ),
-            (
                 // `~` is an authority byte to kawa, so the authority is
                 // `admin.c.test~` and the path `/x`.
                 "a `~` before the path",
@@ -6298,6 +6304,66 @@ mod request_target_rewrite_tests {
             assert_eq!(head, expected_head, "{label}: the backend request line");
             assert_eq!(path, expected_path, "{label}: the abstract path is kawa's");
         }
+    }
+
+    /// A fragment right after the authority (`http://admin.c.test#f`) is
+    /// forwarded in no form: `HttpContext::on_request_headers`
+    /// (`lib/src/protocol/kawa_h1/editor.rs`) refuses an HTTP/1.1
+    /// request-target holding `#`, which the H1 frontend answers 400 before
+    /// routing, so the request never reaches
+    /// `apply_request_rewrites_and_headers`. The refusal is that clause's,
+    /// with its message, and is counted once in
+    /// `http.frontend.request_target_fragment`.
+    ///
+    /// TO SEE THIS RED: drop the request-target fragment clause of
+    /// `HttpContext::on_request_headers`; the request then parses.
+    #[test]
+    fn an_absolute_form_target_with_a_fragment_is_refused_before_the_rewrite() {
+        /// The process-local value of the counter `name`, 0 when absent.
+        /// `METRICS` is a `thread_local!` and libtest gives each test its own
+        /// thread, so this reads only what the test itself emitted.
+        fn local_count(name: &str) -> i64 {
+            use sozu_command::proto::command::filtered_metrics::Inner;
+            crate::metrics::METRICS.with(|metrics| {
+                metrics
+                    .borrow_mut()
+                    .dump_local_proxy_metrics()
+                    .get(name)
+                    .and_then(|metric| metric.inner.as_ref())
+                    .and_then(|inner| match inner {
+                        Inner::Count(count) => Some(*count),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            })
+        }
+
+        let counter = crate::metrics::names::http::FRONTEND_REQUEST_TARGET_FRAGMENT;
+        let before = local_count(counter);
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let (kawa, _) = parse(
+            &mut pool,
+            b"GET http://admin.c.test#f HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
+        );
+        assert!(
+            matches!(
+                kawa.parsing_phase,
+                kawa::ParsingPhase::Error {
+                    kind: kawa::ParsingErrorKind::Processing {
+                        message: "request-target carries a fragment"
+                    },
+                    ..
+                }
+            ),
+            "a fragment right after the authority is refused by the request-target clause, \
+             got {:?}",
+            kawa.parsing_phase
+        );
+        assert_eq!(
+            local_count(counter) - before,
+            1,
+            "the refusal is counted once in {counter}"
+        );
     }
 
     /// Without an authority rewrite the target is forwarded as the client

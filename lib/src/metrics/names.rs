@@ -378,6 +378,13 @@ pub mod http {
     /// Defense in depth: kawa >= 0.7.2 refuses such a value first, counted in
     /// `FRONTEND_PARSE_ERRORS`, so this stays at zero unless kawa regresses.
     pub const FRONTEND_CONTENT_LENGTH_INVALID: &str = "http.frontend.content_length_invalid";
+    /// H1 requests rejected (400) because their request-target carries a `#`,
+    /// which RFC 9112 §3.2 leaves out of every form of request-target: routed
+    /// raw, `/panel#` missed an exact path rule for `/panel` and reached a
+    /// broader frontend. Also counted in `FRONTEND_PARSE_ERRORS`, except for a
+    /// request read pipelined behind the previous one on a keep-alive
+    /// connection. The H2 counterpart is `h2.headers.rejected.invalid_path`.
+    pub const FRONTEND_REQUEST_TARGET_FRAGMENT: &str = "http.frontend.request_target_fragment";
     /// Backend responses rejected (502) because their Content-Length value was
     /// not `1*DIGIT` (RFC 9110 §8.6, RFC 9112 §6.3). Defense in depth:
     /// kawa >= 0.7.2 refuses such a response first, counted in
@@ -417,9 +424,10 @@ pub mod http {
     /// path as received (`lib/src/router/canonical_path.rs`): `/%61dmin/x`,
     /// `//admin/x`, `/x/../admin/x` or `/%61dmin/../x` beside an `/admin`
     /// frontend; or because their path does not start with `/` (other than
-    /// an empty path, a bare query and `OPTIONS *`), such as the
-    /// `#/../admin/x` of `GET http://example.com#/../admin/x`. Not counted in
-    /// `FAILED_BACKEND_MATCHING`.
+    /// an empty path, a bare query and `OPTIONS *`). The `#/../admin/x` of
+    /// `GET http://example.com#/../admin/x` is refused before routing for its
+    /// `#` and counted in `FRONTEND_REQUEST_TARGET_FRAGMENT` instead. Not
+    /// counted in `FAILED_BACKEND_MATCHING`.
     pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";
