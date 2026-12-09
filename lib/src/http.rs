@@ -4050,7 +4050,8 @@ mod absolute_form_twin_tests {
     use sozu_command::{
         config::ListenerBuilder,
         proto::command::{
-            PathRule, RequestHttpFrontend, RulePosition, SocketAddress, request::RequestType,
+            PathRule, RedirectPolicy, RequestHttpFrontend, RulePosition, SocketAddress,
+            request::RequestType,
         },
         state::ConfigState,
     };
@@ -4110,7 +4111,8 @@ mod absolute_form_twin_tests {
     /// A configuration declaring a host in both spellings, `x.example.net`
     /// and `x.example.net.`, still loads: the state keeps two entries under
     /// two keys, a live worker and a worker replayed from the state (which
-    /// adds the dotted spelling first) both serve the two spellings with
+    /// adds the dotted spelling first in the trie, and the `PRE` or `POST`
+    /// twins in the order they were added) both serve the two spellings with
     /// the relative frontend, and removing either frontend from the state
     /// and the worker leaves the other serving both spellings, live and
     /// replayed. Every position, both declaration orders, both removals.
@@ -4158,11 +4160,18 @@ mod absolute_form_twin_tests {
                         );
                     }
                     let (replayed, replay_order) = replay(&state, address);
-                    assert_eq!(
-                        replay_order,
-                        ["x.example.net.", "x.example.net"],
-                        "{case}: a replay adds the dotted spelling first"
-                    );
+                    // A replay adds the `PRE` and `POST` rules in the order
+                    // they were added, and the trie rules hostname by
+                    // hostname, the two spellings being two hostnames to the
+                    // state (`front_order_group`, `command/src/state.rs`),
+                    // ranked by key: `x.example.net.;` sorts before
+                    // `x.example.net;`.
+                    let expected_order = if position == RulePosition::Tree || absolute_first {
+                        ["x.example.net.", "x.example.net"]
+                    } else {
+                        ["x.example.net", "x.example.net."]
+                    };
+                    assert_eq!(replay_order, expected_order, "{case}: the replay order");
                     for proxy in [&live, &replayed] {
                         for host in ["x.example.net", "x.example.net."] {
                             assert_eq!(
@@ -4196,6 +4205,152 @@ mod absolute_form_twin_tests {
                                 Some(kept_cluster),
                                 "{case}: {host} after removing {}",
                                 removed.hostname
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cluster, the `required_auth` flag and the redirect policy of the
+    /// route a request for `host` gets, `None` when no frontend matches.
+    fn answer(proxy: &HttpProxy, host: &str) -> Option<(Option<String>, bool, RedirectPolicy)> {
+        proxy.listeners[&Token(0)]
+            .borrow()
+            .frontend_from_request(host, "/", &Method::Get, &crate::router::NoHeaders)
+            .ok()
+            .map(|route| {
+                (
+                    route.cluster_id.map(|cluster| cluster.to_string()),
+                    route.required_auth,
+                    route.redirect,
+                )
+            })
+    }
+
+    /// A host declared in both spellings where one twin is protected and the
+    /// other open: the twin declared without the dot answers both spellings,
+    /// in every position, whatever order the two were declared or replayed
+    /// in, so a protected relative twin protects `x.example.net.` too, and a
+    /// protected absolute twin protects neither spelling (`doc/configure.md`,
+    /// "Hostname case"). The protection is a Basic auth (`required_auth`), a
+    /// deny (`redirect = "unauthorized"`) or a frontend without a cluster.
+    /// The trie tries the relative form first (`select_tree_rule`,
+    /// `lib/src/router/mod.rs`) and a `PRE` or `POST` rule declared with the
+    /// dot yields to its relative twin (`DomainRule::yields_to_relative_twin`),
+    /// so a live worker and a worker replayed from the state, whose order
+    /// differs, give every request the same answer.
+    ///
+    /// To SEE THIS RED: let a trie leaf choose among its rules whatever their
+    /// form (drop the form filter of `select_tree_rule_of_form` and the pair
+    /// assertion of `select_tree_rule`), and the twin added last answers in
+    /// the tree: an open dotted twin declared after a protected relative one
+    /// answers both spellings on the live worker, while a replay, which adds
+    /// it first, leaves them to the relative one. Or drop the
+    /// `yields_to_relative_twin` skip of `select_listed_rule`, and the `PRE`
+    /// or `POST` twin added first answers.
+    #[test]
+    fn the_relative_twin_answers_both_spellings_whichever_twin_is_protected() {
+        #[derive(Debug, Clone, Copy)]
+        enum Protection {
+            RequiredAuth,
+            Unauthorized,
+            NoCluster,
+        }
+        for protection in [
+            Protection::RequiredAuth,
+            Protection::Unauthorized,
+            Protection::NoCluster,
+        ] {
+            for protected_relative in [true, false] {
+                for position in [RulePosition::Pre, RulePosition::Tree, RulePosition::Post] {
+                    for absolute_first in [false, true] {
+                        let case = format!(
+                            "{protection:?}, protected relative: {protected_relative}, \
+                             {position:?}, absolute first: {absolute_first}"
+                        );
+                        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+                        // A twin's frontend and the answer it gives.
+                        let twin = |hostname: &str, cluster: &str, protected: bool| {
+                            let open = RequestHttpFrontend {
+                                cluster_id: Some(cluster.to_owned()),
+                                address,
+                                hostname: hostname.to_owned(),
+                                path: PathRule::prefix("/".to_owned()),
+                                position: position.into(),
+                                ..Default::default()
+                            };
+                            if !protected {
+                                return (
+                                    open,
+                                    (Some(cluster.to_owned()), false, RedirectPolicy::Forward),
+                                );
+                            }
+                            match protection {
+                                Protection::RequiredAuth => (
+                                    RequestHttpFrontend {
+                                        required_auth: Some(true),
+                                        ..open
+                                    },
+                                    (Some(cluster.to_owned()), true, RedirectPolicy::Forward),
+                                ),
+                                Protection::Unauthorized => (
+                                    RequestHttpFrontend {
+                                        redirect: Some(RedirectPolicy::Unauthorized as i32),
+                                        ..open
+                                    },
+                                    (
+                                        Some(cluster.to_owned()),
+                                        false,
+                                        RedirectPolicy::Unauthorized,
+                                    ),
+                                ),
+                                Protection::NoCluster => (
+                                    RequestHttpFrontend {
+                                        cluster_id: None,
+                                        ..open
+                                    },
+                                    (None, false, RedirectPolicy::Unauthorized),
+                                ),
+                            }
+                        };
+                        let (relative, relative_answer) =
+                            twin("x.example.net", "REL", protected_relative);
+                        let (absolute, _) = twin("x.example.net.", "ABS", !protected_relative);
+                        let order = if absolute_first {
+                            [&absolute, &relative]
+                        } else {
+                            [&relative, &absolute]
+                        };
+
+                        let mut state = ConfigState::new();
+                        let mut live = proxy_on(address);
+                        for front in order {
+                            state
+                                .dispatch(&RequestType::AddHttpFrontend(front.clone()).into())
+                                .unwrap_or_else(|error| panic!("{case}: state add: {error}"));
+                            live.add_http_frontend(front.clone())
+                                .unwrap_or_else(|error| panic!("{case}: worker add: {error}"));
+                        }
+                        let (replayed, replay_order) = replay(&state, address);
+                        let expected_order = if position == RulePosition::Tree || absolute_first {
+                            ["x.example.net.", "x.example.net"]
+                        } else {
+                            ["x.example.net", "x.example.net."]
+                        };
+                        assert_eq!(replay_order, expected_order, "{case}: the replay order");
+                        for host in ["x.example.net", "x.example.net."] {
+                            let live_answer = answer(&live, host);
+                            assert_eq!(
+                                live_answer.as_ref(),
+                                Some(&relative_answer),
+                                "{case}: {host} on the live worker"
+                            );
+                            assert_eq!(
+                                answer(&replayed, host),
+                                live_answer,
+                                "{case}: {host} on the replayed worker"
                             );
                         }
                     }

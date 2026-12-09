@@ -1233,12 +1233,12 @@ impl Router {
 /// answer a request that none of them matches. Within the leaf, a request
 /// the relative spelling has a rule for is therefore answered by that
 /// rule, and the answer does not depend on the order the two spellings
-/// were added in, which a state replay does not keep (it walks the
-/// frontends in key order, where `x.example.net.;` sorts before
-/// `x.example.net;`). The leaf as a whole now answers both spellings, so a
-/// leaf holding only dotted rules outranks a wildcard or regex leaf that
-/// used to answer the spelling without the dot (`doc/configure.md`,
-/// "Hostname case").
+/// were added in, which a state replay does not keep (it replays the two
+/// spellings as two hostnames, in key order, where `x.example.net.;` sorts
+/// before `x.example.net;`). The leaf as a whole now answers both
+/// spellings, so a leaf holding only dotted rules outranks a wildcard or
+/// regex leaf that used to answer the spelling without the dot
+/// (`doc/configure.md`, "Hostname case").
 ///
 /// Lifted out of [`Router::lookup_with_headers`] so the trie walk can use
 /// the very same selection as its acceptance predicate: a hostname
@@ -1418,7 +1418,7 @@ impl<'a> TreeSelection<'a> {
 /// declared in relative form for the same domain (`x.example.net`) matches
 /// the request too, as [`select_tree_rule`] does: the relative spelling
 /// answers wherever it has a rule, whatever the order of the two in the
-/// list, which a state replay does not keep.
+/// list.
 fn select_listed_rule<'a>(
     rules: &'a [(
         DomainRule,
@@ -9167,8 +9167,9 @@ mod tests {
     /// the documentation used to advise, still loads: both are accepted,
     /// the tree holds two rules on one node (the pre list two entries),
     /// the relative one answers both spellings in either insertion order —
-    /// a state replay inserts the absolute one first — and removing either
-    /// leaves the other answering both.
+    /// a state replay inserts the absolute one first in the tree, and
+    /// keeps the order they were added in the pre and post lists — and
+    /// removing either leaves the other answering both.
     #[test]
     fn twin_frontends_in_both_spellings_coexist_and_are_removed_independently() {
         for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
@@ -9242,8 +9243,9 @@ mod tests {
     /// Install `relative` and `absolute` in `position`, in both orders, and
     /// check that every `(method, headers) -> cluster` row resolves the
     /// same for both spellings and both orders. A state replay inserts the
-    /// absolute spelling first (`x.example.net.;` sorts before
-    /// `x.example.net;`), so both orders are live and replayed states.
+    /// absolute spelling first in the tree (`x.example.net.;` sorts before
+    /// `x.example.net;`), and a `PRE` or `POST` twin in the order it was
+    /// added, so both orders are live and replayed states.
     fn assert_twin_resolution(
         position: RulePosition,
         relative: &HttpFrontend,

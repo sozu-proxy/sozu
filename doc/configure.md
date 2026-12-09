@@ -3275,8 +3275,8 @@ label, but only in its regex segments and its `*`, never in its exact names:
 at most one label, `.` or `.localhost`.) Only the leftmost label is concerned.
 An empty label further right is still no label for `*`, so `a..example.com`
 misses `*.example.com`, but a `TREE` regex segment that accepts the empty
-string still takes it: `a./[a-z]*/.example.com` matches `a..example.com`. The
-trailing dot of a fully qualified name is handled as before. The TCP SNI routes of [SNI matching](#sni-matching) use the same
+string still takes it: `a./[a-z]*/.example.com` matches `a..example.com`. One
+trailing dot of a fully qualified name is not an empty label: it names the same host as the name without it (see "Hostname case"). The TCP SNI routes of [SNI matching](#sni-matching) use the same
 lookup, so a ClientHello whose SNI has an empty leftmost label, such as
 `.x.example.com`, now counts as `tcp.sni_preread.rejected.sni_unmatched`; a
 bare `.` is stripped as a trailing dot, leaves an empty name and counts as
@@ -3371,7 +3371,7 @@ second rule on the same hostname, path and method (`Router::add_pre_rule`,
 `Router::add_post_rule`). The two spellings of a
 hostname, `x.example.net` and `x.example.net.`, are two rules there, and the
 one declared with the dot is passed over for a request that a rule declared
-without it also matches in the same list, wherever it stands; see "A frontend
+without it also matches in the same list, even when it comes first; see "A frontend
 declared in both spellings still loads" under "Hostname case" below.
 
 What decides that order, for the path rules of one trie hostname, for two regex
@@ -3589,7 +3589,8 @@ Consequences worth knowing:
   method or a header predicate only the dotted rule carries. The same holds
   for wildcard twins, `*.example.net` and `*.example.net.`. The order the two
   were added in does not change this, so a worker replaying the saved state,
-  which adds `x.example.net.` first, answers as the running workers do.
+  which adds the trie twins `x.example.net.` first and the `PRE` or `POST`
+  twins in the order they were added, answers as the running workers do.
   Between two rules of one hostname in one position the spelling without the
   dot wins, rather than the more specific rule, because a request that
   spelling has a rule for keeps the rule that answered it, the dotted
@@ -3606,6 +3607,7 @@ Consequences worth knowing:
   and `wildcard_twins_resolve_to_the_relative_spelling_in_either_order` in
   `lib/src/router/mod.rs`,
   `a_host_declared_in_both_spellings_is_two_state_entries_and_either_serves_both`
+  and `the_relative_twin_answers_both_spellings_whichever_twin_is_protected`
   in `lib/src/http.rs`, `removing_one_twin_drops_its_tags_for_both_spellings`
   in `lib/src/protocol/mux/router.rs` and
   `removing_one_twin_drops_its_tags_and_keeps_routing_both_spellings` in
