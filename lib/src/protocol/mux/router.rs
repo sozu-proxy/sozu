@@ -233,9 +233,12 @@ fn separator_len(rest: &[u8]) -> usize {
 /// name, so `..;x=1` is `..` to them. The encoded `;` is cut too: a backend
 /// that decodes before it splits parameters reads it as one, and a segment
 /// named `.` or `..` followed by an encoded `;` has no other use. `#` ends a
-/// name because an HTTP/1.1 request line can carry it: a backend that strips
-/// it reads `x/..#f` as `x/..`, and one that keeps it reads `..#f` as one
-/// name, so the name before it is what both resolve.
+/// name because a template can write it (a `#` the request carries is
+/// refused before routing, by `HttpContext::on_request_headers`
+/// (`lib/src/protocol/kawa_h1/editor.rs`) and `pkawa::handle_header`
+/// (`lib/src/protocol/mux/pkawa.rs`)): a backend that strips it reads
+/// `x/..#f` as `x/..`, and one that keeps it reads `..#f` as one name, so the
+/// name before it is what both resolve.
 fn segment_name(segment: &[u8]) -> &[u8] {
     let mut index = 0;
     while index < segment.len() {
@@ -3153,8 +3156,8 @@ mod tests {
             ("/tenant-a/x%2f..%2fsecret", DotSegment),
             ("/tenant-a/x\\..\\secret", DotSegment),
             ("/tenant-a/x%5C..", DotSegment),
-            // Before the first `?`, and on either side of a `#`, which an
-            // HTTP/1.1 request line can carry and a backend may keep.
+            // Before the first `?`, and on either side of a `#`, which a
+            // template can write and a backend may keep.
             ("/tenant-a/..?x=1", DotSegment),
             ("/tenant-a/x/..#frag", DotSegment),
             ("/tenant-a/x#/../../tenant-b/secret", DotSegment),

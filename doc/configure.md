@@ -4157,9 +4157,11 @@ neither the backend nor a `Location` ever sees it — when the rewritten path
   segments, and a backend that decodes before splitting reads `%3b` as `;`;
   a `.` or `..` name followed by an encoded `;` has no other use, so Sōzu
   refuses it rather than guess which backend it faces. A `#` does not end the
-  checked part: an HTTP/1.1 request line can carry one, and a backend that keeps
-  it in the path resolves `/tenant-a/x#/../../tenant-b/secret` outside
-  `/tenant-a/`, so that path is refused too. `/tenant-a/$PATH[1]` on
+  checked part: a template can write one, and a backend that keeps it in the
+  path resolves `/tenant-a/x#/../../tenant-b/secret` outside `/tenant-a/`, so
+  that path is refused too. A `#` the request carries never gets this far: the
+  HTTP/1.1 parser answers 400 to a request-target holding one, and HTTP/2 resets
+  a stream whose `:path` holds one, both before routing. `/tenant-a/$PATH[1]` on
   `path = "/files/"` therefore refuses `/files/../tenant-b/secret`,
   `/files/%2e%2e/tenant-b/secret` and `/files/..;/tenant-b/secret` instead of
   sending `/tenant-a/../tenant-b/secret`, which a backend that resolves dot
@@ -4199,7 +4201,7 @@ selected, so a dot segment that takes the request path itself out of its
 frontend — `/files/../tenant-b/secret` and `/files/%2e%2e/tenant-b/secret`
 above — never reaches it: the divergence check of "Non-canonical request paths"
 refuses that request first, with its own 400, counter and log line. `..;`,
-`..%2f`, `..\` and a `..` after a `#`, which no reading resolves, and a dot
+`..%2f` and `..\`, which no reading resolves, and a dot
 segment that stays inside the frontend (`/files/x/..`) or leaves it and comes
 back (`/files/../files/x`, rewritten to `/tenant-a/../files/x`), are refused
 here, and so is any dot segment on a host whose only frontend is a catch-all
