@@ -4010,7 +4010,7 @@ backend's virtual host. The origin form is what follows the authority, which
 ends at the first `/`, `?` or `#`; the scheme, any userinfo and the port leave
 with it. A target with nothing after the authority becomes `/`, a remainder
 that does not start with `/` gets a `/` in front (`http://host?k=v` becomes
-`/?k=v`, `http://host#f` becomes `/#f`), and `OPTIONS http://host` becomes
+`/?k=v`), and `OPTIONS http://host` becomes
 `OPTIONS *`; `rewrite_path` still replaces the whole target. The backend
 learns the listener's own scheme, not the one the client wrote, from
 `Forwarded` (`proto`) under `forwarded_headers` `both` and `rfc7239`, and from

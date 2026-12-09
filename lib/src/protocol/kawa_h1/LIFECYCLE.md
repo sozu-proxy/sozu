@@ -112,9 +112,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   which is request-scoped, is extended into an exact-size copy of its own.
   It also ends a request that declares no body after its headers should
   kawa not have done so already — defense in depth since kawa 0.7.2 (§2.2).
-  Right after the framing checks, and before the sticky cookie, the
-  forwarding walk, the router (header predicates, Basic auth, affinity) or
-  the backend read the head, `strip_connection_nominated_fields`
+  After the framing checks and the request-target fragment clause, and
+  before the sticky cookie, the forwarding walk, the router (header
+  predicates, Basic auth, affinity) or the backend read the head,
+  `strip_connection_nominated_fields`
   (`editor.rs`) acts as the intermediary RFC 9110 §7.6.1 describes: every
   field a `Connection` option nominates is elided, wherever it lies, and
   `Connection` keeps only the options Sōzu acts on itself, `close`,
