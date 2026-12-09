@@ -4135,6 +4135,113 @@ authority and nothing else, and it still reaches the backend on the request
 line beside the rewritten `Host`, so a server that reads it (Go's `net/http`
 sets `r.Host` from it) still sees the client's name.
 
+The path `rewrite_path` produces is the request target sent to the backend and
+the path of the `Location` of a `permanent` / `found` / `permanent_redirect`
+frontend, and captures are copied into it as the client wrote them. It must be
+an absolute path that stays under what the template wrote. One shape is
+completed first: an empty rewritten path becomes `/`, and one that starts with
+`?` (a query alone) gets `/` put in front of it, the request target RFC 9112
+§3.2.1 requires for an empty path. Then Sōzu answers the request **400** —
+before the redirect decisions (the frontend's own, and on an HTTP listener the
+301 of a cluster's legacy `https_redirect`) and the `required_auth` one, so
+neither the backend nor a `Location` ever sees it — when the rewritten path
+
+- does not start with `/`: whatever a capture put first, or a fragment alone;
+- contains a dot segment before its first `?`: a segment whose name is exactly
+  `.` or `..` once `%2e` and `%2E` are read as `.` — `.`, `..`, `%2e`, `%2E`,
+  `%2e%2e`, `%2E%2E`, `.%2e`, `%2e.` and their mixes — where segments are
+  separated by `/`, `\`, `%2f`, `%2F`, `%5c` or `%5C`, so `..%2f`, `..\` and
+  `..%5c` count too, and a segment's name ends at its first `;`, `%3b`, `%3B`
+  or `#`, so `..;`, `..;x=1`, `.;`, `%2e%2e;` and `..%3b` count too. A servlet
+  container splits a segment's parameters off at `;` before it resolves dot
+  segments, and a backend that decodes before splitting reads `%3b` as `;`;
+  a `.` or `..` name followed by an encoded `;` has no other use, so Sōzu
+  refuses it rather than guess which backend it faces. A `#` does not end the
+  checked part: a template can write one, and a backend that keeps it in the
+  path resolves `/tenant-a/x#/../../tenant-b/secret` outside `/tenant-a/`, so
+  that path is refused too. A `#` the request carries never gets this far: the
+  HTTP/1.1 parser answers 400 to a request-target holding one, and HTTP/2 resets
+  a stream whose `:path` holds one, both before routing. `/tenant-a/$PATH[1]` on
+  `path = "/files/"` therefore refuses `/files/../tenant-b/secret`,
+  `/files/%2e%2e/tenant-b/secret` and `/files/..;/tenant-b/secret` instead of
+  sending `/tenant-a/../tenant-b/secret`, which a backend that resolves dot
+  segments serves from outside `/tenant-a/`;
+- contains a CR, LF, NUL or SP byte anywhere, query included.
+
+`..b`, `b..`, `.hidden`, `...`, `%2e%2e%2e`, `..b;c` and `x;..` are ordinary
+segment names, an empty segment (`//`) is not a dot segment, a `..` after the
+first `?` is query, and a fragment the template writes with no dot segment
+(`/docs#section`) is kept: none of them is refused. A rewritten path that starts
+with `//` is forwarded as is. `%252e` is not decoded, so `%252e%252e` is an
+ordinary name, which a backend that percent-decodes twice reads as `..`. A
+segment named `..` followed by an encoded control byte or delimiter other than
+`;` — `..%00`, `..%09`, `..%20`, `..%3f`, `..%23` — is an ordinary name too and
+is not refused: only a backend that truncates the segment at that byte, or
+strips it, after decoding reads `..` there, and Sōzu does not guess at one.
+Apart from the empty-path completion above, nothing is decoded
+or normalized: the rewritten path is sent exactly as the template built it, or
+the request is refused. The check reads the rewritten path whatever its bytes
+came from, so a request whose own path already carried a dot segment is refused
+when the template copies it — `$PATH[0]` included — although the same request
+on a frontend without `rewrite_path` is forwarded as written, unless a reading
+of its path selects another frontend, in which case it is refused with a 400
+as "Non-canonical request paths" describes. A `silent_close` frontend still
+refuses without an answer. An `unauthorized` frontend, and a
+forwarding frontend with no `cluster_id` (which Sōzu turns into one), carry no
+rewrite at all — Sōzu drops `rewrite_host`, `rewrite_path` and `rewrite_port`
+when it loads them — so they still answer 401. The 401 the check displaces is a
+`required_auth` one: a request on such a frontend whose rewritten path is
+refused gets the 400 whether or not it carries valid credentials. The template
+itself is accepted at load time whatever its first part, because it cannot know
+what its captures will hold. Each refusal is counted in
+`http.rewritten_path_refused` (and `http.400.errors`) and logged at `warn` with
+its reason (`not_absolute`, `dot_segment` or `forbidden_byte`) and the
+rewritten path's length, never its bytes. The check runs once a frontend is
+selected, so a dot segment that takes the request path itself out of its
+frontend — `/files/../tenant-b/secret` and `/files/%2e%2e/tenant-b/secret`
+above — never reaches it: the divergence check of "Non-canonical request paths"
+refuses that request first, with its own 400, counter and log line. `..;`,
+`..%2f` and `..\`, which no reading resolves, and a dot
+segment that stays inside the frontend (`/files/x/..`) or leaves it and comes
+back (`/files/../files/x`, rewritten to `/tenant-a/../files/x`), are refused
+here, and so is any dot segment on a host whose only frontend is a catch-all
+`path = "/"`. `rewrite_host` and `rewrite_port` are not checked this way.
+
+A template that begins with a capture is the strip-prefix shape. On a prefix
+rule `$PATH[1]` is the rest of the request target after the prefix, query
+included, so `rewrite_path = "$PATH[1]"` on `path = "/api"` forwards `/api/x`
+as `GET /x HTTP/1.1`, `/api` as `GET / HTTP/1.1` and `/api?x=1` as
+`GET /?x=1 HTTP/1.1`, and answers 400 to `/apix`, whose rewritten path is `x`.
+As a `redirect = "permanent"` frontend with `path = "/old"`, the same template
+answers `/old` with `Location: http://<host>/` and `/old?x=1` with
+`Location: http://<host>/?x=1` (`https://` on an HTTPS listener), and answers
+400 to `/oldx`, which would otherwise redirect to `http://<host>x`. Writing
+`rewrite_path = "/$PATH[1]"` on `path = "/api"` instead puts the slash twice:
+`/api/x` becomes `//x`. To strip the prefix and keep the slash, match the
+prefix with its slash and give the bare prefix a frontend of its own:
+
+```toml
+[[clusters.api.frontends]]
+address      = "0.0.0.0:80"
+hostname     = "example.com"
+path         = "/api/"
+rewrite_path = "/$PATH[1]"
+# GET /api/x?y=1 reaches the backend as GET /x?y=1, GET /api/ as GET /
+
+[[clusters.api.frontends]]
+address      = "0.0.0.0:80"
+hostname     = "example.com"
+path         = "/api"
+path_type    = "REGEX_PATH"
+rewrite_path = "/"
+# GET /api reaches the backend as GET /, GET /api?x=1 as GET /?x=1
+```
+
+The second frontend is a `REGEX_PATH` rather than an `EQUALS` one because an
+`EQUALS` rule compares the whole request target, query included, and would
+miss `/api?x=1`; the anchored `REGEX_PATH` matches `/api` alone, and its query
+is appended to the rewritten `/`.
+
 Custom headers attach to the same frontend:
 
 ```toml
@@ -5011,6 +5118,7 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.308.redirection`                 | counter | proxy | 308 Permanent Redirect (`RedirectPolicy::PermanentRedirect` — method MUST be preserved)                                  |
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
 | `http.400.errors`                      | counter | proxy | 400 Bad Request (cannot parse hostname)                                                                                  |
+| `http.rewritten_path_refused`          | counter | proxy | Request answered 400 because the path its frontend's `rewrite_path` produced does not start with `/` once an empty path or a query alone is given its `/`, carries a segment named `.` or `..` (`%2e`-encoded included, the name ending at `;`, `%3b` or `#`) before its first `?`, or holds a CR, LF, NUL or SP byte; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.401.errors`                      | counter | proxy | 401 Unauthorized                                                                                                         |
 | `http.404.errors`                      | counter | proxy | 404 Not Found (no matching cluster)                                                                                      |
 | `http.408.errors`                      | counter | proxy | 408 Request Timeout                                                                                                      |

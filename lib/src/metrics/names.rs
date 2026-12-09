@@ -431,6 +431,12 @@ pub mod http {
     pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";
+    /// Requests answered 400 because the path their frontend's `rewrite_path`
+    /// produced does not start with `/`, carries a `.` or `..` segment
+    /// (`%2e`-encoded included), or holds a CR, LF, NUL or SP byte
+    /// (`Router::route_from_request`, `lib/src/protocol/mux/router.rs`).
+    /// Also counted in `ERR_400`.
+    pub const REWRITTEN_PATH_REFUSED: &str = "http.rewritten_path_refused";
     pub const SNI_AUTHORITY_MISMATCH: &str = "http.sni_authority_mismatch";
     pub const STATUS_1XX: &str = "http.status.1xx";
     pub const STATUS_2XX: &str = "http.status.2xx";

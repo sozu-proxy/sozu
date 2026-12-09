@@ -871,6 +871,13 @@ pub enum RetrieveClusterError {
     /// Maps to HTTP 421 Misdirected Request (RFC 9110 §15.5.20).
     #[error("TLS SNI does not match HTTP authority: sni_bytes={} authority_bytes={}", .sni.len(), .authority.len())]
     SniAuthorityMismatch { sni: String, authority: String },
+    /// The path the frontend's `rewrite_path` template produced for this
+    /// request is not one Sōzu sends on: it does not start with `/`, it
+    /// carries a `.` or `..` segment, or it holds a CR, LF, NUL or SP byte.
+    /// Maps to HTTP 400 (RFC 9110 §15.5.1); neither the backend nor a
+    /// redirect `Location` ever sees it.
+    #[error("rewritten path refused: {0}")]
+    RewrittenPathRefused(&'static str),
 }
 
 impl fmt::Debug for RetrieveClusterError {
