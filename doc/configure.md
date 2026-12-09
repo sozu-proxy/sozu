@@ -3275,8 +3275,8 @@ label, but only in its regex segments and its `*`, never in its exact names:
 at most one label, `.` or `.localhost`.) Only the leftmost label is concerned.
 An empty label further right is still no label for `*`, so `a..example.com`
 misses `*.example.com`, but a `TREE` regex segment that accepts the empty
-string still takes it: `a./[a-z]*/.example.com` matches `a..example.com`. The
-trailing dot of a fully qualified name is handled as before. The TCP SNI routes of [SNI matching](#sni-matching) use the same
+string still takes it: `a./[a-z]*/.example.com` matches `a..example.com`. One
+trailing dot of a fully qualified name is not an empty label: it names the same host as the name without it (see "Hostname case"). The TCP SNI routes of [SNI matching](#sni-matching) use the same
 lookup, so a ClientHello whose SNI has an empty leftmost label, such as
 `.x.example.com`, now counts as `tcp.sni_preread.rejected.sni_unmatched`; a
 bare `.` is stripped as a trailing dot, leaves an empty name and counts as
@@ -3368,7 +3368,11 @@ protected `PRE` rule on `app.example.com` only protects it if it comes before
 an open `PRE` rule on `*.example.com`, a regex hostname or `*` that also
 matches. A worker appends each new rule to the end of its list and ignores a
 second rule on the same hostname, path and method (`Router::add_pre_rule`,
-`Router::add_post_rule`).
+`Router::add_post_rule`). The two spellings of a
+hostname, `x.example.net` and `x.example.net.`, are two rules there, and the
+one declared with the dot is passed over for a request that a rule declared
+without it also matches in the same list, even when it comes first; see "A frontend
+declared in both spellings still loads" under "Hostname case" below.
 
 What decides that order, for the path rules of one trie hostname, for two regex
 segments that overlap, and for a `PRE` or `POST` list, is when each rule reached
@@ -3507,12 +3511,13 @@ Host: case.example.com        -> routed
 Host: CASE.EXAMPLE.COM        -> routed
 Host: CaSe.ExAmPlE.cOm        -> routed
 Host: CASE.EXAMPLE.COM:80     -> routed (the port is stripped first)
+Host: case.example.com.       -> routed (the absolute form, see below)
 Host: other.example.com       -> 404, as before
 ```
 
 Writing the frontend itself in uppercase changes nothing — `hostname =
-"CASE.EXAMPLE.COM"` is stored as `case.example.com` and answers the same four
-requests. There is no configuration that makes hostname matching
+"CASE.EXAMPLE.COM"` is stored as `case.example.com` and answers the same five
+routed requests. There is no configuration that makes hostname matching
 case-*sensitive*.
 
 Normalisation happens to the key *before* the precedence search above runs, so
@@ -3538,13 +3543,115 @@ Consequences worth knowing:
   case is the builtin 404 answer, whose `route` field echoes the client's
   spelling (`GET OTHER.EXAMPLE.COM/`, not the lowercased key), because that is
   the diagnostic you need when a route misses.
-- **A trailing dot is not yet handled.** `Host: case.example.com.` is the legal
-  absolute form of the same name (RFC 1034 §3.1), but it does **not** reach a
-  frontend declared as `case.example.com` — the trailing dot survives
-  normalisation and the trie sees an extra empty label. The TLS side already
-  strips one trailing dot (`lib/src/https.rs`'s post-handshake SNI and
-  `lib/src/protocol/tcp_preread/mod.rs`'s `normalize_sni`); HTTP routing does
-  not. Declare the absolute form as a second frontend if you need it.
+- **One trailing dot names the same host.** `Host: case.example.com.` is the
+  absolute form of the same name (RFC 1034 §3.1) and reaches the frontend
+  declared as `case.example.com`, with that frontend's Basic auth, `redirect`
+  policy and headers; a frontend declared as `case.example.com.` answers
+  `case.example.com` as well. Routing removes exactly one dot that follows a
+  label, from the request host and from every frontend hostname, at every
+  `position`, so `*.example.com` and `/[a-z]+/.example.com` answer
+  `foo.example.com.` too, and `*.` is the one-label wildcard `*`, not a
+  catch-all. A frontend hostname ending in `。` (U+3002), `．` (U+FF0E) or
+  `｡` (U+FF61), which IDNA maps to a dot, is the absolute form too, at every
+  `position`
+  (`a_trailing_unicode_full_stop_is_the_absolute_form_at_every_position` in
+  `lib/src/router/mod.rs`). Two dots (`case.example.com..`, or a Unicode full
+  stop followed by a dot) and an empty inner label (`case..example.com`) are
+  not the absolute form: they still match no frontend of that name and reach
+  only a catch-all. A hostname regex still
+  cannot end in a dot, and a `PRE` or `POST` hostname regex is compared with
+  the host without its dot, so a regex written to match only a host ending in
+  a dot, such as `/.+\./`, no longer matches any request. The `Host` forwarded
+  to the backend keeps the client's dot, and so does a redirect `Location`
+  built from the request's authority (`build_redirect_location` in
+  `lib/src/protocol/mux/router.rs`); a `rewrite_host` built from `$HOST[n]`
+  does not carry it, because a capture, like the case, comes from the routing
+  key. The TLS side already
+  treated both spellings as one host (`lib/src/https.rs`'s post-handshake SNI,
+  `authority_matched_cert_name` in `lib/src/protocol/mux/router.rs` and
+  `lib/src/protocol/tcp_preread/mod.rs`'s `normalize_sni`). Up to and
+  including 2.3.8 routing did not: the dotted host missed the frontend and
+  fell through to a `POST` catch-all or a hostname regex admitting the dot,
+  which skipped the frontend's auth and deny policy. The path divergence
+  check ("Non-canonical request paths") reads the host the same way, under
+  every reading: `Host: admin.example.com.` with `/x/../admin/secret.txt`,
+  beside an open `/` and a protected `/admin` on `admin.example.com`, is
+  compared against those two frontends and refused
+  (`an_absolute_form_host_is_checked_against_its_own_frontends` in
+  `lib/src/router/canonical_path.rs`).
+- **A frontend declared in both spellings still loads.** Two frontends
+  `x.example.net` and `x.example.net.`, as earlier documentation advised, are
+  both accepted and stay two entries in the saved state; the router holds them
+  as two rules on one host, each with its own tags. Within one `position`, the
+  rule declared without the dot answers every request it matches, in either
+  spelling; the rule declared with the dot answers only a request that no rule
+  declared without it matches in that position, such as another path, another
+  method or a header predicate only the dotted rule carries. The same holds
+  for wildcard twins, `*.example.net` and `*.example.net.`. The order the two
+  were added in does not change this, so a worker replaying the saved state,
+  which adds the trie twins `x.example.net.` first and the `PRE` or `POST`
+  twins in the order they were added, answers as the running workers do.
+  Between two rules of one hostname in one position the spelling without the
+  dot wins, rather than the more specific rule, because a request that
+  spelling has a rule for keeps the rule that answered it, the dotted
+  spelling gets what a client could already obtain by dropping the dot, and
+  it is the spelling the certificate and SNI lookups use. A stricter rule
+  declared only on the dotted spelling protected the dotted spelling alone,
+  which a client could avoid by dropping the dot, and now protects neither
+  (case (a) below): declare the policy without the dot. Removing either twin
+  leaves the other answering both spellings; a request it serves is logged
+  with its tags, and no request with the removed twin's. Keep one of them.
+  `twins_that_differ_by_path_resolve_to_the_relative_spelling_in_either_order`,
+  `twins_that_differ_by_method_resolve_to_the_relative_spelling_in_either_order`,
+  `twins_that_differ_by_header_predicates_resolve_to_the_relative_spelling_in_either_order`
+  and `wildcard_twins_resolve_to_the_relative_spelling_in_either_order` in
+  `lib/src/router/mod.rs`,
+  `a_host_declared_in_both_spellings_is_two_state_entries_and_either_serves_both`
+  and `the_relative_twin_answers_both_spellings_whichever_twin_is_protected`
+  in `lib/src/http.rs`, `removing_one_twin_drops_its_tags_for_both_spellings`
+  in `lib/src/protocol/mux/router.rs` and
+  `removing_one_twin_drops_its_tags_and_keeps_routing_both_spellings` in
+  `lib/src/https.rs` pin this behaviour.
+- **Twins in different positions follow the position order.** The dot does
+  not move a rule out of the position it was declared in, and `PRE`, the trie
+  and `POST` are consulted in that order for the one host. A `PRE` rule on
+  `x.example.net.` therefore answers both spellings ahead of a `TREE` frontend
+  on `x.example.net`, with its own `required_auth` and `redirect` policy, and a
+  `TREE` frontend on `x.example.net.` answers both ahead of a `POST` rule on
+  `x.example.net`. Up to and including 2.3.8 such a dotted rule answered only
+  the dotted spelling. `twins_in_two_positions_follow_the_position_order` pins
+  this behaviour.
+- **A frontend declared with the dot now answers both spellings, and can open
+  the spelling without it.** At its `position` it answers `Host:
+  x.example.net` ahead of the rules that used to answer that spelling: a rule
+  of the same hostname declared without the dot is still preferred (the
+  bullets above), but a wildcard, a hostname regex and every rule of a later
+  position are not. Where those rules were stricter, the spelling without the
+  dot loses their protection. The three cases, answering `Host:
+  x.example.net` / `Host: x.example.net.`, where `P` is protected (Basic auth
+  or a deny) and `O` open:
+
+  | Frontends | Up to 2.3.8 | Now |
+  |---|---|---|
+  | (a) `x.example.net.` `P` and `x.example.net` `O`, in one `position` | `O` / `P` | `O` / `O` |
+  | (b) `TREE` `x.example.net` `P` and `PRE` `x.example.net.` `O`, or `POST` `x.example.net` `P` and `TREE` `x.example.net.` `O` | `P` / `O` | `O` / `O` |
+  | (c) only `x.example.net.` `O`, beside `TREE` `*.example.net` `P` or a `POST` `*` deny | `P` / `O` | `O` / `O` |
+
+  In each case the new answer is one the previous release already gave one of
+  the two spellings, so a client could already obtain it by choosing its
+  spelling; what changes is that the other spelling no longer gets the
+  stricter answer. Before upgrading, list the frontends declared with a
+  trailing dot, a Unicode full stop included, and give each the policy of the
+  spelling without it, or remove it:
+
+  ```bash
+  sozu -c /etc/sozu/config.toml frontend list --json \
+    | jq -r '.. | objects | select((.hostname? | type) == "string") | .hostname
+             | select(test("[.\u3002\uff0e\uff61]$"))' | sort -u
+  ```
+
+  `a_dotted_frontend_answers_the_undotted_spelling_ahead_of_the_rules_that_did`
+  in `lib/src/router/mod.rs` pins the table.
 
 Certificate names follow the same rule on the TLS side: the worker
 ASCII-lowercases every SAN / `names` entry before it enters the SNI lookup

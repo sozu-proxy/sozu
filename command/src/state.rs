@@ -5175,6 +5175,13 @@ fn front_order_group(front: &HttpFrontend) -> String {
 /// `lib/src/router/mod.rs`; `TrieNode::insert_recursive`,
 /// `lib/src/router/pattern_trie.rs`). A hostname without a regex label, or
 /// outside that grammar, which the trie refuses, is ASCII-lowercased whole.
+///
+/// A trailing dot is kept, although the trie keys `x.example.net.` under
+/// `x.example.net` (`tree_rule_key`, `lib/src/router/mod.rs`): the two
+/// spellings are two groups of [`front_order_group`], replayed in key order,
+/// the dotted one first, and the trie selects the rules declared without the
+/// dot before the others (`select_tree_rule`), so that order decides no
+/// answer between them.
 fn trie_hostname(hostname: &str) -> String {
     if !hostname.contains('/') {
         return hostname.to_ascii_lowercase();

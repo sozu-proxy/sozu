@@ -128,12 +128,27 @@ impl fmt::Debug for RouterError {
     }
 }
 
-/// One rule of a trie leaf, with the readings of its path pattern
-/// (`lib/src/router/canonical_path.rs`).
-pub type TreeRule = (PathRule, MethodRule, HeaderRules, Route, PatternForms);
+/// One rule of a [`Router`] trie leaf, with the readings of its path pattern
+/// (`lib/src/router/canonical_path.rs`) and the [`HostnameForm`] its hostname
+/// was declared with. Its identity is the path, method, header predicates and
+/// form: the readings follow from the path.
+pub type TreeRule = (
+    PathRule,
+    MethodRule,
+    HeaderRules,
+    Route,
+    PatternForms,
+    HostnameForm,
+);
 
 /// `Clone` lets a listener added next to a sibling on the same address take
 /// over its routes (`HttpProxy::add_listener`, `lib/src/http.rs`).
+///
+/// A trie leaf is keyed by the hostname with its absolute-form trailing dot
+/// removed (`split_absolute_form`), so `x.example.net` and
+/// `x.example.net.` share one node; each rule on it records the
+/// [`HostnameForm`] it was declared with, which keeps the two spellings two
+/// rules that are added and removed independently.
 #[derive(Clone)]
 pub struct Router {
     /// Each rule carries the readings of its pattern, computed when it is
@@ -262,8 +277,15 @@ impl Router {
         // `tree_hostname_to_ascii`), so the lookup key is normalised the
         // same way — otherwise the byte-exact trie walk and the
         // byte-exact `Exact`/`Wildcard` comparisons below can never match
-        // an uppercase `Host:` header. See [`normalize_hostname`] for why
-        // this is a scan and not an allocation on the common path.
+        // an uppercase `Host:` header. The key also loses the single
+        // trailing dot of the absolute form, so `admin.example.com.`
+        // reaches the `admin.example.com` frontend and its policy. What a
+        // rule keeps differs by position: the trie is keyed without the dot
+        // and each leaf records the declared form, while a `PRE`/`POST`
+        // `Exact` or `Wildcard` rule keeps the declared spelling and drops
+        // the dot when it compares (`DomainRule::matches`). See
+        // [`normalize_hostname`] for why this is a scan and not an
+        // allocation on the common path.
         //
         // The captures handed to `RouteResult` are taken from this
         // normalised key, so `$HOST[n]` rewrite templates see the
@@ -303,7 +325,10 @@ impl Router {
         // a reserved or non-ASCII character must be protected in the backend
         // too until those escapes are read. For a canonical target on a
         // router whose patterns no reading rewrites, this is one scan of the
-        // path and no allocation.
+        // path and no allocation. Every reading is looked up under the same
+        // normalised key as the raw target, so `admin.example.com.` is
+        // compared against the frontends of `admin.example.com` it was
+        // routed to, never against a catch-all its dot used to reach.
         if self.patterns.any_rewritten() || !canonical_path::is_canonical(path_b) {
             self.refuse_divergent_path(
                 hostname_b,
@@ -580,7 +605,10 @@ impl Router {
     }
 
     /// Add a tree rule. Its identity in the leaf is `(path, method,
-    /// headers)`: rules that differ only by their header predicates coexist.
+    /// headers, form)`: rules that differ only by their header predicates
+    /// coexist, and so do `x.example.net` and `x.example.net.` — one node,
+    /// keyed by the hostname without its absolute-form trailing dot
+    /// (`tree_rule_key`), holding one rule per spelling.
     pub fn add_tree_rule_with_headers(
         &mut self,
         hostname: &[u8],
@@ -593,18 +621,18 @@ impl Router {
             Err(_) => return false,
             Ok(h) => h,
         };
-
-        match tree_hostname_to_ascii(hostname) {
-            Some(hostname) => {
+        match tree_rule_key(hostname) {
+            Some((hostname, form)) => {
                 //FIXME: necessary ti build on stable rust (1.35), can be removed once 1.36 is there
                 let mut empty = true;
                 if let Some((_, paths)) = self.tree.domain_lookup_mut(hostname.as_bytes(), false) {
                     empty = false;
                     let before = paths.len();
-                    if !paths
-                        .iter()
-                        .any(|(p, m, h, _, _)| p == path && m == method && h == headers)
-                    {
+                    if !paths.iter().any(|(p, m, h, _, _, f)| {
+                        p == path && m == method && h == headers && *f == form
+                    }) {
+                        // The other spelling's twin is another rule, counted
+                        // on its own: removing one twin uncounts only it.
                         let forms = PatternForms::of(path);
                         count_added_pattern(&mut self.patterns, path, &forms);
                         paths.push((
@@ -613,6 +641,7 @@ impl Router {
                             headers.to_owned(),
                             cluster.to_owned(),
                             forms,
+                            form,
                         ));
                         // Append must add exactly one (path, method) leaf
                         // and the new rule must now be present.
@@ -622,10 +651,11 @@ impl Router {
                             "appending a tree rule must grow the leaf's rule list by exactly one",
                         );
                         debug_assert!(
-                            paths
-                                .iter()
-                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers),
-                            "the freshly appended (path, method, headers) rule must be present after insert",
+                            paths.iter().any(|(p, m, h, _, _, f)| p == path
+                                && m == method
+                                && h == headers
+                                && *f == form),
+                            "the freshly appended (path, method, headers, form) rule must be present after insert",
                         );
                         return true;
                     }
@@ -647,6 +677,7 @@ impl Router {
                             headers.to_owned(),
                             cluster.to_owned(),
                             forms,
+                            form,
                         )],
                     );
                     // A malformed hostname reaches us straight from the
@@ -686,9 +717,11 @@ impl Router {
                     debug_assert!(
                         self.tree
                             .domain_lookup_mut(&inserted_host, false)
-                            .is_some_and(|(_, paths)| paths
-                                .iter()
-                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers)),
+                            .is_some_and(|(_, paths)| paths.iter().any(|(p, m, h, _, _, f)| p
+                                == path
+                                && m == method
+                                && h == headers
+                                && *f == form)),
                         "a freshly inserted tree domain must resolve to its inserted rule",
                     );
                     // `Existing` stored nothing, so there is nothing to count.
@@ -716,8 +749,10 @@ impl Router {
         self.remove_tree_rule_with_headers(hostname, path, method, &HeaderRules::default())
     }
 
-    /// Remove the tree rule whose identity is `(path, method, headers)`; a
-    /// rule that differs only by its header predicates stays.
+    /// Remove the tree rule whose identity is `(path, method, headers,
+    /// form)`; a rule that differs only by its header predicates stays, and
+    /// so does the rule of the other spelling of the same hostname
+    /// (`x.example.net` against `x.example.net.`).
     pub fn remove_tree_rule_with_headers(
         &mut self,
         hostname: &[u8],
@@ -729,28 +764,30 @@ impl Router {
             Err(_) => return false,
             Ok(h) => h,
         };
-
-        match tree_hostname_to_ascii(hostname) {
-            Some(hostname) => {
+        match tree_rule_key(hostname) {
+            Some((hostname, form)) => {
                 let should_delete = {
                     let paths_opt = self.tree.domain_lookup_mut(hostname.as_bytes(), false);
 
                     if let Some((_, paths)) = paths_opt {
+                        // Only the evicted rule is uncounted: the twin of the
+                        // other spelling stays, and so does its count.
                         let census = &mut self.patterns;
-                        paths.retain(|(p, m, h, _, forms)| {
-                            let kept = p != path || m != method || h != headers;
+                        paths.retain(|(p, m, h, _, forms, f)| {
+                            let kept = p != path || m != method || h != headers || *f != form;
                             if !kept {
                                 census.remove(forms);
                             }
                             kept
                         });
                         // `retain` evicts every matching (path, method,
-                        // headers) rule; none may survive the filter.
+                        // headers, form) rule; none may survive the filter.
                         debug_assert!(
-                            !paths
-                                .iter()
-                                .any(|(p, m, h, _, _)| p == path && m == method && h == headers),
-                            "remove must evict every matching (path, method, headers) rule from the leaf",
+                            !paths.iter().any(|(p, m, h, _, _, f)| p == path
+                                && m == method
+                                && h == headers
+                                && *f == form),
+                            "remove must evict every matching (path, method, headers, form) rule from the leaf",
                         );
                     }
 
@@ -874,7 +911,7 @@ impl Router {
             visit(route);
         }
         self.tree.for_each_value_mut(&mut |paths| {
-            for (_, _, _, route, _) in paths.iter_mut() {
+            for (_, _, _, route, _, _) in paths.iter_mut() {
                 visit(route);
             }
         });
@@ -1120,40 +1157,51 @@ impl Router {
         }
     }
 
-    /// Returns true if any route (pre, tree, or post) references the given hostname.
+    /// Returns true if any route (pre, tree, or post) references the given
+    /// hostname, declared in the same spelling: with the absolute-form
+    /// trailing dot when `hostname` has it, without it when it has not.
     ///
     /// This is used after removing a frontend to decide whether the hostname's
     /// tags should be cleaned up. Tags must only be removed when no routes remain.
+    /// The listener caches tags under the declared hostname, so
+    /// `x.example.net` and `x.example.net.` are two entries: removing one
+    /// spelling must drop its entry even while the other spelling, which
+    /// routes the same requests, stays installed.
     pub fn has_hostname(&self, hostname: &str) -> bool {
         // Same normalisation as `lookup`, for the same reason: the
         // pre/post arms compare byte-exact against `DomainRule`s the add
         // path already lowercased. Answering `false` for a hostname whose
         // route is still installed would drop the frontend's cached tags
         // from under a live route.
-        let normalized_hostname = normalize_hostname(hostname);
+        let declared = hostname;
+        let form = split_absolute_form(declared).1;
+        let normalized_hostname = normalize_hostname(declared);
         let hostname = normalized_hostname.as_ref();
         let hostname_b = hostname.as_bytes();
 
         // Check pre rules
         for (domain_rule, _, _, _, _, _) in &self.pre {
-            if domain_rule.matches(hostname_b) {
+            if domain_rule.form() == form && domain_rule.matches(hostname_b) {
                 return true;
             }
         }
 
-        // Check tree rules (exact match only, no wildcard resolution)
-        if let Some(ascii_hostname) = tree_hostname_to_ascii(hostname)
+        // Check tree rules (exact match only, no wildcard resolution),
+        // under the key and form the add path derived. Lowercasing first
+        // keeps what this arm always looked up for a hostname whose
+        // regex segment carries uppercase.
+        if let Some((key, tree_form)) = tree_rule_key(&declared.to_ascii_lowercase())
             && self
                 .tree
-                .domain_lookup(ascii_hostname.as_bytes(), false)
-                .is_some()
+                .domain_lookup(key.as_bytes(), false)
+                .is_some_and(|(_, rules)| rules.iter().any(|rule| rule.5 == tree_form))
         {
             return true;
         }
 
         // Check post rules
         for (domain_rule, _, _, _, _, _) in &self.post {
-            if domain_rule.matches(hostname_b) {
+            if domain_rule.form() == form && domain_rule.matches(hostname_b) {
                 return true;
             }
         }
@@ -1179,13 +1227,78 @@ impl Router {
 /// match. A leaf without predicates selects exactly as it always did, and
 /// declaration order never decides between a canary and its base.
 ///
+/// The two spellings of a hostname share one leaf, `x.example.net` and
+/// `x.example.net.` naming one host. The rules declared without the dot
+/// are selected first, by the rule above; the rules declared with it only
+/// answer a request that none of them matches. Within the leaf, a request
+/// the relative spelling has a rule for is therefore answered by that
+/// rule, and the answer does not depend on the order the two spellings
+/// were added in, which a state replay does not keep (it replays the two
+/// spellings as two hostnames, in key order, where `x.example.net.;` sorts
+/// before `x.example.net;`). The leaf as a whole now answers both
+/// spellings, so a leaf holding only dotted rules outranks a wildcard or
+/// regex leaf that used to answer the spelling without the dot
+/// (`doc/configure.md`, "Hostname case").
+///
 /// Lifted out of [`Router::lookup_with_headers`] so the trie walk can use
 /// the very same selection as its acceptance predicate: a hostname
 /// candidate that selects nothing must not end the lookup (sozu#1351). Two
 /// copies of this would drift, and the drift would be a route that the trie
 /// accepted and the router then refused to serve.
 fn select_tree_rule<'a>(
-    path_rules: &'a [(PathRule, MethodRule, HeaderRules, Route, PatternForms)],
+    path_rules: &'a [TreeRule],
+    path: &[u8],
+    method: &Method,
+    headers: &dyn RequestHeaders,
+    patterns: Patterns,
+) -> Option<(&'a PathRule, &'a Route)> {
+    let relative = select_tree_rule_of_form(
+        path_rules,
+        HostnameForm::Relative,
+        path,
+        method,
+        headers,
+        patterns,
+    );
+    let selected = relative.or_else(|| {
+        select_tree_rule_of_form(
+            path_rules,
+            HostnameForm::Absolute,
+            path,
+            method,
+            headers,
+            patterns,
+        )
+    });
+    // Pair: the selected rule is one of this leaf's, declared in the
+    // relative form whenever a relative rule answered, in the absolute
+    // form otherwise.
+    debug_assert!(
+        selected.is_none_or(|(selected_rule, _)| path_rules.iter().any(
+            |(rule, _, _, _, _, form)| {
+                std::ptr::eq(rule, selected_rule)
+                    && *form
+                        == if relative.is_some() {
+                            HostnameForm::Relative
+                        } else {
+                            HostnameForm::Absolute
+                        }
+            }
+        )),
+        "a rule declared with the dot must never answer a request a rule declared without it matches",
+    );
+    debug_assert!(
+        relative.is_none() || selected == relative,
+        "a relative-form answer must never be replaced",
+    );
+    selected
+}
+
+/// [`select_tree_rule`] over the rules of the leaf declared in `wanted`
+/// form only.
+fn select_tree_rule_of_form<'a>(
+    path_rules: &'a [TreeRule],
+    wanted: HostnameForm,
     path: &[u8],
     method: &Method,
     headers: &dyn RequestHeaders,
@@ -1194,7 +1307,10 @@ fn select_tree_rule<'a>(
     let mut predicated = TreeSelection::default();
     let mut unpredicated = TreeSelection::default();
 
-    for (rule, method_rule, header_rules, route, forms) in path_rules {
+    for (rule, method_rule, header_rules, route, forms, form) in path_rules {
+        if *form != wanted {
+            continue;
+        }
         let class = if header_rules.is_empty() {
             &mut unpredicated
         } else {
@@ -1297,7 +1413,12 @@ impl<'a> TreeSelection<'a> {
 /// wins — except that a rule whose header predicates all hold outranks
 /// every rule without predicates (sozu-proxy/sozu#1253), the same class
 /// precedence [`select_tree_rule`] applies to a trie leaf. A rule whose
-/// predicates do not all hold is skipped.
+/// predicates do not all hold is skipped, and so is a rule whose domain is
+/// declared in absolute form (`x.example.net.`) when a rule of the list
+/// declared in relative form for the same domain (`x.example.net`) matches
+/// the request too, as [`select_tree_rule`] does: the relative spelling
+/// answers wherever it has a rule, whatever the order of the two in the
+/// list.
 fn select_listed_rule<'a>(
     rules: &'a [(
         DomainRule,
@@ -1332,6 +1453,9 @@ fn select_listed_rule<'a>(
             && path_rule.matches_as(forms, path, patterns) != PathRuleResult::None
             && method_rule.matches(method) != MethodRuleResult::None)
         {
+            continue;
+        }
+        if domain_rule.yields_to_relative_twin(path, method, headers, rules, patterns) {
             continue;
         }
         if header_rules.is_empty() {
@@ -1495,7 +1619,9 @@ impl HeaderRules {
     }
 }
 
-/// ASCII-lowercase a hostname for routing, borrowing it when it already is.
+/// ASCII-lowercase a hostname for routing and drop the single trailing dot
+/// of its absolute form ([`split_absolute_form`]), borrowing it when it
+/// needs no lowercasing.
 ///
 /// RFC 9110 §4.2.3 makes the host case-insensitive, and every configured
 /// hostname LABEL is lowercased on the way into the route table:
@@ -1522,12 +1648,132 @@ impl HeaderRules {
 /// `is_hostname_char`, all of which are ASCII, so there is no non-ASCII
 /// host to punycode here, and a per-request IDNA pass would be a real
 /// datapath cost for a case that cannot occur.
+///
+/// The trailing dot goes for the same reason the case does: no rule
+/// compares with it (the trie is keyed without it, each leaf recording the
+/// declared form, and a `PRE`/`POST` `Exact` or `Wildcard` rule keeps the
+/// declared spelling but drops the dot in `DomainRule::matches`), so
+/// `Host: admin.example.com.` must reach the
+/// `admin.example.com` frontend — and run its Basic auth or deny policy —
+/// instead of falling through to whatever `POST` rule admits the dotted
+/// spelling. The TLS side already treats the two spellings as one host
+/// (`authority_matched_cert_name` in `lib/src/protocol/mux/router.rs`), so
+/// routing them apart contradicted the SNI binding. Removing a slice
+/// suffix borrows like the lowercase case does.
 fn normalize_hostname(hostname: &str) -> Cow<'_, str> {
-    if hostname.as_bytes().iter().any(u8::is_ascii_uppercase) {
-        Cow::Owned(hostname.to_ascii_lowercase())
+    let (relative, _) = split_absolute_form(hostname);
+    let normalized = if relative.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(relative.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(hostname)
-    }
+        Cow::Borrowed(relative)
+    };
+    debug_assert!(
+        !normalized.as_bytes().iter().any(u8::is_ascii_uppercase),
+        "a normalised host carries no uppercase byte",
+    );
+    debug_assert_eq!(
+        split_absolute_form(&normalized).1,
+        HostnameForm::Relative,
+        "a normalised host carries no absolute-form trailing dot",
+    );
+    normalized
+}
+
+/// How a configured hostname was spelled: with or without the single
+/// trailing dot of the DNS absolute form (RFC 1034 §3.1). The router
+/// treats both spellings as one host; a rule records which one it was
+/// declared with so that `x.example.net` and `x.example.net.` stay two
+/// rules, added and removed independently, as they are two frontends in
+/// the configuration state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostnameForm {
+    /// No trailing dot: `admin.example.com`.
+    Relative,
+    /// One trailing dot after a non-empty label: `admin.example.com.`.
+    Absolute,
+}
+
+/// Split the absolute-form trailing dot off `hostname`: `admin.example.com.`
+/// is `(admin.example.com, Absolute)`, `admin.example.com` is
+/// `(admin.example.com, Relative)`.
+///
+/// Exactly one dot, and only after a label: the byte before it must be
+/// neither `.` nor `/`. `admin.example.com..` (two dots) and a bare `.`
+/// therefore stay as they are, and so do `/a/.` and `x./y/.`, where the
+/// dot follows a regex segment and starts an empty label that adding a
+/// frontend refuses. An empty inner label (`admin..example.com`) is not a trailing
+/// dot and is never touched. Every hostname that enters the router or is
+/// compared by it goes through this one function: the lookup key in
+/// [`normalize_hostname`], a tree rule's key in [`tree_rule_key`] (before
+/// and after its IDNA conversion), a pre/post `Exact` or `Wildcard` pattern
+/// in [`DomainRule::matches`] and its wildcard capture.
+fn split_absolute_form(hostname: &str) -> (&str, HostnameForm) {
+    let bytes = hostname.as_bytes();
+    let (relative, form) = match bytes {
+        [.., last, b'.'] if *last != b'.' && *last != b'/' => {
+            // The removed byte is the ASCII `.`, so the cut is on a char
+            // boundary.
+            (&hostname[..hostname.len() - 1], HostnameForm::Absolute)
+        }
+        _ => (hostname, HostnameForm::Relative),
+    };
+    debug_assert!(
+        match form {
+            HostnameForm::Absolute =>
+                relative.len() + 1 == hostname.len() && !relative.ends_with('.'),
+            HostnameForm::Relative => relative.len() == hostname.len(),
+        },
+        "the absolute form removes exactly one trailing dot and nothing else",
+    );
+    debug_assert!(
+        hostname.starts_with(relative),
+        "the relative spelling is a prefix of the configured one",
+    );
+    (relative, form)
+}
+
+/// The trie key and the form of a `RulePosition::Tree` hostname: the one
+/// derivation [`Router::add_tree_rule_with_headers`],
+/// [`Router::remove_tree_rule_with_headers`] and [`Router::has_hostname`]
+/// share, so a rule is removed, and its tags kept, under the key it was
+/// added with.
+///
+/// The ASCII trailing dot is split first, because the regex grammar of
+/// [`tree_hostname_to_ascii`] has no label after a trailing dot. A
+/// trailing U+3002, U+FF0E or U+FF61 is not that dot, so
+/// [`split_absolute_form`] leaves it, but IDNA maps it to `.` in the
+/// conversion: the converted key then ends in the absolute-form dot, which
+/// no lookup key carries ([`normalize_hostname`] removes it). That dot is
+/// split there instead, so `x.example。` is `(x.example, Absolute)`, as
+/// [`DomainRule::form`] decides for the same `PRE`/`POST` hostname. Two
+/// trailing dots once converted (`x.example。.`) are not the absolute form,
+/// as `x.example..` is not, so that hostname is converted whole and kept
+/// as it is, again as a `PRE`/`POST` rule keeps it.
+fn tree_rule_key(hostname: &str) -> Option<(String, HostnameForm)> {
+    let (declared, declared_form) = split_absolute_form(hostname);
+    let converted = tree_hostname_to_ascii(declared)?;
+    let converted_form = split_absolute_form(&converted).1;
+    let (key, form) = match (declared_form, converted_form) {
+        (form, HostnameForm::Relative) => (converted, form),
+        (HostnameForm::Relative, HostnameForm::Absolute) => (
+            split_absolute_form(&converted).0.to_owned(),
+            HostnameForm::Absolute,
+        ),
+        (HostnameForm::Absolute, HostnameForm::Absolute) => {
+            (tree_hostname_to_ascii(hostname)?, HostnameForm::Relative)
+        }
+    };
+    debug_assert_eq!(
+        split_absolute_form(&key).1,
+        HostnameForm::Relative,
+        "a trie key never ends in the absolute-form dot",
+    );
+    debug_assert_eq!(
+        form == HostnameForm::Absolute,
+        (declared_form == HostnameForm::Absolute) != (converted_form == HostnameForm::Absolute),
+        "a tree rule is absolute when exactly one trailing dot was split, before or after the conversion",
+    );
+    Some((key, form))
 }
 
 /// Normalise a `RulePosition::Tree` hostname for the route table,
@@ -1566,9 +1812,10 @@ fn normalize_hostname(hostname: &str) -> Cow<'_, str> {
 /// byte-for-byte:
 ///
 /// - a hostname with no `/` at all, which is every ordinary hostname —
-///   so the retained trailing dot pinned by
-///   `an_absolute_form_host_does_not_reach_a_relative_frontend_yet` and
-///   every other whole-string behaviour is untouched;
+///   so every whole-string behaviour is untouched (the absolute-form
+///   trailing dot never reaches this function: [`split_absolute_form`]
+///   removes it first, see
+///   `an_absolute_form_host_reaches_its_relative_frontend`);
 /// - a hostname carrying a `/` that does NOT parse as this grammar, such
 ///   as `abc/[0-9]+/.example.com` (a segment that is not `.`-anchored) or
 ///   `example.com/`. Neither the split nor the trie sees a regex segment
@@ -1781,6 +2028,14 @@ fn convert_regex_domain_rule(hostname: &str) -> Option<String> {
 }
 
 impl DomainRule {
+    /// Whether `hostname`, already through `normalize_hostname`, matches.
+    ///
+    /// An `Exact` or `Wildcard` pattern keeps the spelling it was declared
+    /// with, so `x.example.net.` and `x.example.net` stay two distinct
+    /// rules; both are compared without their absolute-form trailing dot
+    /// (`split_absolute_form`), like the hostname, so either spelling
+    /// matches either. `*.` is the wildcard `*`, matching one label; it
+    /// never becomes [`DomainRule::Any`].
     pub fn matches(&self, hostname: &[u8]) -> bool {
         match self {
             DomainRule::Any => true,
@@ -1793,7 +2048,7 @@ impl DomainRule {
                     Some(&b'*'),
                     "a Wildcard rule must retain its leading '*'",
                 );
-                let suffix = &s.as_bytes()[1..];
+                let suffix = &split_absolute_form(s).0.as_bytes()[1..];
                 let matched = hostname
                     .strip_suffix(suffix)
                     .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains(&b'.'));
@@ -1806,7 +2061,7 @@ impl DomainRule {
                 );
                 matched
             }
-            DomainRule::Exact(s) => s.as_bytes() == hostname,
+            DomainRule::Exact(s) => split_absolute_form(s).0.as_bytes() == hostname,
             DomainRule::Regex(r) => {
                 let start = Instant::now();
                 let is_a_match = r.is_match(hostname);
@@ -1818,6 +2073,73 @@ impl DomainRule {
                 is_a_match
             }
         }
+    }
+
+    /// The spelling this rule's hostname was declared with.
+    /// [`DomainRule::Any`] and [`DomainRule::Regex`] are always
+    /// [`HostnameForm::Relative`]: their hostname cannot end in a dot.
+    fn form(&self) -> HostnameForm {
+        match self {
+            DomainRule::Exact(s) | DomainRule::Wildcard(s) => split_absolute_form(s).1,
+            DomainRule::Any | DomainRule::Regex(_) => HostnameForm::Relative,
+        }
+    }
+
+    /// Whether this rule, declared in absolute form, must leave the request
+    /// to a rule of `rules` declared in relative form for the same domain
+    /// that matches it as well: its `path` and `method`, and its header
+    /// predicates when it has any. [`select_listed_rule`] then skips it, so
+    /// the relative spelling answers wherever it has a rule, whatever the
+    /// declaration or replay order. Always false for a relative-form rule,
+    /// [`DomainRule::Any`] and [`DomainRule::Regex`].
+    ///
+    /// The twin's path pattern is read as `patterns` says, as the twin's own
+    /// selection reads it: under a reading of the divergence check
+    /// (`lib/src/router/canonical_path.rs`), the dotted rule yields exactly
+    /// where the twin it yields to is a candidate.
+    fn yields_to_relative_twin(
+        &self,
+        path: &[u8],
+        method: &Method,
+        headers: &dyn RequestHeaders,
+        rules: &[(
+            DomainRule,
+            PathRule,
+            MethodRule,
+            HeaderRules,
+            Route,
+            PatternForms,
+        )],
+        patterns: Patterns,
+    ) -> bool {
+        let absolute = match self {
+            DomainRule::Exact(s) | DomainRule::Wildcard(s) => s,
+            DomainRule::Any | DomainRule::Regex(_) => return false,
+        };
+        let (host, HostnameForm::Absolute) = split_absolute_form(absolute) else {
+            return false;
+        };
+        let yields = rules.iter().any(|(d, p, m, h, _, forms)| {
+            let relative = match (self, d) {
+                (DomainRule::Exact(_), DomainRule::Exact(r))
+                | (DomainRule::Wildcard(_), DomainRule::Wildcard(r)) => r,
+                _ => return false,
+            };
+            relative == host
+                && p.matches_as(forms, path, patterns) != PathRuleResult::None
+                && m.matches(method) != MethodRuleResult::None
+                && (h.is_empty() || h.matches(headers))
+        });
+        debug_assert!(
+            absolute.ends_with('.') && !host.ends_with('.'),
+            "only a rule declared in absolute form can yield to a relative twin",
+        );
+        debug_assert_eq!(
+            host.len() + 1,
+            absolute.len(),
+            "the twin is looked up under the spelling without the trailing dot",
+        );
+        yields
     }
 }
 
@@ -3124,7 +3446,11 @@ impl RouteResult {
         if frontend.capture_cap_host > 0 {
             captures_host.push(from_utf8(domain).unwrap_or_default());
             match domain_rule {
-                DomainRule::Wildcard(suffix) => {
+                DomainRule::Wildcard(pattern) => {
+                    // `domain` lost its absolute-form trailing dot in
+                    // `normalize_hostname`; the pattern loses its own here,
+                    // or `*.example.com.` would cut one byte short.
+                    let suffix = split_absolute_form(pattern).0;
                     let head_end = domain.len().saturating_sub(suffix.len().saturating_sub(1));
                     captures_host.push(from_utf8(&domain[..head_end]).unwrap_or_default());
                 }
@@ -8494,22 +8820,20 @@ mod tests {
         );
     }
 
-    /// Known gap, deliberately NOT closed here: RFC 1034 §3.1 makes
-    /// `www.example.com.` the absolute form of `www.example.com`, but
-    /// `idna::domain_to_ascii` keeps the trailing dot on the add path
-    /// (measured: `"www.example.com."` -> `"www.example.com."`) and the
-    /// trie then splits it into a trailing empty label that no
-    /// dot-free frontend carries. The TLS side already strips one
-    /// trailing dot (`lib/src/https.rs`'s `sni_owned`,
-    /// `lib/src/protocol/tcp_preread/mod.rs`'s `normalize_sni`); HTTP
-    /// routing does not. This test records the current answer so the day
-    /// someone fixes it, it fails here and gets inverted rather than
-    /// silently changing behaviour.
+    /// RFC 1034 §3.1 makes `www.example.com.` the absolute form of
+    /// `www.example.com`, and the TLS side already strips one trailing dot
+    /// (`lib/src/https.rs`'s `sni_owned`, `authority_matched_cert_name` in
+    /// `lib/src/protocol/mux/router.rs`, `lib/src/protocol/tcp_preread/mod.rs`'s
+    /// `normalize_sni`). Routing now agrees: the dotted spelling reaches the
+    /// frontend of the same name, in any case. Formerly
+    /// `an_absolute_form_host_does_not_reach_a_relative_frontend_yet`, which
+    /// pinned the miss.
     ///
-    /// To SEE THIS RED: strip a single trailing `.` inside
-    /// `normalize_hostname`.
+    /// To SEE THIS RED: make `split_absolute_form` return
+    /// `(hostname, HostnameForm::Relative)` unconditionally. Both lookups
+    /// fail with `RouteNotFound`.
     #[test]
-    fn an_absolute_form_host_does_not_reach_a_relative_frontend_yet() {
+    fn an_absolute_form_host_reaches_its_relative_frontend() {
         let mut router = Router::new();
         assert!(router.add_tree_rule(
             b"www.example.com",
@@ -8518,19 +8842,1025 @@ mod tests {
             &Route::ClusterId("CASE".into()),
         ));
 
+        for host in ["www.example.com.", "WWW.EXAMPLE.COM."] {
+            assert_eq!(
+                router
+                    .lookup(host, "/", &Method::Get)
+                    .ok()
+                    .and_then(|route| route.cluster_id)
+                    .as_deref(),
+                Some("CASE"),
+                "{host} is the absolute form of the frontend's hostname",
+            );
+        }
+    }
+
+    // ── RFC 1034 §3.1: one trailing dot is the same host ────────────────
+    //
+    // Every test below fails when `split_absolute_form` stops removing the
+    // dot (return `(hostname, HostnameForm::Relative)`), except the ones
+    // that pin what must NOT be folded, which pass either way by design.
+
+    fn resolve(router: &Router, host: &str) -> Option<ClusterId> {
+        router
+            .lookup(host, "/", &Method::Get)
+            .ok()
+            .and_then(|route| route.cluster_id)
+    }
+
+    #[test]
+    fn split_absolute_form_removes_one_dot_after_a_label_only() {
+        use HostnameForm::{Absolute, Relative};
+        for (hostname, expected) in [
+            ("admin.example.com.", ("admin.example.com", Absolute)),
+            ("admin.example.com", ("admin.example.com", Relative)),
+            ("localhost.", ("localhost", Absolute)),
+            ("*.", ("*", Absolute)),
+            ("*.example.com.", ("*.example.com", Absolute)),
+            ("/[a-z]+/.example.com.", ("/[a-z]+/.example.com", Absolute)),
+            ("admin.example.com..", ("admin.example.com..", Relative)),
+            ("admin..example.com", ("admin..example.com", Relative)),
+            (".", (".", Relative)),
+            ("..", ("..", Relative)),
+            ("", ("", Relative)),
+            ("/a/.", ("/a/.", Relative)),
+            ("x./y/.", ("x./y/.", Relative)),
+        ] {
+            assert_eq!(split_absolute_form(hostname), expected, "{hostname:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_rule_declared_in_absolute_form_answers_both_spellings_and_is_removed_by_its_own() {
+        let mut router = Router::new();
+        let path = PathRule::Prefix("/".to_owned());
+        let method = MethodRule::new(None);
+        assert!(router.add_tree_rule(
+            b"abs.example.com.",
+            &path,
+            &method,
+            &Route::ClusterId("ABS".into())
+        ));
+        assert_eq!(resolve(&router, "abs.example.com").as_deref(), Some("ABS"));
+        assert_eq!(resolve(&router, "abs.example.com.").as_deref(), Some("ABS"));
         assert!(
-            router
-                .lookup("www.example.com.", "/", &Method::Get)
-                .is_err(),
-            "absolute-form Host routing is a separate defect, tracked \
-             apart from the case asymmetry",
+            !router.add_tree_rule(
+                b"abs.example.com.",
+                &path,
+                &method,
+                &Route::ClusterId("ABS".into())
+            ),
+            "the same spelling twice is a duplicate",
         );
+
+        // The relative spelling names another rule: removing it leaves
+        // the absolute one in place.
+        router.remove_tree_rule(b"abs.example.com", &path, &method);
+        assert_eq!(resolve(&router, "abs.example.com").as_deref(), Some("ABS"));
+
+        assert!(router.remove_tree_rule(b"abs.example.com.", &path, &method));
+        assert_eq!(resolve(&router, "abs.example.com"), None);
+        assert_eq!(resolve(&router, "abs.example.com."), None);
         assert!(
-            router
-                .lookup("WWW.EXAMPLE.COM.", "/", &Method::Get)
-                .is_err(),
-            "normalising the case must not accidentally close it either",
+            router.tree.is_empty(),
+            "the last rule takes its node with it"
         );
+    }
+
+    #[test]
+    fn a_tree_wildcard_and_regex_segment_answer_the_absolute_form() {
+        let mut router = Router::new();
+        let path = PathRule::Prefix("/".to_owned());
+        let method = MethodRule::new(None);
+        assert!(router.add_tree_rule(
+            b"*.example.com",
+            &path,
+            &method,
+            &Route::ClusterId("WILD".into())
+        ));
+        assert!(router.add_tree_rule(
+            b"*.example.net.",
+            &path,
+            &method,
+            &Route::ClusterId("WILD-ABS".into())
+        ));
+        assert!(router.add_tree_rule(
+            b"/[a-z]+/.rx.example.org",
+            &path,
+            &method,
+            &Route::ClusterId("RX".into())
+        ));
+
+        assert_eq!(
+            resolve(&router, "foo.example.com.").as_deref(),
+            Some("WILD")
+        );
+        assert_eq!(resolve(&router, "foo.example.com").as_deref(), Some("WILD"));
+        assert_eq!(
+            resolve(&router, "foo.example.net").as_deref(),
+            Some("WILD-ABS")
+        );
+        assert_eq!(
+            resolve(&router, "foo.example.net.").as_deref(),
+            Some("WILD-ABS")
+        );
+        assert_eq!(
+            resolve(&router, "foo.rx.example.org.").as_deref(),
+            Some("RX")
+        );
+        assert_eq!(
+            resolve(&router, "foo.rx.example.org").as_deref(),
+            Some("RX")
+        );
+        // Still one label for the wildcard, dot or not.
+        assert_eq!(resolve(&router, "a.b.example.com."), None);
+    }
+
+    #[test]
+    fn pre_and_post_domain_rules_answer_both_spellings() {
+        let mut router = Router::new();
+        let path = PathRule::Prefix("/".to_owned());
+        let method = MethodRule::new(None);
+        let rule = |hostname: &str| hostname.parse::<DomainRule>().expect(hostname);
+        assert!(router.add_pre_rule(
+            &rule("pre.example.com"),
+            &path,
+            &method,
+            &Route::ClusterId("PRE".into())
+        ));
+        assert!(router.add_pre_rule(
+            &rule("abs.example.com."),
+            &path,
+            &method,
+            &Route::ClusterId("ABS".into())
+        ));
+        assert!(router.add_post_rule(
+            &rule("*.example.org."),
+            &path,
+            &method,
+            &Route::ClusterId("POST".into())
+        ));
+
+        assert_eq!(resolve(&router, "pre.example.com.").as_deref(), Some("PRE"));
+        assert_eq!(resolve(&router, "PRE.EXAMPLE.COM.").as_deref(), Some("PRE"));
+        assert_eq!(resolve(&router, "abs.example.com").as_deref(), Some("ABS"));
+        assert_eq!(resolve(&router, "abs.example.com.").as_deref(), Some("ABS"));
+        assert_eq!(resolve(&router, "foo.example.org").as_deref(), Some("POST"));
+        assert_eq!(
+            resolve(&router, "foo.example.org.").as_deref(),
+            Some("POST")
+        );
+        assert_eq!(resolve(&router, "a.b.example.org."), None);
+
+        // Removal goes by the declared spelling, as identity does.
+        assert!(!router.remove_pre_rule(&rule("abs.example.com"), &path, &method));
+        assert!(router.remove_pre_rule(&rule("abs.example.com."), &path, &method));
+        assert_eq!(resolve(&router, "abs.example.com."), None);
+    }
+
+    /// `*.` is the wildcard `*` in absolute form: one label, never every
+    /// host, in the pre and post lists and in the trie alike.
+    #[test]
+    fn a_star_dot_domain_rule_is_one_label_and_not_any() {
+        let star_dot = "*.".parse::<DomainRule>().expect("`*.` parses");
+        assert!(!matches!(star_dot, DomainRule::Any));
+        assert!(star_dot.matches(b"localhost"));
+        assert!(!star_dot.matches(b"www.example.com"));
+
+        let path = PathRule::Prefix("/".to_owned());
+        let method = MethodRule::new(None);
+        let mut star = Router::new();
+        assert!(star.add_tree_rule(b"*", &path, &method, &Route::ClusterId("T".into())));
+        let mut star_dot = Router::new();
+        assert!(star_dot.add_tree_rule(b"*.", &path, &method, &Route::ClusterId("T".into())));
+        for host in [
+            "localhost",
+            "localhost.",
+            "www.example.com",
+            "www.example.com.",
+        ] {
+            assert_eq!(
+                resolve(&star_dot, host),
+                resolve(&star, host),
+                "the trie `*.` must answer {host:?} as `*` does",
+            );
+        }
+        assert_eq!(resolve(&star_dot, "localhost").as_deref(), Some("T"));
+        assert_eq!(resolve(&star_dot, "www.example.com"), None);
+    }
+
+    /// A `$HOST[1]` wildcard capture is the leftmost label whatever the
+    /// spelling of the pattern or of the request.
+    #[test]
+    fn a_pre_wildcard_capture_ignores_the_absolute_form_dot() {
+        for hostname in ["*.svc.example.com", "*.svc.example.com."] {
+            let mut router = Router::new();
+            router
+                .add_http_front(&HttpFrontend {
+                    hostname: hostname.to_owned(),
+                    position: RulePosition::Pre,
+                    rewrite_host: Some("$HOST[1].internal".to_owned()),
+                    ..test_http_frontend()
+                })
+                .expect("the wildcard frontend must install");
+            for host in ["foo.svc.example.com", "foo.svc.example.com."] {
+                let route = router
+                    .lookup(host, "/", &Method::Get)
+                    .expect("the wildcard must resolve");
+                assert_eq!(
+                    route.rewritten_host.as_deref(),
+                    Some("foo.internal"),
+                    "pattern {hostname:?}, host {host:?}",
+                );
+            }
+        }
+    }
+
+    /// A `PRE`/`POST` hostname regex is matched against the request host
+    /// without its trailing dot, so a regex written to match only a host
+    /// ending in a dot no longer matches either spelling.
+    ///
+    /// To SEE THIS RED: keep the dot in `normalize_hostname` (use the
+    /// hostname as given instead of `split_absolute_form(hostname).0`, and
+    /// drop the `debug_assert_eq!` that would stop it first): `PRE`
+    /// answers `admin.example.com.` with `DOT` again.
+    #[test]
+    fn a_listed_regex_that_requires_the_dot_matches_no_request() {
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            let mut router = Router::new();
+            router
+                .add_http_front(&HttpFrontend {
+                    hostname: "/.+\\./".to_owned(),
+                    cluster_id: Some("DOT".into()),
+                    position,
+                    ..test_http_frontend()
+                })
+                .expect("a regex segment ending in an escaped dot is a valid pattern");
+            for host in ["admin.example.com", "admin.example.com."] {
+                assert_eq!(resolve(&router, host), None, "{position:?} {host}");
+            }
+        }
+    }
+
+    /// Two dots, an empty inner label and the trailing-dot shapes the
+    /// route table refuses are not the absolute form: they keep missing an
+    /// exact frontend, and the refused ones stay refused.
+    #[test]
+    fn hosts_that_are_not_the_absolute_form_are_not_folded() {
+        let mut router = Router::new();
+        let path = PathRule::Prefix("/".to_owned());
+        let method = MethodRule::new(None);
+        assert!(router.add_tree_rule(
+            b"admin.example.com",
+            &path,
+            &method,
+            &Route::ClusterId("TREE".into())
+        ));
+        assert!(router.add_pre_rule(
+            &"pre.example.com".parse::<DomainRule>().expect("parses"),
+            &path,
+            &method,
+            &Route::ClusterId("PRE".into())
+        ));
+        for host in [
+            "admin.example.com..",
+            "admin..example.com",
+            "pre.example.com..",
+            "pre..example.com",
+        ] {
+            assert_eq!(resolve(&router, host), None, "{host}");
+        }
+        assert!(router.add_post_rule(
+            &DomainRule::Any,
+            &path,
+            &method,
+            &Route::ClusterId("ANY".into())
+        ));
+        assert_eq!(
+            resolve(&router, "admin.example.com..").as_deref(),
+            Some("ANY")
+        );
+        assert_eq!(
+            resolve(&router, "admin..example.com").as_deref(),
+            Some("ANY")
+        );
+
+        // Refused at every position, as before; a hostname regex cannot end
+        // in a dot either.
+        for hostname in ["/a/.", "a/b/.", "x./y/.", "/[a-z]+/.rx.example.com."] {
+            for position in [RulePosition::Pre, RulePosition::Post, RulePosition::Tree] {
+                assert!(
+                    router
+                        .add_http_front(&HttpFrontend {
+                            hostname: hostname.to_owned(),
+                            position,
+                            ..test_http_frontend()
+                        })
+                        .is_err(),
+                    "{hostname} at {position:?} must stay refused",
+                );
+            }
+        }
+    }
+
+    /// A configuration that declares both spellings as two frontends, as
+    /// the documentation used to advise, still loads: both are accepted,
+    /// the tree holds two rules on one node (the pre list two entries),
+    /// the relative one answers both spellings in either insertion order —
+    /// a state replay inserts the absolute one first in the tree, and
+    /// keeps the order they were added in the pre and post lists — and
+    /// removing either leaves the other answering both.
+    #[test]
+    fn twin_frontends_in_both_spellings_coexist_and_are_removed_independently() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for absolute_first in [false, true] {
+                let front = |hostname: &str, cluster: &str| HttpFrontend {
+                    hostname: hostname.to_owned(),
+                    cluster_id: Some(cluster.into()),
+                    position,
+                    ..test_http_frontend()
+                };
+                let relative = front("x.example.net", "REL");
+                let absolute = front("x.example.net.", "ABS");
+                let case = format!("{position:?}, absolute first: {absolute_first}");
+
+                let mut router = Router::new();
+                let order = if absolute_first {
+                    [&absolute, &relative]
+                } else {
+                    [&relative, &absolute]
+                };
+                for f in order {
+                    router.add_http_front(f).expect(&case);
+                }
+                if position == RulePosition::Tree {
+                    let (_, rules) = router
+                        .tree
+                        .domain_lookup_mut(b"x.example.net", false)
+                        .expect(&case);
+                    let mut forms: Vec<_> = rules.iter().map(|rule| rule.5).collect();
+                    forms.sort_by_key(|form| *form == HostnameForm::Absolute);
+                    assert_eq!(
+                        forms,
+                        [HostnameForm::Relative, HostnameForm::Absolute],
+                        "{case}"
+                    );
+                }
+                for host in ["x.example.net", "x.example.net."] {
+                    assert_eq!(
+                        resolve(&router, host).as_deref(),
+                        Some("REL"),
+                        "{case} {host}"
+                    );
+                }
+
+                let mut without_relative = router.clone();
+                without_relative.remove_http_front(&relative).expect(&case);
+                for host in ["x.example.net", "x.example.net."] {
+                    assert_eq!(
+                        resolve(&without_relative, host).as_deref(),
+                        Some("ABS"),
+                        "{case} {host}"
+                    );
+                }
+
+                router.remove_http_front(&absolute).expect(&case);
+                for host in ["x.example.net", "x.example.net."] {
+                    assert_eq!(
+                        resolve(&router, host).as_deref(),
+                        Some("REL"),
+                        "{case} {host}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One row of [`assert_twin_resolution`]: a request's method and
+    /// headers, and the cluster both spellings must resolve to.
+    type TwinRow<'a> = (Method, &'a [(&'a str, &'a str)], Option<&'a str>);
+
+    /// Install `relative` and `absolute` in `position`, in both orders, and
+    /// check that every `(method, headers) -> cluster` row resolves the
+    /// same for both spellings and both orders. A state replay inserts the
+    /// absolute spelling first in the tree (`x.example.net.;` sorts before
+    /// `x.example.net;`), and a `PRE` or `POST` twin in the order it was
+    /// added, so both orders are live and replayed states.
+    fn assert_twin_resolution(
+        position: RulePosition,
+        relative: &HttpFrontend,
+        absolute: &HttpFrontend,
+        rows: &[TwinRow<'_>],
+    ) {
+        for absolute_first in [false, true] {
+            let mut router = Router::new();
+            let order = if absolute_first {
+                [absolute, relative]
+            } else {
+                [relative, absolute]
+            };
+            for front in order {
+                router
+                    .add_http_front(&HttpFrontend {
+                        position,
+                        ..front.clone()
+                    })
+                    .expect("each twin must install");
+            }
+            for (method, headers, expected) in rows {
+                for host in ["x.example.net", "x.example.net."] {
+                    let got = router
+                        .lookup_with_headers(host, "/", method, &TestHeaders(headers))
+                        .ok()
+                        .and_then(|route| route.cluster_id);
+                    assert_eq!(
+                        got.as_deref(),
+                        *expected,
+                        "{position:?}, absolute first: {absolute_first}, {host} {method:?} {headers:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    fn twin(hostname: &str, cluster: &str) -> HttpFrontend {
+        HttpFrontend {
+            hostname: hostname.to_owned(),
+            cluster_id: Some(cluster.into()),
+            ..test_http_frontend()
+        }
+    }
+
+    /// Twins on one path that differ by their method: the rule declared
+    /// without the dot answers every request it matches, for both
+    /// spellings and in both insertion orders; the rule declared with the
+    /// dot answers only what it alone matches.
+    ///
+    /// To SEE THIS RED: in `select_tree_rule`, scan both forms in one pass
+    /// (call `select_tree_rule_of_form` once, with its form filter
+    /// removed): the tree answers `ABS` with the relative spelling added
+    /// first. Or drop the `yields_to_relative_twin` skip from
+    /// `select_listed_rule`: `PRE` answers `ABS` with the absolute
+    /// spelling added first. The header-predicate test below fails the
+    /// same way.
+    #[test]
+    fn twins_that_differ_by_method_resolve_to_the_relative_spelling_in_either_order() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            assert_twin_resolution(
+                position,
+                &HttpFrontend {
+                    method: Some("GET".to_owned()),
+                    ..twin("x.example.net", "REL")
+                },
+                &twin("x.example.net.", "ABS"),
+                &[
+                    (Method::Get, &[], Some("REL")),
+                    (Method::Post, &[], Some("ABS")),
+                ],
+            );
+            assert_twin_resolution(
+                position,
+                &twin("x.example.net", "REL"),
+                &HttpFrontend {
+                    method: Some("GET".to_owned()),
+                    ..twin("x.example.net.", "ABS")
+                },
+                &[
+                    (Method::Get, &[], Some("REL")),
+                    (Method::Post, &[], Some("REL")),
+                ],
+            );
+        }
+    }
+
+    /// Twins on one path that differ by their header predicates: the
+    /// relative spelling's rule answers whenever it matches, before the
+    /// predicate class is looked at, so a predicate declared on the
+    /// absolute spelling only answers a request the relative spelling has
+    /// no rule for.
+    #[test]
+    fn twins_that_differ_by_header_predicates_resolve_to_the_relative_spelling_in_either_order() {
+        let present = |name: &str| vec![predicate(name, HeaderMatchKind::Present, None)];
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            assert_twin_resolution(
+                position,
+                &HttpFrontend {
+                    header_predicates: present("x-a"),
+                    ..twin("x.example.net", "REL")
+                },
+                &HttpFrontend {
+                    header_predicates: present("x-b"),
+                    ..twin("x.example.net.", "ABS")
+                },
+                &[
+                    (Method::Get, &[("x-a", ""), ("x-b", "")], Some("REL")),
+                    (Method::Get, &[("x-a", "")], Some("REL")),
+                    (Method::Get, &[("x-b", "")], Some("ABS")),
+                    (Method::Get, &[], None),
+                ],
+            );
+            assert_twin_resolution(
+                position,
+                &twin("x.example.net", "REL"),
+                &HttpFrontend {
+                    header_predicates: present("x-b"),
+                    ..twin("x.example.net.", "ABS")
+                },
+                &[
+                    (Method::Get, &[("x-b", "")], Some("REL")),
+                    (Method::Get, &[], Some("REL")),
+                ],
+            );
+            assert_twin_resolution(
+                position,
+                &HttpFrontend {
+                    header_predicates: present("x-a"),
+                    ..twin("x.example.net", "REL")
+                },
+                &twin("x.example.net.", "ABS"),
+                &[
+                    (Method::Get, &[("x-a", "")], Some("REL")),
+                    (Method::Get, &[], Some("ABS")),
+                ],
+            );
+        }
+    }
+
+    /// Twins in two positions are two rules of one host, and the position
+    /// order decides: a `PRE` rule declared with the dot answers both
+    /// spellings ahead of a `TREE` rule declared without it, its
+    /// `required_auth` included, and a `TREE` rule with the dot answers
+    /// both ahead of a `POST` rule without it.
+    #[test]
+    fn twins_in_two_positions_follow_the_position_order() {
+        for absolute_first in [false, true] {
+            let pre_absolute = HttpFrontend {
+                position: RulePosition::Pre,
+                required_auth: Some(true),
+                ..twin("x.example.net.", "PRE")
+            };
+            let tree_relative = HttpFrontend {
+                position: RulePosition::Tree,
+                ..twin("x.example.net", "TREE")
+            };
+            let mut router = Router::new();
+            let order = if absolute_first {
+                [&pre_absolute, &tree_relative]
+            } else {
+                [&tree_relative, &pre_absolute]
+            };
+            for front in order {
+                router
+                    .add_http_front(front)
+                    .expect("each twin must install");
+            }
+            for host in ["x.example.net", "x.example.net."] {
+                let route = router
+                    .lookup(host, "/", &Method::Get)
+                    .expect("the host must resolve");
+                assert_eq!(route.cluster_id.as_deref(), Some("PRE"), "{host}");
+                assert!(route.required_auth, "{host}: the PRE rule's auth applies");
+            }
+
+            let tree_absolute = HttpFrontend {
+                position: RulePosition::Tree,
+                ..twin("x.example.net.", "TREE")
+            };
+            let post_relative = HttpFrontend {
+                position: RulePosition::Post,
+                ..twin("x.example.net", "POST")
+            };
+            let mut router = Router::new();
+            let order = if absolute_first {
+                [&tree_absolute, &post_relative]
+            } else {
+                [&post_relative, &tree_absolute]
+            };
+            for front in order {
+                router
+                    .add_http_front(front)
+                    .expect("each twin must install");
+            }
+            for host in ["x.example.net", "x.example.net."] {
+                assert_eq!(resolve(&router, host).as_deref(), Some("TREE"), "{host}");
+            }
+        }
+    }
+
+    /// `has_hostname` answers for the spelling it is given: the listener
+    /// caches tags under the declared hostname, so removing one twin must
+    /// let its own entry go while the other twin still routes both
+    /// spellings.
+    ///
+    /// To SEE THIS RED: drop the `form` comparisons from `has_hostname`.
+    /// The removed spelling is then still reported, in every position.
+    #[test]
+    fn has_hostname_answers_for_the_declared_spelling_only() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for (kept, removed) in [
+                ("x.example.net", "x.example.net."),
+                ("x.example.net.", "x.example.net"),
+            ] {
+                let mut router = Router::new();
+                let kept_front = HttpFrontend {
+                    position,
+                    ..twin(kept, "KEPT")
+                };
+                let removed_front = HttpFrontend {
+                    position,
+                    ..twin(removed, "GONE")
+                };
+                router.add_http_front(&kept_front).expect("kept twin");
+                router.add_http_front(&removed_front).expect("removed twin");
+                assert!(router.has_hostname(kept), "{position:?} {kept}");
+                assert!(router.has_hostname(removed), "{position:?} {removed}");
+
+                router
+                    .remove_http_front(&removed_front)
+                    .expect("the twin must remove");
+                assert!(router.has_hostname(kept), "{position:?} {kept}");
+                assert!(
+                    !router.has_hostname(removed),
+                    "{position:?}: {removed} has no route of its own left"
+                );
+                assert!(
+                    router.has_hostname(&kept.to_ascii_uppercase()),
+                    "{position:?}: the case is still folded"
+                );
+            }
+        }
+    }
+
+    /// Twins that differ by their path: the rule declared without the dot
+    /// answers every path it matches, in either spelling, and the dotted
+    /// one only a path no rule declared without it matches. On `PRE` and
+    /// `POST` that is the path clause of `DomainRule::yields_to_relative_twin`.
+    ///
+    /// To SEE THIS RED: in `DomainRule::yields_to_relative_twin`, drop the
+    /// `p.matches_as(forms, path, patterns)` clause: `PRE` answers
+    /// `/elsewhere` with nothing, the dotted rule yielding to a twin that
+    /// does not match that path.
+    #[test]
+    fn twins_that_differ_by_path_resolve_to_the_relative_spelling_in_either_order() {
+        let at = |hostname: &str, path: &str, cluster: &str| HttpFrontend {
+            path: CommandPathRule::prefix(path.to_owned()),
+            ..twin(hostname, cluster)
+        };
+        let pairs = [
+            (
+                at("x.example.net", "/api", "REL"),
+                at("x.example.net.", "/", "ABS"),
+                [("/api/v1", Some("REL")), ("/elsewhere", Some("ABS"))],
+            ),
+            (
+                at("x.example.net", "/", "REL"),
+                at("x.example.net.", "/api", "ABS"),
+                [("/api/v1", Some("REL")), ("/elsewhere", Some("REL"))],
+            ),
+        ];
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for (relative, absolute, rows) in &pairs {
+                for absolute_first in [false, true] {
+                    let mut router = Router::new();
+                    let order = if absolute_first {
+                        [absolute, relative]
+                    } else {
+                        [relative, absolute]
+                    };
+                    for front in order {
+                        router
+                            .add_http_front(&HttpFrontend {
+                                position,
+                                ..front.clone()
+                            })
+                            .expect("each twin must install");
+                    }
+                    for (path, expected) in rows {
+                        for host in ["x.example.net", "x.example.net."] {
+                            let got = router
+                                .lookup(host, path, &Method::Get)
+                                .ok()
+                                .and_then(|route| route.cluster_id);
+                            assert_eq!(
+                                got.as_deref(),
+                                *expected,
+                                "{position:?}, relative on {:?}, absolute first: {absolute_first}, {host}{path}",
+                                relative.path,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wildcard twins, `*.example.net` and `*.example.net.`, are two rules
+    /// of one wildcard: the one declared without the dot answers every
+    /// request it matches, for both spellings of a concrete host and in
+    /// both insertion orders.
+    ///
+    /// To SEE THIS RED: in `select_tree_rule`, call
+    /// `select_tree_rule_of_form` once with its form filter removed, and
+    /// drop the `yields_to_relative_twin` skip from `select_listed_rule`.
+    #[test]
+    fn wildcard_twins_resolve_to_the_relative_spelling_in_either_order() {
+        let get_only = |hostname: &str, cluster: &str| HttpFrontend {
+            method: Some("GET".to_owned()),
+            ..twin(hostname, cluster)
+        };
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for (relative, absolute, rows) in [
+                (
+                    twin("*.example.net", "REL"),
+                    twin("*.example.net.", "ABS"),
+                    [(Method::Get, Some("REL")), (Method::Post, Some("REL"))],
+                ),
+                (
+                    get_only("*.example.net", "REL"),
+                    twin("*.example.net.", "ABS"),
+                    [(Method::Get, Some("REL")), (Method::Post, Some("ABS"))],
+                ),
+            ] {
+                for absolute_first in [false, true] {
+                    let mut router = Router::new();
+                    let order = if absolute_first {
+                        [&absolute, &relative]
+                    } else {
+                        [&relative, &absolute]
+                    };
+                    for front in order {
+                        router
+                            .add_http_front(&HttpFrontend {
+                                position,
+                                ..front.clone()
+                            })
+                            .expect("each twin must install");
+                    }
+                    for (method, expected) in &rows {
+                        for host in ["a.example.net", "a.example.net."] {
+                            let got = router
+                                .lookup(host, "/", method)
+                                .ok()
+                                .and_then(|route| route.cluster_id);
+                            assert_eq!(
+                                got.as_deref(),
+                                *expected,
+                                "{position:?}, absolute first: {absolute_first}, {host} {method:?}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `P` when the route asks for credentials or denies, `O` when it
+    /// forwards, `-` when nothing answers.
+    fn protection(router: &Router, host: &str) -> &'static str {
+        match router.lookup(host, "/", &Method::Get) {
+            Ok(route) if route.required_auth || route.redirect == RedirectPolicy::Unauthorized => {
+                "P"
+            }
+            Ok(_) => "O",
+            Err(_) => "-",
+        }
+    }
+
+    /// The three ways a frontend declared with the dot now answers the
+    /// spelling without it ahead of a rule that used to, as
+    /// `doc/configure.md` lists them under "A frontend declared with the
+    /// dot now answers both spellings". Each row is `(x.example.net,
+    /// x.example.net.)`, `P` protected and `O` open. Before this change the
+    /// rows answered (a) `O`/`P`, (b) `P`/`O` and (c) `P`/`O`; each answers
+    /// `O`/`O` now, an answer the previous release already gave one of the
+    /// two spellings. Both insertion orders.
+    ///
+    /// To SEE THIS RED: make `split_absolute_form` return
+    /// `(hostname, HostnameForm::Relative)` unconditionally, which keeps
+    /// the dot as before this change: every row reports its old answer.
+    #[test]
+    fn a_dotted_frontend_answers_the_undotted_spelling_ahead_of_the_rules_that_did() {
+        let rule = |hostname: &str, position: RulePosition, protected: bool| HttpFrontend {
+            hostname: hostname.to_owned(),
+            position,
+            required_auth: protected.then_some(true),
+            cluster_id: Some(if protected { "P" } else { "O" }.into()),
+            ..test_http_frontend()
+        };
+        let deny_everything = HttpFrontend {
+            hostname: "*".to_owned(),
+            position: RulePosition::Post,
+            cluster_id: None,
+            ..test_http_frontend()
+        };
+        let mut cases = Vec::new();
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            cases.push((
+                format!("(a) x. P and x O, both {position:?}"),
+                vec![
+                    rule("x.example.net.", position, true),
+                    rule("x.example.net", position, false),
+                ],
+            ));
+        }
+        cases.push((
+            "(b) TREE x P, PRE x. O".to_owned(),
+            vec![
+                rule("x.example.net", RulePosition::Tree, true),
+                rule("x.example.net.", RulePosition::Pre, false),
+            ],
+        ));
+        cases.push((
+            "(b) POST x P, TREE x. O".to_owned(),
+            vec![
+                rule("x.example.net", RulePosition::Post, true),
+                rule("x.example.net.", RulePosition::Tree, false),
+            ],
+        ));
+        cases.push((
+            "(c) TREE *.example.net P, TREE x. O".to_owned(),
+            vec![
+                rule("*.example.net", RulePosition::Tree, true),
+                rule("x.example.net.", RulePosition::Tree, false),
+            ],
+        ));
+        cases.push((
+            "(c) TREE /[a-z]+/.example.net P, TREE x. O".to_owned(),
+            vec![
+                rule("/[a-z]+/.example.net", RulePosition::Tree, true),
+                rule("x.example.net.", RulePosition::Tree, false),
+            ],
+        ));
+        cases.push((
+            "(c) POST * deny, TREE x. O".to_owned(),
+            vec![
+                deny_everything,
+                rule("x.example.net.", RulePosition::Tree, false),
+            ],
+        ));
+
+        let mut wrong = Vec::new();
+        for (case, fronts) in &cases {
+            for reversed in [false, true] {
+                let mut router = Router::new();
+                let mut order: Vec<&HttpFrontend> = fronts.iter().collect();
+                if reversed {
+                    order.reverse();
+                }
+                for front in order {
+                    router
+                        .add_http_front(front)
+                        .expect("each rule must install");
+                }
+                let answers = (
+                    protection(&router, "x.example.net"),
+                    protection(&router, "x.example.net."),
+                );
+                if answers != ("O", "O") {
+                    wrong.push(format!("{case}, reversed: {reversed}: {answers:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "expected O/O everywhere: {wrong:#?}");
+    }
+
+    /// IDNA maps a trailing U+3002, U+FF0E or U+FF61 to the ASCII dot, so a
+    /// hostname ending in one is the absolute form once converted: at every
+    /// position it answers both spellings, its rule is removed by its own
+    /// spelling, and on the trie `has_hostname` keeps reporting it while a
+    /// rule on another path of that spelling stays. Followed by an ASCII
+    /// dot it is two trailing dots, which no position folds: it answers as
+    /// `x.example.net..` does.
+    ///
+    /// To SEE THIS RED: in `tree_rule_key`, return
+    /// `(converted, declared_form)` whatever `converted_form` is, and drop
+    /// its two `debug_assert_eq!`s, which would stop it first. The `TREE`
+    /// rule is then stored under `x.example.net.`, a key no lookup carries,
+    /// and answers neither spelling.
+    #[test]
+    fn a_trailing_unicode_full_stop_is_the_absolute_form_at_every_position() {
+        for stop in ['\u{3002}', '\u{FF0E}', '\u{FF61}'] {
+            let hostname = format!("x.example.net{stop}");
+            // IDNA maps the stop to the ASCII dot; the trie key drops it.
+            assert_eq!(
+                tree_hostname_to_ascii(&hostname).as_deref(),
+                Some("x.example.net.")
+            );
+            assert_eq!(
+                tree_rule_key(&hostname),
+                Some(("x.example.net".to_owned(), HostnameForm::Absolute))
+            );
+            let wildcard = format!("*.example.net{stop}");
+            for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+                let mut router = Router::new();
+                router
+                    .add_http_front(&HttpFrontend {
+                        position,
+                        ..twin(&wildcard, "W")
+                    })
+                    .expect("a wildcard ending in a Unicode stop installs");
+                for host in ["a.example.net", "a.example.net."] {
+                    assert_eq!(
+                        resolve(&router, host).as_deref(),
+                        Some("W"),
+                        "{position:?} {wildcard:?} {host}"
+                    );
+                }
+            }
+            for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+                let case = format!("{position:?} {hostname:?}");
+                let front = HttpFrontend {
+                    position,
+                    ..twin(&hostname, "U")
+                };
+                let other_path = HttpFrontend {
+                    path: CommandPathRule::prefix("/other".to_owned()),
+                    ..twin(&hostname, "OTHER")
+                };
+                let other_path = HttpFrontend {
+                    position,
+                    ..other_path
+                };
+                let mut router = Router::new();
+                router.add_http_front(&front).expect(&case);
+                router.add_http_front(&other_path).expect(&case);
+                for host in ["x.example.net", "x.example.net."] {
+                    assert_eq!(
+                        resolve(&router, host).as_deref(),
+                        Some("U"),
+                        "{case} {host}"
+                    );
+                }
+                if position == RulePosition::Tree {
+                    assert!(router.has_hostname(&hostname), "{case}");
+                }
+
+                router.remove_http_front(&front).expect(&case);
+                for host in ["x.example.net", "x.example.net."] {
+                    assert_eq!(resolve(&router, host), None, "{case} {host}: removed");
+                    assert_eq!(
+                        router
+                            .lookup(host, "/other", &Method::Get)
+                            .ok()
+                            .and_then(|route| route.cluster_id)
+                            .as_deref(),
+                        Some("OTHER"),
+                        "{case} {host}/other stays",
+                    );
+                }
+                if position == RulePosition::Tree {
+                    assert!(
+                        router.has_hostname(&hostname),
+                        "{case}: the rule on /other keeps the hostname"
+                    );
+                }
+                router.remove_http_front(&other_path).expect(&case);
+                assert_eq!(
+                    router.lookup("x.example.net", "/other", &Method::Get).ok(),
+                    None,
+                    "{case}: both rules removed"
+                );
+                assert!(!router.has_hostname(&hostname), "{case}: nothing left");
+            }
+
+            for hostname in [
+                format!("x.example.net{stop}."),
+                format!("x.example.net.{stop}"),
+            ] {
+                for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+                    let mut unicode = Router::new();
+                    unicode
+                        .add_http_front(&HttpFrontend {
+                            position,
+                            ..twin(&hostname, "U")
+                        })
+                        .expect("two trailing dots install as they always did");
+                    let mut ascii = Router::new();
+                    let ascii_added = ascii.add_http_front(&HttpFrontend {
+                        position,
+                        ..twin("x.example.net..", "U")
+                    });
+                    assert!(ascii_added.is_ok(), "{position:?}: x.example.net..");
+                    for host in ["x.example.net", "x.example.net.", "x.example.net.."] {
+                        assert_eq!(
+                            resolve(&unicode, host),
+                            resolve(&ascii, host),
+                            "{position:?} {hostname:?} {host}: as x.example.net.. answers",
+                        );
+                    }
+                    assert_eq!(
+                        resolve(&unicode, "x.example.net"),
+                        None,
+                        "{position:?} {hostname:?}"
+                    );
+                    assert_eq!(
+                        resolve(&unicode, "x.example.net."),
+                        None,
+                        "{position:?} {hostname:?}"
+                    );
+                }
+            }
+        }
     }
 
     // ── sozu#1377: IDNA folding must not reach a regex segment ─────────

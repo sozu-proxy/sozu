@@ -1734,6 +1734,95 @@ mod tests {
         }
     }
 
+    /// Add `path` for `hostname` at `position`, for every method, the way a
+    /// frontend declared with that hostname is added.
+    fn add_at(
+        router: &mut Router,
+        position: Position,
+        hostname: &str,
+        path: &PathRule,
+        route: &Route,
+    ) -> bool {
+        let any_method = MethodRule::new(None);
+        match position {
+            Position::Pre => router.add_pre_rule(&domain(hostname), path, &any_method, route),
+            Position::Tree => router.add_tree_rule(hostname.as_bytes(), path, &any_method, route),
+            Position::Post => router.add_post_rule(&domain(hostname), path, &any_method, route),
+        }
+    }
+
+    /// Remove what [`add_at`] added.
+    fn remove_at(router: &mut Router, position: Position, hostname: &str, path: &PathRule) -> bool {
+        let any_method = MethodRule::new(None);
+        match position {
+            Position::Pre => router.remove_pre_rule(&domain(hostname), path, &any_method),
+            Position::Tree => router.remove_tree_rule(hostname.as_bytes(), path, &any_method),
+            Position::Post => router.remove_post_rule(&domain(hostname), path, &any_method),
+        }
+    }
+
+    fn domain(hostname: &str) -> DomainRule {
+        hostname.parse().expect("a valid hostname")
+    }
+
+    /// A request in absolute form, `Host: admin.example.com.`, is checked
+    /// against the frontends of `admin.example.com` under every reading, as
+    /// its raw path is routed: `Router::lookup_with_headers` removes the
+    /// trailing dot once, before the raw lookup and the readings alike.
+    /// Beside an open `/`, a protected `/admin` and a catch-all `*` the
+    /// dotted host used to fall through to, a spelling that crosses into
+    /// `/admin` is refused and one that stays under `/` is served, at every
+    /// position.
+    ///
+    /// To SEE THIS RED: hand `refuse_divergent_path` the hostname as
+    /// received (`hostname.as_bytes()`) in `Router::lookup_with_headers`:
+    /// the readings of the dotted host select the catch-all, and
+    /// `/x/../public/x` is refused. Or make `split_absolute_form`
+    /// (`lib/src/router/mod.rs`) return `(hostname, HostnameForm::Relative)`
+    /// unconditionally: the dotted host reaches the catch-all under every
+    /// reading, and `/x/../admin/secret.txt` is served by it.
+    #[test]
+    fn an_absolute_form_host_is_checked_against_its_own_frontends() {
+        use super::super::NoHeaders;
+        let admin = PathRule::Prefix("/admin".to_owned());
+        let root = PathRule::Prefix("/".to_owned());
+        let protected = Route::ClusterId("protected".into());
+        let open = Route::ClusterId("open".into());
+        for position in [Position::Pre, Position::Tree, Position::Post] {
+            let mut router = Router::new();
+            // `/admin` first: the pre and post lists answer in declaration
+            // order.
+            for (path, route) in [(&admin, &protected), (&root, &open)] {
+                assert!(
+                    add_at(&mut router, position, "admin.example.com", path, route),
+                    "{position:?}"
+                );
+            }
+            assert!(router.add_post_rule(
+                &DomainRule::Any,
+                &root,
+                &MethodRule::new(None),
+                &Route::ClusterId("catch-all".into()),
+            ));
+            for authority in [
+                "admin.example.com",
+                "admin.example.com.",
+                "ADMIN.EXAMPLE.COM.",
+            ] {
+                let at = |target| lookup_as(&router, authority, target, &Method::Get, &NoHeaders);
+                let case = format!("{authority} at {position:?}");
+                assert_eq!(at("/x/../admin/secret.txt"), Err(()), "{case}");
+                assert_eq!(at("/%61dmin/secret.txt"), Err(()), "{case}");
+                assert_eq!(
+                    at("/admin/secret.txt"),
+                    Ok(Some("protected".to_owned())),
+                    "{case}"
+                );
+                assert_eq!(at("/x/../public/x"), Ok(Some("open".to_owned())), "{case}");
+            }
+        }
+    }
+
     /// A host with one catch-all frontend forwards every spelling.
     #[test]
     fn a_single_catch_all_frontend_serves_every_spelling() {
@@ -1889,6 +1978,122 @@ mod tests {
                 !router.patterns.any_rewritten(),
                 "{position:?}: still off the fast path after one remove"
             );
+        }
+    }
+
+    /// `admin.example.com` and `admin.example.com.` are two frontends, so a
+    /// rewritten pattern declared under both is two rules, counted twice:
+    /// on one trie leaf, which records the declared spelling, and in the pre
+    /// and post lists, whose identity holds it. Removing one twin, once or
+    /// twice, uncounts it alone: the listener stays on the check while the
+    /// other is installed and refuses the canonical spelling of its pattern,
+    /// and leaves it once both are gone.
+    ///
+    /// To SEE THIS RED: in `Router::remove_tree_rule_with_headers`
+    /// (`lib/src/router/mod.rs`), uncount every rule the `retain` sees with
+    /// the removed path, method and headers, whatever its form: the count
+    /// reads 0 with the kept twin installed, and `/admin/x` is served by `/`.
+    #[test]
+    fn twins_of_a_rewritten_pattern_are_counted_and_removed_one_by_one() {
+        use super::super::NoHeaders;
+        let encoded = PathRule::Prefix("/%61dmin".to_owned());
+        let root = PathRule::Prefix("/".to_owned());
+        let protected = Route::ClusterId("protected".into());
+        let open = Route::ClusterId("open".into());
+        for position in [Position::Pre, Position::Tree, Position::Post] {
+            for (kept, removed) in [
+                ("admin.example.com", "admin.example.com."),
+                ("admin.example.com.", "admin.example.com"),
+            ] {
+                let case = format!("{position:?}, kept {kept}");
+                let mut router = Router::new();
+                for hostname in [kept, removed] {
+                    assert!(
+                        add_at(&mut router, position, hostname, &encoded, &protected),
+                        "{case}: {hostname}"
+                    );
+                    assert!(
+                        !add_at(&mut router, position, hostname, &encoded, &protected),
+                        "{case}: {hostname} added twice"
+                    );
+                }
+                assert!(add_at(&mut router, position, kept, &root, &open), "{case}");
+                assert_eq!(router.patterns.rewritten, 2, "{case}");
+
+                assert!(
+                    remove_at(&mut router, position, removed, &encoded),
+                    "{case}"
+                );
+                assert_eq!(router.patterns.rewritten, 1, "{case}: {kept} stays");
+                // Removing it again finds nothing, here or on its twin.
+                let _ = remove_at(&mut router, position, removed, &encoded);
+                assert_eq!(router.patterns.rewritten, 1, "{case}: {kept} stays");
+                for authority in ["admin.example.com", "admin.example.com."] {
+                    let at =
+                        |target| lookup_as(&router, authority, target, &Method::Get, &NoHeaders);
+                    assert_eq!(at("/admin/x"), Err(()), "{case}: {authority}");
+                    assert_eq!(
+                        at("/%61dmin/x"),
+                        Ok(Some("protected".to_owned())),
+                        "{case}: {authority}"
+                    );
+                }
+
+                assert!(remove_at(&mut router, position, kept, &encoded), "{case}");
+                assert_eq!(router.patterns.rewritten, 0, "{case}");
+                for authority in ["admin.example.com", "admin.example.com."] {
+                    assert_eq!(
+                        lookup_as(&router, authority, "/admin/x", &Method::Get, &NoHeaders),
+                        Ok(Some("open".to_owned())),
+                        "{case}: {authority}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A rule declared with the dot yields to its twin declared without it
+    /// under each reading as that twin is read: beside a protected
+    /// `admin.example.com` on `/%61dmin` and an open `admin.example.com.` on
+    /// `/`, the canonical `/admin/x` is refused, as
+    /// `a_non_canonical_pattern_does_not_fail_open` refuses it without twins,
+    /// in either declaration order and at every position.
+    ///
+    /// To SEE THIS RED: compare the twin's pattern as configured in
+    /// `DomainRule::yields_to_relative_twin` (`lib/src/router/mod.rs`),
+    /// `p.matches(path)`: with the dotted rule declared first in the pre or
+    /// post list, `/admin/x` is served by it under every reading.
+    #[test]
+    fn a_dotted_twin_yields_under_each_reading_as_its_twin_is_read() {
+        use super::super::NoHeaders;
+        let encoded = PathRule::Prefix("/%61dmin".to_owned());
+        let root = PathRule::Prefix("/".to_owned());
+        let protected = Route::ClusterId("protected".into());
+        let open = Route::ClusterId("open".into());
+        let relative = ("admin.example.com", &encoded, &protected);
+        let absolute = ("admin.example.com.", &root, &open);
+        for position in [Position::Pre, Position::Tree, Position::Post] {
+            for order in [[relative, absolute], [absolute, relative]] {
+                let case = format!("{position:?}, {} first", order[0].0);
+                let mut router = Router::new();
+                for (hostname, path, route) in order {
+                    assert!(
+                        add_at(&mut router, position, hostname, path, route),
+                        "{case}"
+                    );
+                }
+                for authority in ["admin.example.com", "admin.example.com."] {
+                    let at =
+                        |target| lookup_as(&router, authority, target, &Method::Get, &NoHeaders);
+                    assert_eq!(at("/admin/x"), Err(()), "{case}: {authority}");
+                    assert_eq!(
+                        at("/%61dmin/x"),
+                        Ok(Some("protected".to_owned())),
+                        "{case}: {authority}"
+                    );
+                    assert_eq!(at("/b"), Ok(Some("open".to_owned())), "{case}: {authority}");
+                }
+            }
         }
     }
 
