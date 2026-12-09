@@ -420,11 +420,14 @@ pub mod http {
     /// (sozu-proxy/sozu#1906). Not an error: a transfer whose peers keep up.
     pub const MUX_LOOP_BUDGET_YIELD: &str = "http.mux.loop_budget_yield";
     /// Requests answered 400 because a reading of their path (a canonical
-    /// form, or a partial normalization) selects another frontend than the
-    /// path as received (`lib/src/router/canonical_path.rs`): `/%61dmin/x`,
-    /// `//admin/x`, `/x/../admin/x` or `/%61dmin/../x` beside an `/admin`
-    /// frontend; or because their path does not start with `/` (other than
-    /// an empty path, a bare query and `OPTIONS *`). The `#/../admin/x` of
+    /// form, or a partial normalization, after one of the decodings of its
+    /// escapes, of the path as sent or as a WHATWG URL parser leaves it)
+    /// selects another frontend than the path as received
+    /// (`lib/src/router/canonical_path.rs`): `/%61dmin/x`, `//admin/x`,
+    /// `/x/../admin/x`, `/%61dmin/../x`, `/x%2F..%2Fadmin/x`,
+    /// `/x\..\admin/x` or `/a%2Fa/..\admin/x` beside an `/admin` frontend;
+    /// or because their path does not start with `/` (other than an empty
+    /// path, a bare query and `OPTIONS *`). The `#/../admin/x` of
     /// `GET http://example.com#/../admin/x` is refused before routing for its
     /// `#` and counted in `FRONTEND_REQUEST_TARGET_FRAGMENT` instead. Not
     /// counted in `FAILED_BACKEND_MATCHING`.

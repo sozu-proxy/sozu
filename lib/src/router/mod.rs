@@ -107,13 +107,15 @@ pub enum RouterError {
         method: Method,
     },
     /// A reading of the request path (a canonical form, or a partial
-    /// normalization) selects another rule than the path as received, so the
-    /// frontend a normalizing backend serves the request for is not the one
-    /// the router would apply (see `lib/src/router/canonical_path.rs`). The
-    /// mux refuses with it too a path that does not start with `/`, other
-    /// than an empty path, a bare query and `OPTIONS *`, before the lookup
-    /// (`is_routable` in `lib/src/router/canonical_path.rs`). Answered 400.
-    /// Carries lengths only, never the path.
+    /// normalization, after one of the decodings of its escapes, of the path
+    /// as sent or as a WHATWG URL parser leaves it) selects another rule
+    /// than the path as received, so the frontend a normalizing backend
+    /// serves the request for is not the one the router would apply (see
+    /// `lib/src/router/canonical_path.rs`). The mux refuses with it too a
+    /// path that does not start with `/`, other than an empty path, a bare
+    /// query and `OPTIONS *`, before the lookup (`is_routable` in
+    /// `lib/src/router/canonical_path.rs`). Answered 400. Carries lengths
+    /// only, never the path.
     #[error("path_divergence method={method:?} host_bytes={host_bytes} path_bytes={path_bytes}")]
     PathDivergence {
         method: Method,
@@ -188,9 +190,14 @@ enum Patterns {
     /// The configured bytes: the raw lookup, and every lookup of a router
     /// without a non-canonical pattern.
     AsConfigured,
-    /// Their form under this reading, precomputed when the rule was added:
-    /// the lookups of the divergence check.
-    Read(canonical_path::Reading),
+    /// Their form under this reading after this decoding at this stage,
+    /// precomputed when the rule was added: the lookups of the divergence
+    /// check.
+    Read(
+        canonical_path::Stage,
+        canonical_path::Decoding,
+        canonical_path::Reading,
+    ),
 }
 
 /// The rule a lookup selected, borrowed from the router.
@@ -297,7 +304,19 @@ impl Router {
         // needs.
         let normalized_hostname = normalize_hostname(hostname);
         let hostname_b = normalized_hostname.as_bytes();
-        let path_b = path.as_bytes();
+        // The empty path of `http://h?x`, which kawa hands over as `?x`, is
+        // `/` (RFC 3986 §6.2.3; kawa hands over `/` itself when there is no
+        // query), so the route, its captures and the divergence check read
+        // `/?x`, which a frontend whose `path` is omitted no longer takes
+        // from a protected `/`. Only the lookup reads `/`: without a
+        // rewrite, the bytes forwarded are unchanged. `RouteNotFound` keeps
+        // the path as sent.
+        let rooted = if path.starts_with('?') {
+            Cow::Owned(format!("/{path}"))
+        } else {
+            Cow::Borrowed(path)
+        };
+        let path_b = rooted.as_bytes();
         let mut trie_matches = InlineTrieMatches::new();
         let selected = self.select(
             hostname_b,
@@ -308,28 +327,31 @@ impl Router {
             &mut trie_matches,
         );
 
-        // Routing stays on the bytes received. A target that is not its own
-        // canonical form is looked up again under each reading of it, and
-        // refused when one of them selects another rule
-        // (`lib/src/router/canonical_path.rs`). The readings are the two
-        // canonical forms (escapes decoded, slashes merged and dot segments
-        // removed, in either order) and three partial ones (escapes decoded
-        // only; decoded and slashes merged; decoded and dot segments removed),
-        // so a backend that normalizes in one of those ways does not serve a
-        // request under a frontend the router did not apply. One that decodes
-        // `%2F`, `%5C` or `%00`, reads `\` or `;` as a separator, or folds
-        // case is not covered, and neither is one that decodes the escape of
-        // another reserved character or of a byte above 0x7F: with `/` open
-        // and `/@admin` protected, `/%40admin/x` is canonical here and served
-        // by `/`, while Go and Python serve `/@admin/x`. A path value holding
-        // a reserved or non-ASCII character must be protected in the backend
-        // too until those escapes are read. For a canonical target on a
-        // router whose patterns no reading rewrites, this is one scan of the
-        // path and no allocation. Every reading is looked up under the same
-        // normalised key as the raw target, so `admin.example.com.` is
-        // compared against the frontends of `admin.example.com` it was
-        // routed to, never against a catch-all its dot used to reach.
-        if self.patterns.any_rewritten() || !canonical_path::is_canonical(path_b) {
+        // Routing stays on the bytes received. A target some reading would
+        // change is looked up again under each reading of it, and refused when
+        // one of them selects another rule (`lib/src/router/canonical_path.rs`).
+        // A reading is one of five shapes of the segments (the two canonical
+        // forms, slashes merged and dot segments removed in either order, and
+        // three partial ones: nothing more; slashes merged; dot segments
+        // removed) after one of four decodings of the escapes (unreserved
+        // characters only, as the canonical form does; every escape but `%2F`
+        // and `%5C`; `%2F` as `/` too; `%5C` and a raw `\` as `/` too), so a
+        // backend that decodes and normalizes in one of those ways does not
+        // serve a request under a frontend the router did not apply. A target
+        // holding a raw `\`, or a dot segment beside an escaped `/` or `\`,
+        // is also read as a WHATWG URL parser leaves it (`\` read as `/` and
+        // dot segments removed before any escape is decoded). `%00`, `%25`,
+        // `%3F` and `%23` stay encoded under every decoding; a backend that
+        // reads `;` as a separator, truncates at `%00`, decodes twice, folds
+        // case, reads two leading separators as an authority (`//a/admin/x`
+        // as `/admin/x`) or decodes before it parses (`/%2Fa/admin/x`) is not
+        // covered. For a stable target on a router whose patterns no reading
+        // rewrites, this is one scan of the path and no allocation. Every
+        // reading is looked up under the same normalised key as the raw
+        // target, so `admin.example.com.` is compared against the frontends of
+        // `admin.example.com` it was routed to, never against a catch-all its
+        // dot used to reach.
+        if self.patterns.any_rewritten() || !canonical_path::is_stable(path_b) {
             self.refuse_divergent_path(
                 hostname_b,
                 path_b,
@@ -2306,7 +2328,9 @@ impl PathRule {
     fn matches_as(&self, forms: &PatternForms, path: &[u8], patterns: Patterns) -> PathRuleResult {
         match patterns {
             Patterns::AsConfigured => self.matches(path),
-            Patterns::Read(reading) => self.matches_read(forms, path, reading),
+            Patterns::Read(stage, decoding, reading) => {
+                self.matches_read(forms, path, stage, decoding, reading)
+            }
         }
     }
 
@@ -6394,6 +6418,32 @@ mod tests {
                 "an origin-form request-target begins with `/`, and {origin_form} \
                  must not match the end-anchored `\\.js$`",
             );
+        }
+    }
+
+    /// The empty path of `http://h?x`, which kawa hands over as `?x`, is
+    /// looked up as `/?x` (RFC 3986 §6.2.3), so a frontend whose `path` is
+    /// omitted captures `/?x`: its `$PATH[0]` and `$PATH[1]` read `/?x`
+    /// where they read `?x` before. A target that starts with `/` is captured
+    /// as sent.
+    ///
+    /// To SEE THIS RED: in `Router::lookup_with_headers` make the `rooted`
+    /// condition `false`: the rewrite yields `/to?x|?x`.
+    #[test]
+    fn a_bare_query_is_captured_under_the_root() {
+        let mut front = test_http_frontend();
+        front.path = CommandPathRule::prefix(String::new());
+        front.rewrite_path = Some("/to$PATH[0]|$PATH[1]".to_owned());
+        let mut router = Router::new();
+        router
+            .add_http_front(&front)
+            .expect("the rewriting frontend must register");
+        for (path, expected) in [("?x", "/to/?x|/?x"), ("/a?x", "/to/a?x|/a?x")] {
+            let rewritten = router
+                .lookup("example.com", path, &Method::Get)
+                .expect("the request must route")
+                .rewritten_path;
+            assert_eq!(rewritten.as_deref(), Some(expected), "{path:?}");
         }
     }
 

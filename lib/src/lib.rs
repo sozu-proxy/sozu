@@ -661,9 +661,11 @@ pub enum FrontendFromRequestError {
     #[error("no cluster: {0}")]
     NoClusterFound(RouterError),
     /// The request path does not start with `/` (other than an empty path, a
-    /// bare query and `OPTIONS *`), or a reading of it (a canonical form, or a
-    /// partial normalization) selects another frontend than the path as
-    /// received ([`RouterError::PathDivergence`]); answered 400.
+    /// bare query and `OPTIONS *`), or a reading of it (a canonical form or a
+    /// partial normalization, after one of the decodings of its escapes, of
+    /// the path as sent or as the URL-path stage leaves it) selects another
+    /// frontend than the path as received ([`RouterError::PathDivergence`]);
+    /// answered 400.
     #[error("path divergence: {0}")]
     PathDivergence(RouterError),
 }
