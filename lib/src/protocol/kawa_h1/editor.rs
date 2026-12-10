@@ -2016,10 +2016,43 @@ impl HttpContext {
             return;
         }
 
+        // RFC 9112 §3.2: a request-target carries no fragment, so it never
+        // holds a `#`. kawa admits `#` in the request line and keeps it in the
+        // path Sōzu routes on, and the H1 serializer forwards the target as
+        // received. The router cuts the query at `?` only, so `GET /panel#`
+        // missed an `EQUALS`, an anchored `REGEX` or a `REGEX_PATH` rule for
+        // `/panel` and fell to a broader frontend of the same host, skipping
+        // that rule's `required_auth` or deny, while a backend that drops the
+        // fragment served `/panel`. Refuse it with a 400, before routing. The
+        // whole target is judged, not the path, so the absolute form
+        // `http://host#/x` is refused too; `%23` is not a fragment and is
+        // forwarded as sent. Mirrors `RejectReason::InvalidPath` on the H2
+        // side (`pkawa::handle_header`, `lib/src/protocol/mux/pkawa.rs`),
+        // which refuses `#` in `:path` before calling this callback and builds
+        // `uri` from that `:path`, which is why this cannot fire for an H2
+        // request.
+        let target_has_fragment = match &request.detached.status_line {
+            kawa::StatusLine::Request { uri, .. } => uri
+                .data_opt(request.storage.buffer())
+                .is_some_and(|uri| uri.contains(&b'#')),
+            kawa::StatusLine::Response { .. } | kawa::StatusLine::Unknown => false,
+        };
+        if target_has_fragment {
+            incr!(names::http::FRONTEND_REQUEST_TARGET_FRAGMENT);
+            warn!(
+                "{} rejecting request: request-target carries a fragment (`#`)",
+                self.log_context()
+            );
+            request
+                .parsing_phase
+                .error("request-target carries a fragment".into());
+            return;
+        }
+
         // RFC 9110 §7.6.1: a field the client's `Connection` nominates is
         // for this hop only. Removed here, after the framing checks above
         // (whose fields survive a nomination) and before anything else
-        // reads the head, so the sticky cookie, the forwarding walk below,
+        // reads a field, so the sticky cookie, the forwarding walk below,
         // the router's header predicates and Basic auth
         // (`Router::route_from_request`, `lib/src/protocol/mux/router.rs`)
         // and the backend all see one set of fields. Before the walk, not
@@ -4087,6 +4120,101 @@ mod tests {
             "a 1*DIGIT Content-Length must still be accepted, got {:?}",
             kawa.parsing_phase
         );
+    }
+
+    // ── request-target: no fragment ────────────────────────────────────
+
+    /// RFC 9112 §3.2: a request-target has no fragment, so it never holds a
+    /// `#`. kawa admits one in the request line and keeps it in the path the
+    /// router matches raw: `GET /panel#` missed an `EQUALS`, an anchored
+    /// `REGEX` or a `REGEX_PATH` rule for `/panel`, reached a broader
+    /// frontend of the same host without its `required_auth` or deny, and
+    /// was forwarded as sent to a backend that may drop the fragment and
+    /// serve `/panel`. Every form of target carrying one is refused, the
+    /// absolute form included, whether the `#` follows the path or the
+    /// authority.
+    ///
+    /// kawa refuses none of these rows itself, so this test goes red on the
+    /// clause alone. TO SEE THIS RED, delete the request-target clause of
+    /// `on_request_headers`: every row then parses clean.
+    #[test]
+    fn a_request_target_carrying_a_fragment_is_rejected() {
+        let cases: [(&str, &[u8]); 5] = [
+            ("empty-fragment", b"/panel#"),
+            ("fragment", b"/panel#x"),
+            ("fragment-after-query", b"/panel?x=1#y"),
+            ("absolute-form", b"http://example.com/panel#"),
+            (
+                "absolute-form-after-authority",
+                b"http://example.com#/panel",
+            ),
+        ];
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (label, target) in cases {
+            let request = [
+                &b"GET "[..],
+                target,
+                b" HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ]
+            .concat();
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, &request);
+            assert!(
+                kawa.is_error(),
+                "{label}: a request-target carrying `#` must be refused, got {:?}",
+                kawa.parsing_phase
+            );
+        }
+    }
+
+    /// Non-regression for the request-target clause of `on_request_headers`:
+    /// it judges the request-target alone. A `#` in a header value or in the
+    /// body, and a percent-encoded `%23`, which is not a fragment, are
+    /// forwarded as sent.
+    #[test]
+    fn a_hash_outside_the_request_target_is_forwarded() {
+        let cases: [(&str, &[u8], &[&str]); 5] = [
+            (
+                "path",
+                b"GET /panel HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                &["GET /panel HTTP/1.1\r\n"],
+            ),
+            (
+                "query",
+                b"GET /panel?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                &["GET /panel?x=1 HTTP/1.1\r\n"],
+            ),
+            (
+                "percent-encoded",
+                b"GET /open%23x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                &["GET /open%23x HTTP/1.1\r\n"],
+            ),
+            (
+                "header-value",
+                b"GET /open HTTP/1.1\r\nHost: example.com\r\nX-Note: a#b\r\n\r\n",
+                &["GET /open HTTP/1.1\r\n", "X-Note: a#b\r\n"],
+            ),
+            (
+                "body",
+                b"POST /open HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\na#b",
+                &["POST /open HTTP/1.1\r\n", "\r\n\r\na#b"],
+            ),
+        ];
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (label, request, expected) in cases {
+            let mut kawa = parse_framed(&mut pool, kawa::Kind::Request, request);
+            assert!(
+                !kawa.is_error(),
+                "{label}: must be accepted, got {:?}",
+                kawa.parsing_phase
+            );
+            let forwarded = serialized_request(&mut kawa);
+            for want in expected {
+                assert!(
+                    forwarded.contains(want),
+                    "{label}: expected {want:?} in {forwarded:?}"
+                );
+            }
+        }
     }
 
     // ── header-editing allocations ─────────────────────────────────────

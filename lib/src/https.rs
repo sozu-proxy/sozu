@@ -6509,3 +6509,127 @@ mod listener_sibling_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod absolute_form_twin_tests {
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{PathRule, RequestHttpFrontend, SocketAddress},
+    };
+
+    use super::*;
+    use crate::testing::{ServerParts, prebuild_server, provide_port};
+
+    const TAG_GONE: &str = "owner=team-removed-twin";
+    const TAG_KEPT: &str = "owner=team-kept-twin";
+
+    /// An HTTPS listener holding the twin frontends `kept` and `removed`,
+    /// both on `/app`, after `removed` was taken out the way the command
+    /// path takes a frontend out (`HttpsProxy::remove_https_frontend`).
+    fn proxy_after_removing_a_twin(kept: &str, removed: &str, kept_tagged: bool) -> HttpsProxy {
+        let ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        let mut proxy = HttpsProxy::new(registry, sessions, pool, backends);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let config = ListenerBuilder::new_https(address)
+            .to_tls(None)
+            .expect("could not build the listener config");
+        proxy
+            .add_listener(config, Token(0))
+            .expect("could not add the listener");
+        let front = |hostname: &str, cluster: &str, tag: Option<&str>| RequestHttpFrontend {
+            cluster_id: Some(cluster.to_owned()),
+            address,
+            hostname: hostname.to_owned(),
+            path: PathRule::prefix("/app".to_owned()),
+            tags: tag
+                .map(|tag| {
+                    let (key, value) = tag.split_once('=').expect("a tag is key=value");
+                    BTreeMap::from([(key.to_owned(), value.to_owned())])
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        proxy
+            .add_https_frontend(front(kept, "KEPT", kept_tagged.then_some(TAG_KEPT)))
+            .expect("add the kept twin");
+        proxy
+            .add_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .expect("add the removed twin");
+        proxy
+            .remove_https_frontend(front(removed, "GONE", Some(TAG_GONE)))
+            .expect("remove the twin");
+        proxy
+    }
+
+    /// The HTTPS mirror of `removing_one_twin_drops_its_tags_for_both_spellings`
+    /// (`lib/src/protocol/mux/router.rs`): removing one of the twins
+    /// `x.example.net` and `x.example.net.` drops its own cached tags, the
+    /// other twin routes both spellings with its own tags, and no lookup of
+    /// either spelling reaches the removed twin's tags.
+    ///
+    /// To SEE THIS RED: drop the `form` comparisons from
+    /// `Router::has_hostname` (`lib/src/router/mod.rs`): the removed
+    /// spelling then still counts as installed and its tags survive.
+    #[test]
+    fn removing_one_twin_drops_its_tags_and_keeps_routing_both_spellings() {
+        for (kept, removed) in [
+            ("x.example.net", "x.example.net."),
+            ("x.example.net.", "x.example.net"),
+        ] {
+            for kept_tagged in [false, true] {
+                let case = format!("kept {kept}, removed {removed}, kept tagged: {kept_tagged}");
+                let proxy = proxy_after_removing_a_twin(kept, removed, kept_tagged);
+                let listener = proxy.listeners[&Token(0)].borrow();
+                assert!(
+                    listener.get_tags(removed).is_none(),
+                    "{case}: the removed spelling's cached tags must go"
+                );
+                assert!(
+                    listener.get_tags(kept).is_some(),
+                    "{case}: the kept spelling's cached tags must stay"
+                );
+                for host in ["x.example.net", "x.example.net."] {
+                    let route = listener
+                        .frontend_from_request(
+                            host,
+                            "/app",
+                            &Method::Get,
+                            &crate::router::NoHeaders,
+                        )
+                        .unwrap_or_else(|error| panic!("{case}: {host}/app must route: {error}"));
+                    assert_eq!(
+                        route.cluster_id.as_deref(),
+                        Some("KEPT"),
+                        "{case}: {host}/app is served by the kept twin"
+                    );
+                    let tags = route
+                        .tags
+                        .as_ref()
+                        .map(|tags| tags.concatenated.clone())
+                        .unwrap_or_default();
+                    assert!(
+                        !tags.contains(TAG_GONE),
+                        "{case}: {host}/app carries {tags:?}"
+                    );
+                    assert_eq!(
+                        tags.contains(TAG_KEPT),
+                        kept_tagged,
+                        "{case}: {host}/app carries {tags:?}"
+                    );
+                    assert!(
+                        listener
+                            .get_tags(host)
+                            .is_none_or(|tags| !tags.concatenated.contains(TAG_GONE)),
+                        "{case}: the authority-keyed fallback for {host} must not carry the removed twin's tags"
+                    );
+                }
+            }
+        }
+    }
+}

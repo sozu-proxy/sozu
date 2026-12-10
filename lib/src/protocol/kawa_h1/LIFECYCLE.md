@@ -112,9 +112,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   which is request-scoped, is extended into an exact-size copy of its own.
   It also ends a request that declares no body after its headers should
   kawa not have done so already — defense in depth since kawa 0.7.2 (§2.2).
-  Right after the framing checks, and before the sticky cookie, the
-  forwarding walk, the router (header predicates, Basic auth, affinity) or
-  the backend read the head, `strip_connection_nominated_fields`
+  After the framing checks and the request-target fragment clause, and
+  before the sticky cookie, the forwarding walk, the router (header
+  predicates, Basic auth, affinity) or the backend read the head,
+  `strip_connection_nominated_fields`
   (`editor.rs`) acts as the intermediary RFC 9110 §7.6.1 describes: every
   field a `Connection` option nominates is elided, wherever it lies, and
   `Connection` keeps only the options Sōzu acts on itself, `close`,
@@ -522,6 +523,43 @@ consumers must search both spellings.
 
 Mirrors the equivalent HTTP/2 → H1 defense, `RejectReason::ClTeConflict`
 (`lib/src/protocol/mux/pkawa.rs`).
+
+#### Request-target fragment clause
+
+Right after the Content-Length value clause, `on_request_headers` rejects a
+request whose request-target carries a `#`. RFC 9112 §3.2 leaves the fragment
+out of every form of request-target. kawa admits `#` in the request line (its
+`vchar` table) and keeps it in the origin-form path, which is the whole target,
+and the H1 serializer forwards the target as received. The router matches that
+path raw and cuts the query at `?` only (`split_query`,
+`lib/src/router/mod.rs`), so `GET /panel#` missed an `EQUALS`, an anchored
+`REGEX` or a `REGEX_PATH` rule for `/panel`, fell to a broader frontend of the
+same host, and skipped that rule's `required_auth` or deny, while a backend that
+drops the fragment, such as a Node.js handler that reads `req.url` with the
+WHATWG `URL` parser, served `/panel`.
+
+The clause judges the status line's `uri`, the whole target as received, not
+the path kawa split from it, so the absolute form is caught wherever the `#`
+sits: `http://host/panel#` and `http://host#/panel` alike. A percent-encoded
+`%23` is not a fragment and is forwarded as sent, as is a `#` in a header value
+or in the body. kawa refuses none of these targets itself, so unlike the
+Content-Length clause above this one fires on traffic kawa accepts, and deleting it turns its
+tests red. The guard increments
+`names::http::FRONTEND_REQUEST_TARGET_FRAGMENT`, logs a `warn!` and errors the
+parse, which is answered 400 before routing at both frontend parse sites of
+`ConnectionH1` (`lib/src/protocol/mux/h1.rs`): `ConnectionH1::readable`, which
+also counts `http.frontend_parse_errors`, and the keep-alive branch of
+`ConnectionH1::writable` that parses a pipelined request, which does not.
+
+The clause cannot fire for an H2 request: `pkawa::handle_header` already
+refuses a `:path` carrying `#` with `RejectReason::InvalidPath`
+(`h2.headers.rejected.invalid_path`) before this callback runs, and builds the
+status line's `uri` from that `:path`.
+
+Covered by `a_request_target_carrying_a_fragment_is_rejected` and
+`a_hash_outside_the_request_target_is_forwarded` (unit, in `editor.rs`) and by
+`test_h1_request_target_fragment_refused` in
+`e2e/src/tests/h1_security_tests.rs`.
 
 ### 2.2 A request without Content-Length or Transfer-Encoding has no body
 

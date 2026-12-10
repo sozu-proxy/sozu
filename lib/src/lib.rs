@@ -661,9 +661,11 @@ pub enum FrontendFromRequestError {
     #[error("no cluster: {0}")]
     NoClusterFound(RouterError),
     /// The request path does not start with `/` (other than an empty path, a
-    /// bare query and `OPTIONS *`), or a reading of it (a canonical form, or a
-    /// partial normalization) selects another frontend than the path as
-    /// received ([`RouterError::PathDivergence`]); answered 400.
+    /// bare query and `OPTIONS *`), or a reading of it (a canonical form or a
+    /// partial normalization, after one of the decodings of its escapes, of
+    /// the path as sent or as the URL-path stage leaves it) selects another
+    /// frontend than the path as received ([`RouterError::PathDivergence`]);
+    /// answered 400.
     #[error("path divergence: {0}")]
     PathDivergence(RouterError),
 }
@@ -871,6 +873,20 @@ pub enum RetrieveClusterError {
     /// Maps to HTTP 421 Misdirected Request (RFC 9110 §15.5.20).
     #[error("TLS SNI does not match HTTP authority: sni_bytes={} authority_bytes={}", .sni.len(), .authority.len())]
     SniAuthorityMismatch { sni: String, authority: String },
+    /// The path the frontend's `rewrite_path` template produced for this
+    /// request is not one Sōzu sends on: it does not start with `/`, it
+    /// carries a `.` or `..` segment, or it holds a CR, LF, NUL or SP byte.
+    /// Maps to HTTP 400 (RFC 9110 §15.5.1); neither the backend nor a
+    /// redirect `Location` ever sees it.
+    #[error("rewritten path refused: {0}")]
+    RewrittenPathRefused(&'static str),
+    /// The host the frontend's `rewrite_host` template produced for this
+    /// request is not `host[:port]`: a name of letter, digit, `-` and `_`
+    /// labels or a bracketed IPv6 literal, then an optional port 1..=65535.
+    /// Maps to HTTP 400 (RFC 9110 §15.5.1); neither the backend nor a
+    /// redirect `Location` ever sees it.
+    #[error("rewritten host refused: {0}")]
+    RewrittenHostRefused(&'static str),
 }
 
 impl fmt::Debug for RetrieveClusterError {

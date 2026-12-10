@@ -378,6 +378,13 @@ pub mod http {
     /// Defense in depth: kawa >= 0.7.2 refuses such a value first, counted in
     /// `FRONTEND_PARSE_ERRORS`, so this stays at zero unless kawa regresses.
     pub const FRONTEND_CONTENT_LENGTH_INVALID: &str = "http.frontend.content_length_invalid";
+    /// H1 requests rejected (400) because their request-target carries a `#`,
+    /// which RFC 9112 §3.2 leaves out of every form of request-target: routed
+    /// raw, `/panel#` missed an exact path rule for `/panel` and reached a
+    /// broader frontend. Also counted in `FRONTEND_PARSE_ERRORS`, except for a
+    /// request read pipelined behind the previous one on a keep-alive
+    /// connection. The H2 counterpart is `h2.headers.rejected.invalid_path`.
+    pub const FRONTEND_REQUEST_TARGET_FRAGMENT: &str = "http.frontend.request_target_fragment";
     /// Backend responses rejected (502) because their Content-Length value was
     /// not `1*DIGIT` (RFC 9110 §8.6, RFC 9112 §6.3). Defense in depth:
     /// kawa >= 0.7.2 refuses such a response first, counted in
@@ -413,16 +420,30 @@ pub mod http {
     /// (sozu-proxy/sozu#1906). Not an error: a transfer whose peers keep up.
     pub const MUX_LOOP_BUDGET_YIELD: &str = "http.mux.loop_budget_yield";
     /// Requests answered 400 because a reading of their path (a canonical
-    /// form, or a partial normalization) selects another frontend than the
-    /// path as received (`lib/src/router/canonical_path.rs`): `/%61dmin/x`,
-    /// `//admin/x`, `/x/../admin/x` or `/%61dmin/../x` beside an `/admin`
-    /// frontend; or because their path does not start with `/` (other than
-    /// an empty path, a bare query and `OPTIONS *`), such as the
-    /// `#/../admin/x` of `GET http://example.com#/../admin/x`. Not counted in
-    /// `FAILED_BACKEND_MATCHING`.
+    /// form, or a partial normalization, after one of the decodings of its
+    /// escapes, of the path as sent or as a WHATWG URL parser leaves it)
+    /// selects another frontend than the path as received
+    /// (`lib/src/router/canonical_path.rs`): `/%61dmin/x`, `//admin/x`,
+    /// `/x/../admin/x`, `/%61dmin/../x`, `/x%2F..%2Fadmin/x`,
+    /// `/x\..\admin/x` or `/a%2Fa/..\admin/x` beside an `/admin` frontend;
+    /// or because their path does not start with `/` (other than an empty
+    /// path, a bare query and `OPTIONS *`). The `#/../admin/x` of
+    /// `GET http://example.com#/../admin/x` is refused before routing for its
+    /// `#` and counted in `FRONTEND_REQUEST_TARGET_FRAGMENT` instead. Not
+    /// counted in `FAILED_BACKEND_MATCHING`.
     pub const PATH_DIVERGENCE: &str = "http.path_divergence";
     pub const REDIRECT_TEMPLATE_COMPILE_ERROR: &str = "http.redirect_template.compile_error";
     pub const REQUESTS: &str = "http.requests";
+    /// Requests answered 400 because the host their frontend's `rewrite_host`
+    /// produced is not `host[:port]` (`Router::route_from_request`,
+    /// `lib/src/protocol/mux/router.rs`). Also counted in `ERR_400`.
+    pub const REWRITTEN_HOST_REFUSED: &str = "http.rewritten_host_refused";
+    /// Requests answered 400 because the path their frontend's `rewrite_path`
+    /// produced does not start with `/`, carries a `.` or `..` segment
+    /// (`%2e`-encoded included), or holds a CR, LF, NUL or SP byte
+    /// (`Router::route_from_request`, `lib/src/protocol/mux/router.rs`).
+    /// Also counted in `ERR_400`.
+    pub const REWRITTEN_PATH_REFUSED: &str = "http.rewritten_path_refused";
     pub const SNI_AUTHORITY_MISMATCH: &str = "http.sni_authority_mismatch";
     pub const STATUS_1XX: &str = "http.status.1xx";
     pub const STATUS_2XX: &str = "http.status.2xx";

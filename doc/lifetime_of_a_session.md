@@ -467,7 +467,8 @@ the `HttpContext` callbacks. kawa (0.7.2 and later) refuses a `Content-Length`
 that is not `1*DIGIT` and ends a request that declares no body after its
 headers (RFC 9112 §6.3 rule 7); `HttpContext::on_request_headers` rejects
 ambiguous `Transfer-Encoding` framing (the CL.TE guard), keeps the two kawa
-checks as defense in depth, then edits the request in place
+checks as defense in depth, rejects a request-target carrying a `#`, which
+kawa admits and RFC 9112 §3.2 does not, then edits the request in place
 (`kawa_h1/LIFECYCLE.md` §2):
 
 - the forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Forwarded-Port`,
