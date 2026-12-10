@@ -52,11 +52,12 @@ ENV AWS_LC_SYS_USE_SYSTEM=0 \
 COPY . /usr/src/sozu
 WORKDIR /usr/src/sozu
 
-# `-p`, not a bare `mkdir`: the repo now tracks `.cargo/audit.toml` (the
-# `cargo audit` advisory configuration), so `COPY . /usr/src/sozu` above already
-# creates this directory and a bare `mkdir` fails the build with "File exists".
-# Only `target/release/sozu` is copied into the runtime stage, so the tracked
-# file never reaches the image.
+# `-p`, not a bare `mkdir`: `COPY . /usr/src/sozu` above brings in whatever the
+# build context holds, and `.dockerignore` excludes only `.git` and `target`.
+# A tracked file under `.cargo/` therefore creates this directory before the
+# step runs, and a bare `mkdir` fails the build with "File exists". The repo
+# tracks none today, but it did while a `cargo audit` advisory exception lived
+# there, and `-p` costs nothing.
 RUN mkdir -p .cargo
 RUN cargo vendor --locked >.cargo/config.toml
 RUN cargo build --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}

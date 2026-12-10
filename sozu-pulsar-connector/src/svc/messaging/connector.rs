@@ -8,12 +8,15 @@ use std::{
     time::Duration,
 };
 
-use futures::TryStreamExt;
-use prometheus::{register_int_counter_vec, IntCounterVec};
-use pulsar::{
-    consumer::{InitialPosition, Message},
-    Authentication, ConnectionRetryOptions, Consumer, ConsumerOptions, Pulsar, TokioExecutor,
+use magnetar::{
+    proto::{
+        pb::command_subscribe::{InitialPosition, SubType},
+        IncomingMessage, OperationRetryConfig, TokenAuth,
+    },
+    runtime_tokio::{ClientError, Consumer},
+    PulsarClient, PulsarError,
 };
+use prometheus::{register_int_counter_vec, IntCounterVec};
 use sozu_client::{
     channel::ConnectionProperties, config::canonicalize_command_socket, Client, Sender,
 };
@@ -61,13 +64,13 @@ pub enum ConnectorError {
     #[error("failed to canonicalize path to command socket, {0}")]
     CanonicalizeSocket(Box<sozu_client::config::Error>),
     #[error("failed to create pulsar client, {0}")]
-    CreatePulsarClient(pulsar::Error),
+    CreatePulsarClient(PulsarError),
     #[error("failed to create consumer, {0}")]
-    CreateConsumer(pulsar::Error),
+    CreateConsumer(PulsarError),
     #[error("failed to retrieve hostname to use as consumer name, {0}")]
     Hostname(std::io::Error),
     #[error("failed to consume topic, {0}")]
-    Consume(pulsar::Error),
+    Consume(ClientError),
     #[error("failed to send batch message to Sōzu, {0}")]
     Send(sozu_client::Error),
     #[error("failed to spawn task on tokio runtime, {0}")]
@@ -103,7 +106,7 @@ pub enum BatchingState {
     ///
     /// If the payload option is None, it means the stream of messages has ended,
     /// which is normal behaviour
-    Receiving(Option<Box<Message<RequestMessage>>>),
+    Receiving(Option<Box<IncomingMessage>>),
     /// Tick has been reached, the batch should be sent
     Ticked,
     /// Waiting for the stream to be connected, once it will be connected using
@@ -123,7 +126,7 @@ pub struct PulsarConnector {
     /// Pooled client to Sōzu
     client: Client,
     /// Pulsar consumer
-    consumer: Consumer<RequestMessage, TokioExecutor>,
+    consumer: Consumer,
     /// A Sōzu state to filter redundant requests.
     ///
     /// In order to deduplicate the requests, we feed them to a Sōzu state,
@@ -154,16 +157,38 @@ pub struct PulsarConnector {
     writer: BufWriter<File>,
 }
 
-/// Map the `[pulsar.retry]` configuration, expressed in milliseconds, onto the
-/// pulsar client's connection retry options.
-fn connection_retry_options(retry: &Retry) -> ConnectionRetryOptions {
-    ConnectionRetryOptions {
-        connection_timeout: Duration::from_millis(retry.timeout),
+/// The `[pulsar.retry]` configuration, expressed in milliseconds, mapped onto
+/// the knobs `magnetar`'s client builder exposes.
+///
+/// `pulsar` took all five values in one `ConnectionRetryOptions` struct.
+/// `magnetar` splits them: the two backoff bounds and the retry cap belong to
+/// `OperationRetryConfig`, while the connection timeout and the keep-alive
+/// interval are set directly on the builder. They are gathered here rather than
+/// applied inline so that the mapping of every field stays assertable in one
+/// unit test, as it was when the client took a single struct.
+struct ClientRetryTuning {
+    /// `[pulsar.retry] timeout`, onto `ClientBuilder::operation_timeout`.
+    operation_timeout: Duration,
+    /// `[pulsar.retry] keep-alive`, onto `ClientBuilder::keepalive`.
+    keep_alive: Duration,
+    /// The backoff bounds and the retry cap, onto `ClientBuilder::operation_retry`.
+    operation_retry: OperationRetryConfig,
+}
+
+/// Map the `[pulsar.retry]` configuration onto [`ClientRetryTuning`].
+fn client_retry_tuning(retry: &Retry) -> ClientRetryTuning {
+    ClientRetryTuning {
+        operation_timeout: Duration::from_millis(retry.timeout),
         keep_alive: Duration::from_millis(retry.keep_alive),
-        min_backoff: Duration::from_millis(retry.min_backoff_duration),
-        max_backoff: Duration::from_millis(retry.max_backoff_duration),
-        max_retries: retry.max_retries,
-        ..Default::default()
+        operation_retry: OperationRetryConfig {
+            initial_backoff: Duration::from_millis(retry.min_backoff_duration),
+            max_backoff: Duration::from_millis(retry.max_backoff_duration),
+            // `pulsar` took a bare `u32`; `magnetar` takes an `Option<u32>`
+            // where `None` means "no count cap". The configuration file has no
+            // way to express that, so every value stays a cap, `0` included
+            // (which `magnetar` documents as "no retries").
+            max_retries: Some(retry.max_retries),
+        },
     }
 }
 
@@ -209,31 +234,36 @@ impl PulsarConnector {
             .map(|str| str.to_string_lossy().to_string())
             .map_err(ConnectorError::Hostname)?;
 
-        let pulsar_client = Pulsar::builder(config.pulsar.url.to_owned(), TokioExecutor)
-            .with_allow_insecure_connection(true)
-            .with_auth(Authentication {
-                name: "token".to_string(),
-                data: config.pulsar.token.to_owned().into_bytes(),
-            })
-            .with_connection_retry_options(connection_retry_options(&config.pulsar.retry))
+        let tuning = client_retry_tuning(&config.pulsar.retry);
+
+        let pulsar_client = PulsarClient::builder()
+            .service_url(config.pulsar.url.to_owned())
+            // Carried over from the `pulsar` client's
+            // `with_allow_insecure_connection(true)`: the connector does not
+            // verify the broker's certificate chain. Preserved as-is by the
+            // port so it stays one behaviour change at a time, but it is worth
+            // revisiting separately.
+            .tls_allow_insecure_connection(true)
+            .auth(Arc::new(TokenAuth::from_string(
+                config.pulsar.token.to_owned(),
+            )))
+            .operation_timeout(tuning.operation_timeout)
+            .keepalive(tuning.keep_alive)
+            .operation_retry(tuning.operation_retry)
             .build()
-            .instrument(info_span!("Pulsar::builder.build"))
+            .instrument(info_span!("PulsarClient::builder.build"))
             .await
             .map_err(ConnectorError::CreatePulsarClient)?;
 
         let consumer = pulsar_client
-            .consumer()
-            .with_topic(&config.pulsar.topic)
-            .with_subscription("sozu-pulsar-connector")
-            .with_subscription_type(pulsar::SubType::Failover)
-            .with_consumer_name(hostname)
-            .with_options(ConsumerOptions {
-                initial_position: InitialPosition::Earliest,
-                read_compacted: Some(false),
-                ..Default::default()
-            })
-            .build()
-            .instrument(info_span!("Consumer::builder.build"))
+            .consumer(&config.pulsar.topic)
+            .subscription("sozu-pulsar-connector")
+            .subscription_type(SubType::Failover)
+            .name(hostname)
+            .initial_position(InitialPosition::Earliest)
+            .read_compacted(false)
+            .subscribe()
+            .instrument(info_span!("ConsumerBuilder.subscribe"))
             .await
             .map_err(ConnectorError::CreateConsumer)?;
 
@@ -351,9 +381,20 @@ impl PulsarConnector {
             // -----------------------------------------------------------------
             // try receiving pulsar messages
             self.batching_state = tokio::select! {
-                r = self.consumer.try_next() => BatchingState::Receiving(
-                    r.map_err(ConnectorError::Consume)?.map(Box::new)
-                ),
+                r = self.consumer.receive() => match r {
+                    Ok(message) => BatchingState::Receiving(Some(Box::new(message))),
+                    // `pulsar` exposed the consumer as a stream, which yielded
+                    // `None` once it ended; the batching loop below treats that
+                    // as "drain what is batched, then return". `magnetar` has
+                    // no stream — `receive` reports the two terminal conditions
+                    // as errors instead, so they are mapped back onto that
+                    // `None` to keep the shutdown path identical. Every other
+                    // error still aborts, as `try_next`'s did.
+                    Err(ClientError::EndOfTopic | ClientError::Closed) => {
+                        BatchingState::Receiving(None)
+                    }
+                    Err(err) => return Err(ConnectorError::Consume(err)),
+                },
                 _ = sleep_until(self.instant) => BatchingState::Ticked,
             };
 
@@ -372,16 +413,21 @@ impl PulsarConnector {
             if let BatchingState::Receiving(message) = &self.batching_state {
                 let result = match message {
                     Some(message) => {
-                        // Acknowledge the message
-                        if let Err(err) = self.consumer.ack(message).await {
+                        // Acknowledge the message. `magnetar` acknowledges by
+                        // message id, which is `Copy`, where `pulsar` took the
+                        // message itself.
+                        if let Err(err) = self.consumer.ack(message.message_id).await {
                             error!(
                                 error = err.to_string(),
-                                message = message.key(),
+                                // `effective_partition_key` rather than the raw
+                                // metadata: it reads a batch member's own key
+                                // before falling back to the batch's.
+                                message = message.effective_partition_key(),
                                 "Could not acknowledge message"
                             )
                         }
 
-                        message.deserialize()
+                        RequestMessage::decode_payload(&message.payload)
                     }
                     None => {
                         // send the remaining requests and exit the loop
@@ -435,10 +481,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connection_retry_options_follow_the_retry_configuration() {
+    fn client_retry_tuning_follows_the_retry_configuration() {
         // Every field gets a distinct value, so a field read from the wrong
         // setting cannot go unnoticed.
-        let options = connection_retry_options(&Retry {
+        let tuning = client_retry_tuning(&Retry {
             timeout: 30_000,
             keep_alive: 60_000,
             min_backoff_duration: 100,
@@ -446,10 +492,32 @@ mod tests {
             max_retries: 15,
         });
 
-        assert_eq!(options.connection_timeout, Duration::from_millis(30_000));
-        assert_eq!(options.keep_alive, Duration::from_millis(60_000));
-        assert_eq!(options.min_backoff, Duration::from_millis(100));
-        assert_eq!(options.max_backoff, Duration::from_millis(600_000));
-        assert_eq!(options.max_retries, 15);
+        assert_eq!(tuning.operation_timeout, Duration::from_millis(30_000));
+        assert_eq!(tuning.keep_alive, Duration::from_millis(60_000));
+        assert_eq!(
+            tuning.operation_retry.initial_backoff,
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            tuning.operation_retry.max_backoff,
+            Duration::from_millis(600_000)
+        );
+        assert_eq!(tuning.operation_retry.max_retries, Some(15));
+    }
+
+    #[test]
+    fn a_zero_retry_cap_stays_a_cap_rather_than_becoming_unbounded() {
+        // `magnetar` reads `None` as "no count cap" and `Some(0)` as "no
+        // retries". The configuration cannot express the former, so `0` must
+        // not be translated into it.
+        let tuning = client_retry_tuning(&Retry {
+            timeout: 1,
+            keep_alive: 1,
+            min_backoff_duration: 1,
+            max_backoff_duration: 1,
+            max_retries: 0,
+        });
+
+        assert_eq!(tuning.operation_retry.max_retries, Some(0));
     }
 }

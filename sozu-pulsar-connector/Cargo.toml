@@ -20,13 +20,17 @@ authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Du
 axum = { workspace = true, features = ["http2", "tokio"] }
 config = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-futures = { workspace = true }
 hostname = { workspace = true }
+# `magnetar`, not `pulsar`: see CHANGELOG. `crypto-ring` rather than the
+# default `crypto-aws-lc-rs` to match the only other in-tree magnetar
+# consumer, `sozu-e2e`'s `service-pulsar` feature. Cargo unifies features per
+# crate, so a different provider here would silently switch that one too and
+# pull a second crypto stack into `cargo build --workspace`.
+magnetar = { workspace = true, features = ["tokio", "crypto-ring"] }
 mime = { workspace = true }
 paw = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
-pulsar = { workspace = true, features = ["compression", "telemetry", "tokio-runtime"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sentry = { workspace = true, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }

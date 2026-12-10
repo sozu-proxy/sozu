@@ -16,7 +16,7 @@ members = [
 # it meant before the connectors moved in-tree: the proxy and the crates it
 # links. Without this, the `Dockerfile`'s root `cargo vendor --locked` +
 # `cargo build --release --frozen` would pull the connectors' async trees
-# (axum, pulsar, sentry/reqwest, tracing-subscriber) into every release image
+# (axum, magnetar, sentry/reqwest, tracing-subscriber) into every release image
 # build — for binaries that image does not even copy out, since it ships only
 # `target/release/sozu`.
 #
@@ -75,11 +75,6 @@ prettytable-rs = { version = "^0.10.0", default-features = false }
 prometheus = "^0.14.0"
 prost = "^0.14.6"
 prost-build = "^0.14.6"
-pulsar = { version = "^6.9.1", default-features = false, features = [
-  "compression",
-  "telemetry",
-  "tokio-runtime",
-] }
 criterion = { version = "^0.8.2", features = ["html_reports"] }
 quickcheck = "^1.1.0"
 rand = "^0.10.4"
