@@ -246,6 +246,13 @@
   `test_an_https_listener_added_back_keeps_protecting_admin_on_a_regex_hostname`
   (`e2e/src/tests/state_replay_regex_hostname_order_tests.rs`).
 
+<!-- changelog-slot:dependency-advisories -->
+
+### Security
+
+- `serde`, `serde_core` and `serde_derive` move from 1.0.229 to 1.0.230. The 1.0.229 release was yanked from crates.io, which `cargo audit --deny warnings` reports as three denied warnings, so the `cargo audit` CI job failed on a lockfile that no dependency change had touched. Both lockfiles are refreshed; no other crate version moves with them. `serde` reaches `sozu-command-lib` and `sozu` through the configuration parser and the saved-state format, so a build from the previous lockfile resolved a yanked version of it.
+
+- `chrono` is back in the lockfile, and `cargo audit` ignores RUSTSEC-2026-0543 for it through a new `.cargo/audit.toml`. The unmaintained `chrono` was removed in 2.3.6 by replacing `rskafka` with `kafka-protocol` (#1928); it returns with `sozu-pulsar-connector`, which moved in-tree in this release and reaches it through `pulsar 6.9.1`. It cannot be configured away: `chrono` is `optional = false` with no feature gate in every published `pulsar` 6.x and on upstream `master`, `chrono::DateTime<Utc>` is part of `pulsar`'s public API, and the advisory offers no fixed upgrade. The exception is narrower than the 2.3.6 one, where `chrono` reached `sozu-e2e` and so the proxy's own test tree: here it reaches only `sozu-pulsar-connector`, a separate application that never links `sozu-lib`, and `default-members` excludes that connector, so no binary, tarball, Docker image, RPM or Arch package compiles `chrono`. The exception is temporary and `.cargo/audit.toml` records what removes it: porting the connector from `pulsar` to `magnetar`, the Pulsar client this workspace already locks for `sozu-e2e`'s `service-pulsar` feature, whose tree is `chrono`-free, is on `prost 0.14.6` like the rest of the workspace, and is `rustls`-based — so that port also drops the duplicate `prost 0.13.5` and the `native-tls`/`openssl-sys` chain that is currently a system build prerequisite for `cargo build --workspace`.
 <!-- changelog-slot:h1-target-fragment -->
 
 ### Security

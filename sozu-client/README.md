@@ -1,0 +1,86 @@
+# Sōzu client
+
+> This repository exposes a client to interact with [Sōzu](https://github.com/sozu-proxy/sozu).
+> It allows to send one request at a time or batching them using the `LoadState` commands.
+
+# Status
+
+This client is under development, you can use it, but it may have bugs.
+
+# Installation
+
+To install this dependency, just add the following line to your Cargo.toml manifest.
+
+```toml
+sozu-client = "^0.7.2"
+sozu-command-lib = "^2.3.8"
+```
+
+Version 0.7.2 requires `sozu-command-lib` 2.3.8, the Sōzu 2.3.8 protocol
+types; it makes no promise about newer Sōzu versions.
+It requires Rust 1.95.0 or newer. Keep `sozu-client` and `sozu-command-lib` on
+compatible versions so request types are shared by both crates.
+Direct `send` returns an explicit Sōzu `Failure` as an error with the full
+`Response`. `send_all` writes a `LoadState` batch, which the 2.3.2 runtime can
+finish successfully while skipping a refused or invalid entry: add each cluster
+before its backends, and use `send` when you need a per-order `Failure`.
+This generic library neither reads TOML value files, orchestrates the protected
+health-check protocol, checks worker capability, nor provides a security
+engine: the caller owns protected request types and mixed-version preflight,
+and the CLI and runtime behavior belongs to Sōzu. Before enabling the
+health-check `port` or `headers` fields, upgrade the Sōzu main process, every
+worker, and the Sōzu CLI. Header values stay outside ordinary config and state
+types; a `FileHealthCheckHeader { name, value_file }` only references the file
+holding one. See the changelog for the contract and the new public fields.
+
+# Usage
+
+You can use the client like this:
+
+```Rust
+let opts = ConnectionProperties::try_from(&PathBuf::from("path/to/sozu-configuration.toml"))
+    .expect("the Sōzu configuration must be valid");
+let client = Client::try_new(opts)
+    .await
+    .expect("the Sōzu client pool must be created")
+    .with_request_timeout(std::time::Duration::from_secs(10));
+
+client
+    .send(RequestType::LoadState("path/to/state.json".to_owned()))
+    .await
+    .expect("Sōzu must accept the state file");
+```
+
+`send` and `send_all` use one absolute deadline for the complete operation:
+waiting for a pooled connection, retrying the socket connection, writing the
+request, receiving every `Processing` response, and receiving the terminal
+response. The default is 30 seconds; configure it per client with
+`Client::with_request_timeout`. Tokio's runtime must have its I/O driver
+enabled. A timeout means the request may already have reached Sōzu, so
+`Error::Timeout` is not recoverable and must not be retried blindly. The client
+discards the connection after a timeout or cancellation so a late response
+cannot be mistaken for the result of a later request.
+
+The `unpooled` feature applies the same request deadline. Its
+`Client::connect_with_timeout` also bounds the initial connection. If a request
+is interrupted, that client reports `unpooled::Error::Unavailable` on later
+requests because its stream can no longer be synchronized safely.
+
+When rolling back a controller built with an older `sozu-command-lib`, avoid
+rewriting clusters that use Sōzu 2.3 fields: an older `AddCluster` order
+cannot preserve fields it does not know. Keep the 2.3-compatible client in
+place until every controller that can emit cluster state has been upgraded.
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+# Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) files.
+
+# License
+
+See the [LICENSE](LICENSE) file.
+
+# Getting in touch
+
+- Twitter: [@FlorentinDUBOIS](https://twitter.com/FlorentinDUBOIS)

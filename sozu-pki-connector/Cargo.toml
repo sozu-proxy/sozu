@@ -1,0 +1,41 @@
+# Vendored from https://github.com/CleverCloud/sozu-pki-connector at commit
+# 7597005. Only this manifest changed: every dependency now resolves through the
+# root `[workspace.dependencies]` table (so `version` / `default-features` are
+# owned there), and `sozu-command-lib` / `sozu-client` are the in-workspace path
+# crates. `version` was aligned to the sozu release train (upstream was 0.3.0);
+# `edition` and `rust-version` are kept exactly as upstream had them. No `.rs`
+# file was touched.
+[package]
+name = "sozu-pki-connector"
+description = "This application retrieve pki in a directory and load them into Sōzu"
+homepage = "https://github.com/CleverCloud/sozu-pki-connector"
+documentation = "https://github.com/CleverCloud/sozu-pki-connector/blob/main/README.md"
+version = "2.3.8"
+rust-version = "1.95.0"
+# Upstream is edition 2021 while most of this workspace is 2024. Kept at 2021 on
+# purpose: an edition bump carries breaking changes that cannot be verified here.
+edition = "2021"
+# Apache-2.0, NOT sozu's AGPL/LGPL. This is third-party code; vendoring it into
+# this workspace does not and must not relicense it. Keep `LICENSE` beside this
+# manifest.
+license = "Apache-2.0"
+repository = "https://github.com/CleverCloud/sozu-pki-connector"
+authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Dubois <florentin.dubois@clever-cloud.com>"]
+
+[dependencies]
+axum = { workspace = true, features = ["http2", "tokio"] }
+config = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+mime = { workspace = true }
+paw = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sentry = { workspace = true, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry-tracing = { workspace = true }
+sozu-client = { workspace = true }
+sozu-command-lib = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "signal", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

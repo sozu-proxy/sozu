@@ -1,0 +1,36 @@
+# Vendored from https://github.com/CleverCloud/sozu-client at commit 9cb176e.
+# The version was aligned to the Sōzu workspace release train (upstream was 0.7.2);
+# every dependency is inherited from the root [workspace.dependencies].
+
+[package]
+name = "sozu-client"
+repository = "https://github.com/CleverCloud/sozu-client"
+description = "This library provides a client to interact with Sōzu."
+documentation = "https://github.com/CleverCloud/sozu-client/blob/main/README.md"
+version = "2.3.8"
+edition = "2024"
+rust-version = "1.95.0"
+license-file = "LICENSE"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+async-trait = { workspace = true }
+bb8 = { workspace = true }
+config = { workspace = true }
+mio = { workspace = true, features = ["os-poll", "os-ext", "net"] }
+serde_json = { workspace = true }
+sozu-command-lib = { workspace = true }
+
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "fs", "io-util", "net"] }
+tracing = { workspace = true }
+
+[features]
+default = []
+
+unpooled = ["tokio/sync"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }

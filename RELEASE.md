@@ -54,12 +54,13 @@ Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release sect
 
 ## Publish the new version
 
-Update `version` in each per-crate `[package]` table, keeping all six in lockstep — the five workspace members plus the out-of-workspace `fuzz/` crate:
+Update `version` in each per-crate `[package]` table, keeping all eleven in lockstep — the ten workspace members plus the out-of-workspace `fuzz/` crate:
 
 - `bin/Cargo.toml`, `lib/Cargo.toml`, `command/Cargo.toml`, `e2e/Cargo.toml`
 - `sim/Cargo.toml` (workspace member) and `fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
+- the vendored crates, whose own version histories were abandoned when they moved into this workspace: `poule/Cargo.toml` (MIT, was 0.3.2), `sozu-client/Cargo.toml` (was 0.7.2), and the three connectors `sozu-prometheus-connector/Cargo.toml` (was 0.5.4), `sozu-pulsar-connector/Cargo.toml` (was 0.3.0), `sozu-pki-connector/Cargo.toml` (was 0.3.0)
 
-The release workflow's preflight job (`.github/workflows/release.yml`) validates that all six match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `fuzz/`.
+The release workflow's preflight job (`.github/workflows/release.yml`) validates that all eleven match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `fuzz/`.
 
 Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolves `…/archive/%{version}.tar.gz`, so a stale value fetches the wrong source tarball. (`os-build/archlinux/PKGBUILD` needs no bump: `pkgname` is `sozu-git` and its `pkgver()` derives the real version from `git describe --tags`.)
 
@@ -67,11 +68,16 @@ Bump the two `[workspace.dependencies]` requirements in the root `Cargo.toml` as
 
 The crates published from this repository, in mandatory dependency order, are:
 
-1. `command/` (`sozu-command-lib`)
-2. `lib/` (`sozu-lib`)
-3. `bin/` (`sozu`)
+1. `poule/` (`poule`) — MIT, vendored third party. **New since the crates moved in-tree.** `sozu-command-lib` and `sozu-lib` now depend on it by path *and* by `^<version>` req, so the version aligned to this release train must exist on crates.io before step 2 resolves. Publishing `poule` at a sozu version number is a deliberate consequence of that alignment: the crate's own 0.3.x line is abandoned.
+2. `command/` (`sozu-command-lib`)
+3. `sozu-client/` (`sozu-client`) — likewise abandoned its 0.7.x line; must precede the connectors, which carry a `^<version>` req on it.
+4. `lib/` (`sozu-lib`)
+5. `bin/` (`sozu`)
+6. the connectors, in any order among themselves: `sozu-prometheus-connector/`, `sozu-pulsar-connector/`, `sozu-pki-connector/`
 
 `e2e/` (`sozu-e2e`), `sim/` (`sozu-sim`) and `fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
+
+> **Decide before the next release:** the three connectors are applications, not libraries. If they are not meant to go to crates.io from this repo, give each `publish = false` and drop step 6 — but leave them in the preflight version check, since their `sozu-client`/`sozu-command-lib` reqs still have to resolve for a workspace build.
 
 Refresh both lockfiles through Cargo after the version changes:
 

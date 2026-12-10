@@ -52,7 +52,12 @@ ENV AWS_LC_SYS_USE_SYSTEM=0 \
 COPY . /usr/src/sozu
 WORKDIR /usr/src/sozu
 
-RUN mkdir .cargo
+# `-p`, not a bare `mkdir`: the repo now tracks `.cargo/audit.toml` (the
+# `cargo audit` advisory configuration), so `COPY . /usr/src/sozu` above already
+# creates this directory and a bare `mkdir` fails the build with "File exists".
+# Only `target/release/sozu` is copied into the runtime stage, so the tracked
+# file never reaches the image.
+RUN mkdir -p .cargo
 RUN cargo vendor --locked >.cargo/config.toml
 RUN cargo build --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}
 
