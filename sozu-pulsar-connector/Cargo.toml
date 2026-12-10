@@ -21,12 +21,15 @@ axum = { workspace = true, features = ["http2", "tokio"] }
 config = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 hostname = { workspace = true }
-# `magnetar`, not `pulsar`: see CHANGELOG. `crypto-ring` rather than the
-# default `crypto-aws-lc-rs` to match the only other in-tree magnetar
-# consumer, `sozu-e2e`'s `service-pulsar` feature. Cargo unifies features per
-# crate, so a different provider here would silently switch that one too and
-# pull a second crypto stack into `cargo build --workspace`.
-magnetar = { workspace = true, features = ["tokio", "crypto-ring"] }
+# `magnetar`, not `pulsar`: see CHANGELOG. `crypto-aws-lc-rs` because Cargo
+# unifies features per crate and magnetar's provider features turn into
+# features on `rustls` itself: declaring `crypto-ring` here put
+# `rustls/ring` alongside the `rustls/aws-lc-rs` that `sozu-lib`'s default
+# `crypto-aws-lc-rs` brings, and rustls then refuses to pick a
+# process-level `CryptoProvider` and panics at runtime. It compiles either
+# way, so only a test run catches it. Keep this matching sozu's own default
+# provider.
+magnetar = { workspace = true, features = ["tokio", "crypto-aws-lc-rs"] }
 mime = { workspace = true }
 paw = { workspace = true }
 prometheus = { workspace = true }

@@ -20,7 +20,12 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", 
 hickory-proto = { workspace = true, optional = true }
 libc = { workspace = true }
 lapin = { workspace = true, optional = true, features = ["tokio"] }
-magnetar = { workspace = true, optional = true, features = ["tokio", "crypto-ring"] }
+# `crypto-aws-lc-rs`, matching this crate's own default provider: magnetar's
+# provider feature becomes a feature on `rustls`, and `crypto-ring` here put
+# `rustls/ring` beside `rustls/aws-lc-rs`, leaving rustls unable to pick a
+# process-level provider. That panicked every TLS test in this crate whenever
+# `service-pulsar` was enabled.
+magnetar = { workspace = true, optional = true, features = ["tokio", "crypto-aws-lc-rs"] }
 mio = { workspace = true }
 mongodb = { workspace = true, optional = true, features = ["compat-3-0-0", "rustls-tls"] }
 mysql_async = { workspace = true, optional = true, features = ["minimal-rust"] }

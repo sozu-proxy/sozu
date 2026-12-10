@@ -2894,11 +2894,11 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d3def7019e7bec4f4b494a35b5853869653b529eea606a05196f85c2f442e97"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "magnetar-proto",
  "parking_lot 0.13.0",
- "ring",
  "rustls",
  "rustls-pki-types",
  "serde",
