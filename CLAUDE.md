@@ -108,6 +108,17 @@ binary; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim` (`
 for replay/sweep). New sans-io state machines (the H2 mux is the next candidate) should get a simulator on the same
 pattern — see `doc/udp_simulation.md`.
 
+**Moonpool version (observed 2026-12-10):** the workspace pins `moonpool-sim = "^0.8.0"` and `Cargo.lock` resolves
+0.8.0. Moonpool 0.9.0 was released on 2026-12-08 and is **not** adopted here: do not use a 0.9 API before the pin
+moves. It adds `moonpool-walk`, a seeded, coverage-driven random walk over sans-I/O state machines with replayable
+timelines — the first crate to evaluate for a new sans-io simulator — plus new storage, network and clock fault
+families. Its changelogs mark nothing as breaking, but seed verdicts are stricter and the random stream changed, so a
+bump is its own change: read the per-crate changelogs
+([`moonpool-sim`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/CHANGELOG.md),
+[`moonpool-core`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-core/CHANGELOG.md),
+[`moonpool-walk`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-walk/CHANGELOG.md)) and the
+[fault catalogue](https://pierrez.github.io/moonpool/), then re-qualify every pinned seed.
+
 **E2E conventions:**
 
 - **Never hardcode ports.** Allocate via `e2e/src/port_registry.rs`.
