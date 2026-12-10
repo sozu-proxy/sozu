@@ -20,11 +20,11 @@ authors = [
   "Geoffroy Couprie <contact@geoffroycouprie.com>",
 ]
 # Aligned with the other workspace members rather than kept at upstream's
-# 0.3.2 / MSRV 1.85.0 — the `rust-toolchain` pin is 1.95.0 anyway, so a lower
+# 0.3.2 / MSRV 1.85.0 — the `rust-toolchain` pin is 1.98.0 anyway, so a lower
 # declared MSRV here would only be misleading.
 version = "2.3.8"
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.98.0"
 
 [dependencies]
 libc = { workspace = true }

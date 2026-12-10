@@ -966,7 +966,8 @@ fn backend_selection_simulation_seed_sweep() {
             // after this one; one iteration is what makes this a replay.
             .set_iterations(1)
             .run_time_budget(RUN_BUDGET)
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         return;
     }
@@ -982,7 +983,8 @@ fn backend_selection_simulation_seed_sweep() {
         .set_debug_seeds((0..seeds as u64).collect())
         .set_iterations(seeds)
         .run_time_budget(RUN_BUDGET)
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
     assert_eq!(
         report.successful_runs, seeds,
@@ -1008,7 +1010,8 @@ fn backend_selection_simulation_is_deterministic() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(RUN_BUDGET)
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let records = sink.lock().expect("the record sink is not poisoned");
         records

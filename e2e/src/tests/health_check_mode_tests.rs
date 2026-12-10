@@ -640,7 +640,7 @@ unhealthy_threshold = 2
             .recv_string(Duration::from_secs(2))
             .unwrap_or_else(|| panic!("{} received no UDP reply", client.name))
     };
-    let mut clients = clients.chunks_exact(2);
+    let mut clients = clients.as_chunks::<2>().0.iter();
     let first = clients.next().expect("initial client pair");
     let mut initial = [reply(&first[0]), reply(&first[1])];
     let held = if initial[0] == "B:echo" {

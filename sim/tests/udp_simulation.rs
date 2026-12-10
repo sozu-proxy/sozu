@@ -867,7 +867,8 @@ fn udp_simulation_seed_sweep() {
             // TCP preread sim's replay path carries the same fix).
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         return;
     }
@@ -884,7 +885,8 @@ fn udp_simulation_seed_sweep() {
         .set_debug_seeds(campaign_seeds(seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -907,7 +909,8 @@ fn udp_simulation_replays_known_seed() {
         // Pin the run to exactly this seed (see the replay-path comment).
         .set_iterations(1)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -933,7 +936,8 @@ fn udp_simulation_is_deterministic() {
             // Pin the run to exactly this seed (see the replay-path comment).
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
@@ -971,7 +975,8 @@ fn udp_swarm_config_is_stable_across_draws() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")

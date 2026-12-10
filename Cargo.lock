@@ -2752,6 +2752,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkme"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a4e12fd3f6b22d5bc28beccac0f53bb35db4a897c6ddb709c4a0161f72eb6e"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cd04c256b1cd686a45898c8fd150c79b801d96a3eb7bae1075f9eb3b4b85c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2983,7 +3003,7 @@ dependencies = [
  "hdrhistogram",
  "lz4_flex",
  "magnetar-proto",
- "moonpool-core",
+ "moonpool-core 0.8.0",
  "parking_lot 0.13.0",
  "rustls",
  "snap",
@@ -3185,9 +3205,15 @@ dependencies = [
 
 [[package]]
 name = "moonpool-assertions"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0ea826729eebb7e2638ddb2c2b2972f416d3f759a4e16b8fef2efe8d4f55f98"
+checksum = "955bd02ea4a2c34e9f0e5bff06010d92d87b28c455bd58bab1008f775497cfd2"
+
+[[package]]
+name = "moonpool-buggify"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07c2ff5e8c6401d8d0b74d838023507386969b27ad5b6a2cb6b7b36c5f01968e"
 
 [[package]]
 name = "moonpool-core"
@@ -3206,10 +3232,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "moonpool-explorer"
-version = "0.8.0"
+name = "moonpool-core"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80a771616f8cb7f611f5444ca6198734a3c0f9ab75b8f658de80b5b29cb0d67e"
+checksum = "b08048e58f246885599dd17c56d13c1064617d9afd4f9bb59f81ed2f7f6680b8"
+dependencies = [
+ "futures",
+ "libc",
+ "rand 0.10.4",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "moonpool-explorer"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "544ed583ebc55f43d226353dff22a6ec194b3941d95410b6a5507e0969213659"
 dependencies = [
  "libc",
  "moonpool-assertions",
@@ -3217,18 +3258,22 @@ dependencies = [
 
 [[package]]
 name = "moonpool-sim"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4d0754f5fd083baec1631cf90fbc8e51b444a4f086b0f0eae4d4d428efd29e5"
+checksum = "bad3d1fd1249b8ddbcbecc7ff24142963f04b9b27b0219265e336729c29894bc"
 dependencies = [
  "async-task",
  "async-trait",
  "crc32c",
  "futures",
+ "libm",
+ "linkme",
  "moonpool-assertions",
- "moonpool-core",
+ "moonpool-buggify",
+ "moonpool-core 0.9.0",
  "moonpool-explorer",
- "parking_lot 0.12.5",
+ "moonpool-tla",
+ "parking_lot 0.13.0",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "serde",
@@ -3238,6 +3283,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "moonpool-tla"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2708dcd354ecb83b81eb2166d0a2c4184dba088b3129958c903527bee3366e0"
 
 [[package]]
 name = "multimap"

@@ -1387,7 +1387,8 @@ fn metrics_lease_simulation_seed_sweep() {
             // (see this file's module doc, trap 2).
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         return;
     }
@@ -1406,7 +1407,8 @@ fn metrics_lease_simulation_seed_sweep() {
         .set_debug_seeds(campaign_seeds(seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
     coverage.lock().unwrap().assert_full_coverage();
 }
@@ -1429,7 +1431,8 @@ fn metrics_lease_simulation_replays_known_seed() {
         .set_debug_seeds(vec![0x5EED_1EA5])
         .set_iterations(1)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -1459,7 +1462,8 @@ fn metrics_lease_simulation_is_deterministic() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
@@ -1502,7 +1506,8 @@ fn metrics_lease_swarm_config_is_stable_across_draws() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")

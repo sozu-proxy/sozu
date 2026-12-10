@@ -1059,7 +1059,8 @@ fn run(seed: u64, steps: usize, verbose: bool) -> RunRecord {
         .set_debug_seeds(vec![seed])
         .set_iterations(1)
         .run_time_budget(RUN_BUDGET)
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
     sink.lock()
         .expect("record sink is not poisoned")
@@ -1431,7 +1432,7 @@ fn tcp_frontend_diff_replay_treats_bucket_order_as_semantic_set() {
             .collect::<BTreeMap<_, _>>()
     };
 
-    let source = build(&[front_a.to_owned()]);
+    let source = build(std::slice::from_ref(&front_a));
     let target = build(&[front_c.to_owned(), front_a.to_owned()]);
     assert_eq!(routes(&source), ["A"], "source stored bucket order");
     assert_eq!(routes(&target), ["C", "A"], "target stored bucket order");
@@ -1552,7 +1553,8 @@ fn mutable_commands_simulation_seed_sweep() {
         .set_debug_seeds((0..seeds as u64).collect())
         .set_iterations(seeds)
         .run_time_budget(RUN_BUDGET)
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
     assert_eq!(report.successful_runs, seeds);
 }

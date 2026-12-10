@@ -2123,7 +2123,8 @@ fn h2_simulation_seed_sweep() {
             // seed" (the same fix the UDP and TCP preread replay paths carry).
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         return;
     }
@@ -2134,7 +2135,8 @@ fn h2_simulation_seed_sweep() {
         .set_debug_seeds(campaign_seeds(seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -2148,7 +2150,8 @@ fn h2_simulation_replays_known_seed() {
         .set_debug_seeds(vec![0x5E_ED_C0_DE])
         .set_iterations(1)
         .run_time_budget(run_budget(steps))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -2178,7 +2181,8 @@ fn h2_simulation_is_deterministic() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let recorded = sink.lock().expect("fingerprint sink");
         *recorded.first().expect("workload recorded a fingerprint")
@@ -2260,7 +2264,8 @@ fn h2_request_ids_are_a_pure_function_of_the_seed() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let recorded = sink.lock().expect("request id sink");
         *recorded.first().expect("workload recorded request ids")
@@ -2723,7 +2728,8 @@ fn h2_swarm_config_is_stable_across_draws() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(steps))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let recorded = sink.lock().expect("config sink");
         *recorded.first().expect("workload recorded a swarm config")

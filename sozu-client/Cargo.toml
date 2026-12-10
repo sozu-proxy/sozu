@@ -9,7 +9,7 @@ description = "This library provides a client to interact with Sōzu."
 documentation = "https://github.com/CleverCloud/sozu-client/blob/main/README.md"
 version = "2.3.8"
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.98.0"
 license-file = "LICENSE"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

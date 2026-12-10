@@ -9,7 +9,7 @@ It subscribes to a pulsar topic, consumes Sōzu
 batches them in a file, and send them to the Sōzu main process for execution.
 
 The current branch targets Sōzu 2.3.8 with `sozu-command-lib` 2.3.8 and
-`sozu-client` 0.7.2, and requires Rust 1.95.0 or newer.
+`sozu-client` 0.7.2, and requires Rust 1.98.0 or newer.
 
 ### Batching requests
 
