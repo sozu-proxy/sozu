@@ -3,15 +3,15 @@
 # root `[workspace.dependencies]` table (so `version` / `default-features` are
 # owned there), and `sozu-command-lib` / `sozu-client` are the in-workspace path
 # crates. `version` was aligned to the sozu release train (upstream was 0.3.0);
-# `edition` and `rust-version` are kept exactly as upstream had them. No `.rs`
-# file was touched.
+# `edition` is kept exactly as upstream had it, and `rust-version` follows the
+# workspace MSRV (upstream had 1.95.0). No `.rs` file was touched.
 [package]
 name = "sozu-pki-connector"
 description = "This application retrieve pki in a directory and load them into Sōzu"
 homepage = "https://github.com/CleverCloud/sozu-pki-connector"
 documentation = "https://github.com/CleverCloud/sozu-pki-connector/blob/main/README.md"
 version = "2.3.8"
-rust-version = "1.95.0"
+rust-version = "1.98.0"
 # Upstream is edition 2021 while most of this workspace is 2024. Kept at 2021 on
 # purpose: an edition bump carries breaking changes that cannot be verified here.
 edition = "2021"

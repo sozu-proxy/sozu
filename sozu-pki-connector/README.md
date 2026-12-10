@@ -6,7 +6,7 @@
 
 The connector is under development, it is not yet ready for production.
 
-Building from source requires Rust 1.95.0 and `protoc`. The connector uses the Sōzu 2.3.8 command protocol.
+Building from source requires Rust 1.98.0 and `protoc`. The connector uses the Sōzu 2.3.8 command protocol.
 
 ## Configuration
 

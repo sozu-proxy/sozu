@@ -18,7 +18,7 @@ sozu-command-lib = "^2.3.8"
 
 Version 0.7.2 requires `sozu-command-lib` 2.3.8, the Sōzu 2.3.8 protocol
 types; it makes no promise about newer Sōzu versions.
-It requires Rust 1.95.0 or newer. Keep `sozu-client` and `sozu-command-lib` on
+It requires Rust 1.98.0 or newer. Keep `sozu-client` and `sozu-command-lib` on
 compatible versions so request types are shared by both crates.
 Direct `send` returns an explicit Sōzu `Failure` as an error with the full
 `Response`. `send_all` writes a `LoadState` batch, which the 2.3.2 runtime can

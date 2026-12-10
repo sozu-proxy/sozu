@@ -63,7 +63,7 @@ memchr = "^2.8.3"
 mime = "^0.3.18"
 mio = "^1.2.5"
 mongodb = { version = "^3.10.2", default-features = false }
-moonpool-sim = "^0.8.0"
+moonpool-sim = "^0.9.0"
 mysql_async = { version = "^0.37.1", default-features = false }
 nix = "^0.32.0"
 nom = "^8.0.0"

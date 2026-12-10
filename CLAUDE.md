@@ -1,4 +1,4 @@
-Sōzu — a hot-reconfigurable HTTP/1.x + HTTP/2 reverse proxy (AGPL-3.0). Rust 2024 (MSRV 1.95.0, matching the `1.95.0` toolchain pinned in `rust-toolchain`; required by the Magnetar 2.2 Pulsar test client). Upstream: `github.com/sozu-proxy/sozu`. The H2 multiplexer rewrite landed on `main` via PR #1209 (merged commit `98c56a4c`); subsequent hardening (parser, command IPC, metrics, audit fixes) builds on it.
+Sōzu — a hot-reconfigurable HTTP/1.x + HTTP/2 reverse proxy (AGPL-3.0). Rust 2024 (MSRV 1.98.0, matching the `1.98.0` toolchain pinned in `rust-toolchain`; required by the `sim/` crate's moonpool-sim 0.9, which calls `Option::map_or_default`, stable since 1.98.0). Upstream: `github.com/sozu-proxy/sozu`. The H2 multiplexer rewrite landed on `main` via PR #1209 (merged commit `98c56a4c`); subsequent hardening (parser, command IPC, metrics, audit fixes) builds on it.
 
 This file is the primary agent instruction for the repo. It is symlinked to `AGENTS.md` so OpenAI Codex picks up the same content. Anthropic's global `~/.claude/CLAUDE.md` conventions (worktree-first, GPG sign-off, commitizen style) still apply and are not duplicated here.
 
@@ -63,7 +63,7 @@ Crypto-provider features live in `bin/Cargo.toml` + `lib/Cargo.toml`; CI exercis
 
 # Code style
 
-- **Edition 2024**, MSRV 1.95.0. Use 2024-only idioms freely.
+- **Edition 2024**, MSRV 1.98.0. Use 2024-only idioms freely.
 - **Errors**: `thiserror` for library error enums, `anyhow` at binary boundaries. Follow the nearest existing `thiserror::Error` enum; don't introduce new error crates.
 - **No panic on network-facing input.** In parser, socket, mux, TLS, command-channel, and config paths, convert invalid traffic into `SessionResult` / H2 `GOAWAY` / `RST_STREAM` / default HTTP answer + metric + contextual log. `unwrap`/`expect`/`panic!`/`unreachable!` are acceptable in tests and in hard internal invariants with useful messages.
 - **Ownership**: prefer `ToOwned::to_owned()` over `Clone::clone()` when going `&str → String` or `&[u8] → Vec<u8>` (clearer intent). Stick with `.clone()` when the type is already `Clone + !ToOwned`.
@@ -112,16 +112,21 @@ binary; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim` (`
 for replay/sweep). New sans-io state machines (the H2 mux is the next candidate) should get a simulator on the same
 pattern — see `doc/udp_simulation.md`.
 
-**Moonpool version (observed 2026-12-10):** the workspace pins `moonpool-sim = "^0.8.0"` and `Cargo.lock` resolves
-0.8.0. Moonpool 0.9.0 was released on 2026-12-08 and is **not** adopted here: do not use a 0.9 API before the pin
-moves. It adds `moonpool-walk`, a seeded, coverage-driven random walk over sans-I/O state machines with replayable
-timelines — the first crate to evaluate for a new sans-io simulator — plus new storage, network and clock fault
-families. Its changelogs mark nothing as breaking, but seed verdicts are stricter and the random stream changed, so a
-bump is its own change: read the per-crate changelogs
+**Moonpool version (observed 2026-12-10):** the workspace pins `moonpool-sim = "^0.9.0"` and `Cargo.lock` resolves
+0.9.0 (released 2026-12-08); its `Option::map_or_default` calls are why the MSRV is 1.98.0. Two 0.9 changes reach the
+harnesses. `SimulationBuilder::run` returns `Result<SimulationReport, SimulationError>`, whose `Err` means moonpool
+refused the builder's configuration before any seed ran, so every call site `expect`s it. A seed now also fails on a
+stall, a cut sleep, a panicking process or a failing `Workload::check()`, each counted in `failed_runs`, which every
+harness's `assert_no_failures` reads. The random stream changed as well, so a seed no longer replays its 0.8 schedule;
+no test records a seed's outcome, and the per-PR CI sweeps and every pinned-seed test passed on 0.9.0. `Cargo.lock`
+still lists `moonpool-core` 0.8.0: it is held by magnetar-driver's optional `magnetar-runtime-moonpool`, which no
+workspace feature enables, so it is never built. Nothing here uses a 0.9 addition yet: `moonpool-walk`, a seeded,
+coverage-driven random walk over sans-I/O state machines with replayable timelines, is the first crate to evaluate
+for a new sans-io simulator, beside new storage, network and clock fault families. Read the per-crate changelogs
 ([`moonpool-sim`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/CHANGELOG.md),
 [`moonpool-core`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-core/CHANGELOG.md),
 [`moonpool-walk`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-walk/CHANGELOG.md)) and the
-[fault catalogue](https://pierrez.github.io/moonpool/), then re-qualify every pinned seed.
+[fault catalogue](https://pierrez.github.io/moonpool/) before adopting one.
 
 **E2E conventions:**
 
@@ -169,7 +174,7 @@ Crypto-provider features (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `
 # Gotchas
 
 - **`protoc` missing** = `command/build.rs` fails before any Rust compiles. CI installs `protobuf-compiler` explicitly.
-- **`rust-toolchain` pins `1.95.0`** — local builds must match the minimum required by the Pulsar test client. CI still exercises stable/beta/nightly.
+- **`rust-toolchain` pins `1.98.0`** — local builds must match the minimum required by moonpool-sim 0.9 in `sim/`. CI still exercises stable/beta/nightly.
 - **Release strips `DEBUG`/`TRACE` logs** unless built with `--features logs-debug,logs-trace`.
 - **Repro for event-loop / zombie bugs**: `worker_count = 1`, `worker_automatic_restart = false`, `RUST_BACKTRACE=1`.
 - **`CHANGELOG.md` follows Keep-a-Changelog.** Update it when a change ships user-visible behavior (config keys, metrics, CLI flags).
@@ -182,4 +187,4 @@ cargo build -p sozu --release --locked
 target/release/sozu start -c /path/to/config.toml
 ```
 
-Container: `docker build -t sozu:local .` (builder is the digest-pinned official `rust:1.95.0-alpine3.23` image — bump it with `rust-toolchain`; it installs `build-base`, `cmake`, `pkgconf`, `protobuf`, `protobuf-dev`, plus static OpenSSL for `CRYPTO_PROVIDER=crypto-openssl` or Go and Perl for `fips`, builds `CRYPTO_PROVIDER=crypto-aws-lc-rs` by default (`--build-arg CRYPTO_PROVIDER=crypto-ring` for ring), and uses `cargo build --release --frozen`; runtime is `alpine:${ALPINE_VERSION}`, default `3.24`, never edge). Release images push as `clevercloud/sozu:${GITHUB_SHA}`. OS packaging in `os-build/` (systemd, RPM, Arch). Upgrade + release guidance: `RELEASE.md` + `doc/upgrade_e2e_tests.md`.
+Container: `docker build -t sozu:local .` (builder is the digest-pinned official `rust:1.98.0-alpine3.23` image — bump it with `rust-toolchain`; it installs `build-base`, `cmake`, `pkgconf`, `protobuf`, `protobuf-dev`, plus static OpenSSL for `CRYPTO_PROVIDER=crypto-openssl` or Go and Perl for `fips`, builds `CRYPTO_PROVIDER=crypto-aws-lc-rs` by default (`--build-arg CRYPTO_PROVIDER=crypto-ring` for ring), and uses `cargo build --release --frozen`; runtime is `alpine:${ALPINE_VERSION}`, default `3.24`, never edge). Release images push as `clevercloud/sozu:${GITHUB_SHA}`. OS packaging in `os-build/` (systemd, RPM, Arch). Upgrade + release guidance: `RELEASE.md` + `doc/upgrade_e2e_tests.md`.

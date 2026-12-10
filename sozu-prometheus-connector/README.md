@@ -6,7 +6,7 @@ packages the responses in a Prometheus format and sends them back in a HTTP resp
 ## Compatibility
 
 The current branch targets Sōzu 2.3.8
-(`sozu-command-lib` 2.3.8 and `sozu-client` 0.7.2) and requires Rust 1.95.0 or
+(`sozu-command-lib` 2.3.8 and `sozu-client` 0.7.2) and requires Rust 1.98.0 or
 newer. Upgrade the connector together with the Sōzu runtime so the command
 protocol types stay aligned. The exporter passes through every metric Sōzu
 reports generically, without a connector-side allow-list.

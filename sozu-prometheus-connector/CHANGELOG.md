@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the Minimum Supported Rust Version from `1.95.0` to `1.98.0`, matching
+  the Sōzu workspace's `rust-toolchain`.
+
 ## [0.5.4] - 2026-12-05
 
 ### Changed

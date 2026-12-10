@@ -165,9 +165,9 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.tag }}
 
-      - name: Install rust 1.95.0
+      - name: Install rust 1.98.0
         # Release builds must match the MSRV pinned in `rust-toolchain`.
-        uses: dtolnay/rust-toolchain@1.95.0
+        uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: ${{ matrix.target }}
 

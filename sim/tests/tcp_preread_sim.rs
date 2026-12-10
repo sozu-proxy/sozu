@@ -1678,7 +1678,8 @@ fn tcp_preread_simulation_seed_sweep() {
             // matching the documented `SOZU_TCP_PREREAD_SIM_SEED` contract.
             .set_iterations(1)
             .run_time_budget(run_budget(connections))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         return;
     }
@@ -1697,7 +1698,8 @@ fn tcp_preread_simulation_seed_sweep() {
         .set_debug_seeds(campaign_seeds(seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(connections))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 
     let tally = *coverage.lock().unwrap();
@@ -1727,7 +1729,8 @@ fn tcp_preread_simulation_replays_known_seed() {
         .set_debug_seeds(vec![0xFEED_ACE5])
         .set_iterations(1)
         .run_time_budget(run_budget(connections))
-        .run();
+        .run()
+        .expect("moonpool refused the simulation configuration");
     assert_no_failures(&report);
 }
 
@@ -1755,7 +1758,8 @@ fn tcp_preread_simulation_is_deterministic() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(connections))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a fingerprint")
@@ -1790,7 +1794,8 @@ fn tcp_swarm_config_is_stable_across_draws() {
             .set_debug_seeds(vec![seed])
             .set_iterations(1)
             .run_time_budget(run_budget(connections))
-            .run();
+            .run()
+            .expect("moonpool refused the simulation configuration");
         assert_no_failures(&report);
         let v = sink.lock().unwrap();
         *v.first().expect("workload recorded a swarm config")

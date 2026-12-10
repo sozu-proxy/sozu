@@ -13,7 +13,7 @@ ARG ALPINE_VERSION=3.24
 # does. Raise it together with `rust-toolchain`, every `rust-version` and the
 # workflow pins; take the new digest from
 # `docker buildx imagetools inspect rust:<version>-alpine<release>`.
-FROM rust:1.95.0-alpine3.23@sha256:606fd313a0f49743ee2a7bd49a0914bab7deedb12791f3a846a34a4711db7ed2 AS builder
+FROM rust:1.98.0-alpine3.23@sha256:4743b6231029d726d7a0f81d730a7c9f4eff23225a4499c01e275efb5e260235 AS builder
 
 # The image's toolchain must be the one `rust-toolchain` names: fail instead
 # of letting rustup download another one behind the build's back.
