@@ -20,13 +20,20 @@ authors = ["Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>", "Florentin Du
 axum = { workspace = true, features = ["http2", "tokio"] }
 config = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-futures = { workspace = true }
 hostname = { workspace = true }
+# `magnetar`, not `pulsar`: see CHANGELOG. `crypto-aws-lc-rs` because Cargo
+# unifies features per crate and magnetar's provider features turn into
+# features on `rustls` itself: declaring `crypto-ring` here put
+# `rustls/ring` alongside the `rustls/aws-lc-rs` that `sozu-lib`'s default
+# `crypto-aws-lc-rs` brings, and rustls then refuses to pick a
+# process-level `CryptoProvider` and panics at runtime. It compiles either
+# way, so only a test run catches it. Keep this matching sozu's own default
+# provider.
+magnetar = { workspace = true, features = ["tokio", "crypto-aws-lc-rs"] }
 mime = { workspace = true }
 paw = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
-pulsar = { workspace = true, features = ["compression", "telemetry", "tokio-runtime"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sentry = { workspace = true, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
