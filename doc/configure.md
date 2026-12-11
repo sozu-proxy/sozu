@@ -1495,6 +1495,11 @@ protocol = "http"
 # "Fail-open and fail-closed" under "Backend health checks"
 # fail_open = false
 
+# default cap on the connections each worker keeps open to one backend of
+# this cluster, for every backend without its own `max_connections` (see
+# "Per-backend connection caps" below). Unset or 0: unlimited
+# max_connections_per_backend = 64
+
 frontends = [
   { address = "0.0.0.0:8080", hostname = "lolcatho.st" },
   { address = "0.0.0.0:8443", hostname = "lolcatho.st", certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" }
@@ -1506,7 +1511,9 @@ frontends = [
 backends  = [
   { address = "127.0.0.1:1026" }
 ]
-# additional options for backends: weight, sticky_id, backup, backend_id
+# additional options for backends: weight, sticky_id, backup, backend_id,
+# unix_path, max_connections (per-worker connection cap: unset inherits
+# max_connections_per_backend, 0 is unlimited)
 ```
 
 A backend `address` is either a socket address (`"127.0.0.1:1026"`,
@@ -2096,6 +2103,111 @@ of the client's shard when the cluster shards), whatever the weights, and
   The cluster's HTTP and HTTPS frontends, if any, still count requests. Set
   `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
   with `sozu reload --file <path>`, to clear the warning.
+
+#### Per-backend connection caps
+
+A backend can be given the most connections each worker keeps open to it at
+once, the `maxconn` of other proxies
+([#1984](https://github.com/sozu-proxy/sozu/issues/1984)). A backend at its cap
+takes no new connection until one of its connections closes: new connections
+go to the cluster's other backends, and when every backend that could take one
+is at its cap the worker refuses, as it refuses when no backend can be
+selected at all — HTTP answers `503`, TCP closes the client connection — without
+dialing any backend. Sōzu has no queue: a refused request is not held until a
+slot frees.
+
+| key | where | default | description |
+|---|---|---|---|
+| `max_connections_per_backend` | cluster | unset (unlimited) | Cap of every backend of the cluster that sets no `max_connections` of its own. `0` is unlimited too. |
+| `max_connections` | backend entry | unset (inherit) | This backend's own cap. Unset inherits `max_connections_per_backend`; `0` makes this backend unlimited whatever the cluster default; any other value caps it. |
+
+```toml
+[clusters.api]
+protocol = "http"
+max_connections_per_backend = 64     # every backend below, unless it says otherwise
+backends = [
+  { address = "10.0.0.1:8080" },                         # 64
+  { address = "10.0.0.2:8080", max_connections = 16 },   # a smaller server: 16
+  { address = "10.0.0.3:8080", max_connections = 0 },    # unlimited
+]
+```
+
+From the CLI: `sozu cluster add … --max-connections-per-backend 64` and
+`sozu backend add … --max-connections 16`. Both are hot-updatable: an
+`AddCluster` or `AddBackend` upsert changes the cap from the next selection.
+Every `AddCluster` sets the cluster default, so an upsert without it puts the
+cluster's backends back to unlimited, as it resets the load-balancing policy and
+the sharding. Lowering a cap below a backend's open connections closes none of
+them: the backend takes no new one until enough have closed. A `host:port`
+backend entry caps each address it resolves to on its own.
+
+**The cap is per worker.** Each worker keeps its own count of the connections
+it holds to a backend, so the bound the backend sees across the proxy is
+`worker_count × max_connections`. With `worker_count = 4` and
+`max_connections = 16`, a backend can receive up to 64 connections. Divide the
+backend's real capacity by `worker_count` to set the value, and recompute it
+when `worker_count` changes. Within one worker the cap is exact: selection
+reserves the connection on the backend it chooses before anything else runs,
+so the cap is never exceeded.
+
+**It caps connections, not requests.** What counts is every connection the
+worker holds open to the backend: a TCP session's; an HTTP connection from the
+moment it is dialed, through its requests, and while it waits idle in a client
+session's keep-alive pool for that client's next request; an HTTP/2 backend
+connection once, however many streams it carries. A request that reuses such a
+pooled connection opens nothing and is never refused by the cap; it is the
+next dial that is. With HTTP keep-alive, idle pooled connections therefore hold
+their slots until the client session ends or the backend closes them, so leave
+room for them. Connections are counted when they are reserved and released
+when they close, so a closed connection frees its slot for the next selection.
+
+**It is not a health event.** A backend at its cap is busy, not down: it stays
+available, its retry policy is untouched, no `backend.down` is counted and no
+`NoAvailableBackends` event is sent, even when every backend of the cluster is
+full. In particular, a full cluster never enters the **fail-open** regime: that
+regime (routing to backends failing their health checks when none passes) is
+decided by health alone, and sending the overflow of busy backends to the ones
+health checks took out would be the opposite of what both features are for.
+Inside the fail-open regime, backends at their cap are skipped too.
+
+How it composes with the rest of selection:
+
+- **Every policy.** The cap narrows the candidates before the policy picks, so
+  `ROUND_ROBIN`, `RANDOM`, `LEAST_LOADED` and `POWER_OF_TWO` choose among the
+  backends with room. `HRW` gives a full backend's client to the next backend
+  in its ranking and `MAGLEV` to the next entry of its lookup table, exactly as
+  when the backend is down; every client whose backend has room stays where it
+  was, and returns to its backend once a slot frees.
+- **Backups take the overflow.** When every primary backend that can take a
+  connection is at its cap, selection moves to the backup tier, as it does when
+  they are down. Cap the backups too if they must not take that load.
+- **Sticky sessions.** A cookie naming a backend at its cap is not followed: the
+  request is selected as if it had no cookie, and the answer carries the cookie
+  of the backend it reached.
+- **Shuffle sharding.** A shard member at its cap cannot take a connection:
+  `FALLBACK` spills over to the rest of the cluster when every member is full,
+  and `STRICT` refuses (counting both `backend.shard.exhausted` and
+  `backend.max_connections.exhausted`), never failing open inside the shard.
+- **Retries.** A request retrying after a failed connection skips the backends
+  it already tried and those at their cap; when only a tried backend has room,
+  it retries that one.
+- **UDP.** The cap does not apply to UDP clusters: a UDP flow opens no backend
+  connection and is not counted. Use `max_connections_per_ip` and the
+  listener's `max_flows` to bound UDP load.
+
+Two counters, labelled with the cluster, report the cap at work:
+`backend.max_connections.skipped` counts the selections that left out at least
+one full backend and selected another, and `backend.max_connections.exhausted`
+counts the refusals because every usable backend was full. The first refusal of
+an episode logs one `warn!`, and the first selection that finds a backend again
+logs one `info!`; refusals in between are counted, not logged, by the cap
+itself. Compare a backend's `connections_per_backend` gauge, which each
+worker reports for itself, with its cap to see how close it runs.
+
+**Before enabling it.** The fields are new in `AddBackend` (8) and `Cluster`
+(25). An older worker ignores them and does not cap, so upgrade the main
+process and every worker first; and retire older `sozu` CLIs, which drop the
+fields from a cluster or backend they read back and re-send.
 
 #### HTTP/2 backend connections (h2c)
 
@@ -5703,6 +5815,8 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `backends.fail_closed`              | counter | proxy            | A selection refused because the cluster sets `fail_open = false`: every backend was marked down by its health check, and fail-open would have routed to one of them. HTTP answers 503, TCP closes, UDP admits no flow. Not counted when the retry policy holds every backend too, since fail-open would refuse as well. See "Fail-open and fail-closed". |
 | `backend.shard.spillover`           | counter | cluster          | Shuffle sharding `FALLBACK`: a selection found no backend of the client's shard able to take a connection and chose one outside the shard (a fail-open pick that lands back inside the shard is not counted). See "Shuffle sharding". |
 | `backend.shard.exhausted`           | counter | cluster          | Shuffle sharding `STRICT`: a selection found no backend of the client's shard able to take a connection and chose none (HTTP 503, TCP close, UDP flow not admitted). See "Shuffle sharding". |
+| `backend.max_connections.skipped`   | counter | cluster          | Per-backend connection caps: a selection left out at least one backend at its `max_connections` and selected another backend (a sticky client moved off its full backend counts too). See "Per-backend connection caps". |
+| `backend.max_connections.exhausted` | counter | cluster          | Per-backend connection caps: every backend that could take a connection was at its `max_connections`, so the selection chose none (HTTP 503, TCP close). Not a health event: no backend is marked down and the cluster does not fail open. See "Per-backend connection caps". |
 | `backend.retry.stale_upstream`      | counter | cluster, backend | A request written onto a POOLED H1 keep-alive backend connection that then closed without answering was re-issued on a fresh backend instead of being answered `502 Bad Gateway`. Labelled with the **stale** backend — the one that did not answer. One client request can increment this more than once. See "Stale-upstream retry" below, which covers how to read a rate that tracks the request rate. |
 | `backend.retry.captures_armed`      | gauge   | proxy            | Request captures currently armed for a stale-upstream replay, summed over every live stream of this worker. Ceiling 512. To read the capture heap the bound is `2 * gauge * buffer_size`, not `gauge * buffer_size` — the write path grows a capture with `Vec::reserve`, so a multi-write capture can allocate twice what it carries. See "Capture budget" below. |
 | `backend.retry.captures_declined`   | counter | proxy            | An idempotent request written onto a pooled keep-alive upstream was not captured because 512 captures were already armed on this worker. Nothing was refused: the request proceeds un-replayable, and answers normally unless its upstream turns out to be stale. An **upper bound on lost retries, not a count of them** — most declined requests never needed the capture. Compare against `backend.retry.stale_upstream` before reading anything into its rate. Non-idempotent requests are never captured, so they never appear here. Only moves while `backend.retry.captures_armed` sits at the ceiling. |

@@ -21,6 +21,8 @@ Sōzu exposes the following metrics for monitoring:
 | `backends.fail_closed` | counter | Incremented per routing decision refused because the cluster sets `fail_open = false`: no backend passed the regular `can_open()` gate (every backend marked down by its health check) and the fail-open path would have routed to a backend in `Normal` status with retry policy `OKAY`. HTTP answers 503, TCP closes, a new UDP flow is not admitted. The companion `warn!` log fires once per episode (#1986). |
 | `backend.shard.spillover` | counter | Shuffle sharding `FALLBACK`, per cluster: a selection whose client shard had no backend able to take a connection went to a backend outside the shard (a fail-open pick that lands back inside the shard is not counted). A sustained rate means some shards are down. |
 | `backend.shard.exhausted` | counter | Shuffle sharding `STRICT`, per cluster: a selection whose client shard had no backend able to take a connection selected none (HTTP 503, TCP close, UDP flow not admitted). |
+| `backend.max_connections.skipped` | counter | Per-backend connection caps (`max_connections`, `max_connections_per_backend`), per cluster: a selection left out at least one backend at its cap and selected another. A sustained rate means some backends run at their cap. |
+| `backend.max_connections.exhausted` | counter | Per-backend connection caps, per cluster: every backend able to take a connection was at its cap and the selection chose none (HTTP 503, TCP close). Not a health event: the cluster does not fail open and no backend is marked down. |
 
 ## Retrieving Metrics
 
