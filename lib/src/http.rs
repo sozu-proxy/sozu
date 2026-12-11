@@ -33,9 +33,9 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, FrontendFromRequestError, L7ListenerHandler, L7Proxy, ListenerError,
-    ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession, SessionIsToBeClosed,
-    SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
+    AcceptError, FrontendFromRequestError, FrontendSilence, L7ListenerHandler, L7Proxy,
+    ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
+    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
     pool::Pool,
     protocol::{
@@ -125,6 +125,10 @@ pub struct HttpSession {
     /// The listener's `h2c_prior_knowledge`, read once at accept: whether
     /// the session sniffs for the HTTP/2 preface before building its mux.
     h2c_prior_knowledge: bool,
+    /// Whether the client has sent anything yet. An HTTP client speaks first
+    /// in every state (PROXY header, h2c preface, request), so the session is
+    /// silent from accept until its frontend first turns readable.
+    silence: FrontendSilence,
 }
 
 impl HttpSession {
@@ -253,6 +257,7 @@ impl HttpSession {
             frontend_token: token,
             has_been_closed: false,
             h2c_prior_knowledge,
+            silence: FrontendSilence::new(Instant::now()),
             last_event: Instant::now(),
             listener,
             metrics,
@@ -914,6 +919,9 @@ impl ProxySession for HttpSession {
         );
         self.last_event = Instant::now();
         self.metrics.wait_start();
+        if token == self.frontend_token {
+            self.silence.observe(events);
+        }
         self.state.update_readiness(token, events);
     }
 
@@ -987,6 +995,10 @@ impl ProxySession for HttpSession {
 
     fn frontend_token(&self) -> Token {
         self.frontend_token
+    }
+
+    fn silent_since(&self) -> Option<Instant> {
+        self.silence.since()
     }
 }
 

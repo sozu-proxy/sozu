@@ -505,6 +505,110 @@ pub trait ProxySession {
     fn targets(&self, _target: &SessionTarget) -> bool {
         false
     }
+    /// The instant the session was accepted, for as long as its client has
+    /// sent nothing on a protocol where the client speaks first. `None` once
+    /// the frontend socket has turned readable ([`FrontendSilence::observe`]),
+    /// and always for a session whose client may stay silent by design, such
+    /// as a plain TCP pipe to a server-speaks-first backend, or a listener.
+    ///
+    /// `Server::create_sessions` (`lib/src/server.rs`) evicts these sessions,
+    /// oldest first, before any other when it must make room for a new
+    /// connection: they hold a connection slot, and a plain HTTP or TCP one
+    /// two pool buffers, without having asked for anything
+    /// (sozu-proxy/sozu#1960).
+    fn silent_since(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// Whether a session's client has spoken yet, the state behind
+/// [`ProxySession::silent_since`].
+///
+/// Built silent when the session is accepted. The first readiness on the
+/// frontend socket that means bytes or the end of the stream (`READABLE`,
+/// `HUP` or `ERROR`) ends the silence for good: the session reads on that very
+/// event, so a client that sent anything, or closed, is never silent again.
+/// `WRITABLE` alone, which a fresh socket reports at once, changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontendSilence {
+    since: Option<Instant>,
+}
+
+impl FrontendSilence {
+    /// A client accepted at `accepted_at` that has sent nothing yet.
+    pub fn new(accepted_at: Instant) -> Self {
+        Self {
+            since: Some(accepted_at),
+        }
+    }
+
+    /// A client whose silence is never counted against it: a session that
+    /// does not wait for its client to speak first.
+    pub fn never() -> Self {
+        Self { since: None }
+    }
+
+    /// Record readiness observed on the frontend socket, and only there: a
+    /// backend socket's readiness says nothing about the client.
+    pub fn observe(&mut self, events: Ready) {
+        let before = self.since;
+        let spoke = events.is_readable() || events.is_hup() || events.is_error();
+        if spoke {
+            self.since = None;
+        }
+        // Pair: bytes or a close end the silence, anything else keeps it as
+        // it was (a silence is never restarted, nor moved).
+        debug_assert!(
+            !spoke || self.since.is_none(),
+            "a readable, hung-up or failed frontend must end the silence"
+        );
+        debug_assert!(
+            spoke || self.since == before,
+            "readiness without bytes or a close must leave the silence unchanged"
+        );
+    }
+
+    /// The instant the silence started, while it lasts.
+    pub fn since(&self) -> Option<Instant> {
+        self.since
+    }
+}
+
+#[cfg(test)]
+mod frontend_silence_tests {
+    use super::*;
+
+    #[test]
+    fn writable_alone_keeps_the_silence() {
+        let accepted_at = Instant::now();
+        let mut silence = FrontendSilence::new(accepted_at);
+        silence.observe(Ready::WRITABLE);
+        silence.observe(Ready::EMPTY);
+        assert_eq!(silence.since(), Some(accepted_at));
+    }
+
+    #[test]
+    fn bytes_a_close_or_an_error_end_the_silence_for_good() {
+        for events in [
+            Ready::READABLE,
+            Ready::HUP,
+            Ready::ERROR,
+            Ready::READABLE | Ready::WRITABLE,
+        ] {
+            let mut silence = FrontendSilence::new(Instant::now());
+            silence.observe(events);
+            assert_eq!(silence.since(), None, "{events:?} must end the silence");
+            silence.observe(Ready::WRITABLE);
+            assert_eq!(silence.since(), None, "a silence never restarts");
+        }
+    }
+
+    #[test]
+    fn a_session_that_does_not_wait_for_its_client_is_never_silent() {
+        let mut silence = FrontendSilence::never();
+        silence.observe(Ready::WRITABLE);
+        assert_eq!(silence.since(), None);
+    }
 }
 
 /// The kind of session a soft stop drains under `drain_timeout_seconds`.

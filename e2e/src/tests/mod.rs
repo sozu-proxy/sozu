@@ -89,6 +89,7 @@ mod router_empty_label_tests;
 mod router_hostname_tests;
 mod router_path_rule_tests;
 mod shuffle_sharding_tests;
+mod silent_connection_tests;
 mod socket_log_context_tests;
 mod state_replay_regex_hostname_order_tests;
 mod state_replay_rule_order_tests;

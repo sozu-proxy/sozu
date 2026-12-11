@@ -594,6 +594,9 @@ pub mod server {
 /// Generic session-level counters.
 pub mod sessions {
     pub const EVICTED: &str = "sessions.evicted";
+    /// The part of [`EVICTED`] that were sessions whose client had not sent
+    /// its first byte yet (sozu-proxy/sozu#1960).
+    pub const EVICTED_SILENT: &str = "sessions.evicted_silent";
 }
 
 /// Slab-allocator gauges.
