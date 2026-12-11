@@ -5714,19 +5714,27 @@ impl ConfigBuilder {
             }
         }
 
-        // The eviction batch is `(max_connections / 100).max(1)` — a 1% ratio
-        // by design. Below 100 connections the floor of 1 means each cap
-        // event evicts a larger share than 1% of capacity (e.g. 4% at
-        // max_connections=25), which can surprise an operator who reads the
-        // knob as "1% per round". Warn at config load so the discrepancy is
-        // visible at boot, not under traffic.
-        if self.built.evict_on_queue_full && self.built.max_connections < 100 {
-            let pct = 100usize.div_ceil(self.built.max_connections);
+        // The eviction batch is 1% of what a worker can hold, by design:
+        // the lower of `max_connections` and the sessions the buffer pool
+        // backs, two buffers each (`Server::eviction_batch` and
+        // `BUFFERS_PER_SESSION`, `lib/src/server.rs`), floored at 1. Below
+        // 100 sessions the floor means each cap event evicts a larger share
+        // than 1% of capacity (e.g. 4% at a capacity of 25), which can
+        // surprise an operator who reads the knob as "1% per round". Warn at
+        // config load so the discrepancy is visible at boot, not under
+        // traffic.
+        let eviction_capacity = self
+            .built
+            .max_connections
+            .min(usize::try_from(self.built.max_buffers / 2).unwrap_or(usize::MAX));
+        if self.built.evict_on_queue_full && eviction_capacity < 100 {
+            let pct = 100usize.div_ceil(eviction_capacity.max(1));
             warn!(
-                "evict_on_queue_full enabled with max_connections = {}; the eviction batch \
+                "evict_on_queue_full enabled with a capacity of {} sessions (max_connections = \
+                 {}, max_buffers = {} backing two buffers per session); the eviction batch \
                  clamps to 1, equivalent to ~{}% of capacity per cap event (the knob is \
                  documented as 1%). Confirm this is intended.",
-                self.built.max_connections, pct
+                eviction_capacity, self.built.max_connections, self.built.max_buffers, pct
             );
         }
 

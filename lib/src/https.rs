@@ -56,9 +56,9 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, CachedTags, FrontendFromRequestError, L7ListenerHandler, L7Proxy, ListenerError,
-    ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession, SessionIsToBeClosed,
-    SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
+    AcceptError, CachedTags, FrontendFromRequestError, FrontendSilence, L7ListenerHandler, L7Proxy,
+    ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
+    SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
     crypto::{PROVIDER_FEATURE, cipher_suite_by_name, default_provider, kx_group_by_name},
     pool::Pool,
@@ -325,6 +325,10 @@ pub struct HttpsSession {
     pool: Weak<RefCell<Pool>>,
     proxy: Rc<RefCell<HttpsProxy>>,
     public_address: StdSocketAddr,
+    /// Whether the client has sent anything yet. A TLS client speaks first
+    /// (PROXY header or ClientHello), so the session is silent from accept
+    /// until its frontend first turns readable.
+    silence: FrontendSilence,
     state: HttpsStateMachine,
 }
 
@@ -421,6 +425,7 @@ impl HttpsSession {
             pool,
             proxy,
             public_address,
+            silence: FrontendSilence::new(Instant::now()),
             state,
         }
     }
@@ -1297,6 +1302,7 @@ impl ProxySession for HttpsSession {
         self.last_event = Instant::now();
         self.metrics.wait_start();
         if token == self.frontend_token {
+            self.silence.observe(events);
             // Whatever a `recv` proved about the frontend's receive queue,
             // bytes may have arrived since: `RecvMemory` (`lib/src/socket.rs`).
             match &mut self.state {
@@ -1391,6 +1397,10 @@ impl ProxySession for HttpsSession {
 
     fn frontend_token(&self) -> Token {
         self.frontend_token
+    }
+
+    fn silent_since(&self) -> Option<Instant> {
+        self.silence.since()
     }
 }
 

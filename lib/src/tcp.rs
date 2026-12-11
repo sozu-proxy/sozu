@@ -29,8 +29,9 @@ use crate::metrics::names;
 use crate::router::pattern_trie::{InsertResult, TrieNode};
 use crate::{
     AcceptError, BackendConnectAction, BackendConnectionError, BackendConnectionStatus, CachedTags,
-    ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
-    Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder,
+    FrontendSilence, ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError,
+    ProxySession, Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult,
+    StateMachineBuilder,
     backends::{Backend, BackendMap},
     load_balancing::affinity_key_from_ip,
     pool::{Checkout, Pool},
@@ -139,6 +140,13 @@ pub struct TcpSession {
     metrics: SessionMetrics,
     proxy: Rc<RefCell<TcpProxy>>,
     request_id: Ulid,
+    /// Whether the client has sent anything yet, tracked only while the
+    /// session waits for the client to speak first (an expected or relayed
+    /// PROXY header, a ClientHello to preread). A plain pipe, or one that
+    /// sends its own PROXY header, may serve a protocol where the backend
+    /// speaks first, so its client's silence proves nothing:
+    /// `FrontendSilence::never`.
+    silence: FrontendSilence,
     state: TcpStateMachine,
     /// `true` once `connect_to_backend` has accounted this session
     /// against the per-(cluster, source-IP) connection counter. Drives
@@ -207,6 +215,12 @@ impl TcpSession {
             .as_deref()
             .map_or_else(Default::default, crate::metrics::capture_cluster_metrics);
 
+        let silence = match proxy_protocol {
+            Some(ProxyProtocolConfig::RelayHeader | ProxyProtocolConfig::ExpectHeader) => {
+                FrontendSilence::new(Instant::now())
+            }
+            Some(ProxyProtocolConfig::SendHeader) | None => FrontendSilence::never(),
+        };
         let state = match proxy_protocol {
             Some(ProxyProtocolConfig::RelayHeader) => {
                 backend_buffer_session = Some(backend_buffer);
@@ -300,6 +314,7 @@ impl TcpSession {
             metrics,
             proxy,
             request_id,
+            silence,
             state,
             cluster_ip_tracked: false,
             routed_sni: None,
@@ -387,6 +402,8 @@ impl TcpSession {
             metrics,
             proxy,
             request_id,
+            // A ClientHello must come first: silent until it does.
+            silence: FrontendSilence::new(Instant::now()),
             state,
             cluster_ip_tracked: false,
             routed_sni: None,
@@ -2248,6 +2265,7 @@ impl ProxySession for TcpSession {
         self.metrics.wait_start();
 
         if self.frontend_token == token {
+            self.silence.observe(events);
             self.front_readiness().event = self.front_readiness().event | events;
         } else if self.backend_token == Some(token)
             && let Some(r) = self.back_readiness()
@@ -2360,6 +2378,10 @@ impl ProxySession for TcpSession {
 
     fn frontend_token(&self) -> Token {
         self.frontend_token
+    }
+
+    fn silent_since(&self) -> Option<Instant> {
+        self.silence.since()
     }
 }
 
@@ -3597,14 +3619,11 @@ impl ProxyConfiguration for TcpProxy {
         let (front_buffer, back_buffer) = match (pool.checkout(), pool.checkout()) {
             (Some(fb), Some(bb)) => (fb, bb),
             _ => {
+                // `Server::create_sessions` (`lib/src/server.rs`) checks the
+                // pool before it hands a socket over, so this is a fallback;
+                // it closes the accept gate on this error itself, the same way
+                // for every protocol.
                 error!("{} could not get buffers from pool", log_module_context!());
-                error!(
-                    "{} Buffer capacity has been reached, stopping to accept new connections for now",
-                    log_module_context!()
-                );
-                gauge!(names::accept_queue::BACKPRESSURE, 1);
-                self.sessions.borrow_mut().can_accept = false;
-
                 return Err(AcceptError::BufferCapacityReached);
             }
         };

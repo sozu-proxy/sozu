@@ -314,10 +314,33 @@ handed back for an upgrade) is not retried: its token leaves `accept_ready`.
 
 ### 3.3 Backpressure and `max_connections`
 
-If the slab is at capacity (`SessionManager::can_accept` is `false`) the proxy
-stops draining the accept queue and the kernel's listen backlog absorbs the
-surplus. The `accept_queue.backpressure` gauge flips to 1 in that state
-(`SessionManager::check_limits`); a 1 Hz ticker also bumps
+Before it creates a session for a queued connection,
+`Server::create_sessions` asks `Server::make_room_for_a_session`
+(`lib/src/server.rs`) whether the worker can take one more. Three caps answer
+(`Server::has_room_for_a_session`, a probe that neither logs nor touches the
+accept gate): `max_connections` and the slab (`SessionManager::check_limits`),
+and the buffer pool, which must have `BUFFERS_PER_SESSION` (two) buffers free.
+The pool is a cap of its own and,
+at the default ratio, the lower one: a plain HTTP or TCP session takes its two
+buffers when it is accepted, before its client has sent anything
+(`HttpSession::new` in `lib/src/http.rs` builds the first stream, whose
+`Stream::new` checks out two; `TcpProxy::create_session` in `lib/src/tcp.rs`
+checks out two itself), so 1000 buffers back 500 sessions against a
+`max_connections` of 10000. An HTTPS
+session takes its buffers when its handshake ends; refusing it at accept when
+the pool cannot back it spares a handshake whose session could not serve.
+
+When the worker gives up on a connection for want of room
+(`Server::refuse_a_session`), the accept gate closes
+(`SessionManager::can_accept` is `false`): the proxy stops draining the
+listeners into the accept queue and the kernel's listen backlog absorbs the
+surplus. A full pool closes it through `SessionManager::refuse_for_buffer_pool`,
+the same way for every protocol;
+before [#1960](https://github.com/sozu-proxy/sozu/issues/1960) only the TCP
+proxy did, and an HTTP worker whose pool ran dry kept accepting into the
+queue, dropping one queued connection per pass with nothing logged, counted
+or evicted. The `accept_queue.backpressure` gauge flips to 1 in that state; a
+1 Hz ticker also bumps
 `accept_queue.saturated_seconds` so dashboards can plot how long the worker
 spent backpressured (the `ACCEPT_SATURATION_TICK` block of `Server::run`). The
 gate reopens only below 90 % of `max_connections`, to avoid flapping, when a
@@ -330,14 +353,49 @@ That reopening has a blind spot, because nothing else reopens the gate: a gate
 closed while no counted session is alive has no session left to close. The slab
 test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
 entry but the listener slots, UDP flows included, which take a slot without
-consulting it, and the TCP
-proxy closes the gate when the buffer pool runs dry. Every turn,
+consulting it, and the buffer pool can run dry with no counted session left
+to hand buffers back. Every turn,
 `Server::handle_remaining_readiness` therefore asks
 `SessionManager::reopen_stranded_accept_gate` to reopen a closed gate when no
 session is counted and `check_limits` would admit a connection (room under
 `max_connections` and under the slab gate). It leaves the gate alone while a
 counted session is alive, whose `decr` is still to come, so the backpressure a
 dry buffer pool applies while sessions hold the buffers is unchanged.
+
+A refused connection is not necessarily dropped: `make_room_for_a_session`
+first evicts, in rounds of 1% of what the worker can hold (the lower of
+`max_connections` and the sessions the pool backs, at least one:
+`Server::eviction_batch`). Sessions whose client has not sent a byte go
+first, oldest first, whatever `evict_on_queue_full` says
+(`ProxySession::silent_since`, fed by `FrontendSilence::observe` in each
+session's `update_readiness`, `lib/src/lib.rs`): they have asked for nothing,
+so closing one loses no request, and leaving them alone is what let a source
+that holds silent connections, reopening each one as `request_timeout` closes
+it, lock a worker out
+([#1960](https://github.com/sozu-proxy/sozu/issues/1960)). Only
+with `evict_on_queue_full` do the least recently active sessions that have
+spoken fill the rest of a round, and only once no silent session is left, not
+even one accepted during the current turn. A plain TCP pipe never counts as silent,
+since its backend may be the one that speaks first; a TCP session waiting for
+a PROXY header or for a ClientHello to preread does.
+
+A silent session accepted during the current turn, after its `epoll_wait`
+returned (`Server::loop_start`), is never evicted: it has not had a poll to
+show its first bytes, and a burst of legitimate connections accepted in one
+pass would otherwise evict one another. When such sessions are left and no
+older silent one is, the connection goes back to the head of the queue
+(`Admission::Defer`) and is decided on the next turn, still bounded by
+`accept_queue_timeout`; an active session is not evicted in their stead, even
+with `evict_on_queue_full`. The worker does not wait for that turn: after a
+deferral its next `epoll_wait` does not block
+(`Server::reset_loop_time_and_get_timeout`), since nothing else may wake it
+with its listeners parked behind the closed gate. A connection that eviction cannot make room for is
+dropped and counted once in `listener.connection_capped`. Once silent
+sessions made room, `SessionManager::reopen_accept_gate_after_eviction`
+reopens a gate the cap had closed, so the listeners keep being drained while
+silent sessions remain to be evicted, instead of waiting for 10% of the
+sessions to close on their own. `sessions.evicted` counts every eviction,
+`sessions.evicted_silent` the silent ones among them.
 
 ### 3.4 Zombie detection
 

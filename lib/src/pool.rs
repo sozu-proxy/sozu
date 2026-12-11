@@ -44,6 +44,20 @@ impl Pool {
         pool
     }
 
+    /// Buffers that can still be checked out before [`Self::checkout`]
+    /// refuses: the pool's ceiling (`max_buffers`) less what is checked out
+    /// now. Capacity the pool has not grown to yet counts as available, since
+    /// `checkout` grows the pool on demand up to that ceiling.
+    pub fn available(&self) -> usize {
+        let used = self.inner.used();
+        let maximum = self.inner.maximum_capacity();
+        debug_assert!(
+            used <= maximum,
+            "{used} buffers checked out of a pool capped at {maximum}"
+        );
+        maximum - used
+    }
+
     pub fn checkout(&mut self) -> Option<Checkout> {
         // Pre-condition: the accounting invariant holds on entry.
         #[cfg(debug_assertions)]
