@@ -701,16 +701,45 @@ identity is moot — the event is about the cluster as a whole).
 - **Per-cluster configuration**: Each cluster can have its own probe mode, port,
   URI, interval, thresholds, and accepted statuses. Clusters without a `health_check`
   section are not checked.
-- **Fail-open routing when ALL backends are unhealthy**: when every backend in a
-  cluster has been marked DOWN by the threshold state machine, Sōzu falls back
-  to routing across the `Normal` backends whose retry policy allows a try
-  instead of returning 503 — see `BackendList::select_tiers` in
-  `lib/src/backends.rs`. The Amazon health-check
+- **Fail-open routing when ALL backends are unhealthy (the default)**: when
+  every backend in a cluster, primary and backup, has been marked DOWN by the
+  threshold state machine, Sōzu falls back to routing across the `Normal`
+  backends whose retry policy allows a try instead of returning 503 — see
+  `BackendList::select_tiers` in `lib/src/backends.rs`. The Amazon health-check
   paper's reasoning (returning 503 is rarely the right answer when health-check
   signal itself may be wrong) drives this. A `warn!("fail-open: ...")` is logged
-  when fail-open kicks in, and the `health_check.healthy_backends` gauge drops
-  to 0. Use conservative thresholds and the `health_check.down` counter to alert
-  on sustained outages.
+  once when fail-open kicks in, each such decision counts `backends.fail_open`,
+  and the `health_check.healthy_backends` gauge drops to 0. Use conservative
+  thresholds and the `health_check.down` counter to alert on sustained outages.
+- **Fail-closed with `fail_open = false`**
+  ([#1986](https://github.com/sozu-proxy/sozu/issues/1986)): when the health
+  check is authoritative — a sealed Vault, a database primary in recovery, a
+  backend drained for maintenance — forwarding produces slow or misleading
+  failures, and an immediate refusal lets clients fail over. A cluster with
+  `fail_open = false` selects nothing in that regime: an HTTP request is
+  answered `503`, a TCP connection is closed and a new UDP flow is not
+  admitted, without contacting any backend. Each refusal counts
+  `backends.fail_closed`, and a `warn!("fail-closed: ...")` is logged once per
+  episode. Traffic resumes from the first selection after a probe marks one
+  backend UP again. A healthy backup still serves, since that is not the
+  regime; with `shard_mode = "STRICT"` the fail-open inside the client's shard
+  is skipped too. Connections already open keep their backend (a keep-alive
+  backend connection of the same client connection, an admitted UDP flow):
+  health checks steer new selections only.
+
+  ```toml
+  [clusters.vault]
+  protocol  = "http"
+  fail_open = false               # default true
+
+  [clusters.vault.health_check]
+  uri = "/v1/sys/health"
+  ```
+
+  Also `sozu cluster add … --no-fail-open`. On a UDP cluster the legacy
+  `[clusters.<id>.udp.health] fail_open` is honoured while the cluster key is
+  unset (earlier releases ignored it); the cluster key is preferred and wins.
+  See "Fail-open and fail-closed" in [configure.md](./configure.md).
 - **Health checks and request failover are complementary**: without a health
   check, a backend is taken out of rotation only by the requests that fail to
   connect to it — refused, timed out on `connect_timeout`, or reporting a

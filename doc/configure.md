@@ -1399,6 +1399,11 @@ protocol = "http"
 # force cluster to redirect http traffic to https
 # https_redirect = true
 
+# when health checks mark every backend down, refuse (HTTP 503, TCP close,
+# no new UDP flow) instead of routing to them anyway. Defaults to true; see
+# "Fail-open and fail-closed" under "Backend health checks"
+# fail_open = false
+
 frontends = [
   { address = "0.0.0.0:8080", hostname = "lolcatho.st" },
   { address = "0.0.0.0:8443", hostname = "lolcatho.st", certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" }
@@ -2121,7 +2126,9 @@ The HTTP status controls eligibility for new flows. Once a backend reaches the
 failure threshold, new flows skip it until it reaches the recovery threshold.
 Existing flows keep their selected backend until the flow ends, including across
 changes to the HTTP probe configuration. If all backends in the cluster are
-marked unhealthy, selection for new flows fails open. See
+marked unhealthy, selection for new flows fails open, unless the cluster sets
+`fail_open = false`: new flows are then not admitted (see "Fail-open and
+fail-closed" under "Backend health checks"). See
 [Health Checks](./health_checks.md) for probe options and thresholds.
 
 The `[clusters.<id>.udp.health]` sub-block configures active backend health
@@ -2133,7 +2140,7 @@ checks, bound to the endpoint:
 | `tcp_port`               | data port   | Companion TCP probe port. Unset = the backend's data port.                                                                |
 | `rise`                   | `2`         | Consecutive successes before a backend is marked up (hysteresis).                                                         |
 | `fall`                   | `3`         | Consecutive failures before a backend is marked down (hysteresis). A flapping probe never re-hashes live flows; flows on a now-unhealthy backend stay pinned via the flow table until idle-timeout. |
-| `fail_open`              | `true`      | When **all** backends read unhealthy, still run the normal LB over the full configured backend set (ignoring health) rather than black-holing traffic. |
+| `fail_open`              | `true`      | Kept for compatibility; prefer the cluster-level `fail_open` key, which wins when both are set. Read only while the cluster key is unset: `true` keeps routing new flows over the `Normal` backends when **all** backends read unhealthy (fail-open), `false` admits no new flow and counts `backends.fail_closed`. Earlier releases parsed this key and ignored it, always failing open. |
 | `udp_probe_payload`      | —           | Literal payload sent for a `UDP_PROBE` (e.g. a DNS query).                                                                |
 | `probe_interval_seconds` | `5`         | Delay between probes, in seconds.                                                                                         |
 | `probe_timeout_seconds`  | `2`         | Per-probe response timeout, in seconds.                                                                                   |
@@ -2161,6 +2168,7 @@ address  = "0.0.0.0:53"
 [clusters.dns]
 protocol       = "tcp"            # cluster transport family; UDP knobs live under [clusters.dns.udp]
 load_balancing = "HRW"            # ROUND_ROBIN | HRW (source-hash, recommended for UDP) | MAGLEV
+fail_open      = true             # all-unhealthy ⇒ LB over the full configured set; false drops new flows
 frontends = [
   { address = "0.0.0.0:53" }
 ]
@@ -2180,7 +2188,6 @@ mode      = "TCP_PROBE"           # HEALTH_OFF | TCP_PROBE | UDP_PROBE
 tcp_port  = 53                    # companion probe port; default = the data port
 rise      = 2
 fall      = 3
-fail_open = true                  # all-unhealthy ⇒ LB over the full configured set
 ```
 
 #### Buffer size for HTTP/2
@@ -5086,6 +5093,64 @@ exact ordered headers with `--header-file` is how the values come back; the save
 state never contains them. A value never appears in the
 saved state, in a query response, in a log line or in `Debug` output.
 
+##### Fail-open and fail-closed
+
+When the health checks mark **every** backend of a cluster down, primary and
+backup tiers alike, Sōzu fails open by default: it routes to the backends whose
+status is `Normal` and whose retry policy allows a try, health ignored, and
+counts each such decision in `backends.fail_open`. That is right when the
+probe itself may be wrong — a shared dependency of the health endpoint is down
+while the backends still serve.
+
+When the health check is authoritative — a sealed Vault cluster, a database
+primary in recovery, a service drained for maintenance — forwarding only
+produces slow or misleading failures. Set `fail_open = false` on the cluster
+([#1986](https://github.com/sozu-proxy/sozu/issues/1986)):
+
+```toml
+[clusters.vault]
+protocol  = "http"
+fail_open = false                 # default true
+
+[clusters.vault.health_check]
+uri = "/v1/sys/health"
+```
+
+| `fail_open` | Every backend marked down |
+|---|---|
+| unset, `true` | Route to the backends anyway (historical behaviour), counted in `backends.fail_open`. |
+| `false` | Select nothing: an HTTP request is answered `503`, a TCP connection is closed, a new UDP flow is not admitted. No backend is contacted. Each refusal is counted in `backends.fail_closed`. |
+
+- **Recovery is immediate**: the first selection after a probe marks one
+  backend up again routes to it. Requests are not retried while refused.
+- **Backups still count**: a healthy backup is not the fail-open regime, so
+  `false` keeps routing to it while the primaries are down.
+- **Shuffle sharding**: with `shard_mode = "STRICT"` a cluster that fails open
+  does so inside the client's shard only; `false` skips that too, and the
+  refusal also counts `backend.shard.exhausted`. With `"FALLBACK"` there is no
+  fail-open anywhere: the spill-over still takes a healthy backend outside the
+  shard, and refuses when there is none.
+- **Only the health check decides**: a backend held only by its retry policy
+  (connection failures, see "Backend connection failover") is refused whatever
+  the setting, since fail-open respects the back-off; `backends.fail_closed`
+  counts only the refusals that `fail_open = true` would have routed.
+- **Connections already open** keep their backend: a keep-alive HTTP/1.1
+  connection or an HTTP/2 connection to a backend can carry further requests of
+  the same client connection, and an admitted UDP flow stays pinned until its
+  idle timeout. Health checks steer new selections only.
+- The refusal is logged once per episode (`warn!` "fail-closed: all backends
+  unhealthy, refusing …", `info!` on recovery); the counter is the per-request
+  signal. The cluster's `NoAvailableBackends` event and
+  `cluster.no_available_backends` counter fire as for any outage.
+
+Unset, a cluster fails open, except a UDP cluster whose legacy
+`[clusters.<id>.udp.health] fail_open` is set: that value applies while the
+cluster key is unset (see "UDP clusters"). The setting is hot: an `AddCluster`
+(a reload, `sozu cluster add`) applies it from the next selection, and one that
+omits it restores the default. From the CLI:
+`sozu cluster add … --no-fail-open` (or `--fail-open`). `sozu cluster list`
+shows the effective value in its `fail_open` column.
+
 ## Metrics
 
 Sōzu reports its own state to another network component through a `UDP` socket.
@@ -5538,6 +5603,8 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `backend.down`                      | counter | proxy            | Backend marked as unhealthy (retry policy triggered)                                                                                                                                                                                                                                                                                   |
 | `backend.connections.error`         | counter | proxy            | Backend connections that failed to establish: refused, timed out on `connect_timeout`, or reporting a socket error once dialled. Each one feeds the backend's retry policy. See "Backend connection failover".                                                                                                                         |
 | `backend.connect.retries_exhausted` | counter | cluster, backend | Per-request backend connection attempt budget (`max_connection_attempts`, 5 by default, overridable per cluster) was exhausted. Emitted once per event at the TCP, HTTP/1, and HTTP/2-mux gates. Alert on this counter's rate instead of grepping `WARN` / `ERROR` logs — the underlying log line is `warn!` since the condition is peer-driven backpressure, not a Sōzu invariant break. |
+| `backends.fail_open`                | counter | proxy            | A selection found no backend able to take a connection (every backend marked down by its health check) and routed to a `Normal` backend whose retry policy allows a try anyway. The `warn!` fires once per episode; this counter is the per-request signal. See "Fail-open and fail-closed". |
+| `backends.fail_closed`              | counter | proxy            | A selection refused because the cluster sets `fail_open = false`: every backend was marked down by its health check, and fail-open would have routed to one of them. HTTP answers 503, TCP closes, UDP admits no flow. Not counted when the retry policy holds every backend too, since fail-open would refuse as well. See "Fail-open and fail-closed". |
 | `backend.shard.spillover`           | counter | cluster          | Shuffle sharding `FALLBACK`: a selection found no backend of the client's shard able to take a connection and chose one outside the shard (a fail-open pick that lands back inside the shard is not counted). See "Shuffle sharding". |
 | `backend.shard.exhausted`           | counter | cluster          | Shuffle sharding `STRICT`: a selection found no backend of the client's shard able to take a connection and chose none (HTTP 503, TCP close, UDP flow not admitted). See "Shuffle sharding". |
 | `backend.retry.stale_upstream`      | counter | cluster, backend | A request written onto a POOLED H1 keep-alive backend connection that then closed without answering was re-issued on a fresh backend instead of being answered `502 Bad Gateway`. Labelled with the **stale** backend — the one that did not answer. One client request can increment this more than once. See "Stale-upstream retry" below, which covers how to read a rate that tracks the request rate. |
