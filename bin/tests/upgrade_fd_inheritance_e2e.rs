@@ -47,6 +47,7 @@ use sozu_command_lib::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{ErrorKind, Read},
     net::{TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -188,6 +189,44 @@ fn descriptors(step: &str, processes: &[(String, u32)]) -> Vec<(String, String, 
         }
     }
     found
+}
+
+/// Wait until the worker that accepted `probe` has closed its end of it.
+///
+/// A TCP listener without a cluster accepts a connection and drops it at once
+/// (`TcpProxy::create_session`, `lib/src/tcp.rs`), but in the worker's own
+/// time. A probe dropped as soon as it connects therefore leaves the accepted
+/// socket in flight in a worker, and a scan that runs meanwhile can list its
+/// descriptor in `/proc/<pid>/fd` and see it gone at `read_link` (ENOENT): a
+/// closed descriptor, not a leak, yet `descriptors` rightly refuses to skip
+/// what it cannot observe. The worker's FIN, or its RST, reaches the probe
+/// only after that close, so reading the probe to its end orders every close
+/// before the scan.
+fn wait_for_worker_close(mut probe: TcpStream, address: std::net::SocketAddr) {
+    probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set a read timeout on the probe");
+    let mut byte = [0u8; 1];
+    loop {
+        match probe.read(&mut byte) {
+            // The worker sends nothing on a listener without a cluster; EOF
+            // is its close.
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => panic!(
+                "listener {address} after upgrade: the worker never closed the probe: {error}"
+            ),
+        }
+    }
 }
 
 /// The violations after `step`: a socket inode held twice, anywhere, and any
@@ -565,8 +604,9 @@ activate_listeners = true
         "the replacement must inherit every listening socket, preserving its kernel queues"
     );
     for address in addresses {
-        TcpStream::connect_timeout(&address, Duration::from_secs(1))
+        let probe = TcpStream::connect_timeout(&address, Duration::from_secs(1))
             .unwrap_or_else(|error| panic!("listener {address} after upgrade: {error}"));
+        wait_for_worker_close(probe, address);
     }
     let leaks = violations(
         "after batched worker upgrade",
