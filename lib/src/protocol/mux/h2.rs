@@ -33,9 +33,9 @@ use crate::metrics::names;
 use crate::{
     L7ListenerHandler, ListenerHandler, Protocol, Readiness, SessionMetrics,
     protocol::mux::{
-        BackendChange, BackendStatus, Context, DebugEvent, DebugHistory, Endpoint,
-        GenericHttpStream, GlobalStreamId, MuxResult, Position, Stream, StreamId, StreamState,
-        converter, forcefully_terminate_answer,
+        BackendChange, BackendDelta, BackendStatus, Context, DebugEvent, DebugHistory, Endpoint,
+        GenericHttpStream, GlobalStreamId, MuxResult, Observation, Position, Stream, StreamId,
+        StreamState, converter, forcefully_terminate_answer,
         h2_close::{self, CloseAction, FinalizeAction, TlsFlushPhase},
         h2_control_tx,
         h2_drain::{self, GracefulDrainDecision},
@@ -5365,7 +5365,18 @@ impl ConnectionH2 {
     /// threshold), so nothing would run it before another frame or the idle
     /// reaper. When the response is already terminated and flushed, the flag
     /// arms WRITABLE as the pass's own recycle condition would find it.
-    fn mark_end_of_stream(&mut self, stream: &mut crate::protocol::mux::Stream) {
+    ///
+    /// On the backend side the END_STREAM also closes the backend's response,
+    /// which passive layer-4 detection records as an observed success
+    /// (`BackendId::observe_into`, `lib/src/protocol/mux/mod.rs`): pushed into
+    /// `backend_deltas` only when the connection was dialled under
+    /// `observe = layer4`.
+    fn mark_end_of_stream(
+        &mut self,
+        stream: &mut crate::protocol::mux::Stream,
+        backend_deltas: &mut Vec<BackendDelta>,
+        now: Instant,
+    ) {
         if self.position.is_server() {
             stream.front_received_end_of_stream = true;
             let response = &stream.back;
@@ -5373,7 +5384,13 @@ impl ConnectionH2 {
                 self.readiness.arm_writable();
             }
         } else {
+            // Recorded on the first END_STREAM only: a backend repeating it
+            // completes no further response.
+            let first = !stream.back_received_end_of_stream;
             stream.back_received_end_of_stream = true;
+            if first && let Position::Client(_, backend, _) = &self.position {
+                backend.observe_into(backend_deltas, Observation::ResponseComplete, now);
+            }
         }
     }
 
@@ -6945,7 +6962,7 @@ impl ConnectionH2 {
             kawa.storage.clear();
             if data.end_stream {
                 kawa.parsing_phase = kawa::ParsingPhase::Terminated;
-                self.mark_end_of_stream(stream);
+                self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
             }
         } else {
             // A response to HEAD has no content (RFC 9110 §9.3.2): its
@@ -7037,7 +7054,7 @@ impl ConnectionH2 {
                     end_stream: true,
                 }));
                 kawa.parsing_phase = kawa::ParsingPhase::Terminated;
-                self.mark_end_of_stream(stream);
+                self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
             }
             if let StreamState::Linked(token) = stream_state {
                 // Mirror of `ConnectionH1::readable`'s close-delimited EOF branch
@@ -7358,7 +7375,7 @@ impl ConnectionH2 {
                     return result;
                 }
             }
-            self.mark_end_of_stream(stream);
+            self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
         }
         if let StreamState::Linked(token) = stream.state {
             // Mirror of handle_data_frame's rearm. LIFECYCLE invariant 15.
@@ -7380,6 +7397,20 @@ impl ConnectionH2 {
             // phase and re-enters this edge, overwriting. That is the response
             // `SessionMetrics::backend_stop` also anchors on.
             stream.metrics.backend_headers_received();
+            // Passive layer-7 detection, on the same edge as the H1 twin in
+            // `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`): the
+            // backend's final status. An interim 1xx re-enters this edge with
+            // the final response, so it is skipped here.
+            if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
+                (&self.position, &stream.back.detached.status_line)
+                && !(100..200).contains(code)
+            {
+                backend.observe_into(
+                    &mut context.backend_deltas,
+                    Observation::ResponseStatus(*code),
+                    context.now,
+                );
+            }
         }
         // was_initial prevents trailers from triggering connection
         if was_initial && self.position.is_server() {
@@ -16080,6 +16111,7 @@ pub(super) mod tests {
                 backend_id: Rc::from("rtt-backend"),
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
+                observe: sozu_command::proto::command::ObserveMode::Connect,
             },
             BackendStatus::Connected,
         );
@@ -25760,6 +25792,12 @@ pub(super) mod tests {
                 BackendChange::DialFailed(_) => {
                     unreachable!("no invariant-14 scenario dials a backend")
                 }
+                // The scenarios run under the default `observe = connect`,
+                // which records no observation, and an observation moves no
+                // counter of invariant 14 anyway.
+                BackendChange::Observed(..) => {
+                    unreachable!("no invariant-14 scenario observes its backend")
+                }
             }
         }
         (net, closed)
@@ -27317,6 +27355,7 @@ pub(super) mod tests {
                 backend_id: Rc::from("settings-backend"),
                 address: "127.0.0.1:1".parse().expect("a literal socket address"),
                 metric_incarnation: Default::default(),
+                observe: sozu_command::proto::command::ObserveMode::Connect,
             },
             BackendStatus::Connected,
         );

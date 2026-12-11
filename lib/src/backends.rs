@@ -14,7 +14,7 @@ use rand::{
 use sozu_command::{
     proto::command::{
         Event, EventKind, HealthCheckConfig, LoadBalancingAlgorithms, LoadBalancingParams,
-        LoadMetric, ShardMode,
+        LoadMetric, ObserveMode, OnError, ShardMode,
     },
     secret::ProtectedHeaderSet,
     state::ClusterId,
@@ -160,6 +160,256 @@ impl HealthState {
     }
 }
 
+/// A cluster's passive failure detection (sozu-proxy/sozu#1985), copied onto
+/// each of its backends: [`BackendList::add_backend`] gives a new backend the
+/// list's, and [`BackendMap::set_passive_detection_for_cluster`] rewrites
+/// every existing one when the cluster changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassiveDetection {
+    /// Counted failures that take a backend down: the retry policy's
+    /// `max_tries`. At least 1.
+    pub error_limit: u32,
+    /// What a backend that reaches `error_limit` becomes.
+    pub on_error: OnError,
+    /// Which failures count.
+    pub observe: ObserveMode,
+}
+
+impl Default for PassiveDetection {
+    /// The behaviour of every release before the settings existed: six failed
+    /// connections, trial traffic at the end of each backoff window.
+    fn default() -> Self {
+        PassiveDetection {
+            error_limit: sozu_command::config::DEFAULT_ERROR_LIMIT,
+            on_error: OnError::Backoff,
+            observe: ObserveMode::Connect,
+        }
+    }
+}
+
+impl PassiveDetection {
+    /// The detection a `Cluster` order asks for, defaults filled in. The
+    /// values were validated upstream (`validate_passive_detection` in
+    /// `command/src/config.rs`); one that slipped past anyway is clamped into
+    /// range or read as its default rather than trusted.
+    pub fn from_cluster(
+        error_limit: Option<u32>,
+        on_error: Option<i32>,
+        observe: Option<i32>,
+    ) -> Self {
+        let default = Self::default();
+        let detection = PassiveDetection {
+            error_limit: error_limit.map_or(default.error_limit, |limit| {
+                limit.clamp(1, sozu_command::config::MAX_ERROR_LIMIT)
+            }),
+            on_error: on_error
+                .and_then(|value| OnError::try_from(value).ok())
+                .unwrap_or(default.on_error),
+            observe: observe
+                .and_then(|value| ObserveMode::try_from(value).ok())
+                .unwrap_or(default.observe),
+        };
+        debug_assert!(
+            (1..=sozu_command::config::MAX_ERROR_LIMIT).contains(&detection.error_limit),
+            "an error limit is always in range once built"
+        );
+        detection
+    }
+
+    /// Whether a failure of `kind` counts under this detection. A failed
+    /// connection always does; a layer-4 failure from `observe = layer4` up,
+    /// a 5xx response only under `observe = layer7`.
+    pub fn counts(&self, kind: PassiveError) -> bool {
+        match kind {
+            PassiveError::Connect => true,
+            PassiveError::Layer4 => self.observe != ObserveMode::Connect,
+            PassiveError::Layer7 => self.observe == ObserveMode::Layer7,
+        }
+    }
+}
+
+/// A failure a backend counted toward its cluster's `error_limit`, named
+/// after the `backend.passive.errors.<kind>` counter it increments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassiveError {
+    /// A connection that failed: refused, timed out on `connect_timeout`, or
+    /// reporting a socket error.
+    Connect,
+    /// An established connection that was reset, errored out, or closed
+    /// while it still owed a response.
+    Layer4,
+    /// A 5xx response the backend sent.
+    Layer7,
+}
+
+impl PassiveError {
+    /// The counter a failure of this kind increments.
+    pub fn metric(self) -> &'static str {
+        match self {
+            PassiveError::Connect => names::backend::PASSIVE_ERRORS_CONNECT,
+            PassiveError::Layer4 => names::backend::PASSIVE_ERRORS_LAYER4,
+            PassiveError::Layer7 => names::backend::PASSIVE_ERRORS_LAYER7,
+        }
+    }
+}
+
+/// What one passive observation, or one configuration change, did to a
+/// backend's availability. Published by [`publish_passive_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassiveTransition {
+    /// Availability did not change.
+    Unchanged,
+    /// The backend reached its `error_limit` under `on_error = backoff`: it is
+    /// reported down and gets trial traffic each time its window ends.
+    Down,
+    /// The backend reached its `error_limit` under `on_error = mark_down`, or
+    /// was already down when its cluster switched to it: it left selection
+    /// until the active health check passes. `newly_down` is false in the
+    /// second case, which was reported down already.
+    MarkedDown { newly_down: bool },
+    /// The backend is no longer down: a success at its observed level, a
+    /// raised `error_limit`, or the health check that cleared its mark.
+    Up,
+}
+
+impl PassiveTransition {
+    /// How a log line states this transition, `(is_failure, what)`:
+    /// `backend server <id> at <address> <what>`, at `error!` when it is a
+    /// failure and `info!` otherwise. `None` for [`Self::Unchanged`]. Each
+    /// module logs it with its own context macro.
+    pub(crate) fn describe(self) -> Option<(bool, &'static str)> {
+        match self {
+            PassiveTransition::Unchanged => None,
+            PassiveTransition::Down => Some((true, "is down")),
+            PassiveTransition::MarkedDown { .. } => {
+                Some((true, "is marked down until its health check passes"))
+            }
+            PassiveTransition::Up => Some((false, "is up")),
+        }
+    }
+}
+
+/// What recording one failure did: the kind it was counted as toward the
+/// `error_limit`, if it was, and the availability change it caused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassiveOutcome {
+    /// `None` when the failure did not advance the count: a failed connection
+    /// inside an open backoff window, or a kind the cluster does not observe.
+    pub counted: Option<PassiveError>,
+    pub transition: PassiveTransition,
+}
+
+impl From<PassiveTransition> for PassiveOutcome {
+    fn from(transition: PassiveTransition) -> Self {
+        PassiveOutcome {
+            counted: None,
+            transition,
+        }
+    }
+}
+
+/// Publish a [`PassiveOutcome`] of `backend_id` in `cluster_id`: the
+/// `backend.passive.errors.<kind>` counter of a counted failure, then for its
+/// transition the `backend.down` / `backend.up` counters, the
+/// `backend.available` gauge, `backend.passive.marked_down`, and the
+/// `BackendDown` / `BackendUp` events. The caller logs the transition, with
+/// its own module's context.
+///
+/// `incarnation` is the cluster metrics identity a session captured; callers
+/// outside a session (the health checker, a configuration change, the mux's
+/// accounting drain) pass `None` and label by name only, as
+/// `HealthChecker::record_check_result` (`lib/src/health_check.rs`) does.
+pub(crate) fn publish_passive_outcome(
+    outcome: PassiveOutcome,
+    cluster_id: Option<&str>,
+    backend_id: &str,
+    address: SocketAddr,
+    incarnation: Option<crate::metrics::ClusterMetricsCapture>,
+) {
+    macro_rules! labelled {
+        (incr, $key:expr) => {
+            match incarnation {
+                Some(incarnation) => incr!($key, cluster_id, Some(backend_id), incarnation),
+                None => incr!($key, cluster_id, Some(backend_id)),
+            }
+        };
+        (gauge, $key:expr, $value:expr) => {
+            match incarnation {
+                Some(incarnation) => {
+                    gauge!($key, $value, cluster_id, Some(backend_id), incarnation)
+                }
+                None => gauge!($key, $value, cluster_id, Some(backend_id)),
+            }
+        };
+    }
+    if let Some(kind) = outcome.counted {
+        labelled!(incr, kind.metric());
+    }
+    let (newly_down, marked, up) = match outcome.transition {
+        PassiveTransition::Unchanged => return,
+        PassiveTransition::Down => (true, false, false),
+        PassiveTransition::MarkedDown { newly_down } => (newly_down, true, false),
+        PassiveTransition::Up => (false, false, true),
+    };
+    // A transition is exactly one of down, marked or up: never both
+    // directions at once.
+    debug_assert!(
+        !(up && (newly_down || marked)),
+        "a passive transition cannot both bring a backend up and take it down"
+    );
+    debug_assert!(
+        up || newly_down || marked,
+        "a published transition changes something"
+    );
+    if marked {
+        labelled!(incr, names::backend::PASSIVE_MARKED_DOWN);
+    }
+    if newly_down {
+        labelled!(incr, names::backend::DOWN);
+        labelled!(gauge, names::backend::AVAILABLE, 0);
+        push_event(Event {
+            kind: EventKind::BackendDown as i32,
+            backend_id: Some(backend_id.to_owned()),
+            address: Some(address.into()),
+            cluster_id: cluster_id.map(ToOwned::to_owned),
+            metric_detail: None,
+        });
+    }
+    if up {
+        labelled!(incr, names::backend::UP);
+        labelled!(gauge, names::backend::AVAILABLE, 1);
+        push_event(Event {
+            kind: EventKind::BackendUp as i32,
+            backend_id: Some(backend_id.to_owned()),
+            address: Some(address.into()),
+            cluster_id: cluster_id.map(ToOwned::to_owned),
+            metric_detail: None,
+        });
+    }
+}
+
+/// Log a [`PassiveTransition`] seen outside a session: a configuration
+/// change, or a connection [`BackendMap::backend_from_cluster_id`] failed to
+/// open. A session logs its own, with its context.
+pub(crate) fn log_passive_transition(
+    transition: PassiveTransition,
+    cluster_id: &str,
+    backend_id: &str,
+    address: SocketAddr,
+) {
+    match transition.describe() {
+        None => {}
+        Some((true, what)) => error!(
+            "cluster {}: backend server {} at {} {}",
+            cluster_id, backend_id, address, what
+        ),
+        Some((false, what)) => info!(
+            "cluster {}: backend server {} at {} {}",
+            cluster_id, backend_id, address, what
+        ),
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct Backend {
     pub sticky_id: Option<String>,
@@ -184,6 +434,16 @@ pub struct Backend {
     /// unlimited. Read through [`Self::connection_limit`], which resolves it
     /// against the cluster default.
     pub max_connections: Option<u32>,
+    /// The cluster's passive failure detection. Changed only through
+    /// [`Self::set_passive_detection`], which keeps `retry_policy`'s
+    /// `max_tries` equal to its `error_limit`.
+    pub(crate) passive: PassiveDetection,
+    /// The backend reached its `error_limit` under `on_error = mark_down`:
+    /// [`Self::can_open`] refuses it until the active health check clears the
+    /// mark ([`Self::clear_mark_on_health_check`]). Holds exactly when
+    /// `passive.on_error` is `MarkDown` and `retry_policy` is down
+    /// ([`Self::check_passive_invariants`]).
+    pub(crate) marked_down: bool,
 }
 
 /// Open a nonblocking stream connection to a backend: TCP to `address`, or a
@@ -269,6 +529,8 @@ impl Backend {
             health: HealthState::default(),
             unix_path: None,
             max_connections: None,
+            passive: PassiveDetection::default(),
+            marked_down: false,
         }
     }
 
@@ -343,8 +605,12 @@ impl Backend {
     }
 
     /// Whether this backend can take a new connection at `now`.
+    ///
+    /// A backend marked down by passive detection cannot, whatever its retry
+    /// policy says: only the fail-open regime of
+    /// `BackendList::select_tiers`, which ignores health, still reaches it.
     pub fn can_open(&self, now: Instant) -> bool {
-        if !self.health.is_healthy() {
+        if !self.health.is_healthy() || self.marked_down {
             return false;
         }
         if let Some(action) = self.retry_policy.can_try(now) {
@@ -365,9 +631,290 @@ impl Backend {
     /// transitions. Pairs with `BackendList::evaluate_availability`,
     /// which applies the same predicate cluster-wide.
     pub fn is_available(&self) -> bool {
+        // `marked_down` implies `retry_policy.is_down()`; it is read anyway so
+        // the predicate states every reason a backend is out.
         self.health.is_healthy()
             && self.status == BackendStatus::Normal
             && !self.retry_policy.is_down()
+            && !self.marked_down
+    }
+
+    /// The cluster's passive failure detection, as this backend applies it.
+    pub fn passive_detection(&self) -> PassiveDetection {
+        self.passive
+    }
+
+    /// Whether passive detection took this backend out of selection
+    /// (`on_error = mark_down`).
+    pub fn is_marked_down(&self) -> bool {
+        self.marked_down
+    }
+
+    /// Apply the cluster's passive failure detection to this backend, keeping
+    /// the failures it already counted (at most the new `error_limit`).
+    ///
+    /// The change can move the backend: a lowered limit can take it down, a
+    /// raised one bring it back, a switch to `mark_down` mark a backend that
+    /// is already down, and a switch away from it release the mark (the
+    /// backend stays down, now under trial traffic). A backend still marked
+    /// stays down whatever the new limit: only the health check clears a mark.
+    pub fn set_passive_detection(&mut self, passive: PassiveDetection) -> PassiveTransition {
+        if self.passive == passive {
+            return PassiveTransition::Unchanged;
+        }
+        let was_down = self.retry_policy.is_down();
+        self.passive = passive;
+        self.retry_policy
+            .set_max_tries(passive.error_limit as usize);
+        if passive.on_error != OnError::MarkDown {
+            self.marked_down = false;
+        }
+        if self.marked_down {
+            self.retry_policy.hold_at_limit();
+        }
+        let is_down = self.retry_policy.is_down();
+        let transition = if is_down && passive.on_error == OnError::MarkDown && !self.marked_down {
+            self.mark_down();
+            PassiveTransition::MarkedDown {
+                newly_down: !was_down,
+            }
+        } else if is_down && !was_down {
+            PassiveTransition::Down
+        } else if !is_down && was_down {
+            PassiveTransition::Up
+        } else {
+            PassiveTransition::Unchanged
+        };
+        debug_assert_eq!(
+            self.retry_policy.max_tries(),
+            passive.error_limit as usize,
+            "the retry policy must count up to the new error limit"
+        );
+        self.check_passive_invariants();
+        transition
+    }
+
+    /// A connection to this backend failed at `now`: `failures += 1` and the
+    /// retry policy's backoff, whose jitter is drawn from `rng`. Every
+    /// `observe` mode counts it.
+    ///
+    /// A failure inside an open backoff window is not counted, as the retry
+    /// policy ignores it: `counted` is `None` then.
+    pub fn record_connect_failure<R: Rng + ?Sized>(
+        &mut self,
+        now: Instant,
+        rng: &mut R,
+    ) -> PassiveOutcome {
+        let was_down = self.retry_policy.is_down();
+        let failures_before = self.failures;
+        // `fail` acts exactly when no window is open at `now`.
+        let counted = matches!(
+            self.retry_policy.can_try(now),
+            Some(retry::RetryAction::OKAY)
+        );
+        self.failures += 1;
+        self.retry_policy.fail(now, rng);
+        debug_assert_eq!(
+            self.failures,
+            failures_before + 1,
+            "a failed connection advances the failure counter by exactly one"
+        );
+        debug_assert!(
+            !counted
+                || !matches!(
+                    self.retry_policy.can_try(now),
+                    Some(retry::RetryAction::OKAY)
+                ),
+            "a counted connection failure opens a backoff window"
+        );
+        PassiveOutcome {
+            counted: counted.then_some(PassiveError::Connect),
+            transition: self.settle_errors(was_down),
+        }
+    }
+
+    /// A failure of `kind` (not [`PassiveError::Connect`]) observed at `now`
+    /// on an established connection to this backend. Counted when the
+    /// cluster's `observe` covers it, without a backoff window until the count
+    /// reaches the limit; `None` when it does not count.
+    pub fn record_observed_error<R: Rng + ?Sized>(
+        &mut self,
+        kind: PassiveError,
+        now: Instant,
+        rng: &mut R,
+    ) -> PassiveOutcome {
+        debug_assert_ne!(
+            kind,
+            PassiveError::Connect,
+            "a failed connection goes through record_connect_failure"
+        );
+        if !self.passive.counts(kind) {
+            return PassiveTransition::Unchanged.into();
+        }
+        let was_down = self.retry_policy.is_down();
+        let count_before = self.retry_policy.current_tries();
+        self.retry_policy.record_error(now, rng);
+        debug_assert!(
+            self.retry_policy.current_tries() > count_before || was_down,
+            "an observed error below the limit must be counted"
+        );
+        PassiveOutcome {
+            counted: Some(kind),
+            transition: self.settle_errors(was_down),
+        }
+    }
+
+    /// A connection to this backend was established at `now`. `failures`
+    /// starts again; under `observe = connect` the retry policy does too,
+    /// which brings a down backend back. Under `layer4` and `layer7` a
+    /// connection proves nothing about the requests it carries, so the count
+    /// waits for [`Self::record_observed_success`].
+    pub fn record_connect_success(&mut self, now: Instant) -> PassiveTransition {
+        self.failures = 0;
+        if self.passive.observe != ObserveMode::Connect {
+            return PassiveTransition::Unchanged;
+        }
+        self.reset_failures(now)
+    }
+
+    /// A success at `level` observed at `now`: a complete response for
+    /// [`ObserveMode::Layer4`], a response below 500 for
+    /// [`ObserveMode::Layer7`]. Starts the count again when it is the level
+    /// the cluster observes.
+    pub fn record_observed_success(
+        &mut self,
+        level: ObserveMode,
+        now: Instant,
+    ) -> PassiveTransition {
+        debug_assert_ne!(
+            level,
+            ObserveMode::Connect,
+            "a connection success goes through record_connect_success"
+        );
+        if self.passive.observe != level {
+            return PassiveTransition::Unchanged;
+        }
+        self.reset_failures(now)
+    }
+
+    /// The active health check of this backend's cluster passed at `now`:
+    /// clear a passive mark once the probes have passed `healthy_threshold`
+    /// times in a row since it was set, and start the failure count again.
+    /// Returns whether a mark was cleared.
+    pub fn clear_mark_on_health_check(&mut self, healthy_threshold: u32, now: Instant) -> bool {
+        if !self.marked_down
+            || !self.health.is_healthy()
+            || self.health.consecutive_successes < healthy_threshold
+        {
+            return false;
+        }
+        self.unmark(now);
+        debug_assert!(
+            self.is_available() || self.status != BackendStatus::Normal,
+            "a backend whose mark the health check cleared is available again"
+        );
+        true
+    }
+
+    /// Release a passive mark nothing would ever clear any more — the
+    /// cluster's health check went away — and start the failure count
+    /// again. Returns whether there was a mark.
+    pub(crate) fn release_mark(&mut self, now: Instant) -> bool {
+        if !self.marked_down {
+            return false;
+        }
+        self.unmark(now);
+        true
+    }
+
+    fn unmark(&mut self, now: Instant) {
+        debug_assert!(self.marked_down, "only a marked backend is unmarked");
+        self.marked_down = false;
+        self.failures = 0;
+        self.retry_policy.succeed(now);
+        debug_assert!(
+            !self.retry_policy.is_down() && !self.marked_down,
+            "an unmarked backend is neither marked nor down"
+        );
+        self.check_passive_invariants();
+    }
+
+    /// Start the failure count again, unless the backend is marked: a mark
+    /// waits for the health check, so a success that fail-open let through
+    /// does not lift it.
+    fn reset_failures(&mut self, now: Instant) -> PassiveTransition {
+        if self.marked_down {
+            return PassiveTransition::Unchanged;
+        }
+        let was_down = self.retry_policy.is_down();
+        self.retry_policy.succeed(now);
+        debug_assert_eq!(
+            self.retry_policy.current_tries(),
+            0,
+            "a success starts the count again"
+        );
+        self.check_passive_invariants();
+        if was_down {
+            PassiveTransition::Up
+        } else {
+            PassiveTransition::Unchanged
+        }
+    }
+
+    /// The transition a counted failure caused: down (or marked down) when
+    /// it is the one that reached the limit, nothing otherwise.
+    fn settle_errors(&mut self, was_down: bool) -> PassiveTransition {
+        let transition = if was_down || !self.retry_policy.is_down() {
+            PassiveTransition::Unchanged
+        } else if self.passive.on_error == OnError::MarkDown {
+            self.mark_down();
+            PassiveTransition::MarkedDown { newly_down: true }
+        } else {
+            PassiveTransition::Down
+        };
+        // Pair: a backend that was already down reports nothing new, and one
+        // that reports a transition is down now.
+        debug_assert!(
+            !was_down || transition == PassiveTransition::Unchanged,
+            "a failure on a backend already down is not a new transition"
+        );
+        debug_assert!(
+            transition == PassiveTransition::Unchanged || self.retry_policy.is_down(),
+            "a down transition leaves the retry policy down"
+        );
+        self.check_passive_invariants();
+        transition
+    }
+
+    /// Take the backend out of selection. The active check vouches for it
+    /// again only with a full streak of passing probes after the mark, as
+    /// HAProxy's `on-error mark-down` forces its check to fail: probes that
+    /// passed while the backend was failing requests prove nothing.
+    fn mark_down(&mut self) {
+        debug_assert_eq!(
+            self.passive.on_error,
+            OnError::MarkDown,
+            "only a mark_down cluster marks its backends"
+        );
+        debug_assert!(self.retry_policy.is_down(), "only a down backend is marked");
+        self.marked_down = true;
+        self.health.consecutive_successes = 0;
+    }
+
+    /// The passive state agrees with itself: the retry policy counts up to
+    /// the cluster's `error_limit`, and a backend is marked exactly when its
+    /// cluster marks down and it is down.
+    fn check_passive_invariants(&self) {
+        debug_assert_eq!(
+            self.retry_policy.max_tries(),
+            self.passive.error_limit as usize,
+            "the retry policy counts up to the cluster's error limit"
+        );
+        debug_assert_eq!(
+            self.marked_down,
+            self.passive.on_error == OnError::MarkDown && self.retry_policy.is_down(),
+            "a backend is marked exactly when its cluster marks down and it is down"
+        );
     }
 
     pub fn inc_connections(&mut self) -> Option<usize> {
@@ -468,11 +1015,17 @@ impl Backend {
     ///
     /// Leaves the backend where a failed [`Self::try_connect`] leaves it: the
     /// reservation it releases is the count that call never took.
-    pub fn release_failed_dial<R: Rng + ?Sized>(&mut self, now: Instant, rng: &mut R) {
+    ///
+    /// Returns what the failure did to the backend's availability, for the
+    /// caller to publish ([`publish_passive_outcome`]).
+    pub fn release_failed_dial<R: Rng + ?Sized>(
+        &mut self,
+        now: Instant,
+        rng: &mut R,
+    ) -> PassiveOutcome {
         let (connections_before, failures_before) = (self.active_connections, self.failures);
         self.dec_connections();
-        self.failures += 1;
-        self.retry_policy.fail(now, rng);
+        let outcome = self.record_connect_failure(now, rng);
         debug_assert_eq!(
             self.active_connections,
             connections_before.saturating_sub(1),
@@ -483,6 +1036,7 @@ impl Backend {
             failures_before + 1,
             "a failed dial must advance the failure counter by exactly one"
         );
+        outcome
     }
 
     /// Record that a connection took `dur` to establish, observed at `now`.
@@ -502,8 +1056,22 @@ impl Backend {
         now: Instant,
         rng: &mut R,
     ) -> Result<mio::net::TcpStream, BackendError> {
+        self.try_connect_observed(now, rng).0
+    }
+
+    /// [`Self::try_connect`], also returning what a failure did to passive
+    /// detection, for [`BackendMap::backend_from_cluster_id`] to publish
+    /// under the cluster's id.
+    fn try_connect_observed<R: Rng + ?Sized>(
+        &mut self,
+        now: Instant,
+        rng: &mut R,
+    ) -> (Result<mio::net::TcpStream, BackendError>, PassiveOutcome) {
         if self.status != BackendStatus::Normal {
-            return Err(BackendError::Status(self.status.to_owned()));
+            return (
+                Err(BackendError::Status(self.status.to_owned())),
+                PassiveTransition::Unchanged.into(),
+            );
         }
         // Reaching the connect attempt implies we passed the status gate; the
         // failure counter is whatever prior attempts accumulated.
@@ -530,11 +1098,10 @@ impl Backend {
                     self.failures, failures_before,
                     "a successful connect must not bump the failure counter"
                 );
-                Ok(tcp_stream)
+                (Ok(tcp_stream), PassiveTransition::Unchanged.into())
             }
             Err(io_error) => {
-                self.retry_policy.fail(now, rng);
-                self.failures += 1;
+                let outcome = self.record_connect_failure(now, rng);
                 // A failed connect arms the retry policy and advances the
                 // failure counter by exactly one, leaving the connection gauge
                 // untouched (no connection was established).
@@ -551,7 +1118,7 @@ impl Backend {
                 // https://docs.rs/mio/latest/mio/net/struct.TcpStream.html#method.connect
                 // with an example code here:
                 // https://github.com/Thomasdezeeuw/heph/blob/0c4f1ab3eaf08bea1d65776528bfd6114c9f8374/src/net/tcp/stream.rs#L560-L622
-                Err(BackendError::MioConnection(io_error))
+                (Err(BackendError::MioConnection(io_error)), outcome)
             }
         }
     }
@@ -915,10 +1482,28 @@ impl BackendMap {
             return;
         }
         if let Some(backend_list) = self.backends.get(cluster_id) {
+            let now = Instant::now();
             for backend in &backend_list.backends {
                 let mut backend = backend.borrow_mut();
                 let was_healthy = backend.health.is_healthy();
                 backend.health = HealthState::default();
+                // A passive mark waits for the probes that just went away:
+                // release it with the health state, or the backend would stay
+                // out of selection for good. `on_error = mark_down` refuses a
+                // cluster without a health check, so this is the defensive
+                // path of an aborted protected health check.
+                if backend.release_mark(now) {
+                    let (backend_id, address) = (backend.backend_id.to_owned(), backend.address);
+                    log_passive_transition(PassiveTransition::Up, cluster_id, &backend_id, address);
+                    publish_passive_outcome(
+                        PassiveTransition::Up.into(),
+                        Some(cluster_id),
+                        &backend_id,
+                        address,
+                        None,
+                    );
+                    continue;
+                }
                 // The DOWN transition in `health_check.rs` latched
                 // `backend.available = 0` and no probe will ever flip
                 // it back: a backend the reset made routable again
@@ -1094,14 +1679,28 @@ impl BackendMap {
                 )
             );
 
-            borrowed_backend
-                .try_connect(now, &mut self.rng)
-                .map_err(|backend_error| BackendError::ConnectionFailures {
-                    cluster_id: cluster_id.to_owned(),
-                    backend_address: borrowed_backend.address,
-                    failures: borrowed_backend.failures,
-                    error: backend_error.to_string(),
-                })?
+            let (connected, outcome) = borrowed_backend.try_connect_observed(now, &mut self.rng);
+            if outcome != PassiveTransition::Unchanged.into() {
+                log_passive_transition(
+                    outcome.transition,
+                    cluster_id,
+                    &borrowed_backend.backend_id,
+                    borrowed_backend.address,
+                );
+                publish_passive_outcome(
+                    outcome,
+                    Some(cluster_id),
+                    &borrowed_backend.backend_id,
+                    borrowed_backend.address,
+                    None,
+                );
+            }
+            connected.map_err(|backend_error| BackendError::ConnectionFailures {
+                cluster_id: cluster_id.to_owned(),
+                backend_address: borrowed_backend.address,
+                failures: borrowed_backend.failures,
+                error: backend_error.to_string(),
+            })?
         };
 
         // Connection succeeded: re-evaluate so we capture an
@@ -1440,6 +2039,60 @@ impl BackendMap {
             .set_fail_open(fail_open);
     }
 
+    /// Apply `passive` to `cluster_id` and to every backend it holds,
+    /// creating its backend list if the cluster's backends have not arrived
+    /// yet, as [`Self::set_load_balancing_policy_for_cluster`] does. A backend
+    /// the change takes down or brings back is logged and published, and the
+    /// cluster's availability is re-evaluated.
+    pub fn set_passive_detection_for_cluster(
+        &mut self,
+        cluster_id: &str,
+        passive: PassiveDetection,
+    ) {
+        let list = self.get_or_create_backend_list_for_cluster(cluster_id);
+        if list.passive == passive {
+            debug_assert!(
+                list.backends
+                    .iter()
+                    .all(|backend| backend.borrow().passive == passive),
+                "every backend follows its list's passive detection"
+            );
+            return;
+        }
+        list.passive = passive;
+        let mut moved = false;
+        for backend in &list.backends {
+            let mut backend = backend.borrow_mut();
+            let transition = backend.set_passive_detection(passive);
+            if transition != PassiveTransition::Unchanged {
+                moved = true;
+                log_passive_transition(
+                    transition,
+                    cluster_id,
+                    &backend.backend_id,
+                    backend.address,
+                );
+                publish_passive_outcome(
+                    transition.into(),
+                    Some(cluster_id),
+                    &backend.backend_id,
+                    backend.address,
+                    None,
+                );
+            }
+        }
+        debug_assert!(
+            self.backends.get(cluster_id).is_some_and(|list| list
+                .backends
+                .iter()
+                .all(|backend| backend.borrow().passive == passive)),
+            "set_passive_detection_for_cluster must reach every backend"
+        );
+        if moved {
+            self.record_cluster_availability(cluster_id);
+        }
+    }
+
     pub fn get_or_create_backend_list_for_cluster(&mut self, cluster_id: &str) -> &mut BackendList {
         let rng = &mut self.rng;
         self.backends
@@ -1517,6 +2170,11 @@ pub struct BackendList {
     /// The cluster's shuffle sharding, `None` when it is off
     /// (sozu-proxy/sozu#524). Set by [`Self::set_shuffle_sharding`].
     shuffle_sharding: Option<ShuffleSharding>,
+    /// The cluster's passive failure detection, given to every backend
+    /// [`Self::add_backend`] inserts. Set by
+    /// [`BackendMap::set_passive_detection_for_cluster`], which also rewrites
+    /// the backends already here.
+    passive: PassiveDetection,
     /// Reused scratch for a keyed selection's shard: the HRW score of each
     /// primary backend and its position. Reserved in `add_backend` like
     /// `candidates`, so computing a shard never allocates.
@@ -1617,6 +2275,7 @@ impl BackendList {
             availability: Cell::new(ClusterAvailability::Available),
             candidates: Vec::new(),
             shuffle_sharding: None,
+            passive: PassiveDetection::default(),
             shard_scores: Vec::new(),
             shard: Vec::new(),
             shares_address: false,
@@ -1804,6 +2463,16 @@ impl BackendList {
             b.borrow().address == backend.address && b.borrow().backend_id == backend.backend_id
         }) {
             None => {
+                let mut backend = backend;
+                // A fresh backend has counted nothing, so taking the cluster's
+                // detection moves nothing; a caller that built it with a
+                // policy of its own keeps that count, clamped to the limit.
+                let transition = backend.set_passive_detection(self.passive);
+                debug_assert!(
+                    transition == PassiveTransition::Unchanged
+                        || backend.retry_policy.current_tries() > 0,
+                    "only a backend that already counted failures can move on insertion"
+                );
                 let backend = Rc::new(RefCell::new(backend));
                 self.backends.push(backend);
                 self.next_id += 1;
@@ -2591,6 +3260,11 @@ impl BackendList {
         // An excluding selection stops before this regime: it is decided by
         // the second, unexcluding call `select_with_key_excluding` makes. A
         // cluster with `fail_open = false` refuses below instead of routing.
+        //
+        // A backend passive detection marked down (`on_error = mark_down`,
+        // sozu-proxy/sozu#1985) is a candidate here like any other: its
+        // `can_open` is false, but fail-open is the last resort and ignores
+        // health, unless the cluster sets `fail_open = false`.
         if !exclude.is_empty() {
             return (None, outcome, CapacityOutcome::Unconstrained);
         }
@@ -6299,6 +6973,453 @@ mod max_connections_tests {
                 .borrow()
                 .active_connections,
             0
+        );
+    }
+}
+
+/// Passive failure detection (sozu-proxy/sozu#1985): the cluster's
+/// `error_limit`, `on_error` and `observe` as a backend applies them.
+#[cfg(test)]
+mod passive_detection_tests {
+    use std::time::Duration;
+
+    use rand::{SeedableRng, rngs::StdRng};
+
+    use super::*;
+
+    /// Longer than any backoff window (`retry::MAX_BACKOFF_EXPONENT`).
+    const PAST_ANY_WINDOW: Duration = Duration::from_secs(64);
+
+    fn rng() -> StdRng {
+        StdRng::seed_from_u64(0x1985)
+    }
+
+    fn detection(error_limit: u32, on_error: OnError, observe: ObserveMode) -> PassiveDetection {
+        PassiveDetection {
+            error_limit,
+            on_error,
+            observe,
+        }
+    }
+
+    fn backend_with(passive: PassiveDetection, port: u16) -> Backend {
+        let mut backend = Backend::new(
+            &format!("b{port}"),
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            backend.set_passive_detection(passive),
+            PassiveTransition::Unchanged,
+            "a fresh backend counted nothing, so taking a detection moves nothing"
+        );
+        backend
+    }
+
+    fn count(backend: &Backend) -> usize {
+        backend.retry_policy.current_tries()
+    }
+
+    /// Without any of the three settings a backend behaves as every release
+    /// before them: six failed connections take it down, nothing observed on
+    /// an established connection counts, and a connection brings it back.
+    ///
+    /// TO SEE THIS RED: default `error_limit` to anything but 6, or `observe`
+    /// to `layer4`.
+    #[test]
+    fn the_default_detection_is_the_historical_behaviour() {
+        let mut rng = rng();
+        let mut backend = Backend::new("b", "127.0.0.1:9901".parse().unwrap(), None, None, None);
+        assert_eq!(backend.passive_detection(), PassiveDetection::default());
+        assert_eq!(backend.retry_policy.max_tries(), 6);
+
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            let outcome = backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+            assert_eq!(outcome.counted, None, "connect ignores a 5xx");
+            let outcome = backend.record_observed_error(PassiveError::Layer4, now, &mut rng);
+            assert_eq!(outcome.counted, None, "connect ignores a reset");
+            let outcome = backend.record_connect_failure(now, &mut rng);
+            assert_eq!(outcome.counted, Some(PassiveError::Connect));
+            assert_eq!(outcome.transition, PassiveTransition::Unchanged);
+            now += PAST_ANY_WINDOW;
+        }
+        let outcome = backend.record_connect_failure(now, &mut rng);
+        assert_eq!(outcome.transition, PassiveTransition::Down, "the sixth one");
+        assert!(!backend.is_available());
+        assert!(!backend.is_marked_down(), "backoff never marks");
+        assert!(
+            backend.can_open(now + PAST_ANY_WINDOW),
+            "backoff gives trial traffic once the window ends"
+        );
+        assert_eq!(backend.record_connect_success(now), PassiveTransition::Up);
+        assert_eq!(count(&backend), 0);
+    }
+
+    /// A failed connection inside an open backoff window is not counted: the
+    /// retry policy ignores it, and so does the `backend.passive.errors.connect`
+    /// counter.
+    #[test]
+    fn a_connection_failure_inside_a_window_is_not_counted() {
+        let mut rng = rng();
+        let mut backend = backend_with(PassiveDetection::default(), 9902);
+        let now = Instant::now();
+        assert_eq!(
+            backend.record_connect_failure(now, &mut rng).counted,
+            Some(PassiveError::Connect)
+        );
+        let outcome = backend.record_connect_failure(now, &mut rng);
+        assert_eq!(
+            outcome.counted, None,
+            "the window opened by the first is open"
+        );
+        assert_eq!(count(&backend), 1);
+        assert_eq!(backend.failures, 2, "`failures` still sees every attempt");
+    }
+
+    /// `error_limit` replaces the hard-coded six.
+    #[test]
+    fn the_error_limit_sets_the_count_that_takes_a_backend_down() {
+        let mut rng = rng();
+        let mut backend = backend_with(detection(2, OnError::Backoff, ObserveMode::Connect), 9903);
+        let now = Instant::now();
+        assert_eq!(
+            backend.record_connect_failure(now, &mut rng).transition,
+            PassiveTransition::Unchanged
+        );
+        assert_eq!(
+            backend
+                .record_connect_failure(now + PAST_ANY_WINDOW, &mut rng)
+                .transition,
+            PassiveTransition::Down
+        );
+    }
+
+    /// Under `layer7`, 5xx responses count, consecutively: no backoff window
+    /// opens below the limit, a non-5xx response starts the count again, and
+    /// the error that reaches the limit takes the backend down. A reset
+    /// counts too, `layer7` including `layer4`.
+    ///
+    /// TO SEE THIS RED: open a window on every observed error
+    /// (`RetryPolicy::record_error` calling `fail`); `can_open` then answers
+    /// false after the first 5xx.
+    #[test]
+    fn layer7_counts_consecutive_5xx_and_a_good_response_restarts_the_count() {
+        let mut rng = rng();
+        let mut backend = backend_with(detection(3, OnError::Backoff, ObserveMode::Layer7), 9904);
+        let now = Instant::now();
+
+        for _ in 0..2 {
+            let outcome = backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+            assert_eq!(outcome.counted, Some(PassiveError::Layer7));
+            assert_eq!(outcome.transition, PassiveTransition::Unchanged);
+            assert!(backend.can_open(now), "no window below the limit");
+        }
+        assert_eq!(
+            backend.record_observed_success(ObserveMode::Layer7, now),
+            PassiveTransition::Unchanged
+        );
+        assert_eq!(count(&backend), 0, "a good response restarts the count");
+
+        let outcome = backend.record_observed_error(PassiveError::Layer4, now, &mut rng);
+        assert_eq!(
+            outcome.counted,
+            Some(PassiveError::Layer4),
+            "layer7 includes layer4"
+        );
+        backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+        let outcome = backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+        assert_eq!(outcome.transition, PassiveTransition::Down);
+        assert!(!backend.can_open(now), "the limit opens a backoff window");
+        assert!(!backend.is_available());
+        assert_eq!(
+            backend.record_observed_success(ObserveMode::Layer7, now),
+            PassiveTransition::Up,
+            "a good response from the trial traffic brings it back"
+        );
+    }
+
+    /// Under `layer4` and `layer7`, a connection that merely opened proves
+    /// nothing: only a success at the observed level restarts the count.
+    /// `layer4` does not count a 5xx, nor reset on a layer-7 success.
+    #[test]
+    fn under_layer4_only_a_layer4_success_restarts_the_count() {
+        let mut rng = rng();
+        let mut backend = backend_with(detection(3, OnError::Backoff, ObserveMode::Layer4), 9905);
+        let now = Instant::now();
+
+        backend.record_observed_error(PassiveError::Layer4, now, &mut rng);
+        backend.record_observed_error(PassiveError::Layer4, now, &mut rng);
+        assert_eq!(
+            backend.record_connect_success(now),
+            PassiveTransition::Unchanged
+        );
+        assert_eq!(
+            count(&backend),
+            2,
+            "a connection does not restart the count"
+        );
+        assert_eq!(
+            backend
+                .record_observed_error(PassiveError::Layer7, now, &mut rng)
+                .counted,
+            None,
+            "layer4 does not count a 5xx"
+        );
+        assert_eq!(
+            backend.record_observed_success(ObserveMode::Layer7, now),
+            PassiveTransition::Unchanged
+        );
+        assert_eq!(count(&backend), 2, "nor does a layer-7 success restart it");
+        backend.record_observed_success(ObserveMode::Layer4, now);
+        assert_eq!(count(&backend), 0, "a complete response does");
+
+        // A failed connection still counts, and opens its window as before.
+        let outcome = backend.record_connect_failure(now, &mut rng);
+        assert_eq!(outcome.counted, Some(PassiveError::Connect));
+        assert!(!backend.can_open(now));
+    }
+
+    /// `mark_down`: at the limit the backend leaves selection for good — no
+    /// trial traffic when the window ends, no success lifts it — until the
+    /// health check has passed `healthy_threshold` times in a row since the
+    /// mark. Clearing it restarts the retry policy.
+    ///
+    /// TO SEE THIS RED: drop `self.marked_down` from `Backend::can_open`;
+    /// the backend is then selectable again when its window ends.
+    #[test]
+    fn mark_down_holds_a_backend_until_its_health_check_passes() {
+        let mut rng = rng();
+        let mut backend = backend_with(detection(2, OnError::MarkDown, ObserveMode::Layer7), 9906);
+        let now = Instant::now();
+        // Probes that passed before the mark prove nothing.
+        backend.health.record_success(2);
+        backend.health.record_success(2);
+
+        backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+        let outcome = backend.record_observed_error(PassiveError::Layer7, now, &mut rng);
+        assert_eq!(outcome.counted, Some(PassiveError::Layer7));
+        assert_eq!(
+            outcome.transition,
+            PassiveTransition::MarkedDown { newly_down: true }
+        );
+        assert!(backend.is_marked_down());
+        assert!(!backend.is_available());
+        assert!(
+            !backend.can_open(now + PAST_ANY_WINDOW),
+            "a marked backend gets no trial traffic"
+        );
+        assert_eq!(
+            backend.record_observed_success(ObserveMode::Layer7, now),
+            PassiveTransition::Unchanged,
+            "a response fail-open let through does not lift the mark"
+        );
+        assert!(backend.is_marked_down());
+        assert!(
+            !backend.clear_mark_on_health_check(2, now),
+            "the streak before the mark does not count"
+        );
+
+        backend.health.record_success(2);
+        assert!(
+            !backend.clear_mark_on_health_check(2, now),
+            "one probe of two"
+        );
+        backend.health.record_success(2);
+        assert!(backend.clear_mark_on_health_check(2, now), "two in a row");
+        assert!(!backend.is_marked_down());
+        assert!(backend.is_available());
+        assert!(backend.can_open(now));
+        assert_eq!(count(&backend), 0, "the retry policy starts again");
+    }
+
+    /// Under `observe = connect`, `mark_down` ignores connection successes
+    /// too: only the health check lifts the mark.
+    #[test]
+    fn a_marked_backend_ignores_a_connection_success() {
+        let mut rng = rng();
+        let mut backend = backend_with(detection(1, OnError::MarkDown, ObserveMode::Connect), 9907);
+        let now = Instant::now();
+        assert_eq!(
+            backend.record_connect_failure(now, &mut rng).transition,
+            PassiveTransition::MarkedDown { newly_down: true }
+        );
+        assert_eq!(
+            backend.record_connect_success(now),
+            PassiveTransition::Unchanged
+        );
+        assert!(backend.is_marked_down());
+        assert!(!backend.can_open(now + PAST_ANY_WINDOW));
+    }
+
+    /// A marked backend stays a fail-open candidate: when no backend of the
+    /// cluster can open, fail-open (Normal, retry policy OKAY) still reaches
+    /// it. Configurable fail-open is #1986.
+    #[test]
+    fn fail_open_still_reaches_a_marked_backend() {
+        let mut rng = rng();
+        let passive = detection(1, OnError::MarkDown, ObserveMode::Layer7);
+        let mut list = BackendList::new();
+        list.passive = passive;
+        list.add_backend(backend_with(passive, 9908));
+        let now = Instant::now();
+        let outcome = list.backends[0].borrow_mut().record_observed_error(
+            PassiveError::Layer7,
+            now,
+            &mut rng,
+        );
+        assert_eq!(
+            outcome.transition,
+            PassiveTransition::MarkedDown { newly_down: true }
+        );
+
+        let later = now + PAST_ANY_WINDOW;
+        assert!(
+            list.available_backends(false, later).is_empty(),
+            "the regular path skips a marked backend"
+        );
+        let picked = list
+            .next_available_backend(later)
+            .expect("fail-open must still reach the marked backend");
+        assert!(picked.borrow().is_marked_down());
+    }
+
+    /// A cluster update reaches the backends the cluster already has, keeping
+    /// what they counted: a lowered limit takes one down, a raised one brings
+    /// it back, a switch to `mark_down` marks it, a switch back releases the
+    /// mark. A backend added later takes the cluster's detection.
+    #[test]
+    fn a_cluster_update_applies_to_its_existing_backends() {
+        let mut rng = rng();
+        let cluster = "passive-update";
+        let mut map = BackendMap::new();
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(6, OnError::Backoff, ObserveMode::Layer7),
+        );
+        map.add_backend(
+            cluster,
+            Backend::new("b1", "127.0.0.1:9909".parse().unwrap(), None, None, None),
+        );
+        let backend = Rc::clone(&map.backends[cluster].backends[0]);
+        assert_eq!(
+            backend.borrow().passive_detection().observe,
+            ObserveMode::Layer7
+        );
+        let now = Instant::now();
+        for _ in 0..3 {
+            backend
+                .borrow_mut()
+                .record_observed_error(PassiveError::Layer7, now, &mut rng);
+        }
+        assert!(backend.borrow().is_available(), "three errors under six");
+
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(3, OnError::Backoff, ObserveMode::Layer7),
+        );
+        assert!(
+            !backend.borrow().is_available(),
+            "three errors at a limit of three"
+        );
+        assert_eq!(backend.borrow().retry_policy.max_tries(), 3);
+
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(10, OnError::Backoff, ObserveMode::Layer7),
+        );
+        assert!(backend.borrow().is_available(), "three errors under ten");
+        assert_eq!(count(&backend.borrow()), 3, "the count survives the update");
+
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(3, OnError::MarkDown, ObserveMode::Layer7),
+        );
+        assert!(
+            backend.borrow().is_marked_down(),
+            "a down backend is marked"
+        );
+
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(3, OnError::Backoff, ObserveMode::Layer7),
+        );
+        assert!(
+            !backend.borrow().is_marked_down(),
+            "backoff releases the mark"
+        );
+        assert!(
+            backend.borrow().can_open(now + PAST_ANY_WINDOW),
+            "and gives trial traffic again"
+        );
+
+        map.add_backend(
+            cluster,
+            Backend::new("b2", "127.0.0.1:9910".parse().unwrap(), None, None, None),
+        );
+        assert_eq!(
+            map.backends[cluster].backends[1]
+                .borrow()
+                .passive_detection(),
+            detection(3, OnError::Backoff, ObserveMode::Layer7),
+            "a backend added later takes the cluster's detection"
+        );
+    }
+
+    /// A mark waits for the health check, so the health check going away
+    /// releases it rather than leave the backend out for good.
+    #[test]
+    fn removing_the_health_check_releases_a_mark() {
+        let mut rng = rng();
+        let cluster = "passive-no-check";
+        let mut map = BackendMap::new();
+        map.set_health_check_config(cluster, Some(HealthCheckConfig::default()));
+        map.set_passive_detection_for_cluster(
+            cluster,
+            detection(1, OnError::MarkDown, ObserveMode::Layer4),
+        );
+        map.add_backend(
+            cluster,
+            Backend::new("b1", "127.0.0.1:9911".parse().unwrap(), None, None, None),
+        );
+        let backend = Rc::clone(&map.backends[cluster].backends[0]);
+        let now = Instant::now();
+        backend
+            .borrow_mut()
+            .record_observed_error(PassiveError::Layer4, now, &mut rng);
+        assert!(backend.borrow().is_marked_down());
+
+        map.set_health_check_config(cluster, None);
+        assert!(!backend.borrow().is_marked_down());
+        assert!(backend.borrow().is_available());
+        assert!(backend.borrow().can_open(Instant::now()));
+    }
+
+    /// Values that slipped past validation are clamped or read as their
+    /// default rather than trusted.
+    #[test]
+    fn from_cluster_clamps_what_validation_would_have_refused() {
+        assert_eq!(
+            PassiveDetection::from_cluster(None, None, None),
+            PassiveDetection::default()
+        );
+        assert_eq!(
+            PassiveDetection::from_cluster(Some(0), Some(42), Some(-1)),
+            detection(1, OnError::Backoff, ObserveMode::Connect)
+        );
+        assert_eq!(
+            PassiveDetection::from_cluster(
+                Some(5000),
+                Some(OnError::MarkDown as i32),
+                Some(ObserveMode::Layer7 as i32)
+            ),
+            detection(
+                sozu_command::config::MAX_ERROR_LIMIT,
+                OnError::MarkDown,
+                ObserveMode::Layer7
+            )
         );
     }
 }

@@ -85,6 +85,25 @@ pub mod backend {
     pub const CONNECTIONS_ERROR: &str = "backend.connections.error";
     pub const CONNECT_RETRIES_EXHAUSTED: &str = "backend.connect.retries_exhausted";
 
+    // Passive failure detection (sozu-proxy/sozu#1985), per
+    // `(cluster_id, backend_id)`: a failure a backend counted toward its
+    // cluster's `error_limit`, one counter per kind. A failed connection
+    // inside an open backoff window, or a kind the cluster's `observe` does
+    // not select, is not counted and increments nothing here.
+    /// A failed connection: refused, timed out on `connect_timeout`, or
+    /// reporting a socket error.
+    pub const PASSIVE_ERRORS_CONNECT: &str = "backend.passive.errors.connect";
+    /// An established connection that was reset, errored out, or closed while
+    /// it still owed a response (`observe = layer4` or `layer7`).
+    pub const PASSIVE_ERRORS_LAYER4: &str = "backend.passive.errors.layer4";
+    /// A 5xx response the backend sent (`observe = layer7`). A 5xx Sōzu
+    /// answers itself is never counted.
+    pub const PASSIVE_ERRORS_LAYER7: &str = "backend.passive.errors.layer7";
+    /// A backend that reached its `error_limit` under `on_error = mark_down`
+    /// and left selection until its health check passes. It is also counted
+    /// in `backend.down` when the limit is what took it down.
+    pub const PASSIVE_MARKED_DOWN: &str = "backend.passive.marked_down";
+
     /// An idempotent request written onto a pooled keep-alive upstream that
     /// then closed without answering was replayed on a fresh backend instead
     /// of being answered `502 Bad Gateway` (sozu-proxy/sozu#1442). Labelled
