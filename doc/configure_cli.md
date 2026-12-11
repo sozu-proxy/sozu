@@ -116,6 +116,17 @@ the same `--match-header` flags. See "Header predicates" in
 `frontend http remove` removes the frontend at the position it holds, `PRE`,
 `POST` or `TREE`.
 
+To have a frontend answer a fixed status itself instead of forwarding — a
+broken endpoint fenced off while the rest of the host keeps working — set
+`--redirect answer` and `--answer-status`, one of 403, 404, 500 and 503. Use
+`deny` in place of `id <my_cluster_id>` for a frontend without a cluster. See
+"Frontend redirect, URL rewrite, and custom headers" in
+[`configure.md`](./configure.md):
+
+```bash
+sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /broken --redirect answer --answer-status 500 id <my_cluster_id>
+```
+
 ### Add https frontend
 
 And an https listener:

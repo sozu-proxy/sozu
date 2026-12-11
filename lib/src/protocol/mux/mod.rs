@@ -4016,6 +4016,16 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             BE::RetrieveClusterError(RetrieveClusterError::UnauthorizedRoute) => {
                                 set_default_answer(stream, front_readiness, 401, &answers);
                             }
+                            BE::RetrieveClusterError(RetrieveClusterError::FrontendAnswer(
+                                status,
+                            )) => {
+                                // The frontend's configured answer
+                                // (sozu-proxy/sozu#1962), rendered from the
+                                // listener's template for that status. The
+                                // access log and the status metrics read it
+                                // from `HttpContext::status`, set there.
+                                set_default_answer(stream, front_readiness, status, &answers);
+                            }
                             BE::RetrieveClusterError(
                                 RetrieveClusterError::RewrittenPathRefused(_)
                                 | RetrieveClusterError::RewrittenHostRefused(_),

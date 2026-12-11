@@ -919,7 +919,8 @@ pub enum ClusterId {
         /// traffic will go to the backend servers with this cluster id
         id: String,
     },
-    /// traffic to this frontend will be rejected with HTTP 401
+    /// traffic to this frontend will be rejected with HTTP 401, or answered
+    /// as its `--redirect` policy says (a redirect, `silent_close`, `answer`)
     Deny,
 }
 
@@ -934,6 +935,7 @@ impl std::convert::Into<Option<String>> for ClusterId {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum HttpFrontendCmd {
     #[clap(name = "add")]
@@ -975,9 +977,14 @@ pub enum HttpFrontendCmd {
         tags: Option<BTreeMap<String, String>>,
         #[clap(
             long = "redirect",
-            help = "Redirect policy. Possible values: 'forward' (default), 'permanent', 'unauthorized', 'silent_close' (close without any response)"
+            help = "Redirect policy. Possible values: 'forward' (default), 'permanent', 'unauthorized', 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
         )]
         redirect: Option<String>,
+        #[clap(
+            long = "answer-status",
+            help = "Status answered by a '--redirect answer' frontend: 403, 404, 500 or 503. Required by that policy and refused with any other."
+        )]
+        answer_status: Option<u32>,
         #[clap(
             long = "redirect-scheme",
             help = "Scheme for permanent-redirect Location URLs. Possible values: 'use-same' (default), 'use-http', 'use-https'"

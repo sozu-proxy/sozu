@@ -868,6 +868,12 @@ pub enum RetrieveClusterError {
     /// reset.
     #[error("silent close requested by the frontend")]
     SilentClose,
+    /// The frontend's `RedirectPolicy::Answer` asks the worker to answer
+    /// this status itself, one of `FRONTEND_ANSWER_STATUSES`
+    /// (`command/src/config.rs`), without contacting a backend
+    /// (sozu-proxy/sozu#1962).
+    #[error("fixed answer {0} requested by the frontend")]
+    FrontendAnswer(u16),
     /// The HTTP `:authority` / `Host` host does not match the TLS SNI that was
     /// negotiated for this connection, which would cross the TLS trust boundary.
     /// Maps to HTTP 421 Misdirected Request (RFC 9110 §15.5.20).

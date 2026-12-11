@@ -165,12 +165,14 @@ fn default_answer_for_code(
             // a plain 401 without a synthetic header.
             www_authenticate: www_authenticate.map(str::to_owned),
         },
+        403 => DefaultAnswer::Answer403 {},
         404 => DefaultAnswer::Answer404 {},
         408 => DefaultAnswer::Answer408 {
             duration: String::new(),
         },
         421 => DefaultAnswer::Answer421 {},
         429 => DefaultAnswer::Answer429 { retry_after },
+        500 => DefaultAnswer::Answer500 {},
         502 => DefaultAnswer::Answer502 {
             message: String::new(),
             phase: kawa::ParsingPhaseMarker::Error,
@@ -227,11 +229,13 @@ pub(crate) fn set_default_answer_with_retry_after(
         308 => "http.308.redirection",
         400 => names::http::ERR_400,
         401 => "http.401.errors",
+        403 => names::http::ERR_403,
         404 => names::http::ERR_404,
         408 => "http.408.errors",
         413 => "http.413.errors",
         421 => "http.421.errors",
         429 => "connections.rejected_per_cluster_ip",
+        500 => names::http::ERR_500,
         502 => "http.502.errors",
         503 => "http.503.errors",
         504 => "http.504.errors",
@@ -512,6 +516,41 @@ mod tests {
             "set_default_answer must pair the insert with signal_pending_write so \
              ET epoll sees WRITABLE on the event side: {readiness:?}"
         );
+    }
+
+    /// Every status a `redirect = answer` frontend may answer with renders
+    /// as that status and is recorded on the stream, where the access log
+    /// and the status metrics read it (sozu-proxy/sozu#1962). Before 403 and
+    /// 500 had a variant, `default_answer_for_code` turned them into a 503.
+    ///
+    /// To SEE THIS RED: delete the `500 => DefaultAnswer::Answer500 {}` arm
+    /// of `default_answer_for_code` (`lib/src/protocol/mux/answers.rs`): the
+    /// 500 then renders and records 503.
+    #[test]
+    fn every_frontend_answer_status_renders_and_records_that_status() {
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::new())
+            .expect("HttpAnswers::new with empty map must succeed");
+        for status in sozu_command::config::FRONTEND_ANSWER_STATUSES {
+            let (_pool, mut stream) = make_stream();
+            let mut readiness = Readiness::new();
+            set_default_answer(&mut stream, &mut readiness, status, &answers);
+            assert_eq!(
+                stream.context.status,
+                Some(status),
+                "a {status} answer must record {status} for the access log"
+            );
+            assert!(
+                matches!(
+                    stream.back.detached.status_line,
+                    kawa::StatusLine::Response { code, .. } if code == status
+                ),
+                "a {status} answer must render a {status} status line"
+            );
+            assert!(
+                !stream.context.keep_alive_frontend,
+                "the built-in {status} template closes the frontend connection"
+            );
+        }
     }
 
     /// A silent close (`RedirectPolicy::SilentClose`, sozu-proxy/sozu#767)

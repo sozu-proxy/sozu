@@ -335,10 +335,14 @@ pub mod h2 {
 pub mod http {
     pub const ERR_400: &str = "http.400.errors";
     pub const ERR_401: &str = "http.401.errors";
+    /// 403 answered by a `redirect = answer` frontend (sozu-proxy/sozu#1962).
+    pub const ERR_403: &str = "http.403.errors";
     pub const ERR_404: &str = "http.404.errors";
     pub const ERR_408: &str = "http.408.errors";
     pub const ERR_413: &str = "http.413.errors";
     pub const ERR_421: &str = "http.421.errors";
+    /// 500 answered by a `redirect = answer` frontend (sozu-proxy/sozu#1962).
+    pub const ERR_500: &str = "http.500.errors";
     pub const ERR_502: &str = "http.502.errors";
     pub const ERR_503: &str = "http.503.errors";
     pub const ERR_504: &str = "http.504.errors";

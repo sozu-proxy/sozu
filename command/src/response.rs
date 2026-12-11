@@ -81,6 +81,13 @@ pub struct HttpFrontend {
     #[serde(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub header_predicates: Vec<HeaderPredicate>,
+    /// Status the worker answers with when `redirect` is
+    /// `RedirectPolicy::Answer` (sozu-proxy/sozu#1962). Not part of the route
+    /// key, but part of the frontend's equality and hash, so a change of
+    /// status alone is a diff.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_status: Option<u32>,
 }
 
 impl fmt::Debug for HttpFrontend {
@@ -127,6 +134,7 @@ impl fmt::Debug for HttpFrontend {
             .field("headers_len", &headers_len)
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
+            .field("answer_status", &self.answer_status)
             .finish_non_exhaustive()
     }
 }
@@ -153,6 +161,7 @@ impl From<HttpFrontend> for RequestHttpFrontend {
             headers: val.headers,
             hsts: val.hsts,
             header_predicates: val.header_predicates,
+            answer_status: val.answer_status,
         };
 
         // POST: the proto-encoded address decodes back to the source SocketAddr

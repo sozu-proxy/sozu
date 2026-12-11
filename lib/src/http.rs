@@ -2121,6 +2121,7 @@ impl ProxyConfiguration for HttpProxy {
             Some(
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
+                | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) => {
                 debug!(
@@ -2920,6 +2921,7 @@ mod tests {
                 headers: Vec::new(),
                 hsts: None,
                 header_predicates: Vec::new(),
+                answer_status: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2941,6 +2943,7 @@ mod tests {
                 headers: Vec::new(),
                 hsts: None,
                 header_predicates: Vec::new(),
+                answer_status: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2962,6 +2965,7 @@ mod tests {
                 headers: Vec::new(),
                 hsts: None,
                 header_predicates: Vec::new(),
+                answer_status: None,
             })
             .expect("Could not add http frontend");
         fronts
@@ -2983,6 +2987,7 @@ mod tests {
                 headers: Vec::new(),
                 hsts: None,
                 header_predicates: Vec::new(),
+                answer_status: None,
             })
             .expect("Could not add http frontend");
 
@@ -4087,6 +4092,7 @@ mod absolute_form_twin_tests {
             if let Some(
                 RequestType::AddHttpFrontend(front)
                 | RequestType::AddHttpFrontendWithSilentClose(front)
+                | RequestType::AddHttpFrontendWithAnswer(front)
                 | RequestType::AddHttpFrontendWithHeaderPredicates(front),
             ) = request.content.request_type
             {

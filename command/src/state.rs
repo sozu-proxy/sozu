@@ -16,7 +16,7 @@ use prost::{Message, UnknownEnumValue};
 use crate::{
     ObjectKind,
     certificate::{CertificateError, Fingerprint, calculate_fingerprint},
-    config::validate_sni_pattern,
+    config::{validate_answer_policy, validate_sni_pattern},
     listener_key::{InterfaceError, ListenerKey, validate_listener_interface},
     proto::{
         command::{
@@ -92,11 +92,13 @@ pub fn rollback_request(request: &RequestType) -> Option<Request> {
         }),
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
+        | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
             RequestType::remove_http_frontend(front.clone())
         }
         RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
+        | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
             RequestType::remove_https_frontend(front.clone())
         }
@@ -131,6 +133,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
     let key = match inverse.request_type.as_ref()? {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
+        | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpFrontend(front)
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(front) => {
@@ -138,6 +141,7 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         }
         RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
+        | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         | RequestType::RemoveHttpsFrontend(front)
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(front) => {
@@ -981,6 +985,7 @@ impl ConfigState {
             RequestType::DeactivateListener(deactivate) => self.deactivate_listener(deactivate),
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
+            | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 self.add_http_frontend(front)
             }
@@ -993,6 +998,7 @@ impl ConfigState {
             RequestType::ReplaceCertificate(replace) => self.replace_certificate(replace),
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
+            | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 self.add_https_frontend(front)
             }
@@ -2489,6 +2495,20 @@ impl ConfigState {
             return Err(StateError::Exists {
                 kind,
                 id: front_as_key,
+            });
+        }
+        // The same rule the workers' router applies (sozu-proxy/sozu#1962),
+        // held here too so a state built by any path, a TOML load included,
+        // never stores an answer frontend a worker would refuse.
+        if let Err(reason) = validate_answer_policy(front.redirect, front.answer_status) {
+            debug_assert_eq!(
+                fronts.len(),
+                before,
+                "a rejected answer policy must not mutate the map"
+            );
+            return Err(StateError::InvalidValue {
+                field: "answer_status",
+                reason,
             });
         }
         let added =
@@ -7150,6 +7170,7 @@ mod tests {
             headers: Vec::new(),
             hsts: None,
             header_predicates: Vec::new(),
+            answer_status: None,
         };
         let mut state = ConfigState::default();
         state
@@ -7342,6 +7363,7 @@ mod tests {
                 force_replace_backend: Some(true),
             }),
             header_predicates: Vec::new(),
+            answer_status: None,
         };
         let retained = request
             .clone()
@@ -14752,6 +14774,117 @@ mod tests {
             vec![Some("stable")],
             "removing the canary must leave its base"
         );
+    }
+
+    /// A `redirect = answer` frontend (sozu-proxy/sozu#1962) is refused
+    /// before any change when its policy and status disagree, travels on its
+    /// own verb through a replay and a save/load, survives the upgrade
+    /// serialization, and a change of status alone is a diff that converges.
+    #[test]
+    fn an_answer_frontend_is_validated_replayed_and_diffed_by_its_status() {
+        let answer = |status: u32| RequestHttpFrontend {
+            cluster_id: Some("route".to_owned()),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: "api.example.com".to_owned(),
+            path: PathRule::prefix("/broken".to_owned()),
+            redirect: Some(RedirectPolicy::Answer as i32),
+            answer_status: Some(status),
+            ..Default::default()
+        };
+
+        let mut state = ConfigState::default();
+        state
+            .dispatch(&RequestType::AddHttpFrontend(answer(500)).into())
+            .expect("an answer frontend must be stored, whichever verb carried it");
+
+        let before = state.http_fronts.clone();
+        for (label, bad) in [
+            (
+                "policy without status",
+                RequestHttpFrontend {
+                    path: PathRule::prefix("/a".to_owned()),
+                    answer_status: None,
+                    ..answer(500)
+                },
+            ),
+            (
+                "unsupported status",
+                RequestHttpFrontend {
+                    path: PathRule::prefix("/b".to_owned()),
+                    ..answer(502)
+                },
+            ),
+            (
+                "status without policy",
+                RequestHttpFrontend {
+                    path: PathRule::prefix("/c".to_owned()),
+                    redirect: None,
+                    ..answer(500)
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    state.dispatch(&RequestType::add_http_frontend(bad).into()),
+                    Err(StateError::InvalidValue {
+                        field: "answer_status",
+                        ..
+                    })
+                ),
+                "{label} must be refused"
+            );
+            assert_eq!(
+                state.http_fronts, before,
+                "{label}: a refusal must not mutate"
+            );
+        }
+
+        // Replay, through the JSON a saved state holds: the frontend comes
+        // back on its own verb, status included.
+        let saved = state.generate_requests();
+        assert!(
+            saved.iter().any(|request| request.request_type
+                == Some(RequestType::AddHttpFrontendWithAnswer(answer(500)))),
+            "the replay must carry the answer frontend on its own verb"
+        );
+        let mut loaded = ConfigState::default();
+        for request in &saved {
+            let json = serde_json::to_string(request).expect("a request serializes");
+            let request: Request = serde_json::from_str(&json).expect("a request deserializes");
+            loaded.dispatch(&request).expect("the replay must succeed");
+        }
+        assert_eq!(loaded.http_fronts, state.http_fronts);
+
+        // The upgrade payload keeps the status.
+        let upgraded: ConfigState =
+            serde_json::from_value(serde_json::to_value(&state).expect("the state serializes"))
+                .expect("the state deserializes");
+        assert_eq!(upgraded.http_fronts, state.http_fronts);
+
+        // A change of status alone is a diff: the old route goes, the new one
+        // comes on the answer verb, and applying it converges.
+        let mut target = ConfigState::default();
+        target
+            .dispatch(&RequestType::add_http_frontend(answer(503)).into())
+            .expect("the target answer frontend must be stored");
+        let diff: Vec<_> = state
+            .diff(&target)
+            .into_iter()
+            .filter_map(|request| request.request_type)
+            .collect();
+        assert_eq!(
+            diff,
+            vec![
+                RequestType::RemoveHttpFrontend(answer(500)),
+                RequestType::AddHttpFrontendWithAnswer(answer(503)),
+            ]
+        );
+        for request in diff {
+            state
+                .dispatch(&request.into())
+                .expect("the diff must apply");
+        }
+        assert_eq!(state.http_fronts, target.http_fronts);
     }
 
     /// An order and the inverse that undoes it name one object, however the
