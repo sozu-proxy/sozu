@@ -883,12 +883,14 @@ impl CommandManager {
                 request_timeout,
                 connect_timeout,
                 forwarded_headers,
+                drain_timeout_seconds,
             } => {
                 let mut builder = ListenerBuilder::new_https(address.into());
                 if let Some(mode) = forwarded_headers {
                     builder.with_forwarded_headers(mode.into());
                 }
                 let https_listener = builder
+                    .with_drain_timeout_seconds(drain_timeout_seconds)
                     .with_interface(interface)
                     .with_public_address(public_address)
                     .with_answer_404_path(answer_404)
@@ -949,6 +951,7 @@ impl CommandManager {
                 h2_stream_refusal_percent,
                 h2_stream_idle_timeout_seconds,
                 h2_graceful_shutdown_deadline_seconds,
+                drain_timeout_seconds,
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
@@ -1002,6 +1005,7 @@ impl CommandManager {
                 h2_stream_refusal_percent,
                 h2_stream_idle_timeout_seconds,
                 h2_graceful_shutdown_deadline_seconds,
+                drain_timeout_seconds,
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
@@ -1041,6 +1045,7 @@ impl CommandManager {
                 connect_timeout,
                 forwarded_headers,
                 h2c_prior_knowledge,
+                drain_timeout_seconds,
             } => {
                 let mut builder = ListenerBuilder::new_http(address.into());
                 if let Some(mode) = forwarded_headers {
@@ -1052,6 +1057,7 @@ impl CommandManager {
                     builder.with_h2c_prior_knowledge(true);
                 }
                 let http_listener = builder
+                    .with_drain_timeout_seconds(drain_timeout_seconds)
                     .with_interface(interface)
                     .with_public_address(public_address)
                     .with_answer_404_path(answer_404)
@@ -1106,6 +1112,7 @@ impl CommandManager {
                 h2_stream_refusal_percent,
                 h2_stream_idle_timeout_seconds,
                 h2_graceful_shutdown_deadline_seconds,
+                drain_timeout_seconds,
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
@@ -1150,6 +1157,7 @@ impl CommandManager {
                 h2_stream_refusal_percent,
                 h2_stream_idle_timeout_seconds,
                 h2_graceful_shutdown_deadline_seconds,
+                drain_timeout_seconds,
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
@@ -1177,12 +1185,14 @@ impl CommandManager {
                 expect_proxy,
                 sni_preread_timeout,
                 sni_preread_max_bytes,
+                drain_timeout_seconds,
             } => {
                 let mut listener_builder = ListenerBuilder::new_tcp(address.into());
                 listener_builder
                     .with_interface(interface)
                     .with_public_address(public_address)
-                    .with_expect_proxy(expect_proxy);
+                    .with_expect_proxy(expect_proxy)
+                    .with_drain_timeout_seconds(drain_timeout_seconds);
                 // No `with_sni_preread_timeout`/`with_sni_preread_max_bytes`
                 // builder methods exist yet — `ListenerBuilder`'s fields are
                 // all `pub`, so set them directly rather than adding two
@@ -1210,6 +1220,7 @@ impl CommandManager {
                 front_timeout,
                 back_timeout,
                 connect_timeout,
+                drain_timeout_seconds,
                 expect_proxy,
                 no_expect_proxy,
             } => self.update_tcp_listener_command(
@@ -1218,6 +1229,7 @@ impl CommandManager {
                 front_timeout,
                 back_timeout,
                 connect_timeout,
+                drain_timeout_seconds,
                 expect_proxy,
                 no_expect_proxy,
             ),
@@ -1318,6 +1330,7 @@ impl CommandManager {
         h2_stream_refusal_percent: Option<u32>,
         h2_stream_idle_timeout_seconds: Option<u32>,
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
+        drain_timeout_seconds: Option<u32>,
         h2_max_window_update_stream0_per_window: Option<u32>,
         sozu_id_header: Option<String>,
         forwarded_headers: Option<ForwardedHeadersArg>,
@@ -1382,6 +1395,7 @@ impl CommandManager {
             h2_stream_refusal_percent,
             h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds,
+            drain_timeout_seconds,
             h2_max_window_update_stream0_per_window,
             sozu_id_header,
             forwarded_headers: forwarded_headers
@@ -1430,6 +1444,7 @@ impl CommandManager {
         h2_stream_refusal_percent: Option<u32>,
         h2_stream_idle_timeout_seconds: Option<u32>,
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
+        drain_timeout_seconds: Option<u32>,
         h2_max_window_update_stream0_per_window: Option<u32>,
         sozu_id_header: Option<String>,
         forwarded_headers: Option<ForwardedHeadersArg>,
@@ -1531,6 +1546,7 @@ impl CommandManager {
             h2_stream_refusal_percent,
             h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds,
+            drain_timeout_seconds,
             h2_max_window_update_stream0_per_window,
             sozu_id_header,
             forwarded_headers: forwarded_headers
@@ -1550,6 +1566,7 @@ impl CommandManager {
         front_timeout: Option<u32>,
         back_timeout: Option<u32>,
         connect_timeout: Option<u32>,
+        drain_timeout_seconds: Option<u32>,
         expect_proxy_flag: bool,
         no_expect_proxy_flag: bool,
     ) -> Result<(), CtlError> {
@@ -1568,6 +1585,7 @@ impl CommandManager {
             front_timeout,
             back_timeout,
             connect_timeout,
+            drain_timeout_seconds,
         };
         self.send_request(RequestType::UpdateTcpListener(patch).into())
     }

@@ -483,6 +483,7 @@ impl std::fmt::Debug for command::HttpListenerConfig {
             .field("send_x_real_ip", &self.send_x_real_ip)
             .field("forwarded_headers", &self.forwarded_headers)
             .field("h2c_prior_knowledge", &self.h2c_prior_knowledge)
+            .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .finish_non_exhaustive()
     }
 }
@@ -513,6 +514,7 @@ impl std::fmt::Debug for command::UpdateHttpListenerConfig {
             .field("answers_value_len", &answers_value_len)
             .field("forwarded_headers", &self.forwarded_headers)
             .field("h2c_prior_knowledge", &self.h2c_prior_knowledge)
+            .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .finish_non_exhaustive()
     }
 }
@@ -553,6 +555,7 @@ impl std::fmt::Debug for command::UpdateHttpsListenerConfig {
             .field("answers_value_len", &answers_value_len)
             .field("forwarded_headers", &self.forwarded_headers)
             .field("client_auth_policy", &self.client_auth_policy)
+            .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .finish_non_exhaustive()
     }
 }
@@ -682,6 +685,7 @@ impl std::fmt::Debug for command::HttpsListenerConfig {
                 "h2_graceful_shutdown_deadline_seconds",
                 &self.h2_graceful_shutdown_deadline_seconds,
             )
+            .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .field(
                 "h2_max_window_update_stream0_per_window",
                 &self.h2_max_window_update_stream0_per_window,

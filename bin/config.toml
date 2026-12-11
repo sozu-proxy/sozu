@@ -374,6 +374,14 @@ address = "0.0.0.0:8080"
 # When false, the preface is answered 400. Default: false.
 # h2c_prior_knowledge = false
 
+# How long a WebSocket session keeps forwarding after a soft stop (`sozu
+# shutdown`, or the old worker of an upgrade), in seconds: it ends when a peer
+# closes it, or at this deadline, counted from the soft stop. Other HTTP
+# sessions are not affected. The same key on an HTTPS listener covers wss://.
+# Defaults to 0: the soft stop closes WebSocket sessions at once.
+# See "Draining TCP and WebSocket sessions on soft stop" in doc/configure.md.
+# drain_timeout_seconds = 0
+
 # Example for a HTTPS listener
 [[listeners]]
 protocol = "https"
@@ -647,6 +655,11 @@ cipher_list = [
 # Configures the client socket to receive a PROXY protocol header
 # this option is incompatible with public_address
 # expect_proxy = false
+#
+# How long a TCP session keeps forwarding after a soft stop, in seconds: it
+# ends when a peer closes it, or at this deadline, counted from the soft stop.
+# Defaults to 0: the soft stop closes TCP sessions at once.
+# drain_timeout_seconds = 0
 
 # static configuration for cluster
 #

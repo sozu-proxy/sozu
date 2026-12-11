@@ -1048,7 +1048,8 @@ process, [#1555](https://github.com/sozu-proxy/sozu/issues/1555)) stops the
 listeners from accepting — each proxy's `soft_stop` (`HttpProxy::soft_stop`
 and its siblings) deregisters and drops its listener sockets — then calls
 `Server::shut_down_sessions` once per event-loop turn: each session's
-`shutting_down` says whether it may close now.
+`ProxySession::soft_stop_drain` says whether it may close now. For every session
+but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
 
 - **H2.** The first call sends the advisory `GOAWAY(NO_ERROR, 2^31-1)` at once
   and flushes it (`ConnectionH2::graceful_goaway`), even while a peer header
@@ -1080,16 +1081,36 @@ and its siblings) deregisters and drops its listener sockets — then calls
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::writable` closes the
   frontend once that response is sent.
-- **Targeted close.** A `CloseSessions` request applies the same
+- **Targeted close.** A `CloseSessions` request applies
   `ProxySession::shutting_down` to the sessions holding a backend connection to
   one cluster or backend (`Server::close_sessions`), and
   `Server::drive_closing_sessions` asks those still draining again on every
   100 ms tick, as `Server::shut_down_sessions` does for a soft stop. The worker
-  keeps serving everything else.
-- **TCP.** `TcpSession::shutting_down` answers `true`, as it has since
-  `be5dd44b` (2020-01-10): a TCP session is closed on the first
-  `shut_down_sessions` pass after the soft stop, whatever it still has in
-  flight, with no drain of its own.
+  keeps serving everything else. It never asks `soft_stop_drain`, so it closes a
+  TCP or WebSocket session at once whatever its listener's
+  `drain_timeout_seconds`.
+- **TCP and WebSocket.** A pipe has no point where it may end on its own terms.
+  Without `drain_timeout_seconds` on its listener, or with `0`,
+  `TcpSession::shutting_down` answers `true`, as it has since `be5dd44b`
+  (2020-01-10), and so does a session an HTTP or HTTPS listener upgraded
+  (`HttpStateMachine::WebSocket`, through `Pipe`'s default): it is closed on the
+  first `shut_down_sessions` pass after the soft stop, whatever it still has in
+  flight. When the listener sets it
+  ([#1982](https://github.com/sozu-proxy/sozu/issues/1982)),
+  `TcpSession::soft_stop_drain`, and `HttpSession::soft_stop_drain` or
+  `HttpsSession::soft_stop_drain` for a WebSocket, answer through
+  `SoftStopDrain::for_pipe` (`lib/src/lib.rs`): `Draining` until
+  `drain_timeout_seconds` after the `SoftStop` reached the worker
+  (`Server::soft_stop_at`), then `Expired`, which closes the session. Until
+  then the pipe forwards both ways as usual and ends when a peer closes it
+  (`Pipe::check_connections`). The timeout is read from the listener on every
+  pass (`TcpListener::drain_timeout`, `HttpListener::drain_timeout`,
+  `HttpsListener::drain_timeout`), through the `Rc` the session holds once the
+  soft stop has taken the listener out of the proxy's map. Each pass sets
+  `server.drain.tcp_sessions` and `server.drain.websocket_sessions` to the
+  sessions still draining, counted afresh rather than decremented so they
+  cannot underflow, and logs at `info` once when the drain starts and on every
+  pass whose deadline closes sessions.
 - **UDP.** The listener session is not a connection and answers `false`; the
   soft stop is `UdpProxy::notify`'s `SoftStop` arm, and it is active. It puts
   every flow manager in `Drain` (no new flow is admitted), then closes every
@@ -1134,7 +1155,8 @@ worker's answer, the draining one's included, and the address stays served by th
 workers that are not draining.
 
 A hard stop (`sozu shutdown --hard`, or a second `SIGTERM` during a soft stop)
-closes every session at once.
+closes every session at once, a draining TCP or WebSocket session included: the
+worker leaves its event loop and its process exits.
 
 ## 13. Hot reconfiguration and upgrades
 

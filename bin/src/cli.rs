@@ -1302,6 +1302,11 @@ pub enum HttpListenerCmd {
             help = "serve cleartext HTTP/2 to clients that open with the HTTP/2 connection preface (prior knowledge); others stay HTTP/1.x"
         )]
         h2c_prior_knowledge: bool,
+        #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
     },
     #[clap(name = "remove")]
     Remove {
@@ -1481,6 +1486,11 @@ pub enum HttpListenerCmd {
         )]
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
+        #[clap(
             long,
             help = "Maximum unsolicited connection-level (stream 0) WINDOW_UPDATE frames per window, beyond two per DATA frame sent (must be >= 1)"
         )]
@@ -1593,6 +1603,11 @@ pub enum HttpsListenerCmd {
             help = "forwarding header family added to every forwarded request (default: both)"
         )]
         forwarded_headers: Option<ForwardedHeadersArg>,
+        #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
     },
     #[clap(name = "remove")]
     Remove {
@@ -1790,6 +1805,11 @@ pub enum HttpsListenerCmd {
         )]
         h2_graceful_shutdown_deadline_seconds: Option<u32>,
         #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
+        #[clap(
             long,
             help = "Maximum unsolicited connection-level (stream 0) WINDOW_UPDATE frames per window, beyond two per DATA frame sent (must be >= 1)"
         )]
@@ -1906,6 +1926,11 @@ pub enum TcpListenerCmd {
             help = "Maximum bytes buffered while prereading the TLS ClientHello looking for the SNI extension. Only meaningful once at least one SNI-scoped TCP frontend targets this listener; clamped to buffer_size at runtime. Defaults to 16384. Not patchable via 'listener tcp update' — remove and re-add the listener to change it."
         )]
         sni_preread_max_bytes: Option<u32>,
+        #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets a TCP session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
     },
     #[clap(name = "remove")]
     Remove {
@@ -1977,6 +2002,11 @@ pub enum TcpListenerCmd {
             help = "maximum time to connect to a backend server, in seconds"
         )]
         connect_timeout: Option<u32>,
+        #[clap(
+            long = "drain-timeout-seconds",
+            help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets a TCP session keep forwarding before closing it; 0 closes it at once (default)"
+        )]
+        drain_timeout_seconds: Option<u32>,
 
         // Paired boolean flags — fold to Option<bool> in the request builder
         #[clap(long = "expect-proxy", action = ArgAction::SetTrue, overrides_with = "no_expect_proxy",
@@ -2388,6 +2418,88 @@ mod tests {
             ListenerCmd::Udp {
                 cmd: UdpListenerCmd::Remove { interface, .. },
             } => assert_eq!(interface, None, "--interface stays optional"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// sozu#1982: `--drain-timeout-seconds` is accepted on `add` and `update`
+    /// of TCP, HTTP and HTTPS listeners, and is absent when not given.
+    #[test]
+    fn listener_commands_parse_the_drain_timeout_flag() {
+        use super::*;
+
+        let parse = |args: &[&str]| -> ListenerCmd {
+            let mut argv = vec!["sozu", "listener"];
+            argv.extend_from_slice(args);
+            match Args::try_parse_from(argv)
+                .expect("clap should accept --drain-timeout-seconds")
+                .cmd
+            {
+                SubCmd::Listener { cmd } => cmd,
+                other => panic!("expected a listener subcommand, got {other:?}"),
+            }
+        };
+        let drain = ["--drain-timeout-seconds", "30"];
+        let with = |protocol: &str, verb: &str, address: &str| {
+            let mut args = vec![protocol, verb, "-a", address];
+            args.extend_from_slice(&drain);
+            parse(&args)
+        };
+
+        for cmd in [
+            with("tcp", "add", "0.0.0.0:5432"),
+            with("tcp", "update", "0.0.0.0:5432"),
+            with("http", "add", "0.0.0.0:80"),
+            with("http", "update", "0.0.0.0:80"),
+            with("https", "add", "0.0.0.0:443"),
+            with("https", "update", "0.0.0.0:443"),
+        ] {
+            let drain_timeout_seconds = match cmd {
+                ListenerCmd::Tcp {
+                    cmd:
+                        TcpListenerCmd::Add {
+                            drain_timeout_seconds,
+                            ..
+                        }
+                        | TcpListenerCmd::Update {
+                            drain_timeout_seconds,
+                            ..
+                        },
+                } => drain_timeout_seconds,
+                ListenerCmd::Http {
+                    cmd:
+                        HttpListenerCmd::Add {
+                            drain_timeout_seconds,
+                            ..
+                        }
+                        | HttpListenerCmd::Update {
+                            drain_timeout_seconds,
+                            ..
+                        },
+                } => drain_timeout_seconds,
+                ListenerCmd::Https {
+                    cmd:
+                        HttpsListenerCmd::Add {
+                            drain_timeout_seconds,
+                            ..
+                        }
+                        | HttpsListenerCmd::Update {
+                            drain_timeout_seconds,
+                            ..
+                        },
+                } => drain_timeout_seconds,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(drain_timeout_seconds, Some(30));
+        }
+        match parse(&["tcp", "update", "-a", "0.0.0.0:5432"]) {
+            ListenerCmd::Tcp {
+                cmd:
+                    TcpListenerCmd::Update {
+                        drain_timeout_seconds,
+                        ..
+                    },
+            } => assert_eq!(drain_timeout_seconds, None, "the flag stays optional"),
             other => panic!("unexpected {other:?}"),
         }
     }

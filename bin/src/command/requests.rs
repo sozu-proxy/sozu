@@ -6236,6 +6236,7 @@ fn format_patch_diff_http(
     diff_opt_copy!(h2_stream_refusal_percent);
     diff_opt_copy!(h2_stream_idle_timeout_seconds);
     diff_opt_copy!(h2_graceful_shutdown_deadline_seconds);
+    diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
     if let Some(v) = p.forwarded_headers {
@@ -6364,6 +6365,7 @@ fn format_patch_diff_https(
     diff_opt_copy!(h2_stream_refusal_percent);
     diff_opt_copy!(h2_stream_idle_timeout_seconds);
     diff_opt_copy!(h2_graceful_shutdown_deadline_seconds);
+    diff_opt_copy!(drain_timeout_seconds);
     diff_opt_copy!(h2_max_window_update_stream0_per_window);
     diff_opt_str!(sozu_id_header);
     if let Some(v) = p.forwarded_headers {
@@ -6409,6 +6411,13 @@ fn format_patch_diff_tcp(
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
+    if let Some(v) = p.drain_timeout_seconds {
+        let old = current
+            .and_then(|c| c.drain_timeout_seconds)
+            .map(|o| o.to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        parts.push(format!("drain_timeout_seconds={old}→{v}"));
+    }
     if parts.is_empty() {
         "(no-op)".to_owned()
     } else {

@@ -577,9 +577,18 @@ pub mod rustls {
     pub const WRITE_INFINITE_LOOP_ERROR: &str = "rustls.write.infinite_loop.error";
 }
 
-/// Worker liveness gauge, emitted by the server tick.
+/// Worker liveness gauge, emitted by the server tick, and the soft-stop drain
+/// gauges, emitted by `Server::shut_down_sessions` on every pass of a soft
+/// stop.
 pub mod server {
     pub const LIVE: &str = "server.live";
+    /// TCP sessions a soft stop keeps forwarding under their listener's
+    /// `drain_timeout_seconds`, counted afresh on every pass: never
+    /// decremented, so it cannot underflow.
+    pub const DRAIN_TCP_SESSIONS: &str = "server.drain.tcp_sessions";
+    /// WebSocket sessions (`ws://` and `wss://`) a soft stop keeps forwarding
+    /// under their listener's `drain_timeout_seconds`, counted the same way.
+    pub const DRAIN_WEBSOCKET_SESSIONS: &str = "server.drain.websocket_sessions";
 }
 
 /// Generic session-level counters.
