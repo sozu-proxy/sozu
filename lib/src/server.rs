@@ -4039,6 +4039,13 @@ impl Server {
         // `BackendSource for BackendMap`, which is how the legacy
         // `udp.health.fail_open` the helper falls back on takes effect.
         backends.set_fail_open_for_cluster(&cluster.cluster_id, cluster.effective_fail_open());
+        // Every `AddCluster` sets it, so an upsert without the field puts the
+        // cluster's backends back to unlimited, as it resets the policy and
+        // the sharding above (sozu-proxy/sozu#1984).
+        backends.set_max_connections_per_backend_for_cluster(
+            &cluster.cluster_id,
+            cluster.max_connections_per_backend,
+        );
         // A UDP cluster carries no `health_check`: its health lives in
         // `udp.health`, so every `AddCluster` it receives clears the HTTP/TCP
         // health check, and clearing it resets the backends its probes marked
@@ -4071,7 +4078,8 @@ impl Server {
             add_backend.load_balancing_parameters,
             add_backend.backup,
         )
-        .with_unix_path(add_backend.unix_path.clone());
+        .with_unix_path(add_backend.unix_path.clone())
+        .with_max_connections(add_backend.max_connections);
         self.backends
             .borrow_mut()
             .add_backend(&add_backend.cluster_id, new_backend);
@@ -8316,6 +8324,7 @@ mod listener_lifecycle_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         });
@@ -10106,6 +10115,7 @@ mod add_cluster_validation_tests {
                     sticky_id: None,
                     backup: None,
                     unix_path: None,
+                    max_connections: None,
                 })
                 .into(),
             });
@@ -10301,6 +10311,7 @@ mod remove_health_check_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         });
@@ -10390,6 +10401,7 @@ mod remove_health_check_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         };
@@ -10476,6 +10488,7 @@ mod remove_health_check_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         });
@@ -10540,6 +10553,7 @@ mod remove_health_check_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         });
@@ -10679,6 +10693,7 @@ mod fail_open_tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             })
             .into(),
         }
@@ -10821,6 +10836,127 @@ mod fail_open_tests {
 /// `RemoveCluster` removes the cluster's frontends and backends from the
 /// worker's proxies, the way `ConfigState::remove_cluster`
 /// (`command/src/state.rs`) removes them from the state.
+/// Per-backend connection caps reach the worker's `BackendMap` through
+/// `AddCluster` and `AddBackend`, and survive a new worker's replay of the
+/// initial state (sozu-proxy/sozu#1984).
+#[cfg(test)]
+mod max_connections_tests {
+    use sozu_command::{proto::command::LoadBalancingParams, state::ConfigState};
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+
+    const CLUSTER: &str = "capped";
+
+    fn cluster(max_connections_per_backend: Option<u32>) -> Request {
+        RequestType::AddCluster(Cluster {
+            cluster_id: CLUSTER.to_owned(),
+            max_connections_per_backend,
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn backend(index: u16, max_connections: Option<u32>) -> Request {
+        RequestType::AddBackend(AddBackend {
+            cluster_id: CLUSTER.to_owned(),
+            backend_id: format!("{CLUSTER}-{index}"),
+            address: SocketAddr::from(([127, 0, 0, 1], 23_400 + index)).into(),
+            load_balancing_parameters: Some(LoadBalancingParams::default()),
+            sticky_id: None,
+            backup: None,
+            unix_path: None,
+            max_connections,
+        })
+        .into()
+    }
+
+    fn send(server: &mut Server, request: Request) {
+        server.notify_proxys(WorkerRequest {
+            id: "test-max-connections".to_owned(),
+            content: request,
+        });
+    }
+
+    fn cluster_default(server: &Server) -> Option<u32> {
+        server.backends.borrow().backends[CLUSTER].max_connections_per_backend()
+    }
+
+    /// The own cap of each backend of the cluster, in registration order.
+    fn backend_caps(server: &Server) -> Vec<Option<u32>> {
+        server.backends.borrow().backends[CLUSTER]
+            .backends()
+            .iter()
+            .map(|backend| backend.borrow().max_connections)
+            .collect()
+    }
+
+    /// TO SEE THIS RED: drop the `set_max_connections_per_backend_for_cluster`
+    /// call from `Server::add_cluster`.
+    #[test]
+    fn add_cluster_sets_the_default_and_an_upsert_without_it_restores_unlimited() {
+        let mut server = bare_server();
+        send(&mut server, cluster(Some(3)));
+        assert_eq!(cluster_default(&server), Some(3));
+        send(&mut server, cluster(Some(0)));
+        assert_eq!(
+            cluster_default(&server),
+            Some(0),
+            "0 is carried as unlimited"
+        );
+        send(&mut server, cluster(Some(5)));
+        send(&mut server, cluster(None));
+        assert_eq!(
+            cluster_default(&server),
+            None,
+            "an AddCluster upsert without the field leaves the backends unlimited"
+        );
+    }
+
+    #[test]
+    fn add_backend_carries_its_own_cap_and_an_upsert_replaces_it() {
+        let mut server = bare_server();
+        send(&mut server, cluster(None));
+        send(&mut server, backend(0, Some(2)));
+        send(&mut server, backend(1, Some(0)));
+        assert_eq!(backend_caps(&server), vec![Some(2), Some(0)]);
+        send(&mut server, backend(0, None));
+        assert_eq!(
+            backend_caps(&server),
+            vec![None, Some(0)],
+            "an upsert replaces the cap of the backend in place"
+        );
+    }
+
+    #[test]
+    fn a_new_worker_replays_both_caps_from_the_initial_state() {
+        let mut state = ConfigState::new();
+        for request in [
+            cluster(Some(4)),
+            backend(0, None),
+            backend(1, Some(0)),
+            backend(2, Some(7)),
+        ] {
+            state
+                .dispatch(&request)
+                .expect("the main state accepts the order");
+        }
+
+        let mut server = bare_server();
+        server
+            .replay_initial_state(state.produce_initial_state())
+            .expect("the replay succeeds");
+        assert_eq!(cluster_default(&server), Some(4));
+        assert_eq!(backend_caps(&server), vec![None, Some(0), Some(7)]);
+        let limits: Vec<Option<usize>> = server.backends.borrow().backends[CLUSTER]
+            .backends()
+            .iter()
+            .map(|backend| backend.borrow().connection_limit(Some(4)))
+            .collect();
+        assert_eq!(limits, vec![Some(4), None, Some(7)]);
+    }
+}
+
 #[cfg(test)]
 mod remove_cluster_cascade_tests {
     use sozu_command::{
@@ -13406,6 +13542,7 @@ mod initial_protected_bootstrap_tests {
                     sticky_id: None,
                     backup: None,
                     unix_path: None,
+                    max_connections: None,
                 }),
             ),
         );

@@ -68,6 +68,14 @@ pub mod backend {
     /// backend able to take a connection, refused by the cluster's `STRICT`
     /// mode (HTTP answers 503, TCP closes).
     pub const SHARD_EXHAUSTED: &str = "backend.shard.exhausted";
+    /// Per-backend connection caps (sozu-proxy/sozu#1984), per cluster: a
+    /// selection that left out at least one backend at its `max_connections`
+    /// and selected another backend.
+    pub const MAX_CONNECTIONS_SKIPPED: &str = "backend.max_connections.skipped";
+    /// Per-backend connection caps, per cluster: a selection refused because
+    /// every backend that could take a connection was at its
+    /// `max_connections` (HTTP answers 503, TCP closes). Not a health event.
+    pub const MAX_CONNECTIONS_EXHAUSTED: &str = "backend.max_connections.exhausted";
 
     // Connection-lifecycle transition counters, emitted per
     // `(cluster_id, backend_id)` from both proxies: the mux (H1 and H2) and

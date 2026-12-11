@@ -194,6 +194,7 @@ impl From<Backend> for AddBackend {
             load_balancing_parameters: val.load_balancing_parameters,
             backup: val.backup,
             unix_path: val.unix_path,
+            max_connections: val.max_connections,
         };
 
         // POST: backend identity (cluster + backend id) and the wire address
@@ -460,6 +461,12 @@ pub struct Backend {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unix_path: Option<String>,
+    /// The backend's own connection cap, see `AddBackend::max_connections`
+    /// (`command/src/command.proto`): `None` inherits the cluster's
+    /// `max_connections_per_backend`, `Some(0)` is explicitly unlimited.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
 }
 
 impl Ord for Backend {
@@ -475,6 +482,7 @@ impl Ord for Backend {
             && self.load_balancing_parameters == o.load_balancing_parameters
             && self.backup == o.backup
             && self.unix_path == o.unix_path
+            && self.max_connections == o.max_connections
             && self.address == o.address;
 
         let ordering = self
@@ -488,6 +496,7 @@ impl Ord for Backend {
             )
             .then(self.backup.cmp(&o.backup))
             .then(self.unix_path.cmp(&o.unix_path))
+            .then(self.max_connections.cmp(&o.max_connections))
             .then(socketaddr_cmp(&self.address, &o.address));
 
         debug_assert_eq!(
@@ -517,6 +526,7 @@ impl Backend {
             load_balancing_parameters: self.load_balancing_parameters,
             backup: self.backup,
             unix_path: self.unix_path,
+            max_connections: self.max_connections,
         };
 
         // POST: identity (backend id) and wire address are preserved — same

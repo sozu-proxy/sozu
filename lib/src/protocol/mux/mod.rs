@@ -3988,8 +3988,12 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 // A cluster that has backends, none of them
                                 // selectable, is in an outage: its backends
                                 // failed their health checks or the
-                                // connections Sōzu opened to them. A cluster
-                                // with no backend at all is a routing miss.
+                                // connections Sōzu opened to them. Or it is
+                                // saturated, every backend at its
+                                // `max_connections` (sozu-proxy/sozu#1984),
+                                // which counts the same way for the H2 RST
+                                // caps. A cluster with no backend at all is
+                                // a routing miss.
                                 stream.context.backends_unavailable = self
                                     .backends
                                     .borrow()

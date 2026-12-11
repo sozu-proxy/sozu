@@ -63,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         load_balancing_parameters: Some(LoadBalancingParams::default()),
         backup: None,
         unix_path: None,
+        max_connections: None,
     };
 
     // a backend belongs to its cluster: the worker refuses one of an unknown cluster
@@ -154,6 +155,7 @@ fn main() -> anyhow::Result<()> {
         load_balancing_parameters: Some(LoadBalancingParams::default()),
         backup: None,
         unix_path: None,
+        max_connections: None,
     };
 
     command2.write_message(&WorkerRequest {
@@ -212,6 +214,7 @@ fn main() -> anyhow::Result<()> {
         load_balancing_parameters: Some(LoadBalancingParams::default()),
         backup: None,
         unix_path: None,
+        max_connections: None,
     };
 
     command2.write_message(&WorkerRequest {

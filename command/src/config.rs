@@ -3774,6 +3774,12 @@ pub struct FileClusterConfig {
     /// `Cluster::effective_fail_open` (`command/src/proto/mod.rs`).
     #[serde(default)]
     pub fail_open: Option<bool>,
+    /// Default connection cap, per worker, of every backend of this cluster
+    /// that sets no `max_connections` of its own (sozu-proxy/sozu#1984).
+    /// `None` or `0` leaves those backends unlimited. See
+    /// `Cluster::max_connections_per_backend` (`command/src/command.proto`).
+    #[serde(default)]
+    pub max_connections_per_backend: Option<u32>,
 }
 
 /// UDP backend health-check configuration, parsed from
@@ -3860,6 +3866,11 @@ pub struct BackendConfig {
     /// abstract namespace) instead of `address`, which then only identifies
     /// the backend within its cluster and must be unique there.
     pub unix_path: Option<String>,
+    /// The most connections each worker keeps open to this backend
+    /// (sozu-proxy/sozu#1984). `None` inherits the cluster's
+    /// `max_connections_per_backend`, `Some(0)` is explicitly unlimited.
+    #[serde(default)]
+    pub max_connections: Option<u32>,
 }
 
 /// Check the `unix_path` of a cluster's backends: each parses, and each unix
@@ -3916,6 +3927,11 @@ pub struct FileBackendConfig {
     /// Carried unchanged onto every backend this entry resolves to; see
     /// [`BackendConfig::unix_path`].
     pub unix_path: Option<String>,
+    /// Carried unchanged onto every backend this entry resolves to, so a
+    /// `host:port` caps each resolved address on its own; see
+    /// [`BackendConfig::max_connections`].
+    #[serde(default)]
+    pub max_connections: Option<u32>,
 }
 
 /// Whether `host` is spelled like a legacy `inet_aton` address: every
@@ -3977,6 +3993,7 @@ impl FileBackendConfig {
                         .unwrap_or_else(|| format!("{cluster_id}-{index}-{address}")),
                 ),
                 unix_path: self.unix_path.clone(),
+                max_connections: self.max_connections,
             }]);
         }
 
@@ -4034,6 +4051,7 @@ impl FileBackendConfig {
                     None => format!("{cluster_id}-{}-{address}", self.address),
                 }),
                 unix_path: self.unix_path.clone(),
+                max_connections: self.max_connections,
             })
             .collect();
 
@@ -4251,6 +4269,7 @@ impl FileClusterConfig {
                     shard_mode: self.shard_mode,
                     max_connection_attempts: self.max_connection_attempts,
                     fail_open: self.fail_open,
+                    max_connections_per_backend: self.max_connections_per_backend,
                 }))
             }
             FileClusterProtocolConfig::Http => {
@@ -4310,6 +4329,7 @@ impl FileClusterConfig {
                     shard_mode: self.shard_mode,
                     max_connection_attempts: self.max_connection_attempts,
                     fail_open: self.fail_open,
+                    max_connections_per_backend: self.max_connections_per_backend,
                 }))
             }
         }
@@ -4575,6 +4595,9 @@ pub struct HttpClusterConfig {
     /// See [`FileClusterConfig::fail_open`].
     #[serde(default)]
     pub fail_open: Option<bool>,
+    /// See [`FileClusterConfig::max_connections_per_backend`].
+    #[serde(default)]
+    pub max_connections_per_backend: Option<u32>,
 }
 
 impl HttpClusterConfig {
@@ -4614,6 +4637,7 @@ impl HttpClusterConfig {
                 shard_mode: self.shard_mode.map(|mode| mode as i32),
                 max_connection_attempts: self.max_connection_attempts,
                 fail_open: self.fail_open,
+                max_connections_per_backend: self.max_connections_per_backend,
             })
             .into(),
         ];
@@ -4639,6 +4663,7 @@ impl HttpClusterConfig {
                     sticky_id: backend.sticky_id.clone(),
                     backup: backend.backup,
                     unix_path: backend.unix_path.clone(),
+                    max_connections: backend.max_connections,
                 })
                 .into(),
             );
@@ -4757,6 +4782,9 @@ pub struct TcpClusterConfig {
     /// See [`FileClusterConfig::fail_open`].
     #[serde(default)]
     pub fail_open: Option<bool>,
+    /// See [`FileClusterConfig::max_connections_per_backend`].
+    #[serde(default)]
+    pub max_connections_per_backend: Option<u32>,
 }
 
 impl TcpClusterConfig {
@@ -4797,6 +4825,7 @@ impl TcpClusterConfig {
                 shard_mode: self.shard_mode.map(|mode| mode as i32),
                 max_connection_attempts: self.max_connection_attempts,
                 fail_open: self.fail_open,
+                max_connections_per_backend: self.max_connections_per_backend,
             })
             .into(),
         ];
@@ -4845,6 +4874,7 @@ impl TcpClusterConfig {
                     sticky_id: backend.sticky_id.clone(),
                     backup: backend.backup,
                     unix_path: backend.unix_path.clone(),
+                    max_connections: backend.max_connections,
                 })
                 .into(),
             );
@@ -7887,6 +7917,7 @@ mod tests {
                     backup: None,
                     backend_id: Some("cluster-0-127.0.0.1:8080".to_owned()),
                     unix_path: None,
+                    max_connections: None,
                 },
                 BackendConfig {
                     address: "[::1]:8081".parse().unwrap(),
@@ -7895,6 +7926,7 @@ mod tests {
                     backup: None,
                     backend_id: Some("six".to_owned()),
                     unix_path: None,
+                    max_connections: None,
                 },
             ]
         );
@@ -7977,6 +8009,7 @@ mod tests {
                 backup: None,
                 backend_id: None,
                 unix_path: None,
+                max_connections: None,
             };
             let error = entry
                 .resolve("cluster", 0, &shorthand)
@@ -8011,6 +8044,7 @@ mod tests {
                 backup: None,
                 backend_id: None,
                 unix_path: None,
+                max_connections: None,
             };
             let error = entry
                 .resolve("cluster", 0, &unreachable)
@@ -8035,6 +8069,7 @@ mod tests {
             backup: Some(true),
             backend_id: None,
             unix_path: None,
+            max_connections: None,
         };
         let backends = entry
             .resolve("cluster", 2, &unreachable)
@@ -8071,6 +8106,7 @@ mod tests {
                 backup: None,
                 backend_id: None,
                 unix_path: None,
+                max_connections: None,
             };
             let backends = entry
                 .resolve("cluster", 0, &resolver)
@@ -8147,6 +8183,7 @@ mod tests {
             backup: None,
             backend_id: None,
             unix_path: Some("/run/app.sock".to_owned()),
+            max_connections: None,
         };
         let v4: SocketAddr = "10.0.0.2:8080".parse().unwrap();
         let v6: SocketAddr = "[fd00::1]:8080".parse().unwrap();
@@ -8178,6 +8215,7 @@ mod tests {
             backup: Some(true),
             backend_id: Some("ingress".to_owned()),
             unix_path: None,
+            max_connections: None,
         };
         let v4: SocketAddr = "10.0.0.2:8080".parse().unwrap();
         let v6: SocketAddr = "[fd00::1]:8080".parse().unwrap();
@@ -8194,6 +8232,7 @@ mod tests {
                     backup: Some(true),
                     backend_id: Some(format!("ingress-{v4}")),
                     unix_path: None,
+                    max_connections: None,
                 },
                 BackendConfig {
                     address: v6,
@@ -8202,6 +8241,7 @@ mod tests {
                     backup: Some(true),
                     backend_id: Some(format!("ingress-{v6}")),
                     unix_path: None,
+                    max_connections: None,
                 },
             ]
         );
@@ -11763,6 +11803,147 @@ mod tests {
             "the same table with a boolean parses"
         );
         assert!(parse("\"no\"").is_err(), "fail_open is a boolean");
+    }
+
+    /// sozu-proxy/sozu#1984: `max_connections_per_backend` on a cluster table
+    /// and `max_connections` on a backend entry reach `AddCluster` and
+    /// `AddBackend`, for HTTP and TCP clusters, with an unset key staying
+    /// unset (inherit, or unlimited) and `0` carried as given.
+    #[test]
+    fn connection_caps_parse_from_the_cluster_table_and_the_backend_entries() {
+        let config_with = |cluster: &str| -> Result<Config, String> {
+            let toml_content = format!(
+                r#"
+            command_socket = "/tmp/sozu.sock"
+            saved_state    = "./state.json"
+            worker_count   = 1
+
+            [[listeners]]
+            protocol = "http"
+            address  = "127.0.0.1:8080"
+
+            [[listeners]]
+            protocol = "tcp"
+            address  = "127.0.0.1:8081"
+
+            [clusters.api]
+            protocol       = "http"
+            load_balancing = "ROUND_ROBIN"
+            {cluster}
+            frontends = [
+              {{ address = "127.0.0.1:8080", hostname = "example.com" }}
+            ]
+            backends = [
+              {{ address = "10.0.0.1:8080", max_connections = 2 }},
+              {{ address = "10.0.0.2:8080", max_connections = 0 }},
+              {{ address = "10.0.0.3:8080" }},
+            ]
+
+            [clusters.db]
+            protocol       = "tcp"
+            load_balancing = "ROUND_ROBIN"
+            {cluster}
+            frontends = [ {{ address = "127.0.0.1:8081" }} ]
+            backends = [
+              {{ address = "10.0.1.1:5432", max_connections = 1 }},
+              {{ address = "10.0.1.2:5432" }},
+            ]
+        "#
+            );
+            let file_config: FileConfig =
+                toml::from_str(&toml_content).map_err(|error| error.to_string())?;
+            ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .map_err(|error| error.to_string())
+        };
+        // The cluster default and the backend caps each `AddCluster` /
+        // `AddBackend` of `cluster_id` carries, the backends in file order.
+        let caps = |config: &Config, cluster_id: &str| {
+            let mut cluster_default = None;
+            let mut backends = Vec::new();
+            for message in config
+                .generate_config_messages()
+                .expect("Could not generate config messages")
+            {
+                match message.content.request_type {
+                    Some(RequestType::AddCluster(cluster)) if cluster.cluster_id == cluster_id => {
+                        cluster_default = Some(cluster.max_connections_per_backend);
+                    }
+                    Some(RequestType::AddBackend(backend)) if backend.cluster_id == cluster_id => {
+                        backends.push(backend.max_connections);
+                    }
+                    _ => {}
+                }
+            }
+            (cluster_default.expect("the cluster is added"), backends)
+        };
+
+        let unset = config_with("").expect("a config without a cluster cap loads");
+        assert_eq!(
+            caps(&unset, "api"),
+            (None, vec![Some(2), Some(0), None]),
+            "an unset cluster default stays unset; backend caps are carried as given"
+        );
+        assert_eq!(caps(&unset, "db"), (None, vec![Some(1), None]));
+
+        let set = config_with("max_connections_per_backend = 16").expect("a cluster cap loads");
+        assert_eq!(caps(&set, "api"), (Some(16), vec![Some(2), Some(0), None]));
+        assert_eq!(caps(&set, "db"), (Some(16), vec![Some(1), None]));
+        match set.clusters.get("api") {
+            Some(ClusterConfig::Http(http)) => {
+                assert_eq!(http.max_connections_per_backend, Some(16));
+                assert_eq!(http.backends[0].max_connections, Some(2));
+            }
+            other => panic!("expected the HTTP cluster, got {other:?}"),
+        }
+        match set.clusters.get("db") {
+            Some(ClusterConfig::Tcp(tcp)) => {
+                assert_eq!(tcp.max_connections_per_backend, Some(16));
+                assert_eq!(tcp.backends[0].max_connections, Some(1));
+            }
+            other => panic!("expected the TCP cluster, got {other:?}"),
+        }
+
+        for invalid in [
+            "max_connections_per_backend = -1",
+            "max_connections_per_backend = \"16\"",
+            "max_connections_per_backend = 4294967296",
+        ] {
+            assert!(
+                config_with(invalid).is_err(),
+                "{invalid} must be refused: the cap is a u32"
+            );
+        }
+    }
+
+    /// #1984 + #347: a `host:port` backend entry caps every address it
+    /// expands to on its own, as a socket-address literal is capped.
+    #[test]
+    fn every_expanded_backend_keeps_its_connection_cap() {
+        let entry = |address: &str| FileBackendConfig {
+            address: address.to_owned(),
+            weight: None,
+            sticky_id: None,
+            backup: None,
+            backend_id: None,
+            unix_path: None,
+            max_connections: Some(3),
+        };
+        let v4: SocketAddr = "10.0.0.2:8080".parse().unwrap();
+        let v6: SocketAddr = "[fd00::1]:8080".parse().unwrap();
+        let expanded = entry("ingress:8080")
+            .expand("cluster", vec![v4, v6])
+            .expect("two addresses expand");
+        assert_eq!(expanded.len(), 2);
+        assert!(
+            expanded
+                .iter()
+                .all(|backend| backend.max_connections == Some(3))
+        );
+        let literal = entry("127.0.0.1:8080")
+            .resolve("cluster", 0, &system_resolver)
+            .expect("a literal resolves");
+        assert_eq!(literal[0].max_connections, Some(3));
     }
 
     /// A budget allowing no attempt, or more than the attempt counters hold,

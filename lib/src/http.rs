@@ -2685,6 +2685,7 @@ mod tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             };
             command
                 .write_message(&WorkerRequest {
@@ -2818,6 +2819,7 @@ mod tests {
                 load_balancing_parameters: Some(LoadBalancingParams::default()),
                 sticky_id: None,
                 unix_path: None,
+                max_connections: None,
             };
             command
                 .write_message(&WorkerRequest {

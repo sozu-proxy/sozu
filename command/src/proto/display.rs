@@ -801,6 +801,26 @@ fn shuffle_sharding_label(cluster: &Cluster) -> String {
     }
 }
 
+/// A cluster's default per-backend connection cap, for the cluster table:
+/// `unlimited` when unset or `0`, the cap otherwise (sozu-proxy/sozu#1984).
+fn cluster_backend_cap_label(cluster: &Cluster) -> String {
+    match cluster.max_connections_per_backend {
+        None | Some(0) => String::from("unlimited"),
+        Some(cap) => cap.to_string(),
+    }
+}
+
+/// A backend's own connection cap, for the backend table: `cluster` when it
+/// inherits the cluster's `max_connections_per_backend`, `unlimited` for an
+/// explicit `0`, the cap otherwise.
+fn backend_cap_label(max_connections: Option<u32>) -> String {
+    match max_connections {
+        None => String::from("cluster"),
+        Some(0) => String::from("unlimited"),
+        Some(cap) => cap.to_string(),
+    }
+}
+
 fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), DisplayError> {
     let mut cluster_table = create_cluster_table(
         vec![
@@ -811,6 +831,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             "shuffle_sharding",
             "max_connection_attempts",
             "fail_open",
+            "max_connections_per_backend",
         ],
         &worker_responses.map,
     );
@@ -820,7 +841,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
     let mut udp_frontend_table = create_cluster_table(vec!["id", "address"], &worker_responses.map);
 
     let mut backend_table = create_cluster_table(
-        vec!["backend id", "IP address", "Backup"],
+        vec!["backend id", "IP address", "Backup", "max connections"],
         &worker_responses.map,
     );
 
@@ -909,6 +930,11 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
                     .map(|conf| conf.effective_fail_open().to_string())
                     .unwrap_or_else(|| String::from("-"))
             ),
+            cell!(
+                configuration
+                    .map(cluster_backend_cap_label)
+                    .unwrap_or_else(|| String::from("-"))
+            ),
         ];
 
         for worker in workers_the_cluster_is_present_on {
@@ -979,6 +1005,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
                     .map(|b| if b { "X" } else { "" })
                     .unwrap_or_else(|| "")
             ),
+            cell!(backend_cap_label(key.max_connections)),
         ];
 
         for val in values {

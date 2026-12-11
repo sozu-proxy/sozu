@@ -3482,6 +3482,7 @@ impl ConfigState {
             load_balancing_parameters: add_backend.load_balancing_parameters,
             backup: add_backend.backup,
             unix_path: add_backend.unix_path.clone(),
+            max_connections: add_backend.max_connections,
         };
         let backends = self.backends.entry(backend.cluster_id.clone()).or_default();
         let backend_id = backend.backend_id.clone();
@@ -8534,6 +8535,7 @@ mod tests {
             sticky_id: Some("sticky".to_string()),
             backup: None,
             unix_path: None,
+            max_connections: None,
         };
 
         state
@@ -15563,5 +15565,130 @@ mod tests {
             Some(3),
             "three AddCluster dispatches must be counted three times"
         );
+    }
+
+    /// sozu-proxy/sozu#1984: a cluster's `max_connections_per_backend` and a
+    /// backend's `max_connections` survive everything that carries the state
+    /// to another process: the saved-state JSON file, its replay through
+    /// `generate_requests`, the protobuf `InitialState` a new worker receives,
+    /// and a diff, which notices a change of either.
+    #[test]
+    fn connection_caps_survive_save_load_replay_and_diff() {
+        use std::io::Read;
+
+        use crate::parser::parse_several_requests;
+
+        let cluster = |max_connections_per_backend: Option<u32>| -> Request {
+            RequestType::AddCluster(Cluster {
+                cluster_id: "capped".to_owned(),
+                max_connections_per_backend,
+                ..Default::default()
+            })
+            .into()
+        };
+        let backend = |index: u16, max_connections: Option<u32>| -> Request {
+            RequestType::AddBackend(AddBackend {
+                cluster_id: "capped".to_owned(),
+                backend_id: format!("capped-{index}"),
+                address: SocketAddress::new_v4(10, 0, 0, 1, 8000 + index),
+                load_balancing_parameters: Some(LoadBalancingParams::default()),
+                sticky_id: None,
+                backup: None,
+                unix_path: None,
+                max_connections,
+            })
+            .into()
+        };
+        let build = |cluster_cap: Option<u32>, caps: [Option<u32>; 3]| {
+            let mut state = ConfigState::new();
+            state.dispatch(&cluster(cluster_cap)).expect("cluster");
+            for (index, cap) in caps.into_iter().enumerate() {
+                state
+                    .dispatch(&backend(index as u16, cap))
+                    .expect("backend");
+            }
+            state
+        };
+        let caps_of = |state: &ConfigState| {
+            let cluster_cap = state.clusters["capped"].max_connections_per_backend;
+            let mut backends: Vec<(String, Option<u32>)> = state.backends["capped"]
+                .iter()
+                .map(|backend| (backend.backend_id.to_owned(), backend.max_connections))
+                .collect();
+            backends.sort();
+            (cluster_cap, backends)
+        };
+
+        let state = build(Some(8), [None, Some(0), Some(3)]);
+        let expected = (
+            Some(8),
+            vec![
+                ("capped-0".to_owned(), None),
+                ("capped-1".to_owned(), Some(0)),
+                ("capped-2".to_owned(), Some(3)),
+            ],
+        );
+        assert_eq!(caps_of(&state), expected);
+
+        // The saved-state file, as `save_state` / `load_state` use it.
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("maxconn.state");
+        let mut file = File::create(&path).expect("the state file");
+        state.write_requests_to_file(&mut file).expect("save");
+        drop(file);
+        let mut saved = Vec::new();
+        File::open(&path)
+            .and_then(|mut file| file.read_to_end(&mut saved))
+            .expect("read back");
+        let (remainder, requests) =
+            parse_several_requests::<WorkerRequest>(&saved).expect("the file parses");
+        assert!(remainder.is_empty());
+        let mut loaded = ConfigState::new();
+        for request in &requests {
+            loaded.dispatch(&request.content).expect("replay");
+        }
+        assert_eq!(
+            caps_of(&loaded),
+            expected,
+            "the saved state keeps both caps"
+        );
+        assert!(loaded.diff(&state).is_empty(), "nothing changed on the way");
+
+        // The protobuf initial state a new worker is started from.
+        let decoded =
+            InitialState::decode(state.produce_initial_state().encode_to_vec().as_slice())
+                .expect("the initial state decodes");
+        let mut replayed = ConfigState::new();
+        for request in &decoded.requests {
+            replayed.dispatch(&request.content).expect("replay");
+        }
+        assert_eq!(caps_of(&replayed), expected, "a new worker gets both caps");
+
+        // A diff carries a change of either cap.
+        let cluster_changed = build(None, [None, Some(0), Some(3)]);
+        let orders = state.diff(&cluster_changed);
+        assert!(
+            orders.iter().any(|order| matches!(
+                &order.request_type,
+                Some(RequestType::AddCluster(cluster))
+                    if cluster.max_connections_per_backend.is_none()
+            )),
+            "a cleared cluster default is re-sent: {orders:?}"
+        );
+        let backend_changed = build(Some(8), [Some(5), Some(0), Some(3)]);
+        let orders = state.diff(&backend_changed);
+        assert!(
+            orders.iter().any(|order| matches!(
+                &order.request_type,
+                Some(RequestType::AddBackend(backend))
+                    if backend.backend_id == "capped-0" && backend.max_connections == Some(5)
+            )),
+            "a new backend cap is re-sent: {orders:?}"
+        );
+        let mut applied = state.clone();
+        for order in &orders {
+            applied.dispatch(order).expect("the diff applies");
+        }
+        assert_eq!(caps_of(&applied), caps_of(&backend_changed));
     }
 }
