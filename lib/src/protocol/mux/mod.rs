@@ -508,7 +508,7 @@ pub enum BackendChange {
 
 /// What the mux observed on an established backend connection, for the
 /// backend's passive failure detection. The core records one only when the
-/// connection's [`BackendId::observes`] it.
+/// connection's `BackendId::observes` accepts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
     /// The backend's final response headers parsed with this status (never

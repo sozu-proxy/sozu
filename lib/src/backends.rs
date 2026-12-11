@@ -254,7 +254,7 @@ impl PassiveError {
 }
 
 /// What one passive observation, or one configuration change, did to a
-/// backend's availability. Published by [`publish_passive_outcome`].
+/// backend's availability. Published by `publish_passive_outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassiveTransition {
     /// Availability did not change.
@@ -1017,7 +1017,7 @@ impl Backend {
     /// reservation it releases is the count that call never took.
     ///
     /// Returns what the failure did to the backend's availability, for the
-    /// caller to publish ([`publish_passive_outcome`]).
+    /// caller to publish (`publish_passive_outcome`).
     pub fn release_failed_dial<R: Rng + ?Sized>(
         &mut self,
         now: Instant,
