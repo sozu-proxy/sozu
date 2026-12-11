@@ -17,9 +17,13 @@
 //! ([`HealthState`](crate::backends::HealthState)), so backend **selection**
 //! (`BackendMap::next_available_backend_with_key`) skips unhealthy backends.
 //! **Fail-open** is inherited: when every backend reads unhealthy the selection
-//! routes over the full configured set rather than black-holing. Flows already
-//! pinned to a now-unhealthy backend stay until idle-timeout (the flow table
-//! pins them; health only steers *new* selections).
+//! routes over the full configured set rather than black-holing, unless the
+//! cluster's fail-open resolves to `false` (`Cluster.fail_open`, else the legacy
+//! `udp.health.fail_open`, see `Cluster::effective_fail_open` in
+//! `command/src/proto/mod.rs`), in which case no new flow is admitted
+//! (sozu-proxy/sozu#1986). Flows already pinned to a now-unhealthy backend stay
+//! until idle-timeout (the flow table pins them; health only steers *new*
+//! selections).
 //!
 //! Everything runs **non-blocking in the event loop** — Sōzu has no worker
 //! background threads. Probes are scheduled off `probe_interval_seconds` and
@@ -80,6 +84,11 @@ pub struct UdpHealthSettings {
 impl UdpHealthSettings {
     /// Build the resolved settings from a proto `UdpHealthConfig`, applying the
     /// documented defaults (rise 2, fall 3, interval 5s, timeout 2s).
+    ///
+    /// `fail_open` is not a probing setting and is not kept here: it decides
+    /// selection, so `Server::add_cluster` (`lib/src/server.rs`) hands it to
+    /// the cluster's `BackendList` through `Cluster::effective_fail_open`
+    /// (`command/src/proto/mod.rs`).
     pub fn from_proto(cfg: &UdpHealthConfig) -> Self {
         UdpHealthSettings {
             tcp_port: cfg.tcp_port.map(|p| p as u16),

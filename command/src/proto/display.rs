@@ -808,6 +808,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             "affinity_key",
             "shuffle_sharding",
             "max_connection_attempts",
+            "fail_open",
         ],
         &worker_responses.map,
     );
@@ -898,6 +899,13 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
                 configuration
                     .and_then(|conf| conf.max_connection_attempts)
                     .map_or_else(|| String::from("global"), |attempts| attempts.to_string())
+            ),
+            // The value selection uses, the UDP fallback and the default
+            // resolved.
+            cell!(
+                configuration
+                    .map(|conf| conf.effective_fail_open().to_string())
+                    .unwrap_or_else(|| String::from("-"))
             ),
         ];
 

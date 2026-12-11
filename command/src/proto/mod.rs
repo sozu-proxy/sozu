@@ -244,7 +244,42 @@ impl std::fmt::Debug for command::Cluster {
             .field("shard_percent", &self.shard_percent)
             .field("shard_min_backends", &self.shard_min_backends)
             .field("shard_mode", &self.shard_mode)
+            .field("max_connection_attempts", &self.max_connection_attempts)
+            .field("fail_open", &self.fail_open)
             .finish_non_exhaustive()
+    }
+}
+
+impl command::Cluster {
+    /// Whether selection fails open on this cluster when health checks hold
+    /// every backend down (sozu-proxy/sozu#1986): the cluster's own
+    /// `fail_open` when it is set; else, on a cluster with a `udp` block, the
+    /// legacy `udp.health.fail_open` when that is set; else `true`, the
+    /// historical behaviour.
+    ///
+    /// Read this rather than the generated `Cluster::fail_open` getter, which
+    /// answers the field's `[default = true]` when it is unset and so ignores
+    /// the UDP fallback. `Server::add_cluster` (`lib/src/server.rs`) hands the
+    /// answer to the worker's backend list, and the cluster table of
+    /// `sozu cluster list` prints it.
+    pub fn effective_fail_open(&self) -> bool {
+        let legacy_udp = self
+            .udp
+            .as_ref()
+            .and_then(|udp| udp.health.as_ref())
+            .and_then(|health| health.fail_open);
+        let effective = self.fail_open.or(legacy_udp).unwrap_or(true);
+        // An explicit cluster value always wins, whatever the UDP block says.
+        debug_assert!(
+            self.fail_open.is_none_or(|explicit| explicit == effective),
+            "an explicit Cluster.fail_open must decide alone"
+        );
+        // Only an explicit `false` somewhere can turn fail-open off.
+        debug_assert!(
+            effective || self.fail_open == Some(false) || legacy_udp == Some(false),
+            "fail-open is off only when a field says so"
+        );
+        effective
     }
 }
 

@@ -673,6 +673,13 @@ pub enum ClusterCmd {
             help = "How many backend connections a request to this cluster may try, the first included, before it is answered 503, or a TCP session is closed (1..=255). Defaults to the global max_connection_attempts."
         )]
         max_connection_attempts: Option<u32>,
+        // Paired boolean flags — fold to Option<bool> in the request builder
+        #[clap(long = "fail-open", action = ArgAction::SetTrue, overrides_with = "no_fail_open",
+               help = "When health checks mark every backend down, route to them anyway (the default)")]
+        fail_open: bool,
+        #[clap(long = "no-fail-open", action = ArgAction::SetTrue, overrides_with = "fail_open",
+               help = "When health checks mark every backend down, refuse: answer 503 (HTTP), close the connection (TCP) or drop the new flow (UDP)")]
+        no_fail_open: bool,
     },
     #[clap(
         name = "h2",
@@ -2525,6 +2532,50 @@ mod tests {
 
         assert_eq!(port(&[]), None);
         assert_eq!(port(&["--mode", "tcp", "--port", "8081"]), Some(8081));
+    }
+
+    /// `sozu cluster add` leaves fail-open unset by default; `--no-fail-open`
+    /// and `--fail-open` set it, and the last of the pair wins
+    /// (sozu-proxy/sozu#1986).
+    #[test]
+    fn cluster_add_parses_the_fail_open_pair() {
+        use super::*;
+
+        let flags = |extra: &[&str]| -> (bool, bool) {
+            let mut argv = vec![
+                "sozu",
+                "cluster",
+                "add",
+                "--id",
+                "app",
+                "--load-balancing-policy",
+                "round_robin",
+            ];
+            argv.extend_from_slice(extra);
+            match Args::try_parse_from(argv)
+                .expect("clap should accept the fail-open flags")
+                .cmd
+            {
+                SubCmd::Cluster {
+                    cmd:
+                        ClusterCmd::Add {
+                            fail_open,
+                            no_fail_open,
+                            ..
+                        },
+                } => (fail_open, no_fail_open),
+                other => panic!("expected cluster add, got {other:?}"),
+            }
+        };
+
+        assert_eq!(flags(&[]), (false, false), "unset by default");
+        assert_eq!(flags(&["--no-fail-open"]), (false, true));
+        assert_eq!(flags(&["--fail-open"]), (true, false));
+        assert_eq!(
+            flags(&["--fail-open", "--no-fail-open"]),
+            (false, true),
+            "the last flag of the pair wins"
+        );
     }
 
     #[test]

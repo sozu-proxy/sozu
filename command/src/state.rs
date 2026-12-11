@@ -12481,6 +12481,97 @@ mod tests {
         assert_eq!(state.clusters["budget"].max_connection_attempts, Some(7));
     }
 
+    /// `fail_open` survives the saved-state file, a generated replay and the
+    /// `InitialState` a new worker receives, and the diff tells unset,
+    /// `true` and `false` apart: an operator who sets `true` explicitly, or
+    /// clears it, changes the cluster (sozu-proxy/sozu#1986).
+    #[test]
+    fn fail_open_survives_save_load_replay_and_diff() {
+        use std::io::Read;
+
+        use crate::{parser::parse_several_requests, proto::command::InitialState};
+
+        let with = |fail_open: Option<bool>| {
+            let mut state = ConfigState::new();
+            state
+                .dispatch(
+                    &RequestType::AddCluster(Cluster {
+                        cluster_id: String::from("vault"),
+                        fail_open,
+                        ..Default::default()
+                    })
+                    .into(),
+                )
+                .expect("any fail_open is valid");
+            state
+        };
+        let state = with(Some(false));
+        assert_eq!(state.clusters["vault"].fail_open, Some(false));
+
+        // Saved-state file: write, parse back, replay.
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("fail_open.state");
+        let mut file = File::create(&path).expect("creatable");
+        let written = state.write_requests_to_file(&mut file).expect("saves");
+        drop(file);
+        let mut saved = Vec::new();
+        File::open(&path)
+            .expect("readable")
+            .read_to_end(&mut saved)
+            .expect("readable");
+        let (remainder, requests) =
+            parse_several_requests::<WorkerRequest>(&saved).expect("the file parses");
+        assert!(remainder.is_empty());
+        assert_eq!(requests.len(), written);
+        let mut loaded = ConfigState::new();
+        for request in &requests {
+            loaded.dispatch(&request.content).expect("replays");
+        }
+
+        // Generated replay, and the protobuf `InitialState` of a new worker.
+        let mut replayed = ConfigState::new();
+        for request in state.generate_requests() {
+            replayed.dispatch(&request).expect("replays");
+        }
+        let initial =
+            InitialState::decode(state.produce_initial_state().encode_to_vec().as_slice())
+                .expect("the initial state decodes");
+        let mut worker = ConfigState::new();
+        for request in &initial.requests {
+            worker.dispatch(&request.content).expect("replays");
+        }
+
+        for (name, other) in [
+            ("loaded", &loaded),
+            ("replayed", &replayed),
+            ("worker", &worker),
+        ] {
+            assert_eq!(
+                other.clusters["vault"].fail_open,
+                Some(false),
+                "{name} state must keep fail_open = false"
+            );
+            assert!(state.diff(other).is_empty(), "{name}: nothing to send");
+        }
+
+        // Diff: each distinct value is a cluster change carrying the new one.
+        for (from, to) in [
+            (None, Some(false)),
+            (Some(false), None),
+            (None, Some(true)),
+            (Some(true), Some(false)),
+        ] {
+            let diff = with(from).diff(&with(to));
+            assert!(
+                diff.iter().any(|request| matches!(
+                    &request.request_type,
+                    Some(RequestType::AddCluster(cluster)) if cluster.fail_open == to
+                )),
+                "{from:?} -> {to:?} must re-send the cluster: {diff:?}"
+            );
+        }
+    }
+
     #[test]
     fn add_cluster_with_invalid_shuffle_sharding_rejected() {
         for (percent, minimum, mode) in [
