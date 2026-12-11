@@ -24,12 +24,12 @@ use crate::{
             ClusterInformation, CustomHttpAnswers, DeactivateListener, ForwardedHeaders,
             FrontendFilters, HealthCheckConfig, HealthChecksList, HstsConfig, HttpListenerConfig,
             HttpsListenerConfig, InitialState, ListedFrontends, ListenerType, ListenersList,
-            LoadMetric, PathRule, QueryCertificatesFilters, RemoveBackend, RemoveCertificate,
-            RemoveListener, ReplaceCertificate, Request, RequestCounts, RequestHttpFrontend,
-            RequestTcpFrontend, RequestUdpFrontend, RulePosition, SetProtectedHealthCheck,
-            SocketAddress, TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig,
-            UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
-            WorkerRequest, request::RequestType,
+            LoadMetric, OnError, PathRule, QueryCertificatesFilters, RemoveBackend,
+            RemoveCertificate, RemoveListener, ReplaceCertificate, Request, RequestCounts,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition,
+            SetProtectedHealthCheck, SocketAddress, TcpListenerConfig, UdpListenerConfig,
+            UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+            UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
         },
         display::format_request_type,
     },
@@ -1444,6 +1444,21 @@ impl ConfigState {
                 reason,
             });
         }
+        // Passive failure detection (sozu-proxy/sozu#1985). `mark_down` is
+        // checked against the health check this very order carries: an
+        // `AddCluster` is an upsert, and one without a health check removes
+        // the cluster's, so a mark could then never be cleared.
+        if let Err(reason) = crate::config::validate_passive_detection(
+            cluster.error_limit,
+            cluster.on_error,
+            cluster.observe,
+            cluster.health_check.is_some(),
+        ) {
+            return Err(StateError::InvalidValue {
+                field: "passive_detection",
+                reason,
+            });
+        }
         // A TCP session has no request to read a header or a cookie from and
         // always keys on the source IP, so a cluster serving TCP frontends
         // may not name one: the configuration would claim a key the proxy
@@ -1759,6 +1774,16 @@ impl ConfigState {
 
     fn remove_health_check(&mut self, cluster_id: &str) -> Result<(), StateError> {
         match self.clusters.get_mut(cluster_id) {
+            // A `mark_down` cluster keeps its health check: only a passing
+            // probe brings a marked-down backend back, so removing it would
+            // leave such a backend out of rotation for good. The operator
+            // switches `on_error` back to `backoff` first.
+            Some(cluster) if cluster.on_error == Some(OnError::MarkDown as i32) => {
+                Err(StateError::InvalidValue {
+                    field: "health_check",
+                    reason: crate::config::MARK_DOWN_REQUIRES_HEALTH_CHECK,
+                })
+            }
             Some(cluster) => {
                 cluster.health_check = None;
                 Ok(())
@@ -12584,6 +12609,184 @@ mod tests {
                 "{from:?} -> {to:?} must re-send the cluster: {diff:?}"
             );
         }
+    }
+
+    /// A TCP-mode health check that passes validation, for the passive
+    /// detection tests: `on_error = mark_down` requires one.
+    fn passive_health_check() -> crate::proto::command::HealthCheckConfig {
+        crate::proto::command::HealthCheckConfig {
+            interval: 10,
+            timeout: 5,
+            healthy_threshold: 2,
+            unhealthy_threshold: 3,
+            mode: crate::proto::command::HealthCheckMode::Tcp as i32,
+            ..Default::default()
+        }
+    }
+
+    /// The `passive` cluster with this passive detection and health check.
+    fn passive_cluster(
+        error_limit: Option<u32>,
+        on_error: Option<i32>,
+        observe: Option<i32>,
+        health_check: Option<crate::proto::command::HealthCheckConfig>,
+    ) -> Request {
+        RequestType::AddCluster(Cluster {
+            cluster_id: String::from("passive"),
+            error_limit,
+            on_error,
+            observe,
+            health_check,
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// #1985: the main state refuses what the workers could not apply — an
+    /// `error_limit` outside `1..=1000`, an unknown `on_error` or `observe`,
+    /// `mark_down` without a health check — and keeps an accepted detection
+    /// with its cluster.
+    #[test]
+    fn add_cluster_with_invalid_passive_detection_rejected() {
+        let mark_down = Some(crate::proto::command::OnError::MarkDown as i32);
+        for request in [
+            passive_cluster(Some(0), None, None, None),
+            passive_cluster(Some(1001), None, None, None),
+            passive_cluster(None, Some(9), None, None),
+            passive_cluster(None, None, Some(9), None),
+            passive_cluster(None, mark_down, None, None),
+        ] {
+            let mut state = ConfigState::new();
+            let err = state
+                .dispatch(&request)
+                .expect_err("invalid passive detection must be refused");
+            assert!(
+                matches!(
+                    err,
+                    StateError::InvalidValue {
+                        field: "passive_detection",
+                        ..
+                    }
+                ),
+                "{request:?}: unexpected error {err:?}"
+            );
+            assert!(state.clusters.is_empty());
+        }
+        let mut state = ConfigState::new();
+        let layer7 = Some(crate::proto::command::ObserveMode::Layer7 as i32);
+        state
+            .dispatch(&passive_cluster(
+                Some(3),
+                mark_down,
+                layer7,
+                Some(passive_health_check()),
+            ))
+            .expect("a valid detection is accepted");
+        let cluster = &state.clusters["passive"];
+        assert_eq!(
+            (cluster.error_limit, cluster.on_error, cluster.observe),
+            (Some(3), mark_down, layer7)
+        );
+    }
+
+    /// #1985: a `mark_down` cluster keeps its health check, the only thing
+    /// that brings a marked backend back; once it is `backoff` again the
+    /// check may go.
+    #[test]
+    fn a_mark_down_cluster_keeps_its_health_check() {
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&passive_cluster(
+                None,
+                Some(crate::proto::command::OnError::MarkDown as i32),
+                None,
+                Some(passive_health_check()),
+            ))
+            .expect("a mark_down cluster with a health check is accepted");
+        let err = state
+            .dispatch(&RequestType::RemoveHealthCheck(String::from("passive")).into())
+            .expect_err("removing the health check of a mark_down cluster is refused");
+        assert!(
+            matches!(
+                err,
+                StateError::InvalidValue {
+                    field: "health_check",
+                    ..
+                }
+            ),
+            "unexpected error {err:?}"
+        );
+        assert!(state.clusters["passive"].health_check.is_some());
+
+        state
+            .dispatch(&passive_cluster(
+                None,
+                Some(crate::proto::command::OnError::Backoff as i32),
+                None,
+                Some(passive_health_check()),
+            ))
+            .expect("switching back to backoff is accepted");
+        state
+            .dispatch(&RequestType::RemoveHealthCheck(String::from("passive")).into())
+            .expect("a backoff cluster may drop its health check");
+        assert!(state.clusters["passive"].health_check.is_none());
+    }
+
+    /// #1985: the detection is saved and replayed with its cluster, and a
+    /// change of it alone is a difference `diff` replays.
+    #[test]
+    fn passive_detection_round_trips_through_saved_state_and_diff() {
+        let mut saved = ConfigState::new();
+        saved
+            .dispatch(&passive_cluster(
+                Some(4),
+                Some(crate::proto::command::OnError::MarkDown as i32),
+                Some(crate::proto::command::ObserveMode::Layer4 as i32),
+                Some(passive_health_check()),
+            ))
+            .expect("the cluster must be accepted");
+
+        let mut loaded = ConfigState::new();
+        for request in saved.generate_requests() {
+            loaded
+                .dispatch(&request)
+                .unwrap_or_else(|e| panic!("could not replay {request:?}: {e}"));
+        }
+        assert_eq!(
+            loaded.clusters, saved.clusters,
+            "load(save(state)) == state"
+        );
+        assert!(
+            loaded.diff(&saved).is_empty(),
+            "no difference left to replay"
+        );
+
+        let mut plain = ConfigState::new();
+        plain
+            .dispatch(&passive_cluster(
+                None,
+                None,
+                None,
+                Some(passive_health_check()),
+            ))
+            .expect("the cluster must be accepted");
+        let orders = plain.diff(&saved);
+        assert!(
+            orders.iter().any(|order| matches!(
+                &order.request_type,
+                Some(RequestType::AddCluster(cluster))
+                    if cluster.error_limit == Some(4)
+                        && cluster.observe
+                            == Some(crate::proto::command::ObserveMode::Layer4 as i32)
+            )),
+            "a detection change must be replayed as an AddCluster: {orders:?}"
+        );
+        for order in orders {
+            plain
+                .dispatch(&order)
+                .unwrap_or_else(|e| panic!("could not replay {order:?}: {e}"));
+        }
+        assert_eq!(plain.clusters, saved.clusters);
     }
 
     #[test]

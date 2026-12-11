@@ -1760,6 +1760,56 @@ message Cluster {
     // `Some(0)` leaves those backends unlimited. Counted per worker, like the
     // per-backend value it defaults; see `AddBackend.max_connections`.
     optional uint32 max_connections_per_backend = 25;
+    // Passive failure detection (sozu-proxy/sozu#1985): how many counted
+    // failures take a backend of this cluster down. The failures a backend
+    // counts are the ones `observe` selects, and a success at that level
+    // starts the count again. Between 1 and 1000; `None` (field absent)
+    // keeps the historical limit of 6. A change applies to the cluster's
+    // existing backends.
+    optional uint32 error_limit = 26;
+    // What happens to a backend once it reaches `error_limit`. `None` is
+    // `ON_ERROR_BACKOFF`. `ON_ERROR_MARK_DOWN` requires `health_check`:
+    // the main state refuses a cluster that sets it without one, and a
+    // `RemoveHealthCheck` on such a cluster.
+    optional OnError on_error = 27;
+    // Which failures count toward `error_limit`. `None` is
+    // `OBSERVE_MODE_CONNECT`. On a cluster serving TCP frontends,
+    // `OBSERVE_MODE_LAYER7` observes like `OBSERVE_MODE_LAYER4` on the TCP
+    // proxy, which reads no HTTP response; the configuration file refuses it
+    // on a `protocol = "tcp"` cluster.
+    optional ObserveMode observe = 28;
+}
+
+// See `Cluster.on_error`.
+enum OnError {
+    // The backend is reported down (`backend.down`, `BackendDown`) and
+    // keeps receiving trial traffic each time its backoff window ends: the
+    // behaviour of every release before `on_error` existed.
+    ON_ERROR_BACKOFF = 0;
+    // The backend is reported down and leaves selection until the cluster's
+    // active health check passes `healthy_threshold` consecutive probes;
+    // that clears the mark and resets its failure count. Only the fail-open
+    // regime, when no backend of the cluster can take a connection, may
+    // still pick it.
+    ON_ERROR_MARK_DOWN = 1;
+}
+
+// See `Cluster.observe`.
+enum ObserveMode {
+    // Only failed connections count: refused, timed out on
+    // `connect_timeout`, or reporting a socket error. Each opens a backoff
+    // window and a successful connection starts the count again.
+    OBSERVE_MODE_CONNECT = 0;
+    // Failed connections, plus an established backend connection that is
+    // reset or errors out, or closes while it still owes a response. A
+    // complete response (HTTP) or a backend connection that carried traffic
+    // and closed cleanly (TCP) starts the count again; a successful
+    // connection alone does not.
+    OBSERVE_MODE_LAYER4 = 1;
+    // `OBSERVE_MODE_LAYER4`, plus every 5xx response a backend sends, over
+    // HTTP/1.1 and HTTP/2. A 5xx Sōzu answers itself is never counted. A
+    // response below 500 starts the count again.
+    OBSERVE_MODE_LAYER7 = 2;
 }
 
 // See `Cluster.shard_mode`.

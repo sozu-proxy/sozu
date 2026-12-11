@@ -68,10 +68,10 @@ use crate::{
         HeaderPredicate, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue,
         HealthCheckMode, HstsConfig, HttpListenerConfig, HttpStatusRange, HttpsListenerConfig,
         ListenerType, LoadBalancingAlgorithms, LoadBalancingParams, LoadMetric, MetricDetail,
-        MetricsConfiguration, PathRule, ProtobufAccessLogFormat, ProxyProtocolConfig,
-        RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend, RequestTcpFrontend,
-        RequestUdpFrontend, RulePosition, ServerConfig, ServerMetricsConfig, ShardMode,
-        SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
+        MetricsConfiguration, ObserveMode, OnError, PathRule, ProtobufAccessLogFormat,
+        ProxyProtocolConfig, RedirectPolicy, RedirectScheme, Request, RequestHttpFrontend,
+        RequestTcpFrontend, RequestUdpFrontend, RulePosition, ServerConfig, ServerMetricsConfig,
+        ShardMode, SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
         UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WorkerRequest, request::RequestType,
     },
 };
@@ -307,6 +307,54 @@ pub fn validate_max_connection_attempts(attempts: u32) -> Result<(), &'static st
     }
 }
 
+/// Default `error_limit` of a cluster: the counted failures that take one of
+/// its backends down. The hard-coded `max_tries` of every release before
+/// passive failure detection became configurable (sozu-proxy/sozu#1985).
+pub const DEFAULT_ERROR_LIMIT: u32 = 6;
+
+/// Inclusive upper bound of a cluster's `error_limit`. A limit this high
+/// already tolerates a thousand consecutive failures before acting, which is
+/// as close to "never" as passive detection needs to get; anything above it
+/// is far more likely a typo than an intent.
+pub const MAX_ERROR_LIMIT: u32 = 1000;
+
+/// Why a cluster that sets `on_error = mark_down` is refused without a
+/// health check: nothing else would ever bring its backends back.
+pub const MARK_DOWN_REQUIRES_HEALTH_CHECK: &str = "on_error = mark_down requires a health_check on the cluster: \
+     only a passing active check brings a marked-down backend back";
+
+/// Why `observe = layer7` is refused on a `protocol = "tcp"` cluster: the TCP
+/// proxy reads no HTTP response, so there is no status to observe.
+pub const LAYER7_ON_TCP_CLUSTER: &str = "observe = layer7 applies to HTTP clusters only: \
+     the TCP proxy reads no HTTP response, use layer4";
+
+/// Validate a cluster's passive failure detection (sozu-proxy/sozu#1985):
+/// `error_limit` in `1..=`[`MAX_ERROR_LIMIT`], `on_error` and `observe` known
+/// values of [`OnError`] and [`ObserveMode`], and `on_error = mark_down` only
+/// beside a health check (`has_health_check`). Called at config load, on every
+/// `AddCluster` by the main state and by each worker, and by the CLI.
+pub fn validate_passive_detection(
+    error_limit: Option<u32>,
+    on_error: Option<i32>,
+    observe: Option<i32>,
+    has_health_check: bool,
+) -> Result<(), &'static str> {
+    if error_limit.is_some_and(|limit| !(1..=MAX_ERROR_LIMIT).contains(&limit)) {
+        return Err("error_limit must lie in 1..=1000");
+    }
+    let on_error = match on_error.map(OnError::try_from).transpose() {
+        Ok(on_error) => on_error,
+        Err(_) => return Err("on_error must be BACKOFF or MARK_DOWN"),
+    };
+    if observe.is_some_and(|observe| ObserveMode::try_from(observe).is_err()) {
+        return Err("observe must be CONNECT, LAYER4 or LAYER7");
+    }
+    if on_error == Some(OnError::MarkDown) && !has_health_check {
+        return Err(MARK_DOWN_REQUIRES_HEALTH_CHECK);
+    }
+    Ok(())
+}
+
 /// Why a cluster whose health-check header values live in files yields no
 /// order: the protected activation that reads them does not exist yet.
 pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value_file references cannot be applied yet: the protected activation of their values is not available";
@@ -497,6 +545,14 @@ pub enum ConfigError {
     /// A cluster's shuffle-sharding knobs break [`validate_shuffle_sharding`].
     #[error("cluster {cluster_id}: {reason}")]
     InvalidShuffleSharding {
+        cluster_id: String,
+        reason: &'static str,
+    },
+    /// A cluster's `error_limit`, `on_error` or `observe` breaks
+    /// [`validate_passive_detection`], or `observe = layer7` sits on a TCP
+    /// cluster.
+    #[error("cluster {cluster_id}: {reason}")]
+    InvalidPassiveDetection {
         cluster_id: String,
         reason: &'static str,
     },
@@ -907,6 +963,44 @@ impl From<ClientAuthConfig> for ClientAuthMode {
             ClientAuthConfig::None => ClientAuthMode::ClientAuthNone,
             ClientAuthConfig::Optional => ClientAuthMode::ClientAuthOptional,
             ClientAuthConfig::Required => ClientAuthMode::ClientAuthRequired,
+        }
+    }
+}
+
+/// `on_error` of a cluster in the configuration file, spelled `"backoff"` or
+/// `"mark_down"`. Maps to the wire [`OnError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOnError {
+    Backoff,
+    MarkDown,
+}
+
+impl From<FileOnError> for OnError {
+    fn from(value: FileOnError) -> Self {
+        match value {
+            FileOnError::Backoff => OnError::Backoff,
+            FileOnError::MarkDown => OnError::MarkDown,
+        }
+    }
+}
+
+/// `observe` of a cluster in the configuration file, spelled `"connect"`,
+/// `"layer4"` or `"layer7"`. Maps to the wire [`ObserveMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileObserve {
+    Connect,
+    Layer4,
+    Layer7,
+}
+
+impl From<FileObserve> for ObserveMode {
+    fn from(value: FileObserve) -> Self {
+        match value {
+            FileObserve::Connect => ObserveMode::Connect,
+            FileObserve::Layer4 => ObserveMode::Layer4,
+            FileObserve::Layer7 => ObserveMode::Layer7,
         }
     }
 }
@@ -3780,6 +3874,19 @@ pub struct FileClusterConfig {
     /// `Cluster::max_connections_per_backend` (`command/src/command.proto`).
     #[serde(default)]
     pub max_connections_per_backend: Option<u32>,
+    /// Passive failure detection: how many counted failures take a backend
+    /// down. Defaults to [`DEFAULT_ERROR_LIMIT`]. See
+    /// [`validate_passive_detection`] and `doc/health_checks.md`.
+    #[serde(default)]
+    pub error_limit: Option<u32>,
+    /// What a backend that reaches `error_limit` becomes: `"backoff"` (the
+    /// default) or `"mark_down"`, which requires `health_check`.
+    #[serde(default)]
+    pub on_error: Option<FileOnError>,
+    /// Which failures count: `"connect"` (the default), `"layer4"` or
+    /// `"layer7"`, refused on a `protocol = "tcp"` cluster.
+    #[serde(default)]
+    pub observe: Option<FileObserve>,
 }
 
 /// UDP backend health-check configuration, parsed from
@@ -4121,6 +4228,18 @@ impl FileClusterConfig {
                 }
             })?;
         }
+        let on_error = self.on_error.map(OnError::from);
+        let observe = self.observe.map(ObserveMode::from);
+        validate_passive_detection(
+            self.error_limit,
+            on_error.map(|on_error| on_error as i32),
+            observe.map(|observe| observe as i32),
+            self.health_check.is_some(),
+        )
+        .map_err(|reason| ConfigError::InvalidPassiveDetection {
+            cluster_id: cluster_id.to_owned(),
+            reason,
+        })?;
         let mut backends = Vec::with_capacity(self.backends.len());
         for (index, backend) in self.backends.iter().enumerate() {
             match resolver {
@@ -4177,6 +4296,15 @@ impl FileClusterConfig {
                     return Err(ConfigError::InvalidLoadMetric {
                         cluster_id: cluster_id.to_owned(),
                         reason: TCP_CLUSTER_REQUESTS_METRIC,
+                    });
+                }
+                // The TCP proxy reads no HTTP response: refused rather than
+                // silently observed as layer4, so the file never claims a
+                // signal the proxy does not read.
+                if observe == Some(ObserveMode::Layer7) {
+                    return Err(ConfigError::InvalidPassiveDetection {
+                        cluster_id: cluster_id.to_owned(),
+                        reason: LAYER7_ON_TCP_CLUSTER,
                     });
                 }
                 let mut has_expect_proxy = None;
@@ -4270,6 +4398,9 @@ impl FileClusterConfig {
                     max_connection_attempts: self.max_connection_attempts,
                     fail_open: self.fail_open,
                     max_connections_per_backend: self.max_connections_per_backend,
+                    error_limit: self.error_limit,
+                    on_error,
+                    observe,
                 }))
             }
             FileClusterProtocolConfig::Http => {
@@ -4330,6 +4461,9 @@ impl FileClusterConfig {
                     max_connection_attempts: self.max_connection_attempts,
                     fail_open: self.fail_open,
                     max_connections_per_backend: self.max_connections_per_backend,
+                    error_limit: self.error_limit,
+                    on_error,
+                    observe,
                 }))
             }
         }
@@ -4598,6 +4732,15 @@ pub struct HttpClusterConfig {
     /// See [`FileClusterConfig::max_connections_per_backend`].
     #[serde(default)]
     pub max_connections_per_backend: Option<u32>,
+    /// See [`FileClusterConfig::error_limit`].
+    #[serde(default)]
+    pub error_limit: Option<u32>,
+    /// See [`FileClusterConfig::on_error`].
+    #[serde(default)]
+    pub on_error: Option<OnError>,
+    /// See [`FileClusterConfig::observe`].
+    #[serde(default)]
+    pub observe: Option<ObserveMode>,
 }
 
 impl HttpClusterConfig {
@@ -4638,6 +4781,9 @@ impl HttpClusterConfig {
                 max_connection_attempts: self.max_connection_attempts,
                 fail_open: self.fail_open,
                 max_connections_per_backend: self.max_connections_per_backend,
+                error_limit: self.error_limit,
+                on_error: self.on_error.map(|on_error| on_error as i32),
+                observe: self.observe.map(|observe| observe as i32),
             })
             .into(),
         ];
@@ -4785,6 +4931,15 @@ pub struct TcpClusterConfig {
     /// See [`FileClusterConfig::max_connections_per_backend`].
     #[serde(default)]
     pub max_connections_per_backend: Option<u32>,
+    /// See [`FileClusterConfig::error_limit`].
+    #[serde(default)]
+    pub error_limit: Option<u32>,
+    /// See [`FileClusterConfig::on_error`].
+    #[serde(default)]
+    pub on_error: Option<OnError>,
+    /// See [`FileClusterConfig::observe`].
+    #[serde(default)]
+    pub observe: Option<ObserveMode>,
 }
 
 impl TcpClusterConfig {
@@ -4826,6 +4981,9 @@ impl TcpClusterConfig {
                 max_connection_attempts: self.max_connection_attempts,
                 fail_open: self.fail_open,
                 max_connections_per_backend: self.max_connections_per_backend,
+                error_limit: self.error_limit,
+                on_error: self.on_error.map(|on_error| on_error as i32),
+                observe: self.observe.map(|observe| observe as i32),
             })
             .into(),
         ];
@@ -8756,6 +8914,156 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    /// #1985: the passive-detection keys travel from the TOML file to the
+    /// `AddCluster` order, in their file spellings, and are absent from it
+    /// when the file leaves them out, so the defaults stay the worker's.
+    #[test]
+    fn passive_detection_reaches_the_add_cluster_order() {
+        let add_cluster = |protocol: &str, extra: &str| -> Cluster {
+            let file: FileClusterConfig = toml::from_str(&format!(
+                "protocol = \"{protocol}\"\nfrontends = []\nbackends = []\n{extra}"
+            ))
+            .expect("the cluster must parse");
+            let orders = match file
+                .to_cluster_config("passive", &HashSet::new())
+                .expect("a valid cluster builds")
+            {
+                ClusterConfig::Http(http) => http.generate_requests(),
+                ClusterConfig::Tcp(tcp) => tcp.generate_requests(),
+            }
+            .expect("the orders must build");
+            match orders.first().and_then(|order| order.request_type.as_ref()) {
+                Some(RequestType::AddCluster(cluster)) => cluster.to_owned(),
+                other => panic!("the orders must lead with an AddCluster, got {other:?}"),
+            }
+        };
+
+        let cluster = add_cluster(
+            "http",
+            "error_limit = 3\non_error = \"mark_down\"\nobserve = \"layer7\"\n\
+             [health_check]\nuri = \"/health\"\n",
+        );
+        assert_eq!(
+            (cluster.error_limit, cluster.on_error, cluster.observe),
+            (
+                Some(3),
+                Some(OnError::MarkDown as i32),
+                Some(ObserveMode::Layer7 as i32)
+            )
+        );
+
+        let cluster = add_cluster("tcp", "on_error = \"backoff\"\nobserve = \"layer4\"\n");
+        assert_eq!(
+            (cluster.error_limit, cluster.on_error, cluster.observe),
+            (
+                None,
+                Some(OnError::Backoff as i32),
+                Some(ObserveMode::Layer4 as i32)
+            )
+        );
+
+        let cluster = add_cluster("http", "");
+        assert_eq!(
+            (cluster.error_limit, cluster.on_error, cluster.observe),
+            (None, None, None),
+            "a file without the keys sends none"
+        );
+    }
+
+    /// #1985: what the loader refuses — an `error_limit` outside
+    /// `1..=1000`, `mark_down` without a health check, `layer7` on a TCP
+    /// cluster — and what it accepts at the bounds. A misspelled value does
+    /// not even parse.
+    #[test]
+    fn passive_detection_is_validated_at_load() {
+        let build = |protocol: &str, extra: &str| {
+            let file: FileClusterConfig = toml::from_str(&format!(
+                "protocol = \"{protocol}\"\nfrontends = []\nbackends = []\n{extra}"
+            ))
+            .expect("the cluster must parse");
+            file.to_cluster_config("passive", &HashSet::new())
+        };
+        for (protocol, bad) in [
+            ("http", "error_limit = 0\n"),
+            ("http", "error_limit = 1001\n"),
+            ("http", "on_error = \"mark_down\"\n"),
+            ("tcp", "on_error = \"mark_down\"\n"),
+            ("tcp", "observe = \"layer7\"\n"),
+        ] {
+            assert!(
+                matches!(
+                    build(protocol, bad),
+                    Err(ConfigError::InvalidPassiveDetection { .. })
+                ),
+                "{protocol} cluster: {bad:?} must be refused"
+            );
+        }
+        match build("tcp", "observe = \"layer7\"\n") {
+            Err(ConfigError::InvalidPassiveDetection { reason, .. }) => {
+                assert_eq!(reason, LAYER7_ON_TCP_CLUSTER)
+            }
+            other => panic!("expected the layer7 refusal, got {other:?}"),
+        }
+        match build("http", "on_error = \"mark_down\"\n") {
+            Err(ConfigError::InvalidPassiveDetection { reason, .. }) => {
+                assert_eq!(reason, MARK_DOWN_REQUIRES_HEALTH_CHECK)
+            }
+            other => panic!("expected the mark_down refusal, got {other:?}"),
+        }
+        for (protocol, good) in [
+            ("http", "error_limit = 1\n"),
+            ("http", "error_limit = 1000\n"),
+            (
+                "tcp",
+                "observe = \"layer4\"\non_error = \"mark_down\"\n[health_check]\nmode = \"TCP\"\n",
+            ),
+        ] {
+            assert!(
+                build(protocol, good).is_ok(),
+                "{protocol} cluster: {good:?} must be accepted"
+            );
+        }
+        for misspelled in [
+            "on_error = \"markdown\"\n",
+            "observe = \"l7\"\n",
+            "observe = \"LAYER7\"\n",
+        ] {
+            assert!(
+                toml::from_str::<FileClusterConfig>(&format!(
+                    "protocol = \"http\"\nfrontends = []\nbackends = []\n{misspelled}"
+                ))
+                .is_err(),
+                "{misspelled:?} must not parse"
+            );
+        }
+    }
+
+    /// #1985: the shared validation the CLI, the loader, the main state and
+    /// the worker all run.
+    #[test]
+    fn validate_passive_detection_covers_range_enums_and_the_health_check() {
+        assert!(validate_passive_detection(None, None, None, false).is_ok());
+        assert!(validate_passive_detection(Some(1), None, None, false).is_ok());
+        assert!(validate_passive_detection(Some(MAX_ERROR_LIMIT), None, None, false).is_ok());
+        assert!(validate_passive_detection(Some(0), None, None, false).is_err());
+        assert!(validate_passive_detection(Some(MAX_ERROR_LIMIT + 1), None, None, false).is_err());
+        assert!(validate_passive_detection(None, Some(7), None, true).is_err());
+        assert!(validate_passive_detection(None, None, Some(-1), true).is_err());
+        assert_eq!(
+            validate_passive_detection(None, Some(OnError::MarkDown as i32), None, false),
+            Err(MARK_DOWN_REQUIRES_HEALTH_CHECK)
+        );
+        assert!(
+            validate_passive_detection(
+                Some(3),
+                Some(OnError::MarkDown as i32),
+                Some(ObserveMode::Layer7 as i32),
+                true
+            )
+            .is_ok()
+        );
     }
 
     /// #1801: `accepted_statuses` entries parse to inclusive ranges, and
