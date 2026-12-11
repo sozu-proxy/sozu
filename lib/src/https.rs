@@ -3302,6 +3302,7 @@ impl ProxyConfiguration for HttpsProxy {
             }
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
+            | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 debug!(
                     "{} {} add https front {:?}",

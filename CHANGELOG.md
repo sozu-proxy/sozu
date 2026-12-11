@@ -10,6 +10,16 @@
 
 <!-- changelog-slot:close-sessions -->
 
+<!-- changelog-slot:frontend-answer -->
+
+### Added
+
+- **`feat(router)`: `redirect = "answer"` answers a fixed status without a backend** ([#1962](https://github.com/sozu-proxy/sozu/issues/1962)), the equivalent of HAProxy's `http-request deny deny_status <code>`. A new `RedirectPolicy::ANSWER = 6` (TOML `redirect = "answer"`, CLI `--redirect answer`) and `answer_status` (`RequestHttpFrontend` field 18, TOML `answer_status`, CLI `--answer-status`) make the frontend answer 403, 404, 500 or 503 itself, over HTTP/1.x and HTTP/2, on HTTP and HTTPS listeners, whether or not it names a cluster: a broken route can answer 500 while the broader frontend of its host keeps forwarding, and a clusterless one answers its status instead of 401. `answer_status` is required with the policy and refused without it, and any other status is refused, by the configuration file, the CLI, the main process before its state changes, and every worker. The answer is decided after the silent close and the HSTS snapshot, before the rewritten path and host checks, the clusterless deny, a cluster's legacy `https_redirect` and `required_auth`; it carries the HSTS header on HTTPS and none of the frontend's other response header edits. Its body comes from the listener's `answers` template for that status or the built-in one, never from a cluster's `answers`; `403` and `500` gain built-in templates and the `http.403.errors` and `http.500.errors` counters. The main sends an answer frontend as `AddHttpFrontendWithAnswer` (field 77) or `AddHttpsFrontendWithAnswer` (field 78), picked before the header-predicate and silent-close verbs; other frontends keep their verbs. A worker that predates the policy cannot decode these requests and fails them, so it never installs the route as a forward to its cluster; upgrade every process before adding one. See "Frontend redirect, URL rewrite, and custom headers" in `doc/configure.md`.
+
+- Behaviour change: a listener `answers` template under `"403"` or `"500"` must now carry that status line, like every other built-in status; it was accepted with any status before, and never rendered. One whose status line differs is refused when the listener loads.
+
+- **BREAKING (library API).** In `sozu-command-lib`, `RedirectPolicy` gains `Answer`, `request::RequestType` gains `AddHttpFrontendWithAnswer` and `AddHttpsFrontendWithAnswer`, `config::ConfigError` gains `InvalidAnswerPolicy { frontend, reason }`, and `RequestHttpFrontend`, `response::HttpFrontend`, `config::HttpFrontendConfig` and `config::FileClusterFrontendConfig` gain `answer_status`, so a struct literal without `..Default::default()` no longer compiles; `config::validate_answer_policy` and `config::FRONTEND_ANSWER_STATUSES` are new. In `sozu-lib`, `RetrieveClusterError` gains `FrontendAnswer(u16)`, `router::RouterError` gains `InvalidAnswerPolicy`, `protocol::kawa_h1::DefaultAnswer` gains `Answer403` and `Answer500`, and `router::Frontend` and `router::RouteResult` gain `answer_status`. None of these enums is `#[non_exhaustive]`, so an exhaustive `match` on any of them must handle the new variants.
+
 <!-- changelog-slot:frontend-position-default -->
 
 ### Security

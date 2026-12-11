@@ -653,6 +653,30 @@ Sozu-Id: %REQUEST_ID\r
     )
 }
 
+/// 403 template — answered by a `RedirectPolicy::Answer` frontend whose
+/// `answer_status` is 403 (sozu-proxy/sozu#1962).
+fn default_403() -> String {
+    String::from(
+        "\
+HTTP/1.1 403 Forbidden\r
+Cache-Control: no-cache\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r
+<html><head><meta charset='utf-8'><head><body>
+<style>pre{background:#EEE;padding:10px;border:1px solid #AAA;border-radius: 5px;}</style>
+<h1>403 Forbidden</h1>
+<pre>
+{
+    \"status_code\": 403,
+    \"route\": \"%ROUTE\",
+    \"request_id\": \"%REQUEST_ID\"
+}
+</pre>
+<footer>This is an automatic answer by Sōzu.</footer></body></html>",
+    )
+}
+
 fn default_404() -> String {
     String::from(
         "\
@@ -770,6 +794,31 @@ Sozu-Id: %REQUEST_ID\r
 }
 </pre>
 <p>The per-(cluster, source-IP) connection limit for this cluster has been reached. Slow down or retry later.</p>
+<footer>This is an automatic answer by Sōzu.</footer></body></html>",
+    )
+}
+
+/// 500 template — answered by a `RedirectPolicy::Answer` frontend whose
+/// `answer_status` is 500 (sozu-proxy/sozu#1962), for instance a route whose
+/// every backend reference is invalid.
+fn default_500() -> String {
+    String::from(
+        "\
+HTTP/1.1 500 Internal Server Error\r
+Cache-Control: no-cache\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r
+<html><head><meta charset='utf-8'><head><body>
+<style>pre{background:#EEE;padding:10px;border:1px solid #AAA;border-radius: 5px;}</style>
+<h1>500 Internal Server Error</h1>
+<pre>
+{
+    \"status_code\": 500,
+    \"route\": \"%ROUTE\",
+    \"request_id\": \"%REQUEST_ID\"
+}
+</pre>
 <footer>This is an automatic answer by Sōzu.</footer></body></html>",
     )
 }
@@ -1098,6 +1147,11 @@ impl HttpAnswers {
                 answer,
                 &[route, request_id, www_authenticate]
             ),
+            "403" => Template::new(
+                Some(403),
+                answer,
+                &[route, request_id]
+            ),
             "404" => Template::new(
                 Some(404),
                 answer,
@@ -1122,6 +1176,11 @@ impl HttpAnswers {
                 Some(429),
                 answer,
                 &[route, request_id, cluster_id, retry_after],
+            ),
+            "500" => Template::new(
+                Some(500),
+                answer,
+                &[route, request_id]
             ),
             "502" => Template::new(
                 Some(502),
@@ -1214,11 +1273,13 @@ impl HttpAnswers {
             ("308", default_308),
             ("400", default_400),
             ("401", default_401),
+            ("403", default_403),
             ("404", default_404),
             ("408", default_408),
             ("413", default_413),
             ("421", default_421),
             ("429", default_429),
+            ("500", default_500),
             ("502", default_502),
             ("503", default_503),
             ("504", default_504),
@@ -1436,6 +1497,11 @@ impl HttpAnswers {
                 variables_once = vec![www_authenticate.unwrap_or_default().into()];
                 "401"
             }
+            DefaultAnswer::Answer403 {} => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![];
+                "403"
+            }
             DefaultAnswer::Answer404 {} => {
                 variables = vec![route.into(), request_id.into()];
                 variables_once = vec![];
@@ -1480,6 +1546,11 @@ impl HttpAnswers {
                 };
                 variables_once = vec![retry_after_value];
                 "429"
+            }
+            DefaultAnswer::Answer500 {} => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![];
+                "500"
             }
             DefaultAnswer::Answer502 {
                 message,
@@ -1943,6 +2014,102 @@ mod tests {
         );
     }
 
+    /// Every status a `redirect = answer` frontend may answer with has a
+    /// built-in template that renders that status (sozu-proxy/sozu#1962),
+    /// and the listener's `answers` map overrides it like any other status.
+    #[test]
+    fn every_frontend_answer_status_has_an_overridable_template() {
+        let answer_for = |status: u16| match status {
+            403 => DefaultAnswer::Answer403 {},
+            404 => DefaultAnswer::Answer404 {},
+            500 => DefaultAnswer::Answer500 {},
+            503 => DefaultAnswer::Answer503 {
+                message: String::new(),
+            },
+            other => panic!("no frontend answer for {other}"),
+        };
+        let body_of = |rendered: &super::DefaultAnswerStream| {
+            let buf = rendered.storage.buffer();
+            rendered
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    kawa::Block::Chunk(kawa::Chunk { data }) => Some(data.data(buf).to_vec()),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<u8>>()
+        };
+
+        let defaults = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
+        for status in sozu_command::config::FRONTEND_ANSWER_STATUSES {
+            let answer = answer_for(status);
+            assert_eq!(u16::from(&answer), status, "the variant names its status");
+            let (resolved, keep_alive, rendered) =
+                defaults.get(answer, "rid".to_owned(), None, None, "/".to_owned());
+            assert_eq!(
+                resolved, status,
+                "the built-in {status} template renders {status}"
+            );
+            assert!(
+                !keep_alive,
+                "the built-in {status} template closes the connection"
+            );
+            assert!(
+                !body_of(&rendered).windows(8).any(|w| w == b"%REQUEST"),
+                "the built-in {status} template substitutes its variables"
+            );
+        }
+
+        let overrides: BTreeMap<String, String> = sozu_command::config::FRONTEND_ANSWER_STATUSES
+            .into_iter()
+            .map(|status| {
+                (
+                    status.to_string(),
+                    format!("HTTP/1.1 {status} Custom\r\nConnection: close\r\n\r\nfrom-listener"),
+                )
+            })
+            .collect();
+        let overridden = HttpAnswers::new(&overrides).expect("the overrides compile");
+        for status in sozu_command::config::FRONTEND_ANSWER_STATUSES {
+            let (resolved, _, rendered) = overridden.get(
+                answer_for(status),
+                "rid".to_owned(),
+                None,
+                None,
+                "/".to_owned(),
+            );
+            assert_eq!(resolved, status);
+            assert_eq!(
+                body_of(&rendered),
+                b"from-listener",
+                "the listener's {status} override must win over the built-in template"
+            );
+        }
+    }
+
+    /// `"403"` and `"500"` became built-in names (sozu-proxy/sozu#1962), so a
+    /// template stored under them must answer that status, as for every
+    /// other built-in name.
+    #[test]
+    fn a_403_or_500_template_must_carry_its_status() {
+        for (name, body) in [
+            ("403", "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"),
+            (
+                "500",
+                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    HttpAnswers::template(name, body),
+                    Err((_, TemplateError::InvalidStatusCode(_)))
+                ),
+                "a {name} template with another status must be refused"
+            );
+        }
+    }
+
     /// Round-trip a legacy `CustomHttpAnswers { answer_503: ... }` through
     /// `legacy_to_map` + `HttpAnswers::new`, and verify the rendered 503
     /// carries the legacy body.
@@ -2081,7 +2248,7 @@ mod tests {
     #[test]
     fn every_built_in_template_closes_the_connection() {
         let answers = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
-        assert_eq!(answers.listener_answers.len(), 14);
+        assert_eq!(answers.listener_answers.len(), 16);
         for (name, template) in &answers.listener_answers {
             assert!(
                 !template.keep_alive,

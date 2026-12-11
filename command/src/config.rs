@@ -630,11 +630,20 @@ pub enum ConfigError {
     },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
     /// recognise. Accepted values are `forward`, `permanent`, `unauthorized`,
-    /// `silent_close` (case-insensitive).
+    /// `silent_close`, `answer` (case-insensitive).
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"unauthorized\", \"silent_close\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
+    /// A frontend's `redirect = "answer"` and `answer_status` do not agree
+    /// (sozu-proxy/sozu#1962): the policy without a status, a status without
+    /// the policy, or a status outside [`FRONTEND_ANSWER_STATUSES`]. The
+    /// reason is the one [`validate_answer_policy`] gives.
+    #[error("invalid answer policy on {frontend}: {reason}")]
+    InvalidAnswerPolicy {
+        frontend: String,
+        reason: &'static str,
+    },
     /// `redirect_scheme = "<value>"` on a frontend used a value the parser
     /// doesn't recognise. Accepted values are `use-same`, `use-http`,
     /// `use-https` (case-insensitive).
@@ -2269,8 +2278,9 @@ pub struct FileClusterFrontendConfig {
     pub tags: Option<BTreeMap<String, String>>,
     /// Frontend-level redirect policy. Accepted values are `forward`
     /// (default — route to the backend), `permanent` (return 301 with the
-    /// computed `Location`), or `unauthorized` (return 401 with
-    /// `WWW-Authenticate: Basic realm=…`). Case-insensitive.
+    /// computed `Location`), `unauthorized` (return 401 with
+    /// `WWW-Authenticate: Basic realm=…`), `silent_close` (close without a
+    /// response) or `answer` (return `answer_status`). Case-insensitive.
     pub redirect: Option<String>,
     /// Scheme used when emitting a permanent redirect's `Location`. Accepted
     /// values are `use-same` (default — preserve request scheme), `use-http`,
@@ -2303,6 +2313,10 @@ pub struct FileClusterFrontendConfig {
     /// Header predicates the request must all satisfy for this frontend to
     /// match (sozu-proxy/sozu#1253). See [`HeaderPredicateConfig`].
     pub header_predicates: Option<Vec<HeaderPredicateConfig>>,
+    /// Status a `redirect = "answer"` frontend answers with, one of
+    /// [`FRONTEND_ANSWER_STATUSES`] (sozu-proxy/sozu#1962). Required by that
+    /// policy and refused with any other, and on a TCP frontend.
+    pub answer_status: Option<u32>,
 }
 
 /// The position of a frontend that names none, wherever one is deserialized
@@ -2499,6 +2513,13 @@ impl FileClusterFrontendConfig {
             ));
         }
 
+        // An HTTP answer has no meaning on a byte stream (sozu-proxy/sozu#1962).
+        if self.answer_status.is_some() {
+            return Err(ConfigError::InvalidFrontendConfig(
+                "answer_status".to_string(),
+            ));
+        }
+
         // `hostname` maps to the TCP frontend's `sni` (sozu-proxy/sozu#1279):
         // an SNI-scoped frontend reads the same TOML key HTTP frontends use
         // for their routing hostname, validated for the TCP-specific
@@ -2601,6 +2622,14 @@ impl FileClusterFrontendConfig {
             Some(v) => Some(parse_redirect_policy(v)?),
             None => None,
         };
+        // Refused here so the file names the frontend; the main process and
+        // the workers hold every other path to the same rule.
+        validate_answer_policy(redirect.map(|r| r as i32), self.answer_status).map_err(
+            |reason| ConfigError::InvalidAnswerPolicy {
+                frontend: format!("frontend {_cluster_id}/{hostname}"),
+                reason,
+            },
+        )?;
         let redirect_scheme = match self.redirect_scheme.as_deref() {
             Some(v) => Some(parse_redirect_scheme(v)?),
             None => None,
@@ -2666,6 +2695,7 @@ impl FileClusterFrontendConfig {
             headers,
             hsts,
             header_predicates,
+            answer_status: self.answer_status,
         })
     }
 }
@@ -2747,6 +2777,7 @@ pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, Confi
         "permanent" => Ok(RedirectPolicy::Permanent),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
+        "answer" => Ok(RedirectPolicy::Answer),
         _ => Err(ConfigError::InvalidRedirectPolicy(value.to_owned())),
     }
 }
@@ -2890,6 +2921,53 @@ pub fn validate_header_predicate(predicate: &HeaderPredicate) -> Result<(), &'st
         }
         (Ok(HeaderMatchKind::Exact | HeaderMatchKind::Regex), Some(_)) => Ok(()),
     }
+}
+
+/// The statuses a `RedirectPolicy::Answer` frontend may answer with
+/// (sozu-proxy/sozu#1962): final error statuses, each with a built-in
+/// template an HTTP or HTTPS listener's `answers` map can override. The `3xx`
+/// range has its own policies, and `401` has `UNAUTHORIZED`.
+pub const FRONTEND_ANSWER_STATUSES: [u16; 4] = [403, 404, 500, 503];
+
+/// Check that a frontend's `redirect` policy and `answer_status` agree
+/// (sozu-proxy/sozu#1962), and return the status the frontend answers with.
+///
+/// `ANSWER` requires a status from [`FRONTEND_ANSWER_STATUSES`], and every
+/// other policy, an absent or unknown one included, refuses a status: a field
+/// that would silently do nothing is a misconfiguration.
+///
+/// Called at config load, by the command-line builder, by `ConfigState` before
+/// it stores a frontend, and by the worker's router on every frontend
+/// addition, which the main process also runs before accepting one
+/// (`validate_frontend_request` in `bin/src/command/requests.rs`), so a TOML
+/// load, a saved state and a direct API request are held to the same rule,
+/// before anything changes.
+pub fn validate_answer_policy(
+    redirect: Option<i32>,
+    answer_status: Option<u32>,
+) -> Result<Option<u16>, &'static str> {
+    let answers = redirect == Some(RedirectPolicy::Answer as i32);
+    let result = match (answers, answer_status) {
+        (true, None) => Err("redirect = answer requires an answer_status"),
+        (false, Some(_)) => Err("answer_status is only valid with redirect = answer"),
+        (false, None) => Ok(None),
+        (true, Some(status)) => FRONTEND_ANSWER_STATUSES
+            .into_iter()
+            .find(|supported| u32::from(*supported) == status)
+            .map(Some)
+            .ok_or("answer_status must be one of 403, 404, 500 and 503"),
+    };
+    // Pair assertion: a status comes out exactly when the policy is ANSWER,
+    // and it is always one of the supported ones.
+    debug_assert!(
+        result.is_err() || matches!(result, Ok(Some(_))) == answers,
+        "a status is returned exactly for an answer frontend"
+    );
+    debug_assert!(
+        !matches!(result, Ok(Some(status)) if !FRONTEND_ANSWER_STATUSES.contains(&status)),
+        "a returned status is always a supported one"
+    );
+    result
 }
 
 /// Field names follow the RFC 9110 §5.1 `token` grammar: non-empty,
@@ -4208,6 +4286,11 @@ pub struct HttpFrontendConfig {
     /// match (sozu-proxy/sozu#1253). Empty by default.
     #[serde(default)]
     pub header_predicates: Vec<HeaderPredicate>,
+    /// Status of a `RedirectPolicy::Answer` frontend (sozu-proxy/sozu#1962).
+    /// Left out of the upgrade payload when absent, so a frontend that does
+    /// not answer serializes as it did before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_status: Option<u32>,
 }
 
 impl fmt::Debug for HttpFrontendConfig {
@@ -4258,6 +4341,7 @@ impl fmt::Debug for HttpFrontendConfig {
             .field("headers_count", &self.headers.len())
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
+            .field("answer_status", &self.answer_status)
             .finish()
     }
 }
@@ -4307,6 +4391,7 @@ impl HttpFrontendConfig {
                     headers: self.headers.clone(),
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
+                    answer_status: self.answer_status,
                 })
                 .into(),
             );
@@ -4331,6 +4416,7 @@ impl HttpFrontendConfig {
                     headers: self.headers.clone(),
                     hsts: self.hsts,
                     header_predicates: self.header_predicates.clone(),
+                    answer_status: self.answer_status,
                 })
                 .into(),
             );
@@ -6523,6 +6609,7 @@ mod tests {
             }],
             hsts: None,
             header_predicates: Vec::new(),
+            answer_status: None,
         };
 
         let output = format!("{frontend:?}");
@@ -6851,6 +6938,7 @@ mod tests {
                 force_replace_backend: None,
             }),
             header_predicates: None,
+            answer_status: None,
         };
         match frontend.to_http_front("api").unwrap_err() {
             ConfigError::HstsOnPlainHttp(scope) => {
@@ -8142,6 +8230,137 @@ mod tests {
                 predicate("X-Beta", HeaderMatchKind::Present, None),
             ]
         );
+    }
+
+    /// sozu-proxy/sozu#1962: `redirect = "answer"` and `answer_status`
+    /// travel from the TOML file to an `AddHttpFrontendWithAnswer` order, and
+    /// to an `AddHttpFrontendWithAnswer` order still when the frontend also
+    /// carries header predicates.
+    #[test]
+    fn an_answer_frontend_reaches_the_answer_order() {
+        for predicates in [
+            "",
+            r#", header_predicates = [{ name = "X-Canary", match = "present" }]"#,
+        ] {
+            let file: FileClusterConfig = toml::from_str(&format!(
+                r#"
+                protocol = "http"
+                frontends = [
+                  {{ address = "0.0.0.0:80", hostname = "api.example.com", path = "/broken",
+                    redirect = "ANSWER", answer_status = 500{predicates} }},
+                ]
+                backends = []
+                "#
+            ))
+            .expect("the cluster must parse");
+            let ClusterConfig::Http(http) = file
+                .to_cluster_config("route", &HashSet::new())
+                .expect("the cluster must build")
+            else {
+                panic!("an http cluster must build as one");
+            };
+            let orders = http.generate_requests().expect("the orders must build");
+            let front = orders
+                .iter()
+                .find_map(|order| match order.request_type.as_ref() {
+                    Some(RequestType::AddHttpFrontendWithAnswer(front)) => Some(front),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{predicates:?}: the orders must add the answer frontend")
+                });
+            assert_eq!(front.redirect, Some(RedirectPolicy::Answer as i32));
+            assert_eq!(front.answer_status, Some(500));
+            assert_eq!(front.cluster_id.as_deref(), Some("route"));
+        }
+    }
+
+    /// sozu-proxy/sozu#1962: an inconsistent answer policy is refused at
+    /// config load, and `answer_status` on a TCP frontend too.
+    #[test]
+    fn an_inconsistent_answer_policy_is_refused_at_config_load() {
+        for (fields, reason) in [
+            (
+                r#"redirect = "answer""#,
+                "redirect = answer requires an answer_status",
+            ),
+            (
+                r#"answer_status = 500"#,
+                "answer_status is only valid with redirect = answer",
+            ),
+            (
+                r#"redirect = "forward", answer_status = 404"#,
+                "answer_status is only valid with redirect = answer",
+            ),
+            (
+                r#"redirect = "answer", answer_status = 502"#,
+                "answer_status must be one of 403, 404, 500 and 503",
+            ),
+            (
+                r#"redirect = "answer", answer_status = 301"#,
+                "answer_status must be one of 403, 404, 500 and 503",
+            ),
+        ] {
+            let file: FileClusterConfig = toml::from_str(&format!(
+                r#"
+                protocol = "http"
+                frontends = [
+                  {{ address = "0.0.0.0:80", hostname = "api.example.com", {fields} }},
+                ]
+                backends = []
+                "#
+            ))
+            .expect("the cluster must parse");
+            match file.to_cluster_config("route", &HashSet::new()) {
+                Err(ConfigError::InvalidAnswerPolicy { reason: got, .. }) => {
+                    assert_eq!(got, reason, "{fields}")
+                }
+                other => panic!("{fields}: expected InvalidAnswerPolicy, got {other:?}"),
+            }
+        }
+
+        let file: FileClusterConfig = toml::from_str(
+            r#"
+            protocol = "tcp"
+            frontends = [ { address = "0.0.0.0:81", answer_status = 500 } ]
+            backends = []
+            "#,
+        )
+        .expect("the cluster must parse");
+        match file.to_cluster_config("tcp", &HashSet::new()) {
+            Err(ConfigError::InvalidFrontendConfig(field)) => assert_eq!(field, "answer_status"),
+            other => panic!("answer_status on a TCP frontend must be refused, got {other:?}"),
+        }
+    }
+
+    /// The single rule every ingestion path applies (sozu-proxy/sozu#1962).
+    #[test]
+    fn validate_answer_policy_accepts_only_a_supported_status_with_the_policy() {
+        let answer = Some(RedirectPolicy::Answer as i32);
+        for status in FRONTEND_ANSWER_STATUSES {
+            assert_eq!(
+                validate_answer_policy(answer, Some(u32::from(status))),
+                Ok(Some(status))
+            );
+        }
+        for policy in [
+            None,
+            Some(RedirectPolicy::Forward as i32),
+            Some(RedirectPolicy::Permanent as i32),
+            Some(RedirectPolicy::SilentClose as i32),
+            // An enum value this build does not know is not ANSWER either.
+            Some(99),
+        ] {
+            assert_eq!(validate_answer_policy(policy, None), Ok(None));
+            assert!(validate_answer_policy(policy, Some(500)).is_err());
+        }
+        for status in [0, 200, 302, 401, 405, 429, 502, 504, 599, 70_000] {
+            assert!(
+                validate_answer_policy(answer, Some(status)).is_err(),
+                "{status} must be refused"
+            );
+        }
+        assert!(validate_answer_policy(answer, None).is_err());
     }
 
     /// #1253: a predicate no request could satisfy is refused at config
@@ -10510,6 +10729,7 @@ mod tests {
                 headers: None,
                 hsts: None,
                 header_predicates: None,
+                answer_status: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::InvalidSniPattern { sni }) => assert_eq!(sni, invalid),
@@ -10549,6 +10769,7 @@ mod tests {
                 headers: None,
                 hsts: None,
                 header_predicates: None,
+                answer_status: None,
             };
             match frontend.to_tcp_front() {
                 Err(ConfigError::NonAsciiSniPattern { sni }) => assert_eq!(sni, non_ascii),
@@ -10607,6 +10828,7 @@ mod tests {
             headers: None,
             hsts: None,
             header_predicates: None,
+            answer_status: None,
         };
         match frontend.to_http_front("api") {
             Err(ConfigError::InvalidFrontendConfig(field)) => assert_eq!(field, "alpn"),
@@ -10641,6 +10863,7 @@ mod tests {
             headers: None,
             hsts: None,
             header_predicates: Some(vec![]),
+            answer_status: None,
         };
         match frontend.to_tcp_front() {
             Err(ConfigError::InvalidFrontendConfig(field)) => {

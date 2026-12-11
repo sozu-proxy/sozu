@@ -78,6 +78,14 @@ impl std::fmt::Debug for command::request::RequestType {
                 .debug_tuple("AddHttpsFrontendWithSilentClose")
                 .field(value)
                 .finish(),
+            RequestType::AddHttpFrontendWithAnswer(value) => f
+                .debug_tuple("AddHttpFrontendWithAnswer")
+                .field(value)
+                .finish(),
+            RequestType::AddHttpsFrontendWithAnswer(value) => f
+                .debug_tuple("AddHttpsFrontendWithAnswer")
+                .field(value)
+                .finish(),
             RequestType::RemoveHttpFrontend(value) => {
                 f.debug_tuple("RemoveHttpFrontend").field(value).finish()
             }
@@ -341,6 +349,7 @@ impl std::fmt::Debug for command::RequestHttpFrontend {
             .field("headers_len", &headers_len)
             .field("hsts", &self.hsts)
             .field("header_predicates_count", &self.header_predicates.len())
+            .field("answer_status", &self.answer_status)
             .finish_non_exhaustive()
     }
 }
@@ -1432,6 +1441,7 @@ mod tests {
                 kind: HeaderMatchKind::Exact as i32,
                 value: Some(long_value(PREDICATE_VALUE_SECRET)),
             }],
+            answer_status: None,
         };
         let request_type = RequestType::AddHttpsFrontend(frontend.clone());
         let request = Request::from(request_type.clone());
@@ -1582,6 +1592,50 @@ mod tests {
             assert!(
                 output.contains(&format!("hostname_len: {}", HOSTNAME_SECRET.len())),
                 "{name} Debug dropped the frontend payload: {output}"
+            );
+            assert!(
+                !output.contains(HOSTNAME_SECRET),
+                "{name} Debug leaked the hostname: {output}"
+            );
+        }
+    }
+
+    /// The answer verbs (sozu-proxy/sozu#1962) print their own name and the
+    /// redacted frontend, status included, never the hostname.
+    #[test]
+    fn answer_frontend_request_debug_keeps_redacted_payload() {
+        const HOSTNAME_SECRET: &str = "ANSWER_HOSTNAME_SECRET_SENTINEL";
+
+        let frontend = RequestHttpFrontend {
+            hostname: HOSTNAME_SECRET.to_owned(),
+            path: PathRule {
+                value: "/".to_owned(),
+                kind: PathRuleKind::Prefix as i32,
+            },
+            position: RulePosition::Tree as i32,
+            redirect: Some(RedirectPolicy::Answer as i32),
+            answer_status: Some(500),
+            ..Default::default()
+        };
+
+        for (name, request_type) in [
+            (
+                "AddHttpFrontendWithAnswer",
+                RequestType::AddHttpFrontendWithAnswer(frontend.clone()),
+            ),
+            (
+                "AddHttpsFrontendWithAnswer",
+                RequestType::AddHttpsFrontendWithAnswer(frontend.clone()),
+            ),
+        ] {
+            let output = format!("{request_type:?}");
+            assert!(
+                output.starts_with(name),
+                "{name} Debug must name its own verb: {output}"
+            );
+            assert!(
+                output.contains("answer_status: Some(500)"),
+                "{name} Debug dropped the answer status: {output}"
             );
             assert!(
                 !output.contains(HOSTNAME_SECRET),

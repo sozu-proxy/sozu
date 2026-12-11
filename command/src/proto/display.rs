@@ -94,6 +94,8 @@ pub fn format_request_type(request_type: &RequestType) -> &str {
         RequestType::AddHttpsFrontend(_) => "AddHttpsFrontend",
         RequestType::AddHttpFrontendWithSilentClose(_) => "AddHttpFrontendWithSilentClose",
         RequestType::AddHttpsFrontendWithSilentClose(_) => "AddHttpsFrontendWithSilentClose",
+        RequestType::AddHttpFrontendWithAnswer(_) => "AddHttpFrontendWithAnswer",
+        RequestType::AddHttpsFrontendWithAnswer(_) => "AddHttpsFrontendWithAnswer",
         RequestType::RemoveHttpsFrontend(_) => "RemoveHttpsFrontend",
         RequestType::AddHttpFrontendWithHeaderPredicates(_) => {
             "AddHttpFrontendWithHeaderPredicates"

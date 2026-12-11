@@ -1460,6 +1460,7 @@ impl Router {
             headers_response,
             required_auth: frontend_required_auth,
             tags,
+            answer_status,
         } = route;
 
         // The matched frontend rule is the only correct owner of the
@@ -1514,6 +1515,41 @@ impl Router {
                 matches!(e.mode, HeaderEditMode::SetIfAbsent | HeaderEditMode::Set)
             });
         }
+
+        // ── Explicit `RedirectPolicy::ANSWER` ─────────────────────────────
+        // HAProxy `http-request deny deny_status <code>` parity
+        // (sozu-proxy/sozu#1962): the worker answers the configured status
+        // itself and never contacts a backend. After the HSTS hoist, so the
+        // answer carries the HSTS edits on HTTPS like every default answer;
+        // after the silent close, which has no response at all; before the
+        // rewritten path and host checks, whose output this answer never
+        // reads (`RouteResult::from_frontend` builds none for it); before the
+        // clusterless deny, so it holds with or without a cluster, and before
+        // `required_auth`, so it is never a 401. The frontend's ordinary
+        // response header edits are left out, as for a redirect or a 401.
+        // `HttpContext::cluster_id` stays unset, as on every early return
+        // here, so the listener's `answers` template applies, never a
+        // cluster's.
+        if let Some(status) = answer_status {
+            debug_assert!(
+                matches!(redirect, RedirectPolicy::Answer),
+                "only an Answer frontend carries an answer status"
+            );
+            debug_assert!(
+                sozu_command::config::FRONTEND_ANSWER_STATUSES.contains(&status),
+                "the router stores only a supported answer status"
+            );
+            trace!(
+                "{} RouteResult::answer {}",
+                log_module_context!(context),
+                status
+            );
+            return Err(RetrieveClusterError::FrontendAnswer(status));
+        }
+        debug_assert!(
+            !matches!(redirect, RedirectPolicy::Answer),
+            "an Answer frontend always carries its status"
+        );
 
         // ── Rewritten path shape ──────────────────────────────────────────
         // `rewritten_path` is the template's output with request bytes
@@ -1605,7 +1641,8 @@ impl Router {
             // silently fall through to `None`.
             RedirectPolicy::Forward
             | RedirectPolicy::Unauthorized
-            | RedirectPolicy::SilentClose => None,
+            | RedirectPolicy::SilentClose
+            | RedirectPolicy::Answer => None,
         };
         if let Some(status_code) = redirect_status {
             let scheme = resolve_redirect_scheme(redirect_scheme, context);
@@ -3029,6 +3066,181 @@ mod tests {
                 "{authority}: a silent close must not stage a redirect answer",
             );
         }
+    }
+
+    /// A frontend whose policy is `RedirectPolicy::Answer` refuses the request
+    /// with `RetrieveClusterError::FrontendAnswer` carrying its status, bound
+    /// or clusterless, before the `required_auth` check and before the
+    /// rewritten-path check its answer never reads, while a broader frontend
+    /// of the same hostname keeps forwarding (sozu-proxy/sozu#1962).
+    ///
+    /// To SEE THIS RED: delete the `RedirectPolicy::Answer` early return in
+    /// `Router::route_from_request` (`lib/src/protocol/mux/router.rs`). The
+    /// bound frontend then forwards (`Ok`), the clusterless one answers
+    /// `UnauthorizedRoute`, and the authenticated one answers 401.
+    #[test]
+    fn an_answer_frontend_answers_its_status_bound_or_clusterless() {
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        /// (hostname, path, cluster, status, required_auth, rewrite_path)
+        type AnswerCase = (
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            u32,
+            bool,
+            Option<&'static str>,
+        );
+        let answers: [AnswerCase; 5] = [
+            (
+                "bound.example.com",
+                "/",
+                Some("cluster-1962"),
+                500,
+                false,
+                None,
+            ),
+            ("clusterless.example.com", "/", None, 503, false, None),
+            (
+                "auth.example.com",
+                "/",
+                Some("cluster-1962"),
+                403,
+                true,
+                None,
+            ),
+            // A rewrite that `check_rewritten_path` would refuse with a 400.
+            (
+                "rewrite.example.com",
+                "/",
+                Some("cluster-1962"),
+                404,
+                false,
+                Some("relative"),
+            ),
+            (
+                "shared.example.com",
+                "/broken",
+                Some("cluster-1962"),
+                500,
+                false,
+                None,
+            ),
+        ];
+        for (hostname, path, cluster_id, status, required_auth, rewrite_path) in answers {
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    cluster_id: cluster_id.map(str::to_owned),
+                    address,
+                    hostname: hostname.to_owned(),
+                    path: PathRule::prefix(path.to_owned()),
+                    position: RulePosition::Tree.into(),
+                    redirect: Some(RedirectPolicy::Answer as i32),
+                    answer_status: Some(status),
+                    required_auth: required_auth.then_some(true),
+                    rewrite_path: rewrite_path.map(str::to_owned),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|error| panic!("{hostname} must register: {error}"));
+        }
+        // The broader frontend of the shared hostname forwards.
+        proxy
+            .add_http_frontend(RequestHttpFrontend {
+                cluster_id: Some("cluster-forward".to_owned()),
+                address,
+                hostname: "shared.example.com".to_owned(),
+                path: PathRule::prefix("/".to_owned()),
+                position: RulePosition::Tree.into(),
+                ..Default::default()
+            })
+            .expect("the broader frontend must register");
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+
+        let route = |router: &mut Router, authority: &str, path: &str| {
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTP,
+                "127.0.0.1:80"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            context.authority = Some(authority.to_owned());
+            context.path = Some(path.to_owned());
+            context.method = Some(Method::Get);
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let split = &mut stream;
+            let proxy_ref = proxy.borrow();
+            let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+            let result =
+                router.route_from_request(&mut split.context, &mut split.front, &listener, &view);
+            (
+                result,
+                split.context.redirect_status,
+                split.context.cluster_id.clone(),
+                split.context.headers_response.len(),
+            )
+        };
+
+        for (authority, path, expected) in [
+            ("bound.example.com", "/", 500u16),
+            ("clusterless.example.com", "/", 503),
+            ("auth.example.com", "/", 403),
+            ("rewrite.example.com", "/x", 404),
+            ("shared.example.com", "/broken/x", 500),
+        ] {
+            let (result, redirect_status, cluster_id, response_edits) =
+                route(&mut router, authority, path);
+            assert!(
+                matches!(result, Err(crate::RetrieveClusterError::FrontendAnswer(status)) if status == expected),
+                "{authority}{path}: an answer frontend must answer {expected}, got {result:?}",
+            );
+            assert_eq!(
+                redirect_status, None,
+                "{authority}: an answer must not stage a redirect"
+            );
+            assert_eq!(
+                cluster_id, None,
+                "{authority}: an answer leaves the cluster unset, so the listener template applies"
+            );
+            assert_eq!(
+                response_edits, 0,
+                "{authority}: an answer on HTTP carries no response edit"
+            );
+        }
+
+        // Positive space: the broader frontend of the same hostname forwards.
+        let (result, _, _, _) = route(&mut router, "shared.example.com", "/ok");
+        assert!(
+            matches!(result.as_deref(), Ok("cluster-forward")),
+            "the broader frontend must keep forwarding, got {result:?}",
+        );
     }
 
     /// A request path that does not start with `/` is refused with

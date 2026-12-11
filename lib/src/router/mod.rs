@@ -11,7 +11,7 @@ use std::{
 
 use regex::bytes::Regex;
 use sozu_command::{
-    config::validate_header_predicate,
+    config::{validate_answer_policy, validate_header_predicate},
     logging::CachedTags,
     proto::command::{
         HeaderMatchKind, HeaderPosition, HeaderPredicate, HstsConfig, PathRule as CommandPathRule,
@@ -98,6 +98,11 @@ pub enum RouterError {
     /// reason, never the operator's name or value.
     #[error("invalid header predicate at index {index}: {reason}")]
     InvalidHeaderPredicate { index: usize, reason: &'static str },
+    /// A frontend's `redirect` policy and `answer_status` disagree
+    /// (sozu-proxy/sozu#1962). Carries the fixed reason
+    /// `validate_answer_policy` (`command/src/config.rs`) gives.
+    #[error("invalid answer policy: {0}")]
+    InvalidAnswerPolicy(&'static str),
     #[error("Could not remove route, route_bytes={}", .0.len())]
     RemoveRoute(String),
     #[error("route_not_found method={method:?} host_bytes={} path_bytes={}", .host.len(), .path.len())]
@@ -475,6 +480,12 @@ impl Router {
 
         let header_rules = HeaderRules::from_config(&front.header_predicates)?;
 
+        // Before anything is stored: the main process runs this same probe
+        // (`validate_frontend_request` in `bin/src/command/requests.rs`), so
+        // the main process and every worker refuse the same frontends.
+        let answer_status = validate_answer_policy(front.redirect, front.answer_status)
+            .map_err(RouterError::InvalidAnswerPolicy)?;
+
         // Decide between the legacy `Route::ClusterId`/`Route::Deny` shape
         // and the rich `Route::Frontend(Rc<Frontend>)` shape: any non-
         // default policy field flips us onto the rich path so the mux
@@ -496,7 +507,8 @@ impl Router {
             || front.required_auth.unwrap_or(false)
             || !front.headers.is_empty()
             || front.hsts.is_some()
-            || front.tags.is_some();
+            || front.tags.is_some()
+            || answer_status.is_some();
 
         let domain =
             front
@@ -529,6 +541,10 @@ impl Router {
                 front.required_auth.unwrap_or(false),
                 hsts_origin,
             )?;
+            debug_assert_eq!(
+                frontend.answer_status, answer_status,
+                "a validated answer status reaches the stored frontend unchanged"
+            );
             Route::Frontend(Rc::new(frontend))
         } else {
             match &front.cluster_id {
@@ -2979,6 +2995,10 @@ pub struct Frontend {
     pub headers_response: Rc<[HeaderEdit]>,
     pub required_auth: bool,
     pub tags: Option<Rc<CachedTags>>,
+    /// The status a [`RedirectPolicy::Answer`] frontend answers with, one
+    /// of `FRONTEND_ANSWER_STATUSES` (`command/src/config.rs`); `None` for
+    /// every other policy (sozu-proxy/sozu#1962).
+    pub answer_status: Option<u16>,
     /// `true` when the frontend declared no per-frontend
     /// `RequestHttpFrontend.hsts` block, so the HSTS edit (if any) in
     /// [`Self::headers_response`] follows the listener-default
@@ -3031,6 +3051,7 @@ impl PartialEq for Frontend {
             && self.headers_request == other.headers_request
             && self.headers_response == other.headers_response
             && self.required_auth == other.required_auth
+            && self.answer_status == other.answer_status
     }
 }
 
@@ -3045,6 +3066,7 @@ impl std::hash::Hash for Frontend {
         (self.redirect_scheme as i32).hash(state);
         self.redirect_template.hash(state);
         self.required_auth.hash(state);
+        self.answer_status.hash(state);
     }
 }
 
@@ -3062,6 +3084,7 @@ impl Ord for Frontend {
             .then_with(|| (self.redirect_scheme as i32).cmp(&(other.redirect_scheme as i32)))
             .then_with(|| self.redirect_template.cmp(&other.redirect_template))
             .then_with(|| self.required_auth.cmp(&other.required_auth))
+            .then_with(|| self.answer_status.cmp(&other.answer_status))
     }
 }
 
@@ -3082,8 +3105,13 @@ impl Frontend {
     /// - `redirect == FORWARD` on a clusterless frontend (`cluster_id ==
     ///   None`) is coerced to `UNAUTHORIZED` (logged as a warning) to
     ///   avoid a forward loop with no backend.
+    /// - `redirect == ANSWER` zeroes out rewrite/headers/redirect template
+    ///   like `UNAUTHORIZED`, keeps the HSTS edit, and records
+    ///   `front.answer_status` (sozu-proxy/sozu#1962), with or without a
+    ///   cluster.
     ///
-    /// Returns [`RouterError::InvalidHostRewrite`] /
+    /// Returns [`RouterError::InvalidAnswerPolicy`] when the policy and
+    /// `front.answer_status` disagree, and [`RouterError::InvalidHostRewrite`] /
     /// [`RouterError::InvalidPathRewrite`] when a rewrite template fails to
     /// parse against the rule's capture caps. A `rewrite_host` with no
     /// placeholder that is not `host[:port]` registers with a `warn`: every
@@ -3154,15 +3182,21 @@ impl Frontend {
             }
             _ => false,
         };
-        if deny {
-            // The Unauthorized policy zeroes out request rewrites and
-            // header injections (the request never reaches a backend),
-            // but RFC 6797 §8.1 still requires HSTS on the 401 default
-            // answer when the frontend is on an HTTPS listener. Build
-            // the HSTS edit (when configured) so the per-stream
-            // snapshot copy in `mux/router.rs` carries it through to
-            // `set_default_answer_with_retry_after`.
-            let mut deny_headers_response: Vec<HeaderEdit> = Vec::new();
+        // An `ANSWER` frontend answers its status itself (sozu-proxy/sozu#1962).
+        // Checked again here, not only in `Router::add_http_front_with_hsts_origin`,
+        // because this constructor is public and takes the policy apart from
+        // `front`.
+        let answer_status = validate_answer_policy(Some(redirect as i32), front.answer_status)
+            .map_err(RouterError::InvalidAnswerPolicy)?;
+        if deny || answer_status.is_some() {
+            // The Unauthorized and Answer policies zero out request rewrites,
+            // header injections and the redirect template (the request never
+            // reaches a backend, and the answer renders no `Location`), but
+            // RFC 6797 §8.1 still requires HSTS on the default answer when
+            // the frontend is on an HTTPS listener. Build the HSTS edit (when
+            // configured) so the per-stream snapshot copy in `mux/router.rs`
+            // carries it through to `set_default_answer_with_retry_after`.
+            let mut hsts_headers_response: Vec<HeaderEdit> = Vec::new();
             if let Some(cfg) = hsts
                 && matches!(cfg.enabled, Some(true))
                 && let Some(rendered) = render_hsts(cfg)
@@ -3172,17 +3206,34 @@ impl Frontend {
                 } else {
                     HeaderEditMode::SetIfAbsent
                 };
-                deny_headers_response.push(HeaderEdit {
+                hsts_headers_response.push(HeaderEdit {
                     key: Rc::from(&b"strict-transport-security"[..]),
                     val: rendered.into_bytes().into(),
                     mode,
                 });
                 crate::incr!(names::http::HSTS_FRONTEND_ADDED);
             }
+            let redirect = if deny {
+                RedirectPolicy::Unauthorized
+            } else {
+                RedirectPolicy::Answer
+            };
+            // Pair assertion: the two short-circuit shapes never mix, a
+            // status travels with the Answer policy only.
+            debug_assert!(
+                (redirect == RedirectPolicy::Answer) == answer_status.is_some(),
+                "an answer status is carried exactly by an Answer frontend"
+            );
+            debug_assert!(
+                hsts_headers_response
+                    .iter()
+                    .all(|edit| edit.key.as_ref() == b"strict-transport-security"),
+                "a deny or answer frontend carries the HSTS edit alone"
+            );
 
             return Ok(Self {
                 cluster_id,
-                redirect: RedirectPolicy::Unauthorized,
+                redirect,
                 redirect_scheme,
                 redirect_template: None,
                 capture_cap_host: 0,
@@ -3191,9 +3242,10 @@ impl Frontend {
                 rewrite_path: None,
                 rewrite_port: None,
                 headers_request: Rc::new([]),
-                headers_response: deny_headers_response.into(),
+                headers_response: hsts_headers_response.into(),
                 required_auth,
                 tags,
+                answer_status,
                 inherits_listener_hsts,
             });
         }
@@ -3360,6 +3412,7 @@ impl Frontend {
             headers_response: headers_response.into(),
             required_auth,
             tags,
+            answer_status: None,
             inherits_listener_hsts,
         })
     }
@@ -3389,6 +3442,7 @@ impl Frontend {
             headers_response: Rc::new([]),
             required_auth: false,
             tags: None,
+            answer_status: None,
             inherits_listener_hsts: true,
         }
     }
@@ -3418,6 +3472,7 @@ impl Frontend {
             headers_response: Rc::new([]),
             required_auth: false,
             tags: None,
+            answer_status: None,
             inherits_listener_hsts: true,
         }
     }
@@ -3475,6 +3530,9 @@ pub struct RouteResult {
     pub headers_response: Rc<[HeaderEdit]>,
     pub required_auth: bool,
     pub tags: Option<Rc<CachedTags>>,
+    /// The status of a [`RedirectPolicy::Answer`] frontend
+    /// (sozu-proxy/sozu#1962), `None` for every other policy.
+    pub answer_status: Option<u16>,
 }
 
 impl RouteResult {
@@ -3492,6 +3550,7 @@ impl RouteResult {
             headers_response: Rc::new([]),
             required_auth: false,
             tags: None,
+            answer_status: None,
         }
     }
 
@@ -3510,6 +3569,7 @@ impl RouteResult {
             headers_response: Rc::new([]),
             required_auth: false,
             tags: None,
+            answer_status: None,
         }
     }
 
@@ -3528,10 +3588,22 @@ impl RouteResult {
         // pick up the per-frontend HSTS edit and inject it on the 401
         // default answer (RFC 6797 §8.1 — HSTS applies to all response
         // codes, including the proxy's typed unauthorized answer).
-        if frontend.redirect == RedirectPolicy::Unauthorized {
+        //
+        // An Answer frontend (sozu-proxy/sozu#1962) takes the same short-cut:
+        // its answer reads no rewrite output either, so a rewrite template it
+        // carries can never refuse it with a 400.
+        if matches!(
+            frontend.redirect,
+            RedirectPolicy::Unauthorized | RedirectPolicy::Answer
+        ) {
+            debug_assert_eq!(
+                frontend.answer_status.is_some(),
+                frontend.redirect == RedirectPolicy::Answer,
+                "an answer status is carried exactly by an Answer frontend"
+            );
             return Self {
                 cluster_id: frontend.cluster_id.clone(),
-                redirect: RedirectPolicy::Unauthorized,
+                redirect: frontend.redirect,
                 redirect_scheme: frontend.redirect_scheme,
                 redirect_template: frontend.redirect_template.clone(),
                 rewritten_host: None,
@@ -3541,6 +3613,7 @@ impl RouteResult {
                 headers_response: frontend.headers_response.clone(),
                 required_auth: frontend.required_auth,
                 tags: frontend.tags.clone(),
+                answer_status: frontend.answer_status,
             };
         }
 
@@ -3588,6 +3661,8 @@ impl RouteResult {
             headers_response: frontend.headers_response.clone(),
             required_auth: frontend.required_auth,
             tags: frontend.tags.clone(),
+            // Always `None`: an Answer frontend returned above.
+            answer_status: frontend.answer_status,
         }
     }
 
@@ -3739,6 +3814,7 @@ mod tests {
             headers: Vec::new(),
             hsts: None,
             header_predicates: Vec::new(),
+            answer_status: None,
         }
     }
 
@@ -4061,6 +4137,7 @@ mod tests {
             required_auth: false,
             tags: None,
             inherits_listener_hsts: true,
+            answer_status: None,
         };
         let new_hsts = HstsConfig {
             enabled: Some(true),
@@ -4113,6 +4190,7 @@ mod tests {
             required_auth: false,
             tags: None,
             inherits_listener_hsts: true,
+            answer_status: None,
         };
         let new_edit = build_listener_hsts_edit(None);
         let rebuilt = rebuild_with_listener_hsts(&frontend, new_edit.as_ref());
@@ -4144,6 +4222,7 @@ mod tests {
             required_auth: false,
             tags: None,
             inherits_listener_hsts: true,
+            answer_status: None,
         };
         let new_hsts = HstsConfig {
             enabled: Some(false),
@@ -4188,6 +4267,7 @@ mod tests {
             required_auth: false,
             tags: None,
             inherits_listener_hsts: true,
+            answer_status: None,
         };
         let explicit = Frontend {
             cluster_id: Some("legacy".into()),
@@ -4208,6 +4288,7 @@ mod tests {
             required_auth: false,
             tags: None,
             inherits_listener_hsts: false,
+            answer_status: None,
         };
         router.pre.push((
             DomainRule::Any,
@@ -5032,6 +5113,148 @@ mod tests {
             router.add_http_front(&front),
             Err(RouterError::InvalidDomain { .. })
         ));
+    }
+
+    /// The policy and `answer_status` must agree before anything is stored
+    /// (sozu-proxy/sozu#1962): the main process runs this same probe, so a
+    /// mismatch is refused by the main process and by every worker alike.
+    #[test]
+    fn add_http_front_refuses_an_inconsistent_answer_policy() {
+        let answer = Some(RedirectPolicy::Answer as i32);
+        for (redirect, answer_status) in [
+            (answer, None),
+            (answer, Some(200)),
+            (answer, Some(401)),
+            (answer, Some(502)),
+            (None, Some(500)),
+            (Some(RedirectPolicy::Forward as i32), Some(500)),
+            (Some(RedirectPolicy::SilentClose as i32), Some(404)),
+        ] {
+            let mut router = Router::new();
+            let front = HttpFrontend {
+                redirect,
+                answer_status,
+                ..test_http_frontend()
+            };
+            assert!(
+                matches!(
+                    router.add_http_front(&front),
+                    Err(RouterError::InvalidAnswerPolicy(_))
+                ),
+                "redirect {redirect:?} with answer_status {answer_status:?} must be refused"
+            );
+            assert!(
+                router.tree.is_empty() && router.pre.is_empty() && router.post.is_empty(),
+                "a refused answer policy must store nothing"
+            );
+        }
+        for status in sozu_command::config::FRONTEND_ANSWER_STATUSES {
+            let mut router = Router::new();
+            let front = HttpFrontend {
+                redirect: answer,
+                answer_status: Some(u32::from(status)),
+                ..test_http_frontend()
+            };
+            assert!(
+                router.add_http_front(&front).is_ok(),
+                "an answer frontend with status {status} must register"
+            );
+        }
+    }
+
+    /// An answer frontend's lookup carries its status and no rewrite output,
+    /// with or without a cluster, and keeps only the HSTS response edit
+    /// (sozu-proxy/sozu#1962).
+    #[test]
+    fn an_answer_frontend_lookup_carries_its_status_and_no_rewrite() {
+        let method = Method::new(&b"GET"[..]);
+        for cluster_id in [Some("cluster".into()), None] {
+            let mut router = Router::new();
+            let front = HttpFrontend {
+                cluster_id,
+                redirect: Some(RedirectPolicy::Answer as i32),
+                answer_status: Some(500),
+                rewrite_path: Some("/elsewhere$PATH[1]".to_owned()),
+                headers: vec![sozu_command::proto::command::Header {
+                    position: HeaderPosition::Both as i32,
+                    key: "x-frontend".to_owned(),
+                    val: "1".to_owned(),
+                }],
+                hsts: Some(HstsConfig {
+                    enabled: Some(true),
+                    max_age: Some(60),
+                    ..Default::default()
+                }),
+                ..test_http_frontend()
+            };
+            router
+                .add_http_front(&front)
+                .expect("an answer frontend must register");
+            let route = router
+                .lookup("example.com", "/some/path", &method)
+                .expect("the answer frontend must match");
+            assert_eq!(route.redirect, RedirectPolicy::Answer);
+            assert_eq!(route.answer_status, Some(500));
+            assert_eq!(route.rewritten_path, None, "an answer reads no rewrite");
+            assert!(route.headers_request.is_empty(), "no request edit survives");
+            assert_eq!(
+                route
+                    .headers_response
+                    .iter()
+                    .map(|edit| edit.key.as_ref())
+                    .collect::<Vec<_>>(),
+                [&b"strict-transport-security"[..]],
+                "only the HSTS response edit survives"
+            );
+        }
+        // Negative space: a forwarding frontend carries no status.
+        let mut router = Router::new();
+        router
+            .add_http_front(&HttpFrontend {
+                tags: Some(Default::default()),
+                ..test_http_frontend()
+            })
+            .expect("a forwarding frontend must register");
+        let route = router
+            .lookup("example.com", "/", &method)
+            .expect("the forwarding frontend must match");
+        assert_eq!(route.answer_status, None);
+    }
+
+    /// Two answer frontends that differ by their status alone are different
+    /// routes: equality, ordering and hash all read the status.
+    #[test]
+    fn frontends_that_differ_by_answer_status_alone_differ() {
+        use std::hash::{BuildHasher, RandomState};
+
+        let build = |status: u32| {
+            Frontend::new(
+                &DomainRule::Exact("example.com".to_owned()),
+                &PathRule::Prefix("/".to_owned()),
+                &HttpFrontend {
+                    redirect: Some(RedirectPolicy::Answer as i32),
+                    answer_status: Some(status),
+                    ..test_http_frontend()
+                },
+                RedirectPolicy::Answer,
+                RedirectScheme::UseSame,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                HstsOrigin::Explicit,
+            )
+            .expect("an answer frontend must build")
+        };
+        let (a, b) = (build(500), build(503));
+        assert_eq!(a.answer_status, Some(500));
+        assert_ne!(a, b);
+        assert_ne!(a.cmp(&b), std::cmp::Ordering::Equal);
+        let hasher = RandomState::new();
+        assert_ne!(hasher.hash_one(&a), hasher.hash_one(&b));
+        assert_eq!(a, build(500), "the same status builds an equal frontend");
     }
 
     #[test]

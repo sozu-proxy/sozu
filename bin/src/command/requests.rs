@@ -585,9 +585,11 @@ pub(crate) fn is_mutating_verb(req: &RequestType) -> bool {
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
+            | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
+            | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -760,9 +762,11 @@ impl Server {
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
+            | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::AddHttpListener(_)
             | RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
+            | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::AddHttpsListener(_)
             | RequestType::AddHttpsListenerWithClientAuth(_)
             | RequestType::AddTcpFrontend(_)
@@ -2608,6 +2612,7 @@ fn audit_entry_for(
         }
         RequestType::AddHttpFrontend(frontend)
         | RequestType::AddHttpFrontendWithSilentClose(frontend)
+        | RequestType::AddHttpFrontendWithAnswer(frontend)
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_added");
             Some(AuditEntry {
@@ -2623,6 +2628,7 @@ fn audit_entry_for(
         }
         RequestType::AddHttpsFrontend(frontend)
         | RequestType::AddHttpsFrontendWithSilentClose(frontend)
+        | RequestType::AddHttpsFrontendWithAnswer(frontend)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_added");
             Some(AuditEntry {
@@ -3508,9 +3514,11 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
     let front = match request {
         RequestType::AddHttpFrontend(front)
         | RequestType::AddHttpFrontendWithSilentClose(front)
+        | RequestType::AddHttpFrontendWithAnswer(front)
         | RequestType::AddHttpFrontendWithHeaderPredicates(front)
         | RequestType::AddHttpsFrontend(front)
         | RequestType::AddHttpsFrontendWithSilentClose(front)
+        | RequestType::AddHttpsFrontendWithAnswer(front)
         | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => front,
         _ => return Ok(()),
     };
@@ -7618,6 +7626,7 @@ mod frontend_validation_tests {
             headers: Vec::new(),
             hsts: None,
             header_predicates: Vec::new(),
+            answer_status: None,
         }
     }
 
@@ -7737,6 +7746,55 @@ mod frontend_validation_tests {
             validate_frontend_request(&RequestType::AddHttpFrontend(rewritten)).is_err(),
             "a rewrite referencing a capture the router cannot fill must be rejected"
         );
+    }
+
+    /// The main process refuses an inconsistent answer policy before it
+    /// changes anything, on every frontend verb and every origin, with a
+    /// reason that names no operator value (sozu-proxy/sozu#1962).
+    #[test]
+    fn an_inconsistent_answer_policy_is_rejected_before_commit() {
+        use sozu_command_lib::proto::command::RedirectPolicy;
+
+        let with = |redirect: Option<RedirectPolicy>, answer_status: Option<u32>| {
+            let mut front = frontend("example.com");
+            front.redirect = redirect.map(|policy| policy as i32);
+            front.answer_status = answer_status;
+            front
+        };
+        for front in [
+            with(Some(RedirectPolicy::Answer), None),
+            with(Some(RedirectPolicy::Answer), Some(502)),
+            with(None, Some(500)),
+            with(Some(RedirectPolicy::Forward), Some(403)),
+        ] {
+            for request in [
+                RequestType::AddHttpFrontend(front.clone()),
+                RequestType::AddHttpFrontendWithAnswer(front.clone()),
+                RequestType::AddHttpsFrontendWithAnswer(front.clone()),
+                RequestType::add_https_frontend(front.clone()),
+            ] {
+                for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+                    let reason = validate_request(&request, origin)
+                        .expect_err("an inconsistent answer policy must be refused");
+                    assert!(
+                        !reason.contains("example.com"),
+                        "the reason must not carry the hostname: {reason:?}"
+                    );
+                }
+            }
+        }
+        for status in sozu_command_lib::config::FRONTEND_ANSWER_STATUSES {
+            let front = with(Some(RedirectPolicy::Answer), Some(u32::from(status)));
+            for request in [
+                RequestType::add_http_frontend(front.clone()),
+                RequestType::add_https_frontend(front.clone()),
+            ] {
+                assert!(
+                    validate_request(&request, RequestOrigin::Authored).is_ok(),
+                    "an answer frontend with status {status} must pass"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7884,6 +7942,7 @@ mod load_state_rollback_tests {
             headers: Vec::new(),
             hsts: None,
             header_predicates: Vec::new(),
+            answer_status: None,
         }
     }
 

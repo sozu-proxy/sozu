@@ -1926,6 +1926,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         cluster_id: route,
         tags,
         redirect,
+        answer_status,
         redirect_scheme,
         redirect_template,
         rewrite_host,
@@ -1947,8 +1948,8 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         ));
     };
 
-    // Map `--redirect <forward|permanent|unauthorized|silent_close>` onto the proto
-    // enum. Unknown / mistyped value surfaces a typed error here.
+    // Map `--redirect <forward|permanent|unauthorized|silent_close|answer>` onto
+    // the proto enum. Unknown / mistyped value surfaces a typed error here.
     let redirect_proto = match redirect.as_deref() {
         None => None,
         Some(s) => Some(match s.to_ascii_lowercase().as_str() {
@@ -1956,14 +1957,28 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
             "permanent" => sozu_command_lib::proto::command::RedirectPolicy::Permanent as i32,
             "unauthorized" => sozu_command_lib::proto::command::RedirectPolicy::Unauthorized as i32,
             "silent_close" => sozu_command_lib::proto::command::RedirectPolicy::SilentClose as i32,
+            "answer" => sozu_command_lib::proto::command::RedirectPolicy::Answer as i32,
             other => {
                 return Err(CtlError::ArgsNeeded(
-                    "redirect in {forward, permanent, unauthorized, silent_close}".to_owned(),
+                    "redirect in {forward, permanent, unauthorized, silent_close, answer}"
+                        .to_owned(),
                     format!("got --redirect={other:?}"),
                 ));
             }
         }),
     };
+
+    // `--redirect answer` and `--answer-status` go together
+    // (sozu-proxy/sozu#1962), with the rule the main process and the workers
+    // apply, so a mismatch is refused here with the reason.
+    sozu_command_lib::config::validate_answer_policy(redirect_proto, answer_status).map_err(
+        |reason| {
+            CtlError::ArgsNeeded(
+                "--answer-status in {403, 404, 500, 503}, with --redirect answer only".to_owned(),
+                reason.to_owned(),
+            )
+        },
+    )?;
 
     let redirect_scheme_proto = match redirect_scheme.as_deref() {
         None => None,
@@ -2094,6 +2109,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         headers: headers_proto,
         hsts: hsts_proto,
         header_predicates,
+        answer_status,
     })
 }
 
@@ -2783,6 +2799,88 @@ mod tests {
 mod match_header_cli_tests {
     use super::*;
     use sozu_command_lib::proto::command::{HeaderMatchKind, HeaderPredicate};
+
+    /// `frontend http add --redirect answer --answer-status <code>` builds an
+    /// answer frontend, clusterless or not, and a mismatch is refused before
+    /// anything is sent (sozu-proxy/sozu#1962).
+    #[test]
+    fn answer_status_flag_builds_an_answer_frontend_or_is_refused() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let build = |args: &[&str]| {
+            let mut argv = vec![
+                "frontend",
+                "add",
+                "--address",
+                "127.0.0.1:8080",
+                "--hostname",
+                "example.com",
+            ];
+            argv.extend_from_slice(args);
+            let Wrapper { cmd } = Wrapper::try_parse_from(argv).expect("the flags must parse");
+            build_http_frontend_add(cmd)
+        };
+
+        for (args, cluster_id) in [
+            (
+                &[
+                    "--redirect",
+                    "answer",
+                    "--answer-status",
+                    "500",
+                    "id",
+                    "route",
+                ][..],
+                Some("route"),
+            ),
+            (
+                &["--redirect", "ANSWER", "--answer-status", "503", "deny"][..],
+                None,
+            ),
+        ] {
+            let front = build(args).expect("a consistent answer frontend must build");
+            assert_eq!(
+                front.redirect,
+                Some(sozu_command_lib::proto::command::RedirectPolicy::Answer as i32)
+            );
+            assert!(matches!(front.answer_status, Some(500 | 503)));
+            assert_eq!(front.cluster_id.as_deref(), cluster_id);
+            assert!(matches!(
+                RequestType::add_http_frontend(front),
+                RequestType::AddHttpFrontendWithAnswer(_)
+            ));
+        }
+        for args in [
+            &["--redirect", "answer", "id", "route"][..],
+            &["--answer-status", "500", "id", "route"][..],
+            &[
+                "--redirect",
+                "forward",
+                "--answer-status",
+                "404",
+                "id",
+                "route",
+            ][..],
+            &[
+                "--redirect",
+                "answer",
+                "--answer-status",
+                "502",
+                "id",
+                "route",
+            ][..],
+        ] {
+            assert!(
+                matches!(build(args), Err(CtlError::ArgsNeeded(..))),
+                "{args:?} must be refused"
+            );
+        }
+    }
 
     fn parse(raw: &[&str]) -> Result<Vec<HeaderPredicate>, CtlError> {
         parse_match_headers(&raw.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())

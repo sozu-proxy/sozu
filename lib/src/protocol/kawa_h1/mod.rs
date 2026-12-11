@@ -65,6 +65,9 @@ pub enum DefaultAnswer {
         /// template engine so the response stays a bare 401.
         www_authenticate: Option<String>,
     },
+    /// RFC 9110 §15.5.4 — answered by a `RedirectPolicy::Answer` frontend
+    /// whose `answer_status` is 403 (sozu-proxy/sozu#1962).
+    Answer403 {},
     Answer404 {},
     Answer408 {
         duration: String,
@@ -87,6 +90,10 @@ pub enum DefaultAnswer {
     Answer429 {
         retry_after: Option<u32>,
     },
+    /// RFC 9110 §15.6.1 — answered by a `RedirectPolicy::Answer` frontend
+    /// whose `answer_status` is 500 (sozu-proxy/sozu#1962), for instance a
+    /// route whose every backend reference is invalid.
+    Answer500 {},
     Answer502 {
         message: String,
         phase: kawa::ParsingPhaseMarker,
@@ -115,11 +122,13 @@ impl From<&DefaultAnswer> for u16 {
             DefaultAnswer::Answer308 { .. } => 308,
             DefaultAnswer::Answer400 { .. } => 400,
             DefaultAnswer::Answer401 { .. } => 401,
+            DefaultAnswer::Answer403 { .. } => 403,
             DefaultAnswer::Answer404 { .. } => 404,
             DefaultAnswer::Answer408 { .. } => 408,
             DefaultAnswer::Answer413 { .. } => 413,
             DefaultAnswer::Answer421 { .. } => 421,
             DefaultAnswer::Answer429 { .. } => 429,
+            DefaultAnswer::Answer500 { .. } => 500,
             DefaultAnswer::Answer502 { .. } => 502,
             DefaultAnswer::Answer503 { .. } => 503,
             DefaultAnswer::Answer504 { .. } => 504,

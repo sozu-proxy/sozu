@@ -51,6 +51,7 @@ impl Request {
         match request_type {
             RequestType::AddHttpFrontend(_)
             | RequestType::AddHttpFrontendWithSilentClose(_)
+            | RequestType::AddHttpFrontendWithAnswer(_)
             | RequestType::RemoveHttpFrontend(_)
             | RequestType::AddHttpFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpFrontendWithHeaderPredicates(_) => {
@@ -59,6 +60,7 @@ impl Request {
 
             RequestType::AddHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithSilentClose(_)
+            | RequestType::AddHttpsFrontendWithAnswer(_)
             | RequestType::RemoveHttpsFrontend(_)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
             | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
@@ -313,6 +315,7 @@ impl RequestType {
             }
             RequestType::AddHttpFrontend(front)
             | RequestType::AddHttpFrontendWithSilentClose(front)
+            | RequestType::AddHttpFrontendWithAnswer(front)
             | RequestType::AddHttpFrontendWithHeaderPredicates(front) => {
                 RequestType::add_http_frontend(front)
             }
@@ -322,6 +325,7 @@ impl RequestType {
             }
             RequestType::AddHttpsFrontend(front)
             | RequestType::AddHttpsFrontendWithSilentClose(front)
+            | RequestType::AddHttpsFrontendWithAnswer(front)
             | RequestType::AddHttpsFrontendWithHeaderPredicates(front) => {
                 RequestType::add_https_frontend(front)
             }
@@ -335,7 +339,13 @@ impl RequestType {
 
     /// The request that adds this HTTP frontend, on the verb it calls for.
     ///
-    /// A frontend with header predicates goes out as
+    /// A frontend whose redirect policy is `ANSWER` goes out as
+    /// `AddHttpFrontendWithAnswer`, with or without header predicates: a
+    /// worker that predates the policy cannot decode it, so it fails the
+    /// request instead of resolving the unknown policy to `FORWARD`, and a
+    /// worker that knows header predicates but not `ANSWER` would accept the
+    /// header-predicate verb and forward (sozu-proxy/sozu#1962). Otherwise a
+    /// frontend with header predicates goes out as
     /// `AddHttpFrontendWithHeaderPredicates`, which a worker that predates
     /// header routing cannot decode, so it fails the request instead of
     /// installing the frontend without its guard. Otherwise a frontend whose
@@ -345,7 +355,9 @@ impl RequestType {
     /// unknown policy to `FORWARD` and forwarding the traffic. Any other
     /// frontend keeps `AddHttpFrontend`, which every version understands.
     pub fn add_http_frontend(front: RequestHttpFrontend) -> Self {
-        if !front.header_predicates.is_empty() {
+        if front.redirect == Some(RedirectPolicy::Answer as i32) {
+            RequestType::AddHttpFrontendWithAnswer(front)
+        } else if !front.header_predicates.is_empty() {
             RequestType::AddHttpFrontendWithHeaderPredicates(front)
         } else if front.redirect == Some(RedirectPolicy::SilentClose as i32) {
             RequestType::AddHttpFrontendWithSilentClose(front)
@@ -366,7 +378,9 @@ impl RequestType {
 
     /// As [`RequestType::add_http_frontend`], for an HTTPS frontend.
     pub fn add_https_frontend(front: RequestHttpFrontend) -> Self {
-        if !front.header_predicates.is_empty() {
+        if front.redirect == Some(RedirectPolicy::Answer as i32) {
+            RequestType::AddHttpsFrontendWithAnswer(front)
+        } else if !front.header_predicates.is_empty() {
             RequestType::AddHttpsFrontendWithHeaderPredicates(front)
         } else if front.redirect == Some(RedirectPolicy::SilentClose as i32) {
             RequestType::AddHttpsFrontendWithSilentClose(front)
@@ -450,6 +464,7 @@ impl RequestHttpFrontend {
             headers: self.headers,
             hsts: self.hsts,
             header_predicates: self.header_predicates,
+            answer_status: self.answer_status,
         };
 
         // POST: routing identity (hostname + cluster_id) is carried through
@@ -853,6 +868,218 @@ mod tests {
         // the legacy verbs keep their historical tags
         let legacy = encode(RequestType::AddHttpFrontend(front));
         assert_ne!(&legacy[..2], &[0xB2, 0x04]);
+    }
+
+    /// A worker that predates `RedirectPolicy::Answer` resolves the unknown
+    /// enum value to `Forward` and would forward the traffic, so an answer
+    /// frontend leaves on a verb such a worker cannot decode, header
+    /// predicates or not (sozu-proxy/sozu#1962).
+    #[test]
+    fn answer_frontends_travel_on_their_own_verb() {
+        let front = |redirect: Option<RedirectPolicy>, predicates: bool| RequestHttpFrontend {
+            hostname: "example.com".to_owned(),
+            redirect: redirect.map(|policy| policy as i32),
+            answer_status: (redirect == Some(RedirectPolicy::Answer)).then_some(500),
+            header_predicates: if predicates {
+                vec![HeaderPredicate {
+                    name: "x-canary".to_owned(),
+                    kind: HeaderMatchKind::Present as i32,
+                    value: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        for predicates in [false, true] {
+            let answer = front(Some(RedirectPolicy::Answer), predicates);
+            for historical in [
+                RequestType::AddHttpFrontend(answer.clone()),
+                RequestType::AddHttpFrontendWithSilentClose(answer.clone()),
+                RequestType::AddHttpFrontendWithHeaderPredicates(answer.clone()),
+                RequestType::AddHttpFrontendWithAnswer(answer.clone()),
+            ] {
+                assert_eq!(
+                    historical.into_canonical(),
+                    RequestType::AddHttpFrontendWithAnswer(answer.clone()),
+                    "an answer frontend (predicates: {predicates}) must move to its own verb"
+                );
+            }
+            for historical in [
+                RequestType::AddHttpsFrontend(answer.clone()),
+                RequestType::AddHttpsFrontendWithSilentClose(answer.clone()),
+                RequestType::AddHttpsFrontendWithHeaderPredicates(answer.clone()),
+                RequestType::AddHttpsFrontendWithAnswer(answer.clone()),
+            ] {
+                assert_eq!(
+                    historical.into_canonical(),
+                    RequestType::AddHttpsFrontendWithAnswer(answer.clone()),
+                    "an HTTPS answer frontend (predicates: {predicates}) must move to its own verb"
+                );
+            }
+        }
+        // Negative space: a frontend that is not an answer leaves the answer
+        // verb for the one its other fields call for.
+        let plain = front(Some(RedirectPolicy::Forward), false);
+        assert_eq!(
+            RequestType::AddHttpFrontendWithAnswer(plain.clone()).into_canonical(),
+            RequestType::AddHttpFrontend(plain.clone()),
+        );
+        assert_eq!(
+            RequestType::AddHttpsFrontendWithAnswer(plain.clone()).into_canonical(),
+            RequestType::AddHttpsFrontend(plain),
+        );
+        let silent = front(Some(RedirectPolicy::SilentClose), false);
+        assert_eq!(
+            RequestType::AddHttpFrontendWithAnswer(silent.clone()).into_canonical(),
+            RequestType::AddHttpFrontendWithSilentClose(silent),
+        );
+        let guarded = front(None, true);
+        assert_eq!(
+            RequestType::AddHttpsFrontendWithAnswer(guarded.clone()).into_canonical(),
+            RequestType::AddHttpsFrontendWithHeaderPredicates(guarded),
+        );
+    }
+
+    /// The answer verbs sit on tags 77 and 78, after every verb a released
+    /// worker knows.
+    #[test]
+    fn answer_verbs_use_their_allocated_wire_tags() {
+        let front = RequestHttpFrontend {
+            hostname: "example.com".to_owned(),
+            redirect: Some(RedirectPolicy::Answer as i32),
+            answer_status: Some(500),
+            ..Default::default()
+        };
+        let encode = |request_type| {
+            Request {
+                request_type: Some(request_type),
+            }
+            .encode_to_vec()
+        };
+        // key = (tag << 3) | length-delimited(2), as a varint
+        assert_eq!(
+            &encode(RequestType::AddHttpFrontendWithAnswer(front.clone()))[..2],
+            &[0xEA, 0x04],
+            "tag 77"
+        );
+        assert_eq!(
+            &encode(RequestType::AddHttpsFrontendWithAnswer(front))[..2],
+            &[0xF2, 0x04],
+            "tag 78"
+        );
+    }
+
+    /// The `Request` schema of a worker that knows header predicates and
+    /// silent close but predates `RedirectPolicy::Answer`: every frontend
+    /// verb up to tag 71, none of 77 and 78.
+    #[derive(Clone, PartialEq, Message)]
+    struct PredicateAwareWorkerRequest {
+        #[prost(string, tag = "1")]
+        id: String,
+        #[prost(message, optional, tag = "2")]
+        content: Option<PredicateAwareRequest>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct PredicateAwareRequest {
+        #[prost(oneof = "PredicateAwareRequestType", tags = "15, 17, 66, 68, 70, 71")]
+        request_type: Option<PredicateAwareRequestType>,
+    }
+
+    // The variants mirror the names of the real verbs they decode.
+    #[allow(clippy::enum_variant_names)]
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    enum PredicateAwareRequestType {
+        #[prost(message, tag = "15")]
+        AddHttpFrontend(RequestHttpFrontend),
+        #[prost(message, tag = "17")]
+        AddHttpsFrontend(RequestHttpFrontend),
+        #[prost(message, tag = "66")]
+        AddHttpFrontendWithHeaderPredicates(RequestHttpFrontend),
+        #[prost(message, tag = "68")]
+        AddHttpsFrontendWithHeaderPredicates(RequestHttpFrontend),
+        #[prost(message, tag = "70")]
+        AddHttpFrontendWithSilentClose(RequestHttpFrontend),
+        #[prost(message, tag = "71")]
+        AddHttpsFrontendWithSilentClose(RequestHttpFrontend),
+    }
+
+    fn decode_on_a_predicate_aware_worker(
+        request: RequestType,
+    ) -> Option<PredicateAwareRequestType> {
+        let bytes = WorkerRequest::new("ID-2".to_owned(), request.into()).encode_to_vec();
+        PredicateAwareWorkerRequest::decode(bytes.as_slice())
+            .expect("the worker decodes the envelope of every request")
+            .content
+            .expect("the envelope always carries a request")
+            .request_type
+    }
+
+    /// A worker that knows header predicates but not `ANSWER` must not be
+    /// able to install an answer frontend at all: on the header-predicate
+    /// verb it would read the unknown policy as `FORWARD`. Holds with and
+    /// without predicates, for HTTP and HTTPS (sozu-proxy/sozu#1962).
+    #[test]
+    fn a_worker_that_predates_answer_cannot_decode_an_answer_frontend() {
+        for predicates in [
+            Vec::new(),
+            vec![HeaderPredicate {
+                name: "x-canary".to_owned(),
+                kind: HeaderMatchKind::Present as i32,
+                value: None,
+            }],
+        ] {
+            let answer = RequestHttpFrontend {
+                hostname: "example.com".to_owned(),
+                redirect: Some(RedirectPolicy::Answer as i32),
+                answer_status: Some(500),
+                header_predicates: predicates.clone(),
+                ..Default::default()
+            };
+            // The failure mode the verbs exist for: on the header-predicate
+            // verb, the worker sees a predicated frontend it would install.
+            if !predicates.is_empty() {
+                assert!(
+                    matches!(
+                        decode_on_a_predicate_aware_worker(
+                            RequestType::AddHttpFrontendWithHeaderPredicates(answer.clone())
+                        ),
+                        Some(PredicateAwareRequestType::AddHttpFrontendWithHeaderPredicates(_))
+                    ),
+                    "precondition: the header-predicate verb decodes on that worker"
+                );
+            }
+            assert_eq!(
+                decode_on_a_predicate_aware_worker(RequestType::add_http_frontend(answer.clone())),
+                None,
+                "an HTTP answer frontend must be undecodable by a worker that predates it"
+            );
+            assert_eq!(
+                decode_on_a_predicate_aware_worker(RequestType::add_https_frontend(answer.clone())),
+                None,
+                "an HTTPS answer frontend must be undecodable by a worker that predates it"
+            );
+            assert_eq!(
+                decode_on_a_legacy_worker(RequestType::add_http_frontend(answer)),
+                None,
+                "nor by a worker that predates header predicates"
+            );
+        }
+        // Positive space: a forwarding predicated frontend stays readable.
+        let guarded = RequestHttpFrontend {
+            hostname: "example.com".to_owned(),
+            header_predicates: vec![HeaderPredicate {
+                name: "x-canary".to_owned(),
+                kind: HeaderMatchKind::Present as i32,
+                value: None,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_on_a_predicate_aware_worker(RequestType::add_http_frontend(guarded)),
+            Some(PredicateAwareRequestType::AddHttpFrontendWithHeaderPredicates(_))
+        ));
     }
 
     #[test]

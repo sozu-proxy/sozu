@@ -4211,6 +4211,14 @@ case-insensitive options, on every `Connection` line of the template, so
 `Connection: keep-alive, close` and `Connection: close, x-custom` close too,
 while `Connection: closed` does not. The HAProxy parallel is `errorfile NNN /path`.
 
+The `"403"` and `"500"` keys are the templates of a `redirect = "answer"`
+frontend (see "Frontend redirect, URL rewrite, and custom headers" below), which
+renders only the listener-level one. Like every built-in status, each must
+carry its own status line, and offers `%ROUTE` and `%REQUEST_ID`. Before they
+had a built-in template, a `"403"` or `"500"` entry was accepted with any
+status line and never rendered; one whose status line differs from its key is
+now refused when the listener loads.
+
 The legacy `answer_NNN = "/path"` per-status fields under `[listeners.<name>]`
 continue to work — they are merged into the new map at load time so existing
 state files round-trip cleanly. New configs should prefer the
@@ -4226,7 +4234,7 @@ Three top-level knobs drive different policies:
 address  = "0.0.0.0:80"
 hostname = "old.example.com"
 # Force a permanent 301 to the canonical name on a different port.
-redirect        = "permanent"      # forward (default) | permanent | found | permanent_redirect | unauthorized | silent_close
+redirect        = "permanent"      # forward (default) | permanent | found | permanent_redirect | unauthorized | silent_close | answer
 redirect_scheme = "use-https"      # use-same (default) | use-http | use-https
 rewrite_host    = "new.example.com"
 rewrite_port    = 8443             # paired with `cluster.https_redirect_port`
@@ -4257,6 +4265,71 @@ as an error (`http.errors` is not incremented); the status counts in
 `http.status.4xx`. Use it for traffic that should get no answer at all, such as
 scanners hitting a blocked path. The CLI spelling is
 `sozu frontend http add ... --redirect silent_close`.
+
+`redirect = "answer"` makes the frontend answer a fixed status itself, without a
+backend, the equivalent of HAProxy's `http-request deny deny_status <code>`
+(sozu#1962). `answer_status` names the status, one of **403**, **404**, **500**
+and **503**:
+
+```toml
+# Fence off a broken endpoint while the rest of the host keeps forwarding.
+[[clusters.MyCluster.frontends]]
+address       = "0.0.0.0:80"
+hostname      = "api.example.com"
+path          = "/v1/broken"
+redirect      = "answer"
+answer_status = 500
+```
+
+- **Validation.** `answer_status` is required with `redirect = "answer"` and
+  refused with every other policy, and any status outside the four above is
+  refused. The configuration file, the CLI, the main process (before it changes
+  its state, whatever the request came from: the command socket, a saved state
+  or a reload) and every worker check it, so an inconsistent frontend is never
+  installed anywhere. A `tcp` frontend that sets `answer_status` is refused at
+  configuration load.
+- **No backend.** The request never reaches a backend, whether the frontend has
+  a `cluster_id` or not. A clusterless answer frontend answers its own status,
+  never the 401 a clusterless frontend answers otherwise. The more specific
+  frontend wins as for any route, so `/v1/broken` above answers 500 while the
+  host's broader `/` frontend keeps forwarding.
+- **Precedence.** The answer is decided after the HSTS settings are read and
+  before the rewritten path and host checks, the clusterless deny, the 301 of a
+  cluster's legacy `https_redirect` and `required_auth`. `rewrite_host`,
+  `rewrite_path`, `rewrite_port`, `redirect_scheme`, `redirect_template` and
+  `required_auth` play no part, as for an `unauthorized` frontend.
+- **Response headers.** On HTTPS the answer carries the frontend's (or the
+  listener's) HSTS header, like every answer Sōzu writes itself. The
+  frontend's ordinary response header edits (`headers` at position `response`
+  or `both`) are not applied, as for a redirect or a 401.
+- **Body.** The answer is rendered from the listener's `answers` template for
+  that status (`"403"`, `"404"`, `"500"`, `"503"`, see "Custom HTTP answer
+  templates" above), or from the built-in one. A cluster's `answers` never
+  apply, even when the frontend has a `cluster_id`, as for a 401 or a redirect.
+  There is no per-frontend body. The built-in templates carry
+  `Connection: close`, so an HTTP/1.x connection closes after the answer and the
+  request body, if any, is never read further; on HTTP/2 the answer ends only
+  its own stream.
+- **Logs and metrics.** The access log records the request with the answered
+  status. The answer counts in `http.<status>.errors` (`http.403.errors`,
+  `http.404.errors`, `http.500.errors` or `http.503.errors`) like any other
+  answer of that status.
+- **CLI.** `sozu frontend http add --address 0.0.0.0:80 --hostname
+  api.example.com --path-prefix /v1/broken --redirect answer --answer-status 500
+  id MyCluster`, or `... deny` in place of `id MyCluster` for a clusterless one
+  (the same flags on `frontend https add`). The CLI refuses `--answer-status`
+  without `--redirect answer` and the reverse.
+- **Mixed versions.** An answer frontend is sent to the workers as
+  `AddHttpFrontendWithAnswer` / `AddHttpsFrontendWithAnswer`, never as the
+  historical `AddHttpFrontend` & co. A worker that predates the policy would
+  skip the unknown `answer_status` and `redirect` value and install the route
+  as a forward to its cluster (or a 401 when clusterless); it cannot decode the
+  new verbs, so it fails the request instead, and is counted as failed once
+  `worker_timeout` expires. An older binary cannot decode the answer frontend
+  of a saved state either. Upgrade the main process and every worker before
+  adding one. It is removed with the ordinary `RemoveHttpFrontend` /
+  `RemoveHttpsFrontend`, and a reload that changes its `answer_status` removes
+  the old frontend, then adds the new one.
 
 `rewrite_host` and `rewrite_path` accept a small template grammar: `$HOST[n]`
 references the n-th host capture (0 is the full hostname; 1+ are regex /
@@ -5357,9 +5430,11 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | `http.rewritten_path_refused`          | counter | proxy | Request answered 400 because the path its frontend's `rewrite_path` produced does not start with `/` once an empty path or a query alone is given its `/`, carries a segment named `.` or `..` (`%2e`-encoded included, the name ending at `;`, `%3b` or `#`) before its first `?`, or holds a CR, LF, NUL or SP byte; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.rewritten_host_refused`          | counter | proxy | Request answered 400 because the host its frontend's `rewrite_host` produced is not `host[:port]`: a name of ASCII letter, digit, `-` and `_` labels (at most 253 bytes) or a bracketed IPv6 literal, then an optional port 1..=65535; see "Frontend redirect, URL rewrite, and custom headers". Also counted in `http.400.errors` |
 | `http.401.errors`                      | counter | proxy | 401 Unauthorized                                                                                                         |
+| `http.403.errors`                      | counter | proxy | 403 Forbidden (a `redirect = "answer"` frontend with `answer_status = 403`)                                              |
 | `http.404.errors`                      | counter | proxy | 404 Not Found (no matching cluster)                                                                                      |
 | `http.408.errors`                      | counter | proxy | 408 Request Timeout                                                                                                      |
 | `http.413.errors`                      | counter | proxy | 413 Payload Too Large                                                                                                    |
+| `http.500.errors`                      | counter | proxy | 500 Internal Server Error (a `redirect = "answer"` frontend with `answer_status = 500`)                                  |
 | `http.502.errors`                      | counter | proxy | 502 Bad Gateway                                                                                                          |
 | `http.503.errors`                      | counter | proxy | 503 Service Unavailable (no backend available, or `max_connection_attempts` spent on failed connections)                 |
 | `http.504.errors`                      | counter | proxy | 504 Gateway Timeout                                                                                                      |
