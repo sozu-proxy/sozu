@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, hash_map::Entry},
     io::ErrorKind,
     net::{Shutdown, SocketAddr},
@@ -48,8 +48,9 @@ use crate::{
     socket::{server_bind, stats::socket_rtt},
     sozu_command::{
         proto::command::{
-            Event, EventKind, ProxyProtocolConfig, RequestTcpFrontend, TcpListenerConfig,
-            UpdateTcpListenerConfig, WorkerRequest, WorkerResponse,
+            Cluster, Event, EventKind, LoadBalancingAlgorithms, LoadMetric, ProxyProtocolConfig,
+            RequestTcpFrontend, TcpListenerConfig, UpdateTcpListenerConfig, WorkerRequest,
+            WorkerResponse,
         },
         ready::Ready,
         state::ClusterId,
@@ -1953,6 +1954,25 @@ impl TcpSession {
         } else {
             None
         };
+        // A TCP session counts no request, so the selection below reads a
+        // `REQUESTS` load metric as `CONNECTIONS` (#1983). Say so once per
+        // cluster configuration: the configuration loader refuses the pair,
+        // but an `AddCluster` on the command socket carries no protocol to
+        // refuse it by.
+        let warn_request_load = self
+            .proxy
+            .borrow()
+            .configs
+            .get(&cluster_id)
+            .is_some_and(|c| c.reads_request_load && !c.request_load_warned.replace(true));
+        if warn_request_load {
+            warn!(
+                "{} cluster reads load_metric = \"REQUESTS\", which a TCP session never counts: \
+                 its backends are compared on their active connections instead, one session \
+                 being one request; set load_metric = \"CONNECTIONS\" on this cluster",
+                log_context!(self)
+            );
+        }
         let (backend, mut stream) = self
             .proxy
             .borrow()
@@ -3033,6 +3053,28 @@ pub struct ClusterConfiguration {
     /// `SessionManager::effective_max_connection_attempts` in
     /// `connect_to_backend`. `None` inherits the global value.
     pub max_connection_attempts: Option<u32>,
+    /// Whether the cluster's policy reads `load_metric = "REQUESTS"`
+    /// ([`cluster_reads_request_load`]), which a TCP session never counts:
+    /// `BackendMap::backend_from_cluster_id` (`lib/src/backends.rs`) reads it
+    /// as `CONNECTIONS` for this proxy (#1983).
+    reads_request_load: bool,
+    /// Latched by the first `TcpSession::connect_to_backend` that warns
+    /// about [`Self::reads_request_load`], so the warning is logged once per
+    /// cluster configuration rather than once per session. An `AddCluster`
+    /// replaces the configuration, and with it the latch.
+    request_load_warned: Cell<bool>,
+}
+
+/// Whether selection for `cluster` reads `load_metric = "REQUESTS"`: its
+/// policy is `LEAST_LOADED` or `POWER_OF_TWO`, the two that read a load
+/// metric (`BackendList::set_load_balancing_policy`, `lib/src/backends.rs`),
+/// and its metric is `REQUESTS`. Every other policy ignores `load_metric`,
+/// so it has nothing to substitute and nothing to warn about.
+fn cluster_reads_request_load(cluster: &Cluster) -> bool {
+    matches!(
+        cluster.load_balancing(),
+        LoadBalancingAlgorithms::LeastLoaded | LoadBalancingAlgorithms::PowerOfTwo
+    ) && cluster.load_metric == Some(LoadMetric::Requests as i32)
 }
 
 pub struct TcpProxy {
@@ -3439,6 +3481,8 @@ impl ProxyConfiguration for TcpProxy {
                     max_connections_per_ip: cluster.max_connections_per_ip,
                     max_connections_per_subnet: cluster.max_connections_per_subnet,
                     max_connection_attempts: cluster.max_connection_attempts,
+                    reads_request_load: cluster_reads_request_load(&cluster),
+                    request_load_warned: Cell::new(false),
                 };
                 self.configs.insert(cluster.cluster_id.into(), config);
                 WorkerResponse::ok(message.id)
@@ -4787,6 +4831,70 @@ mod sni_routing_tests {
             ..
         } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
         TcpProxy::new(registry, sessions, pool, backends)
+    }
+
+    /// #1983: the TCP proxy flags exactly the clusters whose policy reads
+    /// `load_metric = "REQUESTS"` — `LEAST_LOADED` or `POWER_OF_TWO` with
+    /// that metric — and an `AddCluster` re-arms the once-per-configuration
+    /// warning.
+    ///
+    /// TO SEE THIS RED: drop the `load_balancing` clause of
+    /// `cluster_reads_request_load`; `ROUND_ROBIN`, which ignores the
+    /// metric, is then flagged too.
+    #[test]
+    fn add_cluster_flags_a_policy_reading_requests_and_rearms_its_warning() {
+        let mut proxy = test_proxy();
+        let mut add = |load_balancing: LoadBalancingAlgorithms, metric: Option<LoadMetric>| {
+            let response = proxy.notify(WorkerRequest {
+                id: "ID_LOAD_METRIC".to_owned(),
+                content: RequestType::AddCluster(Cluster {
+                    cluster_id: "c".to_owned(),
+                    load_balancing: load_balancing as i32,
+                    load_metric: metric.map(|metric| metric as i32),
+                    ..Default::default()
+                })
+                .into(),
+            });
+            assert_eq!(
+                response.status,
+                sozu_command::proto::command::ResponseStatus::Ok as i32,
+                "AddCluster must be accepted: {response:?}"
+            );
+            let config = &proxy.configs["c"];
+            assert!(
+                !config.request_load_warned.get(),
+                "an AddCluster starts a configuration that has not warned yet"
+            );
+            let flagged = config.reads_request_load;
+            // Latch it, as a first session would.
+            config.request_load_warned.set(true);
+            flagged
+        };
+
+        for policy in [
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+        ] {
+            assert!(add(policy, Some(LoadMetric::Requests)), "{policy:?}");
+            for metric in [
+                None,
+                Some(LoadMetric::Connections),
+                Some(LoadMetric::ConnectionTime),
+            ] {
+                assert!(!add(policy, metric), "{policy:?} {metric:?}");
+            }
+        }
+        for policy in [
+            LoadBalancingAlgorithms::RoundRobin,
+            LoadBalancingAlgorithms::Random,
+            LoadBalancingAlgorithms::Hrw,
+            LoadBalancingAlgorithms::Maglev,
+        ] {
+            assert!(
+                !add(policy, Some(LoadMetric::Requests)),
+                "{policy:?} ignores load_metric"
+            );
+        }
     }
 
     /// Two listeners on one address, one bound to `lo` and one to no

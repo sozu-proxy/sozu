@@ -1387,6 +1387,10 @@ protocol = "http"
 # affinity" below, and "UDP clusters"). Defaults to "ROUND_ROBIN"
 # load_balancing = "ROUND_ROBIN"
 
+# what LEAST_LOADED and POWER_OF_TWO measure: "CONNECTIONS" (the default),
+# "REQUESTS" (HTTP clusters only) or "CONNECTION_TIME" (see "Load metric" below)
+# load_metric = "CONNECTIONS"
+
 # with HRW or MAGLEV, key each client on a request header or cookie instead of
 # its source IP (HTTP clusters only, at most one of the two)
 # affinity_header = "X-Tenant"
@@ -1913,8 +1917,8 @@ buffer (`BackendList::next_available_backend_with_key`, `lib/src/backends.rs`)
 without allocating, before the policy runs. All six policies are thus `O(n)` per
 request, and none of them removes that walk. What `POWER_OF_TWO` removes is
 the load reads layered on top of it — two instead of `n`. That saving is
-largest with `load_metric = "connection_time"`, where every load read decays
-and re-stamps a backend's peak-EWMA average; with `connections` or `requests`
+largest with `load_metric = "CONNECTION_TIME"`, where every load read decays
+and re-stamps a backend's peak-EWMA average; with `CONNECTIONS` or `REQUESTS`
 a load read is a field read and the saving is small.
 
 So do not switch a cluster to `POWER_OF_TWO` expecting a latency win from a
@@ -1927,7 +1931,75 @@ which is what stops several independently seeded workers from all sending
 their next request to the same "least loaded" backend.
 
 `LEAST_LOADED` and `POWER_OF_TWO` both read the load through `load_metric`
-(see below); the other four ignore it.
+(see "Load metric" below); the other four ignore it.
+
+#### Load metric
+
+`load_metric` sets what `LEAST_LOADED` and `POWER_OF_TWO` measure as the load
+of a backend; `ROUND_ROBIN`, `RANDOM`, `HRW` and `MAGLEV` ignore it. Its values
+are written in upper case, like those of `load_balancing`, and it defaults to
+`CONNECTIONS`:
+
+```toml
+[clusters.MyCluster]
+protocol = "http"
+load_balancing = "LEAST_LOADED"
+load_metric = "REQUESTS"
+```
+
+| value | load of a backend | counted on |
+|---|---|---|
+| `CONNECTIONS` (default) | the connections Sōzu holds open to it | HTTP, HTTPS and TCP clusters |
+| `REQUESTS` | the HTTP requests in flight on it, plus its open WebSocket connections | HTTP and HTTPS frontends only |
+| `CONNECTION_TIME` | its peak-EWMA connect time, times one more than its open connections | HTTP, HTTPS and TCP clusters |
+
+- `CONNECTIONS` counts every connection a worker opened to the backend and has
+  not closed yet: a TCP session's, an HTTP/1.1 connection kept alive between
+  requests, and an HTTP/2 connection however many streams it carries.
+- `REQUESTS` counts an HTTP request from the moment the worker puts it on one
+  of the backend's connections until its exchange ends there, over HTTP/1.1
+  and HTTP/2 alike, and a WebSocket connection for as long as it stays open. It suits an HTTP
+  cluster whose backends multiplex HTTP/2 streams or keep idle connections
+  alive, where the connection count says little about the work in progress.
+- `CONNECTION_TIME` reads the time the backend takes to accept a connection, as
+  a peak-weighted moving average that rises at once on a slow connect and
+  decays back over time, multiplied by one more than its open connections, so
+  a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
+
+Each worker counts on its own: a load is what that worker holds to the
+backend, never a sum across workers. Every count is divided by the backend's
+`weight` before it is compared (see above).
+
+**On a TCP cluster, use `CONNECTIONS` or `CONNECTION_TIME`.** A TCP session is
+one connection and carries no request Sōzu can count, so the request count of
+every backend stays at `0`. Read as it is, `REQUESTS` ties every backend:
+`LEAST_LOADED` sends every connection to the first healthy backend (the first
+of the client's shard when the cluster shards), whatever the weights, and
+`POWER_OF_TWO` degrades to a uniform draw that is no longer load-aware
+([#1983](https://github.com/sozu-proxy/sozu/issues/1983)). Therefore:
+
+- **The configuration file refuses it.** `load_metric = "REQUESTS"` on a
+  `protocol = "tcp"` cluster is refused at load, whatever the policy, as
+  `affinity_header` and `affinity_cookie` are, with
+  `cluster <id>: a TCP session counts no request: load_metric = "REQUESTS" applies to HTTP clusters only; …`.
+  Sōzu does not start with such a file, `sozu reload --file <path>` rejects it
+  and keeps the running configuration, and the `sozu` commands that read the
+  file, `sozu config check` and `sozu upgrade` included, report the same error
+  until it is fixed.
+- **The main process refuses it on the command socket.** A cluster order
+  (`AddCluster`) that reads `REQUESTS` for a cluster serving a TCP frontend,
+  and a TCP frontend order (`AddTcpFrontend`) for a cluster that reads
+  `REQUESTS`, are refused with the same reason, and the state is left as it
+  was.
+- **A worker that receives it anyway compares connections.** A cluster saved
+  with the pair by an earlier release, replayed by `sozu state load` or handed
+  over by `sozu upgrade`, keeps serving: for a TCP session the worker reads
+  `REQUESTS` as `CONNECTIONS`, one session being one request, and logs once per
+  cluster and configuration, at `warn`,
+  `cluster reads load_metric = "REQUESTS", which a TCP session never counts: …`.
+  The cluster's HTTP and HTTPS frontends, if any, still count requests. Set
+  `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
+  with `sozu reload --file <path>`, to clear the warning.
 
 #### HTTP/2 backend connections (h2c)
 

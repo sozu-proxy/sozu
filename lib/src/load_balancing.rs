@@ -346,7 +346,9 @@ impl Hasher for FnvHasher {
 ///
 /// The view also carries the instant the selection happens at, which a
 /// policy reading `LoadMetric::ConnectionTime` decays each average to: no
-/// policy reads a clock of its own (#1684).
+/// policy reads a clock of its own (#1684). And it carries the
+/// [`RequestUnit`] of the datapath the selection serves, which decides what a
+/// policy reading `LoadMetric::Requests` counts (#1983).
 #[derive(Clone, Copy, Debug)]
 pub struct Candidates<'a> {
     backends: &'a [Rc<RefCell<Backend>>],
@@ -356,6 +358,54 @@ pub struct Candidates<'a> {
     /// for an address with one id. Empty when the caller tracks no siblings.
     siblings: &'a [usize],
     now: Instant,
+    unit: RequestUnit,
+}
+
+/// What one request is, for the datapath a selection serves: the unit
+/// `LoadMetric::Requests` counts (#1983).
+///
+/// Only [`LeastLoaded`] and [`PowerOfTwo`] read a load metric, so only they
+/// read the unit, through [`Candidates::metric`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestUnit {
+    /// One HTTP request, or one WebSocket pipe. The HTTP and HTTPS datapaths
+    /// count each in `Backend::active_requests` while it is in flight, so
+    /// `Requests` reads that count. Every selection but the TCP proxy's
+    /// counts in this unit.
+    #[default]
+    Request,
+    /// One whole session. The TCP proxy counts no request, so
+    /// `active_requests` stays `0` on every backend it dials: read as it is,
+    /// `Requests` ties every backend, [`LeastLoaded`] sends every connection
+    /// to the first candidate and [`PowerOfTwo`] degrades to a uniform draw.
+    /// One TCP session being one request, `Requests` reads
+    /// `Backend::active_connections` instead, as `Connections` does.
+    Session,
+}
+
+impl RequestUnit {
+    /// The metric a policy configured with `configured` reads for a
+    /// selection counted in this unit: `configured` itself, except
+    /// `Requests` in [`RequestUnit::Session`], read as `Connections`.
+    pub fn metric(self, configured: LoadMetric) -> LoadMetric {
+        let metric = match (self, configured) {
+            (RequestUnit::Session, LoadMetric::Requests) => LoadMetric::Connections,
+            _ => configured,
+        };
+        // Negative space: a session-counted selection never reads the
+        // request count no session maintains.
+        debug_assert!(
+            self == RequestUnit::Request || metric != LoadMetric::Requests,
+            "a selection counted in sessions must never read active_requests"
+        );
+        // Positive space: the substitution touches `Requests` only, so
+        // `Connections` and `ConnectionTime` read the same on every datapath.
+        debug_assert!(
+            configured == LoadMetric::Requests || metric == configured,
+            "only LoadMetric::Requests is ever substituted"
+        );
+        metric
+    }
 }
 
 impl<'a> Candidates<'a> {
@@ -379,7 +429,20 @@ impl<'a> Candidates<'a> {
             indices,
             siblings: &[],
             now,
+            unit: RequestUnit::Request,
         }
+    }
+
+    /// This view, for a selection counted in `unit` rather than in the
+    /// default [`RequestUnit::Request`].
+    pub fn counted_in(self, unit: RequestUnit) -> Self {
+        Self { unit, ..self }
+    }
+
+    /// The metric a policy configured with `configured` reads for this
+    /// selection ([`RequestUnit::metric`]).
+    pub fn metric(&self, configured: LoadMetric) -> LoadMetric {
+        self.unit.metric(configured)
     }
 
     /// [`Candidates::new`] with the sibling ring of `backends` (see the
@@ -898,7 +961,8 @@ impl LoadBalancingAlgorithm for LeastLoaded {
                 })
                 .and_then(|(_, _, index)| backends.get(index))
         };
-        let opt_b = match self.metric {
+        // A TCP selection reads `Requests` as `Connections` (#1983).
+        let opt_b = match backends.metric(self.metric) {
             LoadMetric::Connections => count(|b| b.active_connections),
             LoadMetric::Requests => count(|b| b.active_requests),
             LoadMetric::ConnectionTime => {
@@ -1063,7 +1127,8 @@ impl PowerOfTwo {
                 weight(second),
             ))
         };
-        match self.metric {
+        // A TCP selection reads `Requests` as `Connections` (#1983).
+        match backends.metric(self.metric) {
             LoadMetric::Connections => counts(|b| b.active_connections),
             LoadMetric::Requests => counts(|b| b.active_requests),
             LoadMetric::ConnectionTime => {
@@ -3057,6 +3122,161 @@ mod test {
                 vec![0; 64],
                 "{metric:?}"
             );
+        }
+    }
+
+    /// #1983: a selection counted in sessions reads `Requests` as
+    /// `Connections`, and touches no other metric.
+    #[test]
+    fn request_unit_substitutes_requests_only_in_a_session() {
+        for metric in [
+            LoadMetric::Connections,
+            LoadMetric::Requests,
+            LoadMetric::ConnectionTime,
+        ] {
+            assert_eq!(RequestUnit::Request.metric(metric), metric, "{metric:?}");
+        }
+        assert_eq!(
+            RequestUnit::Session.metric(LoadMetric::Requests),
+            LoadMetric::Connections
+        );
+        assert_eq!(
+            RequestUnit::Session.metric(LoadMetric::Connections),
+            LoadMetric::Connections
+        );
+        assert_eq!(
+            RequestUnit::Session.metric(LoadMetric::ConnectionTime),
+            LoadMetric::ConnectionTime
+        );
+        assert_eq!(RequestUnit::default(), RequestUnit::Request);
+    }
+
+    /// The position `policy` picks over every backend of `backends`, for a
+    /// selection counted in `unit`.
+    fn pick_in(
+        policy: &mut (impl LoadBalancingAlgorithm + ?Sized),
+        backends: &[Rc<RefCell<Backend>>],
+        unit: RequestUnit,
+    ) -> usize {
+        let indices: Vec<usize> = (0..backends.len()).collect();
+        let picked = policy
+            .next_available_backend(
+                None,
+                Candidates::new(backends, &indices, Instant::now()).counted_in(unit),
+            )
+            .expect("a non-empty set selects");
+        backends
+            .iter()
+            .position(|backend| Rc::ptr_eq(backend, &picked))
+            .expect("the pick is one of the candidates")
+    }
+
+    /// #1983, both spaces: under `Requests`, an HTTP selection still reads
+    /// the request count and a TCP one reads the connection count. The first
+    /// backend holds more connections, the second more requests, so the two
+    /// units pick opposite backends. With two backends `POWER_OF_TWO`
+    /// samples both on every selection, so its pick is deterministic too.
+    ///
+    /// TO SEE THIS RED: read `self.metric` instead of
+    /// `backends.metric(self.metric)` in `LeastLoaded` or in
+    /// `PowerOfTwo::compare`; that policy's session pick is then the first
+    /// backend.
+    #[test]
+    fn requests_reads_requests_over_http_and_connections_over_tcp() {
+        let backends = weighted_backends(&[None, None]);
+        {
+            let mut first = backends[0].borrow_mut();
+            first.active_connections = 5;
+            first.active_requests = 0;
+            let mut second = backends[1].borrow_mut();
+            second.active_connections = 0;
+            second.active_requests = 3;
+        }
+        let mut policies: [Box<dyn LoadBalancingAlgorithm>; 2] = [
+            Box::new(LeastLoaded {
+                metric: LoadMetric::Requests,
+            }),
+            Box::new(PowerOfTwo::with_seed(
+                DEFAULT_HASH_SEED,
+                LoadMetric::Requests,
+            )),
+        ];
+        for policy in &mut policies {
+            for _ in 0..32 {
+                assert_eq!(
+                    pick_in(&mut **policy, &backends, RequestUnit::Request),
+                    0,
+                    "{policy:?}: an HTTP selection compares request counts"
+                );
+                assert_eq!(
+                    pick_in(&mut **policy, &backends, RequestUnit::Session),
+                    1,
+                    "{policy:?}: a TCP selection compares connection counts"
+                );
+            }
+        }
+
+        // `Connections` reads the same in both units.
+        let mut policy = LeastLoaded {
+            metric: LoadMetric::Connections,
+        };
+        for unit in [RequestUnit::Request, RequestUnit::Session] {
+            assert_eq!(pick_in(&mut policy, &backends, unit), 1, "{unit:?}");
+        }
+    }
+
+    /// #1983, the reported failure: TCP sessions held open on a
+    /// `LEAST_LOADED` + `requests` cluster. Each pick holds one more
+    /// connection, as `Backend::try_connect` counts it, and no request is
+    /// ever counted. Counted in sessions, the picks rotate over every
+    /// backend; read as requests, every backend ties at `0` and every
+    /// session lands on the first.
+    #[test]
+    fn least_loaded_requests_spreads_tcp_sessions_over_every_backend() {
+        let held_sessions = |unit: RequestUnit| -> Vec<usize> {
+            let backends = weighted_backends(&[None, None, None]);
+            let mut policy = LeastLoaded {
+                metric: LoadMetric::Requests,
+            };
+            (0..9)
+                .map(|_| {
+                    let picked = pick_in(&mut policy, &backends, unit);
+                    backends[picked].borrow_mut().active_connections += 1;
+                    picked
+                })
+                .collect()
+        };
+        assert_eq!(
+            held_sessions(RequestUnit::Session),
+            [0, 1, 2, 0, 1, 2, 0, 1, 2]
+        );
+        assert_eq!(held_sessions(RequestUnit::Request), [0; 9]);
+    }
+
+    /// #1983: TCP sessions held open on a `POWER_OF_TWO` + `requests`
+    /// cluster of two backends. Both are sampled on every selection, so the
+    /// lighter by connections always wins and the two never differ by more
+    /// than one session, whatever the seed: P2C is load-aware again, not a
+    /// coin flip.
+    #[test]
+    fn power_of_two_requests_keeps_tcp_sessions_level() {
+        for seed in [DEFAULT_HASH_SEED, 1, 1983] {
+            let backends = weighted_backends(&[None, None]);
+            let mut policy = PowerOfTwo::with_seed(seed, LoadMetric::Requests);
+            for selection in 0..64 {
+                let picked = pick_in(&mut policy, &backends, RequestUnit::Session);
+                backends[picked].borrow_mut().active_connections += 1;
+                let (first, second) = (
+                    backends[0].borrow().active_connections,
+                    backends[1].borrow().active_connections,
+                );
+                assert!(
+                    first.abs_diff(second) <= 1,
+                    "seed {seed}, selection {selection}: {first} against {second}"
+                );
+            }
+            assert_eq!(backends[0].borrow().active_connections, 32, "seed {seed}");
+            assert_eq!(backends[1].borrow().active_connections, 32, "seed {seed}");
         }
     }
 

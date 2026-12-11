@@ -2167,6 +2167,7 @@ pub fn load_static_config(
         if let Some(reason) = request.request_type.as_mut().and_then(|request_type| {
             salt_cluster_credentials(&server.state, request_type)
                 .and_then(|()| validate_request(request_type, RequestOrigin::Authored))
+                .and_then(|()| validate_authored_tcp_load_metric(&server.state, request_type))
                 .err()
         }) {
             warn!("Skipping invalid config entry: {}", reason);
@@ -3532,6 +3533,29 @@ fn validate_frontend_request(request: &RequestType) -> Result<(), String> {
         .map_err(|router_error| router_error.to_string())
 }
 
+/// Refuse an authored order that would pair a TCP frontend with
+/// `load_metric = "REQUESTS"` in one cluster (#1983), as the configuration
+/// loader refuses the pair in a file: a TCP session counts no request
+/// (`sozu_command_lib::config::TCP_CLUSTER_REQUESTS_METRIC`).
+///
+/// Separate from [`validate_request`] because the verdict reads the state —
+/// which cluster serves a TCP frontend, which reads requests — and run for
+/// [`RequestOrigin::Authored`] orders only, by [`worker_request`] and
+/// [`load_static_config`]. Releases before #1983 accepted the pair, so a
+/// saved state or a hot-upgrade handover may carry it; the workers serve it,
+/// reading `REQUESTS` as `CONNECTIONS` on the TCP path, so [`load_state`]
+/// keeps it rather than drop a serving frontend
+/// (`ConfigState::tcp_requests_metric_conflict`, `command/src/state.rs`).
+fn validate_authored_tcp_load_metric(
+    state: &ConfigState,
+    request: &RequestType,
+) -> Result<(), String> {
+    match state.tcp_requests_metric_conflict(request) {
+        Some(reason) => Err(reason.to_owned()),
+        None => Ok(()),
+    }
+}
+
 /// Which door a request arrived at. The buildability and route-grammar gates
 /// are the same at both; the H2 knob floors are not (sozu#1418).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4259,7 +4283,9 @@ pub fn worker_request(
                 .request_type
                 .as_ref()
                 .map_or(Ok(()), |request_type| {
-                    validate_request(request_type, RequestOrigin::Authored)
+                    validate_request(request_type, RequestOrigin::Authored).and_then(|()| {
+                        validate_authored_tcp_load_metric(&server.state, request_type)
+                    })
                 })
                 .map_err(|reason| (Some(AuditErrorCode::InvalidInput), reason))
         })
@@ -8084,6 +8110,135 @@ mod load_state_rollback_tests {
                 .iter()
                 .any(|response| response.message.contains("skipped 1 invalid entries")),
             "the entry the state refused must be reported in the skipped tally, got {responses:?}"
+        );
+    }
+
+    /// #1983: an operator cannot pair a TCP frontend with
+    /// `load_metric = "REQUESTS"` through the command socket, in either
+    /// order, while a saved state that already carries the pair, as releases
+    /// before #1983 wrote it, still loads whole.
+    ///
+    /// TO SEE THIS RED: drop the `validate_authored_tcp_load_metric` call from
+    /// `worker_request`; both authored orders are then applied.
+    #[test]
+    fn a_tcp_frontend_with_the_requests_metric_is_refused_authored_and_kept_replayed() {
+        use sozu_command_lib::proto::command::{Cluster, LoadMetric};
+
+        use super::worker_request;
+
+        let cluster = |cluster_id: &str, metric: Option<LoadMetric>| {
+            RequestType::AddCluster(Cluster {
+                cluster_id: cluster_id.to_owned(),
+                load_metric: metric.map(|metric| metric as i32),
+                ..Default::default()
+            })
+        };
+        let tcp_front = |cluster_id: &str, port: u16| {
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: cluster_id.to_owned(),
+                address: SocketAddress::new_v4(127, 0, 0, 1, port),
+                ..Default::default()
+            })
+        };
+        let refused = |client: &ClientSession| {
+            queued_responses(client).iter().any(|response| {
+                response.status == ResponseStatus::Failure as i32
+                    && response
+                        .message
+                        .contains(sozu_command_lib::config::TCP_CLUSTER_REQUESTS_METRIC)
+            })
+        };
+        let tcp_fronts = |server: &Server, cluster_id: &str| {
+            server
+                .state
+                .tcp_fronts
+                .get(cluster_id)
+                .map_or(0, |fronts| fronts.len())
+        };
+
+        // Authored: a TCP frontend joining a cluster that reads requests.
+        let (mut hub, dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        worker_request(
+            &mut hub.server,
+            &mut client,
+            cluster("metered", Some(LoadMetric::Requests)),
+        );
+        assert!(hub.server.state.clusters.contains_key("metered"));
+        let (mut client, _peer) = test_client();
+        worker_request(&mut hub.server, &mut client, tcp_front("metered", 4200));
+        assert!(
+            refused(&client),
+            "the frontend must be refused with the reason"
+        );
+        assert_eq!(tcp_fronts(&hub.server, "metered"), 0);
+
+        // Authored: a cluster serving a TCP frontend switching to requests.
+        let (mut client, _peer) = test_client();
+        worker_request(&mut hub.server, &mut client, cluster("tcp", None));
+        let (mut client, _peer) = test_client();
+        worker_request(&mut hub.server, &mut client, tcp_front("tcp", 4201));
+        assert_eq!(tcp_fronts(&hub.server, "tcp"), 1);
+        let (mut client, _peer) = test_client();
+        worker_request(
+            &mut hub.server,
+            &mut client,
+            cluster("tcp", Some(LoadMetric::Requests)),
+        );
+        assert!(
+            refused(&client),
+            "the cluster must be refused with the reason"
+        );
+        assert_eq!(hub.server.state.clusters["tcp"].load_metric, None);
+        // Any other metric is still accepted.
+        let (mut client, _peer) = test_client();
+        worker_request(
+            &mut hub.server,
+            &mut client,
+            cluster("tcp", Some(LoadMetric::Connections)),
+        );
+        assert!(!refused(&client));
+        assert_eq!(
+            hub.server.state.clusters["tcp"].load_metric,
+            Some(LoadMetric::Connections as i32)
+        );
+
+        // Replayed: a saved state carrying the pair loads both entries.
+        let (mut hub, _replay_dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let state_path = dir.path().join("requests_metric.state");
+        {
+            let mut state_file = File::create(&state_path).expect("a temporary state file");
+            for (counter, request) in [
+                cluster("legacy", Some(LoadMetric::Requests)),
+                tcp_front("legacy", 4202),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let message = WorkerRequest::new(format!("SAVE-{counter}"), request.into());
+                let serialized = serde_json::to_string(&message).expect("a serializable request");
+                state_file
+                    .write_all(serialized.as_bytes())
+                    .expect("writing the state entry");
+                state_file
+                    .write_all(b"\n\0")
+                    .expect("writing the delimiter");
+            }
+        }
+        load_state(
+            &mut hub.server,
+            Some(&mut client),
+            state_path.to_str().expect("a UTF-8 temp path"),
+        );
+        assert_eq!(
+            hub.server.state.clusters["legacy"].load_metric,
+            Some(LoadMetric::Requests as i32)
+        );
+        assert_eq!(
+            tcp_fronts(&hub.server, "legacy"),
+            1,
+            "a replayed state keeps the frontend the workers serve"
         );
     }
 
