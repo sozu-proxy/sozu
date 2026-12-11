@@ -24,10 +24,10 @@ use crate::{
             ClusterInformation, CustomHttpAnswers, DeactivateListener, ForwardedHeaders,
             FrontendFilters, HealthCheckConfig, HealthChecksList, HstsConfig, HttpListenerConfig,
             HttpsListenerConfig, InitialState, ListedFrontends, ListenerType, ListenersList,
-            PathRule, QueryCertificatesFilters, RemoveBackend, RemoveCertificate, RemoveListener,
-            ReplaceCertificate, Request, RequestCounts, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, RulePosition, SetProtectedHealthCheck, SocketAddress,
-            TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig,
+            LoadMetric, PathRule, QueryCertificatesFilters, RemoveBackend, RemoveCertificate,
+            RemoveListener, ReplaceCertificate, Request, RequestCounts, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, RulePosition, SetProtectedHealthCheck,
+            SocketAddress, TcpListenerConfig, UdpListenerConfig, UpdateHttpListenerConfig,
             UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
             WorkerRequest, request::RequestType,
         },
@@ -3363,6 +3363,53 @@ impl ConfigState {
             _ => false,
         };
         conflict.then_some(crate::config::HEALTH_CHECK_PORT_UNIX_REFUSED)
+    }
+
+    /// Why `request` would have a cluster that serves a TCP frontend read
+    /// `load_metric = "REQUESTS"`, which no TCP session counts
+    /// (`sozu_command::config::TCP_CLUSTER_REQUESTS_METRIC`, #1983), in either
+    /// order of arrival: an `AddCluster` reading it for a cluster that holds
+    /// a TCP frontend, or an `AddTcpFrontend` joining a cluster that reads
+    /// it. `None` for every other request.
+    ///
+    /// The same pair as the affinity-key rule `add_cluster` and
+    /// `add_tcp_frontend` enforce, but asked by the main process for an
+    /// order an operator authors, never enforced by [`Self::dispatch`].
+    /// Releases before #1983 accepted the pair, so a state a running proxy
+    /// holds may carry it; a worker replays its initial state through
+    /// `dispatch` and stops at the first refusal (`InitialStateReplay`,
+    /// `lib/src/server.rs`), so a refusal there would stop every worker a
+    /// hot upgrade starts. Replayed, the pair is harmless: the TCP proxy
+    /// reads `REQUESTS` as `CONNECTIONS` (`BackendMap::backend_from_cluster_id`,
+    /// `lib/src/backends.rs`).
+    pub fn tcp_requests_metric_conflict(&self, request: &RequestType) -> Option<&'static str> {
+        let reads_requests =
+            |cluster: &Cluster| cluster.load_metric == Some(LoadMetric::Requests as i32);
+        let conflict = match request {
+            RequestType::AddCluster(cluster) => {
+                reads_requests(cluster)
+                    && self
+                        .tcp_fronts
+                        .get(cluster.cluster_id.as_str())
+                        .is_some_and(|fronts| !fronts.is_empty())
+            }
+            RequestType::AddTcpFrontend(front) => self
+                .clusters
+                .get(front.cluster_id.as_str())
+                .is_some_and(reads_requests),
+            _ => false,
+        };
+        // A conflict only ever concerns the two orders that bring the pair
+        // together; every other order is left to its own checks.
+        debug_assert!(
+            !conflict
+                || matches!(
+                    request,
+                    RequestType::AddCluster(_) | RequestType::AddTcpFrontend(_)
+                ),
+            "only AddCluster and AddTcpFrontend can pair a TCP frontend with requests"
+        );
+        conflict.then_some(crate::config::TCP_CLUSTER_REQUESTS_METRIC)
     }
 
     /// Whether datagrams, not streams, reach this cluster: it has a UDP
@@ -12306,6 +12353,89 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert_eq!(state.clusters["tcp"].affinity_header, None);
+    }
+
+    /// #1983: the main process is told, in both orders of arrival, that a
+    /// TCP frontend and `load_metric = "REQUESTS"` would share a cluster,
+    /// while `dispatch` itself still accepts the pair, so a state an older
+    /// release saved with it replays on every worker.
+    ///
+    /// TO SEE THIS RED: drop the `AddTcpFrontend` arm of
+    /// `ConfigState::tcp_requests_metric_conflict`; the frontend joining a
+    /// cluster that reads requests is then not reported.
+    #[test]
+    fn a_tcp_frontend_and_the_requests_metric_are_reported_in_both_orders() {
+        use crate::proto::command::RequestTcpFrontend;
+
+        let cluster = |cluster_id: &str, metric: Option<LoadMetric>| -> RequestType {
+            RequestType::AddCluster(Cluster {
+                cluster_id: cluster_id.to_owned(),
+                load_metric: metric.map(|metric| metric as i32),
+                ..Default::default()
+            })
+        };
+        let tcp_front = |cluster_id: &str, port: u16| -> RequestType {
+            RequestType::AddTcpFrontend(RequestTcpFrontend {
+                cluster_id: cluster_id.to_owned(),
+                address: SocketAddress::new_v4(127, 0, 0, 1, port),
+                ..Default::default()
+            })
+        };
+        let reason = Some(crate::config::TCP_CLUSTER_REQUESTS_METRIC);
+
+        // A cluster reading requests: a TCP frontend joining it is reported.
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&cluster("metered", Some(LoadMetric::Requests)).into())
+            .expect("a cluster reading requests is valid on its own");
+        assert_eq!(
+            state.tcp_requests_metric_conflict(&tcp_front("metered", 4100)),
+            reason
+        );
+        // Replayed, the state takes the frontend: only an authored order is
+        // refused, by the main process.
+        state
+            .dispatch(&tcp_front("metered", 4100).into())
+            .expect("dispatch must replay the pair an older release saved");
+        // An HTTP-only cluster keeps `requests`.
+        assert_eq!(
+            state.tcp_requests_metric_conflict(&cluster("http", Some(LoadMetric::Requests))),
+            None
+        );
+
+        // A cluster serving a TCP frontend: switching it to requests is
+        // reported, any other metric is not.
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&cluster("tcp", None).into())
+            .expect("a plain cluster is valid");
+        assert_eq!(
+            state.tcp_requests_metric_conflict(&tcp_front("tcp", 4101)),
+            None
+        );
+        state
+            .dispatch(&tcp_front("tcp", 4101).into())
+            .expect("a TCP frontend may join a plain cluster");
+        assert_eq!(
+            state.tcp_requests_metric_conflict(&cluster("tcp", Some(LoadMetric::Requests))),
+            reason
+        );
+        for metric in [
+            None,
+            Some(LoadMetric::Connections),
+            Some(LoadMetric::ConnectionTime),
+        ] {
+            assert_eq!(
+                state.tcp_requests_metric_conflict(&cluster("tcp", metric)),
+                None,
+                "{metric:?}"
+            );
+        }
+        // Another order is never reported.
+        assert_eq!(
+            state.tcp_requests_metric_conflict(&RequestType::RemoveCluster("tcp".to_owned())),
+            None
+        );
     }
 
     /// A cluster budget allowing no attempt, or more than the attempt

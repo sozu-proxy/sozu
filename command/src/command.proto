@@ -1602,6 +1602,8 @@ message Cluster {
     optional ProxyProtocolConfig proxy_protocol = 4;
     required LoadBalancingAlgorithms load_balancing = 5 [default = ROUND_ROBIN];
     optional string answer_503 = 6;
+    // what LEAST_LOADED and POWER_OF_TWO read as a backend's load; the other
+    // policies ignore it. Unset reads as CONNECTIONS.
     optional LoadMetric load_metric = 7;
     // Backend-capability hint: set to true when THE BACKEND speaks HTTP/2 (h2c or h2+TLS).
     // This does NOT gate H2 acceptance at the frontend — frontend H2 is negotiated via
@@ -1830,9 +1832,13 @@ enum ProxyProtocolConfig {
 
 // how sozu measures which backend is less loaded
 enum LoadMetric {
-    // number of TCP connections
+    // number of open connections to the backend, on every protocol
     CONNECTIONS = 0;
-    // number of active HTTP requests
+    // number of HTTP requests in flight on the backend, plus its open
+    // WebSocket connections. A TCP session counts no request: the
+    // configuration loader and the main process refuse REQUESTS on a cluster
+    // serving a TCP frontend, and the TCP proxy reads it as CONNECTIONS, one
+    // session being one request (sozu-proxy/sozu#1983)
     REQUESTS = 1;
     // time to connect to the backend, weighted by the number of active connections (peak EWMA)
     CONNECTION_TIME = 2;

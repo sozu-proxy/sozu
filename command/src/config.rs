@@ -316,6 +316,17 @@ pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value
 /// does not have, so the probe endpoint would be ambiguous.
 pub const HEALTH_CHECK_PORT_UNIX_REFUSED: &str = "health_check.port targets a backend IP address and cannot be combined with a unix_path backend; unset the probe port or the unix_path";
 
+/// Why a TCP cluster may not read `load_metric = "REQUESTS"` (#1983): a TCP
+/// session counts no request, so every backend's request count stays `0`,
+/// `LEAST_LOADED` sends every connection to the first backend and
+/// `POWER_OF_TWO` draws at random. The configuration loader refuses the pair,
+/// and so does the main process for an order an operator sends; a worker
+/// that receives one anyway compares connections instead
+/// (`BackendMap::backend_from_cluster_id`, `lib/src/backends.rs`).
+pub const TCP_CLUSTER_REQUESTS_METRIC: &str = "a TCP session counts no request: \
+    load_metric = \"REQUESTS\" applies to HTTP clusters only; use \"CONNECTIONS\" \
+    (or \"CONNECTION_TIME\") on a TCP cluster";
+
 /// Parse a backend's `unix_path` into the socket address sozu dials: an
 /// absolute filesystem path, or `@name` for a Linux abstract-namespace
 /// socket. Called at config load, on every `AddBackend` the main process
@@ -469,6 +480,13 @@ pub enum ConfigError {
     /// [`validate_affinity_key`], or is set on a TCP cluster.
     #[error("cluster {cluster_id}: {reason}")]
     InvalidAffinityKey {
+        cluster_id: String,
+        reason: &'static str,
+    },
+    /// A TCP cluster reads `load_metric = "REQUESTS"`, which no TCP session
+    /// counts ([`TCP_CLUSTER_REQUESTS_METRIC`]).
+    #[error("cluster {cluster_id}: {reason}")]
+    InvalidLoadMetric {
         cluster_id: String,
         reason: &'static str,
     },
@@ -4086,6 +4104,17 @@ impl FileClusterConfig {
                         cluster_id: cluster_id.to_owned(),
                         reason: "a TCP cluster always keys on the client source IP: \
                                  affinity_header and affinity_cookie apply to HTTP clusters only",
+                    });
+                }
+                // A TCP session counts no request, so `requests` would read
+                // `0` on every backend: `LEAST_LOADED` would send every
+                // connection to the first one and `POWER_OF_TWO` would draw
+                // at random (#1983). Refused rather than ignored, so the file
+                // never claims a metric the proxy does not measure.
+                if self.load_metric == Some(LoadMetric::Requests) {
+                    return Err(ConfigError::InvalidLoadMetric {
+                        cluster_id: cluster_id.to_owned(),
+                        reason: TCP_CLUSTER_REQUESTS_METRIC,
                     });
                 }
                 let mut has_expect_proxy = None;
@@ -8414,6 +8443,47 @@ mod tests {
                 ),
                 "a TCP cluster must refuse `{key}`"
             );
+        }
+    }
+
+    /// #1983: a TCP cluster counts no request, so it refuses
+    /// `load_metric = "REQUESTS"` under every policy, as it refuses an
+    /// affinity header, while it keeps the two metrics a TCP session does
+    /// feed, and an HTTP cluster keeps `requests`.
+    #[test]
+    fn a_tcp_cluster_refuses_the_requests_load_metric() {
+        let parse = |protocol: &str, policy: &str, metric: &str| -> FileClusterConfig {
+            toml::from_str(&format!(
+                "protocol = \"{protocol}\"\nload_balancing = \"{policy}\"\n\
+                 load_metric = \"{metric}\"\nfrontends = []\nbackends = []\n"
+            ))
+            .expect("the cluster must parse")
+        };
+        for policy in ["LEAST_LOADED", "POWER_OF_TWO", "ROUND_ROBIN"] {
+            match parse("tcp", policy, "REQUESTS").to_cluster_config("tcp", &HashSet::new()) {
+                Err(ConfigError::InvalidLoadMetric { cluster_id, reason }) => {
+                    assert_eq!(cluster_id, "tcp");
+                    assert_eq!(reason, TCP_CLUSTER_REQUESTS_METRIC);
+                }
+                other => panic!("{policy}: expected InvalidLoadMetric, got {other:?}"),
+            }
+            for metric in ["CONNECTIONS", "CONNECTION_TIME"] {
+                match parse("tcp", policy, metric).to_cluster_config("tcp", &HashSet::new()) {
+                    Ok(ClusterConfig::Tcp(cluster)) => assert!(
+                        cluster
+                            .load_metric
+                            .is_some_and(|m| m != LoadMetric::Requests),
+                        "{policy} {metric}"
+                    ),
+                    other => panic!("{policy} {metric}: expected a TCP cluster, got {other:?}"),
+                }
+            }
+            match parse("http", policy, "REQUESTS").to_cluster_config("http", &HashSet::new()) {
+                Ok(ClusterConfig::Http(cluster)) => {
+                    assert_eq!(cluster.load_metric, Some(LoadMetric::Requests), "{policy}");
+                }
+                other => panic!("{policy}: an HTTP cluster keeps requests, got {other:?}"),
+            }
         }
     }
 

@@ -702,8 +702,19 @@ protocol = "http"
 # here that read backend load.
 # Defaults to "ROUND_ROBIN"
 load_balancing = "ROUND_ROBIN"
-# metric evaluating the load on the backend. available options: connections, requests, connection_time
-# load_metric = "connections"
+# metric LEAST_LOADED and POWER_OF_TWO read as the load of a backend, in upper
+# case like load_balancing:
+#   CONNECTIONS     - the connections open to it (the default)
+#   REQUESTS        - the HTTP requests in flight on it, plus its open
+#                     WebSocket connections. HTTP clusters only: a TCP session
+#                     counts no request, so on a TCP cluster every backend
+#                     would read 0 and LEAST_LOADED would send every connection
+#                     to the first. Refused on a `protocol = "tcp"` cluster;
+#                     use CONNECTIONS or CONNECTION_TIME there.
+#   CONNECTION_TIME - its peak-EWMA connect time, times one more than its open
+#                     connections
+# See "Load metric" in doc/configure.md.
+# load_metric = "CONNECTIONS"
 # With HRW or MAGLEV on an HTTP cluster, key each client on the value of a
 # request header (name matched case-insensitively) or of a cookie (name matched
 # exactly) instead of its source IP; a request that does not carry it is keyed
