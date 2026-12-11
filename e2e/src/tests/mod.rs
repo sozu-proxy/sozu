@@ -30,6 +30,7 @@ mod backend_failover_tests;
 mod close_sessions_tests;
 mod cluster_ip_limit_tests;
 mod command_channel_security_tests;
+mod drain_tests;
 mod eviction_tests;
 mod fail_open_tests;
 mod frontend_answer_tests;
