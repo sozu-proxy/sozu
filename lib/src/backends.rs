@@ -25,7 +25,8 @@ use crate::{
     PeakEWMA,
     load_balancing::{
         Candidates, LeastLoaded, LoadBalancingAlgorithm, Maglev, PowerOfTwo, Random, Rendezvous,
-        RoundRobin, ShuffleSharding, count_sibling_step, hrw_score, outranks_at_address,
+        RequestUnit, RoundRobin, ShuffleSharding, count_sibling_step, hrw_score,
+        outranks_at_address,
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
@@ -1008,13 +1009,19 @@ impl BackendMap {
     /// datapaths pass the one they derived for a cluster using either
     /// policy, and `None` otherwise (see
     /// [`BackendList::next_available_backend_with_key`]).
+    ///
+    /// The selection is counted in [`RequestUnit::Session`]: a TCP session
+    /// counts no request, so a cluster whose `LEAST_LOADED` or
+    /// `POWER_OF_TWO` policy reads `load_metric = "REQUESTS"` is compared on
+    /// its backends' active connections, one session being one request,
+    /// instead of on a request count that stays `0` everywhere (#1983).
     pub fn backend_from_cluster_id(
         &mut self,
         cluster_id: &str,
         key: Option<u64>,
         now: Instant,
     ) -> Result<(Rc<RefCell<Backend>>, TcpStream), BackendError> {
-        let next_backend = self.select_backend(cluster_id, key, now, &[])?;
+        let next_backend = self.select_backend(cluster_id, key, now, &[], RequestUnit::Session)?;
 
         let tcp_stream = {
             let mut borrowed_backend = next_backend.borrow_mut();
@@ -1096,7 +1103,7 @@ impl BackendMap {
         now: Instant,
         exclude: &[SocketAddr],
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
-        let backend = self.select_backend(cluster_id, key, now, exclude)?;
+        let backend = self.select_backend(cluster_id, key, now, exclude, RequestUnit::Request)?;
         backend.borrow_mut().reserve_connection()?;
         // Re-evaluate on a successful selection, as the connecting path does
         // on a successful connect, so an AllDown -> Available recovery is
@@ -1154,14 +1161,16 @@ impl BackendMap {
         }
     }
 
-    /// Choose a backend of `cluster_id` at `now`, publishing the cluster's
-    /// availability when nothing can be chosen.
+    /// Choose a backend of `cluster_id` at `now`, counting the selection in
+    /// `unit`, and publish the cluster's availability when nothing can be
+    /// chosen.
     fn select_backend(
         &mut self,
         cluster_id: &str,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
+        unit: RequestUnit,
     ) -> Result<Rc<RefCell<Backend>>, BackendError> {
         let cluster_backends = self
             .backends
@@ -1183,7 +1192,7 @@ impl BackendMap {
             "selection runs only on a non-empty backend list"
         );
 
-        let (picked, outcome) = cluster_backends.select_with_key_excluding(key, now, exclude);
+        let (picked, outcome) = cluster_backends.select_with_key_excluding(key, now, exclude, unit);
         record_shard_outcome(cluster_id, outcome, picked.is_some());
         match picked {
             Some(backend) => Ok(backend),
@@ -2045,7 +2054,7 @@ impl BackendList {
         key: Option<u64>,
         now: Instant,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome) {
-        self.select_tiers(key, now, &[])
+        self.select_tiers(key, now, &[], RequestUnit::Request)
     }
 
     /// [`Self::select_with_key`] for a request that already failed to connect
@@ -2065,14 +2074,18 @@ impl BackendList {
     /// policy holding it in back-off; the exclusion matters when that back-off
     /// expires while the request is still retrying, which a connect timeout as
     /// long as the back-off makes routine.
+    ///
+    /// `unit` is what one request is for the datapath selecting: the policy
+    /// reads `load_metric = "REQUESTS"` in that unit ([`RequestUnit`]).
     pub(crate) fn select_with_key_excluding(
         &mut self,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
+        unit: RequestUnit,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome) {
         if !exclude.is_empty() {
-            let selection = self.select_tiers(key, now, exclude);
+            let selection = self.select_tiers(key, now, exclude, unit);
             if selection.0.is_some() {
                 debug_assert!(
                     selection
@@ -2084,18 +2097,20 @@ impl BackendList {
                 return selection;
             }
         }
-        self.select_tiers(key, now, &[])
+        self.select_tiers(key, now, &[], unit)
     }
 
     /// The selection itself. A non-empty `exclude` removes those addresses
     /// from the healthy tiers and skips the fail-open regime, which
     /// [`Self::select_with_key_excluding`] reaches through a second call
-    /// without exclusion.
+    /// without exclusion. Both the healthy and the fail-open selection count
+    /// in `unit`.
     fn select_tiers(
         &mut self,
         key: Option<u64>,
         now: Instant,
         exclude: &[SocketAddr],
+        unit: RequestUnit,
     ) -> (Option<Rc<RefCell<Backend>>>, ShardOutcome) {
         let candidate = |backend: &Backend, backup: bool| {
             is_tier_candidate(backend, backup, now) && !exclude.contains(&backend.address)
@@ -2159,7 +2174,8 @@ impl BackendList {
                     &self.candidates,
                     &self.sibling_ring,
                     now,
-                ),
+                )
+                .counted_in(unit),
             );
             debug_assert!(
                 picked.as_ref().is_none_or(|b| {
@@ -2230,7 +2246,8 @@ impl BackendList {
         self.collapse_shared_addresses();
         let picked = self.load_balancing.next_available_backend(
             key,
-            Candidates::with_siblings(&self.backends, &self.candidates, &self.sibling_ring, now),
+            Candidates::with_siblings(&self.backends, &self.candidates, &self.sibling_ring, now)
+                .counted_in(unit),
         );
         let outcome = self.settle_spill_outcome(outcome, picked.as_ref());
         (picked, outcome)
@@ -2399,6 +2416,84 @@ mod backends_test {
                 .is_ok()
         );
         sender.send(()).unwrap();
+    }
+
+    /// #1983, through the map's two entry points: on a `LEAST_LOADED` +
+    /// `requests` cluster, the TCP proxy's `backend_from_cluster_id` compares
+    /// connections, so sessions it dials rotate over every backend instead of
+    /// all landing on the first, while the HTTP mux's `reserve_backend` still
+    /// compares requests.
+    ///
+    /// Each backend is a bound listener nobody accepts on: the kernel
+    /// completes the handshake into its backlog, which is all a non-blocking
+    /// dial needs, and the map counts the connection at the dial.
+    ///
+    /// TO SEE THIS RED: pass `RequestUnit::Request` to `select_backend` in
+    /// `BackendMap::backend_from_cluster_id`; every dial then lands on the
+    /// first backend.
+    #[test]
+    fn a_tcp_dial_reads_requests_as_connections_and_an_http_reservation_does_not() {
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind a test backend"))
+            .collect();
+        let addresses: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().expect("a bound listener's address"))
+            .collect();
+        let mut backend_map = BackendMap::with_seed(1983);
+        for (index, address) in addresses.iter().enumerate() {
+            backend_map.add_backend(
+                "tcp",
+                Backend::new(&format!("tcp-{index}"), *address, None, None, None),
+            );
+        }
+        backend_map.set_load_balancing_policy_for_cluster(
+            "tcp",
+            LoadBalancingAlgorithms::LeastLoaded,
+            Some(LoadMetric::Requests),
+        );
+        let position = |backend: &Rc<RefCell<Backend>>| {
+            let address = backend.borrow().address;
+            addresses
+                .iter()
+                .position(|candidate| *candidate == address)
+                .expect("the dialled backend is one of the cluster's")
+        };
+
+        let mut streams = Vec::new();
+        let mut dialled = Vec::new();
+        for _ in 0..6 {
+            let (backend, stream) = backend_map
+                .backend_from_cluster_id("tcp", None, Instant::now())
+                .expect("a cluster of reachable backends dials one");
+            dialled.push(position(&backend));
+            streams.push(stream);
+        }
+        assert_eq!(dialled, [0, 1, 2, 0, 1, 2]);
+        let handles: Vec<Rc<RefCell<Backend>>> = backend_map.backends["tcp"].backends.clone();
+        for handle in &handles {
+            assert_eq!(handle.borrow().active_connections, 2);
+            assert_eq!(handle.borrow().active_requests, 0);
+        }
+
+        // The first backend now carries the most connections but the fewest
+        // requests: an HTTP reservation picks it, a TCP dial does not.
+        handles[0].borrow_mut().active_connections += 5;
+        handles[1].borrow_mut().active_requests = 1;
+        handles[2].borrow_mut().active_requests = 1;
+        let reserved = backend_map
+            .reserve_backend("tcp", None, Instant::now())
+            .expect("an HTTP reservation selects");
+        assert_eq!(
+            position(&reserved),
+            0,
+            "an HTTP selection compares requests"
+        );
+        let (dialled, _stream) = backend_map
+            .backend_from_cluster_id("tcp", None, Instant::now())
+            .expect("a TCP dial selects");
+        assert_eq!(position(&dialled), 1, "a TCP dial compares connections");
+        drop(listeners);
     }
 
     /// A session keeps the `Rc` of a backend it dialled after the map drops
@@ -4196,7 +4291,8 @@ mod exclusion_tests {
             let mut list = list(policy, 4);
             for key in 0..32 {
                 // HRW and Maglev pin on the key; the others ignore it.
-                let (picked, _) = list.select_with_key_excluding(Some(key), now, &exclude);
+                let (picked, _) =
+                    list.select_with_key_excluding(Some(key), now, &exclude, RequestUnit::Request);
                 let picked = picked
                     .expect("one backend is not excluded")
                     .borrow()
@@ -4218,7 +4314,7 @@ mod exclusion_tests {
             let mut plain = list(policy, 4);
             for key in 0..16 {
                 let left = excluding
-                    .select_with_key_excluding(Some(key), now, &[])
+                    .select_with_key_excluding(Some(key), now, &[], RequestUnit::Request)
                     .0
                     .map(|backend| backend.borrow().address);
                 let right = plain
@@ -4236,7 +4332,8 @@ mod exclusion_tests {
         let exclude = [address(9100), address(9101)];
         for policy in POLICIES {
             let mut list = list(policy, 2);
-            let (picked, _) = list.select_with_key_excluding(Some(3), now, &exclude);
+            let (picked, _) =
+                list.select_with_key_excluding(Some(3), now, &exclude, RequestUnit::Request);
             assert!(
                 picked.is_some(),
                 "{policy:?}: a request that tried every backend retries one of them"
