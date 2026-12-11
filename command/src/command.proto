@@ -500,6 +500,9 @@ message UpdateHttpListenerConfig {
     // Serve cleartext HTTP/2 to clients that open with the connection preface
     // (prior knowledge) — see HttpListenerConfig. Affects new connections only.
     optional bool h2c_prior_knowledge               = 44;
+    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
+    // HttpListenerConfig. 0 restores the immediate close.
+    optional uint32 drain_timeout_seconds           = 45;
 }
 
 // Partial-update patch for a running HTTPS listener.
@@ -614,6 +617,9 @@ message UpdateHttpsListenerConfig {
     // This is how a CRL or CA bundle is refreshed without recreating the
     // listener. Only new handshakes see the new policy.
     optional ClientAuthPolicy client_auth_policy    = 45;
+    // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
+    // HttpsListenerConfig. 0 restores the immediate close.
+    optional uint32 drain_timeout_seconds           = 46;
 }
 
 // The client authentication policy of an HTTPS listener, as carried by an
@@ -645,6 +651,9 @@ message UpdateTcpListenerConfig {
     optional uint32 back_timeout = 5;
     // time to connect to the backend, in seconds
     optional uint32 connect_timeout = 6;
+    // Soft-stop drain of TCP sessions, in seconds — see TcpListenerConfig.
+    // 0 restores the immediate close.
+    optional uint32 drain_timeout_seconds = 7;
 }
 
 // Partial-update patch for a running UDP listener.
@@ -815,6 +824,14 @@ message HttpListenerConfig {
     // supported. When false, a preface is rejected as a malformed HTTP/1.x
     // request (400). Default: false.
     optional bool h2c_prior_knowledge = 38 [default = false];
+    // How long, in seconds, a soft stop (worker upgrade, `sozu shutdown`,
+    // SIGTERM) lets an upgraded session of this listener (a WebSocket pipe)
+    // keep forwarding, counted from the soft stop: the session closes when
+    // either peer closes it, or when this deadline elapses. Absent or 0: the
+    // session closes on the first pass of the soft stop, as it always has.
+    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
+    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    optional uint32 drain_timeout_seconds = 39;
 }
 
 // details of an HTTPS listener
@@ -1005,6 +1022,14 @@ message HttpsListenerConfig {
     // a presented client certificate is rejected if it (or an intermediate)
     // appears revoked. Ignored when client_auth is NONE.
     repeated string client_ca_crls = 53;
+    // How long, in seconds, a soft stop (worker upgrade, `sozu shutdown`,
+    // SIGTERM) lets an upgraded session of this listener (a WebSocket pipe)
+    // keep forwarding, counted from the soft stop: the session closes when
+    // either peer closes it, or when this deadline elapses. Absent or 0: the
+    // session closes on the first pass of the soft stop, as it always has.
+    // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
+    // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
+    optional uint32 drain_timeout_seconds = 54;
 }
 
 // details of an TCP listener
@@ -1039,6 +1064,12 @@ message TcpListenerConfig {
     // historical behaviour). Not patchable: changing it needs a rebind, so it
     // is absent from the Update*ListenerConfig patches.
     optional string interface = 10;
+    // How long, in seconds, a soft stop (worker upgrade, `sozu shutdown`,
+    // SIGTERM) lets a TCP session of this listener keep forwarding, counted
+    // from the soft stop: the session closes when either peer closes it, or
+    // when this deadline elapses. Absent or 0: the session closes on the
+    // first pass of the soft stop, as it always has.
+    optional uint32 drain_timeout_seconds = 11;
 }
 
 // details of a UDP listener

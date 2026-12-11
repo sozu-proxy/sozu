@@ -457,6 +457,10 @@ pub enum ConfigError {
         address: SocketAddr,
         error: InterfaceError,
     },
+    #[error(
+        "drain_timeout_seconds is not supported on UDP listener {0}: a soft stop closes its flows at once"
+    )]
+    DrainTimeoutOnUdp(String),
     #[error("missing {0:?}")]
     Missing(MissingKind),
     #[error("could not get parent directory for file {0}")]
@@ -1042,6 +1046,13 @@ pub struct ListenerBuilder {
     /// elapses the connection is forcibly closed with a final GOAWAY. Set to
     /// `0` to wait for streams to finish (no forced close). Default: 5.
     pub h2_graceful_shutdown_deadline_seconds: Option<u32>,
+    /// How long, in seconds, a soft stop lets a TCP session (on a TCP
+    /// listener) or an upgraded WebSocket session (on an HTTP or HTTPS
+    /// listener) keep forwarding, counted from the soft stop. The session
+    /// closes when either peer closes it or when this deadline elapses.
+    /// Unset or `0`: such a session closes on the first pass of the soft
+    /// stop, as it always has. Not supported on UDP listeners.
+    pub drain_timeout_seconds: Option<u32>,
     /// When true, every HTTP request served on this listener must have its
     /// `:authority` / `Host` host exact-match the TLS SNI negotiated at
     /// handshake (CWE-346 / CWE-444). Applies to HTTPS listeners only;
@@ -1214,6 +1225,7 @@ impl ListenerBuilder {
             h2_stream_refusal_percent: None,
             h2_stream_idle_timeout_seconds: None,
             h2_graceful_shutdown_deadline_seconds: None,
+            drain_timeout_seconds: None,
             strict_sni_binding: None,
             disable_http11: None,
             elide_x_real_ip: None,
@@ -1385,6 +1397,13 @@ impl ListenerBuilder {
 
     pub fn with_request_timeout(&mut self, request_timeout: Option<u32>) -> &mut Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Set the soft-stop drain of the listener's TCP or WebSocket sessions,
+    /// in seconds; `None` leaves it unset (no drain).
+    pub fn with_drain_timeout_seconds(&mut self, drain_timeout_seconds: Option<u32>) -> &mut Self {
+        self.drain_timeout_seconds = drain_timeout_seconds;
         self
     }
 
@@ -1602,6 +1621,7 @@ impl ListenerBuilder {
             h2_stream_refusal_percent: self.h2_stream_refusal_percent,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
+            drain_timeout_seconds: self.drain_timeout_seconds,
             sozu_id_header: self.sozu_id_header.clone(),
             elide_x_real_ip: Some(self.elide_x_real_ip.unwrap_or(false)),
             send_x_real_ip: Some(self.send_x_real_ip.unwrap_or(false)),
@@ -1844,6 +1864,7 @@ impl ListenerBuilder {
             disable_http11: self.disable_http11,
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
+            drain_timeout_seconds: self.drain_timeout_seconds,
             sozu_id_header: self.sozu_id_header.clone(),
             elide_x_real_ip: Some(self.elide_x_real_ip.unwrap_or(false)),
             send_x_real_ip: Some(self.send_x_real_ip.unwrap_or(false)),
@@ -1940,6 +1961,9 @@ impl ListenerBuilder {
                 self.sni_preread_max_bytes
                     .unwrap_or(DEFAULT_SNI_PREREAD_MAX_BYTES),
             ),
+            // Passed through as-is: unset stays absent on the wire, so a
+            // listener that never names the key serializes exactly as before.
+            drain_timeout_seconds: self.drain_timeout_seconds,
         };
 
         // POST: the built listener binds exactly the requested address and is
@@ -1981,6 +2005,15 @@ impl ListenerBuilder {
             });
         }
         self.reject_client_auth_fields("UDP")?;
+        // A soft stop closes every UDP flow at once (`UdpProxy::notify`'s
+        // `SoftStop` arm, `lib/src/udp.rs`) and `UdpListenerConfig` has no
+        // field to carry a drain: refuse the key rather than drop it.
+        if self
+            .drain_timeout_seconds
+            .is_some_and(|seconds| seconds > 0)
+        {
+            return Err(ConfigError::DrainTimeoutOnUdp(self.address.to_string()));
+        }
 
         let mut max_rx_datagram_size = self
             .max_rx_datagram_size
@@ -7674,6 +7707,100 @@ mod tests {
         assert_eq!(knob("127.0.0.1:8080"), Some(true));
         assert_eq!(knob("127.0.0.1:8081"), Some(false));
         assert_eq!(knob("127.0.0.1:8082"), None);
+    }
+
+    /// sozu-proxy/sozu#1982: `drain_timeout_seconds` reaches TCP and HTTP
+    /// listeners from TOML, and a listener that does not name the key carries
+    /// none on the wire, exactly what it serialized to before the key existed.
+    #[test]
+    fn drain_timeout_seconds_is_parsed_from_toml_and_absent_when_unset() {
+        let toml_content = r#"
+            [[listeners]]
+            protocol = "tcp"
+            address = "127.0.0.1:9000"
+            drain_timeout_seconds = 300
+
+            [[listeners]]
+            protocol = "tcp"
+            address = "127.0.0.1:9001"
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+            drain_timeout_seconds = 30
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8081"
+            drain_timeout_seconds = 0
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8082"
+        "#;
+
+        let file_config: FileConfig =
+            toml::from_str(toml_content).expect("Could not parse TOML config");
+        let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+            .into_config()
+            .expect("Could not build config");
+
+        let tcp = |address: &str| {
+            config
+                .tcp_listeners
+                .iter()
+                .find(|l| SocketAddr::from(l.address) == address.parse().unwrap())
+                .unwrap_or_else(|| panic!("listener on {address} not found"))
+                .drain_timeout_seconds
+        };
+        let http = |address: &str| {
+            config
+                .http_listeners
+                .iter()
+                .find(|l| SocketAddr::from(l.address) == address.parse().unwrap())
+                .unwrap_or_else(|| panic!("listener on {address} not found"))
+                .drain_timeout_seconds
+        };
+        assert_eq!(tcp("127.0.0.1:9000"), Some(300));
+        assert_eq!(tcp("127.0.0.1:9001"), None);
+        assert_eq!(http("127.0.0.1:8080"), Some(30));
+        assert_eq!(http("127.0.0.1:8081"), Some(0));
+        assert_eq!(http("127.0.0.1:8082"), None);
+    }
+
+    /// The HTTPS listener carries the key too (its WebSocket sessions drain).
+    #[test]
+    fn drain_timeout_seconds_reaches_an_https_listener() {
+        let address: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let with = ListenerBuilder::new_https(address.into())
+            .with_drain_timeout_seconds(Some(45))
+            .to_tls(None)
+            .expect("an HTTPS listener with a drain builds");
+        assert_eq!(with.drain_timeout_seconds, Some(45));
+        let without = ListenerBuilder::new_https(address.into())
+            .to_tls(None)
+            .expect("an HTTPS listener without a drain builds");
+        assert_eq!(without.drain_timeout_seconds, None);
+    }
+
+    /// A soft stop closes UDP flows at once and `UdpListenerConfig` has no
+    /// field for a drain: a nonzero value is refused rather than dropped,
+    /// `0` (no drain) is accepted.
+    #[test]
+    fn drain_timeout_seconds_is_refused_on_a_udp_listener() {
+        let address: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let error = ListenerBuilder::new_udp(address.into())
+            .with_drain_timeout_seconds(Some(5))
+            .to_udp(None)
+            .expect_err("a UDP listener cannot drain");
+        assert!(
+            matches!(&error, ConfigError::DrainTimeoutOnUdp(listener) if listener == "127.0.0.1:5353"),
+            "{error:?}"
+        );
+        ListenerBuilder::new_udp(address.into())
+            .with_drain_timeout_seconds(Some(0))
+            .to_udp(None)
+            .expect("drain_timeout_seconds = 0 is no drain, accepted everywhere");
     }
 
     /// #347: builds the HTTP cluster `cluster` from a TOML backend list.

@@ -722,6 +722,7 @@ pub fn print_listeners(listeners_list: &ListenersList) -> Result<(), DisplayErro
             "front timeout",
             "back timeout",
             "connect timeout",
+            "drain timeout",
             "activated"
         ]);
         for tcp_listener in listeners_list.tcp_listeners.values() {
@@ -733,6 +734,7 @@ pub fn print_listeners(listeners_list: &ListenersList) -> Result<(), DisplayErro
                 tcp_listener.front_timeout,
                 tcp_listener.back_timeout,
                 tcp_listener.connect_timeout,
+                tcp_listener.drain_timeout_seconds.unwrap_or(0),
                 tcp_listener.active,
             ]);
         }
@@ -1410,6 +1412,9 @@ impl Display for HttpListenerConfig {
         if let Some(v) = &self.h2_graceful_shutdown_deadline_seconds {
             table.add_row(row!["h2 graceful shutdown deadline (seconds)", v]);
         }
+        if let Some(v) = &self.drain_timeout_seconds {
+            table.add_row(row!["websocket drain timeout (seconds)", v]);
+        }
         if let Some(v) = &self.sozu_id_header {
             table.add_row(row!["Sozu-Id correlation header name", v]);
         }
@@ -1498,6 +1503,9 @@ impl Display for HttpsListenerConfig {
         }
         if let Some(v) = &self.h2_graceful_shutdown_deadline_seconds {
             table.add_row(row!["h2 graceful shutdown deadline (seconds)", v]);
+        }
+        if let Some(v) = &self.drain_timeout_seconds {
+            table.add_row(row!["websocket drain timeout (seconds)", v]);
         }
         if let Some(v) = &self.sozu_id_header {
             table.add_row(row!["Sozu-Id correlation header name", v]);

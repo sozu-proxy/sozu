@@ -2100,6 +2100,10 @@ impl ConfigState {
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             listener.h2_graceful_shutdown_deadline_seconds = Some(v);
         }
+        // 0 is valid for the drain too: it turns the soft-stop drain off.
+        if let Some(v) = patch.drain_timeout_seconds {
+            listener.drain_timeout_seconds = Some(v);
+        }
         if let Some(v) = patch.h2_max_window_update_stream0_per_window {
             listener.h2_max_window_update_stream0_per_window = Some(v);
         }
@@ -2288,6 +2292,10 @@ impl ConfigState {
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             listener.h2_graceful_shutdown_deadline_seconds = Some(v);
         }
+        // 0 is valid for the drain too: it turns the soft-stop drain off.
+        if let Some(v) = patch.drain_timeout_seconds {
+            listener.drain_timeout_seconds = Some(v);
+        }
         if let Some(v) = patch.h2_max_window_update_stream0_per_window {
             listener.h2_max_window_update_stream0_per_window = Some(v);
         }
@@ -2329,6 +2337,10 @@ impl ConfigState {
         }
         if let Some(v) = patch.connect_timeout {
             listener.connect_timeout = v;
+        }
+        // 0 is valid: it turns the soft-stop drain off.
+        if let Some(v) = patch.drain_timeout_seconds {
+            listener.drain_timeout_seconds = Some(v);
         }
         Ok(())
     }
@@ -13917,6 +13929,97 @@ mod tests {
             .expect("replayed HTTPS listener");
         assert_eq!(https.elide_x_real_ip, Some(true));
         assert_eq!(https.send_x_real_ip, Some(true));
+    }
+
+    /// sozu-proxy/sozu#1982: a `drain_timeout_seconds` patch is recorded on
+    /// TCP, HTTP and HTTPS listeners, an absent field keeps the current value,
+    /// and the patched values survive `generate_requests`, the replay a new
+    /// worker receives on upgrade or restart, and the JSON of a saved state.
+    #[test]
+    fn update_listener_drain_timeout_is_recorded_and_survives_replay() {
+        let tcp_addr = SocketAddress::new_v4(0, 0, 0, 0, 9000);
+        let http_addr = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let https_addr = SocketAddress::new_v4(0, 0, 0, 0, 8443);
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&RequestType::AddTcpListener(make_tcp_listener(tcp_addr)).into())
+            .unwrap();
+        state
+            .dispatch(&RequestType::AddHttpListener(make_http_listener(http_addr)).into())
+            .unwrap();
+        state
+            .dispatch(&RequestType::AddHttpsListener(make_https_listener(https_addr)).into())
+            .unwrap();
+        assert_eq!(
+            state.tcp_listeners[&ListenerKey::from(tcp_addr)].drain_timeout_seconds,
+            None,
+            "a listener added without the key has no drain"
+        );
+
+        for request in [
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address: tcp_addr,
+                drain_timeout_seconds: Some(300),
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address: http_addr,
+                drain_timeout_seconds: Some(30),
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address: https_addr,
+                drain_timeout_seconds: Some(0),
+                ..Default::default()
+            }),
+            // An absent field preserves the value just patched in.
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address: tcp_addr,
+                front_timeout: Some(5),
+                ..Default::default()
+            }),
+        ] {
+            state
+                .dispatch(&request.into())
+                .expect("a drain_timeout_seconds patch is accepted");
+        }
+
+        let check = |state: &ConfigState, origin: &str| {
+            assert_eq!(
+                state.tcp_listeners[&ListenerKey::from(tcp_addr)].drain_timeout_seconds,
+                Some(300),
+                "{origin}: TCP"
+            );
+            assert_eq!(
+                state.http_listeners[&ListenerKey::from(http_addr)].drain_timeout_seconds,
+                Some(30),
+                "{origin}: HTTP"
+            );
+            assert_eq!(
+                state.https_listeners[&ListenerKey::from(https_addr)].drain_timeout_seconds,
+                Some(0),
+                "{origin}: HTTPS"
+            );
+        };
+        check(&state, "patched state");
+
+        let mut replayed = ConfigState::new();
+        for request in state.generate_requests() {
+            replayed
+                .dispatch(&request)
+                .expect("could not replay generated request");
+        }
+        check(&replayed, "replayed state");
+
+        let json = serde_json::to_string(&state.generate_requests()).expect("serializes");
+        let saved: Vec<Request> = serde_json::from_str(&json).expect("deserializes");
+        let mut loaded = ConfigState::new();
+        for request in saved {
+            loaded
+                .dispatch(&request)
+                .expect("could not load a saved request");
+        }
+        check(&loaded, "loaded state");
     }
 
     // ── update_tcp_listener ────────────────────────────────────────────────────
