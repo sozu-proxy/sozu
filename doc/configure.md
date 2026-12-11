@@ -197,6 +197,89 @@ interface = "wg0"
   listener names an interface: an older Sōzu cannot read the
   `<address>%<interface>` key in a saved state or an upgrade hand-off.
 
+#### Draining TCP and WebSocket sessions on soft stop
+
+A soft stop (`sozu shutdown`, or the old worker of `sozu upgrade`) stops
+accepting at once, then lets each session end where its protocol allows it: an
+HTTP/1.1 session once its response is out, an HTTP/2 connection after `GOAWAY`,
+within `h2_graceful_shutdown_deadline_seconds`. A TCP session, or a WebSocket
+session an HTTP or HTTPS listener upgraded, has no such point, and by default
+the soft stop closes it on its first pass. `drain_timeout_seconds` lets it run
+to its end instead, up to a deadline:
+
+```toml
+[[listeners]]
+protocol = "tcp"
+address = "0.0.0.0:5432"
+# keep TCP sessions forwarding for up to 300 s after a soft stop
+drain_timeout_seconds = 300
+
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:443"
+# keep wss:// sessions forwarding for up to 120 s after a soft stop
+drain_timeout_seconds = 120
+```
+
+- Available on `tcp`, `http` and `https` listeners. On `http` and `https` it
+  applies to WebSocket (upgraded) sessions only: every other HTTP session ends
+  as described above, whatever the value. A `udp` listener refuses a nonzero
+  value when the configuration is loaded, since a soft stop closes its flows at
+  once.
+- Absent or `0`, the default: the session closes on the first pass of the soft
+  stop, exactly as before the key existed.
+- Otherwise the session keeps forwarding both ways until either peer closes it,
+  or until `drain_timeout_seconds` have passed since the soft stop reached the
+  worker; the worker then closes it. The deadline counts from the soft stop, not
+  from the session's start: a session upgraded to WebSocket during the drain
+  gets only what is left of it. The listener stops accepting at the soft stop
+  either way.
+- A worker answers its soft stop, and exits, once its last session is gone, so
+  the largest `drain_timeout_seconds` of its listeners bounds how long a
+  soft-stopped worker lives (its HTTP/2 connections remain bounded by
+  `h2_graceful_shutdown_deadline_seconds`).
+- A hard stop (`sozu shutdown --hard`) closes every session at once, draining or
+  not. `sozu cluster close-sessions` does not drain either: it closes a TCP or
+  WebSocket session at once (see `doc/configure_cli.md`).
+- The value is read from the listener when the soft stop runs, so a patch
+  (`sozu listener <protocol> update --drain-timeout-seconds`) applies to every
+  session already open, not only to new ones. A patch sent once a worker is
+  soft-stopping does not reach its sessions: the soft stop took its listeners
+  out of the maps a patch looks them up in.
+- The CLI sets it with `--drain-timeout-seconds` on `sozu listener {tcp,http,https}
+  add` and `update`; `sozu listener list` shows it.
+- Two gauges follow a draining worker, `server.drain.tcp_sessions` and
+  `server.drain.websocket_sessions` (see "Infrastructure" under metrics), and the
+  worker logs at `info` when the drain starts, with the number of sessions and
+  the last deadline, and each time a deadline closes sessions, with their count.
+- **Upgrade the workers before setting it.** A worker that predates the key
+  ignores it and closes these sessions at once, as before.
+
+**What the command line waits for during a worker upgrade.** The old worker
+answers its `SoftStop` only once its drain is over, so the drain shows up in how
+long an upgrade takes to report:
+
+- `sozu upgrade --worker <id>` waits for that answer, reading each message from
+  the main process within `ctl_command_timeout` (1000 ms by default) or
+  `--timeout`. The main process sends "Soft stopping worker with id <id>", then
+  nothing until the old worker has drained, so with a drain longer than that
+  timeout the command fails with a read timeout (`Timeout is reached`) while the
+  upgrade goes on: the new worker serves, and the old one keeps draining and
+  exits on its own. With `--timeout 0` the command waits for the whole drain,
+  then prints `Upgrade successful`.
+- `sozu upgrade` (the main process, then every worker) reads each worker's
+  upgrade with a 60 s timeout per message, and reports a worker whose drain
+  outlasts it as failed (`main upgraded, but some worker upgrades failed`),
+  although that worker's upgrade goes on as above.
+- In the main process, the usual upgrade, whose listeners fit one hand-off
+  frame, waits for the old worker's answer without a deadline. An upgrade that
+  hands its listeners over in batches (more listeners than one frame carries)
+  waits `worker_timeout` only; a longer drain then ends the upgrade with
+  "Source worker <id> did not confirm completion of its soft stop before the
+  deadline", while the new worker serves and the old one keeps draining.
+- A soft `sozu shutdown` ignores `ctl_command_timeout` and waits for every
+  drain.
+
 #### Options specific to HTTP and HTTPS listeners
 
 Since version 1.0.0, Sōzu allows custom HTTP answers defined for HTTP and HTTPS
@@ -1210,6 +1293,14 @@ values the frontend was added with (same string, same wildcard shape, same
 `UpdateTcpListenerConfig` hot-reconfig message has no fields for them, so
 `sozu listener tcp update` cannot patch either knob on a live listener —
 remove and re-add the listener (or edit the TOML and reload) to change them.
+
+`--drain-timeout-seconds` sets the listener's `drain_timeout_seconds` (see
+"Draining TCP and WebSocket sessions on soft stop") on `add`, and patches it
+on `update`:
+
+```
+sozu listener tcp update --address 0.0.0.0:8443 --drain-timeout-seconds 300
+```
 
 #### Options specific to UDP listeners
 
@@ -4877,6 +4968,7 @@ immediately after the patch is acknowledged.
 | `h2_max_header_fields`                    | `u32` (≥ 1)     | per-connection setup | `128`                   | Materialized header fields per HEADERS/trailers block, cookie crumbs included (RFC 9113 §8.2.3); also the H1 chunked request trailer bound. `0` refuses every request. |
 | `h2_stream_idle_timeout_seconds`          | `u32`           | per-connection setup | `max(30, back_timeout)` | Per-stream idle timeout (slow-multiplex Slowloris defence). When unset, inherits `back_timeout` floored at 30 s; set explicitly to cap below `back_timeout`. |
 | `h2_graceful_shutdown_deadline_seconds`   | `u32`           | per-connection setup | `5`                     | Forced-close deadline after `GOAWAY(NO_ERROR)` on soft-stop. `0` = wait forever.                                                                             |
+| `drain_timeout_seconds`                   | `u32` (seconds) | at soft stop         | `0`                     | How long a WebSocket session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open (see "Draining TCP and WebSocket sessions on soft stop") |
 
 #### HTTP-only fields
 
@@ -4903,6 +4995,7 @@ The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change
 | `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    |       |
 | `back_timeout`    | `u32` (seconds) | session-at-accept | `30`    |       |
 | `connect_timeout` | `u32` (seconds) | session-at-accept | `3`     |       |
+| `drain_timeout_seconds` | `u32` (seconds) | at soft stop | `0` | How long a TCP session keeps forwarding after a soft stop; `0` closes it at once. Read when the soft stop runs, so it applies to sessions already open |
 
 #### UDP listeners
 
@@ -5377,6 +5470,8 @@ HTTP/1.1 and HTTP/2 code paths unless noted otherwise. The prefix (default
 | `slab.accept_threshold_percent`       | gauge   | proxy            | `(slab.entries - slab.listener_entries) * 100 / (10 + 2 * max_connections)`. Charts proximity to the `at_capacity()` accept gate, which closes at 100 % and can do so while `slab.usage_percent` still shows headroom (the room sized for connections is larger when `slab_entries_per_connection > 2`). Listener slots are not charged to the gate |
 | `process.uptime_seconds`              | gauge   | proxy            | Seconds since the worker started. Captured once in `Server::new`; never reset on hot upgrade (the new worker starts its own counter)                                                                                                                                     |
 | `server.live`                         | gauge   | proxy            | `1` while the worker accepts traffic, `0` once a graceful shutdown is requested. Mirrors Envoy `server.live` semantics — L4 health checks (HAProxy / cloud LBs) can poll this gauge to drain a worker before the OS-level termination signal lands                       |
+| `server.drain.tcp_sessions`           | gauge   | proxy            | TCP sessions a soft-stopped worker keeps forwarding under their listener's `drain_timeout_seconds`. Set on every soft-stop pass, to `0` once the last one is gone; absent until the worker is soft-stopped                                                                 |
+| `server.drain.websocket_sessions`     | gauge   | proxy            | WebSocket sessions (HTTP and HTTPS listeners) a soft-stopped worker keeps forwarding under their listener's `drain_timeout_seconds`. Set like `server.drain.tcp_sessions`                                                                                              |
 | `buffer.in_use`                       | gauge   | proxy            | Buffers currently checked out of the buffer pool. Renamed from `buffer.number`                                                                                                                                                                                           |
 | `buffer.capacity`                     | gauge   | proxy            | Configured buffer pool capacity                                                                                                                                                                                                                                          |
 | `buffer.usage_percent`                | gauge   | proxy            | `buffer.in_use * 100 / buffer.capacity`                                                                                                                                                                                                                                  |

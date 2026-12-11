@@ -2282,8 +2282,22 @@ impl ProxySession for TcpSession {
         to_bo_closed
     }
 
+    /// Closes at once: a `CloseSessions` request names a backend whose TCP
+    /// sessions are to go now. A soft stop asks [`Self::soft_stop_drain`]
+    /// instead, which may keep the session forwarding.
     fn shutting_down(&mut self) -> SessionIsToBeClosed {
         true
+    }
+
+    /// A TCP session keeps forwarding, in both directions and whatever its
+    /// state, until either peer closes it or the listener's
+    /// `drain_timeout_seconds` has elapsed from the soft stop
+    /// (`SoftStopDrain::for_pipe`, `lib/src/lib.rs`). Without a drain it
+    /// closes on the first pass, as it has since `be5dd44b`. The listener's
+    /// idle timeouts keep applying meanwhile.
+    fn soft_stop_drain(&mut self, soft_stop_at: Instant, now: Instant) -> crate::SoftStopDrain {
+        let drain_timeout = self.listener.borrow().drain_timeout();
+        crate::SoftStopDrain::for_pipe(crate::DrainedSession::Tcp, drain_timeout, soft_stop_at, now)
     }
 
     /// A TCP session is targeted by the backend it dialled last.
@@ -2415,6 +2429,15 @@ impl ListenerHandler for TcpListener {
 }
 
 impl TcpListener {
+    /// How long a soft stop lets the TCP sessions of this listener keep forwarding,
+    /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
+    /// historical close on the first pass of the soft stop. Read on every
+    /// pass of the drain (`TcpSession::soft_stop_drain`), so it is the value the listener holds
+    /// when the worker soft-stops that counts.
+    pub fn drain_timeout(&self) -> Option<std::time::Duration> {
+        crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
+    }
+
     /// This listener's identity: its address, plus the network interface its
     /// socket is bound to when it has one.
     pub fn key(&self) -> ListenerKey {
@@ -2839,6 +2862,9 @@ impl TcpListener {
         }
         if let Some(v) = patch.connect_timeout {
             self.config.connect_timeout = v;
+        }
+        if let Some(v) = patch.drain_timeout_seconds {
+            self.config.drain_timeout_seconds = Some(v);
         }
         Ok(())
     }

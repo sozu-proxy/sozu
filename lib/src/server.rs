@@ -40,7 +40,8 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    AcceptError, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed, SessionTarget,
+    AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
+    SessionTarget, SoftStopDrain,
     backends::{Backend, BackendMap},
     features::FEATURES,
     health_check::HealthChecker,
@@ -1680,6 +1681,14 @@ pub struct Server {
     sessions: Rc<RefCell<SessionManager>>,
     should_poll_at: Option<Instant>,
     shutting_down: Option<String>,
+    /// When the worker received its `SoftStop`. Every drain deadline counts
+    /// from it (`SoftStopDrain::for_pipe`, `lib/src/lib.rs`), whichever pass
+    /// first sees the session.
+    soft_stop_at: Option<Instant>,
+    /// Whether `Server::shut_down_sessions` logged the start of the TCP and
+    /// WebSocket drain, which it does once, on the first pass that finds a
+    /// session draining.
+    drain_announced: bool,
     /// Sessions a `CloseSessions` request ordered to close that are still
     /// finishing their in-flight HTTP work, keyed by frontend token.
     ///
@@ -1955,6 +1964,8 @@ impl Server {
             sessions,
             should_poll_at: None,
             shutting_down: None,
+            soft_stop_at: None,
+            drain_announced: false,
             closing_sessions: Vec::new(),
             yielded_sessions: Vec::new(),
             protected_health_check: ProtectedWorker::default(),
@@ -2454,6 +2465,9 @@ impl Server {
                     }
                     Some(RequestType::SoftStop(_)) => {
                         self.cancel_listener_handoff("SoftStop order");
+                        // A repeated `SoftStop` does not push the drain
+                        // deadlines back: they count from the first one.
+                        self.soft_stop_at.get_or_insert_with(Instant::now);
                         self.shutting_down = Some(request.id.clone());
                         self.last_sessions_len = self.sessions.borrow().slab.len();
                         self.notify(request);
@@ -2609,22 +2623,92 @@ impl Server {
         dangling_entries_count
     }
 
-    /// Order sessions to shut down, check that they are all down
+    /// Order sessions to shut down, check that they are all down.
+    ///
+    /// Each session answers `ProxySession::soft_stop_drain`: it closes now,
+    /// keeps finishing its HTTP work, or, for a TCP session or a WebSocket
+    /// pipe whose listener sets `drain_timeout_seconds`, keeps forwarding
+    /// until that deadline. The pass sets the `server.drain.*_sessions`
+    /// gauges to the sessions still draining, logs the start of the drain
+    /// once, and logs every pass whose deadline closes sessions.
     fn shut_down_sessions(&mut self) -> bool {
+        // PRE: only a soft stop drains, and its request is what the last pass
+        // answers.
+        debug_assert!(
+            self.shutting_down.is_some(),
+            "shut_down_sessions runs only during a soft stop"
+        );
+        let now = Instant::now();
+        // Set when the `SoftStop` arrived; a pass driven without one (a unit
+        // test) starts the clock here.
+        let soft_stop_at = *self.soft_stop_at.get_or_insert(now);
         let sessions_count = self.sessions.borrow().slab.len();
         let mut sessions_to_shut_down = HashSet::new();
+        // A session holds one slab entry per token and is asked once per
+        // entry, as before the drain existed; it is counted once, under its
+        // frontend token.
+        let mut counted = HashSet::new();
+        let mut draining = HashSet::new();
+        let mut tally = DrainTally::default();
 
         for (_key, session) in &self.sessions.borrow().slab {
             let mut session = session.borrow_mut();
-            if session.shutting_down() {
+            let token = session.frontend_token();
+            let verdict = session.soft_stop_drain(soft_stop_at, now);
+            if verdict.closes() {
                 debug!(
-                    "Server killing session from shutting_down: token={:?}, protocol={:?}",
-                    session.frontend_token(),
-                    session.protocol()
+                    "Server killing session from shutting_down: token={:?}, protocol={:?}, verdict={:?}",
+                    token,
+                    session.protocol(),
+                    verdict
                 );
-                sessions_to_shut_down.insert(Token(session.frontend_token().0));
+                sessions_to_shut_down.insert(Token(token.0));
+            }
+            if counted.insert(token) {
+                tally.record(verdict);
+                if matches!(verdict, SoftStopDrain::Draining { .. }) {
+                    draining.insert(token);
+                }
             }
         }
+
+        // POST: a session whose deadline elapsed is closed on this pass, and
+        // one still draining is not.
+        debug_assert!(
+            tally.expired() <= sessions_to_shut_down.len(),
+            "every session whose drain deadline elapsed must be closed on this pass"
+        );
+        debug_assert!(
+            draining.is_disjoint(&sessions_to_shut_down) && draining.len() == tally.draining(),
+            "a session still draining must be kept, and counted once"
+        );
+
+        if !self.drain_announced && tally.draining() > 0 {
+            self.drain_announced = true;
+            info!(
+                "soft stop: draining {} TCP and {} WebSocket sessions under their listener's \
+                 drain_timeout_seconds, the last deadline in {:.1}s",
+                tally.draining_tcp,
+                tally.draining_websocket,
+                tally.longest_remaining.as_secs_f64()
+            );
+        }
+        if tally.expired() > 0 {
+            info!(
+                "soft stop: drain deadline elapsed, closing {} TCP and {} WebSocket sessions \
+                 still open ({} still draining)",
+                tally.expired_tcp,
+                tally.expired_websocket,
+                tally.draining()
+            );
+        }
+        // Counted afresh on every pass, never decremented: a gauge set this
+        // way cannot underflow, and reads 0 once the last one is gone.
+        gauge!(names::server::DRAIN_TCP_SESSIONS, tally.draining_tcp);
+        gauge!(
+            names::server::DRAIN_WEBSOCKET_SESSIONS,
+            tally.draining_websocket
+        );
         let _ = self.shut_down_sessions_by_frontend_tokens(sessions_to_shut_down);
 
         let new_sessions_count = self.sessions.borrow().slab.len();
@@ -2646,6 +2730,12 @@ impl Server {
 
         if new_sessions_count <= self.base_sessions_count {
             info!("last session stopped, shutting down!");
+            // The run loop sends the metrics at the top of its next turn,
+            // which this worker will not take: send the drain gauges' last
+            // values now, so they do not stay at their previous count.
+            METRICS.with(|metrics| {
+                (*metrics.borrow_mut()).send_data();
+            });
             if let Err(e) = self.channel.run() {
                 error!("Error while running the server channel: {}", e);
             }
@@ -5770,6 +5860,58 @@ fn worker_response_error<S: ToString, T: ToString>(request_id: S, error: T) -> W
     WorkerResponse::error(request_id, error)
 }
 
+/// What one pass of a soft stop's drain found (`Server::shut_down_sessions`):
+/// the TCP and WebSocket sessions still draining under their listener's
+/// `drain_timeout_seconds`, and those whose deadline elapsed on this pass,
+/// each session counted once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DrainTally {
+    draining_tcp: usize,
+    draining_websocket: usize,
+    expired_tcp: usize,
+    expired_websocket: usize,
+    /// Time left until the last deadline of the sessions still draining.
+    longest_remaining: Duration,
+}
+
+impl DrainTally {
+    /// Count one session's answer. `Close` and `Busy` are not drains of
+    /// their own and leave the tally as it is.
+    fn record(&mut self, verdict: SoftStopDrain) {
+        let before = self.draining() + self.expired();
+        match verdict {
+            SoftStopDrain::Draining { kind, remaining } => {
+                match kind {
+                    DrainedSession::Tcp => self.draining_tcp += 1,
+                    DrainedSession::WebSocket => self.draining_websocket += 1,
+                }
+                self.longest_remaining = self.longest_remaining.max(remaining);
+            }
+            SoftStopDrain::Expired(DrainedSession::Tcp) => self.expired_tcp += 1,
+            SoftStopDrain::Expired(DrainedSession::WebSocket) => self.expired_websocket += 1,
+            SoftStopDrain::Close | SoftStopDrain::Busy => {}
+        }
+        // POST: a drain answer counts exactly one session, any other none.
+        debug_assert_eq!(
+            self.draining() + self.expired(),
+            before
+                + usize::from(matches!(
+                    verdict,
+                    SoftStopDrain::Draining { .. } | SoftStopDrain::Expired(_)
+                )),
+            "a drain answer counts one session, any other answer none"
+        );
+    }
+
+    fn draining(&self) -> usize {
+        self.draining_tcp + self.draining_websocket
+    }
+
+    fn expired(&self) -> usize {
+        self.expired_tcp + self.expired_websocket
+    }
+}
+
 pub struct ListenSession {
     pub protocol: Protocol,
 }
@@ -7027,6 +7169,216 @@ mod closing_sessions_tests {
         );
         assert!(!server.sessions.borrow().slab.contains(token.0));
         assert!(server.closing_sessions.is_empty());
+    }
+}
+/// A soft stop keeps a TCP session or a WebSocket pipe forwarding until its
+/// listener's `drain_timeout_seconds` has elapsed from the `SoftStop`, then
+/// closes it; without a drain it closes it on the first pass, as before
+/// (sozu-proxy/sozu#1982).
+#[cfg(test)]
+mod soft_stop_drain_tests {
+    use std::cell::Cell;
+
+    use sozu_command::proto::command::filtered_metrics;
+
+    use super::*;
+
+    /// A session that answers a soft stop as a TCP session or a WebSocket pipe
+    /// does (`SoftStopDrain::for_pipe`), and whose `close` is recorded.
+    struct PipeSession {
+        frontend: Token,
+        kind: DrainedSession,
+        drain_timeout: Option<Duration>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    impl ProxySession for PipeSession {
+        fn protocol(&self) -> Protocol {
+            match self.kind {
+                DrainedSession::Tcp => Protocol::TCP,
+                DrainedSession::WebSocket => Protocol::HTTP,
+            }
+        }
+        fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+            false
+        }
+        fn shutting_down(&mut self) -> SessionIsToBeClosed {
+            true
+        }
+        fn soft_stop_drain(&mut self, soft_stop_at: Instant, now: Instant) -> SoftStopDrain {
+            SoftStopDrain::for_pipe(self.kind, self.drain_timeout, soft_stop_at, now)
+        }
+        fn targets(&self, _target: &SessionTarget) -> bool {
+            true
+        }
+        fn update_readiness(&mut self, _token: Token, _events: Ready) {}
+        fn close(&mut self) {
+            self.closed.set(true);
+        }
+        fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+            false
+        }
+        fn last_event(&self) -> Instant {
+            Instant::now()
+        }
+        fn print_session(&self) {}
+        fn frontend_token(&self) -> Token {
+            self.frontend
+        }
+    }
+
+    fn insert_pipe(
+        server: &Server,
+        kind: DrainedSession,
+        drain_timeout: Option<Duration>,
+    ) -> (Token, Rc<Cell<bool>>) {
+        let closed = Rc::new(Cell::new(false));
+        let mut sessions = server.sessions.borrow_mut();
+        let entry = sessions.slab.vacant_entry();
+        let token = Token(entry.key());
+        let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(PipeSession {
+            frontend: token,
+            kind,
+            drain_timeout,
+            closed: closed.clone(),
+        }));
+        entry.insert(session);
+        sessions.incr();
+        (token, closed)
+    }
+
+    /// A worker in its soft stop, the `SoftStop` received `ago` before now.
+    fn soft_stopped_server(ago: Duration) -> Server {
+        let mut server = super::listener_lifecycle_tests::bare_server();
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.last_sessions_len = server.sessions.borrow().slab.len();
+        server.soft_stop_at = Some(
+            Instant::now()
+                .checked_sub(ago)
+                .expect("the monotonic clock is past the test's offset"),
+        );
+        server
+    }
+
+    /// The value this test thread last set on a drain gauge. `METRICS` is a
+    /// `thread_local!` and libtest gives each test its own thread.
+    fn drain_gauge(name: &str) -> Option<usize> {
+        METRICS.with(|metrics| {
+            metrics
+                .borrow_mut()
+                .dump_local_proxy_metrics()
+                .get(name)
+                .and_then(|metric| match metric.inner {
+                    Some(filtered_metrics::Inner::Gauge(value)) => Some(value as usize),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Ten seconds into the soft stop: the TCP session with a 60 s drain is
+    /// kept, the WebSocket with a 5 s drain and the TCP session without one
+    /// are closed. Once 60 s have passed the last one is closed too, and the
+    /// worker finishes its soft stop.
+    ///
+    /// To SEE THIS RED: in `Server::shut_down_sessions`, ask
+    /// `ProxySession::shutting_down` again instead of
+    /// `ProxySession::soft_stop_drain`; the draining session is then closed on
+    /// the first pass.
+    #[test]
+    fn a_draining_pipe_is_kept_until_its_deadline_then_closed() {
+        let mut server = soft_stopped_server(Duration::from_secs(10));
+        let (tcp, tcp_closed) =
+            insert_pipe(&server, DrainedSession::Tcp, Some(Duration::from_secs(60)));
+        let (_ws, ws_closed) = insert_pipe(
+            &server,
+            DrainedSession::WebSocket,
+            Some(Duration::from_secs(5)),
+        );
+        let (_no_drain, no_drain_closed) = insert_pipe(&server, DrainedSession::Tcp, None);
+
+        assert!(
+            !server.shut_down_sessions(),
+            "a session still draining must hold the soft stop open"
+        );
+        assert!(
+            !tcp_closed.get(),
+            "the TCP session within its drain is kept"
+        );
+        assert!(server.sessions.borrow().slab.contains(tcp.0));
+        assert!(ws_closed.get(), "the WebSocket past its deadline is closed");
+        assert!(no_drain_closed.get(), "a session without a drain is closed");
+        assert!(server.drain_announced, "the start of the drain is logged");
+        assert_eq!(drain_gauge(names::server::DRAIN_TCP_SESSIONS), Some(1));
+        assert_eq!(
+            drain_gauge(names::server::DRAIN_WEBSOCKET_SESSIONS),
+            Some(0)
+        );
+
+        // The deadline passes.
+        server.soft_stop_at = Instant::now().checked_sub(Duration::from_secs(61));
+        assert!(
+            server.shut_down_sessions(),
+            "with its last session closed by the deadline the worker finishes"
+        );
+        assert!(tcp_closed.get(), "the deadline closes the draining session");
+        assert_eq!(drain_gauge(names::server::DRAIN_TCP_SESSIONS), Some(0));
+    }
+
+    /// Without `drain_timeout_seconds` a soft stop is what it always was:
+    /// every TCP and WebSocket session closes on the first pass.
+    #[test]
+    fn without_a_drain_every_pipe_closes_on_the_first_pass() {
+        let mut server = soft_stopped_server(Duration::ZERO);
+        let (_tcp, tcp_closed) = insert_pipe(&server, DrainedSession::Tcp, None);
+        let (_ws, ws_closed) = insert_pipe(&server, DrainedSession::WebSocket, None);
+
+        assert!(server.shut_down_sessions());
+        assert!(tcp_closed.get() && ws_closed.get());
+        assert!(
+            !server.drain_announced,
+            "nothing drained, nothing announced"
+        );
+        assert_eq!(drain_gauge(names::server::DRAIN_TCP_SESSIONS), Some(0));
+        assert_eq!(
+            drain_gauge(names::server::DRAIN_WEBSOCKET_SESSIONS),
+            Some(0)
+        );
+    }
+
+    /// A pass that runs before the `SoftStop` was recorded (as a test that
+    /// sets `shutting_down` alone does) starts the drain clock itself.
+    #[test]
+    fn the_first_pass_starts_the_drain_clock_when_none_was_recorded() {
+        let mut server = soft_stopped_server(Duration::ZERO);
+        server.soft_stop_at = None;
+        let (_tcp, tcp_closed) =
+            insert_pipe(&server, DrainedSession::Tcp, Some(Duration::from_secs(60)));
+
+        assert!(!server.shut_down_sessions());
+        assert!(!tcp_closed.get());
+        assert!(server.soft_stop_at.is_some());
+    }
+
+    /// `CloseSessions` keeps closing a TCP or WebSocket session at once: the
+    /// drain belongs to the soft stop only.
+    #[test]
+    fn close_sessions_does_not_wait_for_the_drain() {
+        let mut server = super::listener_lifecycle_tests::bare_server();
+        let (_tcp, tcp_closed) =
+            insert_pipe(&server, DrainedSession::Tcp, Some(Duration::from_secs(60)));
+        let closed = server.close_sessions(&SessionTarget {
+            cluster_id: "cluster_0".to_owned(),
+            backend_id: None,
+            address: None,
+        });
+        assert_eq!(
+            closed,
+            ClosedSessions {
+                closed: 1,
+                draining: 0
+            }
+        );
+        assert!(tcp_closed.get());
     }
 }
 /// A session whose `ready` pass yielded at its iteration budget is resumed

@@ -433,6 +433,28 @@ pub trait ProxySession {
     /// if the session handles HTTP requests, it will not close until the response
     /// is completely sent back to the client
     fn shutting_down(&mut self) -> SessionIsToBeClosed;
+    /// Answer one pass of a soft stop's drain (`Server::shut_down_sessions`,
+    /// `lib/src/server.rs`), `soft_stop_at` being the instant the worker
+    /// received its `SoftStop` and `now` the instant of this pass.
+    ///
+    /// The default is [`Self::shutting_down`]'s answer: close now, or keep the
+    /// session while it finishes its in-flight HTTP work under its own bound.
+    /// A TCP session, and an HTTP or HTTPS session upgraded to a WebSocket
+    /// pipe, instead keep forwarding until their listener's
+    /// `drain_timeout_seconds` has elapsed from `soft_stop_at`
+    /// ([`SoftStopDrain::for_pipe`]); a listener that leaves it unset or `0`
+    /// closes them on the first pass, as `shutting_down` does.
+    ///
+    /// Only a soft stop asks this. A `CloseSessions` request
+    /// (`Server::close_sessions`) still asks `shutting_down`, so it closes a
+    /// TCP or WebSocket session at once whatever the listener's drain.
+    fn soft_stop_drain(&mut self, _soft_stop_at: Instant, _now: Instant) -> SoftStopDrain {
+        if self.shutting_down() {
+            SoftStopDrain::Close
+        } else {
+            SoftStopDrain::Busy
+        }
+    }
     /// Best-effort identifier of the cluster currently routed to by this
     /// session. Returns `None` for `ListenSession` (no per-session
     /// cluster), and for client sessions before routing has resolved.
@@ -483,6 +505,108 @@ pub trait ProxySession {
     fn targets(&self, _target: &SessionTarget) -> bool {
         false
     }
+}
+
+/// The kind of session a soft stop drains under `drain_timeout_seconds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainedSession {
+    /// A session of a TCP listener, whatever its state.
+    Tcp,
+    /// An HTTP or HTTPS session upgraded to a WebSocket pipe (`ws://` or
+    /// `wss://`).
+    WebSocket,
+}
+
+/// A session's answer to one pass of a soft stop's drain, see
+/// [`ProxySession::soft_stop_drain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftStopDrain {
+    /// Close the session now: it has nothing left to drain.
+    Close,
+    /// Keep the session: it finishes its in-flight HTTP work, bounded by its
+    /// own rules (the response of an HTTP/1.x request, the streams of an
+    /// HTTP/2 connection under `h2_graceful_shutdown_deadline_seconds`).
+    Busy,
+    /// Keep the session: a TCP session or a WebSocket pipe still within its
+    /// listener's `drain_timeout_seconds`. `remaining` is the time left until
+    /// its deadline.
+    Draining {
+        kind: DrainedSession,
+        remaining: Duration,
+    },
+    /// Close the session now: its drain deadline elapsed while both peers
+    /// still kept it open.
+    Expired(DrainedSession),
+}
+
+impl SoftStopDrain {
+    /// The answer of a TCP session or a WebSocket pipe whose listener drains
+    /// for `drain_timeout` (`None` when `drain_timeout_seconds` is unset or
+    /// `0`): [`Self::Close`] without a drain, [`Self::Draining`] until
+    /// `soft_stop_at + drain_timeout`, [`Self::Expired`] from that deadline on.
+    ///
+    /// The deadline counts from the soft stop, not from this session's first
+    /// pass, so a session that upgraded to WebSocket during the drain gets
+    /// no more time than one that was already a pipe.
+    pub fn for_pipe(
+        kind: DrainedSession,
+        drain_timeout: Option<Duration>,
+        soft_stop_at: Instant,
+        now: Instant,
+    ) -> Self {
+        // PRE: a listener getter maps `0` to `None`, so a drain is never empty.
+        debug_assert!(
+            drain_timeout.is_none_or(|timeout| !timeout.is_zero()),
+            "a zero drain_timeout_seconds must reach the session as no drain"
+        );
+        let Some(timeout) = drain_timeout else {
+            return SoftStopDrain::Close;
+        };
+        let verdict = match soft_stop_at.checked_add(timeout) {
+            Some(deadline) if now >= deadline => SoftStopDrain::Expired(kind),
+            Some(deadline) => SoftStopDrain::Draining {
+                kind,
+                remaining: deadline - now,
+            },
+            // An `Instant` `u32::MAX` seconds ahead overflows on no supported
+            // platform; should one, the session drains as if unbounded.
+            None => SoftStopDrain::Draining {
+                kind,
+                remaining: timeout,
+            },
+        };
+        // POST: a pipe with a drain never answers `Close` or `Busy`, and one
+        // still draining has time left, at most its whole budget.
+        debug_assert!(
+            matches!(
+                verdict,
+                SoftStopDrain::Draining { .. } | SoftStopDrain::Expired(_)
+            ),
+            "a pipe with a drain timeout either drains or expires"
+        );
+        debug_assert!(
+            match verdict {
+                SoftStopDrain::Draining { remaining, .. } =>
+                    !remaining.is_zero() && remaining <= timeout,
+                _ => true,
+            },
+            "a draining pipe has time left, within its drain timeout"
+        );
+        verdict
+    }
+
+    /// Whether the session is to be closed on this pass.
+    pub fn closes(&self) -> bool {
+        matches!(self, SoftStopDrain::Close | SoftStopDrain::Expired(_))
+    }
+}
+
+/// `drain_timeout_seconds` as listeners read it: `None` when unset or `0`,
+/// which keeps the historical close on the first pass of a soft stop.
+pub fn drain_timeout_from_seconds(seconds: Option<u32>) -> Option<Duration> {
+    seconds
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| Duration::from_secs(u64::from(seconds)))
 }
 
 /// The backend connections a `CloseSessions` request selects: those to
@@ -1449,6 +1573,96 @@ impl Readiness {
         );
         #[cfg(debug_assertions)]
         self.check_invariants();
+    }
+}
+
+#[cfg(test)]
+mod soft_stop_drain_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{DrainedSession, SoftStopDrain, drain_timeout_from_seconds};
+
+    /// `0` and an unset key both mean "no drain": the historical close on the
+    /// first pass of a soft stop.
+    #[test]
+    fn a_zero_or_unset_drain_timeout_is_no_drain() {
+        assert_eq!(drain_timeout_from_seconds(None), None);
+        assert_eq!(drain_timeout_from_seconds(Some(0)), None);
+        assert_eq!(
+            drain_timeout_from_seconds(Some(30)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    /// Without a drain, a pipe closes on the first pass, however early.
+    #[test]
+    fn a_pipe_without_a_drain_closes_at_once() {
+        let soft_stop_at = Instant::now();
+        for kind in [DrainedSession::Tcp, DrainedSession::WebSocket] {
+            let verdict = SoftStopDrain::for_pipe(kind, None, soft_stop_at, soft_stop_at);
+            assert_eq!(verdict, SoftStopDrain::Close);
+            assert!(verdict.closes());
+        }
+    }
+
+    /// With a drain, a pipe is kept until `soft_stop_at + drain_timeout`,
+    /// then closed: the deadline counts from the soft stop, not from the
+    /// pass that first asks, so a late first pass gets only the time left.
+    #[test]
+    fn a_pipe_drains_until_its_deadline_counted_from_the_soft_stop() {
+        let soft_stop_at = Instant::now();
+        let timeout = Some(Duration::from_secs(30));
+        let kind = DrainedSession::WebSocket;
+
+        let early = SoftStopDrain::for_pipe(kind, timeout, soft_stop_at, soft_stop_at);
+        assert_eq!(
+            early,
+            SoftStopDrain::Draining {
+                kind,
+                remaining: Duration::from_secs(30)
+            }
+        );
+        assert!(!early.closes());
+
+        let late = SoftStopDrain::for_pipe(
+            kind,
+            timeout,
+            soft_stop_at,
+            soft_stop_at + Duration::from_secs(10),
+        );
+        assert_eq!(
+            late,
+            SoftStopDrain::Draining {
+                kind,
+                remaining: Duration::from_secs(20)
+            }
+        );
+
+        for elapsed in [30, 31, 3600] {
+            let verdict = SoftStopDrain::for_pipe(
+                kind,
+                timeout,
+                soft_stop_at,
+                soft_stop_at + Duration::from_secs(elapsed),
+            );
+            assert_eq!(verdict, SoftStopDrain::Expired(kind), "{elapsed}s after");
+            assert!(verdict.closes());
+        }
+    }
+
+    /// `Busy` keeps the session without counting it as a drain of its own.
+    #[test]
+    fn busy_and_draining_keep_the_session_close_and_expired_do_not() {
+        assert!(!SoftStopDrain::Busy.closes());
+        assert!(SoftStopDrain::Close.closes());
+        assert!(SoftStopDrain::Expired(DrainedSession::Tcp).closes());
+        assert!(
+            !SoftStopDrain::Draining {
+                kind: DrainedSession::Tcp,
+                remaining: Duration::from_secs(1),
+            }
+            .closes()
+        );
     }
 }
 

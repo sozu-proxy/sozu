@@ -949,6 +949,29 @@ impl ProxySession for HttpSession {
         self.state.shutting_down()
     }
 
+    /// A WebSocket pipe drains like a TCP session: it keeps forwarding until
+    /// either peer closes it or the listener's `drain_timeout_seconds` has
+    /// elapsed from the soft stop (`SoftStopDrain::for_pipe`,
+    /// `lib/src/lib.rs`). Every other state answers as
+    /// [`Self::shutting_down`] does: an HTTP/1.x response in flight and the
+    /// streams of an HTTP/2 connection drain under their own rules.
+    fn soft_stop_drain(&mut self, soft_stop_at: Instant, now: Instant) -> crate::SoftStopDrain {
+        if matches!(self.state, HttpStateMachine::WebSocket(_)) {
+            let drain_timeout = self.listener.borrow().drain_timeout();
+            return crate::SoftStopDrain::for_pipe(
+                crate::DrainedSession::WebSocket,
+                drain_timeout,
+                soft_stop_at,
+                now,
+            );
+        }
+        if self.shutting_down() {
+            crate::SoftStopDrain::Close
+        } else {
+            crate::SoftStopDrain::Busy
+        }
+    }
+
     fn targets(&self, target: &crate::SessionTarget) -> bool {
         self.state.targets(target)
     }
@@ -1679,6 +1702,15 @@ impl HttpProxy {
 }
 
 impl HttpListener {
+    /// How long a soft stop lets the WebSocket sessions of this listener keep forwarding,
+    /// from its `drain_timeout_seconds`: `None` when unset or `0`, the
+    /// historical close on the first pass of the soft stop. Read on every
+    /// pass of the drain (`HttpSession::soft_stop_drain`), so it is the value the listener holds
+    /// when the worker soft-stops that counts.
+    pub fn drain_timeout(&self) -> Option<std::time::Duration> {
+        crate::drain_timeout_from_seconds(self.config.drain_timeout_seconds)
+    }
+
     /// This listener's identity: its address, plus the network interface its
     /// socket is bound to when it has one.
     pub fn key(&self) -> ListenerKey {
@@ -1980,6 +2012,9 @@ impl HttpListener {
         }
         if let Some(v) = patch.h2_graceful_shutdown_deadline_seconds {
             config.h2_graceful_shutdown_deadline_seconds = Some(v);
+        }
+        if let Some(v) = patch.drain_timeout_seconds {
+            config.drain_timeout_seconds = Some(v);
         }
         if let Some(v) = patch.h2_max_window_update_stream0_per_window {
             config.h2_max_window_update_stream0_per_window = Some(v);
