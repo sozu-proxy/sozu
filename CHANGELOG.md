@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:passive-detection -->
+
+### Added
+
+- Configurable passive backend failure detection ([#1985](https://github.com/sozu-proxy/sozu/issues/1985)). Three cluster keys, in the configuration file, on `sozu cluster add` (`--error-limit`, `--on-error`, `--observe`) and as `Cluster` fields 26-28: `error_limit` (`1`-`1000`, default `6`) is the number of consecutive counted failures that takes a backend down, replacing the hard-coded six; `on_error = "backoff"` (default) keeps today's behaviour, trial traffic at the end of each back-off window, while `"mark_down"` keeps the backend out of selection until the cluster's active health check has passed `healthy_threshold` times in a row since the mark, and requires a `health_check`; `observe = "connect"` (default) counts failed connections only, `"layer4"` also counts resets, socket errors and backend connections that die owing a response, on the HTTP mux and the TCP proxy, and `"layer7"` also counts every 5xx an HTTP/1.1 or HTTP/2 backend sends, never one Sōzu answers itself. Under `layer4` and `layer7` the count resets on a success at that level (a complete response, a response below 500), not on a mere connection, and an observed failure opens no back-off window until the count reaches the limit. A marked backend stays a fail-open candidate, unless the cluster sets `fail_open = false`. Refused: an `error_limit` out of range and `mark_down` without a health check, at load, by the CLI, the main process and every worker; `observe = "layer7"` on a `protocol = "tcp"` cluster at load; `RemoveHealthCheck` on a `mark_down` cluster; `sozu cluster add --on-error mark_down`, since that command sends no health check. An update of a cluster applies to its existing backends. New counters `backend.passive.errors.connect`, `backend.passive.errors.layer4`, `backend.passive.errors.layer7` and `backend.passive.marked_down`; `sozu cluster list` shows a `passive_detection` column. See "Passive failure detection" in `doc/health_checks.md` and `doc/configure.md`. Covered by `passive_detection_is_validated_at_load`, `add_cluster_with_invalid_passive_detection_rejected`, `passive_detection_round_trips_through_saved_state_and_diff`, `mark_down_holds_a_backend_until_its_health_check_passes`, `layer7_counts_consecutive_5xx_and_a_good_response_restarts_the_count`, `observed_responses_drive_passive_detection_through_the_drain`, `an_add_cluster_applies_or_refuses_its_passive_detection`, `test_passive_layer7_mark_down_excludes_then_health_check_reinstates`, `test_passive_layer4_resets_take_a_tcp_backend_out` and `test_passive_default_detection_keeps_a_5xx_backend_in_rotation`.
+
+### Changed
+
+- A backend's back-off window is drawn with its exponent capped at 6, so it never passes 63 s whatever the cluster's `error_limit`; with the default limit of six, the windows are drawn exactly as before.
+- The `BackendDown` and `BackendUp` events the TCP proxy emits now carry the `cluster_id`, as the HTTP mux's always did. A backend taken down by a `connect(2)` that fails at once (before `EINPROGRESS`) now publishes `backend.down`, `backend.available = 0` and `BackendDown` like an asynchronous failure; it was counted against the backend silently before.
+
+### Upgrade notes
+
+- `error_limit`, `on_error` and `observe` are additive `Cluster` fields, **not** fail-closed: a worker older than this release ignores them and keeps the defaults, and an older `sozu` CLI that patches a cluster by read-modify-write (`sozu cluster h2 enable|disable`) re-sends the cluster without them, resetting them on every worker. Upgrade the main process, every worker and the CLI before setting them.
+
 <!-- changelog-slot:header-routing -->
 
 <!-- changelog-slot:unix-backends -->

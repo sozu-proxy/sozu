@@ -1815,6 +1815,58 @@ A per-cluster `health_check` remains the way to take a dead backend out of
 rotation before any request pays a connect timeout on it; see
 [health_checks.md](./health_checks.md).
 
+#### Passive failure detection
+
+Every cluster watches its backends through the traffic it sends them, health
+check or not. Three cluster keys tune that passive detection
+([#1985](https://github.com/sozu-proxy/sozu/issues/1985)); a cluster without
+them behaves exactly as before they existed — six failed connections take a
+backend down, it gets trial traffic each time its back-off window ends, and
+one successful connection brings it back:
+
+| Key           | Values                              | Default     | Meaning |
+| ------------- | ----------------------------------- | ----------- | ------- |
+| `error_limit` | `1`-`1000`                          | `6`         | Consecutive counted failures that take a backend down. Outside the range is refused at load, by the CLI, by the main process and by every worker. |
+| `on_error`    | `"backoff"`, `"mark_down"`          | `"backoff"` | At the limit: `backoff` reports the backend down and gives it trial traffic when each back-off window ends; `mark_down` takes it out of selection until its active health check passes `healthy_threshold` times in a row. `mark_down` requires a `health_check`. |
+| `observe`     | `"connect"`, `"layer4"`, `"layer7"` | `"connect"` | Which failures count: failed connections only; also resets, socket errors and backend connections that die owing a response; also every 5xx the backend sends (never one Sōzu answers itself). Under `layer4` and `layer7` only a success at that level — a complete response, a response below 500 — resets the count, not a mere connection. `layer7` is refused on a `protocol = "tcp"` cluster. |
+
+```toml
+[clusters.NameOfYourCluster]
+protocol = "http"
+error_limit = 3          # 1-1000, default 6
+on_error = "mark_down"   # or "backoff" (default); mark_down requires health_check
+observe = "layer7"       # or "connect" (default) or "layer4"
+
+[clusters.NameOfYourCluster.health_check]
+uri = "/health"
+healthy_threshold = 2    # passes needed after the mark to put the backend back
+```
+
+A failure observed on an established connection opens no back-off window of
+its own: only the one that reaches `error_limit` does, so one bad response
+never takes a backend out of rotation and a run of them does. A failed
+connection still opens a window each time. The window is drawn as described in
+"Backend connection failover", its exponent capped at 6 whatever the limit, so
+it never passes 63 s. A backend marked down by `mark_down` is still a fail-open
+candidate when no backend of its cluster can take a request (see
+[health_checks.md](./health_checks.md)). An update of the cluster applies to
+the backends it already has, keeping the failures they counted.
+
+The CLI takes `sozu cluster add --error-limit <n> --on-error backoff
+--observe connect|layer4|layer7`; it refuses `--on-error mark_down`, because
+`sozu cluster add` sends no health check and an `AddCluster` without one
+removes the cluster's. Set `mark_down` in the configuration file, beside the
+`health_check`. `sozu cluster health-check remove` is refused on a
+`mark_down` cluster: switch it back to `backoff` first.
+
+**Before setting them.** The three keys are `Cluster` fields 26-28, additive
+on the existing `AddCluster` message, so they are **not** fail-closed: an
+older worker ignores them and keeps the defaults, and an older `sozu` CLI that
+patches a cluster by read-modify-write (`sozu cluster h2 enable|disable`)
+re-sends it without them, resetting them on every worker. Upgrade the main
+process, every worker and the CLI first. Full semantics, what is and is not
+counted, and the metrics: [health_checks.md](./health_checks.md#passive-failure-detection).
+
 #### Client affinity
 
 `HRW` and `MAGLEV` pin each client to one backend: whenever Sōzu dials a new
@@ -5807,8 +5859,12 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | ----------------------------------- | ------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backend.connections`               | gauge   | proxy            | Active backend connections                                                                                                                                                                                                                                                                                                             |
 | `connections_per_backend`           | gauge   | cluster, backend | Per-backend connection count                                                                                                                                                                                                                                                                                                           |
-| `backend.up`                        | counter | proxy            | Backend marked as healthy (after successful connection)                                                                                                                                                                                                                                                                                |
-| `backend.down`                      | counter | proxy            | Backend marked as unhealthy (retry policy triggered)                                                                                                                                                                                                                                                                                   |
+| `backend.up`                        | counter | proxy            | Backend marked as healthy (after successful connection, a success at its cluster's `observe` level, or the health check lifting a passive mark)                                                                                                                                                                                        |
+| `backend.down`                      | counter | proxy            | Backend marked as unhealthy (retry policy triggered: its cluster's `error_limit` reached)                                                                                                                                                                                                                                              |
+| `backend.passive.errors.connect`    | counter | cluster, backend | Failed backend connections counted toward the cluster's `error_limit`. A failed connection inside an open back-off window is not counted. See "Passive failure detection". |
+| `backend.passive.errors.layer4`     | counter | cluster, backend | `observe = layer4` or `layer7`: established backend connections that were reset, reported a socket error, or died while a request on them still waited for its response. |
+| `backend.passive.errors.layer7`     | counter | cluster, backend | `observe = layer7`: 5xx responses a backend sent. A 5xx Sōzu answers itself (502, 503, 504) is never counted. |
+| `backend.passive.marked_down`       | counter | cluster, backend | `on_error = mark_down`: backends taken out of selection until their health check passes. Each one is also a `backend.down`, unless the backend was down already when its cluster switched to `mark_down`. |
 | `backend.connections.error`         | counter | proxy            | Backend connections that failed to establish: refused, timed out on `connect_timeout`, or reporting a socket error once dialled. Each one feeds the backend's retry policy. See "Backend connection failover".                                                                                                                         |
 | `backend.connect.retries_exhausted` | counter | cluster, backend | Per-request backend connection attempt budget (`max_connection_attempts`, 5 by default, overridable per cluster) was exhausted. Emitted once per event at the TCP, HTTP/1, and HTTP/2-mux gates. Alert on this counter's rate instead of grepping `WARN` / `ERROR` logs — the underlying log line is `warn!` since the condition is peer-driven backpressure, not a Sōzu invariant break. |
 | `backends.fail_open`                | counter | proxy            | A selection found no backend able to take a connection (every backend marked down by its health check) and routed to a `Normal` backend whose retry policy allows a try anyway. The `warn!` fires once per episode; this counter is the per-request signal. See "Fail-open and fail-closed". |
