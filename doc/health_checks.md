@@ -135,6 +135,137 @@ Unhealthy backends are skipped during backend selection. They remain registered
 in the cluster — Sōzu continues to health-check them, and they are automatically
 reintroduced into the pool once they recover.
 
+## Passive failure detection
+
+Active probes ask a backend whether it is up; passive detection reads the
+traffic Sōzu sends it. Every HTTP, HTTPS and TCP cluster has it, health check
+or not, and three cluster keys tune it
+([#1985](https://github.com/sozu-proxy/sozu/issues/1985)):
+
+| Key           | Values                              | Default     |
+| ------------- | ----------------------------------- | ----------- |
+| `error_limit` | `1`-`1000`                          | `6`         |
+| `on_error`    | `"backoff"`, `"mark_down"`          | `"backoff"` |
+| `observe`     | `"connect"`, `"layer4"`, `"layer7"` | `"connect"` |
+
+Without them a cluster behaves exactly as every release before them: six
+failed connections take a backend down, it gets trial traffic each time its
+back-off window ends, and one successful connection brings it back. UDP flows
+feed none of this.
+
+### What counts: `observe`
+
+- **`connect`**: failed connections only — refused, timed out on
+  `connect_timeout`, or reporting a socket error. An established connection
+  resets the count.
+- **`layer4`**: failed connections, plus failures of an established backend
+  connection: a reset or socket error, and on an HTTP cluster a backend
+  connection that dies while a request on it still waits for its response,
+  or the rest of it. On an HTTP cluster a response read to its last byte
+  resets the count; on a TCP cluster a connection that delivered data and
+  closed without error does.
+- **`layer7`**: everything `layer4` counts, plus every 5xx response the backend
+  sends, from an HTTP/1.1 or an HTTP/2 backend. Any final response below 500,
+  4xx included, resets the count: the backend answered. A 5xx Sōzu answers
+  itself — a 502 for a backend it could not reach or could not parse, a 503,
+  a 504 on `back_timeout` — is never counted as one, and an interim 1xx is
+  skipped.
+
+The count is of **consecutive** failures: a success at the observed level
+starts it again, and under `layer4` and `layer7` a connection that merely
+opened is not such a success. A failure observed on an established connection
+opens no back-off window of its own — only the one that reaches `error_limit`
+does — so a single bad response never takes a backend out of rotation and a
+run of them does. A failed connection opens a window each time, as before.
+
+Not counted today: a backend that times out (`back_timeout`, answered 504), a
+backend response Sōzu cannot parse (502), and an HTTP/2 backend resetting one
+stream with `RST_STREAM`. A request replayed after a pooled keep-alive
+connection turned out stale (see "Stale-upstream retry" in
+[configure.md](./configure.md)) may count one `layer4` failure against the
+stale backend.
+
+`layer7` is refused on a `protocol = "tcp"` cluster in the configuration file,
+since the TCP proxy reads no HTTP response. A cluster sent over the command
+socket carries no protocol, so nothing refuses it there: its TCP connections
+are then observed as under `layer4`.
+
+### What happens at the limit: `on_error`
+
+- **`backoff`**: the backend is reported down (`backend.down`, a `BackendDown`
+  event, `backend.available = 0`) and leaves selection for a back-off window
+  drawn at random from `1` to `2^n - 1` seconds, `n` counting the failures
+  before the last, capped at 6 so that no window passes 63 s whatever the
+  limit. When it ends, the backend gets trial traffic: a success at the
+  observed level brings it back (`backend.up`, a `BackendUp` event), another
+  failure opens the next window.
+- **`mark_down`**: the backend is reported down and **marked**: it leaves
+  selection with no trial traffic, and no success on the data path lifts the
+  mark. Only the cluster's active health check does, once it has passed
+  `healthy_threshold` times in a row **after** the mark — probes that passed
+  while the backend was failing requests prove nothing, so the mark restarts
+  the streak, as HAProxy's `on-error mark-down` does. Lifting the mark restarts
+  the failure count and publishes `backend.up` and a `BackendUp` event. A
+  failing probe restarts the streak; a marked backend the probes have also
+  marked DOWN comes back with the streak that marks it UP.
+
+  `mark_down` therefore requires a `health_check` on the cluster: the
+  configuration loader, the main process and every worker refuse it without
+  one, and `sozu cluster health-check remove` is refused on a `mark_down`
+  cluster — switch `on_error` back to `backoff` first. The CLI refuses
+  `sozu cluster add --on-error mark_down`, because that command sends no
+  health check and an `AddCluster` without one removes the cluster's: set
+  `mark_down` in the configuration file, beside the `health_check`. Should a
+  health check go away anyway, its backends' marks are released with it.
+
+**Fail-open.** A marked backend is still a fail-open candidate: when no
+backend of the cluster can take a request, the fail-open regime (see
+[Design considerations](#design-considerations)) routes to the `Normal`
+backends whose retry policy allows a try, marked ones included, rather than
+answer 503. A cluster with `fail_open = false`
+([#1986](https://github.com/sozu-proxy/sozu/issues/1986)) refuses in that
+regime instead, marked backends with the rest.
+
+**Changing the settings.** An `AddCluster` — a configuration reload or a
+command — applies to the backends the cluster already has, keeping the
+failures they counted: a lowered `error_limit` can take a backend down at
+once, a raised one bring it back, a switch to `mark_down` marks a backend
+already down, and a switch to `backoff` releases a mark, the backend staying
+down under trial traffic. A new `observe` reaches the HTTP backend connections
+opened after it; one already open keeps the mode it was opened under.
+
+```toml
+[clusters.my-cluster]
+protocol = "http"
+error_limit = 3
+on_error = "mark_down"
+observe = "layer7"
+frontends = [
+    { address = "0.0.0.0:8080", hostname = "example.com" }
+]
+backends = [
+    { address = "127.0.0.1:3000" },
+    { address = "127.0.0.1:3001" },
+]
+
+[clusters.my-cluster.health_check]
+uri = "/health"
+healthy_threshold = 2
+```
+
+| Metric                           | Type    | Description |
+| -------------------------------- | ------- | ----------- |
+| `backend.passive.errors.connect` | counter | Failed connections counted toward `error_limit` (one inside an open window is not). |
+| `backend.passive.errors.layer4`  | counter | Layer-4 failures counted (`observe = layer4` or `layer7`). |
+| `backend.passive.errors.layer7`  | counter | Backend 5xx responses counted (`observe = layer7`). |
+| `backend.passive.marked_down`    | counter | Backends `mark_down` took out of selection. |
+
+All four carry the cluster and backend labels, beside the `backend.down`,
+`backend.up` and `backend.available` signals the transitions publish; see
+[configure.md](./configure.md). The three keys are `Cluster` fields 26-28,
+which an older worker ignores: upgrade the main process, every worker and the
+`sozu` CLI before setting them.
+
 ## Configuration
 
 ### Configuration file (TOML)
@@ -370,7 +501,10 @@ backend DOWN after the reset. The `backend.available` gauge of such a backend
 returns to `1` with it, unless its retry policy still holds it down. Adding the
 cluster again without a health check
 (`sozu cluster add` on the existing id) has the same effect. The protected
-header values held for the cluster are dropped with the health check.
+header values held for the cluster are dropped with the health check. The
+removal is refused on a cluster whose passive detection is
+`on_error = mark_down`, which only a passing health check undoes (see
+[Passive failure detection](#passive-failure-detection)).
 
 A UDP cluster with an active `[clusters.<id>.udp.health]` block keeps the same
 backend health state when its HTTP/TCP health check is removed. The

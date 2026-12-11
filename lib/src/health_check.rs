@@ -31,7 +31,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    backends::{Backend, BackendMap},
+    backends::{Backend, BackendMap, PassiveTransition, publish_passive_outcome},
     protocol::mux::{
         hpack::Representation,
         parser::{
@@ -773,6 +773,38 @@ impl HealthChecker {
                     metric_detail: None,
                 });
             }
+            // Passive detection `on_error = mark_down` (sozu-proxy/sozu#1985):
+            // a backend it took out of selection comes back only here, once
+            // the check has passed `healthy_threshold` times in a row since the
+            // mark. The un-mark also restarts its retry policy.
+            let was_marked = backend.is_marked_down();
+            if backend.clear_mark_on_health_check(config.healthy_threshold, Instant::now()) {
+                debug_assert!(
+                    was_marked && !backend.is_marked_down(),
+                    "only a marked backend is reinstated, and it leaves the mark behind"
+                );
+                info!(
+                    "{} backend {} at {} reinstated after a passive mark down (health check passed {} consecutive times) for cluster {}",
+                    log_context!(),
+                    backend_id,
+                    address,
+                    config.healthy_threshold,
+                    cluster_id
+                );
+                publish_passive_outcome(
+                    PassiveTransition::Up.into(),
+                    Some(cluster_id),
+                    backend_id,
+                    address,
+                    None,
+                );
+            }
+            debug_assert!(
+                !backend.is_marked_down()
+                    || backend.health.consecutive_successes < config.healthy_threshold
+                    || !backend.health.is_healthy(),
+                "a marked backend whose check passed the healthy threshold is reinstated"
+            );
             count!(names::health_check::SUCCESS, 1);
         } else {
             let was_healthy = backend.health.is_healthy();

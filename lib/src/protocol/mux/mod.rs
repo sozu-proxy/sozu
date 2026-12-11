@@ -30,9 +30,7 @@ use mio::{Interest, Token, net::TcpStream};
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
 use sozu_command::{
-    logging::ansi_palette,
-    proto::command::{Event, EventKind},
-    ready::Ready,
+    logging::ansi_palette, proto::command::ObserveMode, ready::Ready, state::ClusterId,
 };
 
 /// Protocol label + session descriptor used as a prefix on every [`Mux`] log
@@ -168,13 +166,15 @@ use crate::{
     BackendConnectionError, FrontendFromRequestError, L7ListenerHandler, L7Proxy, ListenerHandler,
     Protocol, ProxySession, Readiness, RetrieveClusterError, SessionIsToBeClosed, SessionMetrics,
     SessionResult, StateResult,
-    backends::{Backend, BackendError, BackendMap},
+    backends::{
+        Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
+        publish_passive_outcome,
+    },
     http::HttpListener,
     https::HttpsListener,
     pool::{Checkout, Pool},
     protocol::{SessionState, http::editor::HttpContext},
     retry::RetryPolicy,
-    server::push_event,
     socket::{FrontRustls, SessionTcpStream, SocketHandler, SocketResult, stats::socket_rtt},
     timer::TimeoutContainer,
 };
@@ -381,6 +381,12 @@ pub struct BackendId {
     /// It stays with the connection through draining so its close cannot
     /// mutate a replacement cluster with the same labels.
     metric_incarnation: crate::metrics::ClusterMetricsCapture,
+    /// The cluster's `observe` when this connection was dialled, read from
+    /// the backend by the selection: which [`Observation`]s the core records
+    /// for it. `Connect`, the default, records none, so a cluster without
+    /// passive layer-4/7 detection pays nothing per response. A change of
+    /// `observe` reaches the connections dialled after it.
+    observe: ObserveMode,
 }
 
 impl BackendId {
@@ -399,11 +405,41 @@ impl BackendId {
             backend_id,
             address,
             metric_incarnation: Default::default(),
+            observe: ObserveMode::Connect,
         }
     }
 
     pub(crate) fn metric_incarnation(&self) -> crate::metrics::ClusterMetricsCapture {
         self.metric_incarnation
+    }
+
+    /// Queue `observation`, seen at `now`, onto `deltas` (the session's
+    /// [`Context::backend_deltas`]) when this connection records it. Takes the
+    /// ledger rather than the context so a caller holding a stream of the
+    /// same context borrowed can still record.
+    pub(super) fn observe_into(
+        &self,
+        deltas: &mut Vec<BackendDelta>,
+        observation: Observation,
+        now: Instant,
+    ) {
+        if self.observes(observation) {
+            deltas.push(BackendDelta {
+                slot: self.slot,
+                change: BackendChange::Observed(observation, now),
+            });
+        }
+    }
+
+    /// Whether the core records `observation` for this connection: a status
+    /// under `observe = layer7`, a complete response under `layer4`, a broken
+    /// exchange under either.
+    pub(crate) fn observes(&self, observation: Observation) -> bool {
+        match observation {
+            Observation::ResponseStatus(_) => self.observe == ObserveMode::Layer7,
+            Observation::ResponseComplete => self.observe == ObserveMode::Layer4,
+            Observation::ExchangeBroken => self.observe != ObserveMode::Connect,
+        }
     }
 
     fn set_metric_incarnation(&mut self, incarnation: crate::metrics::ClusterMetricsCapture) {
@@ -437,10 +473,12 @@ pub struct BackendDelta {
 /// The accounting operations [`BackendDelta`] can carry.
 ///
 /// The two counters invariant 14 is about, plus the release of a
-/// reservation whose dial never started. The other health and latency writes
-/// the mux makes (`failures` and `retry_policy` on an asynchronous connect
-/// failure, `connection_time`) are NOT here: they stay immediate at their
-/// existing embedder-side call sites rather than being deferred to a drain.
+/// reservation whose dial never started, plus what passive failure detection
+/// observed on an established connection ([`BackendChange::Observed`]). The
+/// other health and latency writes the mux makes (`failures` and
+/// `retry_policy` on an asynchronous connect failure or success,
+/// `connection_time`) are NOT here: they stay immediate at their existing
+/// embedder-side call sites rather than being deferred to a drain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendChange {
     /// `Backend::active_requests += n` — `n` streams started on this backend.
@@ -459,6 +497,29 @@ pub enum BackendChange {
     /// selection applies it, so that selection sees the backend exactly as a
     /// failed `Backend::try_connect` left it.
     DialFailed(Instant),
+    /// Passive failure detection (sozu-proxy/sozu#1985): what the core saw at
+    /// this instant on an established connection to this backend, for
+    /// `Backend::record_observed_error` / `Backend::record_observed_success`
+    /// (`lib/src/backends.rs`). Deferred like the other changes so the
+    /// observations of one pass reach the backend in the order they
+    /// happened, before the next selection reads its retry policy.
+    Observed(Observation, Instant),
+}
+
+/// What the mux observed on an established backend connection, for the
+/// backend's passive failure detection. The core records one only when the
+/// connection's `BackendId::observes` accepts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+    /// The backend's final response headers parsed with this status (never
+    /// a 1xx): a 5xx is a layer-7 failure, anything else a layer-7 success.
+    /// A response Sōzu answers itself is never observed.
+    ResponseStatus(u16),
+    /// The last byte of the backend's response was read: a layer-4 success.
+    ResponseComplete,
+    /// The backend connection died — reset, socket error or close — while a
+    /// stream on it still owed its response: a layer-4 failure.
+    ExchangeBroken,
 }
 
 /// The embedder's table of registry handles, indexed by [`BackendSlot`].
@@ -484,6 +545,12 @@ struct RegistryEntry {
     handle: Rc<RefCell<Backend>>,
     backend_id: Rc<str>,
     address: SocketAddr,
+    /// The cluster the backend belongs to, which labels what the drain
+    /// publishes for it ([`BackendChange::DialFailed`],
+    /// [`BackendChange::Observed`]). Bound by [`BackendRegistry::bind_cluster`]
+    /// on the dial; a backend belongs to one cluster for the life of its
+    /// `Rc`, so it never changes once set.
+    cluster_id: Option<ClusterId>,
 }
 
 impl BackendRegistry {
@@ -521,6 +588,7 @@ impl BackendRegistry {
                     handle: backend.clone(),
                     backend_id,
                     address,
+                    cluster_id: None,
                 });
                 BackendSlot(self.0.len() - 1)
             }
@@ -539,7 +607,25 @@ impl BackendRegistry {
             backend_id: entry.backend_id.clone(),
             address: entry.address,
             metric_incarnation: Default::default(),
+            observe: ObserveMode::Connect,
         }
+    }
+
+    /// Record that `backend` belongs to `cluster_id`, for the labels of what
+    /// the drain publishes about it. A reference-count increment, once per
+    /// dial; the first one sets it and the others find it set.
+    fn bind_cluster(&mut self, backend: &BackendId, cluster_id: &ClusterId) {
+        if let Some(entry) = self.0.get_mut(backend.slot().0)
+            && entry.cluster_id.is_none()
+        {
+            entry.cluster_id = Some(cluster_id.clone());
+        }
+        debug_assert!(
+            self.0
+                .get(backend.slot().0)
+                .is_none_or(|entry| entry.cluster_id.as_deref() == Some(&**cluster_id)),
+            "a backend belongs to one cluster for the life of its registry entry"
+        );
     }
 
     fn get(&self, slot: BackendSlot) -> Option<&Rc<RefCell<Backend>>> {
@@ -605,7 +691,7 @@ impl BackendRegistry {
     /// site live here now: this is where both halves are observable, and one
     /// copy covers every emitter instead of each carrying its own.
     fn apply(&self, delta: BackendDelta, backends: &RefCell<BackendMap>) {
-        let Some(backend) = self.get(delta.slot) else {
+        let Some(entry) = self.0.get(delta.slot.0) else {
             // Unreachable while the vector only grows, which it does. Report
             // rather than panic: losing one charge is a drifting gauge, and
             // dropping a session over it would be worse.
@@ -616,7 +702,7 @@ impl BackendRegistry {
             );
             return;
         };
-        let mut backend = backend.borrow_mut();
+        let mut backend = entry.handle.borrow_mut();
         match delta.change {
             BackendChange::StreamsStarted(count) => {
                 let before = backend.active_requests;
@@ -657,10 +743,49 @@ impl BackendRegistry {
                 );
             }
             BackendChange::DialFailed(at) => {
-                // The one change that draws randomness, so the only one that
-                // borrows the map. `release_failed_dial` carries the
-                // before/after assertions for both halves.
-                backend.release_failed_dial(at, backends.borrow_mut().rng());
+                // A change that draws randomness, so one that borrows the
+                // map. `release_failed_dial` carries the before/after
+                // assertions for both halves.
+                let outcome = backend.release_failed_dial(at, backends.borrow_mut().rng());
+                Self::report_passive_outcome(entry, &backend, outcome);
+            }
+            BackendChange::Observed(observation, at) => {
+                let count_before = backend.retry_policy.current_tries();
+                let outcome = match observation {
+                    Observation::ResponseStatus(status) if status >= 500 => backend
+                        .record_observed_error(
+                            PassiveError::Layer7,
+                            at,
+                            backends.borrow_mut().rng(),
+                        ),
+                    Observation::ResponseStatus(_) => backend
+                        .record_observed_success(ObserveMode::Layer7, at)
+                        .into(),
+                    Observation::ResponseComplete => backend
+                        .record_observed_success(ObserveMode::Layer4, at)
+                        .into(),
+                    Observation::ExchangeBroken => backend.record_observed_error(
+                        PassiveError::Layer4,
+                        at,
+                        backends.borrow_mut().rng(),
+                    ),
+                };
+                // Pair: a counted failure never lowers the count, and a
+                // success never counts a failure.
+                debug_assert!(
+                    outcome.counted.is_none()
+                        || backend.retry_policy.current_tries() >= count_before,
+                    "a counted observation never lowers the failure count"
+                );
+                debug_assert!(
+                    outcome.counted.is_none()
+                        || matches!(
+                            observation,
+                            Observation::ExchangeBroken | Observation::ResponseStatus(500..)
+                        ),
+                    "only a broken exchange or a 5xx counts a failure"
+                );
+                Self::report_passive_outcome(entry, &backend, outcome);
             }
         }
         trace!(
@@ -668,6 +793,43 @@ impl BackendRegistry {
             log_module_context!(),
             delta.change,
             backend
+        );
+    }
+
+    /// Log and publish what passive detection made of a change the drain
+    /// applied, labelled with the cluster [`Self::bind_cluster`] recorded.
+    fn report_passive_outcome(entry: &RegistryEntry, backend: &Backend, outcome: PassiveOutcome) {
+        if outcome == PassiveTransition::Unchanged.into() {
+            return;
+        }
+        let cluster_id = entry.cluster_id.as_deref();
+        // Unbound only before the backend's first dial: `-` then.
+        let cluster_label = cluster_id.unwrap_or("-");
+        match outcome.transition.describe() {
+            None => {}
+            Some((true, what)) => error!(
+                "{} cluster {}: backend server {} at {} {}",
+                log_module_context!(),
+                cluster_label,
+                backend.backend_id,
+                backend.address,
+                what
+            ),
+            Some((false, what)) => info!(
+                "{} cluster {}: backend server {} at {} {}",
+                log_module_context!(),
+                cluster_label,
+                backend.backend_id,
+                backend.address,
+                what
+            ),
+        }
+        publish_passive_outcome(
+            outcome,
+            cluster_id,
+            &backend.backend_id,
+            backend.address,
+            None,
         );
     }
 }
@@ -2929,6 +3091,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 .context
                 .cluster_metrics_incarnation(),
         );
+        backend_registry.bind_cluster(&backend, &cluster_id);
 
         // Selection reserved a connection on `backend`; the dial is ours
         // (#1684). A `connect(2)` that fails releases that reservation and
@@ -3330,6 +3493,10 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                     // the event is what the poller reported, whatever the
                     // interest holds.
                     let dead = readiness.event.is_hup() || readiness.event.is_error();
+                    // Read now, before the read and write passes below touch
+                    // the event: a reset raises ERROR, which passive layer-4
+                    // detection counts whatever the connection still owes.
+                    let socket_error = readiness.event.is_error();
                     if dead {
                         trace!(
                             "{} Backend({:?}) -> {:?}",
@@ -3367,41 +3534,30 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                     continue;
                                 };
                                 let mut backend_borrow = handle.borrow_mut();
-                                if backend_borrow.retry_policy.is_down() {
-                                    info!(
-                                        "{} backend server {} at {} is up",
-                                        log_context_lite!(self),
-                                        backend.backend_id,
-                                        backend.address
-                                    );
-                                    incr!(
-                                        names::backend::UP,
-                                        Some(cluster_id),
-                                        Some(&backend.backend_id),
-                                        backend.metric_incarnation()
-                                    );
-                                    gauge!(
-                                        names::backend::AVAILABLE,
-                                        1,
-                                        Some(cluster_id),
-                                        Some(&backend.backend_id),
-                                        backend.metric_incarnation()
-                                    );
-                                    push_event(Event {
-                                        kind: EventKind::BackendUp as i32,
-                                        backend_id: Some(backend.backend_id.to_string()),
-                                        address: Some(backend.address.into()),
-                                        cluster_id: Some(cluster_id.to_string()),
-                                        metric_detail: None,
-                                    });
-                                }
-
-                                //successful connection, reset failure counter
-                                backend_borrow.failures = 0;
+                                // Successful connection: resets the failure
+                                // counter, and the passive count too under
+                                // `observe = connect`.
                                 backend_borrow
                                     .set_connection_time(start.elapsed(), self.context.now);
-                                backend_borrow.retry_policy.succeed(self.context.now);
+                                let transition =
+                                    backend_borrow.record_connect_success(self.context.now);
                                 drop(backend_borrow);
+                                if let Some((_, what)) = transition.describe() {
+                                    info!(
+                                        "{} backend server {} at {} {}",
+                                        log_context_lite!(self),
+                                        backend.backend_id,
+                                        backend.address,
+                                        what
+                                    );
+                                    publish_passive_outcome(
+                                        transition.into(),
+                                        Some(cluster_id),
+                                        &backend.backend_id,
+                                        backend.address,
+                                        Some(backend.metric_incarnation()),
+                                    );
+                                }
 
                                 // These streams linked while the connection
                                 // was still `Connecting`, so
@@ -3522,51 +3678,35 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                     );
                                     continue;
                                 };
-                                let mut backend_borrow = handle.borrow_mut();
-                                backend_borrow.failures += 1;
-
-                                let already_unavailable = backend_borrow.retry_policy.is_down();
                                 // The jitter comes from the worker's backend
                                 // map, the one generator selection draws
                                 // from; nothing else borrows the map here.
-                                backend_borrow
-                                    .retry_policy
-                                    .fail(self.context.now, self.backends.borrow_mut().rng());
+                                let outcome = handle.borrow_mut().record_connect_failure(
+                                    self.context.now,
+                                    self.backends.borrow_mut().rng(),
+                                );
                                 incr!(
                                     names::backend::CONNECTIONS_ERROR,
                                     Some(cluster_id),
                                     Some(&backend.backend_id),
                                     backend.metric_incarnation()
                                 );
-                                if !already_unavailable && backend_borrow.retry_policy.is_down() {
+                                if let Some((_, what)) = outcome.transition.describe() {
                                     error!(
-                                        "{} backend server {} at {} is down",
+                                        "{} backend server {} at {} {}",
                                         log_context_lite!(self),
                                         backend.backend_id,
-                                        backend.address
+                                        backend.address,
+                                        what
                                     );
-                                    incr!(
-                                        names::backend::DOWN,
-                                        Some(cluster_id),
-                                        Some(&backend.backend_id),
-                                        backend.metric_incarnation()
-                                    );
-                                    gauge!(
-                                        names::backend::AVAILABLE,
-                                        0,
-                                        Some(cluster_id),
-                                        Some(&backend.backend_id),
-                                        backend.metric_incarnation()
-                                    );
-                                    push_event(Event {
-                                        kind: EventKind::BackendDown as i32,
-                                        backend_id: Some(backend.backend_id.to_string()),
-                                        address: Some(backend.address.into()),
-                                        cluster_id: Some(cluster_id.to_string()),
-                                        metric_detail: None,
-                                    });
                                 }
-                                drop(backend_borrow);
+                                publish_passive_outcome(
+                                    outcome,
+                                    Some(cluster_id),
+                                    &backend.backend_id,
+                                    backend.address,
+                                    Some(backend.metric_incarnation()),
+                                );
                                 // Every stream this dial carried failed to
                                 // reach `backend`: a retry of any of them
                                 // prefers another one (sozu-proxy/sozu#1800).
@@ -3584,6 +3724,33 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 );
                             }
                             Position::Client(_, backend, _) => {
+                                // Passive layer-4 detection: the connection
+                                // died owing a response — a stream on it has
+                                // not read its backend's last byte — or with
+                                // a socket error (a reset raises ERROR).
+                                // Queued before the `StreamsEnded` below, in
+                                // the order it happened.
+                                if backend.observes(Observation::ExchangeBroken) {
+                                    let owes_response =
+                                        self.context.backend_streams.get(token).is_some_and(
+                                            |ids| {
+                                                ids.iter().any(|&stream_id| {
+                                                    let stream = &self.context.streams[stream_id];
+                                                    !stream.back_received_end_of_stream
+                                                        && !stream.back.is_terminated()
+                                                })
+                                            },
+                                        );
+                                    if owes_response || socket_error {
+                                        self.context.record_backend_delta(
+                                            backend,
+                                            BackendChange::Observed(
+                                                Observation::ExchangeBroken,
+                                                self.context.now,
+                                            ),
+                                        );
+                                    }
+                                }
                                 // A backend that dies past `Connecting` still
                                 // owes the charge every stream it carries
                                 // took — the same `StreamsEnded(count)` the
@@ -5039,7 +5206,10 @@ impl router::BackendSelector for RegistrySelector<'_> {
             }
             router::Affinity::Unpinned => None,
         };
-        let backend = self.registry.id_for(&handle);
+        let mut backend = self.registry.id_for(&handle);
+        // The cluster's `observe`, as the backend applies it now: what the
+        // core records on this connection for passive detection.
+        backend.observe = handle.borrow().passive_detection().observe;
         // The id names the handle the map just reserved, not a copy of it.
         debug_assert!(
             self.registry
@@ -7785,6 +7955,77 @@ mod tests {
             "the first interned backend must size the registry for one entry"
         );
         assert_eq!(&*id.backend_id, "interned-first");
+    }
+
+    /// #1985: what the core observes on a backend connection reaches the
+    /// backend's passive detection through the delta drain, and only what
+    /// the connection's `observe` asks for is recorded at all: under the
+    /// default `connect` nothing is pushed.
+    ///
+    /// TO SEE THIS RED: make `BackendId::observes` answer true for
+    /// `ResponseStatus` under every mode; the `connect` connection then
+    /// queues a delta.
+    #[test]
+    fn observed_responses_drive_passive_detection_through_the_drain() {
+        use crate::backends::{BackendMap, PassiveDetection};
+        use sozu_command::proto::command::OnError;
+
+        let backends = RefCell::new(BackendMap::new());
+        let backend = Rc::new(RefCell::new(Backend::new(
+            "observed",
+            SocketAddr::from(([127, 0, 0, 1], 7004)),
+            None,
+            None,
+            None,
+        )));
+        backend
+            .borrow_mut()
+            .set_passive_detection(PassiveDetection {
+                error_limit: 2,
+                on_error: OnError::Backoff,
+                observe: ObserveMode::Layer7,
+            });
+        let mut registry = BackendRegistry::default();
+        let mut id = registry.id_for(&backend);
+        let now = Instant::now();
+        let mut deltas = Vec::new();
+
+        assert_eq!(
+            id.observe,
+            ObserveMode::Connect,
+            "a minted id observes nothing"
+        );
+        id.observe_into(&mut deltas, Observation::ResponseStatus(503), now);
+        id.observe_into(&mut deltas, Observation::ExchangeBroken, now);
+        assert!(deltas.is_empty(), "connect records no observation");
+
+        id.observe = ObserveMode::Layer7;
+        id.observe_into(&mut deltas, Observation::ResponseComplete, now);
+        assert!(
+            deltas.is_empty(),
+            "layer7 waits for the status, not the body"
+        );
+        id.observe_into(&mut deltas, Observation::ResponseStatus(503), now);
+        registry.apply_all(&mut deltas, &backends);
+        assert_eq!(backend.borrow().retry_policy.current_tries(), 1);
+        assert!(deltas.is_empty(), "the drain empties the ledger");
+
+        id.observe_into(&mut deltas, Observation::ResponseStatus(404), now);
+        registry.apply_all(&mut deltas, &backends);
+        assert_eq!(
+            backend.borrow().retry_policy.current_tries(),
+            0,
+            "a 4xx is the backend answering: a layer-7 success"
+        );
+
+        id.observe_into(&mut deltas, Observation::ResponseStatus(502), now);
+        id.observe_into(&mut deltas, Observation::ExchangeBroken, now);
+        registry.apply_all(&mut deltas, &backends);
+        assert!(
+            backend.borrow().retry_policy.is_down(),
+            "a 5xx then a broken exchange reach the limit of two"
+        );
+        assert!(!backend.borrow().is_available());
     }
 
     /// #1613: the first backend entry of a session's reverse index holds its

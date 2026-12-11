@@ -20,8 +20,8 @@ use sozu_command_lib::{
         CountRequests, CustomHttpAnswers, DeactivateListener, ForwardedHeaders, FrontendFilters,
         HardStop, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMode,
         ListListeners, ListedFrontends, ListenerType, LoadBalancingParams, MetricsConfiguration,
-        PathRule, ProxyProtocolConfig, QueryCertificatesFilters, QueryClusterByDomain,
-        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        ObserveMode, OnError, PathRule, ProxyProtocolConfig, QueryCertificatesFilters,
+        QueryClusterByDomain, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate, RemoveListener,
         ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
         ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck, ShardMode,
@@ -345,6 +345,9 @@ impl CommandManager {
                 fail_open: fail_open_flag,
                 no_fail_open: no_fail_open_flag,
                 max_connections_per_backend,
+                error_limit,
+                on_error,
+                observe,
             } => {
                 let proxy_protocol = match (send_proxy, expect_proxy) {
                     (true, true) => Some(ProxyProtocolConfig::RelayHeader),
@@ -411,6 +414,26 @@ impl CommandManager {
                 } else {
                     None
                 };
+                // `cluster add` sends no health check, and an `AddCluster`
+                // without one drops the cluster's, so the main state refuses
+                // `mark_down` here whatever the cluster held: say so before
+                // sending, naming the flags.
+                let on_error = on_error.map(|arg| OnError::from(arg) as i32);
+                let observe = observe.map(|arg| ObserveMode::from(arg) as i32);
+                sozu_command_lib::config::validate_passive_detection(
+                    error_limit,
+                    on_error,
+                    observe,
+                    false,
+                )
+                .map_err(|reason| {
+                    CtlError::ArgsNeeded(
+                        "--error-limit in 1..=1000 and --on-error backoff (mark_down needs the \
+                         cluster's health check in the same order: set it in the configuration file)"
+                            .to_string(),
+                        reason.to_owned(),
+                    )
+                })?;
 
                 let shard_mode = shard_strict.then_some(ShardMode::Strict as i32);
                 sozu_command_lib::config::validate_shuffle_sharding(
@@ -477,6 +500,9 @@ impl CommandManager {
                         max_connection_attempts,
                         fail_open,
                         max_connections_per_backend,
+                        error_limit,
+                        on_error,
+                        observe,
                         ..Default::default()
                     })
                     .into(),

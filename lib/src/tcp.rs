@@ -32,7 +32,10 @@ use crate::{
     FrontendSilence, ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError,
     ProxySession, Readiness, SessionIsToBeClosed, SessionMetrics, SessionResult,
     StateMachineBuilder,
-    backends::{Backend, BackendMap},
+    backends::{
+        Backend, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
+        publish_passive_outcome,
+    },
     load_balancing::affinity_key_from_ip,
     pool::{Checkout, Pool},
     protocol::mux::router::cluster_reads_affinity_key,
@@ -44,12 +47,11 @@ use crate::{
         },
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
-    retry::RetryPolicy,
-    server::{ListenToken, SessionManager, push_event},
+    server::{ListenToken, SessionManager},
     socket::{server_bind, stats::socket_rtt},
     sozu_command::{
         proto::command::{
-            Cluster, Event, EventKind, LoadBalancingAlgorithms, LoadMetric, ProxyProtocolConfig,
+            Cluster, LoadBalancingAlgorithms, LoadMetric, ObserveMode, ProxyProtocolConfig,
             RequestTcpFrontend, TcpListenerConfig, UpdateTcpListenerConfig, WorkerRequest,
             WorkerResponse,
         },
@@ -181,6 +183,11 @@ pub struct TcpSession {
     /// access log, and the `Pipe` receives a clone at upgrade time for the
     /// post-upgrade log.
     tags_key: Option<String>,
+    /// Set when an `ERROR` readiness event reached the established backend
+    /// connection: a reset, or a socket error the kernel reported. Read by
+    /// [`Self::observe_backend_close`] for passive failure detection
+    /// (`observe = layer4`), cleared whenever a new backend connection starts.
+    backend_socket_error: bool,
 }
 
 impl TcpSession {
@@ -320,6 +327,7 @@ impl TcpSession {
             routed_sni: None,
             routed_alpn_label: None,
             tags_key: None,
+            backend_socket_error: false,
         }
     }
 
@@ -409,6 +417,7 @@ impl TcpSession {
             routed_sni: None,
             routed_alpn_label: None,
             tags_key: None,
+            backend_socket_error: false,
         }
     }
 
@@ -1149,48 +1158,101 @@ impl TcpSession {
                 spp.set_back_connected(BackendConnectionStatus::Connected);
             }
 
+            // A new backend connection: whatever the previous one reported
+            // is not this one's.
+            self.backend_socket_error = false;
+
             if let Some(backend) = self.backend.as_ref() {
                 let mut backend = backend.borrow_mut();
-
-                if backend.retry_policy.is_down() {
-                    incr!(
-                        names::backend::UP,
-                        self.cluster_id.as_deref(),
-                        self.metrics.backend_id.as_deref(),
-                        self.cluster_metrics_incarnation
-                    );
-                    gauge!(
-                        names::backend::AVAILABLE,
-                        1,
-                        self.cluster_id.as_deref(),
-                        self.metrics.backend_id.as_deref(),
-                        self.cluster_metrics_incarnation
-                    );
-                    info!(
-                        "{} backend server {} at {} is up",
-                        log_context!(self),
-                        backend.backend_id,
-                        backend.address
-                    );
-                    push_event(Event {
-                        kind: EventKind::BackendUp as i32,
-                        backend_id: Some(backend.backend_id.to_owned()),
-                        address: Some(backend.address.into()),
-                        cluster_id: None,
-                        metric_detail: None,
-                    });
-                }
+                let now = Instant::now();
 
                 if let BackendConnectionStatus::Connecting(start) = last {
-                    let now = Instant::now();
                     backend.set_connection_time(now - start, now);
                 }
 
-                //successful connection, rest failure counter
-                backend.failures = 0;
-                backend.retry_policy.succeed(Instant::now());
+                // Successful connection: resets the failure counter, and the
+                // passive count too under `observe = connect`.
+                let transition = backend.record_connect_success(now);
+                self.report_passive_outcome(&backend, transition.into());
             }
         }
+    }
+
+    /// Log and publish what passive failure detection made of one event on
+    /// this session's backend (sozu-proxy/sozu#1985).
+    fn report_passive_outcome(&self, backend: &Backend, outcome: PassiveOutcome) {
+        match outcome.transition.describe() {
+            None => {}
+            Some((true, what)) => error!(
+                "{} backend server {} at {} {}",
+                log_context!(self),
+                backend.backend_id,
+                backend.address,
+                what
+            ),
+            Some((false, what)) => info!(
+                "{} backend server {} at {} {}",
+                log_context!(self),
+                backend.backend_id,
+                backend.address,
+                what
+            ),
+        }
+        if outcome != PassiveTransition::Unchanged.into() {
+            publish_passive_outcome(
+                outcome,
+                self.cluster_id.as_deref(),
+                &backend.backend_id,
+                backend.address,
+                Some(self.cluster_metrics_incarnation),
+            );
+        }
+    }
+
+    /// Passive failure detection of the established backend connection this
+    /// session is releasing (`observe = layer4`; the TCP proxy reads no HTTP
+    /// response, so `layer7` observes the same): an `ERROR` event on it
+    /// counts a layer-4 failure, and a connection that delivered data and
+    /// closed without one is a success at the cluster's observed level.
+    /// A connection that never delivered a byte proves nothing either way.
+    fn observe_backend_close(&mut self) {
+        if self.backend_connected != BackendConnectionStatus::Connected {
+            return;
+        }
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let mut backend = backend.borrow_mut();
+        let observe = backend.passive_detection().observe;
+        if observe == ObserveMode::Connect {
+            return;
+        }
+        let now = Instant::now();
+        let outcome = if self.backend_socket_error {
+            // The TCP proxy is not simulated: it keeps the wall clock and the
+            // thread-local generator at its own edge (#1684).
+            backend.record_observed_error(PassiveError::Layer4, now, &mut rand::rng())
+        } else if self.metrics.backend_bin > 0 {
+            backend.record_observed_success(observe, now).into()
+        } else {
+            return;
+        };
+        // Pair: an error was counted exactly when the connection reported
+        // one, and a success never counts a failure.
+        debug_assert_eq!(
+            outcome.counted.is_some(),
+            self.backend_socket_error,
+            "a layer-4 failure is counted exactly when the backend socket reported an error"
+        );
+        debug_assert!(
+            self.backend_socket_error
+                || !matches!(
+                    outcome.transition,
+                    PassiveTransition::Down | PassiveTransition::MarkedDown { .. }
+                ),
+            "a clean close never takes a backend down"
+        );
+        self.report_passive_outcome(&backend, outcome);
     }
 
     fn remove_backend(&mut self) {
@@ -1217,47 +1279,16 @@ impl TcpSession {
     fn fail_backend_connection(&mut self) {
         if let Some(backend) = self.backend.as_ref() {
             let backend = &mut *backend.borrow_mut();
-            backend.failures += 1;
-
-            let already_unavailable = backend.retry_policy.is_down();
             // The TCP proxy is not simulated: it keeps the wall clock and the
             // thread-local generator at its own edge (#1684).
-            backend.retry_policy.fail(Instant::now(), &mut rand::rng());
+            let outcome = backend.record_connect_failure(Instant::now(), &mut rand::rng());
             incr!(
                 names::backend::CONNECTIONS_ERROR,
                 self.cluster_id.as_deref(),
                 self.metrics.backend_id.as_deref(),
                 self.cluster_metrics_incarnation
             );
-            if !already_unavailable && backend.retry_policy.is_down() {
-                error!(
-                    "{} backend server {} at {} is down",
-                    log_context!(self),
-                    backend.backend_id,
-                    backend.address
-                );
-                incr!(
-                    names::backend::DOWN,
-                    self.cluster_id.as_deref(),
-                    self.metrics.backend_id.as_deref(),
-                    self.cluster_metrics_incarnation
-                );
-                gauge!(
-                    names::backend::AVAILABLE,
-                    0,
-                    self.cluster_id.as_deref(),
-                    self.metrics.backend_id.as_deref(),
-                    self.cluster_metrics_incarnation
-                );
-
-                push_event(Event {
-                    kind: EventKind::BackendDown as i32,
-                    backend_id: Some(backend.backend_id.to_owned()),
-                    address: Some(backend.address.into()),
-                    cluster_id: None,
-                    metric_detail: None,
-                });
-            }
+            self.report_passive_outcome(backend, outcome);
         }
     }
 
@@ -1781,6 +1812,8 @@ impl TcpSession {
                 .slab
                 .try_remove(token.0);
         }
+        // Before `remove_backend` drops the handle the verdict is charged to.
+        self.observe_backend_close();
         self.remove_backend();
 
         let back_connected = self.back_connected();
@@ -2271,6 +2304,13 @@ impl ProxySession for TcpSession {
             && let Some(r) = self.back_readiness()
         {
             r.event |= events;
+            // An error on an established backend connection is a reset or a
+            // socket error, the layer-4 failure `observe_backend_close`
+            // counts. On a connection still connecting it is a failed
+            // connect, charged by `ready_inner`'s connect-failure branch.
+            if events.is_error() && self.backend_connected == BackendConnectionStatus::Connected {
+                self.backend_socket_error = true;
+            }
         }
     }
 
@@ -4083,7 +4123,10 @@ mod sni_routing_tests {
     use sozu_command::{config::ListenerBuilder, proto::command::SocketAddress};
 
     use super::*;
-    use crate::testing::{ServerParts, prebuild_server, provide_port};
+    use crate::{
+        retry::RetryPolicy,
+        testing::{ServerParts, prebuild_server, provide_port},
+    };
 
     fn test_listener() -> TcpListener {
         let config = ListenerBuilder::new_tcp(SocketAddress::new_v4(127, 0, 0, 1, provide_port()))

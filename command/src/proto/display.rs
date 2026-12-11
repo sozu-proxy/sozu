@@ -821,6 +821,28 @@ fn backend_cap_label(max_connections: Option<u32>) -> String {
     }
 }
 
+/// A cluster's passive failure detection, for the cluster table:
+/// `<observe>, <error_limit> errors, <on_error>` in the configuration file's
+/// spelling, with the defaults filled in.
+fn passive_detection_label(cluster: &Cluster) -> String {
+    use crate::proto::command::{ObserveMode, OnError};
+    let observe = match cluster.observe() {
+        ObserveMode::Connect => "connect",
+        ObserveMode::Layer4 => "layer4",
+        ObserveMode::Layer7 => "layer7",
+    };
+    let on_error = match cluster.on_error() {
+        OnError::Backoff => "backoff",
+        OnError::MarkDown => "mark_down",
+    };
+    format!(
+        "{observe}, {} errors, {on_error}",
+        cluster
+            .error_limit
+            .unwrap_or(crate::config::DEFAULT_ERROR_LIMIT)
+    )
+}
+
 fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), DisplayError> {
     let mut cluster_table = create_cluster_table(
         vec![
@@ -832,6 +854,7 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             "max_connection_attempts",
             "fail_open",
             "max_connections_per_backend",
+            "passive_detection",
         ],
         &worker_responses.map,
     );
@@ -933,6 +956,11 @@ fn print_cluster_infos(worker_responses: &WorkerResponses) -> Result<(), Display
             cell!(
                 configuration
                     .map(cluster_backend_cap_label)
+                    .unwrap_or_else(|| String::from("-"))
+            ),
+            cell!(
+                configuration
+                    .map(passive_detection_label)
                     .unwrap_or_else(|| String::from("-"))
             ),
         ];

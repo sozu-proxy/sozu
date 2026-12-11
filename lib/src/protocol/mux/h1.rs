@@ -20,7 +20,7 @@ use crate::{
     L7ListenerHandler, ListenerHandler, Readiness,
     protocol::mux::{
         BackendChange, BackendStatus, Context, DebugEvent, Endpoint, GlobalStreamId, MuxResult,
-        Position, StreamState, forcefully_terminate_answer, memoized_rtt,
+        Observation, Position, StreamState, forcefully_terminate_answer, memoized_rtt,
         parser::H2Error,
         remove_backend_stream, set_default_answer,
         shared::{
@@ -738,6 +738,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 Self::terminate_close_delimited(kawa, stream_id);
                 self.timeout_deadline = None;
                 self.readiness.interest.remove(Ready::READABLE);
+                // The EOF ended the body: the backend answered in full.
+                if kawa.is_terminated()
+                    && let Position::Client(_, backend, _) = &self.position
+                {
+                    backend.observe_into(
+                        &mut context.backend_deltas,
+                        Observation::ResponseComplete,
+                        context.now,
+                    );
+                }
                 if let StreamState::Linked(token) = stream.state {
                     // Signal pending write alongside the WRITABLE interest flip:
                     // edge-triggered epoll won't re-fire for bytes we just queued
@@ -750,6 +760,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         }
 
         let was_main_phase = kawa.is_main_phase();
+        let was_terminated = kawa.is_terminated();
         let blocks_before_parse = kawa.blocks.len();
         kawa::h1::parse(kawa, parts.context);
         // kawa has no trailer callback: drop spoofed forwarding fields and
@@ -887,6 +898,15 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         if kawa.is_terminated() && !is_1xx_backend {
             self.timeout_deadline = None;
             self.readiness.interest.remove(Ready::READABLE);
+            // Passive layer-4 detection: this parse read the backend's
+            // response to its end.
+            if !was_terminated && let Position::Client(_, backend, _) = &self.position {
+                backend.observe_into(
+                    &mut context.backend_deltas,
+                    Observation::ResponseComplete,
+                    context.now,
+                );
+            }
         }
         if kawa.is_main_phase() {
             if !was_main_phase && self.position.is_client() {
@@ -903,6 +923,19 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 // `SessionMetrics::backend_stop` also anchors on. A 101 has no
                 // successor and correctly keeps its own instant.
                 parts.metrics.backend_headers_received();
+                // Passive layer-7 detection: the backend's final status, on
+                // the same edge. An interim 1xx says nothing about the
+                // request; the final response re-enters this edge.
+                if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
+                    (&self.position, &kawa.detached.status_line)
+                    && !(100..200).contains(code)
+                {
+                    backend.observe_into(
+                        &mut context.backend_deltas,
+                        Observation::ResponseStatus(*code),
+                        context.now,
+                    );
+                }
             }
             // A request already answered is never linked. `Mux::timeout_inner`
             // (`lib/src/protocol/mux/mod.rs`) answers 408 on an `Idle` stream
@@ -1019,6 +1052,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             Self::terminate_close_delimited(kawa, stream_id);
             self.timeout_deadline = None;
             self.readiness.interest.remove(Ready::READABLE);
+            // The EOF ended the body: the backend answered in full.
+            if kawa.is_terminated()
+                && let Position::Client(_, backend, _) = &self.position
+            {
+                backend.observe_into(
+                    &mut context.backend_deltas,
+                    Observation::ResponseComplete,
+                    context.now,
+                );
+            }
         }
 
         MuxResult::Continue
@@ -2171,6 +2214,7 @@ mod tests {
             backend_id: Rc::from("test-backend"),
             address,
             metric_incarnation: Default::default(),
+            observe: sozu_command::proto::command::ObserveMode::Connect,
         }
     }
 

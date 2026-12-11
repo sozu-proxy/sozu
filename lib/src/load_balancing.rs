@@ -1744,6 +1744,11 @@ mod test {
             health: HealthState::default(),
             unix_path: None,
             max_connections: None,
+            passive: crate::backends::PassiveDetection {
+                error_limit: 1,
+                ..Default::default()
+            },
+            marked_down: false,
         }
     }
 

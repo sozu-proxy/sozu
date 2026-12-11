@@ -762,6 +762,20 @@ load_balancing = "ROUND_ROBIN"
 # unlimited. Not applied to UDP. See "Per-backend connection caps" in
 # doc/configure.md.
 # max_connections_per_backend = 64
+# Passive failure detection (see "Passive failure detection" in
+# doc/health_checks.md). Unset, a cluster keeps the historical behaviour: six
+# failed connections take a backend down, with trial traffic at the end of
+# each back-off window.
+# error_limit: consecutive counted failures that take a backend down (1 to 1000)
+# error_limit = 6
+# on_error: "backoff" (default) gives the backend trial traffic when each
+# back-off window ends; "mark_down" keeps it out of selection until its health
+# check passes healthy_threshold times in a row, and requires a health_check
+# observe: "connect" (default) counts failed connections only; "layer4" also counts
+# resets, socket errors and backend connections that die owing a response;
+# "layer7" also counts every 5xx the backend sends (refused on a TCP cluster)
+# on_error = "backoff"
+# observe = "connect"
 
 # frontends configuration
 # this specifies which listeners; domains, certificates that will be configured for a cluster

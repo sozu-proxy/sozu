@@ -42,7 +42,7 @@ use crate::metrics::names;
 use crate::{
     AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
     SessionTarget, SoftStopDrain,
-    backends::{Backend, BackendMap},
+    backends::{Backend, BackendMap, PassiveDetection},
     features::FEATURES,
     health_check::HealthChecker,
     http, https,
@@ -3790,6 +3790,19 @@ impl Server {
                     push_queue(worker_response_error(req_id, reason));
                     return Ok(());
                 }
+                // And for passive failure detection (#1985): an out-of-range
+                // `error_limit`, an unknown enum value, or `mark_down`
+                // without the health check that alone reinstates a marked
+                // backend.
+                if let Err(reason) = sozu_command::config::validate_passive_detection(
+                    cluster.error_limit,
+                    cluster.on_error,
+                    cluster.observe,
+                    cluster.health_check.is_some(),
+                ) {
+                    push_queue(worker_response_error(req_id, reason));
+                    return Ok(());
+                }
                 self.protected_health_check
                     .forget_cluster(&cluster.cluster_id);
                 self.add_cluster(cluster);
@@ -4058,6 +4071,13 @@ impl Server {
         backends.set_udp_health_prober(
             &cluster.cluster_id,
             crate::udp::udp_health_settings(cluster).is_some(),
+        );
+        // Before the health check: a cluster leaving `on_error = mark_down`
+        // releases its marks here, and the health-check reset below then
+        // finds none to release.
+        backends.set_passive_detection_for_cluster(
+            &cluster.cluster_id,
+            PassiveDetection::from_cluster(cluster.error_limit, cluster.on_error, cluster.observe),
         );
         backends.set_health_check_config(&cluster.cluster_id, cluster.health_check.to_owned());
         backends.set_cluster_http2(&cluster.cluster_id, cluster.http2.unwrap_or(false));
@@ -10130,6 +10150,110 @@ mod add_cluster_validation_tests {
             list.select_with_key(Some(key), Instant::now()).1,
             ShardOutcome::Unsharded,
             "a refused AddCluster must not arm a shard"
+        );
+    }
+
+    /// The worker's answer to the order with id `id`.
+    fn response_to(id: &str) -> WorkerResponse {
+        QUEUE
+            .with(|queue| {
+                queue
+                    .borrow()
+                    .iter()
+                    .find(|response| response.id == id)
+                    .cloned()
+            })
+            .expect("the worker must answer the order")
+    }
+
+    /// #1985: the worker mirrors `validate_passive_detection` on
+    /// `AddCluster`, refusing `mark_down` without the health check that alone
+    /// lifts a mark, and applies an accepted detection to the backends the
+    /// cluster already has.
+    ///
+    /// TO SEE THIS RED: delete the `validate_passive_detection` check from
+    /// the `AddCluster` arm of `Server::notify_proxys` (the worker answers
+    /// `Ok`), or the `set_passive_detection_for_cluster` call from
+    /// `Server::add_cluster` (the backend keeps the default detection).
+    #[test]
+    fn an_add_cluster_applies_or_refuses_its_passive_detection() {
+        use crate::backends::PassiveDetection;
+        use sozu_command::proto::command::{ObserveMode, OnError};
+
+        const PASSIVE: &str = "passive";
+        let mut server = bare_server();
+        server.notify_proxys(WorkerRequest {
+            id: "test-add-passive-plain".to_owned(),
+            content: RequestType::AddCluster(Cluster {
+                cluster_id: PASSIVE.to_owned(),
+                ..Default::default()
+            })
+            .into(),
+        });
+        server.notify_proxys(WorkerRequest {
+            id: "test-add-passive-backend".to_owned(),
+            content: RequestType::AddBackend(AddBackend {
+                cluster_id: PASSIVE.to_owned(),
+                backend_id: format!("{PASSIVE}-0"),
+                address: SocketAddr::from(([127, 0, 0, 1], 23_100)).into(),
+                load_balancing_parameters: Some(LoadBalancingParams::default()),
+                sticky_id: None,
+                backup: None,
+                unix_path: None,
+                max_connections: None,
+            })
+            .into(),
+        });
+        let detection = |server: &Server| {
+            server.backends.borrow().backends[PASSIVE].backends[0]
+                .borrow()
+                .passive_detection()
+        };
+        assert_eq!(detection(&server), PassiveDetection::default());
+
+        server.notify_proxys(WorkerRequest {
+            id: "test-add-passive-refused".to_owned(),
+            content: RequestType::AddCluster(Cluster {
+                cluster_id: PASSIVE.to_owned(),
+                on_error: Some(OnError::MarkDown as i32),
+                ..Default::default()
+            })
+            .into(),
+        });
+        let response = response_to("test-add-passive-refused");
+        assert_eq!(
+            response.status,
+            ResponseStatus::Failure as i32,
+            "{response:?}"
+        );
+        assert_eq!(
+            response.message,
+            sozu_command::config::MARK_DOWN_REQUIRES_HEALTH_CHECK
+        );
+        assert_eq!(
+            detection(&server),
+            PassiveDetection::default(),
+            "a refused AddCluster changes nothing"
+        );
+
+        server.notify_proxys(WorkerRequest {
+            id: "test-add-passive-applied".to_owned(),
+            content: RequestType::AddCluster(Cluster {
+                cluster_id: PASSIVE.to_owned(),
+                error_limit: Some(3),
+                observe: Some(ObserveMode::Layer7 as i32),
+                ..Default::default()
+            })
+            .into(),
+        });
+        assert_eq!(
+            detection(&server),
+            PassiveDetection {
+                error_limit: 3,
+                on_error: OnError::Backoff,
+                observe: ObserveMode::Layer7,
+            },
+            "an accepted AddCluster reaches the backend the cluster already has"
         );
     }
 }

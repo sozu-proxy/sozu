@@ -2914,6 +2914,21 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `RST_STREAM`, backend-provoked reset, `GOAWAY` and idle-reap paths, and
     then apply the ledger and assert the counter returns to zero.
 
+    Passive failure detection
+    ([#1985](https://github.com/sozu-proxy/sozu/issues/1985)) rides the same
+    ledger without touching the balance: `BackendChange::Observed` carries
+    what the core saw on an established connection — the final status of a
+    backend response, its last byte, or a connection that died owing one —
+    to `Backend::record_observed_error` / `Backend::record_observed_success`
+    (`lib/src/backends.rs`). The core pushes one only when the connection's
+    `BackendId::observes` it, which follows the cluster's `observe` at dial
+    time: under the default `connect` nothing is pushed. The status and the
+    last byte are recorded by `ConnectionH1::readable` and, on H2, by
+    `ConnectionH2::handle_headers_frame` and `ConnectionH2::mark_end_of_stream`;
+    the dead connection by the backend sweep in `Mux::ready_inner`, ahead of
+    that connection's `StreamsEnded`. FIFO application keeps a response's
+    verdict before the next selection reads the retry policy.
+
     Two ordering rules the emit/apply split has to keep, both load-bearing:
 
     * **Drain before any read.** The load balancer `Router::backend_from_request`

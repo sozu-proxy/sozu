@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io::IsTerminal, net::SocketAddr, path::PathBuf}
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use sozu_command_lib::{
     config::ForwardedHeadersMode,
-    proto::command::{HealthCheckMode, LoadBalancingAlgorithms, TlsVersion},
+    proto::command::{HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError, TlsVersion},
 };
 
 #[derive(Parser, PartialEq, Eq, Clone, Debug)]
@@ -379,6 +379,55 @@ impl From<HealthCheckModeArg> for HealthCheckMode {
     }
 }
 
+/// `--on-error` clap value enum for `sozu cluster add`. Mirrors the proto
+/// `OnError` with the configuration file's spellings.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum OnErrorArg {
+    /// Report the backend down and keep sending it trial traffic each time
+    /// its backoff window ends (the default).
+    #[value(name = "backoff")]
+    Backoff,
+    /// Take the backend out of selection until the active health check
+    /// passes; requires a health check, which `cluster add` never sends.
+    #[value(name = "mark_down")]
+    MarkDown,
+}
+
+impl From<OnErrorArg> for OnError {
+    fn from(arg: OnErrorArg) -> Self {
+        match arg {
+            OnErrorArg::Backoff => OnError::Backoff,
+            OnErrorArg::MarkDown => OnError::MarkDown,
+        }
+    }
+}
+
+/// `--observe` clap value enum for `sozu cluster add`. Mirrors the proto
+/// `ObserveMode` with the configuration file's spellings.
+#[derive(clap::ValueEnum, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ObserveArg {
+    /// Count failed connections only (the default).
+    #[value(name = "connect")]
+    Connect,
+    /// Also count established backend connections that reset, error out or
+    /// close while they owe a response.
+    #[value(name = "layer4")]
+    Layer4,
+    /// `layer4`, plus every 5xx response a backend sends.
+    #[value(name = "layer7")]
+    Layer7,
+}
+
+impl From<ObserveArg> for ObserveMode {
+    fn from(arg: ObserveArg) -> Self {
+        match arg {
+            ObserveArg::Connect => ObserveMode::Connect,
+            ObserveArg::Layer4 => ObserveMode::Layer4,
+            ObserveArg::Layer7 => ObserveMode::Layer7,
+        }
+    }
+}
+
 /// `--glyphs` clap value enum for `sozu top`. Three modes mirroring btop:
 /// Braille (highest density), Block (compatible Unicode), TTY-ASCII fallback.
 #[cfg(feature = "tui")]
@@ -685,6 +734,23 @@ pub enum ClusterCmd {
             help = "Default cap on the connections each worker keeps open to one backend of this cluster, for every backend without its own --max-connections. A backend at its cap takes no new connection; when every usable backend is at its cap, HTTP answers 503 and TCP closes. 0 or unset: unlimited."
         )]
         max_connections_per_backend: Option<u32>,
+        #[clap(
+            long = "error-limit",
+            help = "Passive failure detection: how many counted failures take a backend of this cluster down (1..=1000, default 6). --observe selects which failures count."
+        )]
+        error_limit: Option<u32>,
+        #[clap(
+            long = "on-error",
+            value_enum,
+            help = "What a backend that reaches --error-limit becomes: 'backoff' (the default) keeps sending it trial traffic when each backoff window ends; 'mark_down' takes it out of selection until the active health check passes, and is refused here because this command sends no health check: set it in the configuration file."
+        )]
+        on_error: Option<OnErrorArg>,
+        #[clap(
+            long = "observe",
+            value_enum,
+            help = "Which failures count toward --error-limit: 'connect' (the default) counts failed connections; 'layer4' also counts established backend connections that reset, error out or close while they owe a response; 'layer7' also counts every 5xx a backend answers (HTTP clusters; a TCP session observes it as layer4)."
+        )]
+        observe: Option<ObserveArg>,
     },
     #[clap(
         name = "h2",
