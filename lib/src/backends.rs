@@ -1221,7 +1221,10 @@ impl BackendMap {
     /// the chosen endpoint identity. `key` is `Some(flow_hash)` so HRW/Maglev
     /// keep a client flow pinned to one backend; `None` behaves like the legacy
     /// round-robin selection. Fail-open (all-unhealthy ⇒ LB over the full set)
-    /// is inherited from [`BackendList::next_available_backend_with_key`].
+    /// is inherited from [`BackendList::next_available_backend_with_key`], and
+    /// so is its absence on a cluster whose `fail_open` resolves to `false`
+    /// (`Cluster::effective_fail_open`, `command/src/proto/mod.rs`): the flow
+    /// is then not admitted.
     pub fn backend_from_cluster_id_with_key(
         &mut self,
         cluster_id: &str,
@@ -1292,6 +1295,16 @@ impl BackendMap {
             .set_shuffle_sharding(shuffle_sharding);
     }
 
+    /// Set whether `cluster_id` fails open when no backend can take a
+    /// connection (sozu-proxy/sozu#1986), creating its backend list if the
+    /// cluster's backends have not arrived yet, as
+    /// [`Self::set_shuffle_sharding_for_cluster`] does. See
+    /// [`BackendList::set_fail_open`].
+    pub fn set_fail_open_for_cluster(&mut self, cluster_id: &str, fail_open: bool) {
+        self.get_or_create_backend_list_for_cluster(cluster_id)
+            .set_fail_open(fail_open);
+    }
+
     pub fn get_or_create_backend_list_for_cluster(&mut self, cluster_id: &str) -> &mut BackendList {
         let rng = &mut self.rng;
         self.backends
@@ -1344,6 +1357,17 @@ pub struct BackendList {
     /// universal outage (the exact scenario fail-open targets) is also the
     /// highest request-rate scenario — log volume would become catastrophic.
     fail_open_warned: bool,
+    /// Whether the cluster fails open (sozu-proxy/sozu#1986): when no backend
+    /// can take a connection, `true` routes to the `Normal` backends whose
+    /// retry policy allows a try, health ignored, and `false` selects
+    /// nothing. `true` until [`Self::set_fail_open`] says otherwise, which
+    /// `Server::add_cluster` (`lib/src/server.rs`) does on every `AddCluster`
+    /// from `Cluster::effective_fail_open` (`command/src/proto/mod.rs`).
+    fail_open: bool,
+    /// Latches the fail-closed `warn!` as `fail_open_warned` latches the
+    /// fail-open one: set on the first refusal of an episode, cleared by the
+    /// first selection that finds a backend able to take a connection.
+    fail_closed_warned: bool,
     /// Per-cluster availability latched by `BackendMap::record_cluster_availability`.
     /// `Cell` (not `RefCell`) because the receiver is `&self` and the
     /// state is `Copy`. Worker runtime is single-threaded, so a `Cell` is
@@ -1427,6 +1451,8 @@ impl BackendList {
             next_id: 0,
             load_balancing: Box::new(Random::with_seed(seed)),
             fail_open_warned: false,
+            fail_open: true,
+            fail_closed_warned: false,
             availability: Cell::new(ClusterAvailability::Available),
             candidates: Vec::new(),
             shuffle_sharding: None,
@@ -1775,6 +1801,29 @@ impl BackendList {
         self.shuffle_sharding = shuffle_sharding;
     }
 
+    /// Set whether the cluster fails open when no backend can take a
+    /// connection (sozu-proxy/sozu#1986). Takes effect from the next
+    /// selection. A change clears both regime latches, so the next selection
+    /// of a degraded episode logs its entry under the new setting rather than
+    /// the exit of a regime it no longer runs.
+    pub fn set_fail_open(&mut self, fail_open: bool) {
+        if self.fail_open != fail_open {
+            self.fail_open_warned = false;
+            self.fail_closed_warned = false;
+        }
+        self.fail_open = fail_open;
+        debug_assert_eq!(self.fail_open, fail_open, "the setting must be stored");
+        debug_assert!(
+            !(self.fail_open && self.fail_closed_warned),
+            "a cluster that fails open has no fail-closed episode to log"
+        );
+    }
+
+    /// Whether the cluster fails open, see [`Self::set_fail_open`].
+    pub fn fail_open(&self) -> bool {
+        self.fail_open
+    }
+
     /// Fill `self.shard` with the positions of `key`'s shard, sorted, and
     /// say whether sharding applies to this selection at all.
     ///
@@ -2048,7 +2097,9 @@ impl BackendList {
     /// spills over to the unsharded tiers (`FALLBACK`) or ends the selection
     /// empty (`STRICT`), except in the fail-open regime — no backend of the
     /// whole cluster can open — where `STRICT` fails open inside its shard
-    /// only.
+    /// only. A cluster set to `fail_open = false` ([`Self::set_fail_open`])
+    /// has no fail-open tier at all, sharded or not: the regime ends the
+    /// selection empty (sozu-proxy/sozu#1986).
     pub(crate) fn select_with_key(
         &mut self,
         key: Option<u64>,
@@ -2166,6 +2217,13 @@ impl BackendList {
                 );
                 self.fail_open_warned = false;
             }
+            if self.fail_closed_warned {
+                info!(
+                    "fail-closed: cluster recovered, {} backends now healthy",
+                    available
+                );
+                self.fail_closed_warned = false;
+            }
             self.collapse_shared_addresses();
             let picked = self.load_balancing.next_available_backend(
                 key,
@@ -2208,7 +2266,8 @@ impl BackendList {
         // itself. Ref: Amazon "Implementing Health Checks".
         //
         // An excluding selection stops before this regime: it is decided by
-        // the second, unexcluding call `select_with_key_excluding` makes.
+        // the second, unexcluding call `select_with_key_excluding` makes. A
+        // cluster with `fail_open = false` refuses below instead of routing.
         if !exclude.is_empty() {
             return (None, outcome);
         }
@@ -2229,6 +2288,40 @@ impl BackendList {
 
         if available == 0 {
             return (None, outcome);
+        }
+
+        // Fail-closed (sozu-proxy/sozu#1986): the operator declared the
+        // health checks authoritative, so the backends fail-open would route
+        // to are refused instead — HTTP answers 503, TCP closes, UDP admits
+        // no flow. Counted only here, where fail-open would have picked one:
+        // a regime with no `Normal` + `OKAY` backend refuses either way. Under
+        // `STRICT` the refusal is the shard's too, so it reports `Exhausted`,
+        // as an empty strict selection always does.
+        if !self.fail_open {
+            debug_assert!(
+                exclude.is_empty(),
+                "only the unexcluding selection reaches the fail-open regime"
+            );
+            debug_assert!(
+                self.candidates
+                    .iter()
+                    .all(|&index| !self.backends[index].borrow().can_open(now)),
+                "fail-closed refuses only backends that cannot take a connection"
+            );
+            if !self.fail_closed_warned {
+                warn!(
+                    "fail-closed: all backends unhealthy, refusing instead of routing to {} normal backends with retry-policy OKAY (fail_open = false)",
+                    available
+                );
+                self.fail_closed_warned = true;
+            }
+            count!(names::backend::FAIL_CLOSED, 1);
+            let refused = if strict {
+                ShardOutcome::Exhausted
+            } else {
+                outcome
+            };
+            return (None, refused);
         }
 
         // Latched warning + per-decision counter: the warn! fires once on
@@ -4245,6 +4338,364 @@ mod backends_test {
             allocated, 0,
             "256 sharded selections made {allocated} allocations"
         );
+    }
+
+    // ----- #1986: `fail_open = false` -----
+
+    /// The `backends.fail_open` and `backends.fail_closed` counters of this
+    /// test thread. `METRICS` is thread-local and may be shared with other
+    /// tests libtest runs on the thread, so callers compare deltas.
+    fn fail_counters() -> (i64, i64) {
+        use crate::socket::tests::proxy_count;
+        (
+            proxy_count(names::backend::FAIL_OPEN),
+            proxy_count(names::backend::FAIL_CLOSED),
+        )
+    }
+
+    /// Two primary backends a probe marked down, `Normal` with a fresh retry
+    /// policy: the fail-open regime. `fail_open` is left at the list's
+    /// default when `None`.
+    fn every_backend_down(fail_open: Option<bool>) -> BackendList {
+        let mut list = BackendList::with_seed(1986);
+        list.add_backend(unhealthy_backend("b1", 9031));
+        list.add_backend(unhealthy_backend("b2", 9032));
+        if let Some(fail_open) = fail_open {
+            list.set_fail_open(fail_open);
+        }
+        list
+    }
+
+    /// Unset and `true` keep the historical behaviour: every backend down,
+    /// the selection still routes, counted as fail-open only.
+    #[test]
+    fn fail_open_unset_or_true_still_routes_when_every_backend_is_down() {
+        let now = Instant::now();
+        for setting in [None, Some(true)] {
+            let mut list = every_backend_down(setting);
+            assert!(list.fail_open(), "{setting:?}: the list fails open");
+            let (open, closed) = fail_counters();
+            assert!(
+                list.next_available_backend(now).is_some(),
+                "{setting:?}: fail-open routes"
+            );
+            assert_eq!(fail_counters(), (open + 1, closed), "{setting:?}");
+            assert!(list.fail_open_warned && !list.fail_closed_warned);
+        }
+    }
+
+    /// `false` refuses every selection of the regime, counts each refusal,
+    /// latches its `warn!` once, and routes again from the first selection
+    /// after a backend is marked up.
+    ///
+    /// TO SEE THIS RED: delete the `if !self.fail_open` branch of
+    /// `BackendList::select_tiers`; the selection fails open and picks.
+    #[test]
+    fn fail_open_false_refuses_counts_and_recovers() {
+        let now = Instant::now();
+        let mut list = every_backend_down(Some(false));
+        let (open, closed) = fail_counters();
+        for attempt in 0..3 {
+            assert!(
+                list.next_available_backend(now).is_none(),
+                "attempt {attempt}: fail-closed selects nothing"
+            );
+            assert!(list.fail_closed_warned, "the first refusal latches");
+            assert!(!list.fail_open_warned, "nothing failed open");
+        }
+        assert_eq!(
+            fail_counters(),
+            (open, closed + 3),
+            "each refusal counts once"
+        );
+
+        list.backends[1].borrow_mut().health.status = HealthStatus::Healthy;
+        let picked = list
+            .next_available_backend(now)
+            .expect("the backend marked up serves at once");
+        assert_eq!(picked.borrow().backend_id, "b2");
+        assert!(
+            !list.fail_closed_warned,
+            "recovery clears the latch, so the next episode logs again"
+        );
+        assert_eq!(fail_counters(), (open, closed + 3), "a pick is no refusal");
+    }
+
+    /// The refusal comes before the policy is consulted, so it holds under
+    /// every load-balancing algorithm, keyed or not.
+    #[test]
+    fn fail_open_false_refuses_under_every_policy() {
+        let now = Instant::now();
+        for policy in [
+            LoadBalancingAlgorithms::RoundRobin,
+            LoadBalancingAlgorithms::Random,
+            LoadBalancingAlgorithms::LeastLoaded,
+            LoadBalancingAlgorithms::PowerOfTwo,
+            LoadBalancingAlgorithms::Hrw,
+            LoadBalancingAlgorithms::Maglev,
+        ] {
+            let mut list = sharded_list(4, policy, None);
+            list.set_fail_open(false);
+            for backend in &list.backends {
+                backend.borrow_mut().health.status = HealthStatus::Unhealthy;
+            }
+            for key in [None, Some(7)] {
+                let (picked, outcome) = list.select_with_key(key, now);
+                assert!(picked.is_none(), "{policy:?} {key:?}: refused");
+                assert_eq!(outcome, ShardOutcome::Unsharded);
+            }
+        }
+    }
+
+    /// A healthy backup is not the fail-open regime: `false` still routes to
+    /// it, and refuses once the backup is down too.
+    #[test]
+    fn fail_open_false_routes_to_a_healthy_backup_then_refuses_without_it() {
+        let now = Instant::now();
+        let mut list = every_backend_down(Some(false));
+        list.add_backend(Backend::new_at(
+            "backup",
+            SocketAddr::from(([127, 0, 0, 1], 9033)),
+            None,
+            None,
+            Some(true),
+            now,
+        ));
+        let (open, closed) = fail_counters();
+        let picked = list
+            .next_available_backend(now)
+            .expect("the backup tier serves");
+        assert_eq!(picked.borrow().backend_id, "backup");
+        assert_eq!(fail_counters(), (open, closed), "not the regime");
+
+        list.backends[2].borrow_mut().health.record_failure(1);
+        assert!(list.next_available_backend(now).is_none());
+        assert_eq!(fail_counters(), (open, closed + 1));
+    }
+
+    /// With every backend held by its retry policy as well, fail-open has
+    /// nothing to route to either: the selection is empty whatever the
+    /// setting, and `backends.fail_closed` does not count it.
+    #[test]
+    fn fail_open_false_does_not_count_a_regime_held_by_retry_back_off() {
+        let now = Instant::now();
+        let mut list = every_backend_down(Some(false));
+        for backend in &list.backends {
+            backend
+                .borrow_mut()
+                .retry_policy()
+                .fail(now, &mut rand::rng());
+        }
+        let counters = fail_counters();
+        assert!(list.next_available_backend(now).is_none());
+        assert_eq!(fail_counters(), counters, "fail-open would refuse too");
+        assert!(!list.fail_closed_warned, "no refusal of its own to log");
+    }
+
+    /// A retry's exclusion cannot reach fail-open behind `false`: the second,
+    /// unexcluding pass of `select_with_key_excluding` refuses as well, and
+    /// the refusal counts once.
+    #[test]
+    fn fail_open_false_refuses_an_excluding_selection() {
+        let now = Instant::now();
+        let mut list = every_backend_down(Some(false));
+        let exclude = [list.backends[0].borrow().address];
+        let (open, closed) = fail_counters();
+        let (picked, outcome) =
+            list.select_with_key_excluding(None, now, &exclude, RequestUnit::Request);
+        assert!(picked.is_none());
+        assert_eq!(outcome, ShardOutcome::Unsharded);
+        assert_eq!(fail_counters(), (open, closed + 1));
+    }
+
+    /// `set_fail_open` takes effect from the next selection, and a change
+    /// clears both latches; setting the same value again keeps them.
+    #[test]
+    fn set_fail_open_takes_effect_from_the_next_selection() {
+        let now = Instant::now();
+        let mut list = every_backend_down(None);
+        assert!(list.next_available_backend(now).is_some());
+        assert!(list.fail_open_warned);
+
+        list.set_fail_open(false);
+        assert!(
+            !list.fail_open_warned,
+            "a change clears the fail-open latch"
+        );
+        assert!(list.next_available_backend(now).is_none());
+        assert!(list.fail_closed_warned);
+        list.set_fail_open(false);
+        assert!(list.fail_closed_warned, "the same value keeps the latch");
+
+        list.set_fail_open(true);
+        assert!(!list.fail_closed_warned, "a change clears the latch");
+        assert!(list.next_available_backend(now).is_some());
+    }
+
+    /// `STRICT` fails open inside its shard by default; with `false` it
+    /// refuses instead, reported as an exhausted shard and counted.
+    ///
+    /// TO SEE THIS RED: test `self.fail_open` only on the unsharded path of
+    /// `BackendList::select_tiers`; a strict shard then still fails open.
+    #[test]
+    fn a_strict_shard_does_not_fail_open_inside_itself_when_fail_open_is_false() {
+        let now = Instant::now();
+        for key in 0..16u64 {
+            let mut list = sharded_list(
+                8,
+                LoadBalancingAlgorithms::RoundRobin,
+                sharding(25, 8, ShardMode::Strict),
+            );
+            list.set_fail_open(false);
+            for backend in &list.backends {
+                backend.borrow_mut().health.status = HealthStatus::Unhealthy;
+            }
+            let (open, closed) = fail_counters();
+            let (picked, outcome) = list.select_with_key(Some(key), now);
+            assert!(picked.is_none(), "key {key}: refused");
+            assert_eq!(outcome, ShardOutcome::Exhausted, "key {key}");
+            assert_eq!(fail_counters(), (open, closed + 1), "key {key}");
+        }
+    }
+
+    /// Backups sit outside every shard, so they do not serve a strict shard
+    /// whose primaries are all down, with `false` either.
+    #[test]
+    fn a_healthy_backup_does_not_serve_a_strict_shard_when_fail_open_is_false() {
+        let now = Instant::now();
+        let mut list = sharded_list(
+            8,
+            LoadBalancingAlgorithms::RoundRobin,
+            sharding(25, 8, ShardMode::Strict),
+        );
+        list.set_fail_open(false);
+        for backend in &list.backends {
+            backend.borrow_mut().health.status = HealthStatus::Unhealthy;
+        }
+        list.add_backend(Backend::new_at(
+            "healthy-backup",
+            SocketAddr::from(([127, 0, 0, 1], 23_001)),
+            None,
+            None,
+            Some(true),
+            now,
+        ));
+        let (picked, outcome) = list.select_with_key(Some(5), now);
+        assert!(picked.is_none());
+        assert_eq!(outcome, ShardOutcome::Exhausted);
+    }
+
+    /// A strict shard refused while primaries outside it are healthy is shard
+    /// isolation, not the fail-open regime: not counted as fail-closed.
+    #[test]
+    fn a_strict_refusal_outside_the_regime_is_not_counted_as_fail_closed() {
+        let now = Instant::now();
+        let key = 9;
+        let mut list = sharded_list(
+            8,
+            LoadBalancingAlgorithms::RoundRobin,
+            sharding(25, 8, ShardMode::Strict),
+        );
+        list.set_fail_open(false);
+        unhealthy_shard(&mut list, key);
+        let counters = fail_counters();
+        let (picked, outcome) = list.select_with_key(Some(key), now);
+        assert!(picked.is_none());
+        assert_eq!(outcome, ShardOutcome::Exhausted);
+        assert_eq!(fail_counters(), counters);
+        assert!(!list.fail_closed_warned);
+    }
+
+    /// `FALLBACK` with `false` has no fail-open anywhere: neither over the
+    /// whole cluster nor inside the shard. A healthy backend outside the
+    /// shard still takes the spill-over.
+    #[test]
+    fn a_fallback_shard_has_no_fail_open_anywhere_when_fail_open_is_false() {
+        let now = Instant::now();
+        let mut list = sharded_list(
+            8,
+            LoadBalancingAlgorithms::RoundRobin,
+            sharding(25, 8, ShardMode::Fallback),
+        );
+        list.set_fail_open(false);
+        for backend in &list.backends {
+            backend.borrow_mut().health.status = HealthStatus::Unhealthy;
+        }
+        let (open, closed) = fail_counters();
+        for key in 0..16u64 {
+            let (picked, outcome) = list.select_with_key(Some(key), now);
+            assert!(picked.is_none(), "key {key}: refused");
+            assert_eq!(outcome, ShardOutcome::SpilledOver, "key {key}");
+        }
+        assert_eq!(fail_counters(), (open, closed + 16));
+
+        let key = 3;
+        let shard = shard_of(&mut list, key);
+        let outsider = list
+            .backends
+            .iter()
+            .find(|backend| !shard.contains(&backend.borrow().address))
+            .cloned()
+            .expect("a backend outside the shard");
+        outsider.borrow_mut().health.status = HealthStatus::Healthy;
+        let (picked, outcome) = list.select_with_key(Some(key), now);
+        assert!(Rc::ptr_eq(
+            &picked.expect("the healthy outsider serves"),
+            &outsider
+        ));
+        assert_eq!(outcome, ShardOutcome::SpilledOver);
+    }
+
+    /// Every `BackendMap` entry point refuses a fail-closed cluster without
+    /// reserving or opening anything — TCP's connecting path, the mux's
+    /// reservation, a sticky cookie naming a down backend, and UDP's
+    /// `BackendSource` — and serves it again once `true` is set.
+    #[test]
+    fn every_backend_map_entry_point_refuses_a_fail_closed_cluster() {
+        use crate::protocol::udp::BackendSource;
+
+        let now = Instant::now();
+        let mut map = BackendMap::with_seed(1986);
+        let mut sticky = Backend::new(
+            "b1",
+            SocketAddr::from(([127, 0, 0, 1], 9041)),
+            Some("sticky-b1".to_owned()),
+            None,
+            None,
+        );
+        sticky.health.record_failure(1);
+        map.add_backend("closed", sticky);
+        map.set_fail_open_for_cluster("closed", false);
+        assert!(!map.backends["closed"].fail_open());
+
+        let refused = |result: &Result<_, BackendError>| {
+            matches!(result, Err(BackendError::NoBackendForCluster(_)))
+        };
+        assert!(refused(
+            &map.backend_from_cluster_id("closed", None, now).map(|_| ())
+        ));
+        assert!(refused(
+            &map.reserve_backend("closed", None, now).map(|_| ())
+        ));
+        assert!(refused(
+            &map.reserve_sticky_backend("closed", "sticky-b1", None, now)
+                .map(|_| ())
+        ));
+        assert!(refused(
+            &map.backend_from_cluster_id_with_key("closed", Some(7), now)
+                .map(|_| ())
+        ));
+        assert!(BackendSource::select(&mut map, "closed", Some(7), now).is_none());
+        assert_eq!(
+            map.backends["closed"].backends[0]
+                .borrow()
+                .active_connections,
+            0,
+            "a refusal reserves nothing"
+        );
+
+        map.set_fail_open_for_cluster("closed", true);
+        assert!(map.reserve_backend("closed", None, now).is_ok());
     }
 }
 

@@ -340,6 +340,8 @@ impl CommandManager {
                 shard_min_backends,
                 shard_strict,
                 max_connection_attempts,
+                fail_open: fail_open_flag,
+                no_fail_open: no_fail_open_flag,
             } => {
                 let proxy_protocol = match (send_proxy, expect_proxy) {
                     (true, true) => Some(ProxyProtocolConfig::RelayHeader),
@@ -396,6 +398,16 @@ impl CommandManager {
                 if let Some(attempts) = max_connection_attempts {
                     validate_attempts_flag(attempts)?;
                 }
+
+                // Neither flag leaves the field unset: the cluster then fails
+                // open, or follows its UDP block's legacy `fail_open`.
+                let fail_open = if fail_open_flag {
+                    Some(true)
+                } else if no_fail_open_flag {
+                    Some(false)
+                } else {
+                    None
+                };
 
                 let shard_mode = shard_strict.then_some(ShardMode::Strict as i32);
                 sozu_command_lib::config::validate_shuffle_sharding(
@@ -460,6 +472,7 @@ impl CommandManager {
                         shard_min_backends,
                         shard_mode,
                         max_connection_attempts,
+                        fail_open,
                         ..Default::default()
                     })
                     .into(),

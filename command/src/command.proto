@@ -1567,7 +1567,11 @@ message UdpHealthConfig {
     optional uint32 rise = 3 [default = 2];
     // consecutive failures before a backend is marked down
     optional uint32 fall = 4 [default = 3];
-    // when all backends are down, still forward (don't drop the flow)
+    // When every backend is down, still forward (do not drop the flow).
+    // Kept for compatibility: the cluster-level `Cluster.fail_open` is
+    // preferred and wins when both are set. Read only when
+    // `Cluster.fail_open` is unset (see `Cluster::effective_fail_open`,
+    // `command/src/proto/mod.rs`); an unset value means `true`.
     optional bool fail_open = 5 [default = true];
     // payload sent for a UDP_PROBE
     optional bytes udp_probe_payload = 6;
@@ -1701,6 +1705,24 @@ message Cluster {
     // `connect_timeout`, or reporting a socket error. Between 1 and 255.
     // `None` (field absent) inherits the global value.
     optional uint32 max_connection_attempts = 23;
+    // What selection does when no backend of the cluster can take a
+    // connection although some would be tried but for their health check:
+    // every primary and backup backend is marked down by its health check,
+    // and at least one is `Normal` with a retry policy that allows a try
+    // (sozu-proxy/sozu#1986). `true` routes to those backends anyway,
+    // health ignored (fail-open). `false` selects nothing, so an HTTP request
+    // is answered `503`, a TCP connection is closed and a new UDP flow is not
+    // admitted, each refusal counted in `backends.fail_closed`; traffic
+    // resumes from the first backend marked up again. With
+    // `shard_mode = STRICT`, `false` also skips the fail-open inside the
+    // client's shard.
+    //
+    // Unset: on a cluster with a `udp` block, the legacy
+    // `udp.health.fail_open` when it is set, `true` otherwise; `true` on
+    // every other cluster. The field wins over `udp.health.fail_open`. The
+    // generated getter knows nothing of that fallback: read it through
+    // `Cluster::effective_fail_open` (`command/src/proto/mod.rs`).
+    optional bool fail_open = 24 [default = true];
 }
 
 // See `Cluster.shard_mode`.

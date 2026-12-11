@@ -3825,6 +3825,13 @@ impl Server {
                 cluster.shard_mode,
             ),
         );
+        // Every `AddCluster` sets it, so an upsert that drops `fail_open`
+        // restores the default, and the state a new worker replays carries
+        // it like any other cluster field (sozu-proxy/sozu#1986). A UDP
+        // cluster reaches the same `BackendList` through
+        // `BackendSource for BackendMap`, which is how the legacy
+        // `udp.health.fail_open` the helper falls back on takes effect.
+        backends.set_fail_open_for_cluster(&cluster.cluster_id, cluster.effective_fail_open());
         // A UDP cluster carries no `health_check`: its health lives in
         // `udp.health`, so every `AddCluster` it receives clears the HTTP/TCP
         // health check, and clearing it resets the backends its probes marked
@@ -9930,6 +9937,210 @@ mod remove_health_check_tests {
             backend_is_healthy(&server),
             "the prober is switched off: nothing would mark the backend UP again, the reset must apply"
         );
+    }
+}
+
+/// `Cluster.fail_open` reaches the worker's backend list on every
+/// `AddCluster`, falls back on the legacy `udp.health.fail_open` of a UDP
+/// cluster, and survives the initial state a new worker replays
+/// (sozu-proxy/sozu#1986).
+#[cfg(test)]
+mod fail_open_tests {
+    use sozu_command::{
+        proto::command::{
+            AddBackend, HealthCheckConfig, LoadBalancingParams, UdpClusterConfig, UdpHealthConfig,
+            UdpHealthMode,
+        },
+        state::ConfigState,
+    };
+
+    use super::listener_lifecycle_tests::bare_server;
+    use super::*;
+    use crate::protocol::udp::BackendSource;
+
+    const CLUSTER: &str = "fail-closed";
+
+    /// A cluster with `fail_open`, and a `udp` block whose health carries
+    /// `legacy` when `udp` is set. Without a `udp` block it carries an HTTP
+    /// health check, as a cluster that refuses on its verdict does: an
+    /// upsert without one would reset the backends a probe marked down
+    /// (#1811), and the selections below would succeed for that reason.
+    fn cluster(fail_open: Option<bool>, udp: Option<Option<bool>>) -> Cluster {
+        let health_check = udp.is_none().then(|| HealthCheckConfig {
+            uri: "/livez".to_owned(),
+            interval: 1,
+            timeout: 1,
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            ..Default::default()
+        });
+        Cluster {
+            cluster_id: CLUSTER.to_owned(),
+            fail_open,
+            health_check,
+            udp: udp.map(|legacy| UdpClusterConfig {
+                health: Some(UdpHealthConfig {
+                    mode: Some(UdpHealthMode::TcpProbe as i32),
+                    fail_open: legacy,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn add_cluster_request(cluster: Cluster) -> WorkerRequest {
+        WorkerRequest {
+            id: "test-add-cluster".to_owned(),
+            content: RequestType::AddCluster(cluster).into(),
+        }
+    }
+
+    fn add_backend_request() -> WorkerRequest {
+        WorkerRequest {
+            id: "test-add-backend".to_owned(),
+            content: RequestType::AddBackend(AddBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: format!("{CLUSTER}-0"),
+                address: SocketAddr::from(([127, 0, 0, 1], 23_200)).into(),
+                load_balancing_parameters: Some(LoadBalancingParams::default()),
+                sticky_id: None,
+                backup: None,
+                unix_path: None,
+            })
+            .into(),
+        }
+    }
+
+    /// Mark the cluster's backend down, as a probe does.
+    fn mark_down(server: &Server) {
+        server.backends.borrow().backends[CLUSTER].backends[0]
+            .borrow_mut()
+            .health
+            .record_failure(1);
+    }
+
+    fn worker_fail_open(server: &Server) -> bool {
+        server.backends.borrow().backends[CLUSTER].fail_open()
+    }
+
+    fn backend_is_down(server: &Server) -> bool {
+        !server.backends.borrow().backends[CLUSTER].backends[0]
+            .borrow()
+            .health
+            .is_healthy()
+    }
+
+    /// Whether a selection of the cluster finds a backend: the mux's
+    /// reservation, released at once.
+    fn selects(server: &Server) -> bool {
+        let reserved = server
+            .backends
+            .borrow_mut()
+            .reserve_backend(CLUSTER, None, Instant::now());
+        reserved
+            .map(|backend| {
+                backend.borrow_mut().dec_connections();
+            })
+            .is_ok()
+    }
+
+    /// Every `AddCluster` sets the switch: `false` refuses with every backend
+    /// down, and an upsert that drops the field restores fail-open.
+    ///
+    /// TO SEE THIS RED: delete the `set_fail_open_for_cluster` call from
+    /// `Server::add_cluster`; the first assertion fails.
+    #[test]
+    fn add_cluster_sets_fail_open_and_an_upsert_without_it_restores_the_default() {
+        let mut server = bare_server();
+        server.notify_proxys(add_cluster_request(cluster(Some(false), None)));
+        server.notify_proxys(add_backend_request());
+        mark_down(&server);
+        assert!(!worker_fail_open(&server), "AddCluster sets false");
+        assert!(!selects(&server), "fail-closed refuses");
+
+        server.notify_proxys(add_cluster_request(cluster(None, None)));
+        assert!(
+            backend_is_down(&server),
+            "the upsert keeps the probe's verdict"
+        );
+        assert!(worker_fail_open(&server), "unset is true");
+        assert!(selects(&server), "fail-open routes again");
+
+        server.notify_proxys(add_cluster_request(cluster(Some(false), None)));
+        assert!(!selects(&server));
+        server.notify_proxys(add_cluster_request(cluster(Some(true), None)));
+        assert!(backend_is_down(&server));
+        assert!(selects(&server), "explicit true routes");
+    }
+
+    /// A UDP cluster without the cluster key follows the legacy
+    /// `udp.health.fail_open`, the cluster key wins over it, and an unset
+    /// legacy value means `true`. The UDP datapath selects through
+    /// `BackendSource for BackendMap`, which sees the same switch.
+    #[test]
+    fn a_udp_cluster_falls_back_on_the_legacy_udp_health_fail_open() {
+        let cases = [
+            (None, Some(false), false),
+            (None, Some(true), true),
+            (None, None, true),
+            (Some(true), Some(false), true),
+            (Some(false), Some(true), false),
+            (Some(false), None, false),
+        ];
+        for (fail_open, legacy, expected) in cases {
+            let mut server = bare_server();
+            server.notify_proxys(add_cluster_request(cluster(fail_open, Some(legacy))));
+            server.notify_proxys(add_backend_request());
+            mark_down(&server);
+            assert_eq!(
+                worker_fail_open(&server),
+                expected,
+                "Cluster.fail_open {fail_open:?}, udp.health.fail_open {legacy:?}"
+            );
+            let flow = BackendSource::select(
+                &mut *server.backends.borrow_mut(),
+                CLUSTER,
+                Some(7),
+                Instant::now(),
+            );
+            assert_eq!(
+                flow.is_some(),
+                expected,
+                "a new UDP flow is admitted only when the cluster fails open \
+                 ({fail_open:?}, {legacy:?})"
+            );
+        }
+    }
+
+    /// A worker started later, or a replacement after a crash, is configured
+    /// from the main process's `InitialState`: the field rides in its
+    /// `AddCluster`.
+    ///
+    /// TO SEE THIS RED: drop the field in `Server::add_cluster` (pass `true`
+    /// to `set_fail_open_for_cluster`); the replayed worker fails open.
+    #[test]
+    fn a_new_worker_replays_fail_open_from_the_initial_state() {
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&RequestType::AddCluster(cluster(Some(false), None)).into())
+            .expect("the cluster is valid");
+        state
+            .dispatch(&add_backend_request().content)
+            .expect("the backend is valid");
+        let initial_state = state.produce_initial_state();
+
+        let mut server = bare_server();
+        server
+            .replay_initial_state(initial_state)
+            .expect("the new worker replays the state");
+        assert!(
+            !worker_fail_open(&server),
+            "the replayed cluster keeps fail_open = false"
+        );
+        mark_down(&server);
+        assert!(!selects(&server));
     }
 }
 

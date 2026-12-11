@@ -734,6 +734,13 @@ load_balancing = "ROUND_ROBIN"
 # shard_percent = 25
 # shard_min_backends = 8
 # shard_mode = "FALLBACK"
+# When health checks mark every backend down: true (default) routes to them
+# anyway (fail-open, counted in backends.fail_open); false refuses — HTTP 503,
+# TCP close, no new UDP flow — without contacting any backend, counted in
+# backends.fail_closed, until a probe marks one backend up again. On a UDP
+# cluster it wins over the legacy udp.health.fail_open. See "Fail-open and
+# fail-closed" in doc/configure.md.
+# fail_open = true
 
 # frontends configuration
 # this specifies which listeners; domains, certificates that will be configured for a cluster

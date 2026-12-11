@@ -3733,6 +3733,14 @@ pub struct FileClusterConfig {
     /// the global value. See [`validate_max_connection_attempts`].
     #[serde(default)]
     pub max_connection_attempts: Option<u32>,
+    /// What selection does when health checks hold every backend down
+    /// (sozu-proxy/sozu#1986). `true` routes to the backends anyway (the
+    /// historical fail-open); `false` refuses: HTTP answers 503, TCP closes,
+    /// UDP admits no new flow. Unset: `true`, or on a UDP cluster the legacy
+    /// `udp.health.fail_open` when that is set; this key wins over it. See
+    /// `Cluster::effective_fail_open` (`command/src/proto/mod.rs`).
+    #[serde(default)]
+    pub fail_open: Option<bool>,
 }
 
 /// UDP backend health-check configuration, parsed from
@@ -3747,6 +3755,9 @@ pub struct FileUdpHealthConfig {
     pub tcp_port: Option<u32>,
     pub rise: Option<u32>,
     pub fall: Option<u32>,
+    /// Kept for compatibility: the cluster-level `fail_open`
+    /// ([`FileClusterConfig::fail_open`]) is preferred and wins when both are
+    /// set. Read only when the cluster key is unset.
     pub fail_open: Option<bool>,
     /// hex-free literal payload sent for a UDP probe.
     pub udp_probe_payload: Option<String>,
@@ -4206,6 +4217,7 @@ impl FileClusterConfig {
                     shard_min_backends: self.shard_min_backends,
                     shard_mode: self.shard_mode,
                     max_connection_attempts: self.max_connection_attempts,
+                    fail_open: self.fail_open,
                 }))
             }
             FileClusterProtocolConfig::Http => {
@@ -4264,6 +4276,7 @@ impl FileClusterConfig {
                     shard_min_backends: self.shard_min_backends,
                     shard_mode: self.shard_mode,
                     max_connection_attempts: self.max_connection_attempts,
+                    fail_open: self.fail_open,
                 }))
             }
         }
@@ -4526,6 +4539,9 @@ pub struct HttpClusterConfig {
     /// See [`FileClusterConfig::max_connection_attempts`].
     #[serde(default)]
     pub max_connection_attempts: Option<u32>,
+    /// See [`FileClusterConfig::fail_open`].
+    #[serde(default)]
+    pub fail_open: Option<bool>,
 }
 
 impl HttpClusterConfig {
@@ -4564,6 +4580,7 @@ impl HttpClusterConfig {
                 shard_min_backends: self.shard_min_backends,
                 shard_mode: self.shard_mode.map(|mode| mode as i32),
                 max_connection_attempts: self.max_connection_attempts,
+                fail_open: self.fail_open,
             })
             .into(),
         ];
@@ -4704,6 +4721,9 @@ pub struct TcpClusterConfig {
     /// See [`FileClusterConfig::max_connection_attempts`].
     #[serde(default)]
     pub max_connection_attempts: Option<u32>,
+    /// See [`FileClusterConfig::fail_open`].
+    #[serde(default)]
+    pub fail_open: Option<bool>,
 }
 
 impl TcpClusterConfig {
@@ -4743,6 +4763,7 @@ impl TcpClusterConfig {
                 shard_min_backends: self.shard_min_backends,
                 shard_mode: self.shard_mode.map(|mode| mode as i32),
                 max_connection_attempts: self.max_connection_attempts,
+                fail_open: self.fail_open,
             })
             .into(),
         ];
@@ -9507,6 +9528,7 @@ mod tests {
             [clusters.dns]
             protocol       = "tcp"
             load_balancing = "HRW"
+            fail_open      = true
             frontends = [
               { address = "0.0.0.0:53" }
             ]
@@ -9526,7 +9548,6 @@ mod tests {
             tcp_port  = 53
             rise      = 2
             fall      = 3
-            fail_open = true
         "#;
 
         let file_config: FileConfig =
@@ -11524,6 +11545,89 @@ mod tests {
         assert_eq!(ServerConfig::from(&set).max_connection_attempts, Some(2));
         assert_eq!(cluster_attempts(&set), Some(7));
         assert_eq!(add_cluster_attempts(&set), Some(7));
+    }
+
+    /// `fail_open` is unset by default and read from the cluster table of an
+    /// HTTP, a TCP and a UDP cluster; on a UDP cluster the legacy
+    /// `udp.health.fail_open` decides only while the cluster key is unset
+    /// (sozu-proxy/sozu#1986).
+    #[test]
+    fn fail_open_parses_from_the_cluster_table_and_wins_over_udp_health() {
+        let add_cluster = |listener: &str, protocol: &str, frontend: &str, cluster: &str| {
+            let toml_content = format!(
+                r#"
+            command_socket = "/tmp/sozu.sock"
+            saved_state    = "./state.json"
+            worker_count   = 1
+
+            [[listeners]]
+            protocol = "{listener}"
+            address  = "127.0.0.1:8080"
+
+            [clusters.api]
+            protocol       = "{protocol}"
+            load_balancing = "ROUND_ROBIN"
+            frontends = [ {{ address = "127.0.0.1:8080"{frontend} }} ]
+            backends = [ {{ address = "10.0.0.1:8080" }} ]
+            {cluster}
+        "#
+            );
+            let file_config: FileConfig =
+                toml::from_str(&toml_content).expect("Could not parse TOML config");
+            ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .expect("the configuration loads")
+                .generate_config_messages()
+                .expect("Could not generate config messages")
+                .into_iter()
+                .find_map(|message| match message.content.request_type {
+                    Some(RequestType::AddCluster(cluster)) => Some(cluster),
+                    _ => None,
+                })
+                .expect("the cluster is added")
+        };
+        let http =
+            |cluster: &str| add_cluster("http", "http", r#", hostname = "example.com""#, cluster);
+        let tcp = |cluster: &str| add_cluster("tcp", "tcp", "", cluster);
+        let udp = |cluster: &str| add_cluster("udp", "tcp", "", cluster);
+
+        for (name, added) in [("http", http("")), ("tcp", tcp("")), ("udp", udp(""))] {
+            assert_eq!(added.fail_open, None, "{name}: unset by default");
+            assert!(added.effective_fail_open(), "{name}: unset fails open");
+        }
+        for (name, build) in [
+            ("http", &http as &dyn Fn(&str) -> Cluster),
+            ("tcp", &tcp),
+            ("udp", &udp),
+        ] {
+            let closed = build("fail_open = false");
+            assert_eq!(closed.fail_open, Some(false), "{name}");
+            assert!(!closed.effective_fail_open(), "{name}");
+            let open = build("fail_open = true");
+            assert_eq!(open.fail_open, Some(true), "{name}");
+            assert!(open.effective_fail_open(), "{name}");
+        }
+
+        let legacy = udp("[clusters.api.udp.health]\nfail_open = false");
+        assert_eq!(legacy.fail_open, None);
+        assert!(
+            !legacy.effective_fail_open(),
+            "the legacy UDP key decides while the cluster key is unset"
+        );
+        let both = udp("fail_open = true\n[clusters.api.udp.health]\nfail_open = false");
+        assert_eq!(both.fail_open, Some(true));
+        assert!(both.effective_fail_open(), "the cluster key wins");
+
+        let parse = |value: &str| {
+            toml::from_str::<FileConfig>(&format!(
+                "[clusters.api]\nprotocol = \"http\"\nfail_open = {value}\nfrontends = []\nbackends = []\n"
+            ))
+        };
+        assert!(
+            parse("false").is_ok(),
+            "the same table with a boolean parses"
+        );
+        assert!(parse("\"no\"").is_err(), "fail_open is a boolean");
     }
 
     /// A budget allowing no attempt, or more than the attempt counters hold,

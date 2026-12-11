@@ -55,6 +55,11 @@ pub mod backend {
     pub const RESPONSE_TIME: &str = "backend_response_time";
     pub const REQUESTS: &str = "requests";
     pub const FAIL_OPEN: &str = "backends.fail_open";
+    /// A selection refused because the cluster's `fail_open = false`: health
+    /// checks held every backend down, and fail-open would have routed to one
+    /// of them (sozu-proxy/sozu#1986). HTTP answers 503, TCP closes, UDP
+    /// admits no flow. Unlabelled, like [`FAIL_OPEN`].
+    pub const FAIL_CLOSED: &str = "backends.fail_closed";
     /// Shuffle sharding (sozu-proxy/sozu#524), per cluster: a selection whose
     /// client shard had no backend able to take a connection, and which the
     /// cluster's `FALLBACK` mode sent to a backend outside the shard.
