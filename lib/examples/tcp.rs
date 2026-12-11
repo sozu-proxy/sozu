@@ -53,6 +53,7 @@ fn main() -> anyhow::Result<()> {
         sticky_id: None,
         backup: None,
         unix_path: None,
+        max_connections: None,
     };
 
     // a backend belongs to its cluster: the worker refuses one of an unknown cluster

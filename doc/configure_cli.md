@@ -77,6 +77,25 @@ domain socket backends" in `doc/configure.md`):
 sozu --config /etc/sozu/config.toml backend add --address 127.0.0.1:10001 --unix-path /run/app/http.sock --backend-id <my_backend_id> --id <my_cluster_id>
 ```
 
+`--max-connections <n>` caps the connections each worker keeps open to the
+backend: at its cap it takes no new connection until one closes, and when every
+usable backend of the cluster is at its cap, HTTP answers 503 and TCP closes.
+Without the option the backend inherits the cluster's
+`--max-connections-per-backend` given to `cluster add` (unlimited when that is
+unset or `0`); `--max-connections 0` makes it unlimited whatever the cluster
+default. The bound a backend sees is `worker_count × n` (see "Per-backend
+connection caps" in `doc/configure.md`):
+
+```bash
+sozu --config /etc/sozu/config.toml cluster add --id <my_cluster_id> --load-balancing-policy least_loaded --max-connections-per-backend 64
+sozu --config /etc/sozu/config.toml backend add --address 127.0.0.1:3001 --backend-id <my_backend_id> --id <my_cluster_id> --max-connections 16
+```
+
+Re-sending `backend add` for the same id and address replaces the backend's
+cap in place, and re-sending `cluster add` replaces the cluster default: a
+`cluster add` without `--max-connections-per-backend` leaves the backends
+without a cap of their own unlimited.
+
 ### Add http frontend
 
 And an http listener:

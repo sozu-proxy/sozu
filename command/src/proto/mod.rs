@@ -246,6 +246,10 @@ impl std::fmt::Debug for command::Cluster {
             .field("shard_mode", &self.shard_mode)
             .field("max_connection_attempts", &self.max_connection_attempts)
             .field("fail_open", &self.fail_open)
+            .field(
+                "max_connections_per_backend",
+                &self.max_connections_per_backend,
+            )
             .finish_non_exhaustive()
     }
 }

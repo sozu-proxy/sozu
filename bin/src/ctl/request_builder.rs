@@ -293,6 +293,7 @@ impl CommandManager {
                 sticky_id,
                 backup,
                 unix_path,
+                max_connections,
             } => self.send_request(
                 RequestType::add_backend(AddBackend {
                     cluster_id: id,
@@ -302,6 +303,7 @@ impl CommandManager {
                     sticky_id,
                     backup,
                     unix_path,
+                    max_connections,
                 })
                 .into(),
             ),
@@ -342,6 +344,7 @@ impl CommandManager {
                 max_connection_attempts,
                 fail_open: fail_open_flag,
                 no_fail_open: no_fail_open_flag,
+                max_connections_per_backend,
             } => {
                 let proxy_protocol = match (send_proxy, expect_proxy) {
                     (true, true) => Some(ProxyProtocolConfig::RelayHeader),
@@ -473,6 +476,7 @@ impl CommandManager {
                         shard_mode,
                         max_connection_attempts,
                         fail_open,
+                        max_connections_per_backend,
                         ..Default::default()
                     })
                     .into(),

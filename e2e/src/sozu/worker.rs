@@ -503,6 +503,7 @@ impl Worker {
             sticky_id,
             backup: None,
             unix_path: None,
+            max_connections: None,
         }
     }
 }

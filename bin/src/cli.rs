@@ -680,6 +680,11 @@ pub enum ClusterCmd {
         #[clap(long = "no-fail-open", action = ArgAction::SetTrue, overrides_with = "fail_open",
                help = "When health checks mark every backend down, refuse: answer 503 (HTTP), close the connection (TCP) or drop the new flow (UDP)")]
         no_fail_open: bool,
+        #[clap(
+            long = "max-connections-per-backend",
+            help = "Default cap on the connections each worker keeps open to one backend of this cluster, for every backend without its own --max-connections. A backend at its cap takes no new connection; when every usable backend is at its cap, HTTP answers 503 and TCP closes. 0 or unset: unlimited."
+        )]
+        max_connections_per_backend: Option<u32>,
     },
     #[clap(
         name = "h2",
@@ -871,6 +876,11 @@ pub enum BackendCmd {
                     the backend and must be unique in the cluster"
         )]
         unix_path: Option<String>,
+        #[clap(
+            long = "max-connections",
+            help = "Cap on the connections each worker keeps open to this backend. At its cap the backend takes no new connection until one closes. Unset: inherit the cluster's max_connections_per_backend; 0: unlimited."
+        )]
+        max_connections: Option<u32>,
     },
 }
 
@@ -2952,5 +2962,92 @@ mod tests {
                 "`--load-balancing-policy` help names `{token}`, which the parser rejects. help:\n{help}"
             );
         }
+    }
+
+    /// `sozu backend add --max-connections` and `sozu cluster add
+    /// --max-connections-per-backend` reach their parsed command, and both
+    /// stay unset when not given, so a backend inherits the cluster default
+    /// and a cluster stays unlimited (sozu-proxy/sozu#1984).
+    #[test]
+    fn backend_and_cluster_add_parse_their_connection_caps() {
+        use clap::Parser;
+
+        use super::*;
+
+        let backend_cap = |extra: &[&str]| {
+            let mut argv = vec![
+                "sozu",
+                "backend",
+                "add",
+                "--id",
+                "app",
+                "--backend-id",
+                "app-0",
+                "--address",
+                "127.0.0.1:8080",
+            ];
+            argv.extend_from_slice(extra);
+            match Args::try_parse_from(argv).expect("backend add parses").cmd {
+                SubCmd::Backend {
+                    cmd:
+                        BackendCmd::Add {
+                            max_connections, ..
+                        },
+                } => max_connections,
+                other => panic!("expected backend add, got {other:?}"),
+            }
+        };
+        assert_eq!(backend_cap(&[]), None, "unset inherits the cluster default");
+        assert_eq!(backend_cap(&["--max-connections", "0"]), Some(0));
+        assert_eq!(backend_cap(&["--max-connections", "64"]), Some(64));
+        assert!(
+            Args::try_parse_from([
+                "sozu",
+                "backend",
+                "add",
+                "--id",
+                "app",
+                "--backend-id",
+                "app-0",
+                "--address",
+                "127.0.0.1:8080",
+                "--max-connections",
+                "-1",
+            ])
+            .is_err(),
+            "a negative cap must not parse"
+        );
+
+        let cluster_cap = |extra: &[&str]| {
+            let mut argv = vec![
+                "sozu",
+                "cluster",
+                "add",
+                "--id",
+                "app",
+                "--load-balancing-policy",
+                "round_robin",
+            ];
+            argv.extend_from_slice(extra);
+            match Args::try_parse_from(argv).expect("cluster add parses").cmd {
+                SubCmd::Cluster {
+                    cmd:
+                        ClusterCmd::Add {
+                            max_connections_per_backend,
+                            ..
+                        },
+                } => max_connections_per_backend,
+                other => panic!("expected cluster add, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            cluster_cap(&[]),
+            None,
+            "unset leaves the backends unlimited"
+        );
+        assert_eq!(
+            cluster_cap(&["--max-connections-per-backend", "32"]),
+            Some(32)
+        );
     }
 }

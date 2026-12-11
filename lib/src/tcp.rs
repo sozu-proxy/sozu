@@ -4000,6 +4000,7 @@ mod tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             };
 
             // A backend belongs to its cluster: add the cluster first.
@@ -4040,6 +4041,7 @@ mod tests {
                 sticky_id: None,
                 backup: None,
                 unix_path: None,
+                max_connections: None,
             };
             command
                 .write_message(&WorkerRequest {

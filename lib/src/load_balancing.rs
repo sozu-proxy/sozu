@@ -1743,6 +1743,7 @@ mod test {
             connection_time: PeakEWMA::new(Instant::now()),
             health: HealthState::default(),
             unix_path: None,
+            max_connections: None,
         }
     }
 

@@ -1754,6 +1754,12 @@ message Cluster {
     // generated getter knows nothing of that fallback: read it through
     // `Cluster::effective_fail_open` (`command/src/proto/mod.rs`).
     optional bool fail_open = 24 [default = true];
+    // Default per-backend connection cap of this cluster's backends
+    // (sozu-proxy/sozu#1984), for every backend whose own
+    // `AddBackend.max_connections` is absent. `None` (field absent) or
+    // `Some(0)` leaves those backends unlimited. Counted per worker, like the
+    // per-backend value it defaults; see `AddBackend.max_connections`.
+    optional uint32 max_connections_per_backend = 25;
 }
 
 // See `Cluster.shard_mode`.
@@ -1918,6 +1924,21 @@ message AddBackend {
     // A backend with `unix_path` is carried by `Request.add_unix_backend`,
     // never by `Request.add_backend` (see there).
     optional string unix_path = 7;
+    // The most connections each worker keeps open to this backend at once
+    // (sozu-proxy/sozu#1984). A backend at its cap is left out of every
+    // selection until one of its connections closes; when every backend the
+    // selection could use is at its cap, nothing is selected: HTTP answers
+    // `503`, TCP closes the client connection. That is not a health event:
+    // the backend stays up and its retry policy is untouched. Same
+    // three-state semantics as `Cluster.max_connections_per_ip`: `None`
+    // (field absent) inherits the cluster's `max_connections_per_backend`,
+    // `Some(0)` is explicitly unlimited for this backend, `Some(n > 0)` caps
+    // it at `n`. Counted per worker, so the bound across the proxy is
+    // `worker_count * n`. Caps connections, not requests: an HTTP/2 backend
+    // connection carrying many streams, or an idle keep-alive connection a
+    // client session holds for reuse, counts once. Not applied to UDP, whose
+    // flows open no backend connection.
+    optional uint32 max_connections = 8;
 }
 
 // remove an existing backend

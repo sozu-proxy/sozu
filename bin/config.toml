@@ -754,6 +754,14 @@ load_balancing = "ROUND_ROBIN"
 # cluster it wins over the legacy udp.health.fail_open. See "Fail-open and
 # fail-closed" in doc/configure.md.
 # fail_open = true
+# Default cap on the connections EACH WORKER keeps open to one backend of this
+# cluster, for every backend without its own `max_connections` below; the
+# bound a backend sees is worker_count x the cap. A backend at its cap takes
+# no new connection until one closes; when every usable backend is at its
+# cap, HTTP answers 503 and TCP closes, without failing open. Unset or 0:
+# unlimited. Not applied to UDP. See "Per-backend connection caps" in
+# doc/configure.md.
+# max_connections_per_backend = 64
 
 # frontends configuration
 # this specifies which listeners; domains, certificates that will be configured for a cluster
@@ -803,6 +811,8 @@ frontends = [
 # - address: IP and port of the backend server
 # - weight: weight used by the load balancing algorithm
 # - sticky-id: sticky session identifier
+# - max_connections: per-worker cap on this backend's connections; unset
+#   inherits max_connections_per_backend, 0 is unlimited
 backends = [
     { address = "127.0.0.1:1026", backend_id = "the-backend-to-my-app" }
 ]

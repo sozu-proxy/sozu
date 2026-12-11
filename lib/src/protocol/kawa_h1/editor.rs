@@ -1382,9 +1382,10 @@ pub struct HttpContext {
     /// which case the access log emits `message: None` as before.
     pub access_log_message: Option<&'static str>,
     /// The routed cluster has backends, but none could be selected for this
-    /// request — every one failing its health check or backing off after
-    /// connection failures — so Sōzu answered 503 without contacting one.
-    /// That is a backend outage, not a routing miss: the H2 RST caps count
+    /// request — every one failing its health check, backing off after
+    /// connection failures, or at its `max_connections` — so Sōzu answered
+    /// 503 without contacting one. That is a backend outage or saturation,
+    /// not a routing miss: the H2 RST caps count
     /// such a stream as routed to a backend (`routed_to_a_backend`,
     /// `lib/src/protocol/mux/h2.rs`). Request-scoped: `reset` clears it.
     pub backends_unavailable: bool,
