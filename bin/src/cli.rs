@@ -271,6 +271,18 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectionAttemptsCmd,
     },
+    /// Run a companion connector from this binary. Built behind a Cargo
+    /// feature per connector so production binaries stay lean; without the
+    /// feature the subcommand does not exist.
+    #[cfg(feature = "connector-pulsar")]
+    #[clap(
+        name = "connector",
+        about = "run a companion connector from this binary"
+    )]
+    Connector {
+        #[clap(subcommand)]
+        cmd: ConnectorCmd,
+    },
     /// Publish proxy events to an external system. Built behind a Cargo
     /// feature per exporter so production binaries stay lean; without the
     /// feature the subcommand does not exist.
@@ -3156,5 +3168,26 @@ pub enum ExporterCmd {
         /// with the global one whatever the flag is called.
         #[clap(short = 'e', long = "exporter-config")]
         exporter_config: PathBuf,
+    },
+}
+
+/// Connectors available in this build. One variant per `connector-*` feature.
+#[cfg(feature = "connector-pulsar")]
+#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
+pub enum ConnectorCmd {
+    /// Consume a Pulsar topic and apply the requests it carries to Sōzu.
+    ///
+    /// The reverse direction to `sozu exporter pulsar`, which publishes
+    /// Sōzu's own events to a topic.
+    #[clap(name = "pulsar", about = "apply requests from a Pulsar topic to Sōzu")]
+    Pulsar {
+        /// Path to the connector's configuration file. Omitted, the connector
+        /// searches its usual locations, as the standalone binary does.
+        ///
+        /// Named `--connector-config`, not `--config`: clap identifies an
+        /// argument by its field id, and `sozu` already has a global
+        /// `-c/--config` of a different type.
+        #[clap(short = 'n', long = "connector-config")]
+        connector_config: Option<PathBuf>,
     },
 }

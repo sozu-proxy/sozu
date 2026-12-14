@@ -146,3 +146,9 @@ tui = [
 # `sozu-pulsar-connector`, behind a blocking entry point that owns its runtime,
 # so the no-`async fn`-in-`bin/` rule still holds here.
 exporter-pulsar = ["dep:sozu-pulsar-connector", "dep:hostname"]
+
+# `sozu connector pulsar` (#2002): run the companion connector from this
+# binary instead of shipping a second artifact. Same model as the exporter
+# above — the connector crate owns every `async fn` behind a blocking entry
+# point — and off by default for the same reason.
+connector-pulsar = ["dep:sozu-pulsar-connector"]

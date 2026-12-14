@@ -42,6 +42,9 @@ pub enum CtlError {
     #[cfg(feature = "exporter-pulsar")]
     #[error("the pulsar exporter failed: {0}")]
     Exporter(sozu_pulsar_connector::exporter::Error),
+    #[cfg(feature = "connector-pulsar")]
+    #[error("the pulsar connector failed: {0}")]
+    Connector(sozu_pulsar_connector::Error),
     #[error("failed to load config: {0}")]
     LoadConfig(ConfigError),
     #[error("could not create channel to Sōzu. Are you sure the proxy is up?: {0}")]
@@ -189,6 +192,14 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     // connects eagerly and would refuse to start whenever the proxy is down.
     // The exporter is supposed to outlive that: it waits for the events socket
     // to appear and reconnects across a main upgrade.
+    #[cfg(feature = "connector-pulsar")]
+    if let SubCmd::Connector { cmd } = args.cmd {
+        // Same reasoning as the exporter below: a connector talks to Sōzu
+        // through its own pooled client, not through this channel, so it must
+        // not be gated on `CommandManager::new` reaching the command socket.
+        return run_connector(cmd);
+    }
+
     #[cfg(feature = "exporter-pulsar")]
     if let SubCmd::Exporter { cmd } = args.cmd {
         return run_exporter(&config, cmd);
@@ -384,6 +395,22 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 
     channel.blocking().map_err(CtlError::BlockChannel)?;
     Ok(channel)
+}
+
+#[cfg(feature = "connector-pulsar")]
+/// Run a companion connector in the foreground until it is interrupted.
+///
+/// As for the exporter, `bin/` only parses arguments: the connector crate owns
+/// its tokio runtime behind a blocking entry point, so the
+/// no-`async fn`-in-`bin/` rule holds.
+fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
+    match cmd {
+        cli::ConnectorCmd::Pulsar { connector_config } => {
+            // Verbosity 2 == INFO, matching what the standalone binary gives
+            // for `-vv`; the connector configures its own logging from there.
+            sozu_pulsar_connector::run(connector_config, 2).map_err(CtlError::Connector)
+        }
+    }
 }
 
 #[cfg(feature = "exporter-pulsar")]
