@@ -23,6 +23,14 @@ url = "pulsar+ssl://..."
 token = ""
 # Topic to listen to.
 topic = "persistent://tenant/namespace/topic"
+# A `pulsar+ssl://` broker must present a certificate valid for the address
+# the connector dials: the host of `url`, and each broker's advertised address. By default it is verified against the system trust store; to trust
+# a private CA instead, name a PEM file of its certificates.
+# tls-trust-certs = "/etc/sozu-pulsar-connector/broker-ca.pem"
+# Accept any broker certificate without verifying it. Never in production:
+# anyone on the path to the broker could read `token` and send requests that
+# the connector applies to Sōzu. Mutually exclusive with `tls-trust-certs`.
+# tls-allow-insecure-connection = false
 
 [pulsar.retry]
 # Duration between considering that a connection has timeout is milliseconds

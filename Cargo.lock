@@ -5746,6 +5746,7 @@ dependencies = [
  "paw",
  "prometheus",
  "prost",
+ "rustls",
  "sentry",
  "sentry-tracing",
  "serde",
