@@ -67,6 +67,19 @@ pub struct Pulsar {
     /// Pulsar retry options
     #[serde(rename = "retry")]
     pub retry: Retry,
+    /// PEM file of the certificate authorities that sign the broker's
+    /// certificate, trusted instead of the system store. Absent, a
+    /// `pulsar+ssl://` broker must present a certificate the system trust
+    /// store accepts for the address the connector dials: the host of `url`,
+    /// and each broker's advertised address after a lookup.
+    #[serde(rename = "tls-trust-certs", default)]
+    pub tls_trust_certs: Option<PathBuf>,
+    /// Accept any broker certificate without verifying it. Off by default:
+    /// with it on, anyone on the path to the broker can read `token` and send
+    /// the connector requests it applies to Sōzu. Never set it together with
+    /// `tls-trust-certs`.
+    #[serde(rename = "tls-allow-insecure-connection", default)]
+    pub tls_allow_insecure_connection: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -174,5 +187,59 @@ impl ConnectorConfiguration {
             .map_err(Error::Build)?
             .try_deserialize()
             .map_err(Error::Serialize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use config::FileFormat;
+
+    use super::*;
+
+    fn parse(section: &str) -> Pulsar {
+        Config::builder()
+            .add_source(File::from_str(section, FileFormat::Toml))
+            .build()
+            .expect("a valid TOML section")
+            .try_deserialize()
+            .expect("a valid [pulsar] section")
+    }
+
+    const SECTION_WITHOUT_TLS_KEYS: &str = r#"
+        url = "pulsar+ssl://broker.example.com:6651"
+        token = "token"
+        topic = "persistent://tenant/namespace/topic"
+
+        [retry]
+        timeout = 30000
+        keep-alive = 600000
+        min-backoff-duration = 100
+        max-backoff-duration = 600000
+        max-retries = 15
+    "#;
+
+    #[test]
+    fn a_section_without_tls_keys_still_parses_and_verifies_the_broker() {
+        let pulsar = parse(SECTION_WITHOUT_TLS_KEYS);
+
+        assert_eq!(pulsar.tls_trust_certs, None);
+        assert!(
+            !pulsar.tls_allow_insecure_connection,
+            "certificate verification must be on unless explicitly disabled"
+        );
+    }
+
+    #[test]
+    fn the_tls_keys_are_read_under_their_kebab_case_names() {
+        let pulsar = parse(&format!(
+            "tls-trust-certs = \"/etc/sozu-pulsar-connector/ca.pem\"\n\
+             tls-allow-insecure-connection = true\n{SECTION_WITHOUT_TLS_KEYS}"
+        ));
+
+        assert_eq!(
+            pulsar.tls_trust_certs,
+            Some(PathBuf::from("/etc/sozu-pulsar-connector/ca.pem"))
+        );
+        assert!(pulsar.tls_allow_insecure_connection);
     }
 }

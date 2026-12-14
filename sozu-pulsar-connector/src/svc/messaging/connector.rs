@@ -14,7 +14,7 @@ use magnetar::{
         IncomingMessage, OperationRetryConfig, TokenAuth,
     },
     runtime_tokio::{ClientError, Consumer},
-    PulsarClient, PulsarError,
+    ClientBuilder, PulsarClient, PulsarError,
 };
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use sozu_client::{
@@ -38,7 +38,7 @@ use tokio::{
 use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 
 use crate::svc::{
-    config::{ConnectorConfiguration, Retry},
+    config::{ConnectorConfiguration, Pulsar, Retry},
     messaging::message::RequestMessage,
 };
 
@@ -65,6 +65,10 @@ pub enum ConnectorError {
     CanonicalizeSocket(Box<sozu_client::config::Error>),
     #[error("failed to create pulsar client, {0}")]
     CreatePulsarClient(PulsarError),
+    #[error("failed to read the broker trust certificates from '{0}', {1}")]
+    ReadTrustCerts(PathBuf, std::io::Error),
+    #[error("'tls-trust-certs' and 'tls-allow-insecure-connection' are mutually exclusive: an insecure connection verifies no certificate, so the trust certificates would be ignored")]
+    ConflictingTlsSettings,
     #[error("failed to create consumer, {0}")]
     CreateConsumer(PulsarError),
     #[error("failed to retrieve hostname to use as consumer name, {0}")]
@@ -175,6 +179,43 @@ struct ClientRetryTuning {
     operation_retry: OperationRetryConfig,
 }
 
+/// Apply the `[pulsar]` TLS settings to `builder`.
+///
+/// The broker's certificate is verified unless the configuration explicitly
+/// opts out with `tls-allow-insecure-connection`: against the system trust
+/// store by default, or against the PEM bundle named by `tls-trust-certs`.
+/// Verification matters here because the connection carries the `token`
+/// and every request the connector applies to Sōzu's command socket. Both
+/// settings together are refused rather than resolved, because `magnetar`
+/// lets the insecure flag win silently. Only `pulsar+ssl://` URLs are
+/// affected; a `pulsar://` URL is plaintext whatever these settings say.
+async fn configure_tls(
+    builder: ClientBuilder,
+    pulsar: &Pulsar,
+) -> Result<ClientBuilder, ConnectorError> {
+    match (
+        &pulsar.tls_trust_certs,
+        pulsar.tls_allow_insecure_connection,
+    ) {
+        (Some(_), true) => Err(ConnectorError::ConflictingTlsSettings),
+        (None, true) => {
+            warn!(
+                "'tls-allow-insecure-connection' is set: the broker's certificate is not verified, \
+                 so the Pulsar token and the requests applied to Sōzu are exposed to anyone \
+                 on the path to the broker"
+            );
+            Ok(builder.tls_allow_insecure_connection(true))
+        }
+        (Some(path), false) => {
+            let pem = tokio::fs::read(path)
+                .await
+                .map_err(|err| ConnectorError::ReadTrustCerts(path.to_owned(), err))?;
+            Ok(builder.tls_trust_certs_pem(pem))
+        }
+        (None, false) => Ok(builder),
+    }
+}
+
 /// Map the `[pulsar.retry]` configuration onto [`ClientRetryTuning`].
 fn client_retry_tuning(retry: &Retry) -> ClientRetryTuning {
     ClientRetryTuning {
@@ -236,14 +277,9 @@ impl PulsarConnector {
 
         let tuning = client_retry_tuning(&config.pulsar.retry);
 
-        let pulsar_client = PulsarClient::builder()
-            .service_url(config.pulsar.url.to_owned())
-            // Carried over from the `pulsar` client's
-            // `with_allow_insecure_connection(true)`: the connector does not
-            // verify the broker's certificate chain. Preserved as-is by the
-            // port so it stays one behaviour change at a time, but it is worth
-            // revisiting separately.
-            .tls_allow_insecure_connection(true)
+        let builder = PulsarClient::builder().service_url(config.pulsar.url.to_owned());
+        let pulsar_client = configure_tls(builder, &config.pulsar)
+            .await?
             .auth(Arc::new(TokenAuth::from_string(
                 config.pulsar.token.to_owned(),
             )))
@@ -519,5 +555,182 @@ mod tests {
         });
 
         assert_eq!(tuning.operation_retry.max_retries, Some(0));
+    }
+
+    // -------------------------------------------------------------------------
+    // Broker certificate verification
+
+    /// Throwaway fixtures, see `sozu-pulsar-connector/tests/assets/README.md`.
+    fn asset(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/assets")
+            .join(name)
+    }
+
+    fn pulsar(tls_trust_certs: Option<PathBuf>, tls_allow_insecure_connection: bool) -> Pulsar {
+        Pulsar {
+            url: String::new(),
+            token: String::new(),
+            topic: String::new(),
+            retry: Retry {
+                timeout: 1,
+                keep_alive: 1,
+                min_backoff_duration: 1,
+                max_backoff_duration: 1,
+                max_retries: 0,
+            },
+            tls_trust_certs,
+            tls_allow_insecure_connection,
+        }
+    }
+
+    /// Accept one connection on a TLS broker whose certificate is signed by
+    /// the throwaway CA, and report whether the client completed the
+    /// handshake. A client that refuses the certificate aborts it with an
+    /// alert, which surfaces here as an error.
+    async fn broker_handshake(listener: tokio::net::TcpListener) -> Result<(), String> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+        let (stream, _) = listener.accept().await.expect("the client to connect");
+        let stream = stream.into_std().expect("a std stream");
+        tokio::task::spawn_blocking(move || {
+            stream.set_nonblocking(false).expect("a blocking stream");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a read timeout");
+            let certs = CertificateDer::pem_file_iter(asset("broker-cert.pem"))
+                .expect("the broker certificate")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("a parsable broker certificate");
+            let key =
+                PrivateKeyDer::from_pem_file(asset("broker-key.pem")).expect("the broker key");
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("a server configuration");
+            let mut connection =
+                rustls::ServerConnection::new(Arc::new(config)).expect("a server connection");
+            let mut stream = stream;
+            while connection.is_handshaking() {
+                connection
+                    .complete_io(&mut stream)
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("the broker task to finish")
+    }
+
+    /// Run the connector's TLS configuration against a local broker and
+    /// return what the broker saw of the handshake.
+    async fn handshake_with(pulsar: &Pulsar) -> Result<(), String> {
+        handshake_on("127.0.0.1", pulsar).await
+    }
+
+    /// [`handshake_with`] on a broker bound to, and dialled at, `address`.
+    async fn handshake_on(address: &str, pulsar: &Pulsar) -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind((address, 0))
+            .await
+            .expect("to bind a fake broker");
+        let port = listener.local_addr().expect("the bound address").port();
+        let broker = tokio::spawn(broker_handshake(listener));
+
+        let builder = PulsarClient::builder()
+            .service_url(format!("pulsar+ssl://{address}:{port}"))
+            .operation_timeout(Duration::from_secs(2))
+            .operation_retry(OperationRetryConfig {
+                max_retries: Some(0),
+                ..OperationRetryConfig::default()
+            });
+        let builder = configure_tls(builder, pulsar)
+            .await
+            .expect("a valid TLS configuration");
+        // The fake broker never speaks Pulsar, so the client always fails in
+        // the end; only the broker's view of the handshake matters.
+        let _ = tokio::time::timeout(Duration::from_secs(10), builder.build()).await;
+
+        tokio::time::timeout(Duration::from_secs(10), broker)
+            .await
+            .expect("the fake broker not to hang")
+            .expect("the fake broker task to finish")
+    }
+
+    #[tokio::test]
+    async fn the_broker_certificate_is_verified_against_the_system_store_by_default() {
+        let outcome = handshake_with(&pulsar(None, false)).await;
+
+        // The client refuses the certificate with an `UnknownCA` alert, which
+        // tells this apart from a handshake that failed for another reason.
+        let error = outcome.expect_err(
+            "a broker certificate from an unknown CA must be refused, the handshake completed",
+        );
+        assert!(
+            error.contains("UnknownCA"),
+            "the client must refuse the certificate's issuer, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broker_signed_by_the_configured_trust_certs_is_accepted() {
+        let outcome = handshake_with(&pulsar(Some(asset("ca-cert.pem")), false)).await;
+
+        assert_eq!(outcome, Ok(()), "the configured CA must be trusted");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_certificate_for_another_name_is_refused() {
+        // The broker certificate names `localhost` and `127.0.0.1` only, so a
+        // broker dialled at `127.0.0.2` presents a certificate for another
+        // name, from a CA the client does trust.
+        let outcome = handshake_on("127.0.0.2", &pulsar(Some(asset("ca-cert.pem")), false)).await;
+
+        let error = outcome.expect_err(
+            "a certificate issued for another name must be refused, the handshake completed",
+        );
+        assert!(
+            error.contains("BadCertificate"),
+            "the client must refuse the certificate's name, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_explicit_insecure_opt_in_still_accepts_any_certificate() {
+        let outcome = handshake_with(&pulsar(None, true)).await;
+
+        assert_eq!(outcome, Ok(()), "the opt-in must keep its old behaviour");
+    }
+
+    #[tokio::test]
+    async fn trust_certs_and_the_insecure_opt_in_together_are_refused() {
+        let outcome = configure_tls(
+            PulsarClient::builder(),
+            &pulsar(Some(asset("ca-cert.pem")), true),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Err(ConnectorError::ConflictingTlsSettings)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_trust_certs_file_fails_startup() {
+        let missing = asset("does-not-exist.pem");
+        let outcome = configure_tls(
+            PulsarClient::builder(),
+            &pulsar(Some(missing.clone()), false),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Err(ConnectorError::ReadTrustCerts(path, _)) if path == missing
+        ));
     }
 }

@@ -45,3 +45,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "signal", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# A local TLS broker for the certificate-verification tests. `aws-lc-rs`
+# matches the provider `magnetar` already selects, so it adds no crate.
+rustls = { workspace = true, features = ["aws-lc-rs"] }

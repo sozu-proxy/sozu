@@ -52,6 +52,26 @@ cp example.config.toml config.toml
 
 Tune the values to match the credentials of your pulsar broker, and to link to your Sōzu instance.
 
+### Broker TLS
+
+Every request the connector consumes is applied to Sōzu's command socket, and
+the connection carries the `token`, so the broker's certificate is verified on
+a `pulsar+ssl://` URL: its chain against the system trust store and its name
+against the host the connector dials: the host of `url`, and the advertised
+address of every broker a lookup sends it to, so each broker's certificate must
+match its advertised `pulsar+ssl://` address. A broker whose certificate a private CA signs
+needs `tls-trust-certs`, the path of a PEM file of that CA's certificates,
+which is trusted instead of the system store. An unreadable or empty file stops
+the connector at startup.
+
+`tls-allow-insecure-connection = true` turns verification off and logs a
+warning when the connector starts. It is meant for a local broker with a
+throwaway certificate only: with it, anyone on the path to the broker can read
+the token and inject requests. It cannot be combined with `tls-trust-certs`.
+
+A `pulsar://` URL is plaintext whatever these settings say; use
+`pulsar+ssl://` whenever the broker is not on the same host.
+
 The `check_request_redundancy` enables a feature of the Sōzu pulsar connector that is usefull when
 receiving a lot of redundant requests. This feature recreates a
 [Sōzu state](https://docs.rs/sozu-command-lib/latest/sozu_command_lib/state/struct.ConfigState.html)
