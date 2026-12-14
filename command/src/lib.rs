@@ -120,6 +120,7 @@ pub mod sd_notify;
 pub mod secret;
 /// A representation of Sōzu's state
 pub mod state;
+pub mod tags;
 /// A writer used for logging
 pub mod writer;
 

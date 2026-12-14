@@ -231,6 +231,9 @@ impl ResponseContent {
                 }
             }
             ContentType::ProtectedHealthCheckReply(_) => Ok(()), // internal acknowledgement
+            // Only ever published on the dedicated events socket, which no
+            // `sozu` subcommand reads through this display path.
+            ContentType::BackendEvent(_) => Ok(()),
             ContentType::Clusters(_) | ContentType::ClusterHashes(_) => Ok(()), // not displayed directly, see print_cluster_responses
             ContentType::CertificatesByAddress(certs) => print_certificates_by_address(certs),
             ContentType::MetricDetailStatus(status) => print_metric_detail_status(status),

@@ -42,6 +42,18 @@ pub fn main() {
         .message_attribute("HttpsListenerConfig", "#[derive(Hash, Eq)]")
         .message_attribute("UpdateHttpListenerConfig", "#[derive(Hash, Eq)]")
         .message_attribute("UpdateHttpsListenerConfig", "#[derive(Hash, Eq)]")
+        // `BackendEvent.tags` is a `map<>`, so it loses the auto-derive — and
+        // without it the `ResponseContent.content_type` oneof above cannot
+        // derive its own `Hash`/`Eq` either, since `BackendEvent` is one of
+        // its arms. `BackendEventTagValues` needs nothing: a `repeated string`
+        // is `Vec<String>`, which is already `Hash + Eq`, and attaching the
+        // derive there collides with prost's own.
+        //
+        // Deliberately NO `field_attribute(.., "#[serde(default)]")` here:
+        // `BackendEvent` is never produced by `ConfigState::generate_requests`
+        // and is not reachable from any `RequestType`, so it never lands in a
+        // `SaveState`/`LoadState` record. Do not add one defensively.
+        .message_attribute("BackendEvent", "#[derive(Hash, Eq)]")
         // Re-attach Hash/Eq for the `sozu top` runtime cardinality lease
         // status message: it carries `map<string, WorkerMetricDetailStatus>`,
         // which strips prost's auto-derive. Without this the
