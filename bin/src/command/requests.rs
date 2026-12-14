@@ -7947,7 +7947,7 @@ mod load_state_rollback_tests {
         let dir = tempfile::tempdir().expect("Could not create temp dir");
         let socket_path = dir.path().join("test.sock");
         let unix_listener = UnixListener::bind(&socket_path).expect("Could not bind socket");
-        let hub = CommandHub::new(unix_listener, Config::default(), "sozu".to_owned())
+        let hub = CommandHub::new(unix_listener, None, Config::default(), "sozu".to_owned())
             .expect("Could not create command hub");
         // The TempDir is returned so the socket outlives the hub.
         (hub, dir)

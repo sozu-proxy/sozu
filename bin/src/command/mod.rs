@@ -63,6 +63,14 @@ pub enum StartError {
     TooManyAllowedConnections,
     #[error("could not set the unix socket permissions: {0}")]
     SetPermissions(IoError),
+    #[error("could not get path to the events socket: {0}")]
+    GetEventsSocketPath(ConfigError),
+    #[error("could not delete previous events socket at {0}: {1}")]
+    RemoveEventsSocket(PathBuf, IoError),
+    #[error("could not bind to the events listener: {0}")]
+    BindToEventsListener(IoError),
+    #[error("could not set the events socket permissions: {0}")]
+    SetEventsPermissions(IoError),
     #[error("could not launch new worker: {0}")]
     LaunchWorker(ServerError),
     #[error("could not handle SIGTERM: {0}")]
@@ -114,12 +122,46 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
     )
     .map_err(StartError::SetPermissions)?;
 
+    // The dedicated read-only events socket, when configured. Bound exactly
+    // like the command socket above — unlink stale, bind, set the mode once —
+    // so an operator reasons about one sequence, not two.
+    let events_listener = match config
+        .events_socket_path()
+        .map_err(StartError::GetEventsSocketPath)?
+    {
+        None => None,
+        Some(events_socket_path) => {
+            let events_path = PathBuf::from(&events_socket_path);
+
+            if fs::metadata(&events_path).is_ok() {
+                info!("An events socket is already present. Deleting...");
+                fs::remove_file(&events_path).map_err(|io_err| {
+                    StartError::RemoveEventsSocket(events_path.clone(), io_err)
+                })?;
+            }
+
+            let listener =
+                UnixListener::bind(&events_path).map_err(StartError::BindToEventsListener)?;
+
+            // `events_socket_mode`, `0o600` unless configured, and stricter
+            // than the command socket's: this socket publishes cluster tags.
+            fs::set_permissions(
+                &events_path,
+                fs::Permissions::from_mode(config.events_socket_mode),
+            )
+            .map_err(StartError::SetEventsPermissions)?;
+
+            info!("Events socket listening on {}", events_socket_path);
+            Some(listener)
+        }
+    };
+
     // Create a copy of the state path to load state later
     let saved_state_path = config.saved_state.clone();
     let worker_count = config.worker_count;
 
     info!("Creating command hub");
-    let mut command_hub = CommandHub::new(unix_listener, config, executable_path)
+    let mut command_hub = CommandHub::new(unix_listener, events_listener, config, executable_path)
         .map_err(StartError::CreateCommandHub)?;
 
     // before any worker exists, so SIGTERM stops them from the first one on

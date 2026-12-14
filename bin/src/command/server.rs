@@ -20,7 +20,7 @@ use std::{
     },
     path::Path,
     sync::atomic::{AtomicI32, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use libc::pid_t;
@@ -43,13 +43,15 @@ use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        Event, EventKind, Request, Response, ResponseContent, ResponseStatus, RunState, Status,
-        WorkerRequest, WorkerResponse, request::RequestType, response_content::ContentType,
+        BackendEvent, BackendEventTagValues, Event, EventKind, Request, Response, ResponseContent,
+        ResponseStatus, RunState, Status, WorkerRequest, WorkerResponse, request::RequestType,
+        response_content::ContentType,
     },
     ready::Ready,
     scm_socket::{ListenerBatchProgress, ListenerBatchSend, Listeners, ScmSocket, ScmSocketError},
     secret::ProtectedTransfer,
     state::ConfigState,
+    tags::ClusterTags,
 };
 
 use sozu_lib::metrics::names;
@@ -64,9 +66,9 @@ use crate::{
         requests::{AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop},
         rollback::{RollbackLedger, RollbackTicket},
         sessions::{
-            ClientResult, ClientSession, ListenerHandoffRecovery, OptionalClient,
-            PausedClientSession, PausedWorkerSession, SessionSnapshotError, WorkerResult,
-            WorkerSession, wants_to_tick,
+            ClientResult, ClientSession, EventSession, EventSessionResult, ListenerHandoffRecovery,
+            OptionalClient, PausedClientSession, PausedWorkerSession, SessionSnapshotError,
+            WorkerResult, WorkerSession, display_or_unknown, wants_to_tick,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
@@ -81,6 +83,31 @@ use crate::{
 /// command socket and sessions count up from 1 (`next_session_token`), so the
 /// top of the range never collides with a session.
 const SIGTERM_TOKEN: Token = Token(usize::MAX);
+
+/// Token of the dedicated events listener.
+///
+/// Taken from the top of the range, not from the low end: `Token(0)` is the
+/// command listener and `next_session_token` counts up from 1, but
+/// `UpgradeSnapshot.next_session_id` is carried verbatim from an older main, so
+/// a low token could already belong to a live client of the process we are
+/// replacing.
+const EVENTS_LISTENER_TOKEN: Token = Token(usize::MAX - 1);
+
+/// The only `EventKind`s the events socket publishes.
+///
+/// An explicit allow-list, never a range test: `REMOVED_BACKEND_HAS_NO_CONNECTIONS`
+/// is tag 3, which sits *inside* the historical 0..3 backend block, and it is
+/// emitted from `impl Drop for Backend` with no cluster at all. The
+/// control-plane audit kinds (4..26, 30) belong to the `SubscribeEvents` bus
+/// and must never reach a consumer that asked only for backend health.
+const EVENTS_SOCKET_KINDS: [EventKind; 6] = [
+    EventKind::BackendDown,
+    EventKind::BackendUp,
+    EventKind::HealthCheckHealthy,
+    EventKind::HealthCheckUnhealthy,
+    EventKind::NoAvailableBackends,
+    EventKind::ClusterRecovered,
+];
 
 /// Longest the event loop waits between nonblocking exit checks for stopped
 /// workers. The poll registry does not monitor process exits.
@@ -685,6 +712,8 @@ pub enum HubError {
         "main upgrade requires Linux worker exit handles for workers without confirmed exit; arrange a controlled service restart"
     )]
     MissingWorkerExitHandles,
+    #[error("could not bind the events socket: {0}")]
+    BindEventsListener(String),
     #[error("could not restore a command session: {0}")]
     RestoreSession(#[from] SessionSnapshotError),
     #[error("could not snapshot or restore a command task: {0}")]
@@ -696,6 +725,45 @@ pub enum HubError {
         #[source]
         error: IoError,
     },
+}
+
+/// Bind the dedicated events listener described by `config`, if any.
+///
+/// The same three steps as the command socket's bind in `begin_main_process`:
+/// unlink a stale socket, bind, then set the mode once. Shared so the two
+/// cannot drift, and so an upgraded main produces a socket with exactly the
+/// permissions a cold start would.
+///
+/// A main upgrade re-binds rather than inheriting the descriptor. That leaves
+/// a short window, between the old main's exit and this bind, in which a
+/// reader's `connect(2)` fails and it must retry — which the consumer contract
+/// already requires, since readers reconnect on EOF anyway. Carrying the
+/// descriptor through `UpgradeSnapshot` instead would close that window and
+/// also protect a rollback (a failed upgrade leaves the OLD main running, and
+/// a path this function already unlinked would orphan its listener on a
+/// deleted inode). That is the better end state and is tracked as follow-up;
+/// until then, do not call this before the old main has stopped.
+pub(crate) fn bind_events_listener(config: &Config) -> Result<Option<UnixListener>, HubError> {
+    let Some(path) = config
+        .events_socket_path()
+        .map_err(|error| HubError::BindEventsListener(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let path = Path::new(&path);
+
+    if std::fs::metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|error| {
+            HubError::BindEventsListener(format!("could not delete {path:?}: {error}"))
+        })?;
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|error| HubError::BindEventsListener(format!("bind {path:?}: {error}")))?;
+    std::fs::set_permissions(path, Permissions::from_mode(config.events_socket_mode)).map_err(
+        |error| HubError::BindEventsListener(format!("set permissions on {path:?}: {error}")),
+    )?;
+
+    Ok(Some(listener))
 }
 
 /// A platform to receive client connections, pass orders to workers,
@@ -722,6 +790,15 @@ pub struct CommandHub {
     /// [`CommandHub::arm_cold_ready`] once the initial workers and the static
     /// and saved configuration are queued, disarmed by the one announcement.
     cold_ready_pending: bool,
+    /// The dedicated read-only events listener, when `events_socket` is
+    /// configured. `None` keeps every event path below inert.
+    events_listener: Option<UnixListener>,
+    /// Readers connected to the events socket. Kept apart from `clients`
+    /// because they are owed nothing: they never dispatch a request, never
+    /// hold up a main upgrade, and never delay shutdown.
+    event_readers: HashMap<Token, EventSession>,
+    /// Path of the events socket, stamped into every accepted reader.
+    events_socket_path: std::sync::Arc<str>,
 }
 
 /// Fully validated and registered replacement Hub that cannot touch any
@@ -732,6 +809,11 @@ pub struct PausedCommandHub {
     workers: Vec<PausedWorkerSession>,
     tasks: HashMap<TaskId, TaskContainer>,
     command_socket_path: std::sync::Arc<str>,
+    /// The events listener the committed hub will own. Bound during PREPARED
+    /// like every other resource, so a failure to bind rolls back to the old
+    /// main instead of leaving a half-built one.
+    events_listener: Option<UnixListener>,
+    events_socket_path: std::sync::Arc<str>,
     restored_session_ticks: HashSet<Token>,
     restored_worker_tokens: HashSet<Token>,
     /// Read end of the SIGTERM self-pipe, installed during PREPARED so a
@@ -847,7 +929,7 @@ impl PausedCommandHub {
         }
         self.server.restored_worker_tokens = self.restored_worker_tokens;
         self.server.update_counts();
-        Ok(CommandHub {
+        let mut hub = CommandHub {
             server: self.server,
             clients,
             tasks: self.tasks,
@@ -855,7 +937,18 @@ impl PausedCommandHub {
             sigterm_receiver: self.sigterm_receiver,
             restored_session_ticks: self.restored_session_ticks,
             cold_ready_pending: false,
-        })
+            events_listener: self.events_listener,
+            // Readers are NOT carried across a handoff. Their queues are
+            // unbounded operator-controlled data, and making
+            // `generate_upgrade_data` wait for them — as it does for clients
+            // with deferred responses — would hand a slow consumer a veto over
+            // `sozu upgrade`. They observe EOF and reconnect to the listener
+            // the new main now owns, within one event-loop iteration.
+            event_readers: HashMap::new(),
+            events_socket_path: self.events_socket_path,
+        };
+        hub.register_events_listener()?;
+        Ok(hub)
     }
 }
 
@@ -1229,6 +1322,7 @@ impl CommandHub {
 
     pub fn new(
         unix_listener: UnixListener,
+        events_listener: Option<UnixListener>,
         config: Config,
         executable_path: String,
     ) -> Result<Self, HubError> {
@@ -1236,7 +1330,13 @@ impl CommandHub {
             .command_socket_path()
             .unwrap_or_else(|_| "unknown".to_owned())
             .into();
-        Ok(Self {
+        let events_socket_path: std::sync::Arc<str> = config
+            .events_socket_path()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_owned())
+            .into();
+        let mut hub = Self {
             server: Server::new(unix_listener, config, executable_path)
                 .map_err(HubError::CreateServer)?,
             clients: HashMap::new(),
@@ -1245,7 +1345,216 @@ impl CommandHub {
             sigterm_receiver: None,
             restored_session_ticks: HashSet::new(),
             cold_ready_pending: false,
-        })
+            events_listener,
+            event_readers: HashMap::new(),
+            events_socket_path,
+        };
+        hub.register_events_listener()?;
+        Ok(hub)
+    }
+
+    /// Put the events listener, if there is one, into the event loop.
+    fn register_events_listener(&mut self) -> Result<(), HubError> {
+        let Some(listener) = self.events_listener.as_mut() else {
+            return Ok(());
+        };
+        self.server
+            .poll
+            .registry()
+            .register(listener, EVENTS_LISTENER_TOKEN, Interest::READABLE)
+            .map_err(|io_error| HubError::CreateServer(ServerError::RegisterChannel(io_error)))
+    }
+
+    /// Accept one reader on the dedicated events socket.
+    ///
+    /// There is no request layer here, so `command_allowed_uids` — which is
+    /// checked when a request is dispatched, well after accept — has no
+    /// analogue. Authorization is therefore entirely accept-time: the socket's
+    /// file mode (stricter than the command socket's, see
+    /// `parse_events_socket_mode`), an optional `SO_PEERCRED` allow-list, and
+    /// a cap on concurrent readers.
+    pub(crate) fn register_event_reader(&mut self, mut stream: UnixStream) {
+        let peer_cred = peer_cred_from_stream(&stream);
+
+        // Over the cap we accept and then drop, rather than refusing to
+        // accept: the level-triggered readable edge has to be consumed or the
+        // loop spins on a listener it never drains. The peer sees EOF.
+        if self.event_readers.len() >= self.server.config.events_socket_max_readers {
+            incr!(names::events_socket::REFUSED);
+            warn!(
+                "events socket: refusing a reader, {} already connected (events_socket_max_readers)",
+                self.event_readers.len()
+            );
+            return;
+        }
+
+        if !self.event_reader_is_allowed(&peer_cred) {
+            incr!(names::events_socket::REFUSED);
+            warn!(
+                "events socket: refusing a reader (uid={} gid={} pid={} comm={}), not in \
+                 events_socket_allowed_uids/gids",
+                display_or_unknown(peer_cred.uid),
+                display_or_unknown(peer_cred.gid),
+                display_or_unknown(peer_cred.pid),
+                peer_cred
+                    .pid
+                    .and_then(peer_comm)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            );
+            return;
+        }
+
+        let token = self.next_session_token();
+        if let Err(err) = self.register(token, &mut stream) {
+            error!(
+                "Could not register events reader (token={:?}): {} — dropping connection",
+                token, err
+            );
+            return;
+        }
+
+        let actor_comm = peer_cred.pid.and_then(peer_comm);
+        let actor_user = peer_cred.uid.and_then(peer_user);
+        // Same CWE-770 reasoning as `register_client`: the ceiling is
+        // `max_command_buffer_size`, never unbounded. The initial capacity
+        // matches the command socket's because this is also a
+        // many-readers-per-process channel kind.
+        let channel = Channel::new(
+            stream,
+            CLIENT_CHANNEL_INITIAL_BUFFER_SIZE,
+            self.server.config.max_command_buffer_size,
+        );
+        let id = self.next_client_id();
+        let session = EventSession::new(
+            channel,
+            id,
+            token,
+            peer_cred,
+            actor_comm,
+            actor_user,
+            self.events_socket_path.clone(),
+            self.server.config.events_socket_queue_size,
+        );
+        info!("Register new events reader: {}", session.audit_context());
+        debug_assert!(
+            !self.event_readers.contains_key(&token),
+            "register_event_reader must use a fresh session token"
+        );
+        self.event_readers.insert(token, session);
+        gauge!(names::events_socket::READERS, self.event_readers.len());
+    }
+
+    /// Is this peer allowed on the events socket?
+    ///
+    /// Absent allow-lists admit whatever the socket mode admits. A peer whose
+    /// credentials could not be read is refused when a list is configured: the
+    /// operator asked for a specific set, and "unknown" is not in it.
+    fn event_reader_is_allowed(&self, peer_cred: &PeerCred) -> bool {
+        if let Some(allowed) = self.server.config.events_socket_allowed_uids.as_ref()
+            && !peer_cred.uid.is_some_and(|uid| allowed.contains(&uid))
+        {
+            return false;
+        }
+        if let Some(allowed) = self.server.config.events_socket_allowed_gids.as_ref()
+            && !peer_cred.gid.is_some_and(|gid| allowed.contains(&gid))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Drive one events reader and drop it when it closes.
+    fn drive_event_reader(&mut self, token: Token, ready: Ready) {
+        let Some(reader) = self.event_readers.get_mut(&token) else {
+            return;
+        };
+        reader.update_readiness(ready);
+        if matches!(reader.ready(), EventSessionResult::CloseSession) {
+            let mut reader = self
+                .event_readers
+                .remove(&token)
+                .expect("the reader was just looked up");
+            // `Channel` implements `mio::event::Source`, so it deregisters
+            // itself; dropping the stream without this would leave a stale
+            // registration for a token we may hand out again.
+            let _ = self.server.poll.registry().deregister(&mut reader.channel);
+            info!(
+                "events reader disconnected: {}, {} event(s) dropped for it",
+                reader.audit_context(),
+                reader.dropped()
+            );
+            gauge!(names::events_socket::READERS, self.event_readers.len());
+        }
+    }
+
+    /// Publish one worker transition on the events socket, if it is one of the
+    /// six backend-health kinds and anybody is listening.
+    fn publish_backend_event(&mut self, worker_id: WorkerId, event: &Event) {
+        // Zero cost when the feature is off or nobody is connected, which is
+        // the default: no fold, no allocation, no clock read.
+        if self.event_readers.is_empty() {
+            return;
+        }
+        let Ok(kind) = EventKind::try_from(event.kind) else {
+            return;
+        };
+        if !EVENTS_SOCKET_KINDS.contains(&kind) {
+            return;
+        }
+
+        // Folded per publication rather than memoised. `NO_AVAILABLE_BACKENDS`
+        // and `CLUSTER_RECOVERED` are worker-local, so they arrive once per
+        // worker, and a cluster losing N backends emits N transitions per
+        // worker: with very many frontends this fold is worth caching per
+        // state epoch. That is deliberately left out here, because the cache
+        // is only as correct as its invalidation and `Server::state` has ~144
+        // read sites and 10 mutation sites — a stale tag map would be
+        // invisible. Measure first, then cache as its own change.
+        let folded = match event.cluster_id.as_deref() {
+            Some(cluster_id) => self.server.state.fold_cluster_tags(cluster_id),
+            // Passive detection can raise BACKEND_DOWN/UP for a backend with
+            // no cluster. The transition happened, so publish it, with no
+            // tags rather than not at all.
+            None => ClusterTags::empty(String::new()),
+        };
+
+        self.server.events_sequence = self.server.events_sequence.saturating_add(1);
+        let backend_event = BackendEvent {
+            kind: event.kind,
+            worker_id,
+            cluster_id: event.cluster_id.clone(),
+            backend_id: event.backend_id.clone(),
+            address: event.address,
+            tags: folded
+                .tags
+                .into_iter()
+                .map(|(key, values)| {
+                    (
+                        key,
+                        BackendEventTagValues {
+                            values: values.into_iter().collect(),
+                        },
+                    )
+                })
+                .collect(),
+            frontend_count: folded.frontend_count as u64, // usize -> u64
+            sequence: self.server.events_sequence,
+            timestamp: SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_millis() as u64)
+                .unwrap_or_default(),
+        };
+
+        let response = Response {
+            status: ResponseStatus::Processing.into(),
+            message: String::new(),
+            content: Some(ContentType::BackendEvent(backend_event).into()),
+        };
+
+        for reader in self.event_readers.values_mut() {
+            reader.publish(&response);
+        }
+        incr!(names::events_socket::PUBLISHED);
     }
 
     /// Turn `SIGTERM` into a stop of the workers instead of an immediate death.
@@ -1561,6 +1870,13 @@ impl CommandHub {
             .command_socket_path()
             .unwrap_or_else(|_| "unknown".to_owned())
             .into();
+        let events_socket_path: std::sync::Arc<str> = config
+            .events_socket_path()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_owned())
+            .into();
+        let events_listener = bind_events_listener(&config)?;
         let command_buffer_size = config.command_buffer_size;
         let max_command_buffer_size = config.max_command_buffer_size;
         let mut server =
@@ -1624,6 +1940,8 @@ impl CommandHub {
             workers: paused_workers,
             tasks: HashMap::new(),
             command_socket_path,
+            events_listener,
+            events_socket_path,
             restored_session_ticks,
             restored_worker_tokens,
             sigterm_receiver: None,
@@ -1787,6 +2105,14 @@ impl CommandHub {
             .command_socket_path()
             .unwrap_or_else(|_| "unknown".to_owned())
             .into();
+
+        let events_socket_path: std::sync::Arc<str> = config
+            .events_socket_path()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_owned())
+            .into();
+        let events_listener = bind_events_listener(&config)?;
 
         let mut server =
             Server::new(unix_listener, config, executable_path).map_err(HubError::CreateServer)?;
@@ -1994,6 +2320,8 @@ impl CommandHub {
             workers: paused_workers,
             tasks: restored_tasks,
             command_socket_path,
+            events_listener,
+            events_socket_path,
             restored_session_ticks,
             restored_worker_tokens,
             sigterm_receiver: None,
@@ -2055,6 +2383,23 @@ impl CommandHub {
                 // that stopped reading with a full socket buffer raises no
                 // event and no retry, and the workers are gone, so nothing
                 // else would end the wait before the service manager does.
+                // Event readers are owed nothing — no request of theirs is in
+                // flight and no reply is pending — so they must not extend the
+                // drain. Dropped on the first `Stopping` pass; they see EOF
+                // and reconnect to whatever main comes next.
+                if !self.event_readers.is_empty() {
+                    let dropped: u64 = self.event_readers.values().map(EventSession::dropped).sum();
+                    info!(
+                        "stopping: closing {} events reader(s), {} event(s) dropped in total",
+                        self.event_readers.len(),
+                        dropped
+                    );
+                    for (_, mut reader) in self.event_readers.drain() {
+                        let _ = self.server.poll.registry().deregister(&mut reader.channel);
+                    }
+                    gauge!(names::events_socket::READERS, 0);
+                }
+
                 let flush_deadline = *stopping_flush_deadline.get_or_insert_with(|| {
                     now + Duration::from_secs(u64::from(self.server.config.worker_timeout.max(1)))
                 });
@@ -2092,6 +2437,14 @@ impl CommandHub {
                 self.clients
                     .iter()
                     .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
+            );
+            // Not optional: mio cannot rediscover frames parked in a reader's
+            // own queue, so a reader that fell behind and then caught up would
+            // never get its backlog without this sweep.
+            tick_tokens.extend(
+                self.event_readers
+                    .iter()
+                    .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
             );
             tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
                 let has_working_shutdown_channel =
@@ -2148,6 +2501,26 @@ impl CommandHub {
                         if ready.is_readable() {
                             while let Ok((stream, _addr)) = self.unix_listener.accept() {
                                 self.register_client(stream);
+                            }
+                        }
+                    }
+                    EVENTS_LISTENER_TOKEN => {
+                        if run_state == ServerState::Stopping {
+                            continue;
+                        }
+                        if ready.is_readable() {
+                            // Collected first: `events_listener` is an
+                            // `Option` field, so holding `&self` across
+                            // `register_event_reader(&mut self)` would not
+                            // borrow-check the way the `Token(0)` arm does.
+                            let mut accepted = Vec::new();
+                            if let Some(listener) = self.events_listener.as_ref() {
+                                while let Ok((stream, _addr)) = listener.accept() {
+                                    accepted.push(stream);
+                                }
+                            }
+                            for stream in accepted {
+                                self.register_event_reader(stream);
                             }
                         }
                     }
@@ -2211,6 +2584,11 @@ impl CommandHub {
                                     self.on_worker_channel_closed(&token, worker_id);
                                 }
                             }
+                        } else if self.event_readers.contains_key(&token) {
+                            // After the client and worker branches on purpose:
+                            // the control plane's hot paths must not pay a
+                            // lookup for a socket that is usually empty.
+                            self.drive_event_reader(token, ready);
                         } else if let Some(forward) = self
                             .server
                             .listener_forwards
@@ -2410,6 +2788,10 @@ impl CommandHub {
                     );
                 }
             }
+            // The dedicated socket gets the backend-health subset only, as a
+            // richer `BackendEvent`. The `SubscribeEvents` fan-out above is
+            // untouched and still carries the plain `Event`.
+            self.publish_backend_event(worker_id, &event);
             return;
         }
 
@@ -2617,6 +2999,10 @@ pub struct Server {
     pub config: Config,
     /// Sōzu clients that subscribed to events
     pub event_subscribers: HashSet<Token>,
+    /// Publication counter stamped into every `BackendEvent` on the events
+    /// socket, so a reader can tell a gap (events it missed) from a restart
+    /// (the counter going backwards). Strictly increasing across all readers.
+    pub(super) events_sequence: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
     /// keep track of the tasks
@@ -2912,6 +3298,7 @@ impl Server {
         Ok(Self {
             config,
             event_subscribers: HashSet::new(),
+            events_sequence: 0,
             executable_path,
             in_flight: HashMap::new(),
             next_client_id: 0,
@@ -4730,7 +5117,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("Could not create temp dir");
         let socket_path = dir.path().join("test.sock");
         let unix_listener = UnixListener::bind(&socket_path).expect("Could not bind socket");
-        CommandHub::new(unix_listener, Config::default(), "sozu".to_owned())
+        CommandHub::new(unix_listener, None, Config::default(), "sozu".to_owned())
             .expect("Could not create command hub")
     }
 
@@ -5007,8 +5394,8 @@ mod tests {
                 max_command_buffer_size,
                 ..Config::default()
             };
-            let mut hub =
-                CommandHub::new(listener, config, "sozu".to_owned()).expect("could not create Hub");
+            let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned())
+                .expect("could not create Hub");
             let (_peer, accepted) =
                 std::os::unix::net::UnixStream::pair().expect("could not create client pair");
             accepted
@@ -5231,8 +5618,8 @@ mod tests {
             max_command_buffer_size: DEFAULT_MAX_COMMAND_BUFFER_SIZE,
             ..Config::default()
         };
-        let mut hub =
-            CommandHub::new(listener, config, "sozu".to_owned()).expect("could not create Hub");
+        let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned())
+            .expect("could not create Hub");
         let (_peer, accepted) =
             std::os::unix::net::UnixStream::pair().expect("could not create client pair");
         accepted
@@ -8771,7 +9158,7 @@ mod tests {
             "the fixture must separate the two values or this test proves nothing"
         );
 
-        let mut hub = CommandHub::new(unix_listener, config, "sozu".to_owned())
+        let mut hub = CommandHub::new(unix_listener, None, config, "sozu".to_owned())
             .expect("Could not create command hub");
 
         let (_client_side, accepted) =
@@ -10084,8 +10471,8 @@ mod tests {
             ..Config::default()
         };
         let flush_deadline = Duration::from_secs(u64::from(config.worker_timeout));
-        let mut hub =
-            CommandHub::new(listener, config, "sozu".to_owned()).expect("could not create Hub");
+        let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned())
+            .expect("could not create Hub");
 
         let (peer, accepted) =
             std::os::unix::net::UnixStream::pair().expect("could not create client pair");

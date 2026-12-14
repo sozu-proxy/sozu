@@ -2112,7 +2112,7 @@ mod tests {
             worker_timeout: 10,
             ..Config::default()
         };
-        let mut hub = CommandHub::new(listener, config, "sozu".to_owned()).expect("a hub");
+        let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned()).expect("a hub");
         let (peer, accepted) = std::os::unix::net::UnixStream::pair().expect("a client pair");
         accepted.set_nonblocking(true).expect("nonblocking");
         hub.register_client(UnixStream::from_std(accepted));

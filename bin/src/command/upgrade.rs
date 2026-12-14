@@ -2765,7 +2765,8 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().expect("create command-hub tempdir");
         let listener =
             UnixListener::bind(directory.path().join("sozu.sock")).expect("bind command listener");
-        CommandHub::new(listener, Config::default(), "sozu".to_owned()).expect("create command Hub")
+        CommandHub::new(listener, None, Config::default(), "sozu".to_owned())
+            .expect("create command Hub")
     }
 
     #[test]
