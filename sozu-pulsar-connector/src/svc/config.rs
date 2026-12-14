@@ -190,6 +190,40 @@ impl ConnectorConfiguration {
     }
 }
 
+// -----------------------------------------------------------------------------
+// ExporterFileConfig
+
+/// Configuration of `sozu exporter pulsar` (#2004).
+///
+/// Only the Pulsar half: where Sōzu's events socket lives comes from Sōzu's own
+/// configuration, which the `sozu` binary already loads through its global
+/// `-c`. So an operator writes the broker once and points the exporter at the
+/// same `[pulsar]` section shape the connector uses, rather than learning a
+/// second spelling for the same thing.
+#[derive(Serialize, Deserialize, Eq, PartialEq, Clone, Debug)]
+pub struct ExporterFileConfig {
+    /// Pulsar broker, token and destination topic.
+    #[serde(rename = "pulsar")]
+    pub pulsar: Pulsar,
+    /// Optional sentry reporting, as for the connector.
+    #[serde(rename = "sentry")]
+    pub sentry: Option<SentryContext>,
+}
+
+impl TryFrom<PathBuf> for ExporterFileConfig {
+    type Error = Error;
+
+    #[tracing::instrument]
+    fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
+        Config::builder()
+            .add_source(File::from(path).required(true))
+            .build()
+            .map_err(Error::Build)?
+            .try_deserialize()
+            .map_err(Error::Serialize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use config::FileFormat;

@@ -53,6 +53,10 @@ thiserror = { workspace = true }
 
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
+# Only for `sozu exporter pulsar`, behind `exporter-pulsar`. Optional so a
+# default build links neither it nor tokio.
+sozu-pulsar-connector = { workspace = true, optional = true }
+hostname = { workspace = true, optional = true }
 
 # `sozu top` TUI dependencies. All optional; activated only by the `tui` Cargo
 # feature below. Default `sozu` builds do not pull any of these in, keeping the
@@ -134,3 +138,11 @@ tui = [
   "dep:tui-scrollview",
   "dep:tui-tree-widget",
 ]
+
+# `sozu exporter pulsar`: read the dedicated events socket (#2001) and publish
+# each backend state change to a Pulsar topic (#2004). Opt-in, like `tui`, so a
+# default build is byte-for-byte unchanged. Unlike `tui` this DOES link tokio —
+# the exporter is an async application — but every `async fn` stays inside
+# `sozu-pulsar-connector`, behind a blocking entry point that owns its runtime,
+# so the no-`async fn`-in-`bin/` rule still holds here.
+exporter-pulsar = ["dep:sozu-pulsar-connector", "dep:hostname"]

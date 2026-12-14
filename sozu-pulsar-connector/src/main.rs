@@ -11,14 +11,12 @@ use clap::{ArgAction, Parser};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info};
 
-use crate::svc::{
+use sozu_pulsar_connector::svc::{
     config::{self, ConnectorConfiguration},
     http,
     logging::{self, LoggingInitGuard},
     messaging,
 };
-
-pub mod svc;
 
 // -----------------------------------------------------------------------------
 // Error

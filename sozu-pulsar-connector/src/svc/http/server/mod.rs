@@ -28,8 +28,11 @@ pub enum Error {
     Serve(std::io::Error),
     #[error("failed to create client, {0}")]
     CreateClient(sozu_client::Error),
+    /// Boxed: `sozu_client::config::Error` is large enough that carrying it
+    /// inline makes every `Result<_, Error>` in this module oversized
+    /// (`clippy::result_large_err`), and this error is the rare path.
     #[error("failed to canonicalize path to command socket, {0}")]
-    CanonicalizeSocket(sozu_client::config::Error),
+    CanonicalizeSocket(Box<sozu_client::config::Error>),
 }
 
 // -----------------------------------------------------------------------------
