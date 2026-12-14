@@ -827,6 +827,49 @@ The first two events include the `cluster_id`, `backend_id`, and backend
 `address`. The cluster-availability events carry only `cluster_id` (backend
 identity is moot — the event is about the cluster as a whole).
 
+### The dedicated events socket
+
+`SubscribeEvents` has three drawbacks for a consumer that only wants backend
+health: it mixes those transitions with the whole control-plane audit trail
+(`CLUSTER_ADDED` through `EVENTS_SUBSCRIBED`), it requires a command-socket
+connection, which can also *change* the configuration, and its `Event` carries
+no tags and no worker identity.
+
+Setting [`events_socket`](configure.md) makes the main process publish the six
+backend-health transitions above — and only those — on a dedicated read-only
+socket, as a richer `BackendEvent` (`command/src/command.proto`) carrying:
+
+- the cluster, the backend and its address, as `Event` does;
+- **the cluster's tags, folded from its frontends** — the same view
+  `sozu cluster tags` prints (#1322). Tags live on frontends, never on
+  clusters, so a key keeps every distinct value it takes across the frontends
+  routing to the cluster, which keeps a disagreement between two of them
+  visible instead of silently collapsing it. `frontend_count` says how many
+  were folded, so "no frontend routes here" stays distinguishable from
+  "frontends route here but carry no tag";
+- the **reporting worker id**. There is no cross-worker deduplication: each
+  worker runs its own detection, so a cluster-scoped transition arrives once
+  per worker that saw it;
+- a strictly increasing `sequence` and a `timestamp`.
+
+`SubscribeEvents` is unaffected and still delivers the plain `Event`.
+
+**The consumer contract**, which `sozu top` (#2005) and the Pulsar exporter
+(#2004) both follow:
+
+- *At-most-once.* A reader that stops draining loses events rather than
+  stalling the main process; the loss is counted in `events_socket.dropped`.
+  A gap shows as a jump in `sequence`.
+- *Reconnect on EOF.* A main upgrade re-binds the socket, so a reader sees EOF
+  and must reconnect, possibly after a short window in which `connect(2)`
+  fails. A partial trailing frame followed by EOF is a clean reconnect signal,
+  not a protocol error.
+- *A `sequence` that goes backwards means the publisher restarted*, as opposed
+  to a gap.
+
+Metrics: `events_socket.published`, `events_socket.dropped`,
+`events_socket.readers`, `events_socket.refused`.
+
 ## Design considerations
 
 - **Non-blocking**: Health checks share the mio event loop with normal proxy
