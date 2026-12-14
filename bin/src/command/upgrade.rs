@@ -2287,6 +2287,28 @@ pub(crate) struct UpgradeSnapshot {
     /// pair). `0` on first boot.
     #[serde(default)]
     pub boot_generation: u32,
+    /// File descriptor of the dedicated events listener, carried across the
+    /// re-exec exactly as `command_socket_fd` is.
+    ///
+    /// `None` when the feature is off, and also when the snapshot came from a
+    /// main that predates it — the replacement then binds the socket itself,
+    /// which is safe in that direction because no old listener exists to
+    /// orphan.
+    ///
+    /// Carried rather than re-bound because a failed upgrade leaves the OLD
+    /// main running (`restore_cloexec_after_failed_upgrade`). A replacement
+    /// that had already unlinked the path before failing would leave that main
+    /// listening on a deleted inode, with no code path to re-bind: every later
+    /// reader would get ENOENT against a process that is still serving. The
+    /// command socket is carried for the same reason.
+    #[serde(default)]
+    pub events_socket_fd: Option<i32>,
+    /// Publication counter of the events socket, carried so a reader's gap
+    /// detection survives the handoff: an upgrade then shows as a gap (the
+    /// events published while nobody was connected) rather than as a restart,
+    /// which is the honest signal. `0` from a main that predates the field.
+    #[serde(default)]
+    pub events_sequence: u64,
 }
 
 /// The old main keeps running after a failed main upgrade: close again what
@@ -2645,6 +2667,8 @@ pub(crate) mod tests {
             pending_audit_events: VecDeque::new(),
             state: ConfigState::new(),
             boot_generation: 16,
+            events_socket_fd: Some(17),
+            events_sequence: 18,
         })
     }
 
@@ -3049,6 +3073,47 @@ pub(crate) mod tests {
         assert!(hub.server.upgrading, "old Hub must stay fenced");
     }
 
+    /// The events listener's descriptor and the publication counter must
+    /// survive the re-exec, or an upgraded main would re-bind the socket — and
+    /// a rollback, which leaves the OLD main running, would strand that main's
+    /// listener on an inode this process had already unlinked.
+    #[test]
+    fn the_events_listener_fd_and_sequence_round_trip_through_the_snapshot() {
+        let encoded = serde_json::to_value(sample_upgrade_data()).unwrap();
+        let snapshot = encoded.get("snapshot").expect("the v2 envelope");
+
+        assert_eq!(snapshot.get("events_socket_fd"), Some(&Value::from(17)));
+        assert_eq!(snapshot.get("events_sequence"), Some(&Value::from(18)));
+
+        let parsed = serde_json::from_value::<UpgradeData>(encoded)
+            .expect("the snapshot must round-trip")
+            .into_snapshot()
+            .expect("a valid snapshot");
+        assert_eq!(parsed.events_socket_fd, Some(17));
+        assert_eq!(parsed.events_sequence, 18);
+    }
+
+    /// A main process predating the feature writes neither field. Its snapshot
+    /// must still parse: `events_socket_fd: None` then means "bind it
+    /// yourself", which is safe in that direction because no old listener
+    /// exists to orphan.
+    #[test]
+    fn a_snapshot_without_the_events_fields_parses() {
+        let mut encoded = serde_json::to_value(sample_upgrade_data()).unwrap();
+        let snapshot = encoded
+            .get_mut("snapshot")
+            .and_then(Value::as_object_mut)
+            .expect("the v2 envelope");
+        assert!(snapshot.remove("events_socket_fd").is_some());
+        assert!(snapshot.remove("events_sequence").is_some());
+
+        let parsed = serde_json::from_value::<UpgradeData>(encoded)
+            .expect("an older snapshot must still parse")
+            .into_snapshot()
+            .expect("a valid snapshot");
+        assert_eq!(parsed.events_socket_fd, None);
+        assert_eq!(parsed.events_sequence, 0);
+    }
     #[test]
     fn v2_upgrade_wire_has_an_incompatible_top_level_envelope() {
         let encoded = serde_json::to_value(sample_upgrade_data()).unwrap();

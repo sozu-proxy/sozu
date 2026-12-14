@@ -2006,6 +2006,8 @@ impl CommandHub {
             pending_audit_events,
             state,
             boot_generation,
+            events_socket_fd,
+            events_sequence,
         } = upgrade_data.into_snapshot()?;
 
         if workers.iter().any(|worker| {
@@ -2079,6 +2081,9 @@ impl CommandHub {
             Ok(())
         };
         add_fd("command listener", command_socket_fd)?;
+        if let Some(fd) = events_socket_fd {
+            add_fd("events listener", fd)?;
+        }
         for client in &clients {
             add_fd("client channel", client.channel_fd())?;
         }
@@ -2112,7 +2117,20 @@ impl CommandHub {
             .flatten()
             .unwrap_or_else(|| "unknown".to_owned())
             .into();
-        let events_listener = bind_events_listener(&config)?;
+        // Inherit the descriptor the old main bound, rather than re-binding:
+        // a rollback leaves that main running, and a path this process had
+        // already unlinked would orphan its listener on a deleted inode.
+        // `None` while `events_socket` is set means the snapshot came from a
+        // main predating the feature, and binding fresh is safe in that
+        // direction because there is no old listener to orphan.
+        //
+        // SAFETY: the descriptor was inherited through the upgrade hand-off
+        // and is not owned elsewhere in this freshly re-execed supervisor;
+        // ownership transfers to the `UnixListener`, whose `Drop` closes it.
+        let events_listener = match events_socket_fd {
+            Some(fd) => Some(unsafe { UnixListener::from_raw_fd(fd) }),
+            None => bind_events_listener(&config)?,
+        };
 
         let mut server =
             Server::new(unix_listener, config, executable_path).map_err(HubError::CreateServer)?;
@@ -2128,6 +2146,9 @@ impl CommandHub {
         server.next_task_id = next_task_id;
         server.next_worker_id = next_worker_id;
         server.boot_generation = boot_generation;
+        // Carried, so a reader sees an upgrade as a gap in `sequence` rather
+        // than as a publisher restart.
+        server.events_sequence = events_sequence;
         server.event_subscribers = event_subscribers.into_iter().map(Token).collect();
         server.in_flight = in_flight;
         server.pending_audit_events = pending_audit_events;
@@ -4712,6 +4733,15 @@ impl CommandHub {
 
     fn upgrade_fds(&self) -> Vec<i32> {
         std::iter::once(self.server.unix_listener.as_raw_fd())
+            // The events listener travels with the rest, so the existing
+            // all-or-nothing cloexec handling covers it with no extra code.
+            // Its readers are deliberately NOT here: they are dropped at
+            // COMMIT rather than snapshotted.
+            .chain(
+                self.events_listener
+                    .as_ref()
+                    .map(|listener| listener.as_raw_fd()),
+            )
             .chain(self.clients.values().map(|client| client.channel.fd()))
             .chain(
                 self.server
@@ -4887,6 +4917,11 @@ impl CommandHub {
             pending_audit_events: self.server.pending_audit_events.clone(),
             state: self.server.state.clone(),
             boot_generation,
+            events_socket_fd: self
+                .events_listener
+                .as_ref()
+                .map(|listener| listener.as_raw_fd()),
+            events_sequence: self.server.events_sequence,
         }))
     }
 }
