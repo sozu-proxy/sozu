@@ -168,7 +168,9 @@ impl CommandManager {
         let _ = collector.join();
         let _ = listeners.join();
         let _ = certs.join();
-        let _ = events.join();
+        for handle in events {
+            let _ = handle.join();
+        }
 
         result.map_err(|e| {
             CtlError::ResolvePath("sozu top render loop".to_owned(), std::io::Error::other(e))

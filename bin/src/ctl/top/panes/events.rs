@@ -43,6 +43,10 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         Cell::from("cluster"),
         Cell::from("backend"),
         Cell::from("address"),
+        // Only an event from the dedicated socket (#2001) can fill these; a
+        // SubscribeEvents one leaves them blank.
+        Cell::from("wrk"),
+        Cell::from("tags"),
     ])
     .style(
         Style::default()
@@ -75,6 +79,20 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                         .map(|a| format!("{a:?}"))
                         .unwrap_or_default(),
                 ),
+                Cell::from(
+                    topev
+                        .extras
+                        .as_ref()
+                        .map(|extras| extras.worker_id.to_string())
+                        .unwrap_or_default(),
+                ),
+                Cell::from(
+                    topev
+                        .extras
+                        .as_ref()
+                        .map(format_event_tags)
+                        .unwrap_or_default(),
+                ),
             ])
             .style(style)
         })
@@ -86,6 +104,8 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         Constraint::Min(20),
         Constraint::Min(16),
         Constraint::Min(20),
+        Constraint::Length(3),
+        Constraint::Min(24),
     ];
     let table = Table::new(rows, widths).header(header).block(block);
     f.render_widget(table, area);
@@ -163,4 +183,28 @@ fn format_relative_age(now: Instant, received_at: Instant) -> String {
     } else {
         format!("{}h{}m", secs / 3600, (secs / 60) % 60)
     }
+}
+
+/// Render folded cluster tags for one pane row.
+///
+/// `key=value` pairs joined by a space, and a key that two frontends disagree
+/// on shows every value it takes, `key=a|b`, because collapsing that would hide
+/// precisely the case the fold exists to expose. Keys are already sorted, so
+/// the column is stable between renders and between events.
+fn format_event_tags(extras: &crate::ctl::top::transport::EventExtras) -> String {
+    if extras.tags.is_empty() {
+        // A cluster with frontends but no tag is not the same as a cluster no
+        // frontend routes to; say which.
+        return if extras.frontend_count == 0 {
+            "(no frontend)".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    extras
+        .tags
+        .iter()
+        .map(|(key, values)| format!("{key}={}", values.join("|")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
