@@ -860,10 +860,13 @@ socket, as a richer `BackendEvent` (`command/src/command.proto`) carrying:
 - *At-most-once.* A reader that stops draining loses events rather than
   stalling the main process; the loss is counted in `events_socket.dropped`.
   A gap shows as a jump in `sequence`.
-- *Reconnect on EOF.* A main upgrade re-binds the socket, so a reader sees EOF
-  and must reconnect, possibly after a short window in which `connect(2)`
-  fails. A partial trailing frame followed by EOF is a clean reconnect signal,
-  not a protocol error.
+- *Reconnect on EOF.* A main upgrade drops every reader at COMMIT — their
+  queues are not carried over — so a reader sees EOF and must reconnect. The
+  listener itself **is** inherited by the replacement main, so the socket path
+  does not disappear and the reconnect succeeds immediately; a reader only
+  needs to retry if it is racing a cold start. A partial trailing frame
+  followed by EOF is a clean reconnect signal, not a protocol error: a short
+  write at COMMIT can truncate mid-frame.
 - *A `sequence` that goes backwards means the publisher restarted*, as opposed
   to a gap.
 

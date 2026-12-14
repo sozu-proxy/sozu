@@ -734,15 +734,14 @@ pub enum HubError {
 /// cannot drift, and so an upgraded main produces a socket with exactly the
 /// permissions a cold start would.
 ///
-/// A main upgrade re-binds rather than inheriting the descriptor. That leaves
-/// a short window, between the old main's exit and this bind, in which a
-/// reader's `connect(2)` fails and it must retry — which the consumer contract
-/// already requires, since readers reconnect on EOF anyway. Carrying the
-/// descriptor through `UpgradeSnapshot` instead would close that window and
-/// also protect a rollback (a failed upgrade leaves the OLD main running, and
-/// a path this function already unlinked would orphan its listener on a
-/// deleted inode). That is the better end state and is tracked as follow-up;
-/// until then, do not call this before the old main has stopped.
+/// Called on a cold start, and on an upgrade **only** when the snapshot
+/// carries no `events_socket_fd` — that is, when the replacement is taking
+/// over from a main that predates the feature. A normal upgrade inherits the
+/// descriptor instead (`prepare_from_upgrade_data`), which is what keeps a
+/// rollback safe: a failed upgrade leaves the OLD main running, and a path
+/// this function had already unlinked would strand that main's listener on a
+/// deleted inode with no way to re-bind it. Binding fresh is safe in the
+/// pre-feature direction precisely because there is no old listener to strand.
 pub(crate) fn bind_events_listener(config: &Config) -> Result<Option<UnixListener>, HubError> {
     let Some(path) = config
         .events_socket_path()

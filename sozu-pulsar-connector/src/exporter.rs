@@ -9,8 +9,11 @@
 //! - **At-most-once per reader.** Sōzu drops events rather than stall its
 //!   control plane when a reader stops draining, so a gap in `sequence` means
 //!   events were lost. This exporter reports a gap rather than hiding it.
-//! - **Reconnect on EOF.** A main upgrade re-binds the socket, so the reader
-//!   sees EOF and the path may briefly not exist. Both are expected.
+//! - **Reconnect on EOF.** A main upgrade drops every reader at COMMIT, so the
+//!   reader sees EOF. The listener itself is inherited by the replacement
+//!   main, so the path does not disappear and the reconnect succeeds at once;
+//!   a `connect(2)` failure only happens against a proxy that is not up yet,
+//!   which is why it is logged at `debug` rather than as an error.
 //! - **A partial trailing frame followed by EOF is a clean reconnect signal**,
 //!   not a protocol error: a short write at handoff can truncate mid-frame.
 //! - **A `sequence` that goes backwards means the publisher restarted**, as
