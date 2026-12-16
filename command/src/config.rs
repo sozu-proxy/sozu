@@ -134,6 +134,33 @@ pub const DEFAULT_COMMAND_SOCKET_MODE: u32 = 0o600;
 /// sticky bit mean nothing on a socket and are refused.
 pub const MAX_COMMAND_SOCKET_MODE: u32 = 0o777;
 
+/// permission bits given to the events socket when `events_socket_mode` is
+/// absent: owner read/write only, as for the command socket.
+pub const DEFAULT_EVENTS_SOCKET_MODE: u32 = 0o600;
+
+/// events published to one reader before the oldest are dropped. Sized with
+/// workers in mind rather than events: `NO_AVAILABLE_BACKENDS` and
+/// `CLUSTER_RECOVERED` are worker-local transitions, so a flapping cluster
+/// emits them once per worker, and a cluster losing N backends emits N
+/// `BACKEND_DOWN` plus N `HEALTH_CHECK_UNHEALTHY` per worker. At 16 workers
+/// this buys roughly 32 flaps of headroom for a reader that has stalled.
+pub const DEFAULT_EVENTS_SOCKET_QUEUE_SIZE: usize = 1024;
+
+/// readers admitted on the events socket at once. Each one costs a `Channel`,
+/// whose back buffer can grow to `max_command_buffer_size`, plus its queue —
+/// see the startup warning in `ConfigBuilder::into_config`.
+pub const DEFAULT_EVENTS_SOCKET_MAX_READERS: usize = 8;
+
+/// upper bound on `events_socket_queue_size`.
+pub const MAX_EVENTS_SOCKET_QUEUE_SIZE: usize = 1_000_000;
+
+/// upper bound on `events_socket_max_readers`.
+pub const MAX_EVENTS_SOCKET_MAX_READERS: usize = 256;
+
+/// `events_socket_max_readers * (max_command_buffer_size + queue budget)`
+/// above which the configuration is accepted but warned about.
+pub const EVENTS_SOCKET_MEMORY_WARN_BYTES: u64 = 256 * 1024 * 1024;
+
 /// maximum time of inactivity for a backend socket (30 seconds)
 pub const DEFAULT_BACK_TIMEOUT: u32 = 30;
 
@@ -464,6 +491,11 @@ pub enum MissingKind {
     Field(String),
     Protocol,
     SavedState,
+    /// One of the `events_socket_*` tuning keys was set while `events_socket`
+    /// itself is absent, which silently disables the whole feature. A typo in
+    /// the path would otherwise be accepted without a word while the operator
+    /// watches their tuning take effect on nothing.
+    EventsSocket(&'static str),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -599,6 +631,18 @@ pub enum ConfigError {
     /// [`MAX_COMMAND_SOCKET_MODE`]. See [`parse_command_socket_mode`].
     #[error("command_socket_mode = {value:?} is invalid: {reason}")]
     InvalidCommandSocketMode { value: String, reason: &'static str },
+    /// `events_socket_mode` is not an octal permission string this socket
+    /// accepts. See [`parse_events_socket_mode`], which is stricter than
+    /// [`parse_command_socket_mode`].
+    #[error("events_socket_mode = {value:?} is invalid: {reason}")]
+    InvalidEventsSocketMode { value: String, reason: &'static str },
+    /// An `events_socket_*` bound is outside its accepted range.
+    #[error("{key} = {value} is invalid: expected {expected}")]
+    InvalidEventsSocketBound {
+        key: &'static str,
+        value: usize,
+        expected: &'static str,
+    },
     /// `disable_http11 = true` and `alpn_protocols` containing `"http/1.1"`
     /// are mutually exclusive: the proxy advertises `http/1.1` to peers,
     /// then refuses every connection that negotiates
@@ -5096,6 +5140,32 @@ pub struct FileConfig {
     /// Parsed by [`parse_command_socket_mode`] when the config is built.
     #[serde(default)]
     pub command_socket_mode: Option<String>,
+    /// Path of a dedicated, read-only socket publishing backend state
+    /// changes. Absent disables the feature entirely; every other
+    /// `events_socket_*` key is refused while this one is absent.
+    #[serde(default)]
+    pub events_socket: Option<String>,
+    /// Permission bits of the events socket, as an octal string. `None` keeps
+    /// [`DEFAULT_EVENTS_SOCKET_MODE`]. Parsed by [`parse_events_socket_mode`],
+    /// which refuses "other" bits because this socket carries cluster tags.
+    #[serde(default)]
+    pub events_socket_mode: Option<String>,
+    /// Events held for one reader that has stopped draining, before the
+    /// publisher starts dropping. See
+    /// [`DEFAULT_EVENTS_SOCKET_QUEUE_SIZE`] for how to size it.
+    #[serde(default)]
+    pub events_socket_queue_size: Option<usize>,
+    /// Readers admitted on the events socket at once.
+    #[serde(default)]
+    pub events_socket_max_readers: Option<usize>,
+    /// If set, only these uids may connect. Absent admits whatever the socket
+    /// mode admits; an empty list is refused, since it means nobody.
+    #[serde(default)]
+    pub events_socket_allowed_uids: Option<Vec<u32>>,
+    /// If set, only these gids may connect. Same rules as
+    /// `events_socket_allowed_uids`.
+    #[serde(default)]
+    pub events_socket_allowed_gids: Option<Vec<u32>>,
     pub command_buffer_size: Option<u64>,
     pub max_command_buffer_size: Option<u64>,
     pub max_connections: Option<usize>,
@@ -5944,11 +6014,129 @@ impl ConfigBuilder {
             None => DEFAULT_COMMAND_SOCKET_MODE,
         };
 
+        // The events socket is opt-in. Refuse a configuration that tunes it
+        // without enabling it: a typo in `events_socket` would otherwise leave
+        // the feature silently off while every tuning key is accepted.
+        if self.file.events_socket.is_none() {
+            for (key, present) in [
+                ("events_socket_mode", self.file.events_socket_mode.is_some()),
+                (
+                    "events_socket_queue_size",
+                    self.file.events_socket_queue_size.is_some(),
+                ),
+                (
+                    "events_socket_max_readers",
+                    self.file.events_socket_max_readers.is_some(),
+                ),
+                (
+                    "events_socket_allowed_uids",
+                    self.file.events_socket_allowed_uids.is_some(),
+                ),
+                (
+                    "events_socket_allowed_gids",
+                    self.file.events_socket_allowed_gids.is_some(),
+                ),
+            ] {
+                if present {
+                    return Err(ConfigError::Missing(MissingKind::EventsSocket(key)));
+                }
+            }
+        }
+
+        let events_socket_mode = match self.file.events_socket_mode.as_deref() {
+            Some(mode) => parse_events_socket_mode(mode)?,
+            None => DEFAULT_EVENTS_SOCKET_MODE,
+        };
+
+        let events_socket_queue_size = self
+            .file
+            .events_socket_queue_size
+            .unwrap_or(DEFAULT_EVENTS_SOCKET_QUEUE_SIZE);
+        if events_socket_queue_size == 0 || events_socket_queue_size > MAX_EVENTS_SOCKET_QUEUE_SIZE
+        {
+            return Err(ConfigError::InvalidEventsSocketBound {
+                key: "events_socket_queue_size",
+                value: events_socket_queue_size,
+                expected: "a count in 1..=1000000",
+            });
+        }
+
+        let events_socket_max_readers = self
+            .file
+            .events_socket_max_readers
+            .unwrap_or(DEFAULT_EVENTS_SOCKET_MAX_READERS);
+        if events_socket_max_readers == 0
+            || events_socket_max_readers > MAX_EVENTS_SOCKET_MAX_READERS
+        {
+            return Err(ConfigError::InvalidEventsSocketBound {
+                key: "events_socket_max_readers",
+                value: events_socket_max_readers,
+                expected: "a count in 1..=256",
+            });
+        }
+
+        // An empty list means "nobody", which is never what an operator wants
+        // to express; omitting the key is how you admit everyone the socket
+        // mode admits.
+        for (key, list) in [
+            (
+                "events_socket_allowed_uids",
+                &self.file.events_socket_allowed_uids,
+            ),
+            (
+                "events_socket_allowed_gids",
+                &self.file.events_socket_allowed_gids,
+            ),
+        ] {
+            if list.as_ref().is_some_and(|ids| ids.is_empty()) {
+                return Err(ConfigError::InvalidEventsSocketBound {
+                    key,
+                    value: 0,
+                    expected: "at least one id, or omit the key to admit every peer the socket \
+                               mode admits",
+                });
+            }
+        }
+
         let config = Config {
             command_socket: command_socket_path,
             command_socket_mode,
+            events_socket: self.file.events_socket.clone(),
+            events_socket_mode,
+            events_socket_queue_size,
+            events_socket_max_readers,
+            events_socket_allowed_uids: self.file.events_socket_allowed_uids.clone(),
+            events_socket_allowed_gids: self.file.events_socket_allowed_gids.clone(),
             ..self.built.clone()
         };
+
+        // Both sockets are unlinked before `bind(2)`, so the same resolved
+        // path for both means one `remove_file` destroys the other's socket.
+        if config.events_socket.is_some() {
+            let command = config.command_socket_path()?;
+            if config.events_socket_path()?.as_deref() == Some(command.as_str()) {
+                return Err(ConfigError::SocketPathError(format!(
+                    "events_socket and command_socket resolve to the same path ({command}); the \
+                     stale-socket unlink of one would destroy the other"
+                )));
+            }
+
+            // Accepted, but worth saying out loud: each reader owns a channel
+            // whose back buffer can grow to `max_command_buffer_size`, and its
+            // queue sits behind that, so the two add up per reader.
+            let budget = (config.events_socket_max_readers as u64).saturating_mul(
+                config
+                    .max_command_buffer_size
+                    .saturating_add(config.max_command_buffer_size),
+            );
+            if budget > EVENTS_SOCKET_MEMORY_WARN_BYTES {
+                warn!(
+                    "events_socket_max_readers ({}) x (max_command_buffer_size ({}) + its queue \
+                     budget) allows up to {} bytes of main-process memory for event readers",
+                    config.events_socket_max_readers, config.max_command_buffer_size, budget
+                );
+            }
+        }
 
         // POST: a successfully built config satisfies the buffer-pool
         // invariants every worker relies on.
@@ -5994,6 +6182,27 @@ pub struct Config {
     /// [`DEFAULT_COMMAND_SOCKET_MODE`].
     #[serde(default = "default_command_socket_mode")]
     pub command_socket_mode: u32,
+    /// Path of the dedicated read-only events socket, or `None` when the
+    /// feature is off. Every field below is meaningless while this is `None`.
+    ///
+    /// Every `events_socket*` field carries `#[serde(default)]` because
+    /// `Config` is serialized whole into the upgrade snapshot: a main process
+    /// predating these keys hands a newer binary a JSON object without them,
+    /// and `main_upgrade_compatibility_matrix_e2e` exercises exactly that.
+    #[serde(default)]
+    pub events_socket: Option<String>,
+    /// Permission bits applied to the events socket after `bind(2)`. Stricter
+    /// than the command socket's: see [`parse_events_socket_mode`].
+    #[serde(default = "default_events_socket_mode")]
+    pub events_socket_mode: u32,
+    #[serde(default = "default_events_socket_queue_size")]
+    pub events_socket_queue_size: usize,
+    #[serde(default = "default_events_socket_max_readers")]
+    pub events_socket_max_readers: usize,
+    #[serde(default)]
+    pub events_socket_allowed_uids: Option<Vec<u32>>,
+    #[serde(default)]
+    pub events_socket_allowed_gids: Option<Vec<u32>>,
     pub command_buffer_size: u64,
     pub max_command_buffer_size: u64,
     pub max_connections: usize,
@@ -6113,6 +6322,18 @@ fn default_command_socket_mode() -> u32 {
     DEFAULT_COMMAND_SOCKET_MODE
 }
 
+fn default_events_socket_mode() -> u32 {
+    DEFAULT_EVENTS_SOCKET_MODE
+}
+
+fn default_events_socket_queue_size() -> usize {
+    DEFAULT_EVENTS_SOCKET_QUEUE_SIZE
+}
+
+fn default_events_socket_max_readers() -> usize {
+    DEFAULT_EVENTS_SOCKET_MAX_READERS
+}
+
 /// Parse `command_socket_mode`: one to four octal digits, a leading `0`
 /// allowed (`"0660"` and `"660"` are the same mode), no `0o` prefix and no
 /// sign. The value must not exceed [`MAX_COMMAND_SOCKET_MODE`], which refuses
@@ -6120,24 +6341,60 @@ fn default_command_socket_mode() -> u32 {
 /// write bits: without them the proxy's own user could no longer connect to
 /// run `status`, `reload` or `upgrade`.
 pub fn parse_command_socket_mode(value: &str) -> Result<u32, ConfigError> {
-    let invalid = |reason| ConfigError::InvalidCommandSocketMode {
+    parse_socket_mode_bits(value).map_err(|reason| ConfigError::InvalidCommandSocketMode {
+        value: value.to_owned(),
+        reason,
+    })
+}
+
+/// Parse `events_socket_mode`, with one extra rule on top of the shared
+/// `parse_socket_mode_bits` rules: **any "other" bit is refused**.
+///
+/// (That helper is private, so it is named in prose rather than linked: a
+/// rustdoc link from a public item to a private one is refused by
+/// `rustdoc::private_intra_doc_links`, which CI gates on.)
+///
+/// This deliberately diverges from [`parse_command_socket_mode`], which allows
+/// `0o006`. The events socket publishes cluster ids and access-log tags, and
+/// tags are material this codebase redacts from its own error text (see
+/// `ConfigState`, which prints only `tags_count`/`tags_len`). A
+/// world-readable push socket of exactly that material should not be
+/// expressible by accident; an operator who wants to widen access past the
+/// owner can still use a group bit.
+pub fn parse_events_socket_mode(value: &str) -> Result<u32, ConfigError> {
+    let invalid = |reason| ConfigError::InvalidEventsSocketMode {
         value: value.to_owned(),
         reason,
     };
-    if value.is_empty() || value.len() > 4 || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+    let mode = parse_socket_mode_bits(value).map_err(invalid)?;
+    if mode & 0o007 != 0 {
         return Err(invalid(
-            "expected one to four octal digits, such as \"0660\" or \"660\"",
+            "the events socket publishes cluster tags, so \"other\" permission bits are refused; \
+             use a group bit to widen access",
         ));
     }
-    let mode =
-        u32::from_str_radix(value, 8).map_err(|_| invalid("expected one to four octal digits"))?;
+    Ok(mode)
+}
+
+/// The digit, ceiling and owner-bit rules shared by both socket modes.
+///
+/// One to four octal digits, a leading `0` allowed (`"0660"` and `"660"` are
+/// the same mode), no `0o` prefix and no sign. The value must not exceed
+/// [`MAX_COMMAND_SOCKET_MODE`], which refuses setuid, setgid and the sticky
+/// bit, and must keep the owner's read and write bits: without them the
+/// proxy's own user could no longer connect.
+fn parse_socket_mode_bits(value: &str) -> Result<u32, &'static str> {
+    if value.is_empty() || value.len() > 4 || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err("expected one to four octal digits, such as \"0660\" or \"660\"");
+    }
+    let mode = u32::from_str_radix(value, 8).map_err(|_| "expected one to four octal digits")?;
     if mode > MAX_COMMAND_SOCKET_MODE {
-        return Err(invalid(
+        return Err(
             "only permission bits (at most 0777) are allowed; setuid, setgid and sticky are refused",
-        ));
+        );
     }
     if mode & 0o600 != 0o600 {
-        return Err(invalid("the owner must keep read and write (0600)"));
+        return Err("the owner must keep read and write (0600)");
     }
     Ok(mode)
 }
@@ -6355,6 +6612,26 @@ impl Config {
 
     /// Get the path of the UNIX socket used to communicate with Sōzu
     pub fn command_socket_path(&self) -> Result<String, ConfigError> {
+        self.resolve_socket_path(&self.command_socket)
+    }
+
+    /// Get the path of the dedicated read-only events socket, or `None` when
+    /// the feature is off.
+    ///
+    /// Resolved exactly like [`Self::command_socket_path`], by construction:
+    /// relative to the directory holding the configuration file, with only the
+    /// parent directory canonicalized, so the socket file itself need not
+    /// exist yet but a missing parent is a startup error for both sockets
+    /// alike.
+    pub fn events_socket_path(&self) -> Result<Option<String>, ConfigError> {
+        self.events_socket
+            .as_deref()
+            .map(|socket| self.resolve_socket_path(socket))
+            .transpose()
+    }
+
+    /// Resolve one socket path against the configuration file's directory.
+    fn resolve_socket_path(&self, socket: &str) -> Result<String, ConfigError> {
         let config_path_buf = PathBuf::from(self.config_path.clone());
         let mut config_dir = config_path_buf
             .parent()
@@ -6363,7 +6640,7 @@ impl Config {
             ))?
             .to_path_buf();
 
-        let socket_path = PathBuf::from(self.command_socket.clone());
+        let socket_path = PathBuf::from(socket);
 
         let mut socket_parent_dir = match socket_path.parent() {
             // if the socket path is of the form "./sozu.sock",
@@ -6486,6 +6763,23 @@ impl fmt::Debug for Config {
             .field(
                 "command_socket_mode",
                 &format_args!("{:o}", self.command_socket_mode),
+            )
+            .field("events_socket", &self.events_socket)
+            .field(
+                "events_socket_mode",
+                &format_args!("{:o}", self.events_socket_mode),
+            )
+            .field("events_socket_queue_size", &self.events_socket_queue_size)
+            .field("events_socket_max_readers", &self.events_socket_max_readers)
+            // The allow-lists are operator-supplied identities; print only
+            // whether they are set and how many, never the ids themselves.
+            .field(
+                "events_socket_allowed_uids",
+                &self.events_socket_allowed_uids.as_ref().map(Vec::len),
+            )
+            .field(
+                "events_socket_allowed_gids",
+                &self.events_socket_allowed_gids.as_ref().map(Vec::len),
             )
             .field("command_buffer_size", &self.command_buffer_size)
             .field("max_command_buffer_size", &self.max_command_buffer_size)
@@ -12553,5 +12847,238 @@ mod tests {
             ClientAuthMode::from(ClientAuthConfig::Required),
             ClientAuthMode::ClientAuthRequired
         );
+    }
+
+    /// Build a config whose events-socket keys are the given TOML lines.
+    fn events_socket_config(lines: &str) -> Result<Config, ConfigError> {
+        let toml_content = format!(
+            r#"
+            command_socket = "/tmp/sozu_test.sock"
+            worker_count = 1
+            {lines}
+        "#
+        );
+        let file_config: FileConfig =
+            toml::from_str(&toml_content).expect("Could not parse TOML config");
+        ConfigBuilder::new(file_config, "/tmp/test_config.toml").into_config()
+    }
+
+    #[test]
+    fn the_events_socket_is_off_without_its_key() {
+        let config = events_socket_config("").expect("a config without the key must load");
+        assert!(config.events_socket.is_none());
+        assert!(
+            config
+                .events_socket_path()
+                .expect("resolution to succeed")
+                .is_none()
+        );
+        // The tuning keys still carry their defaults, so nothing downstream
+        // has to special-case the disabled state.
+        assert_eq!(config.events_socket_mode, DEFAULT_EVENTS_SOCKET_MODE);
+        assert_eq!(
+            config.events_socket_queue_size,
+            DEFAULT_EVENTS_SOCKET_QUEUE_SIZE
+        );
+        assert_eq!(
+            config.events_socket_max_readers,
+            DEFAULT_EVENTS_SOCKET_MAX_READERS
+        );
+    }
+
+    /// Tuning the socket without enabling it is refused: a typo in the path
+    /// would otherwise disable the feature in silence.
+    #[test]
+    fn a_tuning_key_without_the_socket_is_refused() {
+        for line in [
+            r#"events_socket_mode = "0600""#,
+            "events_socket_queue_size = 16",
+            "events_socket_max_readers = 2",
+            "events_socket_allowed_uids = [1000]",
+            "events_socket_allowed_gids = [1000]",
+        ] {
+            let error = events_socket_config(line)
+                .expect_err("a tuning key without events_socket must be refused");
+            assert!(
+                matches!(error, ConfigError::Missing(MissingKind::EventsSocket(_))),
+                "{line} gave {error:?}"
+            );
+        }
+    }
+
+    /// The events socket refuses "other" bits, which the command socket
+    /// allows, because it publishes cluster tags.
+    #[test]
+    fn events_socket_mode_refuses_other_bits() {
+        for (value, accepted) in [
+            ("0600", true),
+            ("600", true),
+            ("0640", true),
+            ("0660", true),
+            ("0670", true),
+            // "other" bits: refused here, allowed on the command socket.
+            ("0644", false),
+            ("0666", false),
+            ("0777", false),
+            ("0601", false),
+            // owner must keep read+write, and permission bits only.
+            ("0066", false),
+            ("04600", false),
+            ("", false),
+            ("8600", false),
+        ] {
+            let result = events_socket_config(&format!(
+                "events_socket = \"/tmp/sozu_events.sock\"\nevents_socket_mode = \"{value}\""
+            ));
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "events_socket_mode = {value:?} should be accepted={accepted}"
+            );
+            if !accepted {
+                let error = result.expect_err("checked above");
+                assert!(
+                    matches!(error, ConfigError::InvalidEventsSocketMode { .. }),
+                    "{value:?} gave {error:?}"
+                );
+            }
+        }
+
+        // The same "other" bit stays legal on the command socket: this test
+        // is pinning a deliberate divergence, not a shared rule.
+        assert!(parse_command_socket_mode("0644").is_ok());
+        assert!(parse_events_socket_mode("0644").is_err());
+    }
+
+    #[test]
+    fn events_socket_bounds_are_enforced() {
+        for (line, key) in [
+            ("events_socket_queue_size = 0", "events_socket_queue_size"),
+            (
+                "events_socket_queue_size = 2000000",
+                "events_socket_queue_size",
+            ),
+            ("events_socket_max_readers = 0", "events_socket_max_readers"),
+            (
+                "events_socket_max_readers = 257",
+                "events_socket_max_readers",
+            ),
+        ] {
+            let error = events_socket_config(&format!(
+                "events_socket = \"/tmp/sozu_events.sock\"\n{line}"
+            ))
+            .expect_err("an out-of-range bound must be refused");
+            match error {
+                ConfigError::InvalidEventsSocketBound { key: got, .. } => assert_eq!(got, key),
+                other => panic!("{line} gave {other:?}"),
+            }
+        }
+
+        // The edges themselves are accepted.
+        assert!(
+            events_socket_config(
+                "events_socket = \"/tmp/sozu_events.sock\"\n\
+                 events_socket_queue_size = 1\nevents_socket_max_readers = 256"
+            )
+            .is_ok()
+        );
+    }
+
+    /// An empty allow-list means nobody, which no operator means to say.
+    #[test]
+    fn an_empty_allow_list_is_refused() {
+        for line in [
+            "events_socket_allowed_uids = []",
+            "events_socket_allowed_gids = []",
+        ] {
+            let error = events_socket_config(&format!(
+                "events_socket = \"/tmp/sozu_events.sock\"\n{line}"
+            ))
+            .expect_err("an empty allow-list must be refused");
+            assert!(
+                matches!(error, ConfigError::InvalidEventsSocketBound { .. }),
+                "{line} gave {error:?}"
+            );
+        }
+    }
+
+    /// Both sockets are unlinked before `bind(2)`, so sharing a resolved path
+    /// would have one destroy the other's socket file.
+    #[test]
+    fn the_two_sockets_may_not_share_a_path() {
+        let error = events_socket_config("events_socket = \"/tmp/sozu_test.sock\"")
+            .expect_err("the same path for both sockets must be refused");
+        assert!(
+            matches!(error, ConfigError::SocketPathError(_)),
+            "got {error:?}"
+        );
+    }
+
+    /// The events socket resolves relative to the configuration file's
+    /// directory, exactly as the command socket does.
+    #[test]
+    fn the_events_socket_resolves_like_the_command_socket() {
+        let config = Config {
+            config_path: "/tmp/test_config.toml".to_string(),
+            command_socket: "./sozu.sock".to_string(),
+            events_socket: Some("./sozu-events.sock".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.command_socket_path().expect("command path"),
+            "/tmp/sozu.sock"
+        );
+        assert_eq!(
+            config.events_socket_path().expect("events path"),
+            Some("/tmp/sozu-events.sock".to_string())
+        );
+    }
+
+    /// `Config` is serialized whole into the upgrade snapshot, so a main
+    /// process predating these keys hands a newer binary a JSON object
+    /// without them.
+    #[test]
+    fn a_config_without_the_events_keys_deserializes() {
+        // Build what this binary writes, then strip exactly the keys an older
+        // main would not have written. Hand-writing the JSON would only test
+        // whichever fields the test author happened to remember.
+        let current = Config {
+            config_path: "/tmp/test_config.toml".to_string(),
+            command_socket: "/tmp/sozu.sock".to_string(),
+            events_socket: Some("/tmp/sozu-events.sock".to_string()),
+            events_socket_allowed_uids: Some(vec![1000]),
+            ..Default::default()
+        };
+
+        let mut value = serde_json::to_value(&current).expect("the current config must serialize");
+        let object = value.as_object_mut().expect("a config serializes to a map");
+        for key in [
+            "events_socket",
+            "events_socket_mode",
+            "events_socket_queue_size",
+            "events_socket_max_readers",
+            "events_socket_allowed_uids",
+            "events_socket_allowed_gids",
+        ] {
+            assert!(
+                object.remove(key).is_some(),
+                "{key} must be present before it is stripped, or this test proves nothing"
+            );
+        }
+
+        let config: Config =
+            serde_json::from_value(value).expect("an older snapshot's config must deserialize");
+        assert!(config.events_socket.is_none());
+        assert_eq!(config.events_socket_mode, DEFAULT_EVENTS_SOCKET_MODE);
+        assert_eq!(
+            config.events_socket_queue_size,
+            DEFAULT_EVENTS_SOCKET_QUEUE_SIZE
+        );
+        assert_eq!(
+            config.events_socket_max_readers,
+            DEFAULT_EVENTS_SOCKET_MAX_READERS
+        );
+        assert!(config.events_socket_allowed_uids.is_none());
     }
 }

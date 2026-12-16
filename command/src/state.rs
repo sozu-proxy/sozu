@@ -34,6 +34,7 @@ use crate::{
         display::format_request_type,
     },
     response::{Backend, HttpFrontend, TcpFrontend, UdpFrontend},
+    tags::{ClusterTagFold, ClusterTags},
 };
 
 /// To use throughout Sōzu
@@ -4753,6 +4754,44 @@ impl ConfigState {
 
     /// Gives details about a given cluster.
     /// Types like `HttpFrontend` are converted into protobuf ones, like `RequestHttpFrontend`
+    /// Fold the access-log tags of every frontend routing to `cluster_id`.
+    ///
+    /// The same view `sozu cluster tags` prints, computed straight off this
+    /// state. Deliberately **not** built on [`Self::cluster_state`], which is
+    /// unusable on the publishing path for three separate reasons: it clones
+    /// and proto-converts every frontend *and every backend* of the cluster, it
+    /// logs the configuration on every call, and it returns `None` unless the
+    /// cluster is in `self.clusters` — frontends may reference a cluster that
+    /// was never `AddCluster`'d, and such a cluster still has tags.
+    ///
+    /// Cost is one pass over `http_fronts` and `https_fronts`, which are keyed
+    /// by `"addr;hostname;P/path"` and so cannot be looked up by cluster, plus
+    /// two map lookups for `tcp_fronts`/`udp_fronts`, which are keyed by
+    /// cluster id. Callers on the control-plane loop memoise this per state
+    /// epoch rather than calling it per event.
+    pub fn fold_cluster_tags(&self, cluster_id: &str) -> ClusterTags {
+        let mut fold = ClusterTagFold::default();
+
+        // An HTTP/HTTPS frontend without a cluster id is a `Deny` rule: it
+        // routes nowhere, so it belongs to no cluster.
+        for frontend in self
+            .http_fronts
+            .values()
+            .chain(self.https_fronts.values())
+            .filter(|front| front.cluster_id.as_deref() == Some(cluster_id))
+        {
+            fold.record(frontend.tags.as_ref());
+        }
+        for frontend in self.tcp_fronts.get(cluster_id).into_iter().flatten() {
+            fold.record(Some(&frontend.tags));
+        }
+        for frontend in self.udp_fronts.get(cluster_id).into_iter().flatten() {
+            fold.record(Some(&frontend.tags));
+        }
+
+        fold.finish(cluster_id.to_owned())
+    }
+
     pub fn cluster_state(&self, cluster_id: &str) -> Option<ClusterInformation> {
         let configuration = self.clusters.get(cluster_id).cloned()?;
         info!("{:?}", configuration);

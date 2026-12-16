@@ -44,6 +44,8 @@
 //! tick and shows the message in the status bar. The threads continue
 //! running — a single transient socket error never crashes the UI.
 
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -53,9 +55,9 @@ use sozu_command_lib::{
     channel::ChannelError,
     config::Config,
     proto::command::{
-        AggregatedMetrics, Event, ListListeners, ListOfCertificatesByAddress, ListenersList,
-        QueryCertificatesFilters, QueryMetricsOptions, Request, Response, ResponseStatus,
-        SubscribeEvents, request::RequestType, response_content::ContentType,
+        AggregatedMetrics, Event, EventKind, ListListeners, ListOfCertificatesByAddress,
+        ListenersList, QueryCertificatesFilters, QueryMetricsOptions, Request, Response,
+        ResponseStatus, SubscribeEvents, request::RequestType, response_content::ContentType,
     },
 };
 
@@ -80,6 +82,27 @@ pub struct Snapshot {
 pub struct TopEvent {
     pub event: Event,
     pub received_at: Instant,
+    /// Present only for an event that arrived on the dedicated events socket
+    /// (`events_socket`, #2001), which carries the six backend-health kinds as
+    /// a richer `BackendEvent`. `None` for everything the `SubscribeEvents`
+    /// bus delivers, which is every other kind.
+    pub extras: Option<EventExtras>,
+}
+
+/// What the dedicated events socket adds over the `SubscribeEvents` bus.
+#[derive(Debug, Clone)]
+pub struct EventExtras {
+    /// The worker that reported the transition. The socket does not
+    /// deduplicate across workers, so the same transition can arrive once per
+    /// worker and this is what tells them apart.
+    pub worker_id: u32,
+    /// The cluster's tags, folded from its frontends: a key keeps every
+    /// distinct value it takes, since two frontends of one cluster may
+    /// disagree.
+    pub tags: BTreeMap<String, Vec<String>>,
+    /// How many frontends were folded. `0` means nothing routes to the
+    /// cluster, which differs from "frontends route here but carry no tag".
+    pub frontend_count: u64,
 }
 
 /// Listener inventory snapshot pushed by the listeners-collector thread.
@@ -490,6 +513,7 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
         Some(ContentType::Metrics(_)) => "Metrics",
         Some(ContentType::WorkerResponses(_)) => "WorkerResponses",
         Some(ContentType::Event(_)) => "Event",
+        Some(ContentType::BackendEvent(_)) => "BackendEvent",
         Some(ContentType::FrontendList(_)) => "FrontendList",
         Some(ContentType::ListenersList(_)) => "ListenersList",
         Some(ContentType::WorkerMetrics(_)) => "WorkerMetrics",
@@ -519,21 +543,200 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
 /// without an explicit flag the thread sleeps forever on the next read.
 /// `run_top` owns the `Arc<AtomicBool>` and flips it after the render
 /// loop returns.
+/// Start the events transport: one thread on the `SubscribeEvents` bus, and —
+/// when `events_socket` is configured — a second on the dedicated socket.
+///
+/// **Both** sources are read, because they do not overlap in coverage. The bus
+/// carries all 43 `EventKind`s, the whole control-plane trail included, which
+/// the EVENTS pane shows. The socket carries only the six backend-health kinds,
+/// but carries them enriched with the cluster's tags and the reporting worker.
+/// Reading only the socket would silently empty most of the pane.
+///
+/// Duplication is avoided by splitting responsibility statically rather than by
+/// matching events at runtime: when the socket is in use, the bus thread drops
+/// the six kinds the socket owns. No timing assumptions, no dedup window.
+///
+/// Both threads feed one bounded channel, so the publish-or-skip contract on a
+/// stuck UI is unchanged.
 pub fn spawn_events(
     config: Config,
     shutdown: Arc<AtomicBool>,
     status: StatusSlot,
-) -> Result<(Receiver<TopEvent>, std::thread::JoinHandle<()>), CtlError> {
-    let mut channel = create_channel(&config)?;
+) -> Result<(Receiver<TopEvent>, Vec<std::thread::JoinHandle<()>>), CtlError> {
     let (tx, rx) = bounded::<TopEvent>(EVENTS_CAP);
-    let handle = std::thread::Builder::new()
-        .name("sozu-top-events".into())
-        .spawn(move || events_loop(&mut channel, tx, shutdown, status))
-        .map_err(|source| CtlError::SpawnFailed {
-            label: "sozu-top-events",
-            source,
-        })?;
-    Ok((rx, handle))
+    let mut handles = Vec::with_capacity(2);
+
+    // The events socket is optional and read-only; a failure to reach it must
+    // never stop `sozu top` from starting, so it is attempted first and
+    // degraded to bus-only on any error.
+    let events_socket = match config.events_socket_path() {
+        Ok(Some(path)) => match UnixStream::connect(&path) {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                publish_status(
+                    &status,
+                    format!(
+                        "events: dedicated socket unavailable ({error}), using SubscribeEvents"
+                    ),
+                );
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            publish_status(&status, format!("events: bad events_socket path: {error}"));
+            None
+        }
+    };
+    let socket_in_use = events_socket.is_some();
+
+    if let Some(stream) = events_socket {
+        let tx = tx.clone();
+        let shutdown = Arc::clone(&shutdown);
+        let status = Arc::clone(&status);
+        handles.push(
+            std::thread::Builder::new()
+                .name("sozu-top-events-socket".into())
+                .spawn(move || events_socket_loop(stream, tx, shutdown, status))
+                .map_err(|source| CtlError::SpawnFailed {
+                    label: "sozu-top-events-socket",
+                    source,
+                })?,
+        );
+    }
+
+    let mut channel = create_channel(&config)?;
+    handles.push(
+        std::thread::Builder::new()
+            .name("sozu-top-events".into())
+            .spawn(move || events_loop(&mut channel, tx, shutdown, status, socket_in_use))
+            .map_err(|source| CtlError::SpawnFailed {
+                label: "sozu-top-events",
+                source,
+            })?,
+    );
+
+    Ok((rx, handles))
+}
+
+/// The six kinds the dedicated events socket owns when it is in use.
+const SOCKET_OWNED_KINDS: [EventKind; 6] = [
+    EventKind::BackendDown,
+    EventKind::BackendUp,
+    EventKind::HealthCheckHealthy,
+    EventKind::HealthCheckUnhealthy,
+    EventKind::NoAvailableBackends,
+    EventKind::ClusterRecovered,
+];
+
+/// Read `BackendEvent` frames off the dedicated socket.
+///
+/// Same framing as the command channel: an 8-byte little-endian total size
+/// that includes the prefix, then a `Response`. The socket is read-only, so
+/// nothing is ever written to it.
+fn events_socket_loop(
+    stream: UnixStream,
+    tx: Sender<TopEvent>,
+    shutdown: Arc<AtomicBool>,
+    status: StatusSlot,
+) {
+    use std::io::Read;
+
+    const PREFIX: usize = size_of::<u64>();
+    /// Refuse an absurd declared length rather than allocating on it.
+    const MAX_FRAME: usize = 8 * 1024 * 1024;
+
+    if let Err(error) = stream.set_read_timeout(Some(EVENTS_READ_TIMEOUT)) {
+        publish_status(&status, format!("events: socket timeout setup: {error}"));
+        return;
+    }
+
+    let mut stream = stream;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match stream.read(&mut scratch) {
+            // Sōzu closed it — a main upgrade does this routinely. The pane
+            // keeps running on the bus; reconnecting is left to a restart of
+            // `sozu top`, which is a foreground tool.
+            Ok(0) => return,
+            Ok(read) => buffer.extend_from_slice(&scratch[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Steady state on a quiet proxy: re-check the shutdown flag.
+                continue;
+            }
+            Err(error) => {
+                publish_status(&status, format!("events: socket read error: {error}"));
+                return;
+            }
+        }
+
+        loop {
+            if buffer.len() < PREFIX {
+                break;
+            }
+            let total = u64::from_le_bytes(
+                buffer[..PREFIX]
+                    .try_into()
+                    .expect("the prefix is exactly u64-sized"),
+            ) as usize;
+            if !(PREFIX..=MAX_FRAME).contains(&total) {
+                publish_status(
+                    &status,
+                    format!("events: socket declared an impossible frame size ({total})"),
+                );
+                return;
+            }
+            if buffer.len() < total {
+                break;
+            }
+            let payload: Vec<u8> = buffer.drain(..total).skip(PREFIX).collect();
+
+            if let Some(topev) = unwrap_backend_event(&payload) {
+                // Publish-or-skip, as for the bus thread.
+                let _ = tx.try_send(topev);
+            }
+        }
+    }
+}
+
+/// Turn one socket frame into a `TopEvent`, or `None` if it is not a
+/// `BackendEvent`.
+fn unwrap_backend_event(payload: &[u8]) -> Option<TopEvent> {
+    use prost::Message as _;
+
+    let response = Response::decode(payload).ok()?;
+    let ContentType::BackendEvent(backend_event) = response.content?.content_type? else {
+        return None;
+    };
+
+    Some(TopEvent {
+        // The pane renders an `Event`, so the common fields are mapped onto
+        // one and the socket-only fields travel beside it.
+        event: Event {
+            kind: backend_event.kind,
+            cluster_id: backend_event.cluster_id.clone(),
+            backend_id: backend_event.backend_id.clone(),
+            address: backend_event.address,
+            metric_detail: None,
+        },
+        received_at: Instant::now(),
+        extras: Some(EventExtras {
+            worker_id: backend_event.worker_id,
+            tags: backend_event
+                .tags
+                .into_iter()
+                .map(|(key, values)| (key, values.values))
+                .collect(),
+            frontend_count: backend_event.frontend_count,
+        }),
+    })
 }
 
 fn events_loop(
@@ -541,6 +744,10 @@ fn events_loop(
     tx: Sender<TopEvent>,
     shutdown: Arc<AtomicBool>,
     status: StatusSlot,
+    // When the dedicated socket is being read, it owns the six
+    // backend-health kinds and this thread drops them, so the pane shows one
+    // entry per transition — the enriched one — instead of two.
+    socket_owns_health_kinds: bool,
 ) {
     let req = Request {
         request_type: Some(RequestType::SubscribeEvents(SubscribeEvents {})),
@@ -564,9 +771,16 @@ fn events_loop(
         match resp.status() {
             ResponseStatus::Processing => {
                 if let Some(ev) = unwrap_event(resp) {
+                    if socket_owns_health_kinds
+                        && EventKind::try_from(ev.kind)
+                            .is_ok_and(|kind| SOCKET_OWNED_KINDS.contains(&kind))
+                    {
+                        continue;
+                    }
                     let topev = TopEvent {
                         event: ev,
                         received_at: Instant::now(),
+                        extras: None,
                     };
                     // Publish-or-skip on overflow: we never block the events
                     // thread on a stuck UI. A `try_send` failure on a full
@@ -587,5 +801,109 @@ fn unwrap_event(resp: Response) -> Option<Event> {
     match resp.content?.content_type? {
         ContentType::Event(ev) => Some(ev),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod events_socket_tests {
+    use super::*;
+    use sozu_command_lib::proto::command::{BackendEvent, BackendEventTagValues};
+
+    fn frame(response: &Response) -> Vec<u8> {
+        use prost::Message as _;
+        let payload = response.encode_to_vec();
+        let total = (payload.len() + size_of::<u64>()) as u64;
+        let mut out = total.to_le_bytes().to_vec();
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// The socket owns exactly the six backend-health kinds. If this list ever
+    /// drifts from the publisher's allow-list in `bin/src/command/server.rs`,
+    /// the pane either shows a transition twice or not at all.
+    #[test]
+    fn the_socket_owns_exactly_the_six_health_kinds() {
+        assert_eq!(SOCKET_OWNED_KINDS.len(), 6);
+        for kind in [
+            EventKind::BackendDown,
+            EventKind::BackendUp,
+            EventKind::HealthCheckHealthy,
+            EventKind::HealthCheckUnhealthy,
+            EventKind::NoAvailableBackends,
+            EventKind::ClusterRecovered,
+        ] {
+            assert!(SOCKET_OWNED_KINDS.contains(&kind), "{kind:?}");
+        }
+        // The control-plane trail stays on the bus, and so does tag 3, which
+        // sits inside the historical 0..3 backend block.
+        for kind in [
+            EventKind::RemovedBackendHasNoConnections,
+            EventKind::ClusterAdded,
+            EventKind::MetricDetailChanged,
+        ] {
+            assert!(!SOCKET_OWNED_KINDS.contains(&kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_backend_event_frame_becomes_an_enriched_top_event() {
+        let response = Response {
+            status: ResponseStatus::Processing.into(),
+            message: String::new(),
+            content: Some(
+                ContentType::BackendEvent(BackendEvent {
+                    kind: EventKind::HealthCheckUnhealthy as i32,
+                    worker_id: 2,
+                    cluster_id: Some("testapp".to_owned()),
+                    backend_id: Some("b1".to_owned()),
+                    frontend_count: 3,
+                    tags: [(
+                        "owner".to_owned(),
+                        BackendEventTagValues {
+                            values: vec!["team-a".to_owned(), "team-b".to_owned()],
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                })
+                .into(),
+            ),
+        };
+
+        let encoded = frame(&response);
+        let payload = &encoded[size_of::<u64>()..];
+        let topev = unwrap_backend_event(payload).expect("a BackendEvent frame");
+
+        assert_eq!(topev.event.kind, EventKind::HealthCheckUnhealthy as i32);
+        assert_eq!(topev.event.cluster_id.as_deref(), Some("testapp"));
+        assert_eq!(topev.event.backend_id.as_deref(), Some("b1"));
+
+        let extras = topev.extras.expect("socket events carry extras");
+        assert_eq!(extras.worker_id, 2);
+        assert_eq!(extras.frontend_count, 3);
+        assert_eq!(
+            extras.tags.get("owner").map(Vec::as_slice),
+            Some(["team-a".to_owned(), "team-b".to_owned()].as_slice())
+        );
+    }
+
+    /// A plain `Event` is what the bus carries; it must not be mistaken for a
+    /// socket frame.
+    #[test]
+    fn a_plain_event_frame_is_not_taken_for_a_backend_event() {
+        let response = Response {
+            status: ResponseStatus::Processing.into(),
+            message: String::new(),
+            content: Some(
+                ContentType::Event(Event {
+                    kind: EventKind::ClusterAdded as i32,
+                    ..Default::default()
+                })
+                .into(),
+            ),
+        };
+        let encoded = frame(&response);
+        assert!(unwrap_backend_event(&encoded[size_of::<u64>()..]).is_none());
     }
 }

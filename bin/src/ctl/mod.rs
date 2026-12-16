@@ -29,6 +29,22 @@ use crate::{
 pub enum CtlError {
     #[error("failed to get config: {0}")]
     GetConfig(UtilError),
+    /// `sozu exporter pulsar` without `events_socket` in the configuration:
+    /// there is nothing for it to read.
+    #[cfg(feature = "exporter-pulsar")]
+    #[error(
+        "events_socket is not set in the Sōzu configuration, so there is no events socket to export from"
+    )]
+    NoEventsSocket,
+    #[cfg(feature = "exporter-pulsar")]
+    #[error("failed to read the exporter configuration: {0}")]
+    ExporterConfig(sozu_pulsar_connector::svc::config::Error),
+    #[cfg(feature = "exporter-pulsar")]
+    #[error("the pulsar exporter failed: {0}")]
+    Exporter(sozu_pulsar_connector::exporter::Error),
+    #[cfg(feature = "connector-pulsar")]
+    #[error("the pulsar connector failed: {0}")]
+    Connector(sozu_pulsar_connector::Error),
     #[error("failed to load config: {0}")]
     LoadConfig(ConfigError),
     #[error("could not create channel to Sōzu. Are you sure the proxy is up?: {0}")]
@@ -169,6 +185,24 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     {
         println!("Configuration file is valid");
         std::process::exit(0);
+    }
+
+    // An exporter reads the dedicated events socket and never speaks to the
+    // command socket, so it must run WITHOUT one — `CommandManager::new`
+    // connects eagerly and would refuse to start whenever the proxy is down.
+    // The exporter is supposed to outlive that: it waits for the events socket
+    // to appear and reconnects across a main upgrade.
+    #[cfg(feature = "connector-pulsar")]
+    if let SubCmd::Connector { cmd } = args.cmd {
+        // Same reasoning as the exporter below: a connector talks to Sōzu
+        // through its own pooled client, not through this channel, so it must
+        // not be gated on `CommandManager::new` reaching the command socket.
+        return run_connector(cmd);
+    }
+
+    #[cfg(feature = "exporter-pulsar")]
+    if let SubCmd::Exporter { cmd } = args.cmd {
+        return run_exporter(&config, cmd);
     }
 
     // A `--header-file` the CLI can refuse by itself is refused before it
@@ -361,6 +395,66 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 
     channel.blocking().map_err(CtlError::BlockChannel)?;
     Ok(channel)
+}
+
+#[cfg(feature = "connector-pulsar")]
+/// Run a companion connector in the foreground until it is interrupted.
+///
+/// As for the exporter, `bin/` only parses arguments: the connector crate owns
+/// its tokio runtime behind a blocking entry point, so the
+/// no-`async fn`-in-`bin/` rule holds.
+fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
+    match cmd {
+        cli::ConnectorCmd::Pulsar { connector_config } => {
+            // Verbosity 2 == INFO, matching what the standalone binary gives
+            // for `-vv`; the connector configures its own logging from there.
+            sozu_pulsar_connector::run(connector_config, 2).map_err(CtlError::Connector)
+        }
+    }
+}
+
+#[cfg(feature = "exporter-pulsar")]
+/// Run an exporter in the foreground until it is interrupted.
+///
+/// `bin/` only resolves configuration and calls a blocking entry point:
+/// every `async fn` lives in `sozu-pulsar-connector`, which owns its tokio
+/// runtime, so the no-`async fn`-in-`bin/` rule is not bent here.
+fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> {
+    match cmd {
+        cli::ExporterCmd::Pulsar { exporter_config } => {
+            use sozu_pulsar_connector::{
+                exporter::{self, ExporterConfiguration},
+                svc::config::ExporterFileConfig,
+            };
+
+            // The socket comes from Sōzu's own configuration — the same
+            // `-c` every other subcommand reads — so the broker is the
+            // only thing the exporter's file has to say.
+            let events_socket = config
+                .events_socket_path()
+                .map_err(CtlError::LoadConfig)?
+                .ok_or(CtlError::NoEventsSocket)?;
+
+            let file =
+                ExporterFileConfig::try_from(exporter_config).map_err(CtlError::ExporterConfig)?;
+
+            exporter::run(ExporterConfiguration {
+                events_socket: std::path::PathBuf::from(events_socket),
+                // Recognisable broker-side across a restart, and distinct
+                // per host when several export the same topic.
+                producer_name: format!(
+                    "sozu-exporter-{}",
+                    hostname::get()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| "unknown".to_owned())
+                ),
+                // The whole section, so the exporter honours the same TLS policy
+                // as the connector (#2008) and picks up any key added later.
+                pulsar: file.pulsar,
+            })
+            .map_err(CtlError::Exporter)
+        }
+    }
 }
 
 #[cfg(test)]

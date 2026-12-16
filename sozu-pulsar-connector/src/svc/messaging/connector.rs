@@ -114,7 +114,7 @@ pub enum BatchingState {
     /// Tick has been reached, the batch should be sent
     Ticked,
     /// Waiting for the stream to be connected, once it will be connected using
-    /// the [`PularConnector::connect`] method. it will take one of the above values
+    /// the [`PulsarConnector::connect`] method. It will take one of the above values
     #[default]
     WaitingForConnection,
 }
@@ -170,13 +170,13 @@ pub struct PulsarConnector {
 /// interval are set directly on the builder. They are gathered here rather than
 /// applied inline so that the mapping of every field stays assertable in one
 /// unit test, as it was when the client took a single struct.
-struct ClientRetryTuning {
+pub(crate) struct ClientRetryTuning {
     /// `[pulsar.retry] timeout`, onto `ClientBuilder::operation_timeout`.
-    operation_timeout: Duration,
+    pub(crate) operation_timeout: Duration,
     /// `[pulsar.retry] keep-alive`, onto `ClientBuilder::keepalive`.
-    keep_alive: Duration,
+    pub(crate) keep_alive: Duration,
     /// The backoff bounds and the retry cap, onto `ClientBuilder::operation_retry`.
-    operation_retry: OperationRetryConfig,
+    pub(crate) operation_retry: OperationRetryConfig,
 }
 
 /// Apply the `[pulsar]` TLS settings to `builder`.
@@ -189,7 +189,7 @@ struct ClientRetryTuning {
 /// settings together are refused rather than resolved, because `magnetar`
 /// lets the insecure flag win silently. Only `pulsar+ssl://` URLs are
 /// affected; a `pulsar://` URL is plaintext whatever these settings say.
-async fn configure_tls(
+pub(crate) async fn configure_tls(
     builder: ClientBuilder,
     pulsar: &Pulsar,
 ) -> Result<ClientBuilder, ConnectorError> {
@@ -217,7 +217,7 @@ async fn configure_tls(
 }
 
 /// Map the `[pulsar.retry]` configuration onto [`ClientRetryTuning`].
-fn client_retry_tuning(retry: &Retry) -> ClientRetryTuning {
+pub(crate) fn client_retry_tuning(retry: &Retry) -> ClientRetryTuning {
     ClientRetryTuning {
         operation_timeout: Duration::from_millis(retry.timeout),
         keep_alive: Duration::from_millis(retry.keep_alive),

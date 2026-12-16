@@ -2500,3 +2500,309 @@ mod tests {
         );
     }
 }
+
+// -----------------------------------------------------------------------------
+// EventSession
+
+/// Outcome of driving one [`EventSession`].
+///
+/// There is deliberately **no** `NewRequest` variant. The events socket is
+/// read-only by construction: a future refactor that forgets why cannot
+/// accidentally make it carry a command, because there is no shape in which to
+/// hand one to the dispatcher.
+pub enum EventSessionResult {
+    NothingToDo,
+    CloseSession,
+}
+
+/// One reader connected to the dedicated read-only events socket.
+///
+/// Not a [`ClientSession`], and the differences are structural rather than
+/// cosmetic:
+///
+/// - `ClientSession::ready` can return `ClientResult::NewRequest`, which the
+///   loop feeds to the request dispatcher. This socket must be *unable* to do
+///   that, not merely discouraged from it.
+/// - `ClientSession::queue_response` treats an overflow as fatal, because its
+///   caller owes the peer a reply. Here an overflow is one lost event out of a
+///   stream, so it is counted and dropped and the reader stays connected.
+/// - `CommandHub::generate_upgrade_data` refuses a main upgrade while any
+///   client still has deferred responses. Applying that to readers would hand
+///   a slow event consumer a veto over `sozu upgrade`.
+/// - `CommandHub::run`'s `Stopping` branch keeps the loop alive until every
+///   client has drained. A stalled reader is owed nothing, so it must not
+///   delay shutdown.
+#[derive(Debug)]
+pub struct EventSession {
+    /// `Rx = Request` only so the channel type matches the command socket's
+    /// and `sozu-client` can read the socket unchanged. No read path is ever
+    /// driven: incoming bytes are drained and discarded by
+    /// `Self::drain_input` (private, so named rather than linked).
+    pub channel: Channel<Response, Request>,
+    pub id: ClientId,
+    pub session_ulid: Ulid,
+    pub token: Token,
+    pub actor_uid: Option<u32>,
+    pub actor_gid: Option<u32>,
+    pub actor_pid: Option<i32>,
+    pub actor_comm: Option<String>,
+    pub actor_user: Option<String>,
+    pub socket_path: Arc<str>,
+    pub connect_ts: SystemTime,
+    /// Second queue tier, behind the channel's own back buffer. Bounded by
+    /// both a frame count and a byte budget: the back buffer grows to
+    /// `max_command_buffer_size` before writes start deferring, so the two
+    /// tiers add up and both need a ceiling.
+    queued: VecDeque<Response>,
+    queued_bytes: usize,
+    queue_frames_max: usize,
+    queue_bytes_max: usize,
+    /// Events dropped for this reader since it connected. Never reset, so the
+    /// disconnect line reports the whole connection's loss.
+    dropped: u64,
+    /// Latches on the first drop of a burst and re-arms once the queue
+    /// drains, so a stalled reader costs one log line per episode rather than
+    /// one per lost event.
+    drop_logged: bool,
+}
+
+impl EventSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mut channel: Channel<Response, Request>,
+        id: ClientId,
+        token: Token,
+        peer_cred: PeerCred,
+        actor_comm: Option<String>,
+        actor_user: Option<String>,
+        socket_path: Arc<str>,
+        queue_frames_max: usize,
+    ) -> Self {
+        // READABLE is registered even though nothing is read: it is how a
+        // reader's EOF is noticed promptly, and it keeps a peer from pinning
+        // bytes in the kernel receive buffer.
+        channel.interest = Ready::READABLE | Ready::WRITABLE | Ready::ERROR | Ready::HUP;
+        let queue_bytes_max = channel.max_buffer_size();
+        Self {
+            channel,
+            id,
+            session_ulid: Ulid::generate(),
+            token,
+            actor_uid: peer_cred.uid,
+            actor_gid: peer_cred.gid,
+            actor_pid: peer_cred.pid,
+            actor_comm,
+            actor_user,
+            socket_path,
+            connect_ts: SystemTime::now(),
+            queued: VecDeque::new(),
+            queued_bytes: 0,
+            queue_frames_max,
+            queue_bytes_max,
+            dropped: 0,
+            drop_logged: false,
+        }
+    }
+
+    /// Events lost for this reader since it connected.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    pub fn actor_uid_display(&self) -> String {
+        display_or_unknown(self.actor_uid)
+    }
+
+    pub fn actor_pid_display(&self) -> String {
+        display_or_unknown(self.actor_pid)
+    }
+
+    pub fn actor_gid_display(&self) -> String {
+        display_or_unknown(self.actor_gid)
+    }
+
+    pub fn actor_comm_display(&self) -> String {
+        display_sanitized_or_unknown(self.actor_comm.as_deref())
+    }
+
+    pub fn actor_user_display(&self) -> String {
+        display_sanitized_or_unknown(self.actor_user.as_deref())
+    }
+
+    pub fn connect_ts_display(&self) -> String {
+        crate::command::requests::rfc3339_utc(self.connect_ts)
+    }
+
+    /// The audit line for a reader connecting or leaving.
+    ///
+    /// As detailed as a command client's: this socket publishes cluster ids
+    /// and access-log tags, so who held it open, from when, and through which
+    /// socket path all belong in the record. The per-connection ULID is the
+    /// grep key that ties the connect and disconnect lines together, since
+    /// PIDs are reused.
+    pub fn audit_context(&self) -> String {
+        format!(
+            "reader={} ulid={} token={} socket={} since={} actor_uid={} actor_gid={} \
+             actor_pid={} actor_user={} actor_comm={}",
+            self.id,
+            self.session_ulid,
+            self.token.0,
+            self.socket_path,
+            self.connect_ts_display(),
+            self.actor_uid_display(),
+            self.actor_gid_display(),
+            self.actor_pid_display(),
+            self.actor_user_display(),
+            self.actor_comm_display(),
+        )
+    }
+
+    pub fn update_readiness(&mut self, events: Ready) {
+        self.channel.handle_events(events);
+    }
+
+    /// Mio cannot rediscover frames sitting in [`Self::queued`], so a reader
+    /// that fell behind and then caught up has to be ticked by the loop.
+    pub(super) fn wants_to_tick(&self) -> bool {
+        !self.queued.is_empty() || wants_to_tick(&self.channel)
+    }
+
+    /// Publish one event to this reader, or count it as dropped.
+    ///
+    /// Never fatal on a full queue and never blocking: the main process's
+    /// event loop must not be held up by a consumer that stopped reading.
+    pub(super) fn publish(&mut self, response: &Response) {
+        if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
+            return;
+        }
+
+        // Fast path: nothing queued, so try the channel directly and keep the
+        // common case allocation-free.
+        if self.queued.is_empty() {
+            match self.channel.write_message(response) {
+                Ok(()) => {
+                    self.drop_logged = false;
+                    return;
+                }
+                // The frame fits under the ceiling but not in what is left of
+                // the back buffer right now. Fall through to the second tier.
+                Err(error) if is_transient_overflow(&error) => {}
+                Err(error) => {
+                    error!(
+                        "events socket reader {}: unrecoverable channel write: {}",
+                        self.id, error
+                    );
+                    // `insert`, never assignment: an assignment would clear
+                    // WRITABLE and strand whatever is already queued.
+                    self.channel.readiness.insert(Ready::ERROR);
+                    return;
+                }
+            }
+        }
+
+        let frame_len = response.encoded_len() + delimiter_size();
+        if frame_len > self.queue_bytes_max {
+            // One event with an unusually large tag map. Unlike
+            // `ClientSession::queue_response`, whose caller owes a reply and
+            // must therefore fail the session, dropping it here keeps the
+            // stream alive for every other event.
+            return self.count_drop("a frame larger than the channel ceiling");
+        }
+        if self.queued.len() >= self.queue_frames_max
+            || self.queued_bytes.saturating_add(frame_len) > self.queue_bytes_max
+        {
+            return self.count_drop("the reader is not draining");
+        }
+
+        self.queued.push_back(response.clone());
+        self.queued_bytes += frame_len;
+    }
+
+    fn count_drop(&mut self, reason: &str) {
+        self.dropped = self.dropped.saturating_add(1);
+        incr!(sozu_lib::metrics::names::events_socket::DROPPED);
+        if !self.drop_logged {
+            // Never a tag key or value here: this socket exists to carry
+            // those, and the whole point of restricting its mode is that they
+            // are not material for the general log.
+            warn!(
+                "events socket reader {} (pid={}, uid={}, comm={}): dropping events, {} — {} \
+                 dropped since connect",
+                self.id,
+                self.actor_pid_display(),
+                self.actor_uid_display(),
+                self.actor_comm_display(),
+                reason,
+                self.dropped
+            );
+            self.drop_logged = true;
+        }
+    }
+
+    /// Move queued frames into the channel until it stops accepting them.
+    fn fill_queued(&mut self) {
+        while let Some(response) = self.queued.front() {
+            match self.channel.write_message(response) {
+                Ok(()) => {
+                    let frame_len = response.encoded_len() + delimiter_size();
+                    self.queued.pop_front();
+                    self.queued_bytes = self.queued_bytes.saturating_sub(frame_len);
+                }
+                Err(error) if is_transient_overflow(&error) => break,
+                Err(error) => {
+                    error!(
+                        "events socket reader {}: unrecoverable channel write while draining: {}",
+                        self.id, error
+                    );
+                    self.channel.readiness.insert(Ready::ERROR);
+                    return;
+                }
+            }
+        }
+        if self.queued.is_empty() {
+            // Re-arm the one-log-per-burst rule now that the reader caught up.
+            self.drop_logged = false;
+        }
+    }
+
+    /// Discard anything the peer sent and report whether it closed.
+    ///
+    /// A reader has nothing to say, but it may still write — and bytes left
+    /// unread would sit in the kernel receive buffer for the life of the
+    /// connection. Reading them is also how EOF is observed.
+    fn drain_input(&mut self) -> bool {
+        use std::io::Read;
+
+        let mut scratch = [0u8; 512];
+        loop {
+            match self.channel.sock.read(&mut scratch) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// Drive the channel: flush what is queued, then notice a close.
+    pub fn ready(&mut self) -> EventSessionResult {
+        if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
+            return EventSessionResult::CloseSession;
+        }
+
+        if self.channel.writable().is_ok_and(|written| written > 0) {
+            self.fill_queued();
+        }
+
+        if self.channel.readiness.is_readable() && self.drain_input() {
+            return EventSessionResult::CloseSession;
+        }
+
+        if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
+            return EventSessionResult::CloseSession;
+        }
+
+        EventSessionResult::NothingToDo
+    }
+}

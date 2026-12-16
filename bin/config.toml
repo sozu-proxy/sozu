@@ -87,6 +87,35 @@ command_socket = "./sozu.sock"
 # A mode without owner read and write (e.g. "0066") is refused.
 # command_socket_mode = "0660"
 
+# Dedicated, read-only socket publishing one message per backend state change
+# (up or down), with the cluster's tags folded from its frontends. Off unless
+# this path is set; every key below is then refused, so a typo here cannot
+# leave the feature silently disabled. `SubscribeEvents` on the command socket
+# is unaffected. See doc/health_checks.md and doc/configure.md.
+#
+# Nothing on this socket can change the proxy, so a health consumer no longer
+# needs a command-socket connection. The whole path must stay under SUN_LEN
+# (~108 bytes).
+# events_socket = "./sozu-events.sock"
+#
+# Stricter than command_socket_mode: any "other" bit is refused, because this
+# socket publishes cluster ids and access-log tags. Default "0600".
+# events_socket_mode = "0640"
+#
+# Events held for a reader that stopped draining before the publisher drops
+# and counts them (events_socket.dropped). Size it per WORKER: cluster-scoped
+# transitions are emitted once per worker. 1..=1000000, default 1024.
+# events_socket_queue_size = 1024
+#
+# Concurrent readers; beyond it a connection is accepted then closed.
+# 1..=256, default 8.
+# events_socket_max_readers = 8
+#
+# Optional SO_PEERCRED allow-lists, checked at accept. Omitted admits whatever
+# the socket mode admits; an empty list is refused.
+# events_socket_allowed_uids = [1000]
+# events_socket_allowed_gids = [1000]
+
 # initial size in bytes of a command channel's buffers: the supervisor<->worker
 # channels and sozu ctl's own end of the command socket. It does NOT size the main
 # process's end of the command socket, which no key configures -- see

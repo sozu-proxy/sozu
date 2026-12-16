@@ -2103,6 +2103,9 @@ message ResponseContent {
         ClosedSessions closed_sessions = 19;
         // a worker's positive answer to a protected health check order
         ProtectedHealthCheckReply protected_health_check_reply = 20;
+        // one backend-state transition, published on the dedicated
+        // read-only events socket. Never sent on the command socket.
+        BackendEvent backend_event = 21;
     }
 }
 
@@ -2166,6 +2169,64 @@ message Event {
     // See the `EventKind::METRIC_DETAIL_CHANGED` doc and the
     // `MetricDetailTransition` message below for the trust model.
     optional MetricDetailTransition metric_detail = 5;
+}
+
+// One backend-state transition, as published on the dedicated read-only
+// events socket (the `events_socket` configuration key). This is NOT the
+// message the `SubscribeEvents` bus carries: that bus still carries
+// `Event`, unchanged, and never carries tags.
+//
+// Why a separate message rather than fields on `Event`: `Event` is the
+// worker's message and also carries the 21 control-plane audit kinds, for
+// which "the tags folded from the cluster's frontends" is meaningless;
+// `tags` and `worker_id` are master-side knowledge; and `Event` is
+// serialized into `UpgradeSnapshot.pending_audit_events`.
+//
+// Delivery is at-most-once per reader: a reader whose queue is full loses
+// events rather than stalling the main process. A gap is detectable
+// because `sequence` increases strictly per publisher run; a DECREASE
+// means the publisher restarted (a main upgrade carries the counter over,
+// so an upgrade shows as a gap, not a restart).
+message BackendEvent {
+    // Restricted to the six health transitions: BACKEND_DOWN, BACKEND_UP,
+    // HEALTH_CHECK_HEALTHY, HEALTH_CHECK_UNHEALTHY, NO_AVAILABLE_BACKENDS
+    // and CLUSTER_RECOVERED. The control-plane audit kinds (4..26, 30) and
+    // REMOVED_BACKEND_HAS_NO_CONNECTIONS (3) are refused by an explicit
+    // allow-list master-side — note that 3 sits inside the historical
+    // 0..3 backend block, so the filter can never be a range test.
+    required EventKind kind = 1;
+    // The worker that reported the transition. There is no cross-worker
+    // deduplication: each worker runs its own detection, so a
+    // cluster-scoped transition arrives once per worker that saw it.
+    required uint32 worker_id = 2;
+    // Absent for a BACKEND_DOWN/BACKEND_UP raised by passive detection on
+    // a backend with no cluster. `tags` is then empty and
+    // `frontend_count` is 0; the transition is still published, because it
+    // happened.
+    optional string cluster_id = 3;
+    optional string backend_id = 4;
+    optional SocketAddress address = 5;
+    // The access-log tags of every frontend routing to `cluster_id`,
+    // folded so that a key keeps every distinct value it takes. Tags live
+    // on frontends, never on clusters, and two frontends of one cluster
+    // may disagree on a key — folding to a set keeps that visible instead
+    // of silently picking one. Same view as `sozu cluster tags`.
+    map<string, BackendEventTagValues> tags = 6;
+    // How many frontends were folded into `tags`. 0 means no frontend
+    // routes to the cluster, which is a different thing from "frontends
+    // exist but carry no tag".
+    required uint64 frontend_count = 7;
+    // Publication counter, strictly increasing across all readers.
+    required uint64 sequence = 8;
+    // Milliseconds since the unix epoch, stamped when the master
+    // published, not when the worker detected.
+    required uint64 timestamp = 9;
+}
+
+// The distinct values one tag key takes across a cluster's frontends,
+// sorted and deduplicated (built from a BTreeSet).
+message BackendEventTagValues {
+    repeated string values = 1;
 }
 
 // Worker-emitted cardinality-lease transition. Populates the

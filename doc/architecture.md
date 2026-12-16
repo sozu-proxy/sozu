@@ -437,6 +437,125 @@ The logger can be invoked through a thread local storage variable accessible fro
 
 [Metrics](https://github.com/sozu-proxy/sozu/tree/main/lib/src/metrics) work like the logger, accessible from anywhere with macros and TLS. We support two "drains": one that sends the metrics on the networks with a statsd compatible protocol, and one aggregating metrics locally, to be queried through the configuration socket.
 
+## Events
+
+Two kinds of thing are called an "event" in Sōzu, and they are produced in
+different processes:
+
+- **Backend state changes** — a backend went down or came back, a cluster ran
+  out of healthy backends or recovered. Detected in a **worker**, on its event
+  loop.
+- **Control-plane audit events** — a cluster was added, a certificate replaced,
+  a worker killed. Raised in the **main process**, where the configuration
+  changes.
+
+Both travel as the same `Event` message (`command/src/command.proto`), and both
+reach `SubscribeEvents` subscribers. Only the first kind reaches the dedicated
+events socket, and it does so as a richer `BackendEvent`.
+
+### Where a backend transition comes from
+
+Three places in a worker observe a transition, and each is a choke point that
+already emits the matching metric:
+
+| Source | Symbol | Emits |
+|---|---|---|
+| Passive detection — connect and response failures seen on the data path | `publish_passive_outcome` (`lib/src/backends.rs`) | `BACKEND_DOWN`, `BACKEND_UP` |
+| Active health checks — the probe scheduler | `HealthChecker::record_check_result` (`lib/src/health_check.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
+| Cluster availability rollup | `BackendMap::record_cluster_availability` (`lib/src/backends.rs`) | `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED` |
+
+Detection is **per worker**: each worker runs its own health checker and its own
+passive accounting over its own connections. A cluster-scoped transition is
+therefore observed once per worker, and nothing deduplicates across them — the
+reporting worker's id travels with the event so a consumer can tell the copies
+apart, or fold them itself.
+
+### The path out
+
+```
+WORKER (one per process, single-threaded mio loop)
+│
+├── publish_passive_outcome ─┐
+├── record_check_result ─────┼──▶ push_event (lib/src/server.rs)
+└── record_cluster_availability ┘        │
+                                         ▼
+                                QUEUE (thread-local VecDeque)
+                                WorkerResponse { id: "EVENT", status: Processing,
+                                                 content: Event }
+                                         │
+                                         │ drained on writability by
+                                         │ Server::send_queue
+                                         ▼
+                        ═══ master↔worker Channel ═══
+                                         │
+MAIN PROCESS                             ▼
+                        CommandHub::handle_worker_response
+                        (bin/src/command/server.rs)
+                        matches ContentType::Event before task correlation —
+                        the id "EVENT" is deliberately unparseable by
+                        parse_scatter_request_id, which is what marks it
+                        unsolicited
+                                         │
+                        ┌────────────────┴────────────────┐
+                        ▼                                 ▼
+              event_subscribers                  publish_backend_event
+              (SubscribeEvents)                  (the events socket)
+                        │                                 │
+                        │ every EventKind                 │ six health kinds only,
+                        │ unchanged `Event`               │ allow-listed; enriched
+                        │                                 │ into `BackendEvent` with
+                        │                                 │ the cluster's folded
+                        │                                 │ frontend tags, the
+                        │                                 │ worker id, a sequence
+                        │                                 │ and a timestamp
+                        ▼                                 ▼
+                 command socket                     events_socket
+                 (read/write:                       (read-only)
+                  can also reconfigure)
+                        │                                 │
+          ┌─────────────┴──────────┐          ┌───────────┴───────────┐
+          ▼                        ▼          ▼                       ▼
+     sozu events              sozu top ◄──────┘              sozu exporter pulsar
+                              (reads BOTH: the bus for                │
+                               the full trail, the socket             ▼
+                               for enriched health)              Pulsar topic
+                                                                 (keyed by cluster id)
+
+MAIN-ORIGINATED AUDIT EVENTS take a shorter path and never reach the socket:
+
+    Server::push_audit_event ──▶ pending_audit_events ──▶
+        CommandHub::flush_pending_audit_events ──▶ event_subscribers
+```
+
+### Why the socket carries less
+
+The audit kinds describe configuration changes, for which "the tags folded from
+the cluster's frontends" is meaningless, and a consumer that only wants backend
+health should not need a connection that can also *change* the configuration.
+The filter is an explicit six-element allow-list rather than a range test:
+`REMOVED_BACKEND_HAS_NO_CONNECTIONS` is tag 3, inside the historical 0..3
+backend block, and is raised from `Drop for Backend` with no cluster at all.
+
+### Delivery
+
+The bus and the socket are both **fire-and-forget**, and neither applies
+backpressure to the worker that produced the event:
+
+- `push_event` queues into worker-local memory; if nothing is subscribed, the
+  main process relays to nobody and the event is gone.
+- On the socket, a reader that stops draining has its events **dropped and
+  counted** (`events_socket.dropped`), never queued without bound and never
+  disconnected — the main process's event loop must not be held up by a
+  consumer.
+- A reader therefore sees at-most-once delivery, and detects loss as a gap in
+  `sequence`. See "The consumer contract" in
+  [health_checks.md](health_checks.md#the-dedicated-events-socket).
+
+Subscriptions themselves survive a main upgrade: `event_subscribers` is carried
+in the upgrade snapshot, and the events listener's descriptor is inherited by
+the replacement main rather than re-bound. Readers are dropped at the handoff
+and reconnect to the same path.
+
 ## Load balancing
 
 For a given cluster, Sōzu keeps a list of backends to which the connection is redirected.

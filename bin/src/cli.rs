@@ -271,6 +271,30 @@ pub enum SubCmd {
         #[clap(subcommand)]
         cmd: ConnectionAttemptsCmd,
     },
+    /// Run a companion connector from this binary. Built behind a Cargo
+    /// feature per connector so production binaries stay lean; without the
+    /// feature the subcommand does not exist.
+    #[cfg(feature = "connector-pulsar")]
+    #[clap(
+        name = "connector",
+        about = "run a companion connector from this binary"
+    )]
+    Connector {
+        #[clap(subcommand)]
+        cmd: ConnectorCmd,
+    },
+    /// Publish proxy events to an external system. Built behind a Cargo
+    /// feature per exporter so production binaries stay lean; without the
+    /// feature the subcommand does not exist.
+    #[cfg(feature = "exporter-pulsar")]
+    #[clap(
+        name = "exporter",
+        about = "publish proxy events to an external system"
+    )]
+    Exporter {
+        #[clap(subcommand)]
+        cmd: ExporterCmd,
+    },
     /// Live operator TUI: btop/htop-style overview of clusters, backends,
     /// listeners, and H2 health. Built behind the `tui` Cargo feature so
     /// production binaries stay lean. v1 is read-only; the cardinality lease
@@ -3116,4 +3140,54 @@ mod tests {
             Some(32)
         );
     }
+}
+
+/// Exporters available in this build. One variant per `exporter-*` feature.
+#[cfg(feature = "exporter-pulsar")]
+#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
+pub enum ExporterCmd {
+    /// Read the dedicated events socket and publish every backend state
+    /// change to a Pulsar topic.
+    ///
+    /// Needs `events_socket` set in the Sōzu configuration this command is
+    /// given with the global `-c`; the exporter's own `--config` carries only
+    /// the Pulsar broker, token and topic, in the same `[pulsar]` shape
+    /// `sozu-pulsar-connector` uses.
+    #[clap(name = "pulsar", about = "publish backend events to a Pulsar topic")]
+    Pulsar {
+        /// Path to the exporter's configuration file: a `[pulsar]` section
+        /// with `url`, `token` and `topic`, plus `[pulsar.retry]`.
+        ///
+        /// Deliberately NOT `--config`: `sozu` already has a global
+        /// `-c/--config` for its own configuration, typed as a `String`, and a
+        /// second `--config` of another type makes clap panic at access time
+        /// with "Mismatch between definition and access of `config`".
+        ///
+        /// The FIELD name matters as much as the flag: clap identifies an
+        /// argument by its field id, so a second field named `config` collides
+        /// with the global one whatever the flag is called.
+        #[clap(short = 'e', long = "exporter-config")]
+        exporter_config: PathBuf,
+    },
+}
+
+/// Connectors available in this build. One variant per `connector-*` feature.
+#[cfg(feature = "connector-pulsar")]
+#[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
+pub enum ConnectorCmd {
+    /// Consume a Pulsar topic and apply the requests it carries to Sōzu.
+    ///
+    /// The reverse direction to `sozu exporter pulsar`, which publishes
+    /// Sōzu's own events to a topic.
+    #[clap(name = "pulsar", about = "apply requests from a Pulsar topic to Sōzu")]
+    Pulsar {
+        /// Path to the connector's configuration file. Omitted, the connector
+        /// searches its usual locations, as the standalone binary does.
+        ///
+        /// Named `--connector-config`, not `--config`: clap identifies an
+        /// argument by its field id, and `sozu` already has a global
+        /// `-c/--config` of a different type.
+        #[clap(short = 'n', long = "connector-config")]
+        connector_config: Option<PathBuf>,
+    },
 }

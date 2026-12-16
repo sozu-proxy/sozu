@@ -844,6 +844,7 @@ fn response_content_kind(content: Option<&command::ResponseContent>) -> Option<&
             ContentType::WorkerMetricDetailStatus(_) => "worker_metric_detail_status",
             ContentType::ClosedSessions(_) => "closed_sessions",
             ContentType::ProtectedHealthCheckReply(_) => "protected_health_check_reply",
+            ContentType::BackendEvent(_) => "backend_event",
         })
 }
 

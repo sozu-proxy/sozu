@@ -215,6 +215,18 @@ pub mod event_loop {
     pub const SERVICE_TIME: &str = "service_time";
 }
 
+/// Dedicated read-only events socket, published by the main process only.
+///
+/// `DROPPED` is the signal operators alert on: delivery is at-most-once per
+/// reader, so a consumer that stops draining loses events rather than stalling
+/// the control plane, and this counter is how that loss becomes visible.
+pub mod events_socket {
+    pub const PUBLISHED: &str = "events_socket.published";
+    pub const DROPPED: &str = "events_socket.dropped";
+    pub const READERS: &str = "events_socket.readers";
+    pub const REFUSED: &str = "events_socket.refused";
+}
+
 /// Health-check transition counters.
 pub mod health_check {
     pub const UP: &str = "health_check.up";

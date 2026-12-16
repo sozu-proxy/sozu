@@ -58,6 +58,8 @@ No CI clippy/fmt job runs automatically — run both locally before pushing. CI 
 | `simd` | lib, bin | Enables `kawa/simd` |
 | `splice` | lib | Linux `splice(2)` fast path |
 | `opentelemetry` | lib, bin | OTel export |
+| `exporter-pulsar` | `bin` | `sozu exporter pulsar`: read the events socket (`events_socket`) and publish each backend state change to a Pulsar topic. Off by default. Links `sozu-pulsar-connector` and, through it, tokio — a default build links neither |
+| `connector-pulsar` | `bin` | `sozu connector pulsar`: run the companion connector (consume a topic, reconfigure Sōzu) from this binary instead of a second artifact. Off by default, same tokio note |
 
 Crypto-provider features live in `bin/Cargo.toml` + `lib/Cargo.toml`; CI exercises all four cells (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `fips`) plus the bare default-features baseline. Provider precedence at runtime is resolved in `lib/src/crypto.rs::default_provider()`.
 
