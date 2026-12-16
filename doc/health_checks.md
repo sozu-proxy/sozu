@@ -873,6 +873,10 @@ socket, as a richer `BackendEvent` (`command/src/command.proto`) carrying:
 Metrics: `events_socket.published`, `events_socket.dropped`,
 `events_socket.readers`, `events_socket.refused`.
 
+How a transition travels from the worker that detects it to these consumers —
+including the main-process fan-out and why the socket carries fewer kinds than
+the bus — is diagrammed in [architecture.md](architecture.md#events).
+
 ## Design considerations
 
 - **Non-blocking**: Health checks share the mio event loop with normal proxy
