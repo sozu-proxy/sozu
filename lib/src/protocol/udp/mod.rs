@@ -229,8 +229,9 @@ pub enum DropReason {
     Truncated,
     /// No cluster/backend is configured for the listener.
     NoBackend,
-    /// Flow-table cap (`max_flows`) reached — shed the new flow, protect the
-    /// existing ones.
+    /// Flow-table cap (`max_flows`) reached with no flow to displace, a
+    /// per-source limit reached, or the listener draining — shed the new flow,
+    /// protect the existing ones.
     Shed,
     /// A backend datagram referenced an unknown / already-closed flow.
     UnknownFlow,
@@ -252,8 +253,14 @@ pub enum MetricEvent {
     /// A flow was torn down by idle/teardown/drain (`udp.flows.evicted`,
     /// `udp.active_flows -= 1`).
     FlowEvicted,
-    /// A new flow was shed at the cap (`udp.flows.shed`).
+    /// A new flow was shed at the cap (`udp.flows.shed`): the table was full
+    /// and every flow in it was a conversation.
     FlowShed,
+    /// The table was full and a flow that was not yet a conversation gave its
+    /// slot to a new flow (`udp.flows.evicted.table_full`). Emitted right
+    /// before the [`FlowEvicted`](Self::FlowEvicted) of that same flow, which
+    /// still moves `udp.flows.evicted` and the gauge.
+    FlowDisplaced,
     /// A new flow was shed because its source address or subnet already holds
     /// the cluster's per-source flow limit (`udp.flows.shed` and
     /// `udp.flows.shed.source_limit`).
@@ -337,7 +344,8 @@ pub enum ConfigEvent {
     /// new flows; existing flows keep their captured config (stable affinity).
     SetCluster(ClusterConfig),
     /// Update the flow-table cap. Shrinking does not evict existing flows; it
-    /// only sheds future ones.
+    /// only sheds future ones, and no flow is displaced while the table holds
+    /// more flows than the new cap.
     SetMaxFlows(usize),
     /// Update the maximum accepted rx datagram size.
     SetMaxRxDatagramSize(usize),

@@ -66,6 +66,7 @@
 //! [moonpool-sim]: https://crates.io/crates/moonpool-sim
 
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -148,9 +149,21 @@ impl BackendSource for SimBackends {
 }
 
 // --------------------------------------------------------------------------
-// Shadow model. Tracks just enough to assert active-flow accounting and the
-// cap high-water bound without duplicating the core's internals.
+// Shadow model. Tracks just enough to assert active-flow accounting, the cap
+// high-water bound and what a full table does to a new flow, without
+// duplicating the core's internals.
 // --------------------------------------------------------------------------
+
+/// What the model knows of one live flow, learned from the core's outputs
+/// alone: who its client is (the source of the datagram that preceded its
+/// `OpenUpstream`), whether a reply was returned to that client
+/// (`SendToClient`), and whether the client then sent again (`SendToBackend`
+/// after it). The last is the core's "conversation", derived a second way.
+struct ShadowFlow {
+    client: SocketAddr,
+    replied: bool,
+    conversation: bool,
+}
 
 struct Model {
     created_seen: u64,
@@ -159,6 +172,20 @@ struct Model {
     cap_high_water: usize,
     shed_seen: u64,
     peak_flows: usize,
+    /// The live flows as the outputs describe them. A `BTreeMap` so nothing
+    /// the model does depends on a hash order.
+    shadow: BTreeMap<FlowId, ShadowFlow>,
+    /// New flows admitted in the slot of a flow displaced from a full table.
+    displaced_seen: u64,
+    /// New flows shed at the cap (the per-source sheds are not in here).
+    shed_at_cap_seen: u64,
+    /// Of those, the ones shed from a non-empty table holding exactly the
+    /// cap, where the only reason left is that every flow was a conversation.
+    shed_all_conversations_seen: u64,
+    /// Set from a `FlowDisplaced` to the `CloseFlow` of the flow it names.
+    displacing: bool,
+    /// Set from that `CloseFlow` to the `FlowCreated` of the newcomer.
+    admission_owed: bool,
 }
 
 impl Model {
@@ -170,7 +197,18 @@ impl Model {
             cap_high_water: initial_cap,
             shed_seen: 0,
             peak_flows: 0,
+            shadow: BTreeMap::new(),
+            displaced_seen: 0,
+            shed_at_cap_seen: 0,
+            shed_all_conversations_seen: 0,
+            displacing: false,
+            admission_owed: false,
         }
+    }
+
+    /// The live flow of `client`, if the outputs have described one.
+    fn flow_of(&mut self, client: SocketAddr) -> Option<&mut ShadowFlow> {
+        self.shadow.values_mut().find(|flow| flow.client == client)
     }
 
     /// Fully drain the manager's output queue, folding each `Output` into the
@@ -180,23 +218,159 @@ impl Model {
     /// to be a two-step — the core asked which backend, the harness answered
     /// — and is one step now: a flow reaching `OpenUpstream` is already
     /// established, so there is nothing to reply to and nothing to park.
-    fn drain(&mut self, mgr: &mut UdpManager) {
+    ///
+    /// `client` is the source of the client datagram this drain follows, and
+    /// `None` after any other input. The outputs carry no flow id for a
+    /// forwarded datagram, so that source is how the model knows which flow a
+    /// `SendToBackend` belongs to, and whose flow an `OpenUpstream` opens.
+    ///
+    /// The full-table rules are asserted here, output by output, because they
+    /// are about order: a displaced flow is closed before the newcomer is
+    /// admitted, and nothing else happens in between.
+    fn drain(&mut self, mgr: &mut UdpManager, client: Option<SocketAddr>, ctx_label: &str) {
+        let seed = current_sim_seed();
         while let Some(out) = mgr.poll_output() {
             match out {
-                Output::Metric(MetricEvent::FlowCreated) => self.created_seen += 1,
+                Output::Metric(MetricEvent::FlowCreated) => {
+                    self.created_seen += 1;
+                    self.admission_owed = false;
+                }
                 Output::Metric(MetricEvent::FlowEvicted) => self.evicted_seen += 1,
-                Output::Metric(MetricEvent::FlowShed | MetricEvent::FlowShedSourceLimit) => {
-                    self.shed_seen += 1
+                Output::Metric(MetricEvent::FlowShedSourceLimit) => self.shed_seen += 1,
+                Output::Metric(MetricEvent::FlowShed) => {
+                    self.shed_seen += 1;
+                    self.shed_at_cap_seen += 1;
+                    assert!(
+                        client.is_some(),
+                        "seed={seed:#x} [{ctx_label}]: a flow was shed with no client datagram in",
+                    );
+                    assert!(
+                        self.shadow.len() >= mgr.max_flows(),
+                        "seed={seed:#x} [{ctx_label}]: a new flow was shed under the cap \
+                         ({} flows, max_flows {})",
+                        self.shadow.len(),
+                        mgr.max_flows(),
+                    );
+                    // (e) at exactly the cap, a new flow is shed only when
+                    // every flow is a conversation. Over the cap (a shrunk
+                    // `SetMaxFlows`) one freed slot would not make room.
+                    if self.shadow.len() == mgr.max_flows() {
+                        // A cap of zero sheds from an empty table: nothing
+                        // to learn from that one.
+                        if !self.shadow.is_empty() {
+                            self.shed_all_conversations_seen += 1;
+                        }
+                        let spare = self.shadow.iter().find(|(_, flow)| !flow.conversation);
+                        assert!(
+                            spare.is_none(),
+                            "seed={seed:#x} [{ctx_label}]: a new flow was shed from a full table \
+                             while FlowId {:?} was not a conversation",
+                            spare.map(|(id, _)| id),
+                        );
+                    }
+                }
+                Output::Metric(MetricEvent::FlowDisplaced) => {
+                    self.displaced_seen += 1;
+                    assert!(
+                        client.is_some(),
+                        "seed={seed:#x} [{ctx_label}]: a flow was displaced with no client \
+                         datagram in",
+                    );
+                    assert!(
+                        !self.displacing && !self.admission_owed,
+                        "seed={seed:#x} [{ctx_label}]: a second displacement before the first \
+                         was closed and its newcomer admitted",
+                    );
+                    // (f) a flow is displaced from a table at exactly its cap.
+                    assert_eq!(
+                        self.shadow.len(),
+                        mgr.max_flows(),
+                        "seed={seed:#x} [{ctx_label}]: a flow was displaced from a table that \
+                         did not hold exactly the cap",
+                    );
+                    self.displacing = true;
+                }
+                Output::CloseFlow(flow) => {
+                    let closed = self.shadow.remove(&flow);
+                    assert!(
+                        closed.is_some(),
+                        "seed={seed:#x} [{ctx_label}]: CloseFlow for FlowId {flow}, which the \
+                         model never saw opened",
+                    );
+                    if self.displacing {
+                        // (g) a conversation is never displaced.
+                        assert!(
+                            closed.is_some_and(|closed| !closed.conversation),
+                            "seed={seed:#x} [{ctx_label}]: FlowId {flow} was a conversation and \
+                             was displaced",
+                        );
+                        self.displacing = false;
+                        self.admission_owed = true;
+                    }
                 }
                 Output::OpenUpstream { flow, .. } => {
                     self.established.push(flow);
                     if self.established.len() > 256 {
                         self.established.remove(0);
                     }
+                    let Some(client) = client else {
+                        panic!(
+                            "seed={seed:#x} [{ctx_label}]: FlowId {flow} was opened with no \
+                             client datagram in"
+                        )
+                    };
+                    assert!(
+                        self.flow_of(client).is_none(),
+                        "seed={seed:#x} [{ctx_label}]: a second flow was opened for {client}",
+                    );
+                    let previous = self.shadow.insert(
+                        flow,
+                        ShadowFlow {
+                            client,
+                            replied: false,
+                            conversation: false,
+                        },
+                    );
+                    assert!(
+                        previous.is_none(),
+                        "seed={seed:#x} [{ctx_label}]: FlowId {flow} was opened while the flow \
+                         that held it was not closed",
+                    );
+                }
+                Output::SendToClient(transmit) => {
+                    let Some(flow) = self.flow_of(transmit.dst) else {
+                        panic!(
+                            "seed={seed:#x} [{ctx_label}]: a reply was returned to {}, which \
+                             has no flow",
+                            transmit.dst
+                        )
+                    };
+                    flow.replied = true;
+                }
+                Output::SendToBackend(_) => {
+                    let flow = client.and_then(|client| self.flow_of(client));
+                    let Some(flow) = flow else {
+                        panic!(
+                            "seed={seed:#x} [{ctx_label}]: a datagram was forwarded for \
+                             {client:?}, which has no flow"
+                        )
+                    };
+                    if flow.replied {
+                        flow.conversation = true;
+                    }
                 }
                 _ => {}
             }
         }
+        // (h) a displacement is whole within one input: the flow it named was
+        // closed and the newcomer admitted before the queue ran dry.
+        assert!(
+            !self.displacing && !self.admission_owed,
+            "seed={seed:#x} [{ctx_label}]: a displacement was left half done \
+             (victim closed: {}, newcomer admitted: {})",
+            !self.displacing,
+            !self.admission_owed,
+        );
     }
 
     /// Harness-level invariants, checked after every fully-drained step. The
@@ -244,6 +418,37 @@ impl Model {
             mgr.poll_timeout(),
             mgr.flow_count(),
         );
+
+        // (i) the flows the outputs described are the flows the core holds,
+        // and the core's conversation latch agrees with the one the model
+        // derived from the outputs: a reply returned, then the client again.
+        assert_eq!(
+            self.shadow.len(),
+            mgr.flow_count(),
+            "seed={seed:#x} step={step} [{ctx_label}]: the outputs describe {} live flows, \
+             the core holds {}",
+            self.shadow.len(),
+            mgr.flow_count(),
+        );
+        for (id, shadow) in &self.shadow {
+            let Some(flow) = mgr.flow(*id) else {
+                panic!(
+                    "seed={seed:#x} step={step} [{ctx_label}]: FlowId {id} is live in the \
+                     model and absent from the core"
+                )
+            };
+            assert_eq!(
+                flow.client, shadow.client,
+                "seed={seed:#x} step={step} [{ctx_label}]: FlowId {id} belongs to another client",
+            );
+            assert_eq!(
+                flow.is_conversation(),
+                shadow.conversation,
+                "seed={seed:#x} step={step} [{ctx_label}]: FlowId {id} conversation latch \
+                 disagrees with the outputs (replied: {})",
+                shadow.replied,
+            );
+        }
     }
 }
 
@@ -488,9 +693,24 @@ fn random_payload(ctx: &SimContext, max_rx: usize) -> Vec<u8> {
 // The workload: one moonpool iteration == one deterministic seed run.
 // --------------------------------------------------------------------------
 
-/// Optional sink for the determinism guard: the final `(created, evicted, shed)`
-/// tally is pushed here so two runs of the same seed can be compared.
-type FingerprintSink = Arc<Mutex<Vec<(u64, u64, u64)>>>;
+/// What one seed's run added up to. Two runs of the same seed must produce
+/// the same one (the determinism guard), and the full-table guard reads how
+/// often each side of the cap was reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    created: u64,
+    evicted: u64,
+    /// Every shed: per-source limits and the cap.
+    shed: u64,
+    /// New flows admitted in the slot of a flow displaced from a full table.
+    displaced: u64,
+    /// New flows shed from a non-empty table at exactly its cap: every flow
+    /// was a conversation.
+    shed_all_conversations: u64,
+}
+
+/// Optional sink for the per-seed [`Fingerprint`], pushed when a seed ends.
+type FingerprintSink = Arc<Mutex<Vec<Fingerprint>>>;
 /// Optional sink for the swarm-config stability guard: the configuration
 /// drawn for each seed is pushed here so two runs can be compared.
 type ConfigSink = Arc<Mutex<Vec<SwarmConfig>>>;
@@ -544,7 +764,7 @@ impl Workload for UdpSimWorkload {
         let mut backends = SimBackends::full();
         let mut max_rx = initial_max_rx;
 
-        let _ = model.drain(&mut mgr);
+        model.drain(&mut mgr, None, "init");
         model.check(&mut mgr, 0, "init");
 
         for step in 1..=self.steps {
@@ -558,9 +778,26 @@ impl Workload for UdpSimWorkload {
                 );
             }
 
+            // The source of this step's client datagram, for `Model::drain`.
+            let mut client = None;
             match action {
                 Action::ClientDatagram => {
-                    let src = pooled_source(ctx);
+                    // One datagram in four comes from a client that already
+                    // holds a flow. Out of 32 pooled sources a uniform draw
+                    // seldom returns to a flow the backend answered, so a
+                    // table full of conversations, the one state where a new
+                    // flow is still shed at the cap, was almost never built.
+                    let src = if !model.shadow.is_empty() && ctx.random().random_bool(0.25) {
+                        let i = ctx.random().random_range(0..model.shadow.len());
+                        model
+                            .shadow
+                            .values()
+                            .nth(i)
+                            .map(|flow| flow.client)
+                            .expect("the index was drawn below the number of live flows")
+                    } else {
+                        pooled_source(ctx)
+                    };
                     let payload = random_payload(ctx, max_rx);
                     mgr.handle_input(
                         ManagerInput::ClientDatagram {
@@ -571,6 +808,7 @@ impl Workload for UdpSimWorkload {
                         },
                         now(ctx),
                     );
+                    client = Some(src);
                 }
                 Action::ChangeBackendSet => {
                     // Mutate the set the manager selects from, between one
@@ -634,13 +872,17 @@ impl Workload for UdpSimWorkload {
                             },
                             now(ctx),
                         );
+                        // A draining listener still forwards on a flow it
+                        // already tracks, so this datagram has a source the
+                        // model must hear about before the reap below.
+                        model.drain(&mut mgr, Some(src), "drain-episode");
                     }
                     // Push the virtual clock past every idle deadline.
                     let _ = ctx.time().sleep(Duration::from_secs(30)).await;
                     mgr.handle_timeout(now(ctx));
-                    model.drain(&mut mgr);
+                    model.drain(&mut mgr, None, "drain-episode");
                     mgr.close_all(now(ctx));
-                    model.drain(&mut mgr);
+                    model.drain(&mut mgr, None, "drain-episode");
                     assert_eq!(
                         mgr.flow_count(),
                         0,
@@ -657,6 +899,12 @@ impl Workload for UdpSimWorkload {
                     mgr = UdpManager::new(cfg, cap, max_rx, hash_seed);
                     model.cap_high_water = model.cap_high_water.max(cap);
                     model.established.clear();
+                    assert!(
+                        model.shadow.is_empty(),
+                        "seed={seed:#x} step={step} [drain-episode]: {} flows outlived the \
+                         manager that held them",
+                        model.shadow.len(),
+                    );
                 }
                 Action::AdvanceClock => {
                     let delta_ms = if ctx.random().random_bool(0.12) {
@@ -680,7 +928,7 @@ impl Workload for UdpSimWorkload {
             // Drain outputs and fold them into the model. There is no
             // resolution round-trip to honour any more: a flow that reaches
             // `OpenUpstream` is already established, and `drain` records it.
-            model.drain(&mut mgr);
+            model.drain(&mut mgr, client, "step");
 
             // Buggify: low-probability extra adversarial events, using
             // moonpool's fault-injection primitive. Each arm is gated by its
@@ -736,7 +984,7 @@ impl Workload for UdpSimWorkload {
                 }
             }
 
-            model.drain(&mut mgr);
+            model.drain(&mut mgr, None, "buggify");
             model.check(&mut mgr, step, "step");
         }
 
@@ -744,9 +992,9 @@ impl Workload for UdpSimWorkload {
         // idle timeout is 5s) + close_all must drain to zero.
         let _ = ctx.time().sleep(Duration::from_secs(60)).await;
         mgr.handle_timeout(now(ctx));
-        let _ = model.drain(&mut mgr);
+        model.drain(&mut mgr, None, "final");
         mgr.close_all(now(ctx));
-        let _ = model.drain(&mut mgr);
+        model.drain(&mut mgr, None, "final");
 
         assert_eq!(
             mgr.flow_count(),
@@ -767,18 +1015,26 @@ impl Workload for UdpSimWorkload {
 
         if self.verbose {
             eprintln!(
-                "seed={seed:#x} DONE steps={} created={} evicted={} shed={} peak_flows={}",
+                "seed={seed:#x} DONE steps={} created={} evicted={} shed={} shed_at_cap={} \
+                 shed_all_conversations={} displaced={} peak_flows={}",
                 self.steps,
                 model.created_seen,
                 model.evicted_seen,
                 model.shed_seen,
+                model.shed_at_cap_seen,
+                model.shed_all_conversations_seen,
+                model.displaced_seen,
                 model.peak_flows,
             );
         }
         if let Some(sink) = &self.sink {
-            sink.lock()
-                .unwrap()
-                .push((model.created_seen, model.evicted_seen, model.shed_seen));
+            sink.lock().unwrap().push(Fingerprint {
+                created: model.created_seen,
+                evicted: model.evicted_seen,
+                shed: model.shed_seen,
+                displaced: model.displaced_seen,
+                shed_all_conversations: model.shed_all_conversations_seen,
+            });
         }
 
         Ok(())
@@ -919,7 +1175,7 @@ fn udp_simulation_replays_known_seed() {
 /// (wall clock, rand, hash-map iteration leaking into outputs).
 #[test]
 fn udp_simulation_is_deterministic() {
-    fn fingerprint(seed: u64) -> (u64, u64, u64) {
+    fn fingerprint(seed: u64) -> Fingerprint {
         let steps = 1_500;
         let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
         let report = SimulationBuilder::new()
@@ -950,8 +1206,65 @@ fn udp_simulation_is_deterministic() {
         "same seed must yield an identical trace (determinism)"
     );
     assert_eq!(
-        a.0, a.1,
+        a.created, a.evicted,
         "final close_all must evict everything created (no leak)"
+    );
+}
+
+/// The sweep reaches both things a full table does to a new flow, so the
+/// invariants `Model::drain` holds on each are not vacuously green: a flow
+/// that is not a conversation gives its slot, and a table of conversations
+/// sheds the newcomer.
+///
+/// Before the displacement rule, the first never happened: a full table shed
+/// every new flow, and this guard reads zero displaced flows.
+///
+/// To SEE THIS RED: in `UdpManager::on_client_datagram`
+/// (`lib/src/protocol/udp/manager.rs`), make the cap branch shed without
+/// looking for a flow to displace. Invariant (e) of `Model::drain` then
+/// fails first ("a new flow was shed from a full table while FlowId .. was
+/// not a conversation").
+#[test]
+fn udp_simulation_reaches_both_sides_of_a_full_table() {
+    let steps = 1_500;
+    let seeds = 32;
+    let sink: FingerprintSink = Arc::new(Mutex::new(Vec::new()));
+    let report = SimulationBuilder::new()
+        .workload(UdpSimWorkload {
+            steps,
+            verbose: false,
+            sink: Some(sink.clone()),
+            swarm: true,
+            config_sink: None,
+        })
+        .set_debug_seeds(campaign_seeds(seeds))
+        .set_iterations(seeds)
+        .run_time_budget(run_budget(steps))
+        .run()
+        .expect("moonpool refused the simulation configuration");
+    assert_no_failures(&report);
+
+    let runs = sink.lock().unwrap();
+    assert_eq!(runs.len(), seeds, "every seed records its fingerprint");
+    let displaced: u64 = runs.iter().map(|run| run.displaced).sum();
+    let shed_all_conversations: u64 = runs.iter().map(|run| run.shed_all_conversations).sum();
+    let seeds_displacing = runs.iter().filter(|run| run.displaced > 0).count();
+    let seeds_shedding = runs
+        .iter()
+        .filter(|run| run.shed_all_conversations > 0)
+        .count();
+    eprintln!(
+        "full-table coverage over {seeds} seeds: displaced={displaced} in {seeds_displacing} \
+         seeds, shed_all_conversations={shed_all_conversations} in {seeds_shedding} seeds"
+    );
+    assert!(
+        displaced > 0,
+        "no seed displaced a flow: the full-table rule was never exercised"
+    );
+    assert!(
+        shed_all_conversations > 0,
+        "no seed shed a new flow from a table of conversations: the rule's other side \
+         was never exercised"
     );
 }
 

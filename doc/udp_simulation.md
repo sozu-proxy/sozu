@@ -50,7 +50,7 @@ Each step draws one weighted-random action:
 
 | weight | action            | what it exercises                                  |
 |--------|-------------------|----------------------------------------------------|
-|   34   | `ClientDatagram`  | admission, reuse, buffer, forward (incl. empty / oversized payloads) |
+|   34   | `ClientDatagram`  | admission, reuse, buffer, forward (incl. empty / oversized payloads); one in four comes from a client that already holds a flow, so flows become conversations and a full table reaches both of its outcomes |
 |   16   | `ChangeBackendSet`| the backend set the core selects from, changed between admissions (an empty set included) |
 |   14   | `BackendDatagram` | NAT return path (valid + unknown / closed id)       |
 |   14   | `AdvanceClock`    | idle reaper (small jumps + occasional mass-reap)    |
@@ -64,7 +64,13 @@ Each step draws one weighted-random action:
 After **every** action the workload fully drains `poll_output()` to `None`,
 folding each `Output` into a shadow model (tracking `FlowCreated` / `FlowEvicted`
 for active-flow accounting, and recording each `OpenUpstream` flow as
-established). Selection happens inside the core, from the harness's
+established). The model also keeps, per live flow, who its client is and
+whether it is a conversation, learned from the outputs alone: the source of
+the datagram that preceded the flow's `OpenUpstream`, a `SendToClient` to that
+source (a reply was returned), then a `SendToBackend` for a datagram of that
+source (the client came back). That is the core's own latch
+(`UdpFlow::is_conversation`, `lib/src/protocol/udp/flow.rs`) derived a second
+way, which is what lets the model judge what a full table did. Selection happens inside the core, from the harness's
 `SimBackends` set lent with each `ClientDatagram`, so there is no selection
 request to answer: the retired `SelectBackend` / `BackendResolved` round trip is
 replaced by `ChangeBackendSet`, which changes that set between two admissions.
@@ -110,6 +116,27 @@ harness adds, after every fully-drained step:
   with `flow_count()`.
 - **model balance**: `created_seen - evicted_seen == flow_count()` (active-flow
   accounting; no underflow, no leak).
+- **the model's flows are the core's flows**: as many, with the same client,
+  and the core's conversation latch agrees with the one the model derived from
+  the outputs.
+
+And, output by output while it drains, the rules of a full table
+(`lib/src/protocol/udp/LIFECYCLE.md` §3.1):
+
+- a `FlowShed` from a table at exactly its cap means every flow of the model
+  is a conversation: a new flow is never refused while a flow that is not one
+  holds a slot. (Over a cap that `SetMaxFlows` lowered, new flows are shed
+  whatever the table holds.)
+- a `FlowDisplaced` comes from a table at exactly its cap, and the `CloseFlow`
+  that follows it never names a conversation.
+- a displacement is whole within one input: the displaced flow is closed and
+  the newcomer admitted (`FlowCreated`) before the queue runs dry, and no
+  `OpenUpstream` reuses a `FlowId` the model has not seen closed.
+
+`udp_simulation_reaches_both_sides_of_a_full_table` sums, over 32 seeds, the
+new flows admitted by displacement and those shed from a table of
+conversations, and fails if either is zero, so these rules are never green
+for want of a full table.
 - no panic for any input (empty / oversized / stale / unknown — "silence is a
   virtue").
 - **FINAL**: after a clock jump past every idle deadline + `close_all`, the
