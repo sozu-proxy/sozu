@@ -24,6 +24,7 @@
 //! ## Test list
 //! 1. [`test_path_equals_frontend_is_deduplicated_and_stops_routing_when_removed`]
 //! 2. [`test_path_only_regex_routes_on_the_path_and_carries_the_query_over`]
+//! 3. [`test_path_only_equals_deny_holds_against_a_query_string`]
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -345,6 +346,136 @@ fn test_path_only_regex_routes_on_the_path_and_carries_the_query_over() {
             2,
             "router: a REGEX_PATH frontend matches the path alone and carries the query over",
             try_path_only_regex_routes_on_the_path_and_carries_the_query_over,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test 3: an `EQUALS_PATH` deny still guards its path when a query follows
+// =========================================================================
+
+const GUARD_CLUSTER: &str = "path_only_equals_cluster";
+
+/// Over the wire, through one worker: an open `PREFIX /` frontend to a
+/// backend, beside two frontends without a cluster, which answer 401. One
+/// guards `/equals` with `EQUALS`, the other `/guarded` with `EQUALS_PATH`.
+///
+/// * `GET /equals` and `GET /guarded` are refused;
+/// * `GET /guarded?x=1` is refused too: the path-only kind compares the path
+///   up to its first `?`;
+/// * `GET /equals?x=1` reaches the backend, which serves it under the path
+///   `/equals`: `EQUALS` compares the whole request-target, as it always
+///   did, and that is the hole the path-only kind closes;
+/// * `GET /other?x=1` reaches the backend, and `GET /x/../guarded?x=1`, a
+///   spelling a backend reads as the guarded path, is answered 400;
+/// * a worker refuses an `EQUALS_PATH` frontend whose value holds a `?`,
+///   which could never match.
+///
+/// To SEE THIS RED: in `PathRule::matches` (`lib/src/router/mod.rs`) make the
+/// `EqualsPath` arm compare the whole request-target instead of its
+/// `split_query` path half: `GET /guarded?x=1` reaches the backend.
+fn try_path_only_equals_deny_holds_against_a_query_string() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+
+    let (config, mut listeners, state) = Worker::empty_config();
+    attach_reserved_http_listener(&mut listeners, front_address);
+    let mut worker = Worker::start_new_worker_owned("PATH-EQUALS-PATH", config, listeners, state);
+
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        ListenerBuilder::new_http(front_address.into())
+            .to_http(None)
+            .expect("could not build the http listener config"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        GUARD_CLUSTER,
+    )));
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        GUARD_CLUSTER,
+        format!("{GUARD_CLUSTER}-0"),
+        back_address,
+        None,
+    )));
+    let deny = |path: PathRule| RequestHttpFrontend {
+        cluster_id: None,
+        path,
+        ..Worker::default_http_frontend(GUARD_CLUSTER, front_address)
+    };
+    for frontend in [
+        Worker::default_http_frontend(GUARD_CLUSTER, front_address),
+        deny(PathRule::equals("/equals")),
+        deny(PathRule::equals_path("/guarded")),
+    ] {
+        worker.send_proxy_request_type(RequestType::AddHttpFrontend(frontend));
+    }
+    worker.read_to_last();
+
+    // A value holding a `?` is refused: the rule could never match.
+    worker.send_proxy_request_type(RequestType::AddHttpFrontend(deny(PathRule::equals_path(
+        "/guarded?x=1",
+    ))));
+    let dead_rule_refused = worker
+        .read_proxy_response()
+        .map(|response| response.status == ResponseStatus::Failure as i32)
+        .unwrap_or(false);
+
+    let mut backend = AsyncBackend::spawn_detached_backend(
+        "BACKEND_0",
+        back_address,
+        SimpleAggregator::default(),
+        AsyncBackend::http_handler("pong"),
+    );
+
+    let status = |path: &str, label: &str| {
+        request_path(front_address, path, label)
+            .and_then(|response| response.get(..12).map(str::to_owned))
+            .unwrap_or_default()
+    };
+    // (request path, the status line it must get)
+    let expected = [
+        ("/equals", "HTTP/1.1 401"),
+        ("/guarded", "HTTP/1.1 401"),
+        ("/guarded?x=1", "HTTP/1.1 401"),
+        ("/guarded?", "HTTP/1.1 401"),
+        ("/equals?x=1", "HTTP/1.1 200"),
+        ("/other?x=1", "HTTP/1.1 200"),
+        ("/x/../guarded?x=1", "HTTP/1.1 400"),
+    ];
+    let mut as_expected = true;
+    for (index, (path, want)) in expected.into_iter().enumerate() {
+        let got = status(path, &format!("equals-path-{index}"));
+        println!("PATH-EQUALS-PATH: {path} -> {got:?}, expected {want:?}");
+        as_expected &= got == want;
+    }
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    backend.stop_and_get_aggregator();
+
+    println!(
+        "PATH-EQUALS-PATH: dead_rule_refused={dead_rule_refused} as_expected={as_expected} stopped={stopped}"
+    );
+    if dead_rule_refused && as_expected && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_path_only_equals_deny_holds_against_a_query_string() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "router: an EQUALS_PATH deny refuses its path with or without a query string",
+            try_path_only_equals_deny_holds_against_a_query_string,
         ),
         State::Success,
     );

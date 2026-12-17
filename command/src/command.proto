@@ -1488,7 +1488,8 @@ message FrontendFilters {
 message PathRule {
     // The kind of filter used for path rules
     required PathRuleKind kind = 1;
-    // the value of the given prefix, regex, equal or path-only regex pathrule
+    // the value of the given prefix, regex, equal, path-only regex or
+    // path-only equal pathrule
     required string value = 2;
 }
 
@@ -1508,6 +1509,14 @@ enum PathRuleKind {
     // match, and the request's original `?query` is appended to a rewritten
     // path that carries no `?` of its own.
     REGEX_PATH = 3;
+    // filters paths that exactly match a pattern like `EQUALS`, but compared
+    // with the path ALONE: the request-target up to its first `?`. `EQUALS`
+    // keeps comparing the path together with its query string, so an `EQUALS`
+    // rule for `/admin` does not match `/admin?x`, where this one does. Its
+    // value is a path and holds no `?`. With a `rewrite_path`, `$PATH[0]` is
+    // the path alone and the request's original `?query` is appended, as for
+    // `REGEX_PATH`.
+    EQUALS_PATH = 4;
 }
 
 // TODO: find a proper definition for this
