@@ -46,6 +46,16 @@ pub mod backend {
     pub const POOL_HIT: &str = "backend.pool.hit";
     pub const POOL_MISS: &str = "backend.pool.miss";
     pub const POOL_SIZE: &str = "backend.pool.size";
+    /// An H1 backend connection closed because its backend sent bytes that
+    /// no request asked for: past the end of a response, or while the
+    /// connection was idle in the keep-alive pool. RFC 9112 §9.2 forbids
+    /// reading such bytes as a response; pooled, they would answer the next
+    /// request written to the connection. Labelled with the backend that
+    /// sent them. Zero on a healthy backend: a rate here means a backend
+    /// whose responses are mis-framed (a body after a `HEAD` or `304` head,
+    /// a `Content-Length` shorter than the body) or that can be made to emit
+    /// a second response.
+    pub const UNSOLICITED_DATA: &str = "backend.unsolicited_data";
     pub const CONNECTIONS_PER_BACKEND: &str = "connections_per_backend";
     pub const CONNECTION_TIME: &str = "backend_connection_time";
     /// Backend time-to-first-header-byte: established connection -> response

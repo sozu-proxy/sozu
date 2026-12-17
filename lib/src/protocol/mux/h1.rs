@@ -7,7 +7,7 @@
 
 use std::{
     cell::Cell,
-    io::IoSlice,
+    io::{ErrorKind, IoSlice},
     time::{Duration, Instant},
 };
 
@@ -226,6 +226,98 @@ pub struct ConnectionH1<Front: SocketHandler> {
     pub(super) linger_timeout: Duration,
     /// Lingering-close state of a frontend connection. See [`Linger`].
     pub(super) linger: Linger,
+}
+
+/// What the socket of an H1 backend connection holds while no request is
+/// outstanding on it: its response is complete, or it is idle in the
+/// keep-alive pool.
+///
+/// RFC 9112 §9.2 is the rule this answers: "If a client receives data on a
+/// connection that doesn't have outstanding requests, the client MUST NOT
+/// consider that data to be a valid response; the client SHOULD close the
+/// connection, since message delimitation is now ambiguous". HTTP/1.1
+/// matches a response to its request by position alone, so bytes left unread
+/// on a pooled connection become the answer to the next request written to
+/// it, and every later response on that connection answers the request
+/// before its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnsolicitedInput {
+    /// Nothing is waiting: the connection may be pooled, or stay pooled.
+    Nothing,
+    /// The backend sent bytes that no request asked for.
+    Bytes,
+    /// The backend sent a `408 Request Timeout` status line that no request
+    /// asked for: the notice some servers write on a connection they time
+    /// out, just before they close it. The connection is closed like any
+    /// other that received bytes, but the notice is the backend's ordinary
+    /// way out, so it is neither counted nor logged above `debug!`.
+    IdleTimeout,
+    /// The backend closed the connection, or its socket failed.
+    Closed,
+}
+
+/// The bytes a status line needs before its status code can be read:
+/// `HTTP/1.x 408`. [`ConnectionH1::probe_unsolicited_input`] peeks that many.
+const STATUS_CODE_PREFIX_LEN: usize = 12;
+
+/// Whether `input` starts with the status line of a `408 Request Timeout`
+/// response: `HTTP/1.`, one digit, a space, `408`.
+///
+/// A server that times an idle connection out may say so before it closes
+/// it, with a response no request asked for. RFC 9110 §15.5.9 has the
+/// client side of it: "If the current connection is not usable (e.g., as it
+/// would be in HTTP/1.1 because request delimitation is lost), a new
+/// connection will be used". The notice and the FIN behind it reach the
+/// poller in one report or in two, so without this a backend that does
+/// nothing wrong would be counted as writing out of turn on some of its
+/// closes and not on others. Go's `net/http` (`is408Message`) and Envoy
+/// (`CodecClient::onData`) make the same exception.
+///
+/// A prefix shorter than the twelve bytes is not recognised: the caller
+/// peeks once, and a status line cut by a segment boundary before its code
+/// is rare enough to be counted with the rest.
+fn is_request_timeout_status_line(input: &[u8]) -> bool {
+    let recognised = input.len() >= STATUS_CODE_PREFIX_LEN
+        && input.starts_with(b"HTTP/1.")
+        && input[7].is_ascii_digit()
+        && &input[8..STATUS_CODE_PREFIX_LEN] == b" 408";
+    // Pair: what is recognised carries the code at its fixed offset, and a
+    // prefix too short to hold a code is never recognised.
+    debug_assert!(
+        !recognised || input[9..STATUS_CODE_PREFIX_LEN] == *b"408",
+        "a recognised status line must carry the 408 code"
+    );
+    debug_assert!(
+        recognised || input.len() < STATUS_CODE_PREFIX_LEN || !input.starts_with(b"HTTP/1.1 408"),
+        "a complete `HTTP/1.1 408` prefix must be recognised"
+    );
+    recognised
+}
+
+/// Count one H1 backend connection dropped because its backend sent bytes
+/// that no request asked for, against the backend that sent them.
+fn count_unsolicited_backend_data(position: &Position) {
+    if let Position::Client(cluster_id, backend, _) = position {
+        incr!(
+            names::backend::UNSOLICITED_DATA,
+            Some(cluster_id),
+            Some(&backend.backend_id),
+            backend.metric_incarnation()
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNSOLICITED_PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `recv(MSG_PEEK)` calls the calling thread has made through
+/// `ConnectionH1::probe_unsolicited_input` so far. Lets a test pin that a
+/// connection with no input edge recorded is pooled without a system call.
+#[cfg(test)]
+pub(super) fn unsolicited_probes() -> usize {
+    UNSOLICITED_PROBES.with(Cell::get)
 }
 
 impl<Front: SocketHandler> std::fmt::Debug for ConnectionH1<Front> {
@@ -1726,6 +1818,134 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         MuxResult::Continue
     }
 
+    /// Ask the kernel what a backend connection with no outstanding request
+    /// has received, when an input edge is recorded for it.
+    ///
+    /// Such a connection has stopped reading: `ConnectionH1::readable` drops
+    /// its READABLE interest when the response ends and
+    /// `ConnectionH1::end_stream` drops every interest, so nothing consumes
+    /// the edge `Mux::update_readiness` (`lib/src/protocol/mux/mod.rs`)
+    /// records when the backend writes again. A recorded READABLE is
+    /// therefore the only trace of those bytes, and also what a read that
+    /// filled its buffer with the last bytes of a response leaves behind
+    /// (`plain_socket_read` in `lib/src/socket.rs` answers `Continue` for
+    /// it, and the response ended before a further read could clear it).
+    /// One `recv(MSG_PEEK)` tells the two apart without consuming anything.
+    /// It asks for the twelve bytes of `HTTP/1.x 408` rather than for one, so
+    /// the same call also recognises the notice of a backend timing the
+    /// connection out ([`is_request_timeout_status_line`]).
+    ///
+    /// No edge recorded, no system call: a connection whose response ended
+    /// on a short read, which is nearly all of them, is pooled for free.
+    /// When the socket turns out to be empty the recorded READABLE is
+    /// cleared, so the pooled connection carries no stale edge and the next
+    /// byte the backend sends raises a new one (the sockets are registered
+    /// edge-triggered).
+    ///
+    /// An associated function over the two fields it needs, so
+    /// `ConnectionH1::end_stream` can call it while it holds the connection's
+    /// status mutably.
+    fn probe_unsolicited_input(socket: &Front, readiness: &mut Readiness) -> UnsolicitedInput {
+        if !readiness.event.is_readable() {
+            return UnsolicitedInput::Nothing;
+        }
+        #[cfg(test)]
+        UNSOLICITED_PROBES.with(|probes| probes.set(probes.get() + 1));
+        let mut probe = [0u8; STATUS_CODE_PREFIX_LEN];
+        let found = loop {
+            match socket.socket_ref().peek(&mut probe) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(0) => break UnsolicitedInput::Closed,
+                Ok(peeked) if is_request_timeout_status_line(&probe[..peeked]) => {
+                    break UnsolicitedInput::IdleTimeout;
+                }
+                Ok(_) => break UnsolicitedInput::Bytes,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break UnsolicitedInput::Nothing,
+                Err(_) => break UnsolicitedInput::Closed,
+            }
+        };
+        if found == UnsolicitedInput::Nothing {
+            readiness.event.remove(Ready::READABLE);
+        }
+        // Pair: an empty socket leaves no READABLE recorded, a socket that
+        // holds something keeps it for the caller that closes the connection.
+        debug_assert_eq!(
+            readiness.event.is_readable(),
+            found != UnsolicitedInput::Nothing,
+            "READABLE must stay recorded exactly when the socket holds input or an EOF"
+        );
+        found
+    }
+
+    /// What this connection received while idle in the keep-alive pool.
+    ///
+    /// [`UnsolicitedInput::Nothing`] for any connection that is not an idle
+    /// pooled backend connection: a frontend, a dial in progress, a
+    /// connection being dropped, and a connection carrying a stream, whose
+    /// input is its response.
+    ///
+    /// On [`UnsolicitedInput::Bytes`] the connection is counted and logged
+    /// here, once: the caller closes it in the same pass
+    /// (the dead-backend sweep of `Mux::ready_inner`,
+    /// `lib/src/protocol/mux/mod.rs`). It closes one that answers
+    /// [`UnsolicitedInput::IdleTimeout`] as well, which is not counted. A
+    /// connection whose readiness already carries HUP or ERROR answers
+    /// [`UnsolicitedInput::Closed`] without being examined.
+    pub(super) fn unsolicited_input(&mut self) -> UnsolicitedInput {
+        if !matches!(
+            self.position,
+            Position::Client(_, _, BackendStatus::KeepAlive)
+        ) {
+            return UnsolicitedInput::Nothing;
+        }
+        // Pre: a pooled connection carries no stream and reads nothing.
+        debug_assert!(
+            self.stream.is_none(),
+            "a pooled connection must not carry a stream"
+        );
+        // A connection whose backend already hung up, or whose socket
+        // failed, is closed by the sweep whatever else it holds. It is not
+        // examined: what a backend wrote before it closed an idle connection
+        // can no longer answer a request, so it is worth neither a system
+        // call nor a warning.
+        if self.readiness.event.is_hup() || self.readiness.event.is_error() {
+            return UnsolicitedInput::Closed;
+        }
+        let found = Self::probe_unsolicited_input(&self.socket, &mut self.readiness);
+        match found {
+            UnsolicitedInput::Bytes => {
+                count_unsolicited_backend_data(&self.position);
+                warn!(
+                    "{} H1 backend sent bytes on an idle keep-alive connection: closing it",
+                    log_context!(self)
+                );
+            }
+            UnsolicitedInput::IdleTimeout => {
+                debug!(
+                    "{} H1 backend timed an idle keep-alive connection out (408): closing it",
+                    log_context!(self)
+                );
+            }
+            UnsolicitedInput::Nothing | UnsolicitedInput::Closed => {}
+        }
+        found
+    }
+
+    /// Whether an input edge is recorded for this idle pooled connection and
+    /// has not been examined yet.
+    ///
+    /// `Router::plan_connect` (`lib/src/protocol/mux/router.rs`) reads this
+    /// and never attaches a request to such a connection: whatever the edge
+    /// announces was sent before the request, so it cannot be its response.
+    /// The dead-backend sweep of `Mux::ready_inner` examines the edge later
+    /// in the same pass ([`Self::unsolicited_input`]). No system call.
+    pub(super) fn has_unexamined_input(&self) -> bool {
+        matches!(
+            self.position,
+            Position::Client(_, _, BackendStatus::KeepAlive)
+        ) && self.readiness.event.is_readable()
+    }
+
     pub fn force_disconnect(&mut self) -> MuxResult {
         match &mut self.position {
             Position::Client(_, _, status) => {
@@ -1972,13 +2192,57 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 // the rest of the body, and would read the next request
                 // pooled onto it as that body (RFC 9112 §9.3,
                 // sozu-proxy/sozu#1721).
-                if stream_context.keep_alive_backend
+                //
+                // The backend must also have sent nothing past its response.
+                // RFC 9112 §9.2: data received on a connection that has no
+                // outstanding request is not a valid response, and the
+                // connection is closed because message delimitation is now
+                // ambiguous. Pooled, those bytes would be parsed as the answer
+                // to the next request written here, and every later response
+                // on the connection would answer the request before its own.
+                // Two places can hold such bytes when the response ends:
+                //
+                // - the response buffer, when they came in the read that
+                //   brought the end of the response. The keep-alive reset of
+                //   `ConnectionH1::writable` clears that storage, so this is
+                //   the last moment they can be seen;
+                // - the kernel, when they came later: this connection stopped
+                //   reading when its response ended, so the edge they raised
+                //   is still recorded, and `Self::probe_unsolicited_input`
+                //   asks the kernel what is behind it.
+                let exchange_complete = stream_context.keep_alive_backend
                     && stream.back.is_terminated()
                     && stream.front.is_terminated()
-                    && stream.front.is_completed()
-                {
-                    *status = BackendStatus::KeepAlive;
+                    && stream.front.is_completed();
+                let surplus_buffered = !stream.back.storage.unparsed_data().is_empty();
+                let unsolicited = if !exchange_complete {
+                    UnsolicitedInput::Nothing
+                } else if surplus_buffered {
+                    UnsolicitedInput::Bytes
                 } else {
+                    Self::probe_unsolicited_input(&self.socket, &mut self.readiness)
+                };
+                if exchange_complete && unsolicited == UnsolicitedInput::Nothing {
+                    *status = BackendStatus::KeepAlive;
+                    // Post: a connection enters the pool with nothing read
+                    // and nothing announced past its last response.
+                    debug_assert!(
+                        stream.back.storage.unparsed_data().is_empty(),
+                        "a pooled connection must hold no byte past its response"
+                    );
+                    debug_assert!(
+                        !self.readiness.event.is_readable(),
+                        "a pooled connection must have no unread input announced"
+                    );
+                } else {
+                    if unsolicited == UnsolicitedInput::Bytes {
+                        count_unsolicited_backend_data(&self.position);
+                        warn!(
+                            "{} H1 backend sent bytes past its response: closing the connection instead of pooling it (already buffered: {})",
+                            log_context!(self),
+                            surplus_buffered
+                        );
+                    }
                     self.force_disconnect();
                 }
             }
@@ -2142,7 +2406,7 @@ mod tests {
                 connection::{EndpointClient, EndpointServer},
                 router::Router,
                 tcp_info_reads,
-                test_support::{connected_socket, test_context},
+                test_support::{connected_socket, test_context, wait_for_input},
             },
         },
         socket::SessionTcpStream,
@@ -4027,6 +4291,500 @@ mod tests {
                 expect_pooled,
                 "a request in {request_phase:?} (unwritten bytes: {unwritten}) must {}pool the backend connection",
                 if expect_pooled { "" } else { "not " }
+            );
+        }
+    }
+
+    // ── Bytes a backend sends with no request outstanding ───────────────
+    //
+    // RFC 9112 §9.2: data received on a connection that has no outstanding
+    // request is not a valid response, and the connection is closed. HTTP/1.1
+    // matches a response to its request by position alone, so a pooled
+    // connection that still holds bytes hands them to the next request as
+    // its answer, and every later response on it answers the request before
+    // its own.
+
+    /// What the backend peer does once its response is on the wire.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AfterResponse {
+        /// Nothing: a well-behaved backend.
+        Nothing,
+        /// A second response in the same `write` as the first.
+        SurplusInTheSameWrite,
+        /// A second response once the first was read whole.
+        SurplusLater,
+        /// Nothing, but READABLE is still recorded, as a read that filled
+        /// its buffer with the end of the response leaves it.
+        StaleReadableOnly,
+        /// A `408 Request Timeout` once the response was read whole, the
+        /// connection still open: the notice of a server timing it out,
+        /// seen before the FIN that follows it.
+        TimeoutNotice,
+        /// A FIN once the response was read whole.
+        Close,
+    }
+
+    const FIRST_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    const STRAY_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON";
+    const TIMEOUT_NOTICE: &[u8] =
+        b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    /// This thread's value of `backend.unsolicited_data` for the fixture's
+    /// cluster, cluster-level and per-backend entries summed, `0` when the
+    /// cluster has none yet. `METRICS` is a `thread_local!` and libtest gives
+    /// each test its own thread, so this reads only what the test emitted.
+    fn unsolicited_data_count() -> i64 {
+        use sozu_command::proto::command::{
+            QueryMetricsOptions, filtered_metrics::Inner, response_content::ContentType,
+        };
+
+        const CLUSTER: &str = "test-cluster";
+        let name = names::backend::UNSOLICITED_DATA;
+        let Ok(response) = crate::metrics::METRICS.with(|metrics| {
+            metrics.borrow_mut().query(&QueryMetricsOptions {
+                metric_names: vec![name.to_owned()],
+                cluster_ids: vec![CLUSTER.to_owned()],
+                backend_ids: vec![],
+                list: false,
+                no_clusters: false,
+                workers: false,
+            })
+        }) else {
+            return 0;
+        };
+        let Some(ContentType::WorkerMetrics(worker)) = response.content_type else {
+            return 0;
+        };
+        let Some(cluster) = worker.clusters.get(CLUSTER) else {
+            return 0;
+        };
+        cluster
+            .cluster
+            .get(name)
+            .into_iter()
+            .chain(
+                cluster
+                    .backends
+                    .iter()
+                    .filter_map(|backend| backend.metrics.get(name)),
+            )
+            .filter_map(|metric| match metric.inner {
+                Some(Inner::Count(value)) => Some(value),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Read `FIRST_RESPONSE` on a linked backend connection, let the backend
+    /// peer do `after`, then end the stream the way the frontend does once
+    /// the response has left. Returns the fixture for the caller to inspect.
+    fn end_stream_after(after: AfterResponse) -> BackendReadFixture {
+        let mut fixture = linked_backend_connection();
+        let BackendReadFixture {
+            context,
+            frontend,
+            client,
+            backend_peer,
+            ..
+        } = &mut fixture;
+
+        // Give the connection the live metrics identity of its cluster, as
+        // `Router::connect` does: labelled emissions of a connection without
+        // one are fenced off, and `unsolicited_data_count` would read zero
+        // whatever the code under test counted.
+        if let Position::Client(cluster_id, backend, _) = &mut client.position {
+            backend.metric_incarnation = crate::metrics::capture_cluster_metrics(cluster_id);
+            assert!(
+                matches!(
+                    backend.metric_incarnation,
+                    crate::metrics::ClusterMetricsCapture::Active(_)
+                ),
+                "premise: the fixture's cluster has a live metrics identity"
+            );
+        }
+
+        let mut bytes = FIRST_RESPONSE.to_vec();
+        if after == AfterResponse::SurplusInTheSameWrite {
+            bytes.extend_from_slice(STRAY_RESPONSE);
+        }
+        feed_backend(backend_peer, client, context, frontend, &bytes, |context| {
+            context.streams[0].back.is_terminated()
+        });
+        // The request was received and written whole, and the response left:
+        // every other condition of the pooling decision holds.
+        context.streams[0].front.parsing_phase = kawa::ParsingPhase::Terminated;
+        assert!(
+            context.streams[0].context.keep_alive_backend,
+            "premise: the response asks to keep the connection"
+        );
+        assert!(
+            !client.readiness.event.is_readable(),
+            "premise: the short read that ended the response cleared READABLE"
+        );
+
+        match after {
+            AfterResponse::Nothing | AfterResponse::SurplusInTheSameWrite => {}
+            AfterResponse::SurplusLater => {
+                backend_peer
+                    .write_all(STRAY_RESPONSE)
+                    .expect("the backend peer must write its stray bytes");
+                wait_for_input(&client.socket);
+                // What `Mux::update_readiness` records for the edge the stray
+                // bytes raise: nothing reads it, the connection no longer has
+                // READABLE in its interest.
+                client.readiness.event.insert(Ready::READABLE);
+            }
+            AfterResponse::StaleReadableOnly => {
+                client.readiness.event.insert(Ready::READABLE);
+            }
+            AfterResponse::TimeoutNotice => {
+                backend_peer
+                    .write_all(TIMEOUT_NOTICE)
+                    .expect("the backend peer must write its timeout notice");
+                wait_for_input(&client.socket);
+                client.readiness.event.insert(Ready::READABLE);
+            }
+            AfterResponse::Close => {
+                backend_peer
+                    .shutdown(std::net::Shutdown::Write)
+                    .expect("the backend peer must send its FIN");
+                wait_for_input(&client.socket);
+                client.readiness.event.insert(Ready::READABLE);
+            }
+        }
+
+        client.end_stream(0, context);
+        fixture
+    }
+
+    /// A backend connection is pooled only when its backend sent nothing past
+    /// the response: not in the read that ended it, and not afterwards.
+    ///
+    /// The two surplus rows are the response-queue desynchronisation: with
+    /// the connection pooled, `POISON` answers the next request written to
+    /// it. `StaleReadableOnly` is the pair: a recorded READABLE with an empty
+    /// socket is not evidence, the connection is pooled and the stale edge is
+    /// dropped. `Close` is not pooled either, and is not a protocol error;
+    /// nor is `TimeoutNotice`, the `408` a server writes on a connection it
+    /// times out.
+    ///
+    /// The third column is the cost: the well-behaved backend of the first
+    /// row, whose response ended on a short read, is pooled without a system
+    /// call. To see that column red, drop the `!readiness.event.is_readable()`
+    /// early return of `probe_unsolicited_input`: `Nothing` then costs one
+    /// `recv(MSG_PEEK)` per response.
+    ///
+    /// The fourth column is `backend.unsolicited_data`: only the two surplus
+    /// rows count. To see it red on `TimeoutNotice`, drop the
+    /// `is_request_timeout_status_line` arm of `probe_unsolicited_input`:
+    /// the notice is then counted like a stray response.
+    ///
+    /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
+    /// `ConnectionH1::end_stream`, replace the `unsolicited` computation with
+    /// `UnsolicitedInput::Nothing`. The `SurplusInTheSameWrite` row then
+    /// trips the post-condition of that arm: `a pooled connection must hold
+    /// no byte past its response`. To see `StaleReadableOnly` red, make
+    /// `probe_unsolicited_input` answer `Bytes` whenever READABLE is
+    /// recorded, without the `peek`: `StaleReadableOnly must pool the
+    /// backend connection`.
+    #[test]
+    fn a_backend_that_sent_bytes_past_its_response_is_not_pooled() {
+        // (what the backend does, pooled?, `recv(MSG_PEEK)` calls it costs,
+        //  `backend.unsolicited_data` increments)
+        for (after, expect_pooled, expect_probes, expect_counted) in [
+            (AfterResponse::Nothing, true, 0, 0),
+            (AfterResponse::SurplusInTheSameWrite, false, 0, 1),
+            (AfterResponse::SurplusLater, false, 1, 1),
+            (AfterResponse::StaleReadableOnly, true, 1, 0),
+            (AfterResponse::TimeoutNotice, false, 1, 0),
+            (AfterResponse::Close, false, 1, 0),
+        ] {
+            let probes_before = unsolicited_probes();
+            let counted_before = unsolicited_data_count();
+            let fixture = end_stream_after(after);
+            let client = &fixture.client;
+            assert_eq!(
+                unsolicited_probes() - probes_before,
+                expect_probes,
+                "{after:?}: the socket is asked only when an input edge is recorded, and a \
+                 response that ended on a short read records none"
+            );
+            assert_eq!(
+                unsolicited_data_count() - counted_before,
+                expect_counted,
+                "{after:?}: only bytes that could have answered a request are counted, \
+                 not a close and not the notice of a timeout"
+            );
+            let pooled = matches!(
+                client.position,
+                Position::Client(_, _, BackendStatus::KeepAlive)
+            );
+            assert_eq!(
+                pooled,
+                expect_pooled,
+                "{after:?} must {}pool the backend connection, got {:?}",
+                if expect_pooled { "" } else { "not " },
+                client.position
+            );
+            if expect_pooled {
+                assert!(
+                    !client.readiness.event.is_readable(),
+                    "{after:?}: a pooled connection must carry no READABLE edge, or the \
+                     next byte the backend sends is indistinguishable from this one"
+                );
+                assert!(
+                    !client.has_unexamined_input(),
+                    "{after:?}: a freshly pooled connection has nothing to examine"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        client.position,
+                        Position::Client(_, _, BackendStatus::Disconnecting)
+                    ) && client.readiness.event.is_hup(),
+                    "{after:?}: the connection must be handed to the dead-backend sweep, \
+                     got {:?} {:?}",
+                    client.position,
+                    client.readiness
+                );
+            }
+        }
+    }
+
+    /// The same question asked of a connection already in the pool: the
+    /// answer the dead-backend sweep of `Mux::ready_inner` acts on.
+    ///
+    /// A pooled connection with no edge recorded costs no system call and
+    /// answers `Nothing`; so does one whose recorded edge has nothing behind
+    /// it, and that edge is dropped. Bytes answer `Bytes` and an EOF answers
+    /// `Closed`, both leaving READABLE recorded. A connection that is not in
+    /// the pool always answers `Nothing`: its input is its response.
+    ///
+    /// TO SEE THIS RED: drop the `KeepAlive` guard at the top of
+    /// `ConnectionH1::unsolicited_input`. The linked connection of the last
+    /// block then reaches the probe and trips its pre-condition: `a pooled
+    /// connection must not carry a stream`.
+    #[test]
+    fn a_pooled_connection_reports_what_its_backend_sent_while_idle() {
+        for (after, expected) in [
+            (AfterResponse::Nothing, UnsolicitedInput::Nothing),
+            (AfterResponse::StaleReadableOnly, UnsolicitedInput::Nothing),
+            (AfterResponse::SurplusLater, UnsolicitedInput::Bytes),
+            (AfterResponse::TimeoutNotice, UnsolicitedInput::IdleTimeout),
+            (AfterResponse::Close, UnsolicitedInput::Closed),
+        ] {
+            // Pool the connection first, then let the backend act: this is
+            // the idle case, where `end_stream` has already run.
+            let mut fixture = end_stream_after(AfterResponse::Nothing);
+            let BackendReadFixture {
+                client,
+                backend_peer,
+                ..
+            } = &mut fixture;
+            assert!(
+                matches!(
+                    client.position,
+                    Position::Client(_, _, BackendStatus::KeepAlive)
+                ),
+                "premise: the connection is in the pool"
+            );
+            match after {
+                AfterResponse::Nothing => {}
+                AfterResponse::StaleReadableOnly => {
+                    client.readiness.event.insert(Ready::READABLE);
+                }
+                AfterResponse::SurplusLater => {
+                    backend_peer
+                        .write_all(STRAY_RESPONSE)
+                        .expect("the backend peer must write its stray bytes");
+                    wait_for_input(&client.socket);
+                    client.readiness.event.insert(Ready::READABLE);
+                }
+                AfterResponse::TimeoutNotice => {
+                    backend_peer
+                        .write_all(TIMEOUT_NOTICE)
+                        .expect("the backend peer must write its timeout notice");
+                    wait_for_input(&client.socket);
+                    client.readiness.event.insert(Ready::READABLE);
+                }
+                AfterResponse::Close => {
+                    backend_peer
+                        .shutdown(std::net::Shutdown::Write)
+                        .expect("the backend peer must send its FIN");
+                    wait_for_input(&client.socket);
+                    client.readiness.event.insert(Ready::READABLE);
+                }
+                AfterResponse::SurplusInTheSameWrite => {
+                    unreachable!("not an idle-connection case")
+                }
+            }
+            assert_eq!(
+                client.has_unexamined_input(),
+                after != AfterResponse::Nothing,
+                "{after:?}: an edge is unexamined exactly when one is recorded"
+            );
+
+            let counted_before = unsolicited_data_count();
+            assert_eq!(client.unsolicited_input(), expected, "{after:?}");
+            assert_eq!(
+                unsolicited_data_count() - counted_before,
+                i64::from(expected == UnsolicitedInput::Bytes),
+                "{after:?}: `backend.unsolicited_data` counts stray bytes, and neither a \
+                 close nor the notice of a timeout"
+            );
+            assert_eq!(
+                client.readiness.event.is_readable(),
+                expected != UnsolicitedInput::Nothing,
+                "{after:?}: READABLE stays recorded exactly when the socket holds something"
+            );
+        }
+
+        // Not in the pool: a linked connection's input is its response.
+        let mut fixture = linked_backend_connection();
+        fixture
+            .backend_peer
+            .write_all(FIRST_RESPONSE)
+            .expect("the backend peer must write its response");
+        wait_for_input(&fixture.client.socket);
+        fixture.client.readiness.event.insert(Ready::READABLE);
+        assert_eq!(
+            fixture.client.unsolicited_input(),
+            UnsolicitedInput::Nothing,
+            "the response a linked connection waits for is not unsolicited"
+        );
+        assert!(
+            !fixture.client.has_unexamined_input(),
+            "a linked connection is not an idle pooled one"
+        );
+        assert!(
+            fixture.client.readiness.event.is_readable(),
+            "the edge of a linked connection is left for `readable`"
+        );
+    }
+
+    /// A `unix_path` backend is probed like a TCP one.
+    ///
+    /// `connect_backend` (`lib/src/backends.rs`) hands the mux a UNIX domain
+    /// stream as the descriptor of a `mio::net::TcpStream`, on the promise
+    /// that every call made on a backend socket answers the same way on both
+    /// families. The probe adds `recv(MSG_PEEK)` to those calls, so this
+    /// holds it to the promise: the four answers, on a UNIX socket.
+    ///
+    /// TO SEE THIS RED: make `probe_unsolicited_input` answer `Closed` for
+    /// every `Err` of the `peek`, `WouldBlock` included. The first row then
+    /// reads an empty socket as closed.
+    #[test]
+    fn the_probe_reads_a_unix_domain_backend_socket_like_a_tcp_one() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        // (what the backend peer does, what the probe answers)
+        for (after, expected) in [
+            (AfterResponse::StaleReadableOnly, UnsolicitedInput::Nothing),
+            (AfterResponse::SurplusLater, UnsolicitedInput::Bytes),
+            (AfterResponse::TimeoutNotice, UnsolicitedInput::IdleTimeout),
+            (AfterResponse::Close, UnsolicitedInput::Closed),
+        ] {
+            let (ours, mut peer) = UnixStream::pair().expect("a UNIX socket pair must open");
+            ours.set_nonblocking(true)
+                .expect("the backend socket must be nonblocking");
+            // As `connect_backend` wraps the UNIX stream it dialed.
+            let socket =
+                mio::net::TcpStream::from_std(std::net::TcpStream::from(OwnedFd::from(ours)));
+            assert_eq!(
+                socket2::SockRef::from(&socket).domain().ok(),
+                Some(socket2::Domain::UNIX),
+                "premise: the probed descriptor is a UNIX domain socket"
+            );
+            match after {
+                AfterResponse::StaleReadableOnly => {}
+                AfterResponse::SurplusLater => {
+                    peer.write_all(STRAY_RESPONSE)
+                        .expect("the backend peer must write its stray bytes");
+                    wait_for_input(&socket);
+                }
+                AfterResponse::TimeoutNotice => {
+                    peer.write_all(TIMEOUT_NOTICE)
+                        .expect("the backend peer must write its timeout notice");
+                    wait_for_input(&socket);
+                }
+                AfterResponse::Close => {
+                    peer.shutdown(std::net::Shutdown::Write)
+                        .expect("the backend peer must close its writing side");
+                    wait_for_input(&socket);
+                }
+                AfterResponse::Nothing | AfterResponse::SurplusInTheSameWrite => {
+                    unreachable!("not a probe case")
+                }
+            }
+            let mut readiness = Readiness::new();
+            readiness.event.insert(Ready::READABLE);
+
+            assert_eq!(
+                ConnectionH1::<mio::net::TcpStream>::probe_unsolicited_input(
+                    &socket,
+                    &mut readiness
+                ),
+                expected,
+                "{after:?}"
+            );
+            assert_eq!(
+                readiness.event.is_readable(),
+                expected != UnsolicitedInput::Nothing,
+                "{after:?}: READABLE stays recorded exactly when the socket holds something"
+            );
+        }
+    }
+
+    /// Only a complete `HTTP/1.x 408` prefix is the notice of a timeout.
+    ///
+    /// Positive space: the status line of a `408`, in either minor version,
+    /// with or without what follows it. Negative space: every other status,
+    /// a prefix cut before its code, and bytes that only resemble a status
+    /// line. What is not recognised is counted in `backend.unsolicited_data`,
+    /// so a false positive here would hide a stray response whose status an
+    /// attacker picked, and that is the direction this table closes: nothing
+    /// but the three digits `408` at their fixed offset is accepted.
+    ///
+    /// TO SEE THIS RED: compare `input[8..10]` with `b" 4"` instead of the
+    /// whole code. `HTTP/1.1 400 Bad Request` is then read as a notice, which
+    /// the recogniser's own post-condition catches first: `a recognised
+    /// status line must carry the 408 code`.
+    #[test]
+    fn only_a_408_status_line_is_read_as_a_timeout_notice() {
+        for (input, expected) in [
+            (&b"HTTP/1.1 408 Request Timeout\r\n\r\n"[..], true),
+            (b"HTTP/1.0 408 Request Timeout\r\n\r\n", true),
+            (b"HTTP/1.1 408", true),
+            (b"HTTP/1.1 408\r\n", true),
+            (TIMEOUT_NOTICE, true),
+            // A prefix check: the byte after the code is never read, the
+            // probe peeks twelve. The connection is closed either way.
+            (b"HTTP/1.1 4080", true),
+            // Cut before the code is whole.
+            (b"HTTP/1.1 40", false),
+            (b"HTTP/1.1 ", false),
+            (b"H", false),
+            (b"", false),
+            // Another status, the stray response of the attack among them.
+            (STRAY_RESPONSE, false),
+            (b"HTTP/1.1 200 OK\r\n\r\n", false),
+            (b"HTTP/1.1 400 Bad Request\r\n\r\n", false),
+            (b"HTTP/1.1 404 Not Found\r\n\r\n", false),
+            (b"HTTP/1.1 418 I'm a teapot\r\n\r\n", false),
+            // Not a status line.
+            (b"HTTP/2.0 408 Request Timeout", false),
+            (b"HTTP/1.x 408 Request Timeout", false),
+            (b"http/1.1 408 Request Timeout", false),
+            (b"HTTP/1.1  408 Request Timeout", false),
+            (b"HTTP/1.1\t408 Request Timeout", false),
+            (b"\r\nHTTP/1.1 408 Request Timeout", false),
+            (b" 408 Request Timeout", false),
+        ] {
+            assert_eq!(
+                is_request_timeout_status_line(input),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(input)
             );
         }
     }

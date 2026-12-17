@@ -704,6 +704,90 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   temporary `Backend` an `AddBackend` upsert is given and drops, once its fields
   are copied onto the configured backend, is `Normal` and emits nothing.
 
+  An idle H1 connection that received something is not reused either. HTTP/1.1
+  has no request identifier: a response belongs to a request by its position
+  on the connection, and RFC 9112 §9.2 closes the gap that leaves: "If a
+  client receives data on a connection that doesn't have outstanding requests,
+  the client MUST NOT consider that data to be a valid response; the client
+  SHOULD close the connection, since message delimitation is now ambiguous".
+  A pooled connection reads nothing (`ConnectionH1::end_stream` drops every
+  interest), so bytes its backend writes while it is idle wait in the kernel;
+  attached to the next request, the connection hands them over as that
+  request's answer, and every later response on it answers the request before
+  its own. The victim is the next request or stream of the same client
+  connection, which is another user wherever a shared hop multiplexes several
+  onto one connection to Sōzu. Three sites apply the rule, and none reads a
+  byte:
+
+  - `ConnectionH1::end_stream` (`h1.rs`) pools a connection only when its
+    backend sent nothing past the response: no unparsed byte left in the
+    response buffer (the keep-alive reset of `ConnectionH1::writable` clears
+    that storage, so this is the last moment a surplus read with the end of
+    the response can be seen), and nothing in the socket.
+  - the dead-backend sweep of `Mux::ready_inner` (`mod.rs`) asks every backend
+    connection `Connection::unsolicited_input` and closes one that answers
+    anything but `Nothing`, in the pass that recorded the edge.
+  - the H1 `KeepAlive` arm of `Router::plan_connect` (`router.rs`) passes over
+    a connection with an input edge nobody examined yet
+    (`Connection::has_unexamined_input`), so a pass that links a request
+    before its sweep runs dials instead. With the sweep removed, this alone
+    keeps the stray bytes away from the next request; the connection is then
+    never closed.
+
+  The socket is asked with one `recv(MSG_PEEK)` of twelve bytes
+  (`ConnectionH1::probe_unsolicited_input`), and only when READABLE is
+  recorded for the connection. The edge-triggered poller records it when the
+  backend writes again; a read that filled its buffer with the last bytes of
+  a response leaves it recorded too (`plain_socket_read`, `lib/src/socket.rs`,
+  answers `Continue` for it), which the probe tells apart: an empty socket
+  clears the edge and the connection is pooled. A response that ended on a
+  short read, which is nearly all of them, records nothing and is pooled
+  without a system call. A pooled connection whose readiness already carries
+  HUP or ERROR is closed as before, without a probe and without a warning: a
+  backend that closes an idle connection is not a protocol error. Sōzu does
+  not use the exception §9.2 allows for surplus made only of CRLF: any byte
+  closes the connection.
+
+  One kind of unsolicited bytes is ordinary: the `408 Request Timeout` some
+  servers write on a connection they time out, just before they close it
+  (RFC 9110 §15.5.9). The notice and the FIN behind it reach the poller in
+  one report or in two, so a backend doing nothing wrong would otherwise be
+  logged and counted on some of its closes and not on others. The probe
+  peeks twelve bytes for that reason: a prefix that reads `HTTP/1.x 408`
+  (`is_request_timeout_status_line`) answers `IdleTimeout`, and the
+  connection is closed with a `debug!` line and no count. Go's
+  `net/http` does the same in `persistConn.readLoopPeekFailLocked`
+  (`is408Message`, golang.org/issue/32310), and Envoy does not charge a
+  `408` received with no active request as a protocol error. Only the count
+  and the log level depend on it: the connection is closed whatever the
+  bytes are.
+
+  Each connection closed for other bytes increments `backend.unsolicited_data`,
+  labelled with its backend, and logs one `warn!`. The counter is a lower
+  bound: a connection whose HUP is already recorded is not examined, so stray
+  bytes followed at once by the backend's own close are counted only when
+  the poller reported them before the close. What remains is the window
+  no HTTP/1.1 client can close: bytes that reach the socket after the poller
+  last reported and before the request is written are indistinguishable from
+  an early response. A `recv(MSG_PEEK)` on every reuse would narrow that
+  window to the time between the probe and the write, for one more system
+  call per request on a pooled connection; it is not paid. nginx takes the
+  same approach on an idle upstream connection's read event
+  (`ngx_http_upstream_keepalive_close_handler`: one `recv(MSG_PEEK)`, close
+  unless `EAGAIN`), and Envoy closes on data received with no active request
+  (`CodecClient::onData`).
+
+  Pinned by `a_backend_that_sent_bytes_past_its_response_is_not_pooled` and
+  `a_pooled_connection_reports_what_its_backend_sent_while_idle` (`h1.rs`;
+  both read the counter, and the first also holds the zero-system-call
+  column), `only_a_408_status_line_is_read_as_a_timeout_notice` (`h1.rs`),
+  `an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them`
+  (`mod.rs`), `a_pooled_connection_with_unexamined_input_is_never_reused`
+  (`router.rs`), and the four e2e tests of
+  `e2e/src/tests/h1_backend_unsolicited_data_tests.rs`, where an HTTP/1.1 and
+  an HTTP/2 client were answered `POISON` for their next request before the
+  change.
+
   A reload that changes a backend's weight, `sticky_id` or `backup` reaches the
   workers as `RemoveBackend` then `AddBackend` (`ConfigState::diff`,
   `command/src/state.rs`). The removal retires the backend, so every session
@@ -2374,9 +2458,11 @@ backend stream through `endpoint.end_stream` whether it lingers or not — the
 backend is done with the stream either way, and the call is what records the
 stream's `StreamsEnded` (invariant 14). `ConnectionH1::end_stream` then
 returns the backend connection to `BackendStatus::KeepAlive` when its response
-was whole, the request was written to it whole, and it did not ask to close,
-and disconnects it otherwise (always, for a request received in part); the
-session's close closes a kept one with the rest.
+was whole, the request was written to it whole, it did not ask to close, and
+its backend sent nothing past the response (RFC 9112 §9.2, §3.2's
+`Router::plan_connect` notes), and disconnects it otherwise (always, for a
+request received in part); the session's close closes a kept one with the
+rest.
 Once nothing is left to flush (the response, then any TLS
 `close_notify`), `defer_close_for_tls_flush` calls `start_linger` instead of
 returning `CloseSession`: it shuts the write side down with `shutdown_write`,
@@ -4138,10 +4224,14 @@ direction and flight (a short read stops it, `update_readiness_after_read`),
 one `writev(2)` per direction and write pass (`h2_transmit::gather`, and
 `h2_transmit::gather_after` behind the H2 output queue), and one access-log
 record rendered into the logger's reused buffer. `Instant::now()` is sampled
-once per `Mux` pass through the vDSO (§7.5).
+once per `Mux` pass through the vDSO (§7.5). Returning an H1 backend connection
+to the keep-alive pool costs no system call when its response ended on a short
+read; one `recv(MSG_PEEK)` is paid only for a connection that has an input edge
+recorded with no request outstanding (`ConnectionH1::probe_unsolicited_input`,
+§3.2).
 
 **What is held by tests.** The allocation budgets use `crate::test_allocations`
 (`doc/testing.md` §2) and the system-call counts use counters compiled under
 `cfg(test)` (`protocol::mux::sample_rtt`'s read count, `shutdown_write`'s
-shutdown count, `crate::socket::tls_writes`); the list of tests, one per
+shutdown count, `crate::socket::tls_writes`, `h1::unsolicited_probes`); the list of tests, one per
 property, is `doc/hot_path_zero_copy.md` §5.
