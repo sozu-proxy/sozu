@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:vendored-crates-ci -->
+
+### Changed
+
+- CI builds, lints and tests the five crates [#1987](https://github.com/sozu-proxy/sozu/pull/1987) vendored into the workspace ([#2003](https://github.com/sozu-proxy/sozu/issues/2003)). `default-members` leaves out `sozu-client` and the three companion connectors, so the root `cargo build` and `cargo clippy` steps never compiled them, and the test steps named only `sozu-command-lib`, `sozu-lib`, `sozu` and `sozu-e2e`, so `poule`'s own tests never ran either: a dependency bump or a `sozu-command-lib` change could break a connector with every job green. A new `vendored-crates` job runs `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` over `sozu-client`, `sozu-prometheus-connector`, `sozu-pki-connector`, `sozu-pulsar-connector` and `poule`, in a default cell and an `--all-features` one — `sozu-client`'s `unpooled` feature gates a whole `pub mod unpooled` and the three tests in it, which no build in this repository had ever compiled. Pointing the gate at these crates for the first time turned up six `clippy::result_large_err` errors, in `sozu-pki-connector` (four) and `sozu-prometheus-connector` (two); each is one oversized payload — `sozu_client::config::Error` or `command::Response` — now boxed, as `sozu-pulsar-connector`'s already was. `sozu-pulsar-connector` and `sozu-pki-connector` move to `edition = "2024"`, the last two members on 2021; no code change was needed, only the `use`-group re-sorting that rustfmt's style edition brings with it.
+
 <!-- changelog-slot:pulsar-broker-tls -->
 
 ### Security

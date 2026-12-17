@@ -778,6 +778,117 @@ jobs:
         run: sudo --preserve-env=SOZU_CERTIFICATE_METADATA_LEGACY setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$PROTECTED_HEALTH_CHECK_REFUSAL_E2E_EXE" published_2_3_1_main_refuses_header_file_set_before_any_file_io_and_keeps_no_trace --ignored --exact --nocapture --test-threads=1
 
   # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group B‴ — the crates #1987 vendored: sozu-client, the three  │
+  # │   companion connectors and poule                              │
+  # └──────────────────────────────────────────────────────────────┘
+  # None of these five packages was named by any job until this one
+  # (sozu#2003). `default-members` leaves out `sozu-client` and the three
+  # connectors (`Cargo.toml`), so the root `cargo build` and `cargo clippy`
+  # steps of `pipeline` never compiled them; and its test steps name only
+  # `-p sozu-command-lib`, `-p sozu-lib`, `-p sozu` and `-p sozu-e2e`, with
+  # no `cargo test --workspace` anywhere, so `poule`'s own tests
+  # (`poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
+  # change or a dependency bump could therefore break a connector with every
+  # job green — the same shape of gap that was closed for `sozu-command-lib`
+  # itself (sozu#1539, see `Test sozu-command-lib` above) and, before that,
+  # package by package for whatever crate the fix at hand was about.
+  #
+  # Pointing the gate at them turned up two things, both fixed in the commits
+  # that precede this job: six `clippy::result_large_err` errors across three
+  # error enums (four in `sozu-pki-connector`, two in
+  # `sozu-prometheus-connector`), and three `sozu-client` tests that no build
+  # in this repository had ever run (see the `--all-features` step).
+  #
+  # It is its own job rather than a `pipeline` step because nothing in these
+  # five crates varies by crypto provider or by the cells' feature flags, so
+  # nine cells would re-run one identical result nine times. The flags are
+  # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
+  # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
+  # fails with "the package 'sozu-pki-connector' does not contain these
+  # features". The connector half of the dependency graph never reaches
+  # `sozu-lib`, so a change to the proxy's protocol code cannot reach them
+  # either, and this job needs no `needs:` — it runs from t=0.
+  #
+  # There is no separate build step: `clippy --all-targets` type-checks every
+  # target and `cargo test` links them for real, so a `cargo build` would
+  # only repeat work.
+  #
+  # Measured locally (16 cores, `CARGO_INCREMENTAL=0`, empty
+  # `CARGO_TARGET_DIR`, warm cargo registry, 1.98.0): the clippy step takes
+  # 23 s and leaves 0.75GB of `target/`, the test step another 36 s and
+  # 3.51GB in total — a third of what one `pipeline` cell reaches, well
+  # under the 8Gi ephemeral-storage limit described at the top of this file,
+  # so this job needs none of the target-pruning the cells do.
+  vendored-crates:
+    name: Vendored crates (client, connectors, poule)
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
+    timeout-minutes: 20
+    env:
+      # Every package here is reached through `sozu-command-lib`, whose
+      # `build.rs` runs `prost-build`: no Rust file compiles before `protoc`
+      # succeeds. `cmake` builds `aws-lc-sys`, which all three connectors
+      # reach — the pulsar one through `magnetar`'s `crypto-aws-lc-rs`, the
+      # other two through `sozu-client`'s TLS. `poule` and `sozu-client`
+      # alone would need neither.
+      PACKAGES: >-
+        -p sozu-client
+        -p sozu-prometheus-connector
+        -p sozu-pki-connector
+        -p sozu-pulsar-connector
+        -p poule
+    steps:
+      # The self-hosted image carries these and a job there has no `sudo`, so
+      # the installation only runs on a GitHub-hosted runner.
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # 1.98.0, like the `Lint (clippy)` step of `pipeline`: newer toolchains
+      # fire additional untriaged lints across the workspace, and these
+      # crates have never been through a `-D warnings` gate at all.
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          prefix-key: ci-vendored-crates-${{ runner.environment }}
+          workspaces: . -> target/
+
+      - name: Lint (clippy)
+        run: cargo clippy --locked --all-targets ${{ env.PACKAGES }} -- -D warnings
+
+      # Deliberately NOT `--all-targets`: that flag silently drops doctests,
+      # and this is the crate set where that matters most. #2011 gave
+      # `sozu-pulsar-connector` a library target so that `sozu exporter
+      # pulsar` and the standalone binary run the same code; the doctests
+      # that came with it were the first ever run on vendored connector code,
+      # and they failed — a broken `functions_sdk` example and two bare URLs.
+      - name: Test
+        run: cargo test --locked ${{ env.PACKAGES }} --verbose
+
+      # `sozu-client`'s `unpooled` feature gates a whole `pub mod unpooled`
+      # (`sozu-client/src/lib.rs`) and the three tests in it, which a
+      # default-features build does not compile:
+      # `test_unpooled_client_failure_preserves_response`,
+      # `test_unpooled_connect_retry_uses_its_deadline` and
+      # `test_unpooled_timeout_discards_the_ambiguous_connection`. The step
+      # above runs 48 tests, this one 51. The connectors and `poule` declare
+      # no features at all, so over this package set `--all-features` is
+      # exactly "the default cell plus `unpooled`" and costs one extra check
+      # of one crate.
+      - name: Lint and test (--all-features)
+        run: |
+          cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
+          cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
+
+  # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘
   fuzz:
