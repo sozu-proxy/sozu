@@ -27,11 +27,12 @@ pub enum Error {
 /// The URL and context used to forward errors to our sentry API
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug)]
 pub struct SentryContext {
-    /// The Data Source Name of our API, typically "https://something@glitchtip.corp.clever-cloud.com/xx"
+    /// The Data Source Name of our API, typically
+    /// `https://something@glitchtip.corp.clever-cloud.com/xx`
     #[serde(rename = "dsn")]
     pub dsn: String,
     /// Possible values: "development" or "production",
-    /// see https://docs.rs/sentry/0.49.6/sentry/struct.ClientOptions.html#structfield.environment
+    /// see <https://docs.rs/sentry/0.49.6/sentry/struct.ClientOptions.html#structfield.environment>
     #[serde(rename = "environment")]
     pub environment: String,
 }
@@ -88,8 +89,13 @@ pub fn initialize(verbosity: usize) -> Result<(), Error> {
 /// Most importantly, keep the produced logging guard in a variable that will not
 /// leave the main scope:
 ///
-/// ```
-/// use functions_sdk::logging::{initialize_with_sentry, SentryContext};
+/// `no_run`, deliberately: this installs a *process-global* tracing subscriber
+/// and a sentry hook, which a doctest must not do — it would race every other
+/// doctest in the binary and try to reach the DSN. Compiling it is the part
+/// worth keeping.
+///
+/// ```no_run
+/// use sozu_pki_connector::svc::logging::{initialize_with_sentry, SentryContext};
 ///
 /// let _logging_guard_to_keep_around = initialize_with_sentry(
 ///     2,
