@@ -2575,7 +2575,7 @@ impl TcpListener {
     /// Validate that a worker can build this TCP listener configuration WITHOUT
     /// constructing the full listener or binding a socket: its
     /// `proxy_protocol_trusted_sources` must parse, the one fallible step of
-    /// [`Self::new`] (no rustls context, no answer templates; a bad bind
+    /// `TcpListener::new` (no rustls context, no answer templates; a bad bind
     /// surfaces later as an `ActivateListener` failure). It exists for
     /// surface parity with the HTTP/HTTPS validators the main process calls
     /// before committing an `Add*Listener` to `ConfigState` and fanning it

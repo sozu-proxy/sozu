@@ -121,7 +121,6 @@ pub mod secret;
 /// A representation of Sōzu's state
 pub mod state;
 pub mod tags;
-/// the peers a listener accepts a PROXY protocol header from
 pub mod trusted_sources;
 /// A writer used for logging
 pub mod writer;
