@@ -3,7 +3,7 @@ use std::{
     cmp, env,
     fmt::Arguments,
     fs::{File, OpenOptions},
-    io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, Write, stdout},
+    io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, Write, stderr, stdout},
     net::{SocketAddr, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
     path::Path,
@@ -19,6 +19,22 @@ use crate::{
     proto::command::{ProtobufAccessLog, ProtobufAccessLogFormat},
     writer::MultiLineWriter,
 };
+
+/// Write one line to the standard output, and never panic over it.
+///
+/// `println!` panics when the write fails, and the standard output of a
+/// long-lived process can fail at any time: a pipe whose reader went away, a
+/// full disk. A message about the logger, or a progress line of an upgrade,
+/// must not stop a worker or the main process: a line that cannot be written
+/// is dropped.
+pub fn print_line(line: Arguments) {
+    let _ = writeln!(stdout(), "{line}");
+}
+
+/// [`print_line`], on the standard error.
+pub fn eprint_line(line: Arguments) {
+    let _ = writeln!(stderr(), "{line}");
+}
 
 thread_local! {
   pub static LOGGER: RefCell<Logger> = RefCell::new(Logger::new());
@@ -178,10 +194,12 @@ impl Logger {
         access_format: Option<AccessLogFormat>,
         access_colored: Option<bool>,
     ) -> Result<(), LogError> {
-        println!("Logs will be sent to {log_target}");
+        print_line(format_args!("Logs will be sent to {log_target}"));
         let backend = target_or_default(log_target);
 
-        println!("Access logs will be sent to {access_logs_target:?}");
+        print_line(format_args!(
+            "Access logs will be sent to {access_logs_target:?}"
+        ));
         let access_backend = access_logs_target.map(target_to_backend).transpose()?;
 
         let (directives, _errors) = parse_logging_spec(spec);
@@ -220,8 +238,9 @@ impl Logger {
                 logger.pid = unsafe { libc::getpid() };
                 logger.initialized = true;
 
-                let _ = log::set_logger(&COMPAT_LOGGER)
-                    .map_err(|e| println!("could not register compat logger: {e:?}"));
+                let _ = log::set_logger(&COMPAT_LOGGER).map_err(|e| {
+                    print_line(format_args!("could not register compat logger: {e:?}"))
+                });
 
                 log::set_max_level(log::LevelFilter::Info);
             }
@@ -345,21 +364,27 @@ impl InnerLogger {
     /// from here would re-borrow the [`LOGGER`] cell this runs under.
     pub fn flush(&mut self) {
         if let Err(e) = self.backend.flush() {
-            println!("Could not flush logs to {}: {e:?}", self.backend.as_ref());
+            print_line(format_args!(
+                "Could not flush logs to {}: {e:?}",
+                self.backend.as_ref()
+            ));
         }
         if let Some(access_backend) = self.access_backend.as_mut()
             && let Err(e) = access_backend.flush()
         {
-            println!(
+            print_line(format_args!(
                 "Could not flush access logs to {}: {e:?}",
                 access_backend.as_ref()
-            );
+            ));
         }
     }
 
     pub fn log(&mut self, args: Arguments) {
         if let Err(e) = log_arguments(args, &mut self.backend, &mut self.buffer) {
-            println!("Could not write log to {}: {e:?}", self.backend.as_ref());
+            print_line(format_args!(
+                "Could not write log to {}: {e:?}",
+                self.backend.as_ref()
+            ));
         }
     }
 
@@ -430,14 +455,17 @@ impl InnerLogger {
         };
 
         if let Err(e) = io_result {
-            println!("Could not write access log to {}: {e:?}", backend.as_ref());
-            println!(
+            print_line(format_args!(
+                "Could not write access log to {}: {e:?}",
+                backend.as_ref()
+            ));
+            print_line(format_args!(
                 "Trying to revive the backend of access logs to {:?}, or defaulting to {}",
                 self.access_logs_target, self.log_target
-            );
+            ));
             let log_target = self.access_logs_target.as_ref().unwrap_or(&self.log_target);
             if let Err(err) = backend.revive(log_target) {
-                eprintln!("could not revive logger backend: {err}");
+                eprint_line(format_args!("could not revive logger backend: {err}"));
             }
             false
         } else {
@@ -742,7 +770,7 @@ pub fn parse_logging_spec(spec: &str) -> (Vec<LogDirective>, Vec<LogSpecParseErr
     }
 
     for error in &errors {
-        println!("{error:?}");
+        print_line(format_args!("{error:?}"));
     }
     (dirs, errors)
 }
@@ -798,7 +826,7 @@ fn target_or_default(target: &str) -> LoggerBackend {
     match target_to_backend(target) {
         Ok(backend) => backend,
         Err(target_error) => {
-            eprintln!("{target_error}, defaulting to stdout");
+            eprint_line(format_args!("{target_error}, defaulting to stdout"));
             LoggerBackend::Stdout(stdout())
         }
     }
