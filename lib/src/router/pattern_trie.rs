@@ -1061,10 +1061,13 @@ impl<V: Debug + Clone> TrieNode<V> {
         }
     }
 
+    /// Dump the trie on the standard output: a debugging aid for tests and
+    /// tools, never to be called from a worker's event loop.
     pub fn print(&self) {
         self.print_recursive(b"", 0)
     }
 
+    #[allow(clippy::print_stdout)]
     pub fn print_recursive(&self, partial_key: &[u8], indent: u8) {
         let raw_prefix: Vec<u8> = iter::repeat_n(b' ', 2 * indent as usize).collect();
         let prefix = str::from_utf8(&raw_prefix).unwrap();

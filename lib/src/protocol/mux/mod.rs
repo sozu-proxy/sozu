@@ -5098,8 +5098,6 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                     can_stop = false;
                 }
                 StreamState::Unlinked => {
-                    kawa::debug_kawa(&stream.front);
-                    kawa::debug_kawa(&stream.back);
                     if stream.is_quiesced() {
                         continue;
                     }

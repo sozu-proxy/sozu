@@ -5025,7 +5025,10 @@ impl ConfigState {
         let count = initial_state.requests.len();
 
         let bytes_to_write = initial_state.encode_to_vec();
-        println!("writing {} in the temp file", bytes_to_write.len());
+        debug!(
+            "writing {} bytes of initial state to the temporary file",
+            bytes_to_write.len()
+        );
         file.write_all(&bytes_to_write)
             .map_err(StateError::FileError)?;
 

@@ -30,7 +30,7 @@ use nix::{
 use serde_json::Error as SerdeError;
 use sozu_command_lib::{
     channel::{Channel, ChannelError},
-    logging::{LogError, setup_logging_with_config},
+    logging::{self, LogError, setup_logging_with_config},
     scm_socket::{MAX_FDS_OUT, ScmSocket, ScmSocketError},
     sd_notify,
     secret::{PROTECTED_TRANSFER_MAX_BYTES, ProtectedTransfer, TransferError, Zeroize, Zeroizing},
@@ -727,7 +727,7 @@ pub fn begin_new_main_process(
         ),
     });
     if let (Some(parent), Err(error)) = (aborting_parent, &result) {
-        eprintln!("{error}");
+        logging::eprint_line(format_args!("{error}"));
         // The protocol handlers dropped the confirmation and transfer
         // descriptors on return, so the source can already start rollback.
         wait_for_historical_upgrade_abort(parent);
@@ -825,7 +825,7 @@ fn begin_v2_main_process(
         .blocking()
         .map_err(UpgradeError::BlockChannel)?;
 
-    println!("reading upgrade data from file");
+    logging::print_line(format_args!("reading upgrade data from file"));
 
     // SAFETY: `upgrade_file_fd` was just inherited from the pre-exec parent
     // process via the `--upgrade-fd` CLI argument. It is a valid open
@@ -876,7 +876,9 @@ fn begin_v3_main_process(
         .blocking()
         .map_err(UpgradeError::BlockChannel)?;
 
-    println!("reading upgrade data from the transfer socket");
+    logging::print_line(format_args!(
+        "reading upgrade data from the transfer socket"
+    ));
     let received = receive_upgrade_transfer(&transfer, started)?;
     drop(transfer);
 
@@ -906,7 +908,7 @@ fn prepare_and_activate_main(
     let upgrade_counts = upgrade_data.counts();
     let worker_exit_handle_count = exit_handles.len() as u64;
 
-    println!("Setting up logging");
+    logging::print_line(format_args!("Setting up logging"));
 
     setup_logging_with_config(&config, "MAIN").map_err(UpgradeError::SetupLogging)?;
     util::setup_metrics(&config).map_err(UpgradeError::SetupMetrics)?;
@@ -917,7 +919,7 @@ fn prepare_and_activate_main(
                 if matches!(error, HubError::MissingWorkerExitHandles) {
                     // An older sender sees EOF and can reap us before the
                     // binary entry point has a chance to report the error.
-                    eprintln!("{error}");
+                    logging::eprint_line(format_args!("{error}"));
                 }
             })
             .map_err(UpgradeError::CreateHub)?;
@@ -1139,7 +1141,7 @@ fn begin_legacy_linux_main_process(
         });
     }
 
-    println!("reading legacy upgrade data from file");
+    logging::print_line(format_args!("reading legacy upgrade data from file"));
     // SAFETY: ownership of the validated inherited descriptor transfers to
     // this File in the freshly execed child.
     let mut upgrade_file = unsafe { File::from_raw_fd(upgrade_file_fd) };
@@ -1161,13 +1163,13 @@ fn begin_legacy_linux_main_process(
         serde_json::from_str(&content).map_err(UpgradeError::SerdeReadError)?;
     if !upgrade_data.workers.is_empty() {
         let error = HubError::MissingWorkerExitHandles;
-        eprintln!("{error}");
+        logging::eprint_line(format_args!("{error}"));
         send_legacy_confirmation(&mut confirmation_channel, false, "rejection")?;
         return Err(UpgradeError::CreateHub(error));
     }
     let config = upgrade_data.config.clone();
 
-    println!("Setting up logging");
+    logging::print_line(format_args!("Setting up logging"));
     setup_logging_with_config(&config, "MAIN").map_err(UpgradeError::SetupLogging)?;
     util::setup_metrics(&config).map_err(UpgradeError::SetupMetrics)?;
 

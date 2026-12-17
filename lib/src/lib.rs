@@ -323,6 +323,15 @@
 //! buffer or swap may hold. They never appear in the configuration, the state, a
 //! query response, a log line or `Debug` output.
 
+// A worker is a long-lived process whose standard output can fail at any time
+// (a pipe whose reader went away, a full disk), and `println!` panics when the
+// write fails. Nothing in this crate prints: it logs, through the macros of
+// `sozu_command_lib::logging`. Tests are free to print.
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
+)]
+
 #[macro_use]
 extern crate sozu_command_lib as sozu_command;
 

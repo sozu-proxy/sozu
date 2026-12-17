@@ -1,0 +1,6 @@
+disallowed-methods = [
+    # A bare `println!` of the whole parsed message: it bypasses the logger's
+    # level and target, grows with the request, and panics when the standard
+    # output fails. Log what is needed through the logging macros instead.
+    { path = "kawa::debug_kawa", reason = "prints a whole HTTP message on the standard output and panics when that write fails; use the logging macros" },
+]

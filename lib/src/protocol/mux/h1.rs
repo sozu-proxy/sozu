@@ -961,8 +961,17 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                             parts.context.path
                         );
                     } else {
-                        error!("{} Unexpected malformed request", log_context!(self));
-                        kawa::debug_kawa(kawa);
+                        // One bounded line through the logger. A dump of the
+                        // parsed message on the standard output would bypass
+                        // the log level and the log target, grow with the
+                        // request, and stop the worker when that write fails.
+                        error!(
+                            "{} Unexpected malformed request: method={} authority={} path={}",
+                            log_context!(self),
+                            parts.context.method.is_some(),
+                            parts.context.authority.is_some(),
+                            parts.context.path.is_some()
+                        );
                     }
                     let answers = answers_rc.borrow();
                     set_default_answer(stream, &mut self.readiness, 400, &answers);
