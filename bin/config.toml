@@ -833,8 +833,10 @@ load_balancing = "ROUND_ROBIN"
 # - address: TCP listener
 # - hostname: host name of the cluster
 # - path = "/api" # optional. A routing rule for incoming requests. The path of the request must match it. Can be a prefix (default), a regex, or a strictly equal path.
-# - path_type = PREFIX | REGEX | EQUALS | REGEX_PATH # defaults to PREFIX. REGEX matches the path
-#   together with its query string; REGEX_PATH matches the path up to its first `?` only
+# - path_type = PREFIX | REGEX | EQUALS | REGEX_PATH | EQUALS_PATH # defaults to PREFIX. REGEX
+#   and EQUALS match the path together with its query string; REGEX_PATH and EQUALS_PATH
+#   match the path up to its first `?` only. To guard one exact path (deny, required_auth),
+#   use EQUALS_PATH: an EQUALS rule for `/admin` does not match `/admin?x`
 #   The path is matched as received. A request one of whose readings (escapes decoded,
 #   `%2F`, `%5C` and `\` read as `/`, dot segments removed, slashes merged, or only part of
 #   that, on the path as sent or as a WHATWG URL parser leaves it) selects another frontend

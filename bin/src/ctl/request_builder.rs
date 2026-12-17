@@ -827,6 +827,7 @@ impl CommandManager {
                 path_regex,
                 path_equals,
                 path_regex_path,
+                path_equals_path,
                 address,
                 method,
                 cluster_id: route,
@@ -843,6 +844,7 @@ impl CommandManager {
                             path_regex,
                             path_equals,
                             path_regex_path,
+                            path_equals_path,
                         ),
                         method,
                         header_predicates,
@@ -866,6 +868,7 @@ impl CommandManager {
                 path_regex,
                 path_equals,
                 path_regex_path,
+                path_equals_path,
                 address,
                 method,
                 cluster_id: route,
@@ -882,6 +885,7 @@ impl CommandManager {
                             path_regex,
                             path_equals,
                             path_regex_path,
+                            path_equals_path,
                         ),
                         method,
                         header_predicates,
@@ -1957,6 +1961,7 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         path_regex,
         path_equals,
         path_regex_path,
+        path_equals_path,
         address,
         method,
         cluster_id: route,
@@ -2131,7 +2136,13 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         cluster_id: route.into(),
         address: address.into(),
         hostname,
-        path: PathRule::from_cli_options(path_prefix, path_regex, path_equals, path_regex_path),
+        path: PathRule::from_cli_options(
+            path_prefix,
+            path_regex,
+            path_equals,
+            path_regex_path,
+            path_equals_path,
+        ),
         method,
         position: RulePosition::Tree.into(),
         tags: tags.unwrap_or_default(),
@@ -2778,6 +2789,49 @@ mod trusted_sources_cli_tests {
 mod match_header_cli_tests {
     use super::*;
     use sozu_command_lib::proto::command::{HeaderMatchKind, HeaderPredicate};
+
+    /// `frontend http add --path-equals-path <value>` builds an `EQUALS_PATH`
+    /// frontend, and `--path-equals` still builds an `EQUALS` one.
+    ///
+    /// To SEE THIS RED: drop `path_equals_path` from the
+    /// `PathRule::from_cli_options` call of `build_http_frontend_add`: the
+    /// frontend then carries the default prefix rule, which matches every
+    /// path of the hostname.
+    #[test]
+    fn the_path_equals_path_flag_builds_a_path_only_equals_frontend() {
+        use clap::Parser;
+        use sozu_command_lib::proto::command::PathRule;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let build = |args: &[&str]| {
+            let mut argv = vec![
+                "frontend",
+                "add",
+                "--address",
+                "127.0.0.1:8080",
+                "--hostname",
+                "example.com",
+            ];
+            argv.extend_from_slice(args);
+            argv.push("deny");
+            let Wrapper { cmd } = Wrapper::try_parse_from(argv).expect("the flags must parse");
+            build_http_frontend_add(cmd)
+                .expect("the frontend must build")
+                .path
+        };
+        assert_eq!(
+            build(&["--path-equals-path", "/admin"]),
+            PathRule::equals_path("/admin")
+        );
+        assert_eq!(
+            build(&["--path-equals", "/admin"]),
+            PathRule::equals("/admin")
+        );
+    }
 
     /// `frontend http add --redirect answer --answer-status <code>` builds an
     /// answer frontend, clusterless or not, and a mismatch is refused before

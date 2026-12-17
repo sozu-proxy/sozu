@@ -933,7 +933,7 @@ fn read_prefix(pattern: &[u8], decoding: Decoding, reading: Reading) -> Cow<'_, 
     }
 }
 
-/// The readings of one installed `PREFIX` or `EQUALS` pattern, computed when
+/// The readings of one installed `PREFIX`, `EQUALS` or `EQUALS_PATH` pattern, computed when
 /// its rule is added and dropped with it. It holds nothing for a pattern every
 /// reading leaves as configured, which is every stable one and every `REGEX`
 /// or `REGEX_PATH` pattern, so most rules carry no allocation.
@@ -960,7 +960,9 @@ impl PatternForms {
     pub(super) fn of(rule: &PathRule) -> Self {
         let (pattern, prefix) = match rule {
             PathRule::Prefix(pattern) => (pattern.as_bytes(), true),
-            PathRule::Equals(pattern) => (pattern.as_bytes(), false),
+            PathRule::Equals(pattern) | PathRule::EqualsPath(pattern) => {
+                (pattern.as_bytes(), false)
+            }
             PathRule::Regex(_) | PathRule::RegexPath(_) => return Self::default(),
         };
         // No reading changes a stable path, read as a target or as a prefix:
@@ -1127,10 +1129,10 @@ impl PatternCensus {
 }
 
 impl PathRule {
-    /// `matches`, with a `PREFIX` or `EQUALS` pattern read under `reading`
-    /// after `decoding` at `stage` through its precomputed `forms`. A `REGEX`
-    /// or `REGEX_PATH` pattern is matched as written, and records its timing
-    /// sample, in every lookup.
+    /// `matches`, with a `PREFIX`, `EQUALS` or `EQUALS_PATH` pattern read
+    /// under `reading` after `decoding` at `stage` through its precomputed
+    /// `forms`. A `REGEX` or `REGEX_PATH` pattern is matched as written, and
+    /// records its timing sample, in every lookup.
     pub(super) fn matches_read(
         &self,
         forms: &PatternForms,
@@ -1142,6 +1144,11 @@ impl PathRule {
         match (self, forms.under(stage, decoding, reading)) {
             (PathRule::Prefix(_), Some(form)) => super::match_prefix(form, path),
             (PathRule::Equals(_), Some(form)) => super::match_equals(form, path),
+            // The query of a target is carried through every reading
+            // unchanged, so the read path still ends at the first `?`.
+            (PathRule::EqualsPath(_), Some(form)) => {
+                super::match_equals(form, super::split_query(path).0)
+            }
             _ => self.matches(path),
         }
     }
@@ -2280,6 +2287,7 @@ mod tests {
         Equals,
         Regex,
         RegexPath,
+        EqualsPath,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2297,11 +2305,12 @@ mod tests {
             Kind::Equals => PathRule::Equals(pattern.to_owned()),
             Kind::Regex => PathRule::Regex(anchored_regex(pattern).expect("a valid regex")),
             Kind::RegexPath => PathRule::RegexPath(anchored_regex(pattern).expect("a valid regex")),
+            Kind::EqualsPath => PathRule::EqualsPath(pattern.to_owned()),
         }
     }
 
     /// A router holding `rules` at `position`, in that order; with `read_as`,
-    /// every `PREFIX` and `EQUALS` pattern is replaced by its reference form
+    /// every `PREFIX`, `EQUALS` and `EQUALS_PATH` pattern is replaced by its reference form
     /// under that reading after that decoding at that stage.
     fn build_router(
         rules: &[(Kind, &str, &str)],
@@ -2312,16 +2321,17 @@ mod tests {
         let any_method = MethodRule::new(None);
         for &(kind, pattern, cluster) in rules {
             let pattern = match (kind, read_as) {
-                (Kind::Prefix | Kind::Equals, Some((stage, decoding, reading))) => {
-                    String::from_utf8(reference_pattern(
-                        pattern.as_bytes(),
-                        matches!(kind, Kind::Prefix),
-                        stage,
-                        decoding,
-                        reading,
-                    ))
-                    .expect("UTF-8")
-                }
+                (
+                    Kind::Prefix | Kind::Equals | Kind::EqualsPath,
+                    Some((stage, decoding, reading)),
+                ) => String::from_utf8(reference_pattern(
+                    pattern.as_bytes(),
+                    matches!(kind, Kind::Prefix),
+                    stage,
+                    decoding,
+                    reading,
+                ))
+                .expect("UTF-8"),
                 _ => pattern.to_owned(),
             };
             let path_rule = rule(kind, &pattern);
@@ -2497,7 +2507,7 @@ mod tests {
             .map(|at| (at, build_router(rules, position, Some(unslot(at)))))
             .collect();
         let staged = rules.iter().any(|&(kind, pattern, _)| {
-            matches!(kind, Kind::Prefix | Kind::Equals)
+            matches!(kind, Kind::Prefix | Kind::Equals | Kind::EqualsPath)
                 && (0..STAGE_SLOTS).any(|at| {
                     let (_, decoding, reading) = unslot(at);
                     let prefix = matches!(kind, Kind::Prefix);
@@ -2580,12 +2590,13 @@ mod tests {
 
     const UNITS: [&str; 8] = ["/", ".", "..", "%61", "a", "%2e", "x", "?"];
 
-    fn protected_kinds() -> [(Kind, &'static str); 4] {
+    fn protected_kinds() -> [(Kind, &'static str); 5] {
         [
             (Kind::Prefix, "/a"),
             (Kind::Equals, "/a"),
             (Kind::Regex, "/a(/.*)?"),
             (Kind::RegexPath, "/a(/.*)?"),
+            (Kind::EqualsPath, "/a"),
         ]
     }
 
@@ -2640,6 +2651,7 @@ mod tests {
                 (Kind::Equals, protected),
                 (Kind::Regex, regex.as_str()),
                 (Kind::RegexPath, regex.as_str()),
+                (Kind::EqualsPath, protected),
             ] {
                 for position in [Position::Pre, Position::Tree, Position::Post] {
                     let rules = [(kind, pattern, "protected"), (Kind::Prefix, "/", "open")];
@@ -2674,7 +2686,7 @@ mod tests {
         let units = ["/", "a", "b", "%2F", "%5c", "\\", ".."];
         let mut total = Outcome::default();
         for pattern in ["/a%2Fb", "/a%5Cb", "/a\\b"] {
-            for kind in [Kind::Prefix, Kind::Equals] {
+            for kind in [Kind::Prefix, Kind::Equals, Kind::EqualsPath] {
                 for position in [Position::Pre, Position::Tree, Position::Post] {
                     let rules = [(kind, pattern, "protected"), (Kind::Prefix, "/", "open")];
                     total.add(&check_every_target(&rules, position, &units, 4));
@@ -2730,7 +2742,7 @@ mod tests {
     /// never served by the open `/` frontend.
     #[test]
     fn a_non_canonical_pattern_does_not_fail_open() {
-        for kind in [Kind::Prefix, Kind::Equals] {
+        for kind in [Kind::Prefix, Kind::Equals, Kind::EqualsPath] {
             for position in [Position::Pre, Position::Tree, Position::Post] {
                 let rules = [(kind, "/%61", "protected"), (Kind::Prefix, "/", "open")];
                 check_every_target(&rules, position, &UNITS, 5);
@@ -2966,6 +2978,11 @@ mod tests {
             "/%40admin",
         ] {
             assert_eq!(count(Kind::Equals, pattern), 1, "EQUALS {pattern:?}");
+            assert_eq!(
+                count(Kind::EqualsPath, pattern),
+                1,
+                "EQUALS_PATH {pattern:?}"
+            );
         }
     }
 
