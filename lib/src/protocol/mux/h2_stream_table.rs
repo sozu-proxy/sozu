@@ -265,6 +265,42 @@ impl H2StreamTable {
         self.streams.get(&stream_id).copied()
     }
 
+    /// One past the highest `GlobalStreamId` this table still names, through
+    /// its wire map or a cached `expect_read`/`expect_write`; `0` when it
+    /// names none. `Context::release_idle_slots`
+    /// (`lib/src/protocol/mux/mod.rs`) drops no slot below it: an entry
+    /// outlives the recycling of its slot for the rest of a teardown pass,
+    /// and for a whole error-GOAWAY linger (`LIFECYCLE.md` §4.3 invariant 2).
+    ///
+    /// A walk of the map, which is keyed by wire id: the caller asks only
+    /// when it has slots to drop.
+    pub(super) fn slots_named(&self) -> usize {
+        let mapped = self.streams.values().copied().max();
+        let expect_read = match self.expect_read {
+            Some((H2StreamId::Other { gid, .. }, _)) => Some(gid),
+            _ => None,
+        };
+        let expect_write = match self.expect_write {
+            Some(H2StreamId::Other { gid, .. }) => Some(gid),
+            _ => None,
+        };
+        let named = [mapped, expect_read, expect_write]
+            .into_iter()
+            .flatten()
+            .max()
+            .map_or(0, |gid| gid + 1);
+        debug_assert!(
+            self.streams.values().all(|&gid| gid < named),
+            "a mapped slot lies at or past the {named} slots this table reports naming"
+        );
+        debug_assert!(
+            named > 0
+                || (self.streams.is_empty() && expect_read.is_none() && expect_write.is_none()),
+            "a table that names a slot reported naming none"
+        );
+        named
+    }
+
     pub(super) fn len(&self) -> usize {
         self.streams.len()
     }
@@ -718,6 +754,38 @@ mod tests {
             table.expect_write(),
             Some(H2StreamId::Other { id: 3, gid: 1 })
         );
+    }
+
+    /// `slots_named` covers the wire map and both caches, whichever names
+    /// the highest slot, and falls back as entries are removed.
+    #[test]
+    fn slots_named_is_one_past_the_highest_slot_the_table_names() {
+        let now = Instant::now();
+        let mut table = H2StreamTable::new(None);
+        assert_eq!(table.slots_named(), 0, "an empty table names no slot");
+        table.set_expect_read(Some((H2StreamId::Zero, 9)));
+        assert_eq!(table.slots_named(), 0, "stream 0 names no slot");
+
+        // The wire map is keyed by wire id: the highest slot is not the last.
+        table.register(1, 6, now);
+        table.register(3, 2, now);
+        assert_eq!(table.slots_named(), 7);
+
+        table.set_expect_write(Some(H2StreamId::Other { id: 5, gid: 9 }));
+        assert_eq!(table.slots_named(), 10, "a cached write names its slot too");
+        table.set_expect_write(None);
+        table.set_expect_read(Some((H2StreamId::Other { id: 5, gid: 11 }, 4)));
+        assert_eq!(table.slots_named(), 12, "a cached read names its slot too");
+        table.set_expect_read(None);
+
+        table.remove(1, 6);
+        assert_eq!(
+            table.slots_named(),
+            3,
+            "a removed entry names its slot no more"
+        );
+        table.remove(3, 2);
+        assert_eq!(table.slots_named(), 0);
     }
 
     #[test]

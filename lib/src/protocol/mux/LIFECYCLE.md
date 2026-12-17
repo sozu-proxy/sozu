@@ -982,8 +982,11 @@ It means:
   spans a `position` closure whose lines move whenever the predicate is
   edited. Do not convert it back.
 
-A `Recycle` slot is **physically popped** only when `shrink_trailing_recycle`
-runs — see §6.
+Until then the slot **keeps its two pool buffers**: recycling a slot gives
+nothing back to the pool. A `Recycle` slot is **physically popped**, and its
+buffers returned, in two places only — `Context::shrink_trailing_recycle`,
+when a new stream reuses a slot, and `Context::release_idle_slots`, when a
+`Mux::ready` or `Mux::timeout` pass ends. See §6.
 
 ---
 
@@ -1017,7 +1020,8 @@ runs — see §6.
 - Mutated by:
   - push — `create_stream` when no `Recycle` slot is available (`Context::create_stream`,
   `mod.rs`).
-  - pop — `shrink_trailing_recycle` (`mod.rs`).
+  - pop — `Context::shrink_trailing_recycle` and
+    `Context::release_idle_slots` (`mod.rs`), see §6.
   - in-place state edits — everywhere.
 
 ### 4.3 Invariants
@@ -1139,6 +1143,12 @@ path (see §8). Step 2 happens on every `create_stream` call that finds a
 recycled slot to reuse and then crosses the shrink ratio (the `h2_stream_shrink_ratio` test at the end of
 `Context::create_stream`, `mod.rs`).
 Step 3 follows automatically.
+
+The end-of-pass release (`Context::release_idle_slots`, §6.4) pops slots too,
+with no new stream involved, and cannot reach step 4: it is told the highest
+slot any connection still names, cached `expect_write` / `expect_read`
+included (`H2StreamTable::slots_named`, `h2_stream_table.rs`), and pops
+nothing at or below it.
 
 ### 5.4 Who invalidates these fields
 
@@ -1313,6 +1323,59 @@ Together with §5: a `gid` that was valid when written into
 defence is the invalidation discipline in §5.4 — combined with the invariant
 that an entry cached for a specific `gid` must be cleared _before_ that `gid`'s
 slot can be popped.
+
+### 6.4 The end-of-pass release (`Context::release_idle_slots`)
+
+`shrink_trailing_recycle` runs only when a stream is created. A connection
+that opened many streams and then opens no other never reached it: every slot
+stayed, `Recycle`, with its two pool buffers, until the session closed. Five
+connections that had each opened `h2_max_concurrent_streams` (100) streams and
+reset them held the default pool of 1000 buffers with no stream open, and the
+worker, whose accept gate needs two free buffers, accepted no client for as
+long as they stayed connected.
+
+`Mux::ready` and `Mux::timeout` therefore end with `Mux::release_idle_slots`
+(`mod.rs`), after `Mux::ready_inner` / `Mux::timeout_inner` returned and
+`Mux::reschedule` ran, when nothing on the stack holds a `GlobalStreamId` any
+more. It pops trailing `Recycle` slots while the session holds more than it
+keeps:
+
+- **What it keeps.** `max(active, 1) * h2_stream_shrink_ratio` slots, the
+  bound `Context::create_stream` shrinks to, with one stream counted when none
+  is open: a connection that sends its requests one after the other keeps
+  reusing a slot instead of rebuilding one, and an idle connection holds
+  `h2_stream_shrink_ratio` slots (two by default, four buffers).
+- **What it never pops.** A slot that is not `Recycle`; a slot below one that
+  is not `Recycle` (only the trailing run goes, so every surviving
+  `GlobalStreamId` keeps its index, as in §6.2); and a slot at or below the
+  highest one a connection of the session still names. That last bound is
+  `Connection::slots_named` (`connection.rs`) over the frontend and every
+  backend: the one stream of an H1 connection, and for an H2 connection the
+  wire map and the cached `expect_read` / `expect_write` of its stream table
+  (`H2StreamTable::slots_named`, `h2_stream_table.rs`). §4.3 invariant 2 lets
+  a wire-map entry outlive the recycling of its slot, briefly in a teardown
+  pass and for the whole of an error-GOAWAY linger
+  (`Mux::release_streams_and_backends_for_error_linger` recycles the open
+  streams and leaves the map to the close), and the lingering passes go
+  through `Mux::ready` like any other. Pinned by
+  `a_recycled_slot_a_stream_table_still_names_is_never_released` (`mod.rs`).
+- **What it costs.** `Context::has_idle_slots` first: two comparisons, false
+  whenever the last slot is not recycled or the session holds no more than
+  `h2_stream_shrink_ratio` slots, which is every pass that recycles nothing
+  and every HTTP/1.1 session. Only then are the connections asked what they
+  name and the open streams counted, both linear in the slots of the session.
+  A connection whose load comes in bursts rebuilds the slots it released at
+  the next burst (`Stream::new`, `stream.rs`: two pool checkouts and the
+  stream's own state); raising `h2_stream_shrink_ratio` keeps more of them.
+
+`pending_links` may still hold the index of a popped slot, for a stream reset
+between its queueing and the routing pass: that pass reads it through
+`Vec::get` and skips it (the `pending_links` loop of `Mux::ready_inner`).
+
+The other half of the same fix is in `lib/src/server.rs`: buffers returning to
+the pool close no session, so nothing reopened an accept gate the pool had
+closed. `Server::reopen_accept_gate_with_room` does, every turn of the run
+loop (`doc/lifetime_of_a_session.md` §3.3).
 
 ---
 
@@ -2939,10 +3002,18 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     frontend an `Error` write also marks the channel dead
     (`FrontRustls::peer_reset`, `lib/src/socket.rs`), so the records rustls
     still holds stop reading as a pending write on both protocols.
-13. **`shrink_trailing_recycle` runs only from `create_stream`.** Calling it
-    from elsewhere can invalidate cached `GlobalStreamId` values (including
-    `expect_write`/`expect_read`) that the caller is not prepared to re-check.
-    Keep the single call site, in `Mux::create_stream` (`mod.rs`).
+13. **Slots are popped in two places, and nowhere else.**
+    `shrink_trailing_recycle` runs only from `Context::create_stream`
+    (`mod.rs`): calling it from elsewhere can invalidate cached
+    `GlobalStreamId` values (including `expect_write`/`expect_read`) that the
+    caller is not prepared to re-check. `Context::release_idle_slots` runs
+    only through `Mux::release_idle_slots`, as the last step of `Mux::ready`
+    and `Mux::timeout` (`mod.rs`), once no caller holds an index, and it is
+    handed the highest slot any connection still names
+    (`Connection::slots_named`, `connection.rs`), below which it pops nothing
+    (§6.4). A third site needs the same two guarantees: no `GlobalStreamId`
+    live on the stack, and no slot popped under a wire-map entry, an
+    `expect_read`/`expect_write` or an H1 connection's `stream`.
 14. **Backend `active_requests` balance.** Every site that removes a stream
     outside `Connection::end_stream` must release the charge that stream's
     creation took (`ConnectionH2::cancel_timed_out_streams`,

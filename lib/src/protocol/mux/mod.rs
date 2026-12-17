@@ -1627,6 +1627,77 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             self.streams.pop();
         }
     }
+
+    /// Whether [`Self::release_idle_slots`] has anything to look at: the
+    /// session holds more slots than it always keeps, and the last one is
+    /// recycled. Two comparisons, false on every pass that recycles nothing
+    /// and for every HTTP/1.1 session, with its one slot.
+    pub fn has_idle_slots(&self) -> bool {
+        self.streams.len() > self.h2_stream_shrink_ratio.max(1)
+            && self
+                .streams
+                .last()
+                .is_some_and(|s| s.state == StreamState::Recycle)
+    }
+
+    /// Drop the trailing `Recycle` slots the session holds beyond what its
+    /// open streams justify, and hand their pool buffers back.
+    ///
+    /// A `Recycle` slot keeps its two pool buffers for the request that will
+    /// reuse it, and [`Self::create_stream`] was the only caller that ever
+    /// dropped one: a connection that opened many streams and then opened no
+    /// other kept every slot, and its buffers, until it closed. Five HTTP/2
+    /// connections that had each opened a hundred streams once held the whole
+    /// default pool of 1000 buffers with no stream open, and the worker
+    /// accepted nobody for as long as they stayed connected.
+    ///
+    /// Called through `Mux::release_idle_slots`, by `Mux::ready` and
+    /// `Mux::timeout` on their way out, once the pass is over and nothing on
+    /// the stack names a slot any more. The session keeps
+    /// `h2_stream_shrink_ratio` slots per open stream, the bound
+    /// [`Self::create_stream`] shrinks to, and that many when no stream is
+    /// open, so a connection that sends one request after the other keeps
+    /// reusing a slot instead of rebuilding one. Only trailing slots go, as in
+    /// [`Self::shrink_trailing_recycle`]: a slot below an open stream stays,
+    /// because every `GlobalStreamId` is an index into the Vec.
+    ///
+    /// `named` is one past the highest slot a connection of the session still
+    /// names (`Connection::slots_named`, `lib/src/protocol/mux/connection.rs`),
+    /// and no slot below it goes, whatever its state: a stream table entry
+    /// outlives the recycling of its slot for a whole error-GOAWAY linger,
+    /// and an index left past the end of the Vec panics on its next use.
+    pub fn release_idle_slots(&mut self, named: usize) {
+        if !self.has_idle_slots() {
+            return;
+        }
+        let before = self.streams.len();
+        let active = self.active_len();
+        let keep = active
+            .max(1)
+            .saturating_mul(self.h2_stream_shrink_ratio.max(1))
+            .max(named);
+        while self.streams.len() > keep
+            && self
+                .streams
+                .last()
+                .is_some_and(|s| s.state == StreamState::Recycle)
+        {
+            self.streams.pop();
+        }
+        // POSTCONDITIONS: only recycled slots went, so every open stream is
+        // still there; and neither a slot a connection names nor one the
+        // session keeps for its next requests went.
+        debug_assert_eq!(
+            self.active_len(),
+            active,
+            "releasing idle slots dropped a stream that was not recycled"
+        );
+        debug_assert!(
+            self.streams.len() >= keep.min(before),
+            "released more slots than the session keeps: {} left, {keep} kept of {before}",
+            self.streams.len()
+        );
+    }
 }
 
 /// A map keyed by [`Token`] that holds its lowest-token entry inline.
@@ -2556,6 +2627,9 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         let result = self.ready_inner(session, proxy, metrics);
         self.apply_backend_deltas();
         self.reschedule();
+        // The pass is over: slots it recycled give their buffers back now,
+        // not when this connection next opens a stream, which may be never.
+        self.release_idle_slots();
         result
     }
 
@@ -2575,6 +2649,9 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         let result = self.timeout_inner(token, metrics);
         self.apply_backend_deltas();
         self.reschedule();
+        // A timeout recycles streams too (the stream idle deadline, the
+        // frontend timeout): same release as on the way out of `Mux::ready`.
+        self.release_idle_slots();
 
         // Strict-advance guard, carried over from `UdpManager::handle_timeout`
         // (`lib/src/protocol/udp/manager.rs`). After handling a firing at
@@ -2719,6 +2796,28 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
 /// every exit path needs: the [`Mux::reschedule`] that pushes the cores'
 /// deadlines onto the timer wheel.
 impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHandler> Mux<Front, L> {
+    /// Hand back the slots, and their pool buffers, that the pass just ended
+    /// left recycled past what the session keeps: see
+    /// `Context::release_idle_slots`. The connections are asked which slots
+    /// they still name only when there is a slot to drop, so a pass that
+    /// recycled nothing pays the two comparisons of `Context::has_idle_slots`.
+    fn release_idle_slots(&mut self) {
+        if !self.context.has_idle_slots() {
+            return;
+        }
+        let named = (&self.router.backends)
+            .into_iter()
+            .map(|(_, backend)| backend.slots_named())
+            .fold(self.frontend.slots_named(), usize::max);
+        self.context.release_idle_slots(named);
+        // Pair: every slot a connection names is still there.
+        debug_assert!(
+            self.context.streams.len() >= named,
+            "a slot still named by a connection was released: {} slots left, {named} named",
+            self.context.streams.len()
+        );
+    }
+
     /// Emit the access log of every stream still open with a request start,
     /// with the connection overhead shared among them, and recycle it.
     /// Called by `Mux::close` at teardown and by
@@ -9151,11 +9250,13 @@ mod tests {
     }
 
     /// A backend whose request the frontend timeout answered must not outlive
-    /// the slot it was linked to. Three requests time out together; the next
-    /// one reuses the first slot and `Context::shrink_trailing_recycle` drops
-    /// the other two. A backend still naming a dropped slot then indexes past
-    /// the end of `Context::streams` on its next read, which panics the
-    /// worker.
+    /// the slot it was linked to. Three requests time out together, and the
+    /// session drops the slots it has no more use for:
+    /// `Context::release_idle_slots` when that pass ends, for the slots no
+    /// connection names any more, and `Context::shrink_trailing_recycle` when
+    /// the next request reuses the first slot, whoever still names the
+    /// others. A backend still naming a dropped slot then indexes past the
+    /// end of `Context::streams` on its next read, which panics the worker.
     ///
     /// TO SEE THIS RED: in the `StreamState::Linked` arm of the
     /// frontend-timeout branch of `Mux::timeout_inner`, drop the
@@ -9193,10 +9294,9 @@ mod tests {
         let request = h2_get_frame(&mut encoder, 7, b"/fresh");
         let slots = read_h2_requests(&mut mux, &mut front_peer, &request, 1);
         assert_eq!(slots, [0], "premise: the new request reuses the first slot");
-        assert_eq!(
-            mux.context.streams.len(),
-            1,
-            "premise: the trailing recycled slots were dropped"
+        assert!(
+            mux.context.streams.len() < 3,
+            "premise: the slot of the third request was dropped"
         );
         let mut fresh_peer = link_to_new_h1_backend(&mut mux, 0, Token(4));
         backend_reads_request(&mut mux, &mut fresh_peer, "/fresh");
@@ -9221,6 +9321,329 @@ mod tests {
             mux.context.streams[0].state,
             StreamState::Linked(Token(4)),
             "the new request is still linked to its own backend"
+        );
+    }
+
+    /// One client RST_STREAM(CANCEL) frame on wire stream `stream_id`.
+    fn h2_cancel_frame(stream_id: u32) -> Vec<u8> {
+        let mut frame = vec![0, 0, 4, 3, 0];
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&8u32.to_be_bytes());
+        frame
+    }
+
+    /// Open `count` requests on the wire streams `1, 3, ..` of a frontend
+    /// past its preface, and answer the wire ids. The slots `0..count` then
+    /// wait in `Link`, two pool buffers each.
+    fn open_h2_requests(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        front_peer: &mut std::net::TcpStream,
+        encoder: &mut crate::protocol::mux::hpack::Encoder,
+        count: u32,
+    ) -> Vec<u32> {
+        let wire_ids: Vec<u32> = (0..count).map(|index| 2 * index + 1).collect();
+        let mut requests = Vec::new();
+        for &wire_id in &wire_ids {
+            requests.extend(h2_get_frame(encoder, wire_id, b"/held"));
+        }
+        let slots = read_h2_requests(mux, front_peer, &requests, wire_ids.len());
+        assert_eq!(
+            slots,
+            (0..wire_ids.len()).collect::<Vec<_>>(),
+            "premise: one slot per request, in arrival order"
+        );
+        wire_ids
+    }
+
+    /// Have the client cancel `wire_ids`, and run `Mux::ready` passes until
+    /// `open` streams are left.
+    fn client_cancels(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        front_peer: &mut std::net::TcpStream,
+        wire_ids: &[u32],
+        open: usize,
+    ) {
+        use std::io::Write;
+
+        let frames: Vec<u8> = wire_ids
+            .iter()
+            .flat_map(|&wire_id| h2_cancel_frame(wire_id))
+            .collect();
+        front_peer
+            .write_all(&frames)
+            .expect("the client must be able to cancel its streams");
+        for _ in 0..2000 {
+            if mux.context.active_len() == open {
+                break;
+            }
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(mux);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mux.context.active_len(),
+            open,
+            "premise: every cancelled stream released its slot"
+        );
+    }
+
+    /// A client that cancels the streams it opened gets nothing more from
+    /// them, and the session must hold nothing more for them either: the
+    /// slots beyond the ones a next request reuses go, and their buffers
+    /// return to the pool, when the pass that read the resets ends.
+    ///
+    /// They used to stay until the connection opened another stream or
+    /// closed. Five connections that had each opened a hundred streams and
+    /// reset them held the whole default pool with no stream open, and the
+    /// worker, out of buffers, accepted no client for as long as they stayed
+    /// connected.
+    ///
+    /// TO SEE THIS RED: in `Mux::ready`, drop the `Mux::release_idle_slots`
+    /// call. The session keeps its eight slots and their sixteen buffers.
+    #[test]
+    fn a_session_hands_back_the_slots_of_the_streams_its_client_cancelled() {
+        const REQUESTS: u32 = 8;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        let kept = mux.context.h2_stream_shrink_ratio;
+        assert!(
+            kept >= 2 && kept < REQUESTS as usize,
+            "premise: the session keeps fewer slots than the requests it is sent, got {kept}"
+        );
+        let connection_buffers = pool.borrow().inner.used();
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let wire_ids = open_h2_requests(&mut mux, &mut front_peer, &mut encoder, REQUESTS);
+        assert_eq!(
+            pool.borrow().inner.used(),
+            connection_buffers + 2 * REQUESTS as usize,
+            "premise: every open stream holds two pool buffers"
+        );
+
+        client_cancels(&mut mux, &mut front_peer, &wire_ids, 0);
+
+        assert_eq!(
+            mux.context.streams.len(),
+            kept,
+            "with no stream open, the session keeps the slots its next requests reuse and no other"
+        );
+        assert_eq!(
+            pool.borrow().inner.used(),
+            connection_buffers + 2 * kept,
+            "the buffers of the slots the session dropped are back in the pool"
+        );
+        // Pair: the connection still serves, out of a slot it kept.
+        let next = h2_get_frame(&mut encoder, 2 * REQUESTS + 1, b"/next");
+        let slots = read_h2_requests(&mut mux, &mut front_peer, &next, 1);
+        assert_eq!(slots, [0], "the next request reuses the first slot");
+        assert_eq!(
+            mux.context.streams.len(),
+            kept,
+            "reusing a slot it kept, the session builds none"
+        );
+    }
+
+    /// The other side of
+    /// `a_session_hands_back_the_slots_of_the_streams_its_client_cancelled`:
+    /// what the release must leave alone. A `GlobalStreamId` is an index into
+    /// `Context::streams`, so only the recycled slots above the last open
+    /// stream go: that stream keeps its index, and the recycled slots below
+    /// it stay, whatever the session would otherwise keep. Once that stream
+    /// ends too, the session shrinks to what its one open stream justifies.
+    ///
+    /// TO SEE THIS RED: in `Context::release_idle_slots`, pop while
+    /// `self.streams.len() > keep` whatever the state of the last slot. The
+    /// first pass drops the open stream in the sixth slot, and the
+    /// `debug_assert_eq!` on `active_len` fires.
+    #[test]
+    fn releasing_idle_slots_never_moves_or_drops_an_open_stream() {
+        const REQUESTS: u32 = 8;
+        /// The slot of the open stream the recycled run stops at.
+        const HIGHEST_OPEN: usize = 5;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        let ratio = mux.context.h2_stream_shrink_ratio;
+        assert!(
+            2 * ratio <= HIGHEST_OPEN,
+            "premise: two open streams justify fewer slots than the highest one needs, got {ratio}"
+        );
+        let connection_buffers = pool.borrow().inner.used();
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let wire_ids = open_h2_requests(&mut mux, &mut front_peer, &mut encoder, REQUESTS);
+
+        // Every stream is cancelled but the first and the sixth.
+        let cancelled: Vec<u32> = wire_ids
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| ![0, HIGHEST_OPEN].contains(slot))
+            .map(|(_, &wire_id)| wire_id)
+            .collect();
+        client_cancels(&mut mux, &mut front_peer, &cancelled, 2);
+        assert_eq!(
+            mux.context.streams.len(),
+            HIGHEST_OPEN + 1,
+            "the slots above the last open stream go, and no slot below it"
+        );
+        for open in [0, HIGHEST_OPEN] {
+            assert_eq!(
+                mux.context.streams[open].state,
+                StreamState::Link,
+                "the open stream in slot {open} was left alone"
+            );
+        }
+        assert_eq!(
+            pool.borrow().inner.used(),
+            connection_buffers + 2 * (HIGHEST_OPEN + 1),
+            "a slot that stays keeps its buffers"
+        );
+
+        // The sixth stream goes: the recycled run now reaches the first.
+        client_cancels(&mut mux, &mut front_peer, &[wire_ids[HIGHEST_OPEN]], 1);
+        assert_eq!(
+            mux.context.streams.len(),
+            ratio,
+            "one open stream justifies `h2_stream_shrink_ratio` slots"
+        );
+        assert_eq!(
+            mux.context.streams[0].state,
+            StreamState::Link,
+            "the first stream is still open, in the slot it always had"
+        );
+        assert_eq!(
+            pool.borrow().inner.used(),
+            connection_buffers + 2 * ratio,
+            "the buffers of the dropped slots are back in the pool"
+        );
+    }
+
+    /// A slot a connection still names is never released, recycled or not.
+    /// An H2 frontend that lingers after a GOAWAY carrying an error code
+    /// recycles its open streams and leaves their wire ids in its stream
+    /// table until it closes
+    /// (`Mux::release_streams_and_backends_for_error_linger`), and the
+    /// lingering passes go on reading what the client sends. A slot dropped
+    /// under such an entry leaves an index past the end of
+    /// `Context::streams` for the next walk of the table.
+    ///
+    /// TO SEE THIS RED: in `Mux::release_idle_slots`, pass `0` to
+    /// `Context::release_idle_slots` in place of the slots the connections
+    /// name. The pass that starts the linger drops the last two slots, and
+    /// the `debug_assert!` that follows the call fires, "a slot still named
+    /// by a connection was released: 2 slots left, 4 named".
+    #[test]
+    fn a_recycled_slot_a_stream_table_still_names_is_never_released() {
+        use std::io::Write;
+
+        const REQUESTS: u32 = 4;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        assert!(
+            mux.context.h2_stream_shrink_ratio < REQUESTS as usize,
+            "premise: the session would keep fewer slots than it has"
+        );
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        open_h2_requests(&mut mux, &mut front_peer, &mut encoder, REQUESTS);
+
+        // The connection ends on an error with its four streams open.
+        {
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the fixture builds an H2 frontend")
+            };
+            let queued = h2.core.goaway(H2Error::EnhanceYourCalm);
+            assert!(
+                matches!(queued, MuxResult::Continue),
+                "premise: the GOAWAY is queued"
+            );
+        }
+        mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+        ready_pass(&mut mux);
+        assert!(
+            mux.frontend.is_lingering(),
+            "premise: the pass that flushes the final GOAWAY starts the linger"
+        );
+        assert!(
+            mux.context
+                .streams
+                .iter()
+                .all(|stream| stream.state == StreamState::Recycle),
+            "premise: the linger recycled the streams it will not answer"
+        );
+        assert_eq!(
+            mux.context.streams.len(),
+            REQUESTS as usize,
+            "the slots the stream table still names stay"
+        );
+
+        // The client keeps sending, and the linger keeps reading.
+        front_peer
+            .write_all(&h2_get_frame(&mut encoder, 2 * REQUESTS + 1, b"/late"))
+            .expect("the client must be able to send during the linger");
+        for _ in 0..20 {
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(&mut mux);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mux.context.streams.len(),
+            REQUESTS as usize,
+            "the lingering passes release no slot either"
+        );
+    }
+
+    /// `Mux::timeout` recycles streams without a `Mux::ready` pass behind it:
+    /// it answers the requests the frontend timeout found waiting and writes
+    /// those answers itself. The slots they leave are released before it
+    /// returns, not at the next event on a connection that may send none.
+    ///
+    /// TO SEE THIS RED: in `Mux::timeout`, drop the `Mux::release_idle_slots`
+    /// call. The session leaves the timeout with its six slots.
+    #[test]
+    fn a_timeout_hands_back_the_slots_of_the_streams_it_answered() {
+        const REQUESTS: u32 = 6;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 64, 16384)));
+        let (mut mux, mut front_peer) = h2_mux_past_preface(&pool);
+        let kept = mux.context.h2_stream_shrink_ratio;
+        let connection_buffers = pool.borrow().inner.used();
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let wire_ids = open_h2_requests(&mut mux, &mut front_peer, &mut encoder, REQUESTS);
+
+        // The frontend deadline has just passed, with every request still
+        // waiting for a backend: each is answered 503.
+        {
+            let Connection::H2(h2) = &mut mux.frontend else {
+                unreachable!("the fixture builds an H2 frontend")
+            };
+            h2.core.timeout_deadline = Some(Instant::now() - Duration::from_secs(1));
+        }
+        mux.reschedule();
+        let mut metrics = SessionMetrics::new(None);
+        let result = mux.timeout(Token(0), &mut metrics);
+        assert_eq!(
+            result,
+            StateResult::Continue,
+            "premise: an H2 session survives the timeout that answers its streams"
+        );
+        let mut received = Vec::new();
+        drain_into(&mut front_peer, &mut received);
+        for &wire_id in &wire_ids {
+            assert!(
+                h2_stream_ended(&received, wire_id),
+                "premise: the timeout wrote the answer of wire stream {wire_id} itself"
+            );
+        }
+
+        assert_eq!(
+            mux.context.streams.len(),
+            kept,
+            "the timeout returned with the slots of the streams it answered still held"
+        );
+        assert_eq!(
+            pool.borrow().inner.used(),
+            connection_buffers + 2 * kept,
+            "the buffers of the slots the timeout released are back in the pool"
         );
     }
 
