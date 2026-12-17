@@ -262,6 +262,11 @@ the prost-generated `Request` / `Response` types.
   attribution (UID/GID/PID/comm via `SO_PEERCRED` + `/proc/<pid>/stat`)
   and a 16-hex SHA-256 fingerprint for replay correlation. See the
   control-plane audit log section of [`doc/observability.md`](observability.md).
+- **Paths**: `SaveState`, `LoadState` and `ReloadConfiguration` carry a
+  path the main process opens with its own rights. A peer that is neither
+  root nor the user Sōzu runs as may only name the `saved_state` file, a
+  state file it owns (`LoadState`), or the configuration file in use; see
+  [who may name a file](configure_cli.md#who-may-name-a-file).
 - **Mode 0o600** (the `command_socket_mode` default) on the socket file
   blocks cross-UID access at the kernel level. A wider mode such as
   `0o660` admits the socket's group, and every UID it admits can drive

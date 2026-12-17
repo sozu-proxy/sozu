@@ -7,6 +7,7 @@
 //! request state), `requests` (verb dispatch + audit), `upgrade` (binary
 //! reload). Long-form lifecycle: `bin/src/command/LIFECYCLE.md`.
 
+mod paths;
 mod protected;
 mod requests;
 mod rollback;

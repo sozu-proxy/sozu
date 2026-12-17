@@ -673,6 +673,33 @@ impl Server {
             return ClientRequestOutcome::Continue;
         }
 
+        // A path in a request is opened by the main process, with its own
+        // rights. A peer that holds them (root, or the user Sōzu runs as)
+        // names any path; any other peer the socket mode admits names only
+        // what `confine` (`bin/src/command/paths.rs`) lets it name, or it
+        // would borrow those rights. Decided before the systemd bracket below
+        // so that a refusal opens no reload window.
+        let peer = super::paths::Peer::of(client.actor_uid, &client.socket_path);
+        let (request_type, opened_state) =
+            match super::paths::confine(&self.config, peer, request_type) {
+                Ok(confined) => (confined.request, confined.opened),
+                Err(refusal) => {
+                    refuse_path(self, client, &refusal);
+                    return ClientRequestOutcome::Continue;
+                }
+            };
+        // INVARIANT: only a `LoadState` hands an opened file over, and only
+        // for a peer that does not hold the rights of the main process: any
+        // other verb opens the path it carries, or carries none.
+        debug_assert!(
+            opened_state.is_none() || matches!(request_type, RequestType::LoadState(_)),
+            "an opened state file belongs to a LoadState and to nothing else"
+        );
+        debug_assert!(
+            opened_state.is_none() || !peer.holds_main_rights(),
+            "a peer that holds the rights of the main process is never confined"
+        );
+
         // #228: bracket every operator-issued command with
         // `RELOADING=1` / `READY=1`. Mutating verbs (LoadState,
         // ReloadConfiguration, AddCluster / Backend / Certificate /
@@ -741,7 +768,9 @@ impl Server {
 
         match request_type {
             RequestType::SaveState(path) => save_state(self, client, &path),
-            RequestType::LoadState(path) => load_state(self, Some(client), &path),
+            RequestType::LoadState(path) => {
+                load_state_from(self, Some(client), &path, opened_state)
+            }
             RequestType::ListWorkers(_) => list_workers(self, client),
             RequestType::ListFrontends(inner) => list_frontend_command(self, client, inner),
             RequestType::ListListeners(_) => list_listeners(self, client),
@@ -1094,6 +1123,49 @@ pub fn list_frontend_command(
         Some(response) => client.finish_ok_with_content(response, "Successfully listed frontends"),
         None => client.finish_failure("main process could not list frontends"),
     }
+}
+
+/// Answer a client that named a path it may not make the main process open,
+/// and leave the attempt in the audit trail under the verb it was made with.
+/// Nothing was read, created or written for it.
+fn refuse_path(
+    server: &mut Server,
+    client: &mut ClientSession,
+    refusal: &super::paths::PathRefusal,
+) {
+    use super::paths::PathVerb;
+
+    let (kind, (verb, counter), target) = match refusal.verb {
+        PathVerb::SaveState => (
+            EventKind::StateSaved,
+            audit_verb!("state_saved"),
+            format!("file:{}", refusal.path),
+        ),
+        PathVerb::LoadState => (
+            EventKind::StateLoaded,
+            audit_verb!("state_loaded"),
+            format!("file:{}", refusal.path),
+        ),
+        PathVerb::ReloadConfiguration => (
+            EventKind::ConfigurationReloaded,
+            audit_verb!("configuration_reloaded"),
+            format!("config:{}", refusal.path),
+        ),
+    };
+    audit_emit_inline(
+        server,
+        client,
+        kind,
+        verb,
+        counter,
+        target,
+        AuditResult::Err,
+        AuditExtras {
+            error_code: Some(AuditErrorCode::PathNotPermitted),
+            ..Default::default()
+        },
+    );
+    client.finish_failure(refusal.to_string());
 }
 
 fn list_workers(server: &mut Server, client: &mut ClientSession) {
@@ -2407,6 +2479,9 @@ pub(crate) enum AuditErrorCode {
     /// Generic bucket for anything that doesn't fit the above. Prefer
     /// adding a new variant over reusing this.
     Other,
+    /// The client named a path that only a peer holding the rights of the
+    /// main process may make it open (`confine`, `bin/src/command/paths.rs`).
+    PathNotPermitted,
 }
 
 impl AuditErrorCode {
@@ -2419,6 +2494,7 @@ impl AuditErrorCode {
             AuditErrorCode::InvalidInput => "invalid_input",
             AuditErrorCode::IoError => "io_error",
             AuditErrorCode::Other => "other",
+            AuditErrorCode::PathNotPermitted => "path_not_permitted",
         }
     }
 }
@@ -5382,12 +5458,27 @@ struct LoadStateTask {
     path: String,
 }
 
-pub fn load_state(server: &mut Server, mut client: OptionalClient, path: &str) {
+pub fn load_state(server: &mut Server, client: OptionalClient, path: &str) {
+    load_state_from(server, client, path, None);
+}
+
+/// [`load_state`], reading `opened` when the caller already holds the file
+/// open. `confine` (`bin/src/command/paths.rs`) opens the state file of a peer
+/// that does not hold the rights of the main process once it has checked whose
+/// file it is: reading that descriptor, rather than walking `path` again, is
+/// what keeps the check and the read on the same file. `path` then only names
+/// the file in the logs, the audit trail and the answers.
+fn load_state_from(
+    server: &mut Server,
+    mut client: OptionalClient,
+    path: &str,
+    opened: Option<File>,
+) {
     info!("loading state at path {}", path);
 
     let audit_target = format!("file:{path}");
 
-    let mut file = match File::open(path) {
+    let mut file = match opened.map_or_else(|| File::open(path), Ok) {
         Ok(file) => file,
         Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
             if let Some(client_ref) = client.as_deref() {
@@ -9091,6 +9182,241 @@ mod load_state_rollback_tests {
         assert!(
             matches!(bulk_replay_timeout(0, 0), Timeout::Custom(d) if d >= std::time::Duration::from_secs(1)),
             "a zero worker_timeout must not produce a zero deadline"
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_confinement_tests {
+    //! A path in `SaveState`, `LoadState` or `ReloadConfiguration` is opened by
+    //! the main process, as root in the default deployment. With
+    //! `command_socket_mode = "0660"` or wider, a client that was neither root
+    //! nor the user Sōzu runs as used to pick that path freely: `state save
+    //! -f /etc/ld.so.preload` after a `reload` carrying a `sticky_name` of its
+    //! choice made it root.
+    //!
+    //! The rule itself is covered in `bin/src/command/paths.rs`. These tests
+    //! hold its wiring: `Server::handle_client_request` consults it before it
+    //! touches the filesystem, for the peer the session was accepted from.
+    //!
+    //! TO SEE THIS RED: drop the `confine` call from
+    //! `Server::handle_client_request` and dispatch `request_type` as it
+    //! arrived. The stranger's file is then written, its configuration read
+    //! and the file of another user loaded.
+    use std::{fs::File, io::Write, path::Path};
+
+    use sozu_command_lib::{
+        proto::command::{
+            Cluster, Request, Response, ResponseStatus, WorkerRequest, request::RequestType,
+        },
+        state::ClusterId,
+    };
+
+    use super::{
+        READY_NOTIFICATIONS,
+        load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
+    };
+    use crate::command::{server::CommandHub, sessions::ClientSession};
+
+    fn own_uid() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    /// A user that is neither root nor the one running the tests.
+    fn stranger() -> u32 {
+        if own_uid() == 30_033 { 30_034 } else { 30_033 }
+    }
+
+    fn add_cluster(cluster_id: &str) -> Request {
+        RequestType::AddCluster(Cluster {
+            cluster_id: cluster_id.to_owned(),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// A state file holding one `AddCluster`, framed as
+    /// `ConfigState::write_requests_to_file` frames it.
+    fn write_state_file(path: &Path, cluster_id: &str) {
+        let message = WorkerRequest::new("SAVE-0".to_owned(), add_cluster(cluster_id));
+        let mut file = File::create(path).expect("a state file");
+        file.write_all(
+            serde_json::to_string(&message)
+                .expect("a serializable request")
+                .as_bytes(),
+        )
+        .expect("write the entry");
+        file.write_all(b"\n\0").expect("write the delimiter");
+    }
+
+    fn has_cluster(hub: &CommandHub, cluster_id: &str) -> bool {
+        hub.server
+            .state
+            .clusters
+            .contains_key(&ClusterId::from(cluster_id))
+    }
+
+    /// Send `request` as `uid` and return what the client was answered.
+    fn send_as(
+        hub: &mut CommandHub,
+        uid: u32,
+        request: RequestType,
+    ) -> (ClientSession, Vec<Response>) {
+        let (mut client, _peer) = test_client();
+        client.actor_uid = Some(uid);
+        hub.server
+            .handle_client_request(&mut client, request.into());
+        let responses = queued_responses(&client);
+        (client, responses)
+    }
+
+    fn refused(responses: &[Response]) -> bool {
+        responses.len() == 1
+            && responses[0].status == ResponseStatus::Failure as i32
+            && responses[0].message.contains("refused")
+    }
+
+    fn ready_count() -> usize {
+        READY_NOTIFICATIONS.with(|count| count.get())
+    }
+
+    #[test]
+    fn a_stranger_does_not_choose_where_the_main_process_writes() {
+        let (mut hub, dir) = create_test_hub();
+        hub.server
+            .state
+            .dispatch(&add_cluster("alpha"))
+            .expect("a cluster");
+        let target = dir.path().join("chosen-by-the-client.json");
+        let request = RequestType::SaveState(target.display().to_string());
+
+        let ready = ready_count();
+        let (_client, responses) = send_as(&mut hub, stranger(), request.clone());
+        assert!(refused(&responses), "{responses:?}");
+        assert!(
+            !target.exists(),
+            "the main process created a file a stranger chose"
+        );
+        assert_eq!(
+            ready_count(),
+            ready,
+            "a refusal must not open a systemd reload window"
+        );
+
+        // The very same request from the user the main process runs as.
+        let (_client, responses) = send_as(&mut hub, own_uid(), request);
+        assert!(
+            responses
+                .iter()
+                .any(|response| response.status == ResponseStatus::Ok as i32),
+            "{responses:?}"
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .expect("read the saved state")
+                .contains("alpha")
+        );
+    }
+
+    #[test]
+    fn a_stranger_saves_into_the_configured_state_file() {
+        let (mut hub, dir) = create_test_hub();
+        hub.server
+            .state
+            .dispatch(&add_cluster("alpha"))
+            .expect("a cluster");
+        let configured = dir.path().join("state.json");
+        File::create(&configured).expect("the configured state file");
+        hub.server.config.saved_state = Some(configured.display().to_string());
+
+        // Named through another spelling: what is opened is the configured path.
+        let spelt = dir.path().join(".").join("state.json");
+        let (_client, responses) = send_as(
+            &mut hub,
+            stranger(),
+            RequestType::SaveState(spelt.display().to_string()),
+        );
+        assert!(
+            responses.iter().any(|response| {
+                response.status == ResponseStatus::Ok as i32
+                    && response.message.contains(&configured.display().to_string())
+            }),
+            "{responses:?}"
+        );
+        assert!(
+            std::fs::read_to_string(&configured)
+                .expect("read the saved state")
+                .contains("alpha")
+        );
+    }
+
+    #[test]
+    fn a_stranger_does_not_make_the_main_process_read_the_file_of_another_user() {
+        let (mut hub, dir) = create_test_hub();
+        let state = dir.path().join("not-yours.json");
+        write_state_file(&state, "smuggled");
+        let request = RequestType::LoadState(state.display().to_string());
+
+        let ready = ready_count();
+        let (_client, responses) = send_as(&mut hub, stranger(), request.clone());
+        assert!(refused(&responses), "{responses:?}");
+        assert!(
+            !has_cluster(&hub, "smuggled"),
+            "the main process loaded, for a stranger, a file the stranger does not own"
+        );
+        assert_eq!(ready_count(), ready);
+
+        // Its owner loads it: as root the file is given to the stranger first,
+        // which then reads it through the descriptor `confine` opened.
+        let owner = if nix::unistd::geteuid().is_root() {
+            nix::unistd::chown(&state, Some(nix::unistd::Uid::from_raw(stranger())), None)
+                .expect("root can give a file away");
+            stranger()
+        } else {
+            own_uid()
+        };
+        let (_client, responses) = send_as(&mut hub, owner, request);
+        assert!(!refused(&responses), "{responses:?}");
+        assert!(
+            has_cluster(&hub, "smuggled"),
+            "the owner of a state file must still load it: {responses:?}"
+        );
+    }
+
+    #[test]
+    fn a_stranger_does_not_choose_the_configuration_the_main_process_reads() {
+        let (mut hub, dir) = create_test_hub();
+        let chosen = dir.path().join("chosen-by-the-client.toml");
+        std::fs::write(
+            &chosen,
+            format!(
+                r#"
+                command_socket = "{socket}"
+                worker_count   = 1
+
+                [clusters.smuggled]
+                protocol  = "http"
+                frontends = []
+                backends  = []
+                "#,
+                socket = dir.path().join("test.sock").display()
+            ),
+        )
+        .expect("write the configuration");
+        let request = RequestType::ReloadConfiguration(chosen.display().to_string());
+
+        let ready = ready_count();
+        let (_client, responses) = send_as(&mut hub, stranger(), request.clone());
+        assert!(refused(&responses), "{responses:?}");
+        assert!(!has_cluster(&hub, "smuggled"));
+        assert_eq!(ready_count(), ready);
+
+        // Read for the user the main process runs as, as before.
+        let (_client, responses) = send_as(&mut hub, own_uid(), request);
+        assert!(!refused(&responses), "{responses:?}");
+        assert!(
+            has_cluster(&hub, "smuggled"),
+            "the reload of a privileged peer must still be applied: {responses:?}"
         );
     }
 }

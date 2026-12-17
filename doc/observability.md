@@ -755,7 +755,9 @@ surfaces:
 
    - `error_code` — structured failure bucket: `dispatch_error`,
      `worker_failure`, `worker_timeout`, `peer_cred_unavailable`,
-     `invalid_input`, `io_error`, `other`. Present when `result=err`.
+     `invalid_input`, `io_error`, `other`, `path_not_permitted` (a client
+     named a file it may not make the main process open). Present when
+     `result=err`.
    - `reason` — truncated human-readable failure detail (max 256 chars,
      sanitized). Pairs with `error_code`.
    - `elapsed_ms` — wall-clock time between request acceptance and audit
