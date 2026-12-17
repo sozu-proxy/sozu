@@ -9,21 +9,21 @@ use std::{
 };
 
 use magnetar::{
+    ClientBuilder, PulsarClient, PulsarError,
     proto::{
-        pb::command_subscribe::{InitialPosition, SubType},
         IncomingMessage, OperationRetryConfig, TokenAuth,
+        pb::command_subscribe::{InitialPosition, SubType},
     },
     runtime_tokio::{ClientError, Consumer},
-    ClientBuilder, PulsarClient, PulsarError,
 };
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use prometheus::{IntCounterVec, register_int_counter_vec};
 use sozu_client::{
-    channel::ConnectionProperties, config::canonicalize_command_socket, Client, Sender,
+    Client, Sender, channel::ConnectionProperties, config::canonicalize_command_socket,
 };
 use sozu_command_lib::{
     config::Config,
     proto::{
-        command::{request::RequestType, Request, WorkerRequest},
+        command::{Request, WorkerRequest, request::RequestType},
         display::format_request_type,
     },
     state::ConfigState,
@@ -32,10 +32,10 @@ use tempfile::TempDir;
 use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
-    task::{spawn_blocking as blocking, JoinError},
-    time::{sleep_until, Instant},
+    task::{JoinError, spawn_blocking as blocking},
+    time::{Instant, sleep_until},
 };
-use tracing::{debug, error, info, info_span, trace, warn, Instrument};
+use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use crate::svc::{
     config::{ConnectorConfiguration, Pulsar, Retry},
@@ -67,7 +67,9 @@ pub enum ConnectorError {
     CreatePulsarClient(PulsarError),
     #[error("failed to read the broker trust certificates from '{0}', {1}")]
     ReadTrustCerts(PathBuf, std::io::Error),
-    #[error("'tls-trust-certs' and 'tls-allow-insecure-connection' are mutually exclusive: an insecure connection verifies no certificate, so the trust certificates would be ignored")]
+    #[error(
+        "'tls-trust-certs' and 'tls-allow-insecure-connection' are mutually exclusive: an insecure connection verifies no certificate, so the trust certificates would be ignored"
+    )]
     ConflictingTlsSettings,
     #[error("failed to create consumer, {0}")]
     CreateConsumer(PulsarError),
@@ -589,7 +591,7 @@ mod tests {
     /// handshake. A client that refuses the certificate aborts it with an
     /// alert, which surfaces here as an error.
     async fn broker_handshake(listener: tokio::net::TcpListener) -> Result<(), String> {
-        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
         let (stream, _) = listener.accept().await.expect("the client to connect");
         let stream = stream.into_std().expect("a std stream");

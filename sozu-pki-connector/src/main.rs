@@ -5,7 +5,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use clap::{ArgAction, Parser};
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
 
 use crate::svc::{

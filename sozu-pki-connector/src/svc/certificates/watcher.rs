@@ -9,16 +9,16 @@ use std::{
     time::Duration,
 };
 
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use prometheus::{IntCounterVec, register_int_counter_vec};
 use sozu_client::{
-    channel::ConnectionProperties, config::canonicalize_command_socket, Client, Sender,
+    Client, Sender, channel::ConnectionProperties, config::canonicalize_command_socket,
 };
 use sozu_command_lib::proto::display::format_request_type;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::svc::{
-    certificates::{self, message, Metadata},
+    certificates::{self, Metadata, message},
     config::ConnectorConfiguration,
 };
 

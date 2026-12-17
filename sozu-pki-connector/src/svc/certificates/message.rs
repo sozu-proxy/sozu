@@ -5,9 +5,9 @@
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use sozu_command_lib::proto::command::{
-    request::RequestType, AddCertificate, CertificateAndKey, RemoveCertificate, ReplaceCertificate,
+    AddCertificate, CertificateAndKey, RemoveCertificate, ReplaceCertificate, request::RequestType,
 };
-use tracing::{trace, Level};
+use tracing::{Level, trace};
 
 use crate::svc::certificates::{self, Metadata};
 

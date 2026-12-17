@@ -28,7 +28,7 @@ pub mod svc;
 
 use std::{path::PathBuf, sync::Arc};
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
 
 use crate::svc::{
