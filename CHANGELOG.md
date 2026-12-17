@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:connector-subcommands -->
+
+### Added
+
+- `sozu connector pki` and `sozu exporter prometheus`, completing [#2002](https://github.com/sozu-proxy/sozu/issues/2002): all three companion connectors now run from the `sozu` binary, each behind an off-by-default Cargo feature (`connector-pki`, `exporter-prometheus`, beside the `connector-pulsar` and `exporter-pulsar` that shipped earlier), so installing or upgrading them no longer means tracking separate artifacts. `sozu-pki-connector` and `sozu-prometheus-connector` gain library targets with a blocking `run(config_path, verbosity)` that owns its tokio runtime, exactly as `sozu-pulsar-connector` does, so the standalone binaries and the subcommands run the same code and `bin/` stays free of `async fn`. The naming follows the direction of the data rather than the repository layout: a **connector** feeds configuration into Sōzu (`pki`, `pulsar`), an **exporter** serves data out of it (`prometheus`, `pulsar`), which is also what the Prometheus ecosystem calls such a process. A build without a feature does not have its subcommand at all, and a default build links none of them, nor tokio.
+
+### Fixed
+
+- `sozu connector pulsar` no longer refuses to start without a global `-c`. The connector reads only its own `--connector-config` and reaches Sōzu through its own pooled client, but the subcommand was dispatched after `get_config_file_path`, which fails outright when neither `-c` nor the compile-time `SOZU_CONFIG` gives a path: `sozu connector pulsar -n connector.toml` exited with "Configuration file hasn't been specified" without ever reading the file it was given. Both the connector and the exporter subcommands are now dispatched before that lookup. `sozu exporter pulsar` still requires `-c`, and legitimately so: `events_socket` lives in Sōzu's own configuration, and that one arm loads it for itself.
+
 <!-- changelog-slot:vendored-crates-ci -->
 
 ### Changed

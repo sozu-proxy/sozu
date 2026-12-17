@@ -888,6 +888,51 @@ jobs:
           cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
           cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
 
+      # The `bin` features that link these crates into the `sozu` binary
+      # (#2002/#2004): `sozu connector pulsar|pki` and
+      # `sozu exporter pulsar|prometheus`. No matrix cell enables any of them
+      # — `pipeline`'s `flags` carry crypto providers, `opentelemetry`,
+      # `splice` and `simd` — so until this step nothing compiled a single
+      # one, including the two that shipped with #2011. They belong in this
+      # job rather than a cell because the connector crates' dependency graph
+      # is already built here: measured locally on top of the steps above,
+      # this adds 28 s and takes `target/` from 3.51GB to 3.71GB, against a
+      # fresh build of that graph in a cell that does not have it.
+      #
+      # Each feature is linted on its own as well as together. A connector
+      # feature is a `#[cfg]` on a clap variant, a `CtlError` variant, a
+      # dispatch arm and a match arm, and a lone feature is the cell where a
+      # missing `any(..)` or an arm left outside its `#[cfg]` shows up: the
+      # combined build compiles every arm and hides exactly that.
+      - name: Lint the bin connector and exporter features
+        run: |
+          cargo clippy --locked --all-targets -p sozu --features connector-pulsar -- -D warnings
+          cargo clippy --locked --all-targets -p sozu --features connector-pki -- -D warnings
+          cargo clippy --locked --all-targets -p sozu --features exporter-pulsar -- -D warnings
+          cargo clippy --locked --all-targets -p sozu --features exporter-prometheus -- -D warnings
+          cargo clippy --locked --all-targets -p sozu --features connector-pulsar,connector-pki,exporter-pulsar,exporter-prometheus -- -D warnings
+
+      # #2002's acceptance criterion: the subcommand exists in a build with
+      # the feature and does NOT exist without it.
+      - name: Check the subcommands appear only with their feature
+        run: |
+          set -eu
+          cargo build --locked -p sozu --features connector-pki,exporter-prometheus,connector-pulsar,exporter-pulsar
+          ./target/debug/sozu connector pki --help > /dev/null
+          ./target/debug/sozu connector pulsar --help > /dev/null
+          ./target/debug/sozu exporter prometheus --help > /dev/null
+          ./target/debug/sozu exporter pulsar --help > /dev/null
+          cargo build --locked -p sozu
+          if ./target/debug/sozu connector --help > /dev/null 2>&1; then
+            echo "::error::sozu connector exists in a build without any connector feature"
+            exit 1
+          fi
+          if ./target/debug/sozu exporter --help > /dev/null 2>&1; then
+            echo "::error::sozu exporter exists in a build without any exporter feature"
+            exit 1
+          fi
+          echo "OK: each subcommand appears only with its feature."
+
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘

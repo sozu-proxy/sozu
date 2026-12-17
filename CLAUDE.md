@@ -60,6 +60,8 @@ CI does gate clippy and fmt — the `pipeline` job runs `cargo clippy --all-targ
 | `opentelemetry` | lib, bin | OTel export |
 | `exporter-pulsar` | `bin` | `sozu exporter pulsar`: read the events socket (`events_socket`) and publish each backend state change to a Pulsar topic. Off by default. Links `sozu-pulsar-connector` and, through it, tokio — a default build links neither |
 | `connector-pulsar` | `bin` | `sozu connector pulsar`: run the companion connector (consume a topic, reconfigure Sōzu) from this binary instead of a second artifact. Off by default, same tokio note |
+| `connector-pki` | `bin` | `sozu connector pki`: watch a directory of PKI material and load its certificates into Sōzu. Off by default, same tokio note |
+| `exporter-prometheus` | `bin` | `sozu exporter prometheus`: serve Sōzu's metrics on `/metrics` in the Prometheus exposition format. An **exporter**, not a connector: it serves data out of Sōzu, where a connector feeds configuration in. Off by default, same tokio note |
 
 Crypto-provider features live in `bin/Cargo.toml` + `lib/Cargo.toml`; CI exercises all four cells (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `fips`) plus the bare default-features baseline. Provider precedence at runtime is resolved in `lib/src/crypto.rs::default_provider()`.
 
