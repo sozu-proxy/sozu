@@ -56,12 +56,16 @@ pub enum Error {
     ComputeMessage(message::Error),
     #[error("failed to send request to update Sōzu certificate, {0}")]
     Send(sozu_client::Error),
+    /// Boxed, like `Error::CanonicalizeSocket` below: `sozu_client::config::Error`
+    /// is large enough that carrying it inline makes every `Result<_, Error>` in
+    /// this module oversized (`clippy::result_large_err`), and both of these are
+    /// start-up paths taken once.
     #[error("failed to load sōzu configuration, {0}")]
-    SozuConfiguration(sozu_client::config::Error),
+    SozuConfiguration(Box<sozu_client::config::Error>),
     #[error("failed to create Sōzu client, {0}")]
     CreateClient(sozu_client::Error),
     #[error("failed to canonicalize path to command socket, {0}")]
-    CanonicalizeSocket(sozu_client::config::Error),
+    CanonicalizeSocket(Box<sozu_client::config::Error>),
 }
 
 // -----------------------------------------------------------------------------
@@ -88,7 +92,7 @@ impl Watcher {
 
         let sozu_config = Arc::new(
             sozu_client::config::try_from(&config.sozu.configuration)
-                .map_err(Error::SozuConfiguration)?,
+                .map_err(|error| Error::SozuConfiguration(Box::new(error)))?,
         );
 
         // -------------------------------------------------------------------------
@@ -97,7 +101,7 @@ impl Watcher {
         let mut opts = ConnectionProperties::from(&*sozu_config);
         if opts.socket.is_relative() {
             opts.socket = canonicalize_command_socket(&config.sozu.configuration, &sozu_config)
-                .map_err(Error::CanonicalizeSocket)?;
+                .map_err(|error| Error::CanonicalizeSocket(Box::new(error)))?;
         }
 
         let client = Client::try_new(opts).await.map_err(Error::CreateClient)?;
