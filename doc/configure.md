@@ -1386,8 +1386,10 @@ max_rx_datagram_size = 1500
 # maximum number of concurrent flows on this listener. `0` (the default)
 # auto-derives a cap from ~70% of the soft RLIMIT_NOFILE, because every flow
 # owns one connected upstream socket (one fd). An explicit value above that
-# bound is accepted but warns at config-load. New flows beyond the cap are shed
-# (dropped + `udp.flows.shed`), never crashing the worker on EMFILE/ENFILE.
+# bound is accepted but warns at config-load. At the cap, a new flow takes the
+# slot of a flow that is not yet a conversation (`udp.flows.evicted.table_full`)
+# and is dropped only when every flow is one (`udp.flows.shed`); see "A full
+# UDP flow table" below. The worker never crashes on EMFILE/ENFILE.
 max_flows      = 0
 ```
 
@@ -1396,6 +1398,83 @@ max_flows      = 0
 > PROXY v2 header to UDP backends; see the cluster `send_proxy_protocol` knob
 > below.) UDP listeners also have no `connect_timeout` (there is no connect
 > handshake) and no `request_timeout`.
+
+<a id="a-full-udp-flow-table"></a>
+
+##### A full UDP flow table
+
+Each client source address and port is one flow, admitted on its first
+datagram, and a flow holds its `max_flows` slot until it has been idle for
+`front_timeout` / `back_timeout`. UDP has no handshake: the source address of
+that first datagram proves nothing, so `max_flows` datagrams, each from
+another forged source, fill the table. Up to and including 2.3.8 a full table
+dropped every new flow, and those datagrams, repeated once per idle timeout,
+kept the listener closed to new clients for as long as they were sent.
+
+A full table now tells two kinds of flow apart. A flow is a **conversation**
+once its client has sent a datagram *after* a backend reply was returned to
+it. At the cap:
+
+- a new flow takes the slot of a flow that is **not yet a conversation**, the
+  one nearest its idle deadline first, which is the order the idle timeout
+  would have closed them in. The displaced flow is closed like an idle one
+  (`udp.flows.evicted`, and `udp.flows.evicted.table_full` for the cause);
+- when **every** flow is a conversation, the new flow is dropped as before
+  (`udp.flows.shed`, and `udp.datagrams.dropped` with reason `shed`). A
+  conversation is never displaced.
+
+What a displaced flow loses depends on what it was:
+
+| The flow so far                      | Example                                             | Effect of losing the slot                                           |
+| ------------------------------------ | --------------------------------------------------- | ------------------------------------------------------------------- |
+| client datagrams, no reply           | a forged source; syslog or statsd; a slow backend   | a reply still on its way is lost; the client's next datagram opens a new flow, on a backend selected again (the same one under `HRW` / `MAGLEV`) |
+| one datagram and its reply           | a DNS lookup                                        | none: the exchange was over                                         |
+| one client datagram, then replies    | a client that subscribed once and only listens      | the replies stop reaching it until it sends again                   |
+
+Nothing changes below the cap: a table with a free slot displaces nobody, and
+`max_flows` remains the number of flows, and of upstream sockets, a listener
+can hold.
+
+The listener logs one `warn` line when its table first displaces or drops a
+new flow, then at most one line every 60 seconds carrying the counts since
+the previous one, so the volume of the log does not follow the volume of
+datagrams:
+
+```
+WARN  WRK-00  [- - - -]  UDP  Listener(token=3, address=0.0.0.0:53)  >>> flow table full (4096 flows, max_flows 4096): since the last report, 812 new flow(s) took the slot of a flow that was not yet a conversation and 0 were dropped because every flow was one. Reported at most once every 60 seconds; udp.flows.evicted.table_full and udp.flows.shed count each one
+```
+
+The first line of an episode reports the one new flow that caused it; the
+lines after it carry a minute each. A non-zero second count is the one to act
+on: the table is full of flows that look like clients being served, so either
+`max_flows` (or the file-descriptor limit it is derived from) is too small
+for the listener's real load, or the listener is under the two-datagram flood
+described below.
+
+This is a heuristic, of the kind Linux conntrack applies when its own table
+is full (an entry that is not *assured* is dropped to admit a new one), and
+it has the same limits:
+
+- a sender that forges its source can send a second datagram after a guessed
+  delay; if the backend answered the first in between, that flow becomes a
+  conversation. Holding a slot now takes two timed datagrams per source and
+  an answering backend, where one datagram was enough;
+- a backend that never answers makes no flow a conversation, so a one-way
+  listener (syslog, statsd) at its cap simply turns over, oldest flow first.
+  That costs a one-way flow nothing but its backend affinity under
+  `ROUND_ROBIN`;
+- a client that sent a single datagram and then only receives is displaced
+  like any other flow that is not a conversation, after every flow idler
+  than itself.
+
+Three settings bound it further. `responses = 1` on a request/reply cluster
+(DNS) closes each flow at its reply, so a legitimate exchange never waits in
+the table at all. `max_connections_per_ip` / `max_connections_per_subnet` on
+the cluster keep one source address or subnet from holding more than its
+share, and are checked before the cap: a source at its limit is dropped and
+displaces nobody. A shorter `front_timeout` / `back_timeout` returns idle
+slots sooner. None of them is a substitute for filtering forged sources
+upstream of Sōzu (BCP 38) where that is possible.
 
 ##### UDP frontend identity
 
@@ -5227,7 +5306,7 @@ captured value. `address` and `active` are bind-only — change them with
 | `front_timeout`        | `u32` (seconds) | flow-at-admit    | `30`    | Client flow idle timeout                                              |
 | `back_timeout`         | `u32` (seconds) | flow-at-admit    | `30`    | Upstream flow idle timeout                                            |
 | `max_rx_datagram_size` | `u32` (bytes)   | flow-at-admit    | `1500`  | Clamped to the effective `buffer_size`                                |
-| `max_flows`            | `u32`           | flow-at-admit    | `0`     | `0` = auto (~70% of soft RLIMIT_NOFILE)                               |
+| `max_flows`            | `u32`           | flow-at-admit    | `0`     | `0` = auto (~70% of soft RLIMIT_NOFILE). A lowered cap closes no flow: new flows are dropped until the table is back down to it ([A full UDP flow table](#a-full-udp-flow-table)) |
 
 ### Examples
 
@@ -6624,8 +6703,9 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `udp.bytes.out`          | counter | cluster, backend | Bytes sent (to backend and back to client)                                                                                         |
 | `udp.active_flows`       | gauge   | proxy            | Currently tracked flows (one connected upstream socket each). Never underflows                                                     |
 | `udp.flows.created`      | counter | cluster, backend | Flows admitted and tracked                                                                                                          |
-| `udp.flows.evicted`      | counter | cluster, backend | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend) |
-| `udp.flows.shed`         | counter | proxy            | New flows dropped at the `max_flows` cap, at a per-source flow limit, or on `EMFILE`/`ENFILE` (existing flows protected)           |
+| `udp.flows.evicted`      | counter | cluster, backend | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend / displaced from a full table) |
+| `udp.flows.evicted.table_full` | counter | proxy      | Flows that were not yet a conversation and gave their slot to a new flow because the table was at `max_flows` (also counted in `udp.flows.evicted`). One per new flow admitted on a full table. See [A full UDP flow table](#a-full-udp-flow-table) |
+| `udp.flows.shed`         | counter | proxy            | New flows dropped: at the `max_flows` cap when every flow of the table is a conversation (or the table is over a cap that was lowered), at a per-source flow limit, or on `EMFILE`/`ENFILE`. No existing flow is closed for a flow counted here |
 | `udp.flows.shed.source_limit` | counter | proxy       | New flows dropped at the cluster's `max_connections_per_ip` / `max_connections_per_subnet` flow limit (also counted in `udp.flows.shed`) |
 | `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped, by reason: `invalid` / `truncated` / `no-backend` / `shed` / `wq-full` (write-queue full) / `unknown-flow` / `send-error` |
 | `udp.backend.health`     | gauge   | cluster, backend | `1` when the backend passes its UDP health check, `0` when down                                                                    |

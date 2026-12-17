@@ -2,7 +2,8 @@
 //!
 //! `UdpManager` owns the flow table (`HashMap<FlowKey, FlowId>` over a
 //! `slab::Slab<UdpFlow>`), admission ("allocate nothing for unknown / over-cap
-//! / invalid datagrams"), the flow-table cap and shedding, the per-source flow
+//! / invalid datagrams"), the flow-table cap, the displacement of a flow that
+//! is not yet a conversation when the table is full, shedding, the per-source flow
 //! limits (`max_flows_per_ip` / `max_flows_per_subnet`), pluggable flow-key
 //! extraction ([`FlowKeyExtractor`]), backend selection for new flows (from
 //! the [`BackendSource`] view the embedder supplies), and the
@@ -114,8 +115,16 @@ pub struct UdpManager<E: FlowKeyExtractor = SourceTupleExtractor> {
     table: HashMap<FlowKey, FlowId>,
     /// Slab of admitted flows; the slot index is the [`FlowId`].
     flows: Slab<UdpFlow>,
-    /// Flow-table cap. New flows beyond this are shed (drop + metric).
+    /// Flow-table cap. At the cap, a new flow takes the slot of a flow that
+    /// is not yet a conversation (`displaceable_flow`), or is shed when
+    /// there is none (drop + metric).
     max_flows: usize,
+    /// Live flows that are not yet a conversation
+    /// ([`UdpFlow::is_conversation`]): the ones a full table may displace.
+    /// Kept so that a table of conversations sheds a newcomer without a pass
+    /// over the slab, as a full table always did; a newcomer's source address
+    /// can be forged, so what refusing it costs must not grow with the table.
+    displaceable: usize,
     /// Live flows per `(cluster, source IP)`, for the cluster's
     /// `max_flows_per_ip`. Every admitted flow is counted, whatever the
     /// limit, so a limit raised from `0` at runtime applies to the flows
@@ -187,6 +196,7 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             table: HashMap::new(),
             flows: Slab::new(),
             max_flows,
+            displaceable: 0,
             flows_per_ip: HashMap::new(),
             flows_per_subnet: HashMap::new(),
             max_rx_datagram_size,
@@ -363,26 +373,42 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             );
             return;
         }
-        if self.flows.len() >= self.max_flows {
-            self.outputs
-                .push_back(Output::Metric(MetricEvent::FlowShed));
-            self.drop_datagram(DropReason::Shed);
-            debug_assert_eq!(
-                self.flows.len(),
-                flows_before_admit,
-                "cap shed must allocate no flow"
-            );
-            return;
-        }
+        // At the cap, a flow that is not yet a conversation gives its slot to
+        // the newcomer: one datagram per source address, which is all a
+        // forged source can cheaply send, no longer holds a slot against new
+        // clients for a whole idle timeout. When every flow is a conversation
+        // the newcomer is shed, as it always was. The flow is only chosen
+        // here: it keeps its slot until a backend is selected below, so a
+        // cluster with nothing to serve the newcomer displaces nobody.
+        let displaced = if self.flows.len() >= self.max_flows {
+            let Some(victim) = self.displaceable_flow() else {
+                self.outputs
+                    .push_back(Output::Metric(MetricEvent::FlowShed));
+                self.drop_datagram(DropReason::Shed);
+                debug_assert_eq!(
+                    self.flows.len(),
+                    flows_before_admit,
+                    "cap shed must allocate no flow"
+                );
+                return;
+            };
+            Some(victim)
+        } else {
+            None
+        };
 
         // Admit. Pre-conditions (positive + negative space): we are on the admit
-        // path, so there is room under the live cap AND the key is NOT already
-        // tracked (a tracked key would have been served above without a new
-        // slot — a double-insert would orphan the previous flow and leak a slab
-        // slot).
+        // path, so there is room under the live cap or a flow chosen to make
+        // it, AND the key is NOT already tracked (a tracked key would have
+        // been served above without a new slot — a double-insert would orphan
+        // the previous flow and leak a slab slot).
         debug_assert!(
-            self.flows.len() < self.max_flows,
-            "admit path entered while at/over the cap"
+            self.flows.len() < self.max_flows || displaced.is_some(),
+            "admit path entered at the cap with no flow to displace"
+        );
+        debug_assert!(
+            displaced.is_none() || self.flows.len() == self.max_flows,
+            "a flow is displaced only when the table holds exactly the cap"
         );
         debug_assert!(
             !self.table.contains_key(&key),
@@ -415,12 +441,46 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             return;
         };
 
+        // The newcomer can be served: free its slot now. `remove_flow` queues
+        // the displaced flow's `FlowEvicted` and `CloseFlow` BEFORE the
+        // newcomer's `FlowCreated` and `OpenUpstream`. The order is load-
+        // bearing: the slab hands the freed index to the newcomer, so the
+        // shell must tear down the old flow of that id before it opens the
+        // new one. The timer is not recomputed here: the admission below ends
+        // in `forward_admission_datagram`, which reschedules over the table
+        // the embedder will see.
+        if let Some(victim) = displaced {
+            debug_assert!(
+                self.flows
+                    .get(victim)
+                    .is_some_and(|flow| !flow.is_conversation()),
+                "the displaced flow must be live and not a conversation"
+            );
+            self.outputs
+                .push_back(Output::Metric(MetricEvent::FlowDisplaced));
+            let removed = self.remove_flow(victim, CloseReason::Displaced);
+            debug_assert!(removed, "the flow chosen for displacement was not removed");
+            debug_assert_eq!(
+                self.flows.len() + 1,
+                flows_before_admit,
+                "a displacement must free exactly one slot"
+            );
+            debug_assert!(
+                self.flows.len() < self.max_flows,
+                "a displacement must leave room under the cap"
+            );
+        }
+        // What the table holds before the newcomer's slot is taken.
+        let flows_before_insert = self.flows.len();
+
         // Admit: one slab slot. The flow is `Established` from birth — its
         // backend was chosen a line ago — so there is no window in which it
         // exists without one, and no datagram to buffer against that window.
         let flow = UdpFlow::new(src, self.cluster.clone(), backend_id, backend_addr, now);
         let flow_id = self.flows.insert(flow);
         self.table.insert(key, flow_id);
+        // A flow is born with no reply behind it: not a conversation.
+        self.displaceable += 1;
         let subnet = subnet_of(&self.cluster, src.ip());
         source_incr(&mut self.flows_per_ip, &self.cluster.cluster, src.ip());
         source_incr(&mut self.flows_per_subnet, &self.cluster.cluster, subnet);
@@ -429,8 +489,12 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         // it. Pairs the pre-conditions above (grew by exactly 1, not 0 or 2).
         debug_assert_eq!(
             self.flows.len(),
-            flows_before_admit + 1,
+            flows_before_insert + 1,
             "admission must add exactly one flow"
+        );
+        debug_assert!(
+            self.flows.len() <= self.max_flows,
+            "admission must not take the table past the cap"
         );
         debug_assert_eq!(
             self.table.get(&key),
@@ -510,7 +574,17 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
 
         match flow.phase {
             FlowPhase::Established => {
+                let was_conversation = flow.is_conversation();
                 flow.on_client_datagram(now);
+                // The one place a flow becomes a conversation, so the one
+                // place it leaves the count of flows a full table may take.
+                if !was_conversation && flow.is_conversation() {
+                    debug_assert!(
+                        self.displaceable > 0,
+                        "a flow became a conversation while none was counted as not one"
+                    );
+                    self.displaceable = self.displaceable.saturating_sub(1);
+                }
                 let backend = flow
                     .backend_addr
                     .expect("Established flow always has a backend address");
@@ -707,12 +781,28 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
     /// Tear down a flow: remove it from the table + slab, emit `CloseFlow` and
     /// the eviction metric. Idempotent — a missing flow is a no-op (never an
     /// underflow). Re-arms the manager timer.
-    fn close_flow(&mut self, flow_id: FlowId, _reason: CloseReason) {
+    fn close_flow(&mut self, flow_id: FlowId, reason: CloseReason) {
+        if self.remove_flow(flow_id, reason) {
+            self.reschedule();
+        }
+    }
+
+    /// [`close_flow`](Self::close_flow) without the timer: remove the flow
+    /// from the table + slab, emit the eviction metric and `CloseFlow`, and
+    /// say whether a flow was removed. The caller owes one
+    /// [`reschedule`](Self::reschedule) before it returns to the embedder.
+    ///
+    /// The split exists for the displacement in
+    /// [`on_client_datagram`](Self::on_client_datagram): the admission that
+    /// follows it reschedules once, over the table as the embedder will see
+    /// it, and a pass of the slab for a table that exists for three statements
+    /// is a pass the datagram pays for nothing.
+    fn remove_flow(&mut self, flow_id: FlowId, _reason: CloseReason) -> bool {
         let Some(flow) = self.flows.get_mut(flow_id) else {
-            return;
+            return false;
         };
         if flow.phase == FlowPhase::Closing {
-            return;
+            return false;
         }
         flow.set_phase(FlowPhase::Closing);
         let key = FlowKey::from_src(flow.client);
@@ -724,29 +814,85 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         let ip = flow.client.ip();
         let subnet = subnet_of(&flow.config, ip);
         let cluster = flow.config.cluster.clone();
+        if !flow.is_conversation() {
+            debug_assert!(
+                self.displaceable > 0,
+                "a flow that is not a conversation closes while none is counted"
+            );
+            self.displaceable = self.displaceable.saturating_sub(1);
+        }
         source_decr(&mut self.flows_per_ip, &cluster, &ip);
         source_decr(&mut self.flows_per_subnet, &cluster, &subnet);
         self.flows.remove(flow_id);
         self.outputs
             .push_back(Output::Metric(MetricEvent::FlowEvicted));
         self.outputs.push_back(Output::CloseFlow(flow_id));
-        self.reschedule();
 
         // Post: the slot is gone from the slab AND no table key still maps to it
         // (a stale table key would dangle — caught by check_invariants (1), but
-        // assert it here too so the local failure points at close_flow). Pair:
+        // assert it here too so the local failure points at remove_flow). Pair:
         // positive = removed from slab; negative = no key still references it.
         #[cfg(debug_assertions)]
         {
             debug_assert!(
                 !self.flows.contains(flow_id),
-                "close_flow left FlowId {flow_id} in the slab"
+                "remove_flow left FlowId {flow_id} in the slab"
             );
             debug_assert!(
                 self.table.values().all(|&id| id != flow_id),
-                "close_flow left a table entry mapping to the removed FlowId {flow_id}"
+                "remove_flow left a table entry mapping to the removed FlowId {flow_id}"
             );
         }
+        true
+    }
+
+    /// The flow that gives its slot to a new one when the table is full:
+    /// among the flows that are not yet a conversation
+    /// ([`UdpFlow::is_conversation`]), the one whose idle deadline is the
+    /// nearest, which is the one the timer would have closed first. `None`
+    /// when every flow is a conversation: those keep their slot, and the
+    /// newcomer is shed.
+    ///
+    /// `None` too when the table holds MORE flows than the cap, which a
+    /// `SetMaxFlows` that shrank it leaves behind: one slot freed would not
+    /// bring the table back under the cap, and shrinking the cap sheds new
+    /// flows without closing existing ones.
+    ///
+    /// Ties on the deadline go to the lowest [`FlowId`], so the choice
+    /// depends on the table alone and a simulation replays it.
+    ///
+    /// Cost: nothing when no flow can be displaced (`displaceable` is the
+    /// count of those that can), so a table of conversations sheds a newcomer
+    /// as cheaply as a full table always did. Otherwise one pass over the
+    /// slab, on top of the pass [`reschedule`](Self::reschedule) makes for
+    /// the admission that follows, as it does for every forwarded datagram:
+    /// a displacement costs two passes where a forward costs one.
+    fn displaceable_flow(&self) -> Option<FlowId> {
+        if self.flows.len() != self.max_flows || self.displaceable == 0 {
+            return None;
+        }
+        let victim = self
+            .flows
+            .iter()
+            .filter(|(_, flow)| !flow.is_conversation())
+            .min_by_key(|(id, flow)| (flow.idle_deadline, *id))
+            .map(|(id, _)| id);
+        // Pair: a victim is live, established and not a conversation, and no
+        // victim means no such flow exists (the scan cannot miss one). The
+        // phase needs no filter: `remove_flow` removes a flow in the call that
+        // marks it `Closing`, which `check_invariants` (4) holds.
+        debug_assert!(
+            victim.is_none_or(|id| self.flows.get(id).is_some_and(
+                |flow| !flow.is_conversation() && flow.phase == FlowPhase::Established
+            )),
+            "the flow chosen for displacement must be live, established and not a conversation"
+        );
+        debug_assert!(
+            victim.is_some(),
+            "{} flows are counted as not a conversation and the scan found none",
+            self.displaceable
+        );
+        victim
     }
 
     /// Whether a new flow from `ip` would exceed the active cluster's
@@ -916,6 +1062,26 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         debug_assert_eq!(
             self.flows_per_subnet, per_subnet,
             "per-subnet flow counts must match the live flows"
+        );
+
+        // (9) The count of flows a full table may displace is exact: it is
+        // the number of live flows that are not a conversation. Too high and
+        // a table of conversations is scanned for nothing; too low and a full
+        // table sheds a newcomer it had a slot for.
+        let not_conversations = self
+            .flows
+            .iter()
+            .filter(|(_, flow)| !flow.is_conversation())
+            .count();
+        debug_assert_eq!(
+            self.displaceable, not_conversations,
+            "the count of flows that are not a conversation must match the live flows"
+        );
+        debug_assert!(
+            self.displaceable <= self.flows.len(),
+            "more flows counted as not a conversation ({}) than live flows ({})",
+            self.displaceable,
+            self.flows.len(),
         );
 
         // The high-water cap bounds the live population at all times (the live
@@ -1376,41 +1542,446 @@ mod tests {
         assert_eq!(mgr.flow_count(), 0);
     }
 
-    #[test]
-    fn flow_table_full_sheds_new_flow() {
-        let mut mgr = UdpManager::new(cluster("dns"), 1, 65535, 7);
-        let now = Instant::now();
+    /// The flow `outs` admitted: the one whose upstream it asks to open.
+    fn admitted(outs: &[Output]) -> Option<FlowId> {
+        outs.iter().find_map(|o| match o {
+            Output::OpenUpstream { flow, .. } => Some(*flow),
+            _ => None,
+        })
+    }
+
+    /// Return one backend reply on `flow`.
+    fn reply_on(mgr: &mut UdpManager, flow: FlowId, now: Instant) -> Vec<Output> {
         mgr.handle_input(
-            ManagerInput::ClientDatagram {
-                src: client(1, 1000),
-                dst: listener(),
-                payload: b"a",
-                backends: &mut TestBackends::one(),
+            ManagerInput::BackendDatagram {
+                flow,
+                payload: b"r",
             },
             now,
         );
-        assert_eq!(mgr.flow_count(), 1);
-        drain(&mut mgr);
-        // Second distinct source over cap → shed.
+        drain(mgr)
+    }
+
+    /// Admit a flow from `src` and take it through request, reply, request:
+    /// a conversation, which a full table never displaces.
+    fn converse_from(mgr: &mut UdpManager, src: SocketAddr, now: Instant) -> FlowId {
+        let flow = admitted(&send_from(mgr, src, now)).expect("the flow must be admitted");
+        reply_on(mgr, flow, now);
+        send_from(mgr, src, now);
+        assert!(
+            mgr.flow(flow).is_some_and(UdpFlow::is_conversation),
+            "request, reply, request makes a conversation"
+        );
+        flow
+    }
+
+    fn has(outs: &[Output], wanted: &Output) -> bool {
+        outs.iter().any(|o| o == wanted)
+    }
+
+    fn position(outs: &[Output], wanted: &Output) -> Option<usize> {
+        outs.iter().position(|o| o == wanted)
+    }
+
+    /// A full table in which every flow is a conversation sheds the new
+    /// flow and touches none of the existing ones: the posture `max_flows`
+    /// always had, kept for the flows that are worth protecting.
+    ///
+    /// To SEE THIS RED: make `UdpFlow::is_conversation` return `false`. The
+    /// conversation is displaced and the newcomer admitted.
+    #[test]
+    fn a_full_table_of_conversations_sheds_the_new_flow() {
+        let mut mgr = UdpManager::new(cluster("game"), 2, 65535, 7);
+        let now = Instant::now();
+        let first = converse_from(&mut mgr, client(1, 1000), now);
+        let second = converse_from(&mut mgr, client(2, 1000), now);
+        assert_eq!(mgr.flow_count(), 2);
+
+        let outs = send_from(&mut mgr, client(3, 1000), now + Duration::from_secs(1));
+        assert!(has(&outs, &Output::Metric(MetricEvent::FlowShed)));
+        assert!(has(&outs, &Output::Drop(DropReason::Shed)));
+        assert!(
+            !has(&outs, &Output::Metric(MetricEvent::FlowDisplaced)),
+            "a conversation is never displaced: {outs:?}"
+        );
+        assert!(
+            !outs.iter().any(|o| matches!(
+                o,
+                Output::CloseFlow(_)
+                    | Output::OpenUpstream { .. }
+                    | Output::Metric(MetricEvent::FlowEvicted | MetricEvent::FlowCreated)
+            )),
+            "a shed opens and closes nothing: {outs:?}"
+        );
+        assert_eq!(mgr.flow_count(), 2);
+        assert!(mgr.flow(first).is_some() && mgr.flow(second).is_some());
+    }
+
+    /// A full table gives the new flow the slot of a flow that is not yet a
+    /// conversation: a datagram the backend never answered, or a request and
+    /// its answer with nothing after. One datagram per source address, which
+    /// is all a forged source can cheaply send, no longer shuts new clients
+    /// out for a whole idle timeout. The conversation keeps its slot
+    /// throughout.
+    ///
+    /// The displaced flow is announced BEFORE the new one: the slab hands
+    /// the freed index to the newcomer, so the shell must see `CloseFlow` of
+    /// that id before `OpenUpstream` of the same id.
+    ///
+    /// To SEE THIS RED: make `UdpManager::displaceable_flow` return `None`
+    /// (every newcomer is shed, as before this change), or queue the
+    /// `close_flow` of the displaced flow after the newcomer's `OpenUpstream`.
+    #[test]
+    fn a_full_table_gives_a_new_flow_the_slot_of_a_flow_that_is_not_a_conversation() {
+        let mut mgr = UdpManager::new(cluster("dns"), 3, 65535, 7);
+        let t0 = Instant::now();
+        let conversation = converse_from(&mut mgr, client(1, 1000), t0);
+        // Never answered. Idle deadline: t0 + 30 s.
+        let unanswered =
+            admitted(&send_from(&mut mgr, client(2, 1000), t0)).expect("admitted under the cap");
+        // Answered once, and the client never came back. Its reply pushed
+        // its idle deadline to t0 + 31 s.
+        let answered =
+            admitted(&send_from(&mut mgr, client(3, 1000), t0)).expect("admitted under the cap");
+        reply_on(&mut mgr, answered, t0 + Duration::from_secs(1));
+        assert_eq!(mgr.flow_count(), 3);
+        assert!(!mgr.flow(unanswered).expect("live").is_conversation());
+        assert!(!mgr.flow(answered).expect("live").is_conversation());
+
+        // First newcomer: takes the slot of the flow nearest its deadline.
+        let outs = send_from(&mut mgr, client(4, 1000), t0 + Duration::from_secs(2));
+        let newcomer = admitted(&outs).expect("the newcomer must be admitted");
+        let displaced_at = position(&outs, &Output::Metric(MetricEvent::FlowDisplaced))
+            .expect("the displacement is counted");
+        let evicted_at = position(&outs, &Output::Metric(MetricEvent::FlowEvicted))
+            .expect("the displaced flow is evicted");
+        let closed_at =
+            position(&outs, &Output::CloseFlow(unanswered)).expect("the unanswered flow closes");
+        let created_at = position(&outs, &Output::Metric(MetricEvent::FlowCreated))
+            .expect("the newcomer is created");
+        let opened_at = outs
+            .iter()
+            .position(|o| matches!(o, Output::OpenUpstream { .. }))
+            .expect("the newcomer's upstream opens");
+        assert!(
+            displaced_at < evicted_at && evicted_at < closed_at,
+            "FlowDisplaced, FlowEvicted, CloseFlow, in that order: {outs:?}"
+        );
+        assert!(
+            closed_at < created_at && created_at < opened_at,
+            "the displaced flow closes before the newcomer opens: {outs:?}"
+        );
+        assert!(
+            !has(&outs, &Output::Metric(MetricEvent::FlowShed))
+                && !outs.iter().any(|o| matches!(o, Output::Drop(_))),
+            "the newcomer is served, not shed: {outs:?}"
+        );
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, Output::SendToBackend(t) if t.payload == b"q")),
+            "the newcomer's datagram is forwarded: {outs:?}"
+        );
+        assert_eq!(
+            outs.iter()
+                .filter(|o| matches!(o, Output::CloseFlow(_)))
+                .count(),
+            1,
+            "one newcomer displaces one flow: {outs:?}"
+        );
+        assert_eq!(mgr.flow_count(), 3, "one out, one in");
+        // The slab reuses the freed index: this is why the order above is
+        // load-bearing for the shell.
+        assert_eq!(newcomer, unanswered);
+        assert_eq!(
+            mgr.flow(newcomer).map(|flow| flow.client),
+            Some(client(4, 1000)),
+            "the slot now belongs to the newcomer"
+        );
+
+        // Second newcomer: the answered flow (deadline t0 + 31 s) goes before
+        // the first newcomer (t0 + 32 s). The conversation is not a candidate.
+        let outs = send_from(&mut mgr, client(5, 1000), t0 + Duration::from_secs(3));
+        assert!(has(&outs, &Output::CloseFlow(answered)), "{outs:?}");
+        assert!(has(&outs, &Output::Metric(MetricEvent::FlowDisplaced)));
+        assert_eq!(mgr.flow_count(), 3);
+        assert_eq!(
+            mgr.flow(conversation).map(|flow| flow.client),
+            Some(client(1, 1000)),
+            "the conversation kept its slot"
+        );
+
+        // The displaced client is not banned: its next datagram is a new
+        // flow like any other, which takes the oldest non-conversation slot.
+        let outs = send_from(&mut mgr, client(2, 1000), t0 + Duration::from_secs(4));
+        assert!(admitted(&outs).is_some(), "{outs:?}");
+        assert_eq!(mgr.flow_count(), 3);
+        assert_eq!(
+            mgr.flow(conversation).map(|flow| flow.client),
+            Some(client(1, 1000))
+        );
+    }
+
+    /// Among the flows that are not a conversation, the one displaced is the
+    /// one nearest its idle deadline, the flow the timer would have closed
+    /// first: a flow that just carried a datagram, in either direction,
+    /// outlives one that has been silent. Equal deadlines go to the lowest
+    /// flow id, so the choice depends on the table alone.
+    ///
+    /// To SEE THIS RED: in `UdpManager::displaceable_flow`, replace
+    /// `min_by_key` with `max_by_key`.
+    #[test]
+    fn the_flow_displaced_is_the_one_nearest_its_idle_deadline() {
+        let mut mgr = UdpManager::new(cluster("syslog"), 3, 65535, 7);
+        let t0 = Instant::now();
+        let silent = admitted(&send_from(&mut mgr, client(1, 1000), t0)).expect("admitted");
+        let busy = admitted(&send_from(&mut mgr, client(2, 1000), t0)).expect("admitted");
+        let streamed = admitted(&send_from(&mut mgr, client(3, 1000), t0)).expect("admitted");
+        // `busy` keeps sending and is never answered (a one-way protocol);
+        // `streamed` spoke once and the backend keeps answering. Neither is
+        // a conversation, both are fresher than `silent`.
+        send_from(&mut mgr, client(2, 1000), t0 + Duration::from_secs(5));
+        reply_on(&mut mgr, streamed, t0 + Duration::from_secs(6));
+        assert!(
+            [silent, busy, streamed]
+                .iter()
+                .all(|&flow| !mgr.flow(flow).expect("live").is_conversation())
+        );
+
+        let at = t0 + Duration::from_secs(7);
+        let outs = send_from(&mut mgr, client(4, 1000), at);
+        assert!(has(&outs, &Output::CloseFlow(silent)), "{outs:?}");
+        // Deadlines now: busy t0+35, streamed t0+36, the newcomer t0+37.
+        let outs = send_from(&mut mgr, client(5, 1000), at);
+        assert!(has(&outs, &Output::CloseFlow(busy)), "{outs:?}");
+        let outs = send_from(&mut mgr, client(6, 1000), at);
+        assert!(has(&outs, &Output::CloseFlow(streamed)), "{outs:?}");
+
+        // Three flows admitted at the same instant: the same deadline. The
+        // lowest id goes first.
+        let lowest = (0..3)
+            .filter(|&id| mgr.flow(id).is_some())
+            .min()
+            .expect("three live flows");
+        let outs = send_from(&mut mgr, client(7, 1000), at);
+        assert!(has(&outs, &Output::CloseFlow(lowest)), "{outs:?}");
+    }
+
+    /// A displacement leaves the manager's timer on the next flow to expire,
+    /// and arms it once. The displaced flow is the one nearest its deadline,
+    /// so it is the one the timer was armed for: a timer left where it was
+    /// would name a flow that no longer exists. `UdpManager::remove_flow`
+    /// does not recompute the minimum, so the `reschedule` that ends the
+    /// admission is the one that must.
+    ///
+    /// To SEE THIS RED: in `UdpManager::forward_admission_datagram`, drop the
+    /// final `self.reschedule()`.
+    #[test]
+    fn a_displacement_leaves_the_timer_on_the_next_flow_to_expire() {
+        let mut mgr = UdpManager::new(cluster("syslog"), 2, 65535, 7);
+        let t0 = Instant::now();
+        let silent = admitted(&send_from(&mut mgr, client(1, 1000), t0)).expect("admitted");
+        let busy = admitted(&send_from(&mut mgr, client(2, 1000), t0)).expect("admitted");
+        send_from(&mut mgr, client(2, 1000), t0 + Duration::from_secs(5));
+        let silent_deadline = mgr.flow(silent).expect("live").idle_deadline;
+        let busy_deadline = mgr.flow(busy).expect("live").idle_deadline;
+        assert!(silent_deadline < busy_deadline);
+        assert_eq!(
+            mgr.poll_timeout(),
+            Some(silent_deadline),
+            "the timer is armed for the flow nearest its deadline"
+        );
+
+        let outs = send_from(&mut mgr, client(3, 1000), t0 + Duration::from_secs(7));
+        assert!(has(&outs, &Output::CloseFlow(silent)), "{outs:?}");
+        assert_eq!(
+            mgr.poll_timeout(),
+            Some(busy_deadline),
+            "the timer must follow the table, not the flow that left it"
+        );
+        let armed: Vec<Instant> = outs
+            .iter()
+            .filter_map(|out| match out {
+                Output::ArmTimer(deadline) => Some(*deadline),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            armed,
+            vec![busy_deadline],
+            "one ArmTimer, for the flow that expires next: {outs:?}"
+        );
+    }
+
+    /// A newcomer no backend can serve displaces nobody: the flow chosen at
+    /// the cap keeps its slot until a backend is selected. Otherwise a
+    /// cluster whose backends are all down would have every stray datagram
+    /// close a live flow and admit nothing in exchange.
+    ///
+    /// To SEE THIS RED: in `UdpManager::on_client_datagram`, close the chosen
+    /// flow before `backends.select` instead of after.
+    #[test]
+    fn a_newcomer_no_backend_can_serve_displaces_nobody() {
+        let mut mgr = UdpManager::new(cluster("dns"), 1, 65535, 7);
+        let now = Instant::now();
+        let resident =
+            admitted(&send_from(&mut mgr, client(1, 1000), now)).expect("admitted under the cap");
+
         mgr.handle_input(
             ManagerInput::ClientDatagram {
                 src: client(2, 1000),
                 dst: listener(),
-                payload: b"b",
-                backends: &mut TestBackends::one(),
+                payload: b"q",
+                backends: &mut TestBackends::none(),
             },
             now,
         );
-        assert_eq!(mgr.flow_count(), 1);
         let outs = drain(&mut mgr);
+        assert!(has(&outs, &Output::Drop(DropReason::NoBackend)), "{outs:?}");
         assert!(
-            outs.iter()
-                .any(|o| matches!(o, Output::Metric(MetricEvent::FlowShed)))
+            !outs.iter().any(|o| matches!(
+                o,
+                Output::CloseFlow(_)
+                    | Output::Metric(MetricEvent::FlowDisplaced | MetricEvent::FlowEvicted)
+            )),
+            "nothing is displaced for a newcomer that is not admitted: {outs:?}"
         );
+        assert_eq!(mgr.flow_count(), 1);
+        assert_eq!(
+            mgr.flow(resident).map(|flow| flow.client),
+            Some(client(1, 1000))
+        );
+    }
+
+    /// Shrinking the cap below the number of live flows sheds new flows and
+    /// closes none, as `ConfigEvent::SetMaxFlows` documents: no flow is
+    /// displaced while the table holds more than the cap, because one slot
+    /// freed would not bring it back under. Once the table is back AT the
+    /// cap, displacement resumes.
+    ///
+    /// To SEE THIS RED: in `UdpManager::displaceable_flow`, drop the
+    /// `self.flows.len() != self.max_flows` guard. The debug assertion that a
+    /// displacement leaves room under the cap fires in the admission path.
+    #[test]
+    fn no_flow_is_displaced_while_the_table_is_over_a_shrunk_cap() {
+        let mut mgr = UdpManager::new(cluster("dns"), 3, 65535, 7);
+        let now = Instant::now();
+        let flows: Vec<FlowId> = (1..=3)
+            .map(|n| admitted(&send_from(&mut mgr, client(n, 1000), now)).expect("admitted"))
+            .collect();
+        mgr.handle_input(ManagerInput::Config(ConfigEvent::SetMaxFlows(2)), now);
+        drain(&mut mgr);
+
+        let outs = send_from(&mut mgr, client(9, 1000), now);
         assert!(
-            outs.iter()
-                .any(|o| matches!(o, Output::Drop(DropReason::Shed)))
+            has(&outs, &Output::Metric(MetricEvent::FlowShed)),
+            "{outs:?}"
         );
+        assert!(!has(&outs, &Output::Metric(MetricEvent::FlowDisplaced)));
+        assert_eq!(mgr.flow_count(), 3, "a shrunk cap closes no existing flow");
+
+        // One flow ends by itself: the table holds exactly the cap again.
+        mgr.abort_flow(flows[0], now, CloseReason::Aborted);
+        drain(&mut mgr);
+        assert_eq!(mgr.flow_count(), 2);
+        let outs = send_from(&mut mgr, client(9, 1000), now);
+        assert!(
+            has(&outs, &Output::Metric(MetricEvent::FlowDisplaced)),
+            "{outs:?}"
+        );
+        assert!(admitted(&outs).is_some());
+        assert_eq!(mgr.flow_count(), 2);
+    }
+
+    /// The two refusals that come before the cap still refuse at the cap,
+    /// and displace nothing: a draining listener admits no flow, and a
+    /// source at its `max_flows_per_ip` gets no slot by pushing another
+    /// client's flow out.
+    ///
+    /// To SEE THIS RED: in `UdpManager::on_client_datagram`, move the cap
+    /// block above the `source_at_limit` test. The second address's flow is
+    /// displaced for a source that is over its own limit.
+    #[test]
+    fn a_source_at_its_limit_or_a_draining_listener_displaces_nothing() {
+        let limited = ClusterConfig {
+            max_flows_per_ip: 1,
+            ..cluster("dns")
+        };
+        let mut mgr = UdpManager::new(limited, 2, 65535, 7);
+        let now = Instant::now();
+        send_from(&mut mgr, client(1, 1000), now);
+        let other = admitted(&send_from(&mut mgr, client(2, 1000), now)).expect("admitted");
+        assert_eq!(mgr.flow_count(), 2);
+
+        // A second port of the first address: over its per-IP limit.
+        let outs = send_from(&mut mgr, client(1, 2000), now);
+        assert!(source_shed(&outs), "{outs:?}");
+        assert!(!has(&outs, &Output::Metric(MetricEvent::FlowDisplaced)));
+        assert!(!has(&outs, &Output::CloseFlow(other)), "{outs:?}");
+        assert_eq!(mgr.flow_count(), 2);
+
+        mgr.handle_input(ManagerInput::Config(ConfigEvent::Drain), now);
+        drain(&mut mgr);
+        let outs = send_from(&mut mgr, client(3, 1000), now);
+        assert!(has(&outs, &Output::Drop(DropReason::Shed)), "{outs:?}");
+        assert!(
+            !outs.iter().any(|o| matches!(
+                o,
+                Output::CloseFlow(_) | Output::Metric(MetricEvent::FlowDisplaced)
+            )),
+            "a draining listener displaces nothing: {outs:?}"
+        );
+        assert_eq!(mgr.flow_count(), 2);
+    }
+
+    /// The scenario of the audit: one datagram from each of many source
+    /// addresses fills the table, and a client that arrives afterwards is
+    /// served at once instead of waiting out the idle timeout. It is served
+    /// whether or not the backend answered those datagrams, and a client that
+    /// was already in a conversation is untouched by the whole episode.
+    ///
+    /// To SEE THIS RED: make `UdpManager::displaceable_flow` return `None`.
+    #[test]
+    fn one_datagram_per_source_no_longer_locks_new_clients_out() {
+        const CAP: usize = 64;
+        for backend_answers in [false, true] {
+            let mut mgr = UdpManager::new(cluster("dns"), CAP, 65535, 7);
+            let t0 = Instant::now();
+            let resident = converse_from(&mut mgr, client(200, 4000), t0);
+            // Twice the cap of single-datagram sources, each answered or not.
+            for n in 0..(2 * CAP as u16) {
+                let outs = send_from(&mut mgr, client(9, 10_000 + n), t0);
+                if backend_answers && let Some(flow) = admitted(&outs) {
+                    reply_on(&mut mgr, flow, t0);
+                }
+            }
+            assert_eq!(mgr.flow_count(), CAP, "the table is full");
+
+            // Well inside the 30 s idle timeout of every flow above.
+            let later = t0 + Duration::from_secs(1);
+            let outs = send_from(&mut mgr, client(201, 5000), later);
+            let flow = admitted(&outs);
+            assert!(
+                flow.is_some(),
+                "answers={backend_answers}: a new client is served from a full table: {outs:?}"
+            );
+            assert!(
+                outs.iter()
+                    .any(|o| matches!(o, Output::SendToBackend(t) if t.payload == b"q")),
+                "answers={backend_answers}: its datagram reaches the backend: {outs:?}"
+            );
+            let outs = reply_on(&mut mgr, flow.expect("checked above"), later);
+            assert!(
+                outs.iter()
+                    .any(|o| matches!(o, Output::SendToClient(t) if t.dst == client(201, 5000))),
+                "answers={backend_answers}: and the answer reaches it: {outs:?}"
+            );
+            assert_eq!(
+                mgr.flow(resident).map(|flow| flow.client),
+                Some(client(200, 4000)),
+                "answers={backend_answers}: the conversation kept its slot"
+            );
+            assert_eq!(mgr.flow_count(), CAP);
+        }
     }
 
     /// Feed one client datagram and return the outputs it produced.
