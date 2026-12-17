@@ -598,6 +598,11 @@ pub mod protocol {
 /// PROXY-protocol counters.
 pub mod proxy_protocol {
     pub const ERRORS: &str = "proxy_protocol.errors";
+    /// A connection closed when it was accepted, because its peer is not in
+    /// the `proxy_protocol_trusted_sources` of the listener
+    /// (`ProxySourceGate::refuse` in
+    /// `lib/src/protocol/proxy_protocol/source.rs`).
+    pub const UNTRUSTED_SOURCE: &str = "proxy_protocol.untrusted_source";
 }
 
 /// `rustls`-specific counters for read/write infinite-loop guards.

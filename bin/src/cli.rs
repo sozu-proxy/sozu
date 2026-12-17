@@ -4,6 +4,7 @@ use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use sozu_command_lib::{
     config::ForwardedHeadersMode,
     proto::command::{HealthCheckMode, LoadBalancingAlgorithms, ObserveMode, OnError, TlsVersion},
+    trusted_sources::IpNetwork,
 };
 
 #[derive(Parser, PartialEq, Eq, Clone, Debug)]
@@ -1369,6 +1370,13 @@ pub enum HttpListenerCmd {
             help = "Configures the client socket to receive a PROXY protocol header"
         )]
         expect_proxy: bool,
+        #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            help = "Peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); a connection from any other peer is closed when it is accepted. Requires --expect-proxy. Default: any peer"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
         sticky_name: Option<String>,
         #[clap(
@@ -1493,6 +1501,19 @@ pub enum HttpListenerCmd {
         #[clap(long = "no-expect-proxy", action = ArgAction::SetTrue, overrides_with = "expect_proxy",
                help = "Disable PROXY protocol header on the client socket")]
         no_expect_proxy: bool,
+        // Trusted sources: either --proxy-protocol-trusted-sources a,b (set)
+        // or --clear-proxy-protocol-trusted-sources (empty list = any peer)
+        #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            conflicts_with = "clear_proxy_protocol_trusted_sources",
+            help = "Replace the peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); applies to connections accepted from then on. Requires expect-proxy on the listener"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        #[clap(long = "clear-proxy-protocol-trusted-sources", action = ArgAction::SetTrue,
+               help = "Let any peer send this listener a PROXY protocol header again")]
+        clear_proxy_protocol_trusted_sources: bool,
         #[clap(long = "h2c-prior-knowledge", action = ArgAction::SetTrue, overrides_with = "no_h2c_prior_knowledge",
                help = "Serve cleartext HTTP/2 to clients that open with the connection preface (new connections only)")]
         h2c_prior_knowledge: bool,
@@ -1675,6 +1696,13 @@ pub enum HttpsListenerCmd {
             help = "Configures the client socket to receive a PROXY protocol header"
         )]
         expect_proxy: bool,
+        #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            help = "Peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); a connection from any other peer is closed when it is accepted. Requires --expect-proxy. Default: any peer"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
         sticky_name: Option<String>,
         #[clap(
@@ -1794,6 +1822,19 @@ pub enum HttpsListenerCmd {
         #[clap(long = "no-expect-proxy", action = ArgAction::SetTrue, overrides_with = "expect_proxy",
                help = "Disable PROXY protocol header on the client socket")]
         no_expect_proxy: bool,
+        // Trusted sources: either --proxy-protocol-trusted-sources a,b (set)
+        // or --clear-proxy-protocol-trusted-sources (empty list = any peer)
+        #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            conflicts_with = "clear_proxy_protocol_trusted_sources",
+            help = "Replace the peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); applies to connections accepted from then on. Requires expect-proxy on the listener"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        #[clap(long = "clear-proxy-protocol-trusted-sources", action = ArgAction::SetTrue,
+               help = "Let any peer send this listener a PROXY protocol header again")]
+        clear_proxy_protocol_trusted_sources: bool,
         #[clap(long = "strict-sni-binding", action = ArgAction::SetTrue, overrides_with = "no_strict_sni_binding",
                help = "Require :authority/Host to match the TLS SNI (CWE-346/CWE-444)")]
         strict_sni_binding: bool,
@@ -2017,6 +2058,13 @@ pub enum TcpListenerCmd {
         )]
         expect_proxy: bool,
         #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            help = "Peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); a connection from any other peer is closed when it is accepted. Requires --expect-proxy. Default: any peer"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        #[clap(
             long = "sni-preread-timeout",
             help = "Time allowed to receive enough bytes of the TLS ClientHello to read the SNI extension, in seconds. Only meaningful once at least one SNI-scoped TCP frontend (see 'frontend tcp add --sni') targets this listener; must not exceed the listener's front_timeout. Defaults to 5. Not patchable via 'listener tcp update' — remove and re-add the listener to change it."
         )]
@@ -2115,6 +2163,19 @@ pub enum TcpListenerCmd {
         #[clap(long = "no-expect-proxy", action = ArgAction::SetTrue, overrides_with = "expect_proxy",
                help = "Disable PROXY protocol header on the client socket")]
         no_expect_proxy: bool,
+        // Trusted sources: either --proxy-protocol-trusted-sources a,b (set)
+        // or --clear-proxy-protocol-trusted-sources (empty list = any peer)
+        #[clap(
+            long = "proxy-protocol-trusted-sources",
+            value_delimiter = ',',
+            value_parser = parse_trusted_source,
+            conflicts_with = "clear_proxy_protocol_trusted_sources",
+            help = "Replace the peers allowed to send this listener a PROXY protocol header, as IP addresses or CIDR networks (comma-separated: 192.0.2.7,10.0.0.0/8); applies to connections accepted from then on. Requires expect-proxy on the listener"
+        )]
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        #[clap(long = "clear-proxy-protocol-trusted-sources", action = ArgAction::SetTrue,
+               help = "Let any peer send this listener a PROXY protocol header again")]
+        clear_proxy_protocol_trusted_sources: bool,
     },
 }
 
@@ -2350,6 +2411,17 @@ pub enum ConfigCmd {
         )]
         username: String,
     },
+}
+
+/// Check one `--proxy-protocol-trusted-sources` entry while the command line
+/// is parsed, so a misspelt network is reported with its reason and its
+/// position instead of the fixed text the main process answers. The entry
+/// is kept as written: the listener configuration carries the text.
+fn parse_trusted_source(entry: &str) -> Result<String, String> {
+    entry
+        .parse::<IpNetwork>()
+        .map(|_| entry.to_owned())
+        .map_err(|error| error.to_string())
 }
 
 fn parse_tls_versions(i: &str) -> Result<TlsVersion, String> {
@@ -2601,6 +2673,140 @@ mod tests {
                     },
             } => assert_eq!(drain_timeout_seconds, None, "the flag stays optional"),
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// `--proxy-protocol-trusted-sources` is accepted on `add` and `update`
+    /// of TCP, HTTP and HTTPS listeners as a comma-separated list kept as
+    /// written, and is absent when not given. An entry that is not an
+    /// address or a network is refused when the command line is parsed, with
+    /// the reason; `update` also takes
+    /// `--clear-proxy-protocol-trusted-sources`, never together with a list.
+    ///
+    /// To SEE THIS RED: drop `value_parser = parse_trusted_source` from one
+    /// of the six flags. `10.1.2.3/8` is then accepted there.
+    #[test]
+    fn listener_commands_parse_the_trusted_sources_flags() {
+        use super::*;
+
+        let try_parse = |args: &[&str]| {
+            let mut argv = vec!["sozu", "listener"];
+            argv.extend_from_slice(args);
+            Args::try_parse_from(argv).map(|args| match args.cmd {
+                SubCmd::Listener { cmd } => cmd,
+                other => panic!("expected a listener subcommand, got {other:?}"),
+            })
+        };
+        // (list, cleared) as the command carries them; `add` has no
+        // `--clear` flag, read as `false`.
+        let flags = |cmd: ListenerCmd| -> (Option<Vec<String>>, bool) {
+            match cmd {
+                ListenerCmd::Tcp {
+                    cmd:
+                        TcpListenerCmd::Add {
+                            proxy_protocol_trusted_sources,
+                            ..
+                        },
+                }
+                | ListenerCmd::Http {
+                    cmd:
+                        HttpListenerCmd::Add {
+                            proxy_protocol_trusted_sources,
+                            ..
+                        },
+                }
+                | ListenerCmd::Https {
+                    cmd:
+                        HttpsListenerCmd::Add {
+                            proxy_protocol_trusted_sources,
+                            ..
+                        },
+                } => (proxy_protocol_trusted_sources, false),
+                ListenerCmd::Tcp {
+                    cmd:
+                        TcpListenerCmd::Update {
+                            proxy_protocol_trusted_sources,
+                            clear_proxy_protocol_trusted_sources,
+                            ..
+                        },
+                }
+                | ListenerCmd::Http {
+                    cmd:
+                        HttpListenerCmd::Update {
+                            proxy_protocol_trusted_sources,
+                            clear_proxy_protocol_trusted_sources,
+                            ..
+                        },
+                }
+                | ListenerCmd::Https {
+                    cmd:
+                        HttpsListenerCmd::Update {
+                            proxy_protocol_trusted_sources,
+                            clear_proxy_protocol_trusted_sources,
+                            ..
+                        },
+                } => (
+                    proxy_protocol_trusted_sources,
+                    clear_proxy_protocol_trusted_sources,
+                ),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        const FLAG: &str = "--proxy-protocol-trusted-sources";
+        const CLEAR: &str = "--clear-proxy-protocol-trusted-sources";
+
+        for (protocol, address) in [
+            ("tcp", "0.0.0.0:5432"),
+            ("http", "0.0.0.0:80"),
+            ("https", "0.0.0.0:443"),
+        ] {
+            for verb in ["add", "update"] {
+                let case = format!("listener {protocol} {verb}");
+                let base = [protocol, verb, "-a", address];
+
+                let with = [&base[..], &[FLAG, "192.0.2.7,10.0.0.0/8,fd00::/8"]].concat();
+                assert_eq!(
+                    flags(try_parse(&with).unwrap_or_else(|e| panic!("{case}: {e}"))),
+                    (
+                        Some(vec![
+                            "192.0.2.7".to_owned(),
+                            "10.0.0.0/8".to_owned(),
+                            "fd00::/8".to_owned(),
+                        ]),
+                        false
+                    ),
+                    "{case}"
+                );
+                assert_eq!(
+                    flags(try_parse(&base).unwrap_or_else(|e| panic!("{case}: {e}"))),
+                    (None, false),
+                    "{case}: the flag stays optional"
+                );
+
+                let bad = [&base[..], &[FLAG, "192.0.2.7,10.1.2.3/8"]].concat();
+                let error = try_parse(&bad)
+                    .expect_err("an entry with host bits set must be refused")
+                    .to_string();
+                assert!(
+                    error.contains("10.1.2.3/8") && error.contains("10.0.0.0/8"),
+                    "{case}: the error must name the entry and the spelling to use: {error}"
+                );
+            }
+
+            let case = format!("listener {protocol} update");
+            let base = [protocol, "update", "-a", address];
+            assert_eq!(
+                flags(
+                    try_parse(&[&base[..], &[CLEAR]].concat())
+                        .unwrap_or_else(|e| panic!("{case}: {e}"))
+                ),
+                (None, true),
+                "{case}"
+            );
+            try_parse(&[&base[..], &[CLEAR, FLAG, "192.0.2.7"]].concat())
+                .expect_err("a list and the flag that clears it are refused together");
+            try_parse(&[protocol, "add", "-a", address, CLEAR])
+                .expect_err("`add` has nothing to clear");
         }
     }
 

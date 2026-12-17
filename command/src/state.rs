@@ -24,17 +24,18 @@ use crate::{
             ClusterInformation, CustomHttpAnswers, DeactivateListener, ForwardedHeaders,
             FrontendFilters, HealthCheckConfig, HealthChecksList, HstsConfig, HttpListenerConfig,
             HttpsListenerConfig, InitialState, ListedFrontends, ListenerType, ListenersList,
-            LoadMetric, OnError, PathRule, QueryCertificatesFilters, RemoveBackend,
-            RemoveCertificate, RemoveListener, ReplaceCertificate, Request, RequestCounts,
-            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, RulePosition,
-            SetProtectedHealthCheck, SocketAddress, TcpListenerConfig, UdpListenerConfig,
-            UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
-            UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
+            LoadMetric, OnError, PathRule, ProxyProtocolTrustedSources, QueryCertificatesFilters,
+            RemoveBackend, RemoveCertificate, RemoveListener, ReplaceCertificate, Request,
+            RequestCounts, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
+            RulePosition, SetProtectedHealthCheck, SocketAddress, TcpListenerConfig,
+            UdpListenerConfig, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+            UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerRequest, request::RequestType,
         },
         display::format_request_type,
     },
     response::{Backend, HttpFrontend, TcpFrontend, UdpFrontend},
     tags::{ClusterTagFold, ClusterTags},
+    trusted_sources::TrustedSources,
 };
 
 /// To use throughout Sōzu
@@ -1817,6 +1818,10 @@ impl ConfigState {
         if let Some(v) = listener.forwarded_headers {
             validate_forwarded_headers(v)?;
         }
+        validate_proxy_protocol_trusted_sources(
+            &listener.proxy_protocol_trusted_sources,
+            listener.expect_proxy,
+        )?;
         let address = validated_listener_key(listener.listener_key())?;
         let before = self.http_listeners.len();
         match self.http_listeners.entry(address.clone()) {
@@ -1851,6 +1856,10 @@ impl ConfigState {
         if let Some(v) = listener.forwarded_headers {
             validate_forwarded_headers(v)?;
         }
+        validate_proxy_protocol_trusted_sources(
+            &listener.proxy_protocol_trusted_sources,
+            listener.expect_proxy,
+        )?;
         let address = validated_listener_key(listener.listener_key())?;
         let before = self.https_listeners.len();
         match self.https_listeners.entry(address.clone()) {
@@ -1880,6 +1889,10 @@ impl ConfigState {
     }
 
     fn add_tcp_listener(&mut self, listener: &TcpListenerConfig) -> Result<(), StateError> {
+        validate_proxy_protocol_trusted_sources(
+            &listener.proxy_protocol_trusted_sources,
+            listener.expect_proxy,
+        )?;
         let address = validated_listener_key(listener.listener_key())?;
         let before = self.tcp_listeners.len();
         match self.tcp_listeners.entry(address.clone()) {
@@ -2029,6 +2042,13 @@ impl ConfigState {
         if let Some(v) = patch.forwarded_headers {
             validate_forwarded_headers(v)?;
         }
+        let current = &self.http_listeners[&key];
+        validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &current.proxy_protocol_trusted_sources,
+            current.expect_proxy,
+        )?;
 
         let listener = self
             .http_listeners
@@ -2041,6 +2061,9 @@ impl ConfigState {
         }
         if let Some(v) = patch.expect_proxy {
             listener.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            listener.proxy_protocol_trusted_sources = v.sources.to_owned();
         }
         if let Some(ref v) = patch.sticky_name {
             listener.sticky_name = v.to_owned();
@@ -2206,6 +2229,13 @@ impl ConfigState {
         if let Some(ref hsts) = patch.hsts {
             validate_hsts_patch(hsts)?;
         }
+        let current = &self.https_listeners[&key];
+        validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &current.proxy_protocol_trusted_sources,
+            current.expect_proxy,
+        )?;
 
         let listener = self
             .https_listeners
@@ -2218,6 +2248,9 @@ impl ConfigState {
         }
         if let Some(v) = patch.expect_proxy {
             listener.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            listener.proxy_protocol_trusted_sources = v.sources.to_owned();
         }
         if let Some(ref v) = patch.sticky_name {
             listener.sticky_name = v.to_owned();
@@ -2344,6 +2377,13 @@ impl ConfigState {
             patch.address.into(),
             ObjectKind::TcpListener,
         )?;
+        let current = &self.tcp_listeners[&key];
+        validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &current.proxy_protocol_trusted_sources,
+            current.expect_proxy,
+        )?;
         let listener = self
             .tcp_listeners
             .get_mut(&key)
@@ -2354,6 +2394,9 @@ impl ConfigState {
         }
         if let Some(v) = patch.expect_proxy {
             listener.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            listener.proxy_protocol_trusted_sources = v.sources.to_owned();
         }
         if let Some(v) = patch.front_timeout {
             listener.front_timeout = v;
@@ -5291,6 +5334,64 @@ pub fn validate_forwarded_headers(value: i32) -> Result<(), StateError> {
             field: "forwarded_headers",
             reason: "must be one of both, x_forwarded, rfc7239, none",
         })
+}
+
+/// Validate the `proxy_protocol_trusted_sources` a TCP, HTTP or HTTPS
+/// listener would hold next to `expect_proxy`, and return the list parsed:
+///
+/// - every entry parses as an IP address or a CIDR network, and the list is
+///   bounded ([`TrustedSources::parse`]);
+/// - a list that names someone goes with `expect_proxy`. A worker enforces a
+///   non-empty list on every connection it accepts, whatever `expect_proxy`
+///   says, so that a list can never be held and ignored; without this check a
+///   listener that reads no PROXY protocol header would turn into a plain
+///   source filter by accident.
+///
+/// The main process and the workers both call this, the workers when they
+/// build a listener (`HttpListener::new` in `lib/src/http.rs`, and its HTTPS
+/// and TCP counterparts), so both refuse the same lists.
+///
+/// The reason is a fixed text, as for every [`StateError::InvalidValue`]:
+/// `sozu` checks the entries itself before it sends them, and reports which
+/// one is wrong.
+pub fn validate_proxy_protocol_trusted_sources(
+    sources: &[String],
+    expect_proxy: bool,
+) -> Result<TrustedSources, StateError> {
+    let parsed = TrustedSources::parse(sources).map_err(|_| StateError::InvalidValue {
+        field: "proxy_protocol_trusted_sources",
+        reason: "each entry must be an IP address or a network in CIDR notation with no bit set past its prefix (192.0.2.7, 10.0.0.0/8, fd00::/8), 1024 entries at most",
+    })?;
+    if !parsed.is_empty() && !expect_proxy {
+        return Err(StateError::InvalidValue {
+            field: "proxy_protocol_trusted_sources",
+            reason: "a list that names a source requires expect_proxy on the listener; to turn expect_proxy off, send an empty list in the same patch",
+        });
+    }
+    Ok(parsed)
+}
+
+/// [`validate_proxy_protocol_trusted_sources`] for a listener patch: checks
+/// the list and the `expect_proxy` the listener would hold once the patch is
+/// applied, each taken from the patch when it carries one and from the
+/// listener as it is otherwise, and returns that list parsed.
+///
+/// `None` for a patch that touches neither field: what the listener holds
+/// was checked when it was stored, and stays as it is.
+pub fn validate_proxy_protocol_trusted_sources_patch(
+    sources: Option<&ProxyProtocolTrustedSources>,
+    expect_proxy: Option<bool>,
+    current_sources: &[String],
+    current_expect_proxy: bool,
+) -> Result<Option<TrustedSources>, StateError> {
+    if sources.is_none() && expect_proxy.is_none() {
+        return Ok(None);
+    }
+    validate_proxy_protocol_trusted_sources(
+        sources.map_or(current_sources, |patch| &patch.sources),
+        expect_proxy.unwrap_or(current_expect_proxy),
+    )
+    .map(Some)
 }
 
 /// TCP and UDP frontends are keyed by cluster id: with a cluster filter, look
@@ -14267,6 +14368,408 @@ mod tests {
                 .expect("could not load a saved request");
         }
         check(&loaded, "loaded state");
+    }
+
+    /// The three listeners of the `proxy_protocol_trusted_sources` tests, each
+    /// with `expect_proxy` set, and their addresses (TCP, HTTP, HTTPS).
+    fn state_with_expect_proxy_listeners() -> (ConfigState, [SocketAddress; 3]) {
+        let tcp_addr = SocketAddress::new_v4(0, 0, 0, 0, 9000);
+        let http_addr = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let https_addr = SocketAddress::new_v4(0, 0, 0, 0, 8443);
+        let mut state = ConfigState::new();
+        for request in [
+            RequestType::AddTcpListener(TcpListenerConfig {
+                expect_proxy: true,
+                ..make_tcp_listener(tcp_addr)
+            }),
+            RequestType::AddHttpListener(HttpListenerConfig {
+                expect_proxy: true,
+                ..make_http_listener(http_addr)
+            }),
+            RequestType::AddHttpsListener(HttpsListenerConfig {
+                expect_proxy: true,
+                ..make_https_listener(https_addr)
+            }),
+        ] {
+            state
+                .dispatch(&request.into())
+                .expect("an expect_proxy listener is accepted");
+        }
+        (state, [tcp_addr, http_addr, https_addr])
+    }
+
+    /// A patch of `proxy_protocol_trusted_sources` on each of the three
+    /// listener kinds, carrying `sources`.
+    fn trusted_sources_patches(
+        [tcp_addr, http_addr, https_addr]: [SocketAddress; 3],
+        sources: &[&str],
+    ) -> [RequestType; 3] {
+        let sources = || {
+            Some(ProxyProtocolTrustedSources {
+                sources: sources.iter().map(|&source| source.to_owned()).collect(),
+            })
+        };
+        [
+            RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                address: tcp_addr,
+                proxy_protocol_trusted_sources: sources(),
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                address: http_addr,
+                proxy_protocol_trusted_sources: sources(),
+                ..Default::default()
+            }),
+            RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                address: https_addr,
+                proxy_protocol_trusted_sources: sources(),
+                ..Default::default()
+            }),
+        ]
+    }
+
+    /// The `proxy_protocol_trusted_sources` the state holds for the three
+    /// listeners (TCP, HTTP, HTTPS).
+    fn trusted_sources_of(
+        state: &ConfigState,
+        [tcp_addr, http_addr, https_addr]: [SocketAddress; 3],
+    ) -> [Vec<String>; 3] {
+        [
+            state.tcp_listeners[&ListenerKey::from(tcp_addr)]
+                .proxy_protocol_trusted_sources
+                .to_owned(),
+            state.http_listeners[&ListenerKey::from(http_addr)]
+                .proxy_protocol_trusted_sources
+                .to_owned(),
+            state.https_listeners[&ListenerKey::from(https_addr)]
+                .proxy_protocol_trusted_sources
+                .to_owned(),
+        ]
+    }
+
+    /// A `proxy_protocol_trusted_sources` patch is recorded on TCP, HTTP and
+    /// HTTPS listeners, a patch without the field keeps the list, an empty
+    /// list clears it, and the list survives `generate_requests` (the replay
+    /// a new worker receives on upgrade or restart) and the JSON of a saved
+    /// state. A worker restarted without it would accept a PROXY protocol
+    /// header from any peer again.
+    ///
+    /// TO SEE THIS RED: drop the `proxy_protocol_trusted_sources` write of
+    /// `ConfigState::update_tcp_listener`. The patched TCP listener then
+    /// holds an empty list.
+    #[test]
+    fn update_listener_trusted_sources_are_recorded_and_survive_replay() {
+        let (mut state, addresses) = state_with_expect_proxy_listeners();
+        let [tcp_addr, _, _] = addresses;
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [const { Vec::<String>::new() }; 3],
+            "a listener added without the key trusts any peer"
+        );
+
+        for request in trusted_sources_patches(addresses, &["192.0.2.7", "10.0.0.0/8"]) {
+            state
+                .dispatch(&request.into())
+                .expect("a proxy_protocol_trusted_sources patch is accepted");
+        }
+        // A patch without the field preserves the list just patched in.
+        state
+            .dispatch(
+                &RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                    address: tcp_addr,
+                    front_timeout: Some(5),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("a patch of another field is accepted");
+
+        let listed = ["192.0.2.7".to_owned(), "10.0.0.0/8".to_owned()].to_vec();
+        let check = |state: &ConfigState, origin: &str| {
+            assert_eq!(
+                trusted_sources_of(state, addresses),
+                [listed.to_owned(), listed.to_owned(), listed.to_owned()],
+                "{origin}"
+            );
+        };
+        check(&state, "patched state");
+
+        let mut replayed = ConfigState::new();
+        for request in state.generate_requests() {
+            replayed
+                .dispatch(&request)
+                .expect("could not replay generated request");
+        }
+        check(&replayed, "replayed state");
+
+        let json = serde_json::to_string(&state.generate_requests()).expect("serializes");
+        let saved: Vec<Request> = serde_json::from_str(&json).expect("deserializes");
+        let mut loaded = ConfigState::new();
+        for request in saved {
+            loaded
+                .dispatch(&request)
+                .expect("could not load a saved request");
+        }
+        check(&loaded, "loaded state");
+
+        // An empty list is a value, not an absent field: it clears the key.
+        for request in trusted_sources_patches(addresses, &[]) {
+            state
+                .dispatch(&request.into())
+                .expect("an empty proxy_protocol_trusted_sources patch is accepted");
+        }
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [const { Vec::<String>::new() }; 3],
+            "an empty list in a patch lets any peer send the header again"
+        );
+    }
+
+    /// The main process refuses the list every worker would refuse, when a
+    /// listener is added and when it is patched, and a refused request leaves
+    /// the state as it was. Recorded, such a list would be replayed to every
+    /// new worker, which would refuse the listener.
+    ///
+    /// TO SEE THIS RED: make `validate_proxy_protocol_trusted_sources` skip
+    /// `TrustedSources::parse`. The listener is then stored with
+    /// `10.1.2.3/8`.
+    #[test]
+    fn a_trusted_sources_list_that_does_not_parse_is_refused() {
+        let is_refused = |result: Result<(), StateError>, case: &str| {
+            assert!(
+                matches!(
+                    result,
+                    Err(StateError::InvalidValue {
+                        field: "proxy_protocol_trusted_sources",
+                        ..
+                    })
+                ),
+                "{case}: {result:?}"
+            );
+        };
+        let too_many: Vec<String> = (0..=crate::trusted_sources::MAX_TRUSTED_SOURCES)
+            .map(|n| format!("10.{}.{}.0/24", n / 256, n % 256))
+            .collect();
+
+        // Added.
+        let addr = SocketAddress::new_v4(0, 0, 0, 0, 9100);
+        for (sources, case) in [
+            (vec!["10.1.2.3/8".to_owned()], "host bits set"),
+            (
+                vec!["192.0.2.7".to_owned(), "proxy.example".to_owned()],
+                "a name",
+            ),
+            (too_many.to_owned(), "too many entries"),
+        ] {
+            let mut state = ConfigState::new();
+            is_refused(
+                state.dispatch(
+                    &RequestType::AddTcpListener(TcpListenerConfig {
+                        expect_proxy: true,
+                        proxy_protocol_trusted_sources: sources.to_owned(),
+                        ..make_tcp_listener(addr)
+                    })
+                    .into(),
+                ),
+                &format!("added TCP listener, {case}"),
+            );
+            is_refused(
+                state.dispatch(
+                    &RequestType::AddHttpListener(HttpListenerConfig {
+                        expect_proxy: true,
+                        proxy_protocol_trusted_sources: sources.to_owned(),
+                        ..make_http_listener(addr)
+                    })
+                    .into(),
+                ),
+                &format!("added HTTP listener, {case}"),
+            );
+            is_refused(
+                state.dispatch(
+                    &RequestType::AddHttpsListener(HttpsListenerConfig {
+                        expect_proxy: true,
+                        proxy_protocol_trusted_sources: sources,
+                        ..make_https_listener(addr)
+                    })
+                    .into(),
+                ),
+                &format!("added HTTPS listener, {case}"),
+            );
+            assert!(
+                state.tcp_listeners.is_empty()
+                    && state.http_listeners.is_empty()
+                    && state.https_listeners.is_empty(),
+                "{case}: a refused listener must not be stored"
+            );
+        }
+
+        // Patched.
+        let (mut state, addresses) = state_with_expect_proxy_listeners();
+        for request in trusted_sources_patches(addresses, &["192.0.2.7"]) {
+            state.dispatch(&request.into()).expect("a valid list");
+        }
+        let before = trusted_sources_of(&state, addresses);
+        for request in trusted_sources_patches(addresses, &["192.0.2.7", "10.1.2.3/8"]) {
+            is_refused(state.dispatch(&request.into()), "patched listener");
+        }
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            before,
+            "a refused patch must leave the list as it was"
+        );
+    }
+
+    /// A list that names a source exists only on a listener with
+    /// `expect_proxy`: the state refuses to add one without it, to patch one
+    /// in without it, and to turn `expect_proxy` off under it. A worker
+    /// enforces a non-empty list on every accepted connection whatever
+    /// `expect_proxy` says, so a list left behind would silently turn the
+    /// listener into a source filter. Both fields in one patch are judged
+    /// together, as the listener would hold them.
+    ///
+    /// TO SEE THIS RED: drop the `!parsed.is_empty() && !expect_proxy` check
+    /// of `validate_proxy_protocol_trusted_sources`. Every refusal below is
+    /// then accepted.
+    #[test]
+    fn a_trusted_sources_list_requires_expect_proxy_on_the_listener() {
+        let is_refused = |result: Result<(), StateError>, case: &str| {
+            assert!(
+                matches!(
+                    result,
+                    Err(StateError::InvalidValue {
+                        field: "proxy_protocol_trusted_sources",
+                        ..
+                    })
+                ),
+                "{case}: {result:?}"
+            );
+        };
+        let listed = || vec!["192.0.2.7".to_owned()];
+        let wrapped = || Some(ProxyProtocolTrustedSources { sources: listed() });
+        let cleared = || Some(ProxyProtocolTrustedSources { sources: vec![] });
+
+        // Added without expect_proxy.
+        let addr = SocketAddress::new_v4(0, 0, 0, 0, 9100);
+        let mut state = ConfigState::new();
+        is_refused(
+            state.dispatch(
+                &RequestType::AddTcpListener(TcpListenerConfig {
+                    proxy_protocol_trusted_sources: listed(),
+                    ..make_tcp_listener(addr)
+                })
+                .into(),
+            ),
+            "added TCP listener",
+        );
+        is_refused(
+            state.dispatch(
+                &RequestType::AddHttpListener(HttpListenerConfig {
+                    proxy_protocol_trusted_sources: listed(),
+                    ..make_http_listener(addr)
+                })
+                .into(),
+            ),
+            "added HTTP listener",
+        );
+        is_refused(
+            state.dispatch(
+                &RequestType::AddHttpsListener(HttpsListenerConfig {
+                    proxy_protocol_trusted_sources: listed(),
+                    ..make_https_listener(addr)
+                })
+                .into(),
+            ),
+            "added HTTPS listener",
+        );
+
+        // Patched in on a listener without expect_proxy: refused alone,
+        // accepted with expect_proxy in the same patch.
+        let tcp_addr = SocketAddress::new_v4(0, 0, 0, 0, 9000);
+        let http_addr = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let https_addr = SocketAddress::new_v4(0, 0, 0, 0, 8443);
+        let addresses = [tcp_addr, http_addr, https_addr];
+        for request in [
+            RequestType::AddTcpListener(make_tcp_listener(tcp_addr)),
+            RequestType::AddHttpListener(make_http_listener(http_addr)),
+            RequestType::AddHttpsListener(make_https_listener(https_addr)),
+        ] {
+            state.dispatch(&request.into()).expect("a plain listener");
+        }
+        for request in trusted_sources_patches(addresses, &["192.0.2.7"]) {
+            is_refused(
+                state.dispatch(&request.into()),
+                "list patched in without expect_proxy",
+            );
+        }
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [const { Vec::<String>::new() }; 3],
+            "a refused patch must not record its list"
+        );
+        let both = |expect_proxy: bool, sources: Option<ProxyProtocolTrustedSources>| {
+            [
+                RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                    address: tcp_addr,
+                    expect_proxy: Some(expect_proxy),
+                    proxy_protocol_trusted_sources: sources.to_owned(),
+                    ..Default::default()
+                }),
+                RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                    address: http_addr,
+                    expect_proxy: Some(expect_proxy),
+                    proxy_protocol_trusted_sources: sources.to_owned(),
+                    ..Default::default()
+                }),
+                RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                    address: https_addr,
+                    expect_proxy: Some(expect_proxy),
+                    proxy_protocol_trusted_sources: sources,
+                    ..Default::default()
+                }),
+            ]
+        };
+        for request in both(true, wrapped()) {
+            state
+                .dispatch(&request.into())
+                .expect("expect_proxy and the list in one patch are accepted");
+        }
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [listed(), listed(), listed()]
+        );
+
+        // expect_proxy turned off under the list: refused alone, and the
+        // listener keeps both; accepted with an empty list in the same patch.
+        for request in both(false, None) {
+            is_refused(
+                state.dispatch(&request.into()),
+                "expect_proxy turned off under a list",
+            );
+        }
+        assert!(
+            state.tcp_listeners[&ListenerKey::from(tcp_addr)].expect_proxy
+                && state.http_listeners[&ListenerKey::from(http_addr)].expect_proxy
+                && state.https_listeners[&ListenerKey::from(https_addr)].expect_proxy,
+            "a refused patch must leave expect_proxy as it was"
+        );
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [listed(), listed(), listed()]
+        );
+        for request in both(false, cleared()) {
+            state
+                .dispatch(&request.into())
+                .expect("expect_proxy off with the list cleared is accepted");
+        }
+        assert!(
+            !state.tcp_listeners[&ListenerKey::from(tcp_addr)].expect_proxy
+                && !state.http_listeners[&ListenerKey::from(http_addr)].expect_proxy
+                && !state.https_listeners[&ListenerKey::from(https_addr)].expect_proxy
+        );
+        assert_eq!(
+            trusted_sources_of(&state, addresses),
+            [const { Vec::<String>::new() }; 3]
+        );
     }
 
     // ── update_tcp_listener ────────────────────────────────────────────────────

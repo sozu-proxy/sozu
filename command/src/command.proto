@@ -503,6 +503,10 @@ message UpdateHttpListenerConfig {
     // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
     // HttpListenerConfig. 0 restores the immediate close.
     optional uint32 drain_timeout_seconds           = 45;
+    // Replaces the peers allowed to send a PROXY protocol header — see
+    // HttpListenerConfig. An empty list lets any peer send one again.
+    // Affects new connections only.
+    optional ProxyProtocolTrustedSources proxy_protocol_trusted_sources = 46;
 }
 
 // Partial-update patch for a running HTTPS listener.
@@ -620,6 +624,19 @@ message UpdateHttpsListenerConfig {
     // Soft-stop drain of upgraded (WebSocket) sessions, in seconds — see
     // HttpsListenerConfig. 0 restores the immediate close.
     optional uint32 drain_timeout_seconds           = 46;
+    // Replaces the peers allowed to send a PROXY protocol header — see
+    // HttpListenerConfig. An empty list lets any peer send one again.
+    // Affects new connections only.
+    optional ProxyProtocolTrustedSources proxy_protocol_trusted_sources = 47;
+}
+
+// The peers allowed to send a PROXY protocol header to a listener, as carried
+// by an `Update{Http,Https,Tcp}ListenerConfig` patch. A message of its own
+// because a `repeated` field has no presence: without it a patch could not
+// tell "leave the list alone" from "empty it". Same meaning and syntax as the
+// `proxy_protocol_trusted_sources` field of `HttpListenerConfig`.
+message ProxyProtocolTrustedSources {
+    repeated string sources = 1;
 }
 
 // The client authentication policy of an HTTPS listener, as carried by an
@@ -654,6 +671,10 @@ message UpdateTcpListenerConfig {
     // Soft-stop drain of TCP sessions, in seconds — see TcpListenerConfig.
     // 0 restores the immediate close.
     optional uint32 drain_timeout_seconds = 7;
+    // Replaces the peers allowed to send a PROXY protocol header — see
+    // HttpListenerConfig. An empty list lets any peer send one again.
+    // Affects new connections only.
+    optional ProxyProtocolTrustedSources proxy_protocol_trusted_sources = 8;
 }
 
 // Partial-update patch for a running UDP listener.
@@ -832,6 +853,19 @@ message HttpListenerConfig {
     // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
     // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
     optional uint32 drain_timeout_seconds = 39;
+    // The peers allowed to send this listener a PROXY protocol header, each
+    // an IP address (`192.0.2.7`, `2001:db8::7`) or a network in CIDR notation
+    // whose host bits are zero (`10.0.0.0/8`, `fd00::/8`). Only read when
+    // `expect_proxy` is set. With `expect_proxy`, the address a PROXY header
+    // carries replaces the peer's in the logs, in the forwarding headers, in
+    // per-address limits and towards the backend, so whoever may send one
+    // chooses the client address Sōzu reports. A connection accepted from a
+    // peer outside this list is closed at once, before a byte is read, and
+    // counted in `proxy_protocol.untrusted_source`. An IPv4 peer of a
+    // dual-stack socket (`::ffff:a.b.c.d`) is matched as IPv4. Empty, the
+    // default: any peer may send the header, as before this field existed, so
+    // the listener must then be reachable by the trusted load balancer only.
+    repeated string proxy_protocol_trusted_sources = 40;
 }
 
 // details of an HTTPS listener
@@ -1030,6 +1064,10 @@ message HttpsListenerConfig {
     // HTTP/1.x and HTTP/2 sessions are not affected: they drain under their
     // own rules (h2_graceful_shutdown_deadline_seconds for HTTP/2).
     optional uint32 drain_timeout_seconds = 54;
+    // The peers allowed to send this listener a PROXY protocol header — see
+    // HttpListenerConfig. Only read when `expect_proxy` is set. Empty: any
+    // peer may send it.
+    repeated string proxy_protocol_trusted_sources = 55;
 }
 
 // details of an TCP listener
@@ -1070,6 +1108,10 @@ message TcpListenerConfig {
     // when this deadline elapses. Absent or 0: the session closes on the
     // first pass of the soft stop, as it always has.
     optional uint32 drain_timeout_seconds = 11;
+    // The peers allowed to send this listener a PROXY protocol header — see
+    // HttpListenerConfig. Only read when `expect_proxy` is set. Empty: any
+    // peer may send it.
+    repeated string proxy_protocol_trusted_sources = 12;
 }
 
 // details of a UDP listener

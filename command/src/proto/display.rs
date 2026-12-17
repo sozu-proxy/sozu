@@ -722,6 +722,7 @@ pub fn print_listeners(listeners_list: &ListenersList) -> Result<(), DisplayErro
             "interface",
             "public address",
             "expect proxy",
+            "proxy protocol trusted sources",
             "front timeout",
             "back timeout",
             "connect timeout",
@@ -734,6 +735,7 @@ pub fn print_listeners(listeners_list: &ListenersList) -> Result<(), DisplayErro
                 tcp_listener.interface.as_deref().unwrap_or("-"),
                 format!("{:?}", tcp_listener.public_address),
                 tcp_listener.expect_proxy,
+                trusted_sources_cell(&tcp_listener.proxy_protocol_trusted_sources),
                 tcp_listener.front_timeout,
                 tcp_listener.back_timeout,
                 tcp_listener.connect_timeout,
@@ -1351,6 +1353,17 @@ fn add_client_auth_rows(
     table.add_row(row!["client CA CRLs", client_ca_crls.len()]);
 }
 
+/// The `proxy_protocol_trusted_sources` of a listener, one entry per line.
+/// An empty list reads `any`: it is the absence of a restriction, which a
+/// blank cell would not say.
+fn trusted_sources_cell(sources: &[String]) -> String {
+    if sources.is_empty() {
+        "any".to_owned()
+    } else {
+        sources.join("\n")
+    }
+}
+
 fn list_string_vec(vec: &[String]) -> String {
     let mut output = String::new();
     for item in vec.iter() {
@@ -1435,6 +1448,10 @@ impl Display for HttpListenerConfig {
             table.add_row(http_answer_row);
         }
         table.add_row(row!["expect proxy", self.expect_proxy]);
+        table.add_row(row![
+            "proxy protocol trusted sources",
+            trusted_sources_cell(&self.proxy_protocol_trusted_sources),
+        ]);
         table.add_row(row!["sticky name", self.sticky_name]);
         table.add_row(row!["front timeout", self.front_timeout]);
         table.add_row(row!["back timeout", self.back_timeout]);
@@ -1521,6 +1538,10 @@ impl Display for HttpsListenerConfig {
         ]);
         table.add_row(row!["key", format!("{:?}", self.key),]);
         table.add_row(row!["expect proxy", self.expect_proxy]);
+        table.add_row(row![
+            "proxy protocol trusted sources",
+            trusted_sources_cell(&self.proxy_protocol_trusted_sources),
+        ]);
         table.add_row(row!["sticky name", self.sticky_name]);
         table.add_row(row!["front timeout", self.front_timeout]);
         table.add_row(row!["back timeout", self.back_timeout]);

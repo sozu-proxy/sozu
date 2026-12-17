@@ -282,7 +282,13 @@ That address feeds the `client.connect.per_source.*` counter and is handed to
 `create_session`, which seeds the session with it: nothing on the accept path
 calls `getpeername(2)` ([#1586](https://github.com/sozu-proxy/sozu/issues/1586)).
 On an expect-proxy listener it stays the network peer (the load balancer); the
-client address comes from the PROXY header when the session upgrades.
+client address comes from the PROXY header when the session upgrades. That
+network peer is what `proxy_protocol_trusted_sources` is matched against: a
+listener that names its sources closes a connection from any other peer inside
+its own `accept` (`ProxySourceGate::refuse`,
+`lib/src/protocol/proxy_protocol/source.rs`), for one `close(2)`, and takes the
+next one, so such a connection never reaches the queue. For an admitted
+connection the check reads no socket and makes no system call.
 
 Sessions are *not* created inside the accept loop. `Server::create_sessions`
 drains the queue later in the same turn, newest first, and drops connections
