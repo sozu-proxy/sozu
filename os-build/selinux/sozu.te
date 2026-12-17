@@ -1,10 +1,10 @@
-policy_module(sozu, 0.2.0)
+policy_module(sozu, 0.2.1)
 require {
 	type init_t;
 	type sozu_exec_t;
 	type sozu_var_run_t;
 	type websm_port_t;
-	class file { execute execute_no_trans map open read write };
+	class file { create execute execute_no_trans getattr map open read rename unlink write };
 	class dir { add_name remove_name };
 	class sock_file { create setattr unlink };
 	class tcp_socket name_connect;
@@ -13,7 +13,8 @@ require {
 #============= init_t ==============
 allow init_t sozu_exec_t:file { execute execute_no_trans map open read };
 allow init_t sozu_var_run_t:dir { add_name remove_name };
-allow init_t sozu_var_run_t:file { create open read write };
+# `sozu state save` writes a new file and renames it over the saved state.
+allow init_t sozu_var_run_t:file { create getattr open read rename unlink write };
 allow init_t sozu_var_run_t:sock_file { create setattr unlink };
 allow init_t websm_port_t:tcp_socket name_connect;
 

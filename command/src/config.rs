@@ -50,10 +50,11 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
-    fs::{File, create_dir_all, metadata},
+    fs::{File, OpenOptions, create_dir_all, metadata},
     io::{ErrorKind, Read},
     net::{SocketAddr, ToSocketAddrs},
     ops::Range,
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 
@@ -6713,11 +6714,19 @@ impl Config {
         match metadata(path) {
             Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
                 info!("Create an empty state file at '{}'", path);
-                File::create(path).map_err(|io_error| {
-                    ConfigError::SaveStatePath(format!(
-                        "failed to create state file '{path:?}': {io_error}"
-                    ))
-                })?;
+                // `sozu state save` fills this file with TLS private keys:
+                // it is its owner's only, from its first byte.
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(path)
+                    .map_err(|io_error| {
+                        ConfigError::SaveStatePath(format!(
+                            "failed to create state file '{path:?}': {io_error}"
+                        ))
+                    })?;
             }
             _ => {}
         }

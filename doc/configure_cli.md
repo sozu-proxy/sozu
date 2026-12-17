@@ -364,6 +364,8 @@ If sozu configurations (clusters, frontends & backends) are not written in the c
 sozu --config /etc/sozu/config.toml state save --file state.json
 ```
 
+The main process writes the file, not the CLI: a relative path is resolved against the main process's working directory. The dump holds every TLS private key and every cluster's Basic-auth hashes, so it is written to a new file with mode `0600`, then renamed over the destination. The main process therefore needs write access to the destination's directory, and a destination that exists must be a regular file: a symbolic link is not followed, and a device, a FIFO or a directory is refused.
+
 Then shutdown gracefully sozu:
 
 ```bash
