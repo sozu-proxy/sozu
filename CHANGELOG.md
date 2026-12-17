@@ -45,6 +45,16 @@
 
 - **BREAKING (library API).** In `sozu-command-lib`, `RedirectPolicy` gains `Answer`, `request::RequestType` gains `AddHttpFrontendWithAnswer` and `AddHttpsFrontendWithAnswer`, `config::ConfigError` gains `InvalidAnswerPolicy { frontend, reason }`, and `RequestHttpFrontend`, `response::HttpFrontend`, `config::HttpFrontendConfig` and `config::FileClusterFrontendConfig` gain `answer_status`, so a struct literal without `..Default::default()` no longer compiles; `config::validate_answer_policy` and `config::FRONTEND_ANSWER_STATUSES` are new. In `sozu-lib`, `RetrieveClusterError` gains `FrontendAnswer(u16)`, `router::RouterError` gains `InvalidAnswerPolicy`, `protocol::kawa_h1::DefaultAnswer` gains `Answer403` and `Answer500`, and `router::Frontend` and `router::RouteResult` gain `answer_status`. None of these enums is `#[non_exhaustive]`, so an exhaustive `match` on any of them must handle the new variants.
 
+<!-- changelog-slot:state-save-private-file -->
+
+### Security
+
+- `sozu state save` leaves a file only its owner can read. The dump holds every TLS private key and every cluster's Basic-auth hashes, and the main process wrote it with `File::create`: mode `0644` under the usual umask, and whatever mode a destination that already existed had, such as the `0644` `/var/lib/sozu/state.json` the RPM pre-creates. Any local user could read it. The main process now writes the dump to a new `0600` file beside the destination, syncs it, and renames it over the destination, so the secrets never reach an inode another user could have opened beforehand, and a reader never sees a half-written dump. A `saved_state` file that does not exist at startup is created `0600` as well. Covered by `a_new_state_file_is_private_and_loads_back`, `a_world_readable_destination_is_replaced_not_rewritten`, `a_symbolic_link_is_refused_and_its_target_untouched`, `a_directory_or_a_socket_is_refused_and_kept`, `a_missing_directory_fails_the_save` and `the_client_is_told_of_a_save_and_of_a_refusal`.
+
+### Upgrade notes
+
+- `sozu state save` replaces the destination instead of rewriting it, which changes three things. The main process needs write access to the destination's directory, not only to an existing file. A destination that exists and is not a regular file is refused: a symbolic link is no longer followed, so name the file it points to, and a device, a FIFO or a directory is left in place. The saved file is always `0600` and owned by the main process's user, whatever the mode, owner and group of the file it replaces: a tool that read the dump through a group must be given access again after each save. State files written by an earlier release keep their mode until the next save, so run `chmod 600` on them, or save again.
+
 <!-- changelog-slot:frontend-position-default -->
 
 ### Security

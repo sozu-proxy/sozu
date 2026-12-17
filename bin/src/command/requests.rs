@@ -9,9 +9,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     env,
-    fs::File,
-    io::{ErrorKind, Read},
-    path::PathBuf,
+    fs::{File, Permissions},
+    io::{Error as IoError, ErrorKind, Read},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -1148,32 +1149,7 @@ fn save_state(server: &mut Server, client: &mut ClientSession, path: &str) {
     }
 
     debug!("saving state to file {}", &path.display());
-    let mut file = match File::create(&path) {
-        Ok(file) => file,
-        Err(error) => {
-            let (verb, counter) = audit_verb!("state_saved");
-            audit_emit_inline(
-                server,
-                client,
-                EventKind::StateSaved,
-                verb,
-                counter,
-                format!("file:{}", path.display()),
-                AuditResult::Err,
-                AuditExtras {
-                    error_code: Some(AuditErrorCode::IoError),
-                    ..Default::default()
-                },
-            );
-            client.finish_failure(format!(
-                "Cannot create file at path {}: {error}",
-                path.display()
-            ));
-            return;
-        }
-    };
-
-    match server.state.write_requests_to_file(&mut file) {
+    match write_state_file(&server.state, &path) {
         Ok(count) => {
             let (verb, counter) = audit_verb!("state_saved");
             audit_emit_inline(
@@ -1206,9 +1182,78 @@ fn save_state(server: &mut Server, client: &mut ClientSession, path: &str) {
                     ..Default::default()
                 },
             );
-            client.finish_failure(format!("Failed writing state to file: {error}"));
+            client.finish_failure(error.to_string());
         }
     }
+}
+
+/// The mode of a saved state file: its owner only.
+const STATE_FILE_MODE: u32 = 0o600;
+
+/// Why `write_state_file` produced no file.
+#[derive(thiserror::Error, Debug)]
+enum SaveStateError {
+    #[error(
+        "Refusing to save the state to {0}: it exists and is not a regular file (a symbolic link is not followed)"
+    )]
+    NotARegularFile(PathBuf),
+    #[error("Cannot create file at path {0}: {1}")]
+    Create(PathBuf, IoError),
+    #[error("Failed writing state to file: {0}")]
+    Write(sozu_command_lib::state::StateError),
+    #[error("Failed writing state to file: could not move it to {0}: {1}")]
+    Persist(PathBuf, IoError),
+}
+
+/// Write the state to `path`, readable by its owner only.
+///
+/// The dump holds every TLS private key and every cluster's Basic-auth hashes.
+/// It is written to a new `0o600` file beside `path`, synced, then renamed
+/// over `path`, so the secrets only ever reach an inode nobody else could
+/// open: writing in place would hand them to whoever holds a descriptor on a
+/// destination that pre-existed with a wider mode, as the packaged
+/// `/var/lib/sozu/state.json` did. A reader also never sees a half-written
+/// dump.
+///
+/// `rename(2)` replaces whatever directory entry `path` names, so a
+/// destination that exists must be a regular file: a symbolic link is not
+/// followed, and a device, a FIFO or a directory is refused instead of being
+/// replaced.
+fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize, SaveStateError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(SaveStateError::NotARegularFile(path.to_owned()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(SaveStateError::Create(path.to_owned(), error)),
+    }
+    // Only `/` has no parent, and it is not a regular file.
+    let Some(directory) = path.parent() else {
+        return Err(SaveStateError::NotARegularFile(path.to_owned()));
+    };
+
+    // `O_CREAT | O_EXCL` under a random name: never an existing file, never
+    // through a symbolic link. The umask can only narrow the mode further.
+    let mut file = tempfile::Builder::new()
+        .prefix(".sozu-state-")
+        .suffix(".tmp")
+        .permissions(Permissions::from_mode(STATE_FILE_MODE))
+        .tempfile_in(directory)
+        .map_err(|error| SaveStateError::Create(path.to_owned(), error))?;
+
+    // Dropping `file` on any error below removes the temporary file.
+    let count = state
+        .write_requests_to_file(file.as_file_mut())
+        .map_err(SaveStateError::Write)?;
+    file.persist(path)
+        .map_err(|persist| SaveStateError::Persist(path.to_owned(), persist.error))?;
+
+    // Make the rename durable. Best effort: the dump itself is already synced.
+    if let Ok(directory) = File::open(directory) {
+        let _ = directory.sync_all();
+    }
+    Ok(count)
 }
 
 /// change logging level on the main process, and on all workers
@@ -9785,5 +9830,221 @@ mod health_check_port_transition_tests {
             .into(),
         );
         assert!(conflicting.is_err(), "the state guard must stay in force");
+    }
+}
+
+/// `sozu state save` writes every TLS private key and every Basic-auth hash:
+/// who can read the file it leaves, and what it accepts to replace.
+#[cfg(test)]
+mod save_state_file_tests {
+    use std::{
+        fs::{self, File, Permissions},
+        io::{Read as _, Write as _},
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            net::UnixListener,
+        },
+        path::Path,
+    };
+
+    use sozu_command_lib::{
+        parser::parse_several_requests,
+        proto::command::{Cluster, Request, ResponseStatus, WorkerRequest, request::RequestType},
+        state::ConfigState,
+    };
+
+    use super::{
+        SaveStateError,
+        load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
+        save_state, write_state_file,
+    };
+
+    fn state_with_a_cluster() -> ConfigState {
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&Request::from(RequestType::AddCluster(Cluster {
+                cluster_id: "saved-cluster".to_owned(),
+                ..Default::default()
+            })))
+            .expect("the cluster is accepted");
+        state
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("the file exists").mode() & 0o777
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .expect("a readable directory")
+            .map(|entry| {
+                entry
+                    .expect("a directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_new_state_file_is_private_and_loads_back() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("state.json");
+
+        let count = write_state_file(&state_with_a_cluster(), &path).expect("the save succeeds");
+
+        assert_eq!(count, 1);
+        // The umask may narrow the mode further; nothing may widen it.
+        assert_eq!(mode(&path) & 0o177, 0, "group and others get nothing");
+        assert_eq!(
+            entries(directory.path()),
+            ["state.json"],
+            "no temporary file is left beside the dump"
+        );
+        let bytes = fs::read(&path).expect("the owner reads the dump");
+        let (rest, requests) =
+            parse_several_requests::<WorkerRequest>(&bytes).expect("the dump parses");
+        assert!(rest.is_empty());
+        assert_eq!(requests.len(), 1);
+    }
+
+    /// TO SEE THIS RED: write the dump with `File::create(path)` again. The
+    /// mode stays `0o644`, the inode is the same, and the descriptor opened
+    /// before the save reads the whole dump.
+    #[test]
+    fn a_world_readable_destination_is_replaced_not_rewritten() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("state.json");
+        fs::write(&path, b"").expect("the packaged, empty state file");
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).expect("chmod");
+        let inode_before = fs::metadata(&path).expect("metadata").ino();
+        // Any local user can hold this descriptor before the operator saves.
+        let mut held_open = File::open(&path).expect("a reader of the old file");
+
+        write_state_file(&state_with_a_cluster(), &path).expect("the save succeeds");
+
+        assert_eq!(mode(&path) & 0o177, 0, "group and others get nothing");
+        assert_ne!(
+            fs::metadata(&path).expect("metadata").ino(),
+            inode_before,
+            "the dump is a new file, not the old one rewritten"
+        );
+        let mut leaked = Vec::new();
+        held_open
+            .read_to_end(&mut leaked)
+            .expect("reading the old file");
+        assert!(
+            leaked.is_empty(),
+            "a descriptor opened before the save must read nothing of the dump"
+        );
+        assert_eq!(entries(directory.path()), ["state.json"]);
+    }
+
+    #[test]
+    fn a_symbolic_link_is_refused_and_its_target_untouched() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let target = directory.path().join("target");
+        let link = directory.path().join("state.json");
+        fs::write(&target, b"untouched").expect("the link target");
+        symlink(&target, &link).expect("a symbolic link");
+
+        let refused = write_state_file(&state_with_a_cluster(), &link);
+
+        assert!(
+            matches!(refused, Err(SaveStateError::NotARegularFile(_))),
+            "got {refused:?}"
+        );
+        assert_eq!(fs::read(&target).expect("the target"), b"untouched");
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("the link")
+                .file_type()
+                .is_symlink(),
+            "the link is still a link"
+        );
+        assert_eq!(entries(directory.path()), ["state.json", "target"]);
+    }
+
+    #[test]
+    fn a_directory_or_a_socket_is_refused_and_kept() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let subdirectory = directory.path().join("subdirectory");
+        let socket = directory.path().join("socket");
+        fs::create_dir(&subdirectory).expect("a directory");
+        let _listener = UnixListener::bind(&socket).expect("a socket file");
+
+        for destination in [&subdirectory, &socket] {
+            let refused = write_state_file(&state_with_a_cluster(), destination);
+            assert!(
+                matches!(refused, Err(SaveStateError::NotARegularFile(_))),
+                "{}: got {refused:?}",
+                destination.display()
+            );
+        }
+
+        assert!(subdirectory.is_dir());
+        assert!(
+            !fs::symlink_metadata(&socket)
+                .expect("the socket")
+                .file_type()
+                .is_file(),
+            "the socket was not replaced by a regular file"
+        );
+        assert_eq!(entries(directory.path()), ["socket", "subdirectory"]);
+    }
+
+    #[test]
+    fn a_missing_directory_fails_the_save() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("missing").join("state.json");
+
+        let refused = write_state_file(&state_with_a_cluster(), &path);
+
+        assert!(
+            matches!(refused, Err(SaveStateError::Create(_, _))),
+            "got {refused:?}"
+        );
+        assert!(entries(directory.path()).is_empty());
+    }
+
+    /// The whole verb: the client is told, and what it reads is the outcome.
+    #[test]
+    fn the_client_is_told_of_a_save_and_of_a_refusal() {
+        let (mut hub, directory) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let path = directory.path().join("state.json");
+        let link = directory.path().join("link.json");
+        let mut target = File::create(directory.path().join("target")).expect("a file");
+        target.write_all(b"untouched").expect("write");
+        symlink(directory.path().join("target"), &link).expect("a symbolic link");
+
+        save_state(
+            &mut hub.server,
+            &mut client,
+            path.to_str().expect("a UTF-8 path"),
+        );
+        save_state(
+            &mut hub.server,
+            &mut client,
+            link.to_str().expect("a UTF-8 path"),
+        );
+
+        let responses = queued_responses(&client);
+        assert_eq!(responses.len(), 2, "one answer per request: {responses:?}");
+        assert_eq!(responses[0].status, ResponseStatus::Ok as i32);
+        assert!(responses[0].message.starts_with("Saved "), "{responses:?}");
+        assert_eq!(responses[1].status, ResponseStatus::Failure as i32);
+        assert!(
+            responses[1].message.contains("not a regular file"),
+            "{responses:?}"
+        );
+        assert_eq!(mode(&path) & 0o177, 0, "group and others get nothing");
+        assert_eq!(
+            fs::read(directory.path().join("target")).expect("the target"),
+            b"untouched"
+        );
     }
 }
