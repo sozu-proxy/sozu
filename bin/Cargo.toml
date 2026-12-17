@@ -53,9 +53,11 @@ thiserror = { workspace = true }
 
 sozu-command-lib = { workspace = true }
 sozu-lib = { workspace = true }
-# Only for `sozu exporter pulsar`, behind `exporter-pulsar`. Optional so a
-# default build links neither it nor tokio.
+# Only for the `exporter-*` and `connector-*` features. Optional so a default
+# build links none of them, nor tokio.
 sozu-pulsar-connector = { workspace = true, optional = true }
+sozu-pki-connector = { workspace = true, optional = true }
+sozu-prometheus-connector = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 
 # `sozu top` TUI dependencies. All optional; activated only by the `tui` Cargo
@@ -152,3 +154,15 @@ exporter-pulsar = ["dep:sozu-pulsar-connector", "dep:hostname"]
 # above — the connector crate owns every `async fn` behind a blocking entry
 # point — and off by default for the same reason.
 connector-pulsar = ["dep:sozu-pulsar-connector"]
+
+# `sozu connector pki` (#2002): watch a directory of PKI material and load the
+# certificates it holds into Sōzu. Same model and the same reason to be off by
+# default as `connector-pulsar`.
+connector-pki = ["dep:sozu-pki-connector"]
+
+# `sozu exporter prometheus` (#2002): serve Sōzu's metrics on `/metrics` in the
+# Prometheus exposition format. An EXPORTER rather than a connector because it
+# serves data out of Sōzu, where a connector feeds configuration in — the split
+# `exporter-pulsar` / `connector-pulsar` already draws, and the name
+# Prometheus' own ecosystem uses.
+exporter-prometheus = ["dep:sozu-prometheus-connector"]

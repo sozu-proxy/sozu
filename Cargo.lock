@@ -5558,6 +5558,8 @@ dependencies = [
  "socket2",
  "sozu-command-lib",
  "sozu-lib",
+ "sozu-pki-connector",
+ "sozu-prometheus-connector",
  "sozu-pulsar-connector",
  "tempfile",
  "termion",

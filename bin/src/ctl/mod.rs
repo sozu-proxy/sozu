@@ -45,6 +45,12 @@ pub enum CtlError {
     #[cfg(feature = "connector-pulsar")]
     #[error("the pulsar connector failed: {0}")]
     Connector(sozu_pulsar_connector::Error),
+    #[cfg(feature = "connector-pki")]
+    #[error("the pki connector failed: {0}")]
+    PkiConnector(sozu_pki_connector::Error),
+    #[cfg(feature = "exporter-prometheus")]
+    #[error("the prometheus exporter failed: {0}")]
+    PrometheusExporter(sozu_prometheus_connector::Error),
     #[error("failed to load config: {0}")]
     LoadConfig(ConfigError),
     #[error("could not create channel to Sōzu. Are you sure the proxy is up?: {0}")]
@@ -161,6 +167,29 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         return Ok(());
     }
 
+    // A connector and an exporter run WITHOUT a command-socket connection:
+    // `CommandManager::new` connects eagerly and would refuse to start
+    // whenever the proxy is down, which both are meant to outlive. They are
+    // dispatched here, before `get_config_file_path`, for a second reason:
+    // that call fails outright when neither `-c` nor the compile-time
+    // `SOZU_CONFIG` gives a path, and every one of these commands carries its
+    // own configuration file. From #2011 until this moved,
+    // `sozu connector pulsar -n connector.toml` exited with "Configuration
+    // file hasn't been specified" without ever reading that file.
+    //
+    // `cmd` is cloned rather than moved out of `args`, because
+    // `get_config_file_path` borrows the whole of `args` and the one arm that
+    // needs Sōzu's configuration calls it from inside `run_exporter`.
+    #[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
+    if let SubCmd::Connector { cmd } = &args.cmd {
+        return run_connector(cmd.to_owned());
+    }
+
+    #[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
+    if let SubCmd::Exporter { cmd } = &args.cmd {
+        return run_exporter(&args, cmd.to_owned());
+    }
+
     let config_path = get_config_file_path(&args).map_err(CtlError::GetConfig)?;
 
     // `config check` validates the whole file, backend names included; any
@@ -185,24 +214,6 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     {
         println!("Configuration file is valid");
         std::process::exit(0);
-    }
-
-    // An exporter reads the dedicated events socket and never speaks to the
-    // command socket, so it must run WITHOUT one — `CommandManager::new`
-    // connects eagerly and would refuse to start whenever the proxy is down.
-    // The exporter is supposed to outlive that: it waits for the events socket
-    // to appear and reconnects across a main upgrade.
-    #[cfg(feature = "connector-pulsar")]
-    if let SubCmd::Connector { cmd } = args.cmd {
-        // Same reasoning as the exporter below: a connector talks to Sōzu
-        // through its own pooled client, not through this channel, so it must
-        // not be gated on `CommandManager::new` reaching the command socket.
-        return run_connector(cmd);
-    }
-
-    #[cfg(feature = "exporter-pulsar")]
-    if let SubCmd::Exporter { cmd } = args.cmd {
-        return run_exporter(&config, cmd);
     }
 
     // A `--header-file` the CLI can refuse by itself is refused before it
@@ -397,7 +408,7 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
     Ok(channel)
 }
 
-#[cfg(feature = "connector-pulsar")]
+#[cfg(any(feature = "connector-pulsar", feature = "connector-pki"))]
 /// Run a companion connector in the foreground until it is interrupted.
 ///
 /// As for the exporter, `bin/` only parses arguments: the connector crate owns
@@ -405,22 +416,34 @@ pub fn create_channel(config: &Config) -> Result<Channel<Request, Response>, Ctl
 /// no-`async fn`-in-`bin/` rule holds.
 fn run_connector(cmd: cli::ConnectorCmd) -> Result<(), CtlError> {
     match cmd {
+        #[cfg(feature = "connector-pulsar")]
         cli::ConnectorCmd::Pulsar { connector_config } => {
             // Verbosity 2 == INFO, matching what the standalone binary gives
             // for `-vv`; the connector configures its own logging from there.
             sozu_pulsar_connector::run(connector_config, 2).map_err(CtlError::Connector)
         }
+        #[cfg(feature = "connector-pki")]
+        cli::ConnectorCmd::Pki { connector_config } => {
+            sozu_pki_connector::run(connector_config, 2).map_err(CtlError::PkiConnector)
+        }
     }
 }
 
-#[cfg(feature = "exporter-pulsar")]
+#[cfg(any(feature = "exporter-pulsar", feature = "exporter-prometheus"))]
 /// Run an exporter in the foreground until it is interrupted.
 ///
 /// `bin/` only resolves configuration and calls a blocking entry point:
 /// every `async fn` lives in `sozu-pulsar-connector`, which owns its tokio
 /// runtime, so the no-`async fn`-in-`bin/` rule is not bent here.
-fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> {
+// Takes `args`, not a loaded `Config`: only the Pulsar arm needs Sōzu's own
+// configuration, and requiring it for every exporter would make
+// `sozu exporter prometheus` refuse to start without a `-c` it never reads.
+// `args` is read by the Pulsar arm alone, which resolves `-c` to reach
+// `events_socket`; a build with only `exporter-prometheus` never touches it.
+#[cfg_attr(not(feature = "exporter-pulsar"), allow(unused_variables))]
+fn run_exporter(args: &cli::Args, cmd: cli::ExporterCmd) -> Result<(), CtlError> {
     match cmd {
+        #[cfg(feature = "exporter-pulsar")]
         cli::ExporterCmd::Pulsar { exporter_config } => {
             use sozu_pulsar_connector::{
                 exporter::{self, ExporterConfiguration},
@@ -429,7 +452,13 @@ fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> 
 
             // The socket comes from Sōzu's own configuration — the same
             // `-c` every other subcommand reads — so the broker is the
-            // only thing the exporter's file has to say.
+            // only thing the exporter's file has to say. This arm is the only
+            // one that needs that file, so it is loaded here rather than by
+            // `ctl`, which would impose it on every exporter.
+            let config_path = get_config_file_path(args).map_err(CtlError::GetConfig)?;
+            let config =
+                Config::load_from_path_for_control(config_path).map_err(CtlError::LoadConfig)?;
+
             let events_socket = config
                 .events_socket_path()
                 .map_err(CtlError::LoadConfig)?
@@ -453,6 +482,11 @@ fn run_exporter(config: &Config, cmd: cli::ExporterCmd) -> Result<(), CtlError> 
                 pulsar: file.pulsar,
             })
             .map_err(CtlError::Exporter)
+        }
+        #[cfg(feature = "exporter-prometheus")]
+        cli::ExporterCmd::Prometheus { exporter_config } => {
+            // Verbosity 2 == INFO, as for the connectors above.
+            sozu_prometheus_connector::run(exporter_config, 2).map_err(CtlError::PrometheusExporter)
         }
     }
 }

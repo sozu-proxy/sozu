@@ -106,10 +106,12 @@ sha2 = "^0.11.3"
 slab = "^0.4.12"
 socket2 = "^0.6.5"
 sozu-client = { version = "^2.3.8", path = "sozu-client" }
-# Library target of the Pulsar connector, so `bin/` can run `sozu exporter
-# pulsar` from it behind a feature (#2002/#2004) while staying free of
-# `async fn`: the crate exposes blocking entry points that own their runtime.
+# Library targets of the three companion connectors, so `bin/` can run each
+# from a subcommand behind a feature (#2002/#2004) while staying free of
+# `async fn`: every crate exposes blocking entry points that own their runtime.
 sozu-pulsar-connector = { version = "^2.3.8", path = "sozu-pulsar-connector" }
+sozu-pki-connector = { version = "^2.3.8", path = "sozu-pki-connector" }
+sozu-prometheus-connector = { version = "^2.3.8", path = "sozu-prometheus-connector" }
 sozu-command-lib = { version = "^2.3.8", path = "command" }
 sozu-lib = { version = "^2.3.8", path = "lib", default-features = false }
 subtle = "^2.6.1"
