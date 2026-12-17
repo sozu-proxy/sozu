@@ -1322,7 +1322,9 @@ impl SessionManager {
     /// stop draining their backlog into the accept queue, and the gate is
     /// reopened the same ways: by [`Self::decr`] when a session closes and
     /// hands its buffers back, or by [`Self::reopen_stranded_accept_gate`]
-    /// once no counted session is left.
+    /// once no counted session is left. Buffers also come back from sessions
+    /// that stay, which neither sees:
+    /// [`Self::reopen_accept_gate_with_room`] reopens the gate then.
     ///
     /// The pool is a cap of its own, usually the lower one: it backs
     /// `max_buffers / BUFFERS_PER_SESSION` sessions, 500 at the default 1000
@@ -1463,6 +1465,45 @@ impl SessionManager {
             // The gate reopens only where `check_limits` would admit.
             debug_assert!(
                 self.nb_connections < self.max_connections && !self.at_capacity(),
+                "reopened a gate that check_limits would close again at once"
+            );
+            self.open_accept_gate();
+            debug_assert!(self.can_accept, "reopening must leave the gate open");
+        }
+    }
+
+    /// Reopens a closed gate once there is room again under every admission
+    /// gate, while counted sessions are still alive.
+    ///
+    /// [`Self::decr`] reopens the gate when a counted session closes, and
+    /// [`Self::reopen_stranded_accept_gate`] when none is left. Neither sees
+    /// room that comes back while the sessions stay: an HTTP/2 connection
+    /// holds two pool buffers per stream slot and hands them back once its
+    /// streams have ended (`Context::release_idle_slots`,
+    /// `lib/src/protocol/mux/mod.rs`), without closing. A few such
+    /// connections can take the whole pool, close the gate through
+    /// [`Self::refuse_for_buffer_pool`] and then give the buffers back: with
+    /// nothing to reopen the gate, the worker would have room for hundreds of
+    /// sessions and accept nobody until one of those connections closed.
+    ///
+    /// The caller has checked the buffer pool, which this manager does not
+    /// see, and calls this only when the pool can back a session. The count is
+    /// held to the threshold [`Self::decr`] reopens under, so a gate closed at
+    /// the connection cap keeps its hysteresis.
+    pub fn reopen_accept_gate_with_room(&mut self) {
+        if !self.can_accept
+            && self.max_connections > 0
+            && self.nb_connections < self.accept_reopen_threshold()
+            && !self.at_capacity()
+        {
+            debug!(
+                "room is back under every admission gate (nb_connections: {}, max_connections: {}), \
+                 starting to accept again",
+                self.nb_connections, self.max_connections
+            );
+            // The gate reopens only where `check_limits` would admit.
+            debug_assert!(
+                self.nb_connections < self.max_connections,
                 "reopened a gate that check_limits would close again at once"
             );
             self.open_accept_gate();
@@ -5816,6 +5857,10 @@ impl Server {
         // below, which would otherwise keep the listeners parked behind it
         // for ever.
         self.sessions.borrow_mut().reopen_stranded_accept_gate();
+        // Room can also come back while every counted session stays: an
+        // HTTP/2 connection whose streams ended returns their buffers to the
+        // pool and closes nothing, so no `decr` announces it either.
+        self.reopen_accept_gate_with_room();
 
         // After an `accept(2)` that failed on a live listener, the listener
         // stays armed in `accept_ready` and is retried here, once the pause
@@ -5900,6 +5945,26 @@ impl Server {
         sessions.nb_connections < sessions.max_connections
             && !sessions.at_capacity()
             && self.pool.borrow().available() >= BUFFERS_PER_SESSION
+    }
+
+    /// Reopen a closed accept gate once every admission gate has room again,
+    /// the buffer pool included. Called every turn by
+    /// [`Self::handle_remaining_readiness`], before it re-drives the listeners
+    /// parked behind the gate; see
+    /// [`SessionManager::reopen_accept_gate_with_room`] for the state nothing
+    /// else reopens.
+    fn reopen_accept_gate_with_room(&mut self) {
+        if self.sessions.borrow().can_accept || !self.has_room_for_a_session() {
+            return;
+        }
+        self.sessions.borrow_mut().reopen_accept_gate_with_room();
+        // Pair: a gate this reopened is one `make_room_for_a_session` admits
+        // through, and a gate it left closed still has a saturated cap, the
+        // reopening threshold of the connection count included.
+        debug_assert!(
+            !self.sessions.borrow().can_accept || self.has_room_for_a_session(),
+            "the accept gate was reopened with a gate saturated"
+        );
     }
 
     /// Give up on the connection at the head of the accept queue for want of
@@ -7145,6 +7210,155 @@ mod accept_ready_tests {
             "the gate was closed by the slab test, not by a connection count, and the slab \
              has shrunk since: the parked connection must be accepted instead of waiting for \
              a counted session to close"
+        );
+    }
+
+    /// The accept gate closed for the BUFFER POOL must reopen once the pool
+    /// can back a session again, even though every counted session is still
+    /// alive. An HTTP/2 connection holds two buffers per stream slot and
+    /// returns them once its streams have ended, without closing
+    /// (`Context::release_idle_slots`, `lib/src/protocol/mux/mod.rs`): five
+    /// connections with a hundred streams each take the default pool, a new
+    /// connection closes the gate, the streams end, and no
+    /// `SessionManager::decr` ever runs to reopen it. The worker would then
+    /// have its buffers back and accept nobody until one of the five
+    /// connections closed, minutes later.
+    ///
+    /// The counted sessions are stood in for by the count alone and the
+    /// streams by buffers checked out of the pool. A "turn" is
+    /// `handle_remaining_readiness`, as in the slab test above, and the
+    /// outcome is read from `accept_queue` for the same reason.
+    ///
+    /// To SEE THIS RED: drop the `reopen_accept_gate_with_room` call from
+    /// `handle_remaining_readiness`; the last assertion fails, the connection
+    /// parked behind the gate is never accepted.
+    #[test]
+    fn a_gate_closed_by_the_buffer_pool_reopens_once_buffers_return_with_sessions_alive() {
+        use std::{
+            net::{SocketAddr, TcpStream},
+            time::{Duration, Instant},
+        };
+
+        let (mut server, listen_token, address) = server_with_tcp_listener();
+        let socket_address: SocketAddr = address.into();
+
+        // Five sessions that will stay, holding the whole pool between them.
+        for _ in 0..5 {
+            server.sessions.borrow_mut().incr();
+        }
+        let held: Vec<crate::pool::Checkout> = {
+            let mut pool = server.pool.borrow_mut();
+            std::iter::from_fn(|| pool.checkout()).collect()
+        };
+        assert_eq!(
+            server.pool.borrow().available(),
+            0,
+            "premise: the sessions hold every buffer"
+        );
+
+        // A client arrives: the production path refuses it for the pool and
+        // closes the gate.
+        let _refused = TcpStream::connect_timeout(&socket_address, Duration::from_secs(5))
+            .expect("the activated listener must complete a handshake");
+        server.ready(listen_token, Ready::READABLE);
+        server.create_sessions();
+        assert!(
+            !server.sessions.borrow().can_accept,
+            "premise: a dry pool must close the accept gate"
+        );
+        assert!(
+            server.accept_queue.is_empty(),
+            "premise: the refused connection is gone"
+        );
+
+        // Another client arrives behind the closed gate: its listener only parks.
+        let _client = TcpStream::connect_timeout(&socket_address, Duration::from_secs(5))
+            .expect("the activated listener must complete a handshake");
+        server.ready(listen_token, Ready::READABLE);
+        assert!(
+            server.accept_ready.contains(&ListenToken(listen_token.0)),
+            "premise: the readable listener must be parked while the gate is closed"
+        );
+
+        // While the pool is dry the gate stays closed, turn after turn.
+        for _ in 0..3 {
+            server.handle_remaining_readiness();
+        }
+        assert!(
+            !server.sessions.borrow().can_accept && server.accept_queue.is_empty(),
+            "a gate closed for the pool must stay closed while no buffer is free"
+        );
+
+        // The streams end: every buffer is back, and no session has closed.
+        drop(held);
+        assert!(
+            server.pool.borrow().available() >= BUFFERS_PER_SESSION,
+            "premise: the pool can back a session again"
+        );
+        assert_eq!(
+            server.sessions.borrow().nb_connections,
+            5,
+            "premise: the sessions are all still alive"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.accept_queue.is_empty() && Instant::now() < deadline {
+            server.handle_remaining_readiness();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            server.accept_queue.len(),
+            1,
+            "the gate was closed for the buffer pool and the pool has room again: the parked \
+             connection must be accepted instead of waiting for one of the sessions to close"
+        );
+    }
+
+    /// A gate closed at the connection cap keeps the hysteresis of
+    /// `SessionManager::decr`: room in the buffer pool does not reopen it
+    /// before the count is back under 90 % of `max_connections`.
+    #[test]
+    fn room_in_the_pool_does_not_reopen_a_gate_closed_at_the_connection_cap() {
+        let (mut server, _listen_token, _address) = server_with_tcp_listener();
+        let max_connections = server.sessions.borrow().max_connections;
+        let threshold = (max_connections * 90 / 100).max(1);
+        assert!(
+            threshold < max_connections,
+            "premise: the fixture leaves a band between the threshold and the cap"
+        );
+
+        for _ in 0..max_connections {
+            server.sessions.borrow_mut().incr();
+        }
+        assert!(
+            !server.sessions.borrow_mut().check_limits(),
+            "premise: a worker at its cap must refuse"
+        );
+        assert!(
+            server.pool.borrow().available() >= BUFFERS_PER_SESSION,
+            "premise: the pool has room, the cap is what closed the gate"
+        );
+
+        // One short of the threshold from above: still in the band.
+        {
+            let mut sessions = server.sessions.borrow_mut();
+            sessions.nb_connections = threshold;
+        }
+        server.handle_remaining_readiness();
+        assert!(
+            !server.sessions.borrow().can_accept,
+            "at the threshold the gate must stay closed, as `decr` leaves it"
+        );
+
+        {
+            let mut sessions = server.sessions.borrow_mut();
+            sessions.nb_connections = threshold - 1;
+        }
+        server.handle_remaining_readiness();
+        assert!(
+            server.sessions.borrow().can_accept,
+            "under the threshold, with room under every gate, the gate reopens"
         );
     }
 
