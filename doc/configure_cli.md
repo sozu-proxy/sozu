@@ -425,6 +425,18 @@ sozu --config /etc/sozu/config.toml state load --file state.json
 
 You should be able to request your cluster like before the shutdown.
 
+### Who may name a file
+
+`state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
+
+| Command | Path such a client may name |
+|---------|-----------------------------|
+| `state save --file` | the `saved_state` file of the configuration |
+| `state load --file` | the `saved_state` file of the configuration, or a regular file the client's user owns |
+| `reload --file` | the configuration file in use, the one a plain `reload` replays (and a plain `reload` needs no path) |
+
+Anything else is refused before the main process reads, creates or writes anything, with the same message whether or not the path exists, and recorded in the audit log with `error_code=path_not_permitted`. The configured files are opened under the path of the configuration, never under the client's spelling of it. A state file owned by the client is how `sozu-client` batches requests, and keeps working for a connector that runs under its own account. Where the peer's user cannot be read (a platform without `SO_PEERCRED`), a socket only its owner can connect to (`0600`, the default) is taken to be reached by that owner, and a wider one confines every client.
+
 ### Monitor status of backends with events
 
 This CLI command:

@@ -336,7 +336,19 @@ Steps:
    `client.finish_failure("unauthorized: ...")` and recorded in the audit
    trail. The historical "any same-UID" behaviour is preserved for sites
    that do not set the field.
-3. Match on `RequestType` (the `match request_type` block in
+3. Confine the path of `SaveState`, `LoadState` and `ReloadConfiguration`
+   with `confine` (`bin/src/command/paths.rs`). The main process opens that
+   path with its own rights, so a peer keeps its spelling only when
+   `Peer::holds_main_rights` (`bin/src/command/paths.rs`) says it is root or
+   the user Sōzu runs as. For any other peer the path is replaced by the
+   configured file it names (`saved_state`, or the configuration file in
+   use), or, for `LoadState`, the file is opened once it is known to be a
+   regular file the peer owns and that descriptor is what `load_state_from`
+   (`bin/src/command/requests.rs`) reads. Everything else is answered by
+   `refuse_path` (`bin/src/command/requests.rs`) with
+   `error_code=path_not_permitted`, before the systemd `RELOADING=1` bracket
+   and before anything is read, created or written.
+4. Match on `RequestType` (the `match request_type` block in
    `Server::handle_client_request`) and dispatch:
    - master-only verbs (`SaveState`, `LoadState`, `ListWorkers`,
      `Status`, `Logging`, `SubscribeEvents`, `ReloadConfiguration`,
