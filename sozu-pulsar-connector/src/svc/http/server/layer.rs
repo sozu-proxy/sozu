@@ -169,9 +169,8 @@ mod tests {
     };
 
     use axum::{
-        middleware,
+        Router, middleware,
         routing::{any, get},
-        Router,
     };
     use prometheus::{Encoder, TextEncoder};
     use tokio::net::TcpListener;
