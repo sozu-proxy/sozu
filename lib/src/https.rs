@@ -1622,6 +1622,10 @@ impl L7ListenerHandler for HttpsListener {
         self.config.forwarded_headers()
     }
 
+    fn get_elide_client_forwarding_headers(&self) -> bool {
+        self.config.elide_client_forwarding_headers.unwrap_or(false)
+    }
+
     fn get_h2_stream_idle_timeout(&self) -> std::time::Duration {
         // Inherit `back_timeout` when the knob is unset so listeners tuned for
         // long-running backends do not cancel streams at the 30 s security
@@ -2301,6 +2305,9 @@ impl HttpsListener {
         }
         if let Some(v) = patch.forwarded_headers {
             config.forwarded_headers = Some(v);
+        }
+        if let Some(v) = patch.elide_client_forwarding_headers {
+            config.elide_client_forwarding_headers = Some(v);
         }
 
         // --- H2 flood knobs ---
@@ -5684,6 +5691,40 @@ mod listener_sibling_tests {
     /// To SEE THIS RED: in `HttpsListener::update_config`, move the
     /// `HstsEnabledRequired` check back to the HSTS block at the end, and
     /// write the fields into `self.config` instead of the candidate copy.
+    /// `elide_client_forwarding_headers` is off on a listener added without
+    /// the key, and a worker patch turns it on and off again; a patch that
+    /// does not name it leaves it as it is. `Context::create_stream`
+    /// (`lib/src/protocol/mux/mod.rs`) reads the getter for every stream.
+    ///
+    /// TO SEE THIS RED: drop the `patch.elide_client_forwarding_headers` arm
+    /// from `HttpsListener::update_config`.
+    #[test]
+    fn a_patch_toggles_elide_client_forwarding_headers() {
+        use sozu_command::proto::command::UpdateHttpsListenerConfig;
+
+        let mut proxy = proxy();
+        let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+        add_with_hsts(&mut proxy, address, None, 0, None);
+        let listener = &proxy.listeners[&Token(0)];
+        assert!(!listener.borrow().get_elide_client_forwarding_headers());
+
+        for (patch, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+            listener
+                .borrow_mut()
+                .update_config(&UpdateHttpsListenerConfig {
+                    address,
+                    elide_client_forwarding_headers: patch,
+                    ..Default::default()
+                })
+                .expect("the patch must be accepted");
+            assert_eq!(
+                listener.borrow().get_elide_client_forwarding_headers(),
+                expected,
+                "{patch:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_rejected_patch_leaves_the_listener_unchanged() {
         use sozu_command::proto::command::{AlpnProtocols, UpdateHttpsListenerConfig};
