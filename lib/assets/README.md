@@ -4,6 +4,10 @@ Static fixtures (certificates, sample HTTP bodies) consumed by unit and
 integration tests. Production builds do NOT embed or rely on any file
 in this directory.
 
+Every private key in this directory is public, so none may be packaged:
+`bin/tests/package_recipes.rs` fails when a package recipe (RPM spec, Arch
+`PKGBUILD`, `Dockerfile`, release archives) installs one.
+
 ## Certificates
 
 | File                   | CN / SANs                                                      | Purpose                                  |

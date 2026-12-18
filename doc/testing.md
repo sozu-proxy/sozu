@@ -1201,6 +1201,13 @@ cannot rot. The model is `lib/tests/log_layout.rs`:
   for incremental cleanup. The list is currently empty; new sites must use the
   canonical envelope rather than join the allowlist.
 
+`bin/tests/package_recipes.rs` is a second one, on the packaging: it reads the
+recipes (`os-build/linux-rpm/sozu.spec`, `os-build/archlinux/PKGBUILD`,
+`Dockerfile`, `.github/workflows/release.yml`) and fails when one installs a
+private key of the fixture directories (`lib/assets/`, `command/assets/`,
+`e2e/assets/`), whether it names the file, globs it or takes its directory.
+Every one of those keys is public.
+
 When you find yourself writing a comment that says "always do X here", consider
 whether a regression guard can enforce X instead. A convention a machine checks
 is a convention that stays true.
