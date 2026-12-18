@@ -568,7 +568,11 @@ enforces (`lib/src/protocol/udp/manager.rs`):
    is deleted rather than weakened — the remaining half still fails if a live
    flow loses its address.
 6. **Timer coherence** — `armed_deadline.is_some()` ⇔ at least one live flow
-   exists, and when set equals the minimum idle deadline over live flows.
+   exists, and when set equals the minimum idle deadline over live flows. The
+   deadline index the manager arms from (`UdpManager::deadlines`) holds
+   exactly one entry per live flow, at that flow's idle deadline: the sweep
+   recomputes the minimum from the slab, so it checks the index against a
+   second computation rather than against itself.
 7. **Cap / counter coherence** — a flow that exhausted a cap reports a teardown
    reason; a flow within both caps reports none. Plus the high-water bound:
    `flows.len() <= max_flows_high_water` at all times (a `SetMaxFlows` shrink
