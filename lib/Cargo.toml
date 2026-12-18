@@ -89,6 +89,10 @@ harness = false
 name = "router_lookup"
 harness = false
 
+[[bench]]
+name = "udp_flow_table"
+harness = false
+
 [features]
 # `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
 # sozu-lib` (no explicit features) compiles out of the box, with the same
