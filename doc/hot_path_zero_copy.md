@@ -166,7 +166,10 @@ addresses through `LogAddress` (`command/src/logging/access_logs.rs`), and, in
 `command/src/logging/display.rs`, the session and request ULIDs through
 `write_ulid` (a Crockford encoder on a 26-byte stack array), the user agent
 through `EscapedUserAgent` (which writes the spans between the escaped bytes),
-the status through `write_status`. The output is byte-for-byte unchanged.
+the status through `write_status`. The output was byte-for-byte unchanged by
+that change; the escaping of a client's values that came later
+([`observability.md`](observability.md#what-a-client-can-write-in-a-line))
+writes into the formatter too.
 Measured: **10.00 → 0 allocations per line** on `file://` and `udp://`, and
 about 10 fewer heap operations per H1 request end to end (83.80 / 83.95 → 73.70 / 73.80, two
 runs each).
