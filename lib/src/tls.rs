@@ -70,38 +70,160 @@ const P256_SPKI_PREFIX: &[u8] = &[
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
-/// The certificate served to a client whose SNI no certificate covers, and
-/// when the resolver lock is poisoned (`MutexCertificateResolver::resolve`).
+/// DER prefix of the `SubjectPublicKeyInfo` of an RSA key whose modulus is
+/// exactly 2048 bits long and whose public exponent is 65537 (RFC 3279
+/// §2.3.1): the `rsaEncryption` identifier and its NULL parameters, then the
+/// BIT STRING header of the 270-byte `RSAPublicKey` that follows it.
+const RSA_2048_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x82, 0x01, 0x22, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+    0x01, 0x05, 0x00, 0x03, 0x82, 0x01, 0x0f, 0x00,
+];
+
+/// The two keys a default certificate is generated for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultKey {
+    /// Every provider generates it, and every TLS 1.3 client and every TLS
+    /// 1.2 client offering an ECDHE-ECDSA suite can use it.
+    EcdsaP256,
+    /// For a client or a listener that cannot use the ECDSA one: a TLS 1.2
+    /// `cipher_list` holding `ECDHE_RSA` suites only, or a client that
+    /// verifies RSA signatures only. *ring* cannot generate it.
+    Rsa2048,
+}
+
+impl DefaultKey {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EcdsaP256 => "ECDSA P-256",
+            Self::Rsa2048 => "RSA 2048",
+        }
+    }
+
+    fn generate(
+        self,
+    ) -> Option<
+        Result<rustls::pki_types::PrivatePkcs8KeyDer<'static>, crate::crypto::KeyGenerationError>,
+    > {
+        match self {
+            Self::EcdsaP256 => Some(crate::crypto::generate_p256_pkcs8()),
+            Self::Rsa2048 => crate::crypto::generate_rsa_2048_pkcs8(),
+        }
+    }
+
+    /// The scheme the certificate's own signature is made with.
+    fn scheme(self) -> rustls::SignatureScheme {
+        match self {
+            Self::EcdsaP256 => rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            Self::Rsa2048 => rustls::SignatureScheme::RSA_PKCS1_SHA256,
+        }
+    }
+
+    /// The same algorithm, as rcgen writes it into the certificate.
+    fn algorithm(self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            Self::Rsa2048 => &rcgen::PKCS_RSA_SHA256,
+        }
+    }
+
+    /// The `subjectPublicKey` bytes of `spki`, when `spki` is a public key
+    /// of this type: the uncompressed P-256 point, or the `RSAPublicKey`.
+    fn subject_public_key(self, spki: &[u8]) -> Option<&[u8]> {
+        match self {
+            Self::EcdsaP256 => spki
+                .strip_prefix(P256_SPKI_PREFIX)
+                .filter(|point| point.len() == 65 && point[0] == 0x04),
+            Self::Rsa2048 => spki
+                .strip_prefix(RSA_2048_SPKI_PREFIX)
+                .filter(|key| key.len() == 270 && key.starts_with(&[0x30, 0x82, 0x01, 0x0a])),
+        }
+    }
+}
+
+/// The certificates served to a client whose SNI no certificate covers,
+/// and when the resolver lock is poisoned (`MutexCertificateResolver::resolve`),
+/// one per key type: `DefaultCertificates::for_client` picks the one the
+/// handshake can use.
 ///
 /// Each process generates its own, once, with the provider the build selects
-/// (`generate_default_certificate`); the private key exists in that process's
-/// memory only. No key is compiled into the binary: one that is ships to
-/// everyone who downloads it, so anyone could present this certificate and a
-/// client that ever pinned or trusted it would accept them.
-/// `HttpsListener::try_new` (`lib/src/https.rs`) forces the generation through
-/// `prepare_default_certificate`, so a worker pays for it when it creates a
-/// listener rather than on its first unknown name.
-///
-/// `None` when the generation fails, which is logged once: a handshake for a
-/// name no certificate covers then fails.
-static DEFAULT_CERTIFICATE: LazyLock<Option<Arc<CertifiedKey>>> = LazyLock::new(|| {
-    match generate_default_certificate() {
+/// (`generate_default_certificate`); the private keys exist in that
+/// process's memory only. No key is compiled into the binary: one that is
+/// ships to everyone who downloads it, so anyone could present this
+/// certificate and a client that ever pinned or trusted it would accept
+/// them. `HttpsListener::try_new` (`lib/src/https.rs`) forces the generation
+/// through `prepare_default_certificate`, so a worker pays for it when it
+/// creates a listener rather than on its first unknown name.
+static DEFAULT_CERTIFICATES: LazyLock<DefaultCertificates> = LazyLock::new(|| {
+    let certificates = DefaultCertificates {
+        ecdsa: generate_or_log(DefaultKey::EcdsaP256),
+        rsa: generate_or_log(DefaultKey::Rsa2048),
+    };
+    debug_assert!(
+        certificates
+            .ecdsa
+            .iter()
+            .chain(&certificates.rsa)
+            .all(|certified| certified.cert.len() == 1),
+        "a default certificate has no chain"
+    );
+    certificates
+});
+
+/// The default certificates of this process. A `None` is a key type the
+/// build cannot generate (RSA on *ring*) or whose generation failed, which is
+/// logged once.
+struct DefaultCertificates {
+    ecdsa: Option<Arc<CertifiedKey>>,
+    rsa: Option<Arc<CertifiedKey>>,
+}
+
+impl DefaultCertificates {
+    /// The default certificate whose key can sign with one of
+    /// `signature_schemes`, ECDSA first. rustls hands the resolver, for TLS
+    /// 1.2, only the schemes the cipher suites the client and the listener
+    /// share can use, so a listener whose `cipher_list` holds `ECDHE_RSA`
+    /// suites only gets the RSA one. When neither key fits, the ECDSA one,
+    /// and the handshake fails as it would have with it alone.
+    fn for_client(
+        &self,
+        signature_schemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let chosen = self
+            .ecdsa
+            .iter()
+            .chain(&self.rsa)
+            .find(|certified| certified.key.choose_scheme(signature_schemes).is_some())
+            .or(self.ecdsa.as_ref())
+            .or(self.rsa.as_ref())
+            .cloned();
+        debug_assert!(
+            chosen.is_some() || (self.ecdsa.is_none() && self.rsa.is_none()),
+            "a default certificate exists, so one is served"
+        );
+        chosen
+    }
+}
+
+fn generate_or_log(kind: DefaultKey) -> Option<Arc<CertifiedKey>> {
+    match generate_default_certificate(kind)? {
         Ok(certified) => Some(certified),
         Err(error) => {
             error!(
-                "{} could not generate the default certificate, a name no certificate covers will fail its handshake: {}",
+                "{} could not generate the {} default certificate, a name no certificate covers will fail its handshake if it needs one: {}",
                 log_module_context!(),
+                kind.name(),
                 error
             );
             None
         }
     }
-});
+}
 
-/// Generate this process's default certificate now if it has not been, and
-/// tell whether it exists. Idempotent and cheap after the first call.
+/// Generate this process's default certificates now if they have not been,
+/// and tell whether the ECDSA one, which every build generates, exists.
+/// Idempotent and cheap after the first call.
 pub fn prepare_default_certificate() -> bool {
-    DEFAULT_CERTIFICATE.is_some()
+    DEFAULT_CERTIFICATES.ecdsa.is_some()
 }
 
 /// Why the default certificate could not be generated. Each variant is an
@@ -113,10 +235,10 @@ pub enum DefaultCertificateError {
     KeyGeneration(#[from] crate::crypto::KeyGenerationError),
     #[error("the crypto provider refused the key it generated: {0}")]
     KeyLoading(rustls::Error),
-    #[error("the generated key offers no ECDSA P-256 SHA-256 signature")]
-    NoSignatureScheme,
-    #[error("the generated key's public half is not a P-256 point")]
-    UnexpectedPublicKey,
+    #[error("the generated key cannot sign with {0:?}")]
+    NoSignatureScheme(rustls::SignatureScheme),
+    #[error("the generated key's public half is not the {0} key it should be")]
+    UnexpectedPublicKey(&'static str),
     #[error("could not write the certificate: {0}")]
     Certificate(#[from] rcgen::Error),
     #[error("the generated certificate does not match its key: {0}")]
@@ -127,53 +249,81 @@ pub enum DefaultCertificateError {
 /// through the provider's own signer.
 struct ProviderSigner<'a> {
     signer: Box<dyn rustls::sign::Signer>,
-    /// The uncompressed P-256 point, as rcgen writes it into the certificate.
-    point: &'a [u8],
+    kind: DefaultKey,
+    /// The `subjectPublicKey` bytes, as rcgen writes them into the
+    /// certificate (`DefaultKey::subject_public_key`).
+    public_key: &'a [u8],
 }
 
 impl rcgen::PublicKeyData for ProviderSigner<'_> {
     fn der_bytes(&self) -> &[u8] {
-        self.point
+        self.public_key
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+        self.kind.algorithm()
     }
 }
 
 impl rcgen::SigningKey for ProviderSigner<'_> {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         // `ECDSA_NISTP256_SHA256` signers return the DER `Ecdsa-Sig-Value`
-        // (RFC 8446 §4.2.3), the encoding X.509 expects (RFC 5758 §3.2).
+        // (RFC 8446 §4.2.3), the encoding X.509 expects (RFC 5758 §3.2);
+        // `RSA_PKCS1_SHA256` signers return the PKCS #1 v1.5 signature that
+        // `sha256WithRSAEncryption` names (RFC 4055 §5).
         self.signer
             .sign(message)
             .map_err(|_| rcgen::Error::RemoteKeyError)
     }
 }
 
-/// Generate a self-signed ECDSA P-256 certificate for
-/// `DEFAULT_CERTIFICATE_NAME`, and its key, both new on every call.
+/// Generate a self-signed certificate for `DEFAULT_CERTIFICATE_NAME` and
+/// its `kind` key, both new on every call. `None` when the build cannot
+/// generate that key (`crate::crypto::generate_rsa_2048_pkcs8`).
 ///
 /// Nothing in it depends on the process or the moment: the validity runs
 /// from 1970-01-01 to 9999-12-31T23:59:59Z, the value RFC 5280 §4.1.2.5 gives
 /// a certificate with no expiration, and the serial number is taken from the
 /// public key. A client therefore learns from it neither when the process
 /// started nor anything about its host.
-fn generate_default_certificate() -> Result<Arc<CertifiedKey>, DefaultCertificateError> {
-    let pkcs8 = crate::crypto::generate_p256_pkcs8()?;
+fn generate_default_certificate(
+    kind: DefaultKey,
+) -> Option<Result<Arc<CertifiedKey>, DefaultCertificateError>> {
+    let pkcs8 = kind.generate()?;
+    Some(
+        pkcs8
+            .map_err(DefaultCertificateError::from)
+            .and_then(|pkcs8| {
+                let certified = certify(kind, pkcs8)?;
+                debug_assert_eq!(
+                    certified.cert.len(),
+                    1,
+                    "the default certificate has no chain"
+                );
+                debug_assert!(
+                    certified.end_entity_cert().is_ok(),
+                    "the default certificate must expose its end-entity certificate"
+                );
+                Ok(certified)
+            }),
+    )
+}
+
+fn certify(
+    kind: DefaultKey,
+    pkcs8: rustls::pki_types::PrivatePkcs8KeyDer<'static>,
+) -> Result<Arc<CertifiedKey>, DefaultCertificateError> {
     let key = any_supported_type(&PrivateKeyDer::Pkcs8(pkcs8))
         .map_err(DefaultCertificateError::KeyLoading)?;
     let signer = key
-        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
-        .ok_or(DefaultCertificateError::NoSignatureScheme)?;
+        .choose_scheme(&[kind.scheme()])
+        .ok_or(DefaultCertificateError::NoSignatureScheme(kind.scheme()))?;
     let spki = key
         .public_key()
-        .ok_or(DefaultCertificateError::UnexpectedPublicKey)?;
-    let point = spki
-        .as_ref()
-        .strip_prefix(P256_SPKI_PREFIX)
-        .filter(|point| point.len() == 65 && point[0] == 0x04)
-        .ok_or(DefaultCertificateError::UnexpectedPublicKey)?;
+        .ok_or(DefaultCertificateError::UnexpectedPublicKey(kind.name()))?;
+    let public_key = kind
+        .subject_public_key(spki.as_ref())
+        .ok_or(DefaultCertificateError::UnexpectedPublicKey(kind.name()))?;
 
     // 16 bytes of the key's digest, first bit clear so the INTEGER is
     // positive and second bit set so it is never zero nor shortened
@@ -194,23 +344,17 @@ fn generate_default_certificate() -> Result<Arc<CertifiedKey>, DefaultCertificat
     params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
 
-    let certificate = params.self_signed(&ProviderSigner { signer, point })?;
+    let certificate = params.self_signed(&ProviderSigner {
+        signer,
+        kind,
+        public_key,
+    })?;
     let certified = CertifiedKey::new(vec![certificate.der().clone()], key);
     // Every provider Sōzu builds with exposes the public key, so the check
     // runs for real: `InconsistentKeys::Unknown` is a failure here.
     certified
         .keys_match()
         .map_err(DefaultCertificateError::KeyMismatch)?;
-
-    debug_assert_eq!(
-        certified.cert.len(),
-        1,
-        "the default certificate has no chain"
-    );
-    debug_assert!(
-        certified.end_entity_cert().is_ok(),
-        "the default certificate must expose its end-entity certificate"
-    );
     Ok(Arc::new(certified))
 }
 
@@ -320,7 +464,7 @@ impl TryFrom<&AddCertificate> for CertifiedKeyWrapper {
         // with uppercase — an X.509 SAN carrying it (RFC 5280 does not
         // forbid it) or an operator `names` override — was reachable by
         // no SNI at all and every handshake for it fell back to
-        // `DEFAULT_CERTIFICATE`. DNS names compare case-insensitively
+        // `DEFAULT_CERTIFICATES`. DNS names compare case-insensitively
         // (RFC 4343), so normalising loses nothing.
         let canonical_names = if add.certificate.names.is_empty() {
             get_cn_and_san_attributes(&x509)
@@ -855,7 +999,7 @@ impl CertificateResolver {
     /// certificate's `names` exactly as stored — wildcards retain their
     /// leading `*.` so the caller can apply RFC 6125 §6.4.3 matching. `None`
     /// when no cert covers `domain` (rustls would fall back to
-    /// `DEFAULT_CERTIFICATE`).
+    /// `DEFAULT_CERTIFICATES`).
     ///
     /// Mirrors `MutexCertificateResolver::resolve` minus the rustls glue, so
     /// the SAN snapshot taken at handshake matches the certificate the peer
@@ -894,7 +1038,7 @@ impl ResolvesServerCert for MutexCertificateResolver {
             sigschemes.len()
         );
         // Every other site uses blocking `lock()`, and silently falling
-        // back to `DEFAULT_CERTIFICATE` on lock
+        // back to `DEFAULT_CERTIFICATES` on lock
         // contention is an attacker-detectable mismatch (different
         // chain → different fingerprint) and a footgun the moment
         // multi-threading enters the worker. Block here. Lock-poisoning
@@ -909,7 +1053,7 @@ impl ResolvesServerCert for MutexCertificateResolver {
                     "{} cert resolver mutex poisoned, returning default cert",
                     log_module_context!()
                 );
-                return DEFAULT_CERTIFICATE.clone();
+                return DEFAULT_CERTIFICATES.for_client(sigschemes);
             }
         };
         if let Some((_, fingerprint)) = resolver.domains.domain_lookup(name.as_bytes(), true) {
@@ -960,7 +1104,7 @@ impl ResolvesServerCert for MutexCertificateResolver {
             name.len()
         );
         incr!(names::tls::DEFAULT_CERT_USED);
-        DEFAULT_CERTIFICATE.clone()
+        DEFAULT_CERTIFICATES.for_client(sigschemes)
     }
 }
 
@@ -1997,7 +2141,7 @@ mod tests {
     ///
     /// So a certificate carrying `MiXeD.Example.COM` was reachable by no
     /// SNI at all — every handshake for that name fell through to the
-    /// `DEFAULT_CERTIFICATE` arm of `MutexCertificateResolver::resolve`,
+    /// `DEFAULT_CERTIFICATES` arm of `MutexCertificateResolver::resolve`,
     /// which also increments `names::tls::DEFAULT_CERT_USED`, while the
     /// certificate stayed recorded and queryable.
     ///
@@ -2149,6 +2293,65 @@ mod tests {
     // -------------------------------------------------------------------------
     // Default certificate
 
+    /// How a test handshake departs from the defaults: the cipher suites the
+    /// server keeps (as a listener's `cipher_list` does), and the signature
+    /// schemes the client says it verifies.
+    #[derive(Default)]
+    struct Peers {
+        server_suites: Option<fn(&rustls::SupportedCipherSuite) -> bool>,
+        client_schemes: Option<fn(&rustls::SignatureScheme) -> bool>,
+    }
+
+    /// `AcceptAnyServerCertificate`, verifying only the schemes `.0` keeps.
+    #[derive(Debug)]
+    struct VerifyingSchemes(fn(&rustls::SignatureScheme) -> bool);
+
+    impl rustls::client::danger::ServerCertVerifier for VerifyingSchemes {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            server_name: &rustls::pki_types::ServerName<'_>,
+            ocsp_response: &[u8],
+            now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            crate::socket::rustls_read_tests::AcceptAnyServerCertificate.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            crate::socket::rustls_read_tests::AcceptAnyServerCertificate
+                .verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            crate::socket::rustls_read_tests::AcceptAnyServerCertificate
+                .verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            let mut schemes = crate::socket::rustls_read_tests::AcceptAnyServerCertificate
+                .supported_verify_schemes();
+            schemes.retain(self.0);
+            schemes
+        }
+    }
+
     /// The certificate rustls hands a client that offers `server_name`,
     /// after a complete in-memory handshake at `version`, for a resolver that
     /// holds the test certificate under `lolcatho.st` only.
@@ -2156,6 +2359,20 @@ mod tests {
         server_name: &str,
         version: &'static rustls::SupportedProtocolVersion,
     ) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        handshake(server_name, version, &Peers::default()).unwrap_or_else(|error| {
+            panic!("premise: the in-memory handshake for {server_name} must complete: {error}")
+        })
+    }
+
+    /// `served_certificate` with `peers`, or the error that stopped the
+    /// handshake.
+    fn handshake(
+        server_name: &str,
+        version: &'static rustls::SupportedProtocolVersion,
+        peers: &Peers,
+    ) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, rustls::Error> {
+        use rustls::client::danger::ServerCertVerifier;
+
         let resolver = Arc::new(MutexCertificateResolver::default());
         resolver
             .0
@@ -2173,19 +2390,25 @@ mod tests {
             })
             .expect("test certificate must load into the resolver");
 
-        let provider = Arc::new(crate::crypto::default_provider());
-        let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let provider = crate::crypto::default_provider();
+        let mut server_provider = provider.clone();
+        if let Some(keep) = peers.server_suites {
+            server_provider.cipher_suites.retain(keep);
+        }
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
             .with_protocol_versions(&[version])
             .expect("test server provider must support the version")
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        let verifier: Arc<dyn ServerCertVerifier> = match peers.client_schemes {
+            Some(keep) => Arc::new(VerifyingSchemes(keep)),
+            None => Arc::new(crate::socket::rustls_read_tests::AcceptAnyServerCertificate),
+        };
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[version])
             .expect("test client provider must support the version")
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(
-                crate::socket::rustls_read_tests::AcceptAnyServerCertificate,
-            ))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         let mut client = rustls::ClientConnection::new(
             Arc::new(client_config),
@@ -2211,9 +2434,7 @@ mod tests {
                 server
                     .read_tls(&mut cursor)
                     .expect("server must read the client flight");
-                server
-                    .process_new_packets()
-                    .expect("server must accept the client flight");
+                server.process_new_packets()?;
             }
             let mut wire = Vec::new();
             while server.wants_write() {
@@ -2226,21 +2447,20 @@ mod tests {
                 client
                     .read_tls(&mut cursor)
                     .expect("client must read the server flight");
-                client
-                    .process_new_packets()
-                    .expect("client must accept the server flight");
+                client.process_new_packets()?;
             }
         }
-        assert!(
-            !client.is_handshaking() && !server.is_handshaking(),
-            "premise: the in-memory handshake for {server_name} must complete"
-        );
-        client
+        if client.is_handshaking() || server.is_handshaking() {
+            return Err(rustls::Error::General(format!(
+                "the in-memory handshake for {server_name} did not complete"
+            )));
+        }
+        Ok(client
             .peer_certificates()
             .expect("a completed handshake must carry the server's certificate")
             .iter()
             .map(|certificate| certificate.clone().into_owned())
-            .collect()
+            .collect())
     }
 
     fn der_of(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
@@ -2257,10 +2477,11 @@ mod tests {
     /// resolver does hold still gets its own certificate. Both TLS versions,
     /// because TLS 1.2 needs an ECDHE-ECDSA suite for this key.
     ///
-    /// TO SEE THIS RED: give `DEFAULT_CERTIFICATE` back its old body, an
-    /// `AddCertificate` of `include_str!("../assets/certificate.pem")`,
-    /// `certificate_chain.pem` and `key.pem` passed to
-    /// `build_validated_certificate`. The handshake then serves the embedded
+    /// TO SEE THIS RED: build the `ecdsa` field of `DEFAULT_CERTIFICATES` as
+    /// the old `DEFAULT_CERTIFICATE` was built, an `AddCertificate` of
+    /// `include_str!("../assets/certificate.pem")`, `certificate_chain.pem`
+    /// and `key.pem` passed to `build_validated_certificate`. The handshake
+    /// then serves the embedded
     /// certificate alone (`certificate_chain.pem` repeats the leaf, which the
     /// chain deduplication drops), and the test fails on "TLSv1_3: an
     /// unknown name got a certificate embedded in the binary".
@@ -2311,132 +2532,334 @@ mod tests {
         }
     }
 
+    /// The key types this build generates a default certificate for: both,
+    /// but RSA on *ring*, which cannot generate an RSA key.
+    fn generated_kinds() -> Vec<super::DefaultKey> {
+        let kinds: Vec<_> = [super::DefaultKey::EcdsaP256, super::DefaultKey::Rsa2048]
+            .into_iter()
+            .filter(|&kind| {
+                kind == super::DefaultKey::EcdsaP256
+                    || !cfg!(all(feature = "crypto-ring", not(feature = "fips")))
+            })
+            .collect();
+        assert!(
+            kinds.contains(&super::DefaultKey::EcdsaP256),
+            "premise: every build generates the ECDSA default certificate"
+        );
+        kinds
+    }
+
+    /// The process's default certificate of type `kind`.
+    fn process_default(kind: super::DefaultKey) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        match kind {
+            super::DefaultKey::EcdsaP256 => super::DEFAULT_CERTIFICATES.ecdsa.clone(),
+            super::DefaultKey::Rsa2048 => super::DEFAULT_CERTIFICATES.rsa.clone(),
+        }
+    }
+
     /// Two generations give two keys and two certificates, so two
-    /// processes never share a default key. The process's own default
-    /// certificate is a third one.
+    /// processes never share a default key, for each key type. The
+    /// process's own default certificate is a third one. Pair assertion:
+    /// *ring* generates no RSA key, and every other build does.
     ///
     /// TO SEE THIS RED: make `generate_p256_pkcs8` (`lib/src/crypto.rs`)
     /// return the first key it generated on every later call (keep it in a
-    /// `static OnceLock`). The test fails on "two generations shared a
-    /// key".
+    /// `static OnceLock`). The test fails on "EcdsaP256: two generations
+    /// shared a key". The same change to `generate_rsa_2048_pkcs8` fails it
+    /// on "Rsa2048: two generations shared a key".
     #[test]
     fn every_generation_has_its_own_key() {
-        let first = super::generate_default_certificate().expect("first generation");
-        let second = super::generate_default_certificate().expect("second generation");
-        let process = super::DEFAULT_CERTIFICATE
-            .clone()
-            .expect("the process's default certificate must exist");
+        let rsa_generated = super::generate_default_certificate(super::DefaultKey::Rsa2048)
+            .map(|generated| generated.expect("an RSA generation the build offers must succeed"));
+        assert_eq!(
+            rsa_generated.is_some(),
+            generated_kinds().contains(&super::DefaultKey::Rsa2048),
+            "every build but ring generates an RSA default certificate"
+        );
 
-        let spki = |certified: &rustls::sign::CertifiedKey| {
-            certified
-                .key
-                .public_key()
-                .expect("every provider exposes the public key")
-                .as_ref()
-                .to_owned()
-        };
-        assert_ne!(spki(&first), spki(&second), "two generations shared a key");
-        assert_ne!(
-            spki(&first),
-            spki(&process),
-            "a generation reused the process's key"
-        );
-        assert_ne!(
-            first.cert, second.cert,
-            "two generations wrote the same certificate"
-        );
-        assert_eq!(first.cert.len(), 1, "a generation writes one certificate");
+        for kind in generated_kinds() {
+            let generate = || {
+                super::generate_default_certificate(kind)
+                    .expect("this build generates this key type")
+                    .expect("generation")
+            };
+            let first = generate();
+            let second = generate();
+            let process = process_default(kind).unwrap_or_else(|| {
+                panic!("{kind:?}: the process's default certificate must exist")
+            });
+
+            let spki = |certified: &rustls::sign::CertifiedKey| {
+                certified
+                    .key
+                    .public_key()
+                    .expect("every provider exposes the public key")
+                    .as_ref()
+                    .to_owned()
+            };
+            assert!(
+                kind.subject_public_key(&spki(&first)).is_some(),
+                "{kind:?}: a generation made a key of another type"
+            );
+            assert_ne!(
+                spki(&first),
+                spki(&second),
+                "{kind:?}: two generations shared a key"
+            );
+            assert_ne!(
+                spki(&first),
+                spki(&process),
+                "{kind:?}: a generation reused the process's key"
+            );
+            assert_ne!(
+                first.cert, second.cert,
+                "{kind:?}: two generations wrote the same certificate"
+            );
+            assert_eq!(
+                first.cert.len(),
+                1,
+                "{kind:?}: a generation writes one certificate"
+            );
+        }
     }
 
     /// The certificate says nothing about the process that made it nor
     /// about when: fixed validity, serial taken from the key, subject and
     /// issuer the reserved name. It is a leaf for server authentication,
-    /// and its self-signature verifies with the provider's own ECDSA P-256
-    /// verifier, which proves rcgen signed the bytes it wrote, in the
-    /// encoding X.509 expects.
+    /// and its self-signature verifies with the provider's own verifier for
+    /// the scheme of its key type (ECDSA P-256 SHA-256, RSA PKCS #1 SHA-256),
+    /// which proves rcgen signed the bytes it wrote, in the encoding X.509
+    /// expects. Checked for each key type the build generates.
     ///
-    /// TO SEE THIS RED: in `generate_default_certificate`, set
-    /// `params.not_before` to the day the process starts (replace
-    /// `rcgen::date_time_ymd(1970, 1, 1)` with today's date); the test fails
-    /// on "not_before". Making `ProviderSigner::sign` sign
-    /// `&message[1..]` fails it on "the self-signature must verify with the
-    /// certificate's own key" instead.
+    /// TO SEE THIS RED: in `certify`, set `params.not_before` to the day the
+    /// process starts (replace `rcgen::date_time_ymd(1970, 1, 1)` with
+    /// today's date); the test fails on "EcdsaP256: not_before". Making
+    /// `ProviderSigner::sign` sign `&message[1..]` fails it on "EcdsaP256:
+    /// the self-signature must verify with the certificate's own key"
+    /// instead.
     #[test]
     fn the_default_certificate_tells_nothing_about_the_process() {
-        let certified = super::generate_default_certificate().expect("generation");
-        let x509 = sozu_command::certificate::parse_x509(certified.cert[0].as_ref())
-            .expect("the generated certificate must parse");
+        for kind in generated_kinds() {
+            let certified = super::generate_default_certificate(kind)
+                .expect("this build generates this key type")
+                .expect("generation");
+            let x509 = sozu_command::certificate::parse_x509(certified.cert[0].as_ref())
+                .expect("the generated certificate must parse");
 
-        assert_eq!(x509.validity().not_before.timestamp(), 0, "not_before");
-        assert_eq!(
-            x509.validity().not_after.timestamp(),
-            253_402_300_799,
-            "not_after must be 9999-12-31T23:59:59Z"
-        );
+            assert_eq!(
+                x509.validity().not_before.timestamp(),
+                0,
+                "{kind:?}: not_before"
+            );
+            assert_eq!(
+                x509.validity().not_after.timestamp(),
+                253_402_300_799,
+                "{kind:?}: not_after must be 9999-12-31T23:59:59Z"
+            );
 
-        let spki = certified
-            .key
-            .public_key()
-            .expect("every provider exposes the public key");
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(spki.as_ref());
-        let mut serial = digest[..16].to_vec();
-        serial[0] = (serial[0] & 0x7f) | 0x40;
-        assert_eq!(x509.raw_serial(), serial.as_slice(), "serial");
+            let spki = certified
+                .key
+                .public_key()
+                .expect("every provider exposes the public key");
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(spki.as_ref());
+            let mut serial = digest[..16].to_vec();
+            serial[0] = (serial[0] & 0x7f) | 0x40;
+            assert_eq!(x509.raw_serial(), serial.as_slice(), "{kind:?}: serial");
 
-        let subject: Vec<&str> = x509
-            .subject()
-            .iter_common_name()
-            .map(|cn| cn.as_str().expect("the common name is a string"))
-            .collect();
-        assert_eq!(subject, vec![super::DEFAULT_CERTIFICATE_NAME], "subject");
-        assert_eq!(
-            x509.issuer().as_raw(),
-            x509.subject().as_raw(),
-            "the certificate is self-issued"
-        );
-        assert_eq!(
-            x509.basic_constraints()
-                .expect("basic constraints must parse")
-                .map(|extension| extension.value.ca),
-            Some(false),
-            "the certificate is not a certificate authority"
-        );
-        assert_eq!(
-            x509.extended_key_usage()
-                .expect("extended key usage must parse")
-                .map(|extension| (extension.value.server_auth, extension.value.client_auth)),
-            Some((true, false)),
-            "the certificate authenticates a server and nothing else"
-        );
-        assert_eq!(
-            x509.key_usage()
-                .expect("key usage must parse")
-                .map(|extension| extension.value.digital_signature()),
-            Some(true),
-            "the key signs handshakes"
-        );
+            let subject: Vec<&str> = x509
+                .subject()
+                .iter_common_name()
+                .map(|cn| cn.as_str().expect("the common name is a string"))
+                .collect();
+            assert_eq!(
+                subject,
+                vec![super::DEFAULT_CERTIFICATE_NAME],
+                "{kind:?}: subject"
+            );
+            assert_eq!(
+                x509.issuer().as_raw(),
+                x509.subject().as_raw(),
+                "{kind:?}: the certificate is self-issued"
+            );
+            assert_eq!(
+                x509.basic_constraints()
+                    .expect("basic constraints must parse")
+                    .map(|extension| extension.value.ca),
+                Some(false),
+                "{kind:?}: the certificate is not a certificate authority"
+            );
+            assert_eq!(
+                x509.extended_key_usage()
+                    .expect("extended key usage must parse")
+                    .map(|extension| (extension.value.server_auth, extension.value.client_auth)),
+                Some((true, false)),
+                "{kind:?}: the certificate authenticates a server and nothing else"
+            );
+            assert_eq!(
+                x509.key_usage()
+                    .expect("key usage must parse")
+                    .map(|extension| extension.value.digital_signature()),
+                Some(true),
+                "{kind:?}: the key signs handshakes"
+            );
 
-        let provider = crate::crypto::default_provider();
-        let verifiers = provider
-            .signature_verification_algorithms
-            .mapping
-            .iter()
-            .find(|(scheme, _)| *scheme == rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
-            .map(|(_, algorithms)| *algorithms)
-            .expect("every provider verifies ECDSA P-256 SHA-256");
-        let point = x509.public_key().subject_public_key.data.as_ref();
-        let signature = x509.signature_value.data.as_ref();
+            let provider = crate::crypto::default_provider();
+            let verifiers = provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == kind.scheme())
+                .map(|(_, algorithms)| *algorithms)
+                .unwrap_or_else(|| panic!("every provider verifies {:?}", kind.scheme()));
+            let public_key = x509.public_key().subject_public_key.data.as_ref();
+            let signature = x509.signature_value.data.as_ref();
+            assert!(
+                verifiers.iter().any(|algorithm| algorithm
+                    .verify_signature(public_key, x509.tbs_certificate.as_ref(), signature)
+                    .is_ok()),
+                "{kind:?}: the self-signature must verify with the certificate's own key"
+            );
+            assert!(
+                verifiers.iter().all(|algorithm| algorithm
+                    .verify_signature(public_key, &x509.tbs_certificate.as_ref()[1..], signature)
+                    .is_err()),
+                "{kind:?}: premise: the verifier refuses a signature over other bytes"
+            );
+        }
+    }
+
+    /// A handshake that cannot use an ECDSA key gets the RSA default
+    /// certificate: TLS 1.2 on a listener whose `cipher_list` holds
+    /// `ECDHE_RSA` suites only, and TLS 1.3 with a client that verifies RSA
+    /// signatures only. Pair assertions: a handshake that can use ECDSA
+    /// still gets the ECDSA one, a listener holding `ECDHE_ECDSA` suites
+    /// only included, and on *ring*, which generates no RSA key, the two
+    /// handshakes that need one fail as they did with the ECDSA certificate
+    /// alone. Every certificate served names `DEFAULT_CERTIFICATE_NAME`
+    /// alone, so the RSA one is not the RSA certificate of `lib/assets/`.
+    ///
+    /// TO SEE THIS RED: make `DefaultCertificates::for_client` look at the
+    /// ECDSA certificate only (drop `.chain(&self.rsa)`). The test fails on
+    /// "TLS 1.2, cipher_list ECDHE_RSA only: the handshake fails: peer is
+    /// incompatible: NoCipherSuitesInCommon". Preferring the RSA one
+    /// (`self.rsa.iter().chain(&self.ecdsa)`) fails it on "TLS 1.2, default
+    /// suites: public key algorithm".
+    #[test]
+    fn a_handshake_that_cannot_use_ecdsa_gets_the_rsa_default_certificate() {
+        use rustls::CipherSuite::{
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        };
+        const EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+        const RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
+
         assert!(
-            verifiers.iter().any(|algorithm| algorithm
-                .verify_signature(point, x509.tbs_certificate.as_ref(), signature)
-                .is_ok()),
-            "the self-signature must verify with the certificate's own key"
+            super::prepare_default_certificate(),
+            "the default certificate must be generated"
         );
-        assert!(
-            verifiers.iter().all(|algorithm| algorithm
-                .verify_signature(point, &x509.tbs_certificate.as_ref()[1..], signature)
-                .is_err()),
-            "premise: the verifier refuses a signature over other bytes"
+        let rsa = generated_kinds().contains(&super::DefaultKey::Rsa2048);
+        assert_eq!(
+            super::DEFAULT_CERTIFICATES.rsa.is_some(),
+            rsa,
+            "the process holds an RSA default certificate unless the build is ring"
         );
+
+        let ecdhe_rsa_only = Peers {
+            server_suites: Some(|suite| {
+                matches!(
+                    suite.suite(),
+                    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                        | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                        | TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            }),
+            client_schemes: None,
+        };
+        let ecdhe_ecdsa_only = Peers {
+            server_suites: Some(|suite| {
+                matches!(
+                    suite.suite(),
+                    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                        | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                        | TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            }),
+            client_schemes: None,
+        };
+        let verifies_rsa_only = Peers {
+            server_suites: None,
+            client_schemes: Some(|scheme| {
+                matches!(
+                    scheme,
+                    rustls::SignatureScheme::RSA_PSS_SHA256
+                        | rustls::SignatureScheme::RSA_PSS_SHA384
+                        | rustls::SignatureScheme::RSA_PSS_SHA512
+                        | rustls::SignatureScheme::RSA_PKCS1_SHA256
+                        | rustls::SignatureScheme::RSA_PKCS1_SHA384
+                        | rustls::SignatureScheme::RSA_PKCS1_SHA512
+                )
+            }),
+        };
+        let rsa_or_failure = if rsa { Some(RSA_ENCRYPTION) } else { None };
+        // (label, version, peers, public key algorithm served, None: the
+        // handshake fails)
+        let cases = [
+            (
+                "TLS 1.2, cipher_list ECDHE_RSA only",
+                &rustls::version::TLS12,
+                &ecdhe_rsa_only,
+                rsa_or_failure,
+            ),
+            (
+                "TLS 1.3, client verifying RSA only",
+                &rustls::version::TLS13,
+                &verifies_rsa_only,
+                rsa_or_failure,
+            ),
+            (
+                "TLS 1.2, cipher_list ECDHE_ECDSA only",
+                &rustls::version::TLS12,
+                &ecdhe_ecdsa_only,
+                Some(EC_PUBLIC_KEY),
+            ),
+            (
+                "TLS 1.2, default suites",
+                &rustls::version::TLS12,
+                &Peers::default(),
+                Some(EC_PUBLIC_KEY),
+            ),
+            (
+                "TLS 1.3, default client",
+                &rustls::version::TLS13,
+                &Peers::default(),
+                Some(EC_PUBLIC_KEY),
+            ),
+        ];
+        for (label, version, peers, expected) in cases {
+            let served = handshake("unknown.example", version, peers);
+            let Some(expected) = expected else {
+                assert!(
+                    served.is_err(),
+                    "{label}: without an RSA default certificate the handshake fails"
+                );
+                continue;
+            };
+            let served =
+                served.unwrap_or_else(|error| panic!("{label}: the handshake fails: {error}"));
+            assert_eq!(served.len(), 1, "{label}: one certificate, no chain");
+            let x509 = sozu_command::certificate::parse_x509(served[0].as_ref())
+                .expect("the served certificate must parse");
+            assert_eq!(
+                x509.public_key().algorithm.algorithm.to_id_string(),
+                expected,
+                "{label}: public key algorithm"
+            );
+            assert_eq!(
+                sozu_command::certificate::get_cn_and_san_attributes(&x509),
+                vec![super::DEFAULT_CERTIFICATE_NAME.to_owned()],
+                "{label}: the default certificate names nothing but its reserved name"
+            );
+        }
     }
 }

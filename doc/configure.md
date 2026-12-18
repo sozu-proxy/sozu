@@ -1244,17 +1244,18 @@ U-label, which would load but never match.
 
 A client whose SNI matches no loaded certificate still completes the TLS
 handshake, so that it can be answered rather than cut off: the listener serves
-a self-signed ECDSA P-256 certificate whose only name is `default.invalid`, a
-name reserved by RFC 6761 §6.4 that no certificate authority issues. A client
-that checks certificates therefore refuses it, whatever name it asked for; a
-client that does not (`curl -k`) goes on to send its request. Each such
+a self-signed certificate whose only name is `default.invalid`, a name reserved
+by RFC 6761 §6.4 that no certificate authority issues. It is an ECDSA P-256
+certificate, or an RSA 2048 one when the handshake cannot use ECDSA (below). A
+client that checks certificates therefore refuses it, whatever name it asked
+for; a client that does not (`curl -k`) goes on to send its request. Each such
 handshake counts `tls.default_cert_used`. A client that sends no SNI at all
 gets no certificate and its handshake fails.
 
-Every Sōzu process generates this certificate and its private key itself,
-when it creates its first HTTPS listener, with the crypto provider the binary
-was built with (aws-lc-rs, in FIPS mode for a `fips` build, *ring*, or
-OpenSSL). The key never leaves the memory of that process: two workers, or two
+Every Sōzu process generates these certificates and their private keys
+itself, when it creates its first HTTPS listener, with the crypto provider the
+binary was built with (aws-lc-rs, in FIPS mode for a `fips` build, *ring*, or
+OpenSSL). The keys never leave the memory of that process: two workers, or two
 starts, serve two different certificates. Its validity, from 1970-01-01 to
 9999-12-31T23:59:59Z, and its serial number, derived from its public key, tell
 a client nothing about when the process started.
@@ -1268,10 +1269,17 @@ fallback by its fingerprint now sees a different certificate at every start;
 recognise `default.invalid` instead, or load a certificate for the names your
 clients ask for.
 
-The key is ECDSA, so under TLS 1.2 the handshake needs an `ECDHE_ECDSA` suite:
-a listener whose `cipher_list` keeps only `ECDHE_RSA` suites fails the
-handshake for a name no certificate covers. TLS 1.3 suites do not depend on
-the key type.
+The ECDSA certificate is served whenever the handshake can use it. Under TLS
+1.2 that takes an `ECDHE_ECDSA` suite that both the client and the listener's
+`cipher_list` offer, and under TLS 1.3 a client that verifies ECDSA signatures.
+Otherwise the RSA certificate is served: a listener whose `cipher_list` keeps
+only `ECDHE_RSA` suites, or a client that verifies RSA signatures only, still
+completes the handshake. A binary built with `crypto-ring` has no RSA
+certificate, since *ring* cannot generate an RSA key: such a handshake fails
+there. Generating the RSA key costs each worker some CPU time once, when it
+creates its first HTTPS listener (about 85 ms on average, measured on a release
+build: a worker had used 100 ms of CPU when its listeners first answered,
+against 15 ms with the certificate that was compiled in).
 
 ##### ALPN matching
 
