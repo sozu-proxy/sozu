@@ -29,6 +29,7 @@ use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 use super::{
     BackendChange, BackendId, BackendStatus, ConnectionH1, Context, Endpoint, GlobalStreamId,
     MuxResult, Position, Router,
+    h1::UnsolicitedInput,
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
 };
@@ -516,6 +517,26 @@ impl<Front: SocketHandler> Connection<Front> {
                 }
                 _ => None,
             },
+        }
+    }
+
+    /// What this connection received while idle in the H1 keep-alive pool:
+    /// see [`ConnectionH1::unsolicited_input`]. An H2 connection has no
+    /// such state: an idle one legitimately receives SETTINGS, PING and
+    /// GOAWAY frames, and it reads them.
+    pub(super) fn unsolicited_input(&mut self) -> UnsolicitedInput {
+        match self {
+            Connection::H1(c) => c.unsolicited_input(),
+            Connection::H2(_) => UnsolicitedInput::Nothing,
+        }
+    }
+
+    /// Whether this is an idle pooled H1 connection with an input edge
+    /// nobody examined yet: see [`ConnectionH1::has_unexamined_input`].
+    pub(super) fn has_unexamined_input(&self) -> bool {
+        match self {
+            Connection::H1(c) => c.has_unexamined_input(),
+            Connection::H2(_) => false,
         }
     }
 

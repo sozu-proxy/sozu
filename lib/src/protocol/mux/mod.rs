@@ -131,6 +131,7 @@ macro_rules! log_module_context {
     }};
 }
 
+use self::h1::UnsolicitedInput;
 use self::h2::MetricEvent;
 
 pub mod answers;
@@ -3488,11 +3489,28 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             }
                         }
                     }
+                    // An idle keep-alive connection that received something
+                    // is dead as well, whatever it received: bytes no request
+                    // asked for (RFC 9112 §9.2), which would otherwise answer
+                    // the next request written to it, or an EOF. Asked before
+                    // the borrow below; `Connection::unsolicited_input`
+                    // answers `Nothing`, with no system call, for every
+                    // connection that has no input edge recorded and for
+                    // every connection that is not idle in the pool.
+                    let unsolicited = client.unsolicited_input();
                     let readiness = client.readiness_mut();
+                    if unsolicited == UnsolicitedInput::Closed {
+                        // The probe read the EOF itself; record it the way a
+                        // read that met it does, so `Connection::peer_closed`
+                        // answers for this connection as for any other.
+                        readiness.event.insert(Ready::HUP);
+                    }
                     // Check the raw event for HUP/ERROR, not filter_interest():
                     // the event is what the poller reported, whatever the
                     // interest holds.
-                    let dead = readiness.event.is_hup() || readiness.event.is_error();
+                    let dead = readiness.event.is_hup()
+                        || readiness.event.is_error()
+                        || unsolicited != UnsolicitedInput::Nothing;
                     // Read now, before the read and write passes below touch
                     // the event: a reset raises ERROR, which passive layer-4
                     // detection counts whatever the connection still owes.
@@ -5363,6 +5381,26 @@ pub(crate) mod test_support {
         let (peer, _) = listener.accept().expect("accept test peer");
         peer.set_nonblocking(true).expect("peer nonblocking");
         (client, peer)
+    }
+
+    /// Block until `socket` has input or an EOF to report, bounded.
+    ///
+    /// A test that writes on one end of a loopback pair and then asks the
+    /// other end what it holds needs the bytes to have crossed. The loopback
+    /// delivers before `write` returns on the kernels this runs on; `poll(2)`
+    /// states that instead of assuming it, consumes nothing, and the bound
+    /// keeps a kernel that never delivers from hanging the test.
+    pub(crate) fn wait_for_input(socket: &mio::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        let mut pollfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` is one valid, initialised `pollfd` that outlives
+        // the call, and the count passed is 1.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 5_000) };
+        assert_eq!(ready, 1, "the peer's bytes or FIN never arrived");
     }
 
     /// A `Context` backed by [`TestListener`] and a small buffer pool.
@@ -10443,6 +10481,130 @@ mod tests {
                 0,
                 "a later pass that closes a backend must not allocate"
             );
+        }
+    }
+
+    /// RFC 9112 §9.2: an idle keep-alive backend connection that receives
+    /// bytes is closed in the pass that learns of them, and one that received
+    /// nothing stays in the pool.
+    ///
+    /// HTTP/1.1 matches a response to its request by position alone. A pooled
+    /// connection reads nothing, so bytes its backend sends while it is idle
+    /// wait in the kernel, and the next request attached to the connection
+    /// would read them as its answer: the client gets a response to a request
+    /// it never made, and every later response on that connection answers the
+    /// request before its own. The only trace of those bytes is the READABLE
+    /// edge `Mux::update_readiness` records, and the dead-backend sweep of
+    /// `Mux::ready_inner` is where it is examined.
+    ///
+    /// The second row is the `408` a server writes on a connection it times
+    /// out, seen before the FIN behind it: closed as well, since the
+    /// connection is of no further use, though it is no protocol error
+    /// (`a_pooled_connection_reports_what_its_backend_sent_while_idle` in
+    /// `lib/src/protocol/mux/h1.rs` holds that it is not counted). The third
+    /// row is the pair: a recorded READABLE with nothing behind it (what a
+    /// read that filled its buffer with the end of a response leaves) must
+    /// not cost the connection. The fourth is a pooled connection nobody
+    /// wrote to.
+    ///
+    /// TO SEE THIS RED: in `Mux::ready_inner`, drop
+    /// `|| unsolicited != UnsolicitedInput::Nothing` from `dead`. The first
+    /// row's backend then survives the pass with `POISON` unread: `an idle
+    /// backend that sent bytes must be closed in the pass that sees them`.
+    #[test]
+    fn an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them() {
+        use std::io::{Read, Write};
+
+        const STRAY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON";
+        const NOTICE: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n";
+
+        // (what the backend writes while idle, READABLE is recorded, closed?)
+        for (writes, readable_recorded, expect_closed) in [
+            (Some(STRAY), true, true),
+            (Some(NOTICE), true, true),
+            (None, true, false),
+            (None, false, false),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _frontend_peer) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+            let backend_token = Token(1);
+            let (mut connection, mut backend_peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let Connection::H1(h1) = &mut connection else {
+                unreachable!("new_h1_client builds an H1 connection")
+            };
+            // As `ConnectionH1::end_stream` parks it: no stream, no interest.
+            if let Position::Client(_, _, status) = &mut h1.position {
+                *status = BackendStatus::KeepAlive;
+            }
+            h1.readiness.interest = Ready::EMPTY;
+            h1.readiness.event = Ready::EMPTY;
+            if let Some(bytes) = writes {
+                backend_peer
+                    .write_all(bytes)
+                    .expect("the backend peer must write its stray bytes");
+                test_support::wait_for_input(connection.socket());
+            }
+            if readable_recorded {
+                // What `Mux::update_readiness` records for the socket's edge.
+                connection.readiness_mut().event.insert(Ready::READABLE);
+            }
+            mux.router.backends.insert(backend_token, connection);
+
+            let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            let _ = mux.ready(session, proxy, &mut metrics);
+
+            let row = format!(
+                "writes={:?} readable_recorded={readable_recorded}",
+                writes.map(String::from_utf8_lossy)
+            );
+            assert_eq!(
+                !mux.router.backends.contains_key(&backend_token),
+                expect_closed,
+                "{row}: an idle backend that sent bytes must be closed in the pass that \
+                 sees them, and any other must stay pooled"
+            );
+            if expect_closed {
+                // Closing a socket that still holds unread bytes resets it,
+                // so the peer reads an EOF or a reset, never more data.
+                backend_peer
+                    .set_nonblocking(false)
+                    .expect("the backend peer must switch to blocking reads");
+                backend_peer
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("the backend peer must take a read timeout");
+                let mut byte = [0u8; 1];
+                match backend_peer.read(&mut byte) {
+                    Ok(0) => {}
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+                    other => panic!("{row}: the backend peer must see the close, got {other:?}"),
+                }
+            } else {
+                let backend = mux
+                    .router
+                    .backends
+                    .get(&backend_token)
+                    .expect("the pooled connection was just seen in the map");
+                assert!(
+                    matches!(
+                        backend.position(),
+                        Position::Client(_, _, BackendStatus::KeepAlive)
+                    ),
+                    "{row}: the connection must still be pooled, got {:?}",
+                    backend.position()
+                );
+                assert!(
+                    !backend.readiness().event.is_readable(),
+                    "{row}: a pooled connection must carry no READABLE edge once examined"
+                );
+                assert!(
+                    !backend.has_unexamined_input(),
+                    "{row}: nothing is left to examine"
+                );
+            }
         }
     }
 

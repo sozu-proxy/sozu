@@ -577,6 +577,15 @@ from a copy of the bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md`
 §8.5). Keeping that copy costs one allocation per request on a reused
 connection (the replay capture of `ConnectionH1::writable`).
 
+A connection whose backend sent bytes no request asked for is not reused: past
+the end of a response it is closed instead of pooled, and while idle it is
+closed in the pass that reports the bytes (RFC 9112 §9.2, `mux/LIFECYCLE.md`
+§3.2). Otherwise those bytes would answer the next request written to it. The
+check reads the readiness the poller already recorded, and asks the socket,
+with one `recv(MSG_PEEK)`, only when an input edge is recorded with no
+request outstanding; a response that ended on a short read costs nothing
+more.
+
 Otherwise `Mux::dial_backend` lends the router a `BackendSelector` for one call;
 `BackendSelector::select` picks a backend through the cluster's
 load-balancing policy over a borrowed `Candidates` view (no candidate `Vec`, no

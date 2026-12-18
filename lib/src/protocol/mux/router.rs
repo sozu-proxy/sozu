@@ -1118,7 +1118,8 @@ impl Router {
         - fall back to a connecting backend with room for one more stream if no connected one exists
         - if no backend is to reuse, ask the router for a socket to the "next in line" backend
 
-        H1 strategy: reuse the first KeepAlive backend for this cluster.
+        H1 strategy: reuse the first KeepAlive backend for this cluster that
+        has no unexamined input.
 
         Either way, a connection whose backend has left the configuration is
         never reused, even when a cluster of the same id is configured again.
@@ -1185,7 +1186,13 @@ impl Router {
                 }
 
                 (false, Position::Client(old_cluster_id, _, BackendStatus::KeepAlive)) => {
-                    if old_cluster_id == cluster_id {
+                    // An idle connection with an input edge recorded is
+                    // passed over: what the edge announces was sent before
+                    // this request, so it is not its response (RFC 9112
+                    // §9.2). The dead-backend sweep of `Mux::ready_inner`
+                    // (`lib/src/protocol/mux/mod.rs`) examines the edge later
+                    // in this pass and closes the connection or clears it.
+                    if old_cluster_id == cluster_id && !backend.has_unexamined_input() {
                         reuse_token = Some(*token);
                         break;
                     }
@@ -5535,6 +5542,17 @@ mod backend_selection_order_tests {
         staged: &Staged,
         retired: bool,
     ) -> (ConnectPlan, StreamState) {
+        plan_against_one_prepared(fixture, staged, retired, |_| {})
+    }
+
+    /// [`plan_against_one_staged`], with `prepare` applied to the staged
+    /// connection before the router sees it.
+    fn plan_against_one_prepared(
+        fixture: &RoutingFixture,
+        staged: &Staged,
+        retired: bool,
+        prepare: impl FnOnce(&mut Connection<SessionTcpStream>),
+    ) -> (ConnectPlan, StreamState) {
         let mut context = Context::new(
             Ulid::generate(),
             Rc::downgrade(&fixture.pool),
@@ -5556,7 +5574,8 @@ mod backend_selection_order_tests {
         }
         let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
         let mut backend_registry = BackendRegistry::default();
-        let (connection, _peer) = staged_backend(&fixture.pool, staged, &mut backend_registry);
+        let (mut connection, _peer) = staged_backend(&fixture.pool, staged, &mut backend_registry);
+        prepare(&mut connection);
         if retired {
             // What `BackendList::remove_backend` and `BackendMap::remove_cluster`
             // do to the handle the session's registry still holds.
@@ -5612,6 +5631,61 @@ mod backend_selection_order_tests {
                 "{arm}: the stream must not be linked to the retired connection"
             );
         }
+    }
+
+    /// RFC 9112 §9.2: the pool-reuse scan passes over an idle H1 connection
+    /// that has an input edge recorded. Whatever the edge announces reached
+    /// the socket before the request the scan is placing, so it cannot be
+    /// that request's response; attached, the request would read it as one.
+    /// The dead-backend sweep of `Mux::ready_inner` examines the edge later
+    /// in the same pass; until then the request is dialled a connection of
+    /// its own.
+    ///
+    /// The same connection with no edge recorded is reused, so the `Dial` is
+    /// the skip and not a scan that would have missed anyway. An H2
+    /// connection is unaffected: it reads what an idle peer sends (SETTINGS,
+    /// PING), and a recorded READABLE says nothing against it.
+    ///
+    /// TO SEE THIS RED: drop `&& !backend.has_unexamined_input()` from the
+    /// H1 `KeepAlive` arm of `Router::plan_connect`. The stream is then
+    /// `Attached` to the connection whose input nobody examined.
+    #[test]
+    fn a_pooled_connection_with_unexamined_input_is_never_reused() {
+        let fixture = routing_fixture();
+        let record_readable = |connection: &mut Connection<SessionTcpStream>| {
+            connection
+                .readiness_mut()
+                .event
+                .insert(sozu_command::ready::Ready::READABLE);
+        };
+
+        let (plan, state) =
+            plan_against_one_prepared(&fixture, &Staged::KeepAliveH1, false, |_| {});
+        assert!(
+            matches!(plan, ConnectPlan::Attached),
+            "premise: an idle H1 connection with no edge recorded is reused, got {plan:?}"
+        );
+        assert_eq!(state, StreamState::Linked(Token(LOWEST_TOKEN)));
+
+        let (plan, state) =
+            plan_against_one_prepared(&fixture, &Staged::KeepAliveH1, false, record_readable);
+        assert!(
+            matches!(&plan, ConnectPlan::Dial { cluster_id, .. } if &**cluster_id == H1_CLUSTER),
+            "an idle H1 connection with unexamined input must not be reused, got {plan:?}"
+        );
+        assert_eq!(
+            state,
+            StreamState::Link,
+            "the stream must not be linked to the connection with unexamined input"
+        );
+
+        let (plan, state) =
+            plan_against_one_prepared(&fixture, &Staged::ConnectedH2, false, record_readable);
+        assert!(
+            matches!(plan, ConnectPlan::Attached),
+            "an H2 connection with READABLE recorded is still reused, got {plan:?}"
+        );
+        assert_eq!(state, StreamState::Linked(Token(LOWEST_TOKEN)));
     }
 
     /// `Mux::ready_inner` closes a retired connection only once it is idle:
