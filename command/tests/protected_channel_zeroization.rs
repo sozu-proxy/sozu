@@ -465,7 +465,12 @@ fn debug_reveals_no_buffer_bytes() {
 
 // ---- growable buffer: nothing observable changes ---------------------------
 
-/// The pre-erasure algorithm, line for line, over a plain `Vec`.
+/// The pre-erasure algorithm, line for line, over a plain `Vec`, except for
+/// `Model::replace_slice` and `Model::insert_slice`. The pre-erasure code of
+/// those two took the tail from `start` counted from the start of the
+/// allocation, and let a longer replacement push the tail past the capacity.
+/// The model holds the rule `Buffer` now applies: `start` counts from the first
+/// pending byte, and a call whose result would not fit the capacity is refused.
 struct Model {
     memory: Vec<u8>,
     capacity: usize,
@@ -564,34 +569,21 @@ impl Model {
     fn replace_slice(&mut self, data: &[u8], start: usize, length: usize) -> Option<usize> {
         let data_len = data.len();
         if start + length > self.available_data()
-            || self.position + start + data_len > self.capacity
+            || (data_len > length && data_len - length > self.available_space())
         {
             return None;
         }
-        let begin = self.position + start;
-        if data_len < length {
-            self.memory[begin..begin + data_len].copy_from_slice(data);
-            self.memory
-                .copy_within(start + length..self.end, begin + data_len);
-            self.end -= length - data_len;
-        } else {
-            self.memory
-                .copy_within(start + length..self.end, start + data_len);
-            self.memory[begin..begin + data_len].copy_from_slice(data);
-            self.end += data_len - length;
-        }
+        // Written as a splice of the pending bytes, not as the two moves
+        // `Buffer::replace_slice` makes, so that the model does not repeat the
+        // arithmetic it checks.
+        let mut pending = self.data().to_vec();
+        pending.splice(start..start + length, data.iter().copied());
+        self.end = self.position + pending.len();
+        self.memory[self.position..self.end].copy_from_slice(&pending);
         Some(self.available_data())
     }
     fn insert_slice(&mut self, data: &[u8], start: usize) -> Option<usize> {
-        let data_len = data.len();
-        if start > self.available_data() || self.position + self.end + data_len > self.capacity {
-            return None;
-        }
-        let begin = self.position + start;
-        self.memory.copy_within(start..self.end, start + data_len);
-        self.memory[begin..begin + data_len].copy_from_slice(data);
-        self.end += data_len;
-        Some(self.available_data())
+        self.replace_slice(data, start, 0)
     }
 }
 
@@ -663,30 +655,23 @@ fn framing_capacity_and_backpressure_match_the_pre_erasure_algorithm() {
                 "delete_slice"
             }
             9 => {
-                // `replace_slice` and `insert_slice` index some ranges without
-                // the buffer position, so they are only exercised where the
-                // data is at the front, and only where the tail still fits.
-                if model.position == 0 {
-                    let (start, length, data_len) = (next(40), next(12), next(12));
-                    if model.end + data_len <= model.capacity + length {
-                        assert_eq!(
-                            buffer.replace_slice(&MARK[..data_len], start, length),
-                            model.replace_slice(&MARK[..data_len], start, length),
-                            "step {step} replace_slice"
-                        );
-                    }
-                }
+                // Wherever the data sits in the allocation, and whether or
+                // not the tail still fits.
+                let (start, length, data_len) = (next(40), next(12), next(12));
+                assert_eq!(
+                    buffer.replace_slice(&MARK[..data_len], start, length),
+                    model.replace_slice(&MARK[..data_len], start, length),
+                    "step {step} replace_slice"
+                );
                 "replace_slice"
             }
             _ => {
-                if model.position == 0 {
-                    let (start, data_len) = (next(40), next(12));
-                    assert_eq!(
-                        buffer.insert_slice(&MARK[..data_len], start),
-                        model.insert_slice(&MARK[..data_len], start),
-                        "step {step} insert_slice"
-                    );
-                }
+                let (start, data_len) = (next(40), next(12));
+                assert_eq!(
+                    buffer.insert_slice(&MARK[..data_len], start),
+                    model.insert_slice(&MARK[..data_len], start),
+                    "step {step} insert_slice"
+                );
                 "insert_slice"
             }
         };
