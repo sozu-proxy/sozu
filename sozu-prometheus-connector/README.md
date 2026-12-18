@@ -21,7 +21,13 @@ following locations that exists: `/usr/share/sozu-prometheus-connector/config`,
 
 ```toml
 # Socket address on which to listen. Must be parsable to a SocketAddr.
-listening-address = "0.0.0.0:3000"
+# The routes are served without authentication, see "Exposure" below.
+listening-address = "127.0.0.1:3000"
+
+# How long, in seconds, the outcome of a metrics query to Sōzu answers the
+# `/metrics` requests that follow it. Optional, defaults to 5; 0 keeps nothing
+# (see "Scrape cache" below).
+# metrics-cache-ttl-seconds = 5
 
 # Emit per-worker metric series (labelled with `worker_id`) in addition to the
 # aggregated ones. Optional, defaults to false (see "Per-worker metrics" below).
@@ -37,6 +43,44 @@ configuration = "/path/to/sozu/on/the/machine/config.toml"
 # dsn = "https://..."
 # env = "production"
 ```
+
+## Exposure
+
+The connector serves `/metrics` and its health routes over plain HTTP, without
+authentication, to whoever can reach `listening-address`. What it exposes is
+the name of every cluster and backend of the proxy with its traffic counters,
+and each query it sends costs Sōzu's workers time on the thread that also
+proxies traffic. Listen on `127.0.0.1` when Prometheus runs on the same host;
+otherwise listen on an address that only your Prometheus servers can reach
+and enforce that with a firewall rule. Do not expose the port on a public
+interface.
+
+## Scrape cache
+
+A metrics query is not free for Sōzu: every worker builds its answer between
+two turns of its event loop, and the answer grows with the number of clusters
+and backends (about 1.5 MB on the command socket and 40 ms of a worker's
+thread for 2 000 clusters, on the machine that measured it). The connector
+therefore never lets HTTP requests decide how many queries Sōzu receives:
+
+- **One query at a time.** `/metrics` requests that arrive while a query is in
+  flight wait for it and share its outcome. This holds when their clients hang
+  up before the answer, which neither cancels the query nor starts another.
+- **One query per `metrics-cache-ttl-seconds`** (default 5). A request that
+  arrives less than that after a query completed is answered with its outcome,
+  a failure included. The connector's own metrics (`http_access_requests_*`,
+  `sozu_metrics_queries_count`) are read at each request and are never cached.
+
+A Prometheus server that scrapes less often than the time to live, which is
+the case of every usual scrape interval, always gets metrics queried for it.
+Two scrapers closer to each other than the time to live share one query, and
+the second reads metrics up to that old. Set the key below your scrape
+interval; `0` keeps nothing, so that every request that finds no query in
+flight sends one.
+
+`sozu_metrics_queries_count{outcome="ok"|"invalid"|"error"}` counts the
+queries actually sent to Sōzu. Beside `http_access_requests_count`, it shows
+how many requests were answered from an outcome already there.
 
 ## Per-worker metrics
 

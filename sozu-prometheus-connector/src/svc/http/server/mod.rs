@@ -3,7 +3,7 @@
 //! This module provides a server implementation with a router based on the
 //! crate [`axum`].
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router, middleware,
@@ -14,13 +14,17 @@ use sozu_command_lib::config::Config;
 use tokio::net::TcpListener;
 use tracing::{debug, info};
 
-use crate::svc::config::ConnectorConfiguration;
+use crate::svc::{
+    config::ConnectorConfiguration,
+    http::server::{handler::Scrape, scrape::ScrapeCache},
+};
 
 // -----------------------------------------------------------------------------
 // Export module
 
 pub mod handler;
 pub mod layer;
+pub mod scrape;
 
 // -----------------------------------------------------------------------------
 // Error
@@ -47,11 +51,22 @@ pub enum Error {
 pub struct State {
     pub client: Client,
     pub config: Arc<ConnectorConfiguration>,
+    /// The one way from `/metrics` to Sōzu: one query at a time, its outcome
+    /// kept for `metrics-cache-ttl-seconds`.
+    pub scrapes: Arc<ScrapeCache<Scrape>>,
 }
 
 impl State {
     fn new(client: Client, config: Arc<ConnectorConfiguration>) -> Self {
-        Self { client, config }
+        let scrapes = Arc::new(ScrapeCache::new(Duration::from_secs(
+            config.metrics_cache_ttl_seconds,
+        )));
+
+        Self {
+            client,
+            config,
+            scrapes,
+        }
     }
 }
 

@@ -1182,6 +1182,48 @@ jobs:
         run: cargo test -p sozu-sim --locked --test mutable_commands_simulation -- --nocapture
 
   # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group C⁗ — in-tree connectors                                 │
+  # └──────────────────────────────────────────────────────────────┘
+  # `sozu-prometheus-connector` is outside the workspace's `default-members`
+  # and no job named it, so its unit tests ran nowhere. They now hold a
+  # security property: the `/metrics` route sends Sōzu one metrics query at a
+  # time, whatever the number of HTTP requests and whether or not their
+  # clients hang up before the answer. Without it, 50 requests a second that
+  # hung up took a worker to 6.9 GB in fifteen seconds. The tests are those of
+  # `svc::http::server::scrape`, and the route-level ones of
+  # `svc::http::server::handler`, which run the route against a stand-in for
+  # Sōzu on a unix socket.
+  #
+  # A job of its own rather than a step of `pipeline`, whose cells have no
+  # disk to spare (see the top of this file). No clippy step: the connector
+  # was vendored with lints this workspace's `-D warnings` gate does not pass
+  # (two `clippy::result_large_err` on signatures older than the tests this
+  # job runs), and fixing them is a change of its own.
+  connectors:
+    name: Connectors (tests)
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
+    timeout-minutes: 30
+    steps:
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          prefix-key: connectors-${{ runner.environment }}
+
+      - name: Test sozu-prometheus-connector
+        run: cargo test -p sozu-prometheus-connector --locked --verbose
+
+  # ┌──────────────────────────────────────────────────────────────┐
   # │ Group D — Bombardier load benches (folded from benchmark.yml) │
   # └──────────────────────────────────────────────────────────────┘
   build-bombardier:
