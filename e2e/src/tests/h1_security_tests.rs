@@ -4300,3 +4300,210 @@ fn test_h1_request_target_fragment_refused() {
         State::Success,
     );
 }
+
+// =========================================================================
+// CONNECT is refused (RFC 9110 §9.3.6)
+//
+// CONNECT asks the recipient for a tunnel to the authority in its target.
+// Sōzu sets up no tunnel: it forwarded the request as any other, to the
+// cluster its authority routed to, and relayed the backend's answer as an
+// ordinary response. After a framed 2xx the client and the backend each
+// believe they hold a tunnel, while Sōzu parses the next bytes of the client
+// as a new request. `HttpContext::on_request_headers`
+// (`lib/src/protocol/kawa_h1/editor.rs`) refuses the method with a 400,
+// before routing. The HTTP/2 side is covered by `test_h2_connect_refused`
+// (`e2e/src/tests/h2_security_header_injection.rs`).
+// =========================================================================
+
+/// The counter of the CONNECT clause of `HttpContext::on_request_headers`.
+const CONNECT_COUNTER: &str = "http.frontend.connect_method";
+
+/// TO SEE THIS RED: delete the CONNECT clause of
+/// `HttpContext::on_request_headers` (`lib/src/protocol/kawa_h1/editor.rs`).
+/// Every CONNECT line is then answered `HTTP/1.1 200 OK` and its request
+/// line reaches the backend, the CONNECT behind a served request included,
+/// and the counter stays at 0.
+fn try_h1_connect_method_refused() -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test("CONNECT", config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    // `Connection: close` on both sides: every forwarded request opens a
+    // backend connection of its own, so each case reads only its own bytes.
+    backend.set_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong");
+    backend.connect();
+
+    // (label, request, expected status line prefix, what the backend must
+    // receive: `None` when nothing may reach it).
+    let cases: [(&str, &str, &str, Option<&str>); 7] = [
+        (
+            "authority-form",
+            "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+            "HTTP/1.1 400",
+            None,
+        ),
+        (
+            "lowercase",
+            "connect localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+            "HTTP/1.1 400",
+            None,
+        ),
+        (
+            "with a body",
+            "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\nContent-Length: 3\r\n\r\nabc",
+            "HTTP/1.1 400",
+            None,
+        ),
+        (
+            "with bytes for the tunnel behind it",
+            "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n\
+             GET /tunnelled HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HTTP/1.1 400",
+            None,
+        ),
+        (
+            "another method",
+            "GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200",
+            Some("GET /x HTTP/1.1\r\n"),
+        ),
+        (
+            "a method that only starts like it",
+            "CONNECTX /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200",
+            Some("CONNECTX /x HTTP/1.1\r\n"),
+        ),
+        (
+            "CONNECT in the path",
+            "GET /CONNECT HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200",
+            Some("GET /CONNECT HTTP/1.1\r\n"),
+        ),
+    ];
+    let mut refused: i64 = 0;
+
+    let mut passed = true;
+    for (label, request, status, expected) in cases {
+        let request_line = request.split("\r\n").next().unwrap_or_default();
+        let mut stream = raw_connect(front_address);
+        stream
+            .write_all(request.as_bytes())
+            .expect("write the request");
+
+        let mut forwarded = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            if backend.accept(0) {
+                forwarded = Some(backend_drain(&mut backend, 0, Duration::from_millis(300)));
+                backend.send(0);
+                break;
+            }
+        }
+        let response = raw_read(&mut stream);
+        drop(stream);
+
+        let answered = matches!(&response, Some(r) if r.starts_with(status));
+        let backend_ok = match (expected, &forwarded) {
+            (None, None) => true,
+            (Some(want), Some(bytes)) => bytes.contains(want),
+            _ => false,
+        };
+        if expected.is_none() {
+            refused += 1;
+        }
+        println!(
+            "CONNECT: {request_line:?} ({label}): client received {:?}, backend received {forwarded:?}",
+            response
+                .as_deref()
+                .and_then(|r| r.split("\r\n").next())
+                .unwrap_or("nothing"),
+        );
+        if !answered || !backend_ok {
+            println!(
+                "CONNECT: FAIL — {request_line:?} ({label}): expected {status:?} and backend {expected:?}"
+            );
+            passed = false;
+        }
+    }
+
+    // A CONNECT behind a served request on a keep-alive connection: the
+    // first is served, the CONNECT is answered 400 with nothing forwarded.
+    // The backend keeps its connection open, so a forwarded CONNECT could
+    // arrive on that connection or on a new one: both are watched.
+    backend.set_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+    let mut stream = raw_connect(front_address);
+    stream
+        .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write the first keep-alive request");
+    let mut first_forwarded = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        if backend.accept(0) {
+            first_forwarded = Some(backend_drain(&mut backend, 0, Duration::from_millis(300)));
+            backend.send(0);
+            break;
+        }
+    }
+    let first = raw_read(&mut stream);
+    stream
+        .write_all(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        .expect("write the CONNECT on the keep-alive connection");
+    refused += 1;
+    let mut second_forwarded = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        if let Some(chunk) = backend.receive(0) {
+            second_forwarded.push_str(&chunk);
+        }
+        if backend.accept(1) {
+            second_forwarded.push_str(&backend_drain(&mut backend, 1, Duration::from_millis(300)));
+        }
+    }
+    let second = raw_read(&mut stream);
+    drop(stream);
+    let status_line = |r: &Option<String>| {
+        r.as_deref()
+            .and_then(|r| r.split("\r\n").next())
+            .unwrap_or("nothing")
+            .to_owned()
+    };
+    println!(
+        "CONNECT: keep-alive: first {:?} forwarded {first_forwarded:?}; second {:?} forwarded {second_forwarded:?}",
+        status_line(&first),
+        status_line(&second),
+    );
+    let first_ok = matches!(&first, Some(r) if r.starts_with("HTTP/1.1 200"))
+        && matches!(&first_forwarded, Some(bytes) if bytes.contains("GET /first HTTP/1.1\r\n"));
+    let second_ok =
+        matches!(&second, Some(r) if r.starts_with("HTTP/1.1 400")) && second_forwarded.is_empty();
+    if !first_ok || !second_ok {
+        println!(
+            "CONNECT: FAIL — keep-alive: expected 200 then 400 with only `GET /first` forwarded"
+        );
+        passed = false;
+    }
+
+    let counted = super::h2_security_sni::read_counter(&mut worker, CONNECT_COUNTER);
+    println!("CONNECT: {CONNECT_COUNTER} = {counted}, {refused} CONNECT sent");
+    if counted != refused {
+        println!("CONNECT: FAIL — every refused CONNECT is counted once");
+        passed = false;
+    }
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    if passed { State::Success } else { State::Fail }
+}
+
+#[test]
+fn test_h1_connect_method_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H1 security: a CONNECT is answered 400 and never forwarded",
+            try_h1_connect_method_refused,
+        ),
+        State::Success,
+    );
+}
