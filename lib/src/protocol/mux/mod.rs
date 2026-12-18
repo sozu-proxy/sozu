@@ -4390,13 +4390,25 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 error!("{} backend connection error: {}", log_module_context!(), e);
                                 set_default_answer(stream, front_readiness, 503, &answers);
                             }
-                            BE::RetrieveClusterError(ref other) => {
-                                error!(
-                                    "{} unexpected RetrieveClusterError variant: {:?}",
-                                    log_module_context!(),
-                                    other
-                                );
-                                set_default_answer(stream, front_readiness, 503, &answers);
+                            BE::RetrieveClusterError(
+                                RetrieveClusterError::NoMethod
+                                | RetrieveClusterError::NoHost
+                                | RetrieveClusterError::NoPath,
+                            ) => {
+                                // RFC 9110 §15.5.1: the router could not read
+                                // the request's method, authority or path, so
+                                // the request is malformed. Only an HTTP/2
+                                // request gets here: the HPACK decoder accepts
+                                // a `:path` or `:authority` that is not UTF-8,
+                                // and `HttpContext::on_request_headers`
+                                // (`lib/src/protocol/kawa_h1/editor.rs`) leaves
+                                // such a field unset. `ConnectionH1::readable`
+                                // (`lib/src/protocol/mux/h1.rs`) already
+                                // answers 400 to an HTTP/1.1 request missing
+                                // one of the three. The client sent it, so it
+                                // is a 400 here too: a 503 let any client
+                                // raise the proxy's 5xx count at will.
+                                set_default_answer(stream, front_readiness, 400, &answers);
                             }
                             // TCP specific error
                             BE::NotFound(ref msg) => {
