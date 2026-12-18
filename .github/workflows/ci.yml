@@ -1001,6 +1001,14 @@ jobs:
           # is kept symmetrical with the per-feature build matrix above.
           cargo audit --deny warnings
 
+      - name: Run cargo audit (fuzz crate)
+        run: |
+          # `fuzz/` is not a workspace member and keeps its own lockfile,
+          # which the two runs above never read: it went on pinning
+          # serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) after the
+          # workspace lockfile had moved to the fixed 1.0.157.
+          cargo audit --deny warnings --file fuzz/Cargo.lock
+
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C″ — test hygiene: reject a bare `#[ignore]` (one with  │
   # │   no reason string). Per CONTRIBUTING.md / doc/testing.md,    │
