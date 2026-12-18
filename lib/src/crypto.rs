@@ -204,11 +204,16 @@ pub fn any_supported_type(
     rustls_openssl::KeyProvider.load_private_key(der.clone_key())
 }
 
-/// A key the provider could not generate. Carries the library's own message,
-/// when it gives one.
+/// A key the provider could not generate: which key, and the library's own
+/// message, when it gives one.
 #[derive(thiserror::Error, Debug)]
-#[error("the crypto provider could not generate a P-256 key: {0}")]
-pub struct KeyGenerationError(String);
+#[error("the crypto provider could not generate {0}: {1}")]
+pub struct KeyGenerationError(&'static str, String);
+
+const P256_KEY: &str = "a P-256 key";
+/// Every provider but *ring* generates RSA keys (`generate_rsa_2048_pkcs8`).
+#[cfg(any(feature = "fips", not(feature = "crypto-ring")))]
+const RSA_2048_KEY: &str = "an RSA 2048-bit key";
 
 /// Generate a fresh ECDSA P-256 private key, as an unencrypted PKCS#8 v1
 /// document holding its public key, with the library behind the provider
@@ -216,7 +221,7 @@ pub struct KeyGenerationError(String);
 ///
 /// No `rustls` provider generates keys, so each arm calls its library
 /// directly: the key the certificate resolver serves to a name no
-/// certificate covers (`DEFAULT_CERTIFICATE`, `lib/src/tls.rs`) is then
+/// certificate covers (`DEFAULT_CERTIFICATES`, `lib/src/tls.rs`) is then
 /// produced by the code that signs with it, and a `fips` build generates it
 /// in FIPS mode.
 pub fn generate_p256_pkcs8()
@@ -252,7 +257,7 @@ fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
         &ring::rand::SystemRandom::new(),
     )
     .map(|document| document.as_ref().to_owned())
-    .map_err(|error| KeyGenerationError(error.to_string()))
+    .map_err(|error| KeyGenerationError(P256_KEY, error.to_string()))
 }
 
 #[cfg(all(
@@ -276,7 +281,7 @@ fn generate_p256_pkcs8_aws_lc_rs() -> Result<Vec<u8>, KeyGenerationError> {
     EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
         .and_then(|pair| pair.to_pkcs8v1())
         .map(|document| document.as_ref().to_owned())
-        .map_err(|error| KeyGenerationError(error.to_string()))
+        .map_err(|error| KeyGenerationError(P256_KEY, error.to_string()))
 }
 
 #[cfg(all(
@@ -296,7 +301,78 @@ fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
         .and_then(|group| EcKey::generate(&group))
         .and_then(PKey::from_ec_key)
         .and_then(|key| key.private_key_to_pkcs8())
-        .map_err(|error| KeyGenerationError(error.to_string()))
+        .map_err(|error| KeyGenerationError(P256_KEY, error.to_string()))
+}
+
+/// Generate a fresh RSA private key with a 2048-bit modulus and the public
+/// exponent 65537, as an unencrypted PKCS#8 v1 document, with the library
+/// behind the provider this build selects (the precedence chain of
+/// `default_provider`), in FIPS mode under `fips`.
+///
+/// `None` on a *ring* build: *ring* signs with RSA keys but cannot generate
+/// one. The resolver then has no RSA default certificate and serves the
+/// ECDSA one to every client (`DEFAULT_CERTIFICATES`, `lib/src/tls.rs`).
+pub fn generate_rsa_2048_pkcs8()
+-> Option<Result<rustls::pki_types::PrivatePkcs8KeyDer<'static>, KeyGenerationError>> {
+    let generated = generate_rsa_2048_pkcs8_bytes()?;
+    Some(generated.map(|pkcs8| {
+        // PKCS#8 v1 of a 2048-bit RSA key with its CRT parameters is about
+        // 1,217 bytes; an encoding of another size or type is far from it.
+        debug_assert!(
+            (1_100..=1_300).contains(&pkcs8.len()),
+            "an RSA 2048 PKCS#8 document must be about 1,217 bytes, got {}",
+            pkcs8.len()
+        );
+        debug_assert_eq!(
+            pkcs8.first(),
+            Some(&0x30),
+            "a PKCS#8 document must start with a DER SEQUENCE"
+        );
+        rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8)
+    }))
+}
+
+/// The `fips` and `crypto-aws-lc-rs` arms. Under `fips`, `rustls/fips` turns
+/// on `aws-lc-rs/fips`, so this is the FIPS module's key generation.
+#[cfg(all(
+    feature = "crypto-aws-lc-rs",
+    any(feature = "fips", not(feature = "crypto-ring"))
+))]
+fn generate_rsa_2048_pkcs8_bytes() -> Option<Result<Vec<u8>, KeyGenerationError>> {
+    use aws_lc_rs::{
+        encoding::AsDer,
+        rsa::{KeyPair, KeySize},
+    };
+
+    Some(
+        KeyPair::generate(KeySize::Rsa2048)
+            .and_then(|pair| pair.as_der())
+            .map(|document| document.as_ref().to_owned())
+            .map_err(|error| KeyGenerationError(RSA_2048_KEY, error.to_string())),
+    )
+}
+
+/// The `crypto-ring` arm: *ring* has no RSA key generation.
+#[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+fn generate_rsa_2048_pkcs8_bytes() -> Option<Result<Vec<u8>, KeyGenerationError>> {
+    None
+}
+
+#[cfg(all(
+    feature = "crypto-openssl",
+    not(feature = "fips"),
+    not(feature = "crypto-ring"),
+    not(feature = "crypto-aws-lc-rs")
+))]
+fn generate_rsa_2048_pkcs8_bytes() -> Option<Result<Vec<u8>, KeyGenerationError>> {
+    use openssl::{pkey::PKey, rsa::Rsa};
+
+    Some(
+        Rsa::generate(2048)
+            .and_then(PKey::from_rsa)
+            .and_then(|key| key.private_key_to_pkcs8())
+            .map_err(|error| KeyGenerationError(RSA_2048_KEY, error.to_string())),
+    )
 }
 
 /// Look up a key exchange group by its string name.

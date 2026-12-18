@@ -8,7 +8,7 @@ in this directory, and must not: every private key here is public.
 exception until the default certificate became a per-process one: they
 were compiled into every binary and served to any SNI no certificate
 covered. That certificate is now generated at startup
-(`DEFAULT_CERTIFICATE` in `lib/src/tls.rs`); keep any new `include_str!`
+(`DEFAULT_CERTIFICATES` in `lib/src/tls.rs`); keep any new `include_str!`
 or `include_bytes!` of this directory inside `#[cfg(test)]` code.
 
 ## Certificates
