@@ -4,22 +4,23 @@
 //! proxy would set: `X-Forwarded-Proto`, `X-Forwarded-Port`,
 //! `X-Forwarded-Host`, `X-Real-IP`, the correlation header (`Sozu-Id`), and
 //! the same names written with `_`, which CGI and WSGI servers read as the
-//! same fields. By default Sōzu forwards them, and keeps a client
-//! `X-Forwarded-Proto` or `-Port` instead of writing its own, which is right
-//! behind a load balancer that sets them and wrong on a listener exposed to
-//! clients. With the key, `HttpContext::on_request_headers`
+//! same fields. The key is on by default: `HttpContext::on_request_headers`
 //! (`lib/src/protocol/kawa_h1/editor.rs`) removes them and Sōzu writes its
 //! own values; the `X-Forwarded-For` and `Forwarded` chains are still
-//! extended.
+//! extended. Set to `false`, for a listener behind a load balancer that sets
+//! them, Sōzu forwards them as it always did, and keeps a client
+//! `X-Forwarded-Proto` or `-Port` instead of writing its own.
 //!
-//! Each test sends the same claims twice, through a listener with the key
-//! and through one without, and reads what the backend received:
+//! Each test sends the same claims through listeners that differ only by the
+//! key, and reads what the backend received:
 //!
 //! 1. [`test_h1_elide_client_forwarding_headers`] — an HTTP/1.1 client on a
-//!    plain HTTP listener that has the key in its configuration.
-//! 2. [`test_h2_elide_client_forwarding_headers_after_a_hot_patch`] — an
-//!    HTTP/2 client on an HTTPS listener that receives the key through an
-//!    `UpdateHttpsListener` patch before the connection is opened.
+//!    plain HTTP listener whose configuration leaves the key out, sets it to
+//!    `true`, or sets it to `false`.
+//! 2. [`test_h2_elide_client_forwarding_headers_default_and_hot_patch`] — an
+//!    HTTP/2 client on an HTTPS listener built without the key, then on one
+//!    that an `UpdateHttpsListener` patch sets to `false` before the
+//!    connection is opened.
 
 use std::{io::Write, net::SocketAddr, thread, time::Duration};
 
@@ -52,7 +53,7 @@ const CLAIMS: [(&str, &str); 8] = [
 ];
 
 /// Lines (lower-cased, `name: value`) that only the client could have
-/// written: none of them may reach the backend under the key.
+/// written: none of them may reach the backend while the key is on.
 const CLIENT_ONLY: [&str; 7] = [
     "x-forwarded-proto: ftp",
     "x-forwarded-port: 1",
@@ -68,7 +69,8 @@ const CLIENT_ONLY: [&str; 7] = [
 /// With `elided`, no [`CLIENT_ONLY`] line is there, Sōzu's own
 /// `X-Forwarded-Proto: <proto>` and `X-Forwarded-Port: <port>` are, the
 /// `X-Forwarded-For` chain is extended, and exactly one `Sozu-Id` is left.
-/// Without it, every client line is there, as Sōzu always forwarded them.
+/// Without it, every client line is there, as Sōzu forwarded them before
+/// the key existed.
 fn check_received(received: &str, elided: bool, proto: &str, port: u16) -> bool {
     let lines: Vec<&str> = received.split("\r\n").collect();
     let has = |line: &str| lines.contains(&line);
@@ -114,9 +116,10 @@ fn check_received(received: &str, elided: bool, proto: &str, port: u16) -> bool 
 }
 
 /// Send [`CLAIMS`] over HTTP/1.1 through a plain HTTP listener built with
-/// `elide_client_forwarding_headers = elide`, and return what the backend
-/// received, lower-cased, with the listener's port.
-fn h1_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
+/// `elide_client_forwarding_headers = key`, or without the key when `key` is
+/// `None`, and return what the backend received, lower-cased, with the
+/// listener's port.
+fn h1_round_trip(name: &str, key: Option<bool>) -> Option<(String, u16)> {
     let front_address = create_local_address();
     let back_address = create_local_address();
 
@@ -125,8 +128,8 @@ fn h1_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
 
     let mut builder = ListenerBuilder::new_http(front_address.into());
-    if elide {
-        builder.with_elide_client_forwarding_headers(true);
+    if let Some(key) = key {
+        builder.with_elide_client_forwarding_headers(key);
     }
     let http_listener = builder
         .to_http(None)
@@ -177,9 +180,10 @@ fn h1_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
 }
 
 fn try_h1_elide_client_forwarding_headers() -> State {
-    for elide in [true, false] {
-        let Some((received, port)) = h1_round_trip("CLIENT-FORWARDING-H1", elide) else {
-            println!("the backend received no request (elide: {elide})");
+    // The key absent is the default, on.
+    for (key, elide) in [(None, true), (Some(true), true), (Some(false), false)] {
+        let Some((received, port)) = h1_round_trip("CLIENT-FORWARDING-H1", key) else {
+            println!("the backend received no request (key: {key:?})");
             return State::Fail;
         };
         if !check_received(&received, elide, "http", port) {
@@ -191,15 +195,17 @@ fn try_h1_elide_client_forwarding_headers() -> State {
 
 /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop the
 /// `elide_client_forwarding_headers` branch at the top of the header walk.
-/// Every [`CLIENT_ONLY`] line reaches the backend under the key, and Sōzu's
-/// own `X-Forwarded-Proto` and `-Port` are missing because it trusts the
-/// client's.
+/// Every [`CLIENT_ONLY`] line reaches the backend from the listener without
+/// the key, and Sōzu's own `X-Forwarded-Proto` and `-Port` are missing
+/// because it trusts the client's. For the default alone, read the absent
+/// key as `false` in `HttpListener::get_elide_client_forwarding_headers`
+/// (`lib/src/http.rs`): the first case turns red, the other two stay green.
 #[test]
 fn test_h1_elide_client_forwarding_headers() {
     assert_eq!(
         repeat_until_error_or(
             2,
-            "H1: elide_client_forwarding_headers removes what the client claims",
+            "H1: elide_client_forwarding_headers removes what the client claims unless set to false",
             try_h1_elide_client_forwarding_headers,
         ),
         State::Success
@@ -219,10 +225,11 @@ fn push_literal(block: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     block.extend_from_slice(value);
 }
 
-/// Send [`CLAIMS`] over HTTP/2 through an HTTPS listener, after patching
-/// `elide_client_forwarding_headers` on when `elide` is set, and return what
-/// the backend received, lower-cased, with the listener's port.
-fn h2_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
+/// Send [`CLAIMS`] over HTTP/2 through an HTTPS listener built without the
+/// key, after patching `elide_client_forwarding_headers` to `patch` when it
+/// is set, and return what the backend received, lower-cased, with the
+/// listener's port.
+fn h2_round_trip(name: &str, patch: Option<bool>) -> Option<(String, u16)> {
     let (mut worker, front_port, front_address) = setup_h2_listener_only(name);
     let back_address = create_local_address();
     worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
@@ -231,11 +238,11 @@ fn h2_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
         back_address,
         None,
     )));
-    if elide {
+    if patch.is_some() {
         worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
             UpdateHttpsListenerConfig {
                 address: front_address,
-                elide_client_forwarding_headers: Some(true),
+                elide_client_forwarding_headers: patch,
                 ..Default::default()
             },
         ));
@@ -284,10 +291,11 @@ fn h2_round_trip(name: &str, elide: bool) -> Option<(String, u16)> {
     received.map(|received| (received.to_lowercase(), front_port))
 }
 
-fn try_h2_elide_client_forwarding_headers_after_a_hot_patch() -> State {
-    for elide in [true, false] {
-        let Some((received, port)) = h2_round_trip("CLIENT-FORWARDING-H2", elide) else {
-            println!("the backend received no request (elide: {elide})");
+fn try_h2_elide_client_forwarding_headers_default_and_hot_patch() -> State {
+    // No patch leaves the default, on; a patch to `false` turns it off.
+    for (patch, elide) in [(None, true), (Some(false), false)] {
+        let Some((received, port)) = h2_round_trip("CLIENT-FORWARDING-H2", patch) else {
+            println!("the backend received no request (patch: {patch:?})");
             return State::Fail;
         };
         if !check_received(&received, elide, "https", port) {
@@ -299,15 +307,18 @@ fn try_h2_elide_client_forwarding_headers_after_a_hot_patch() -> State {
 
 /// TO SEE THIS RED: drop the `patch.elide_client_forwarding_headers` arm
 /// from `HttpsListener::update_config` (`lib/src/https.rs`). The patch is
-/// accepted but changes nothing: every [`CLIENT_ONLY`] line reaches the
-/// backend, and Sōzu's own `X-Forwarded-Proto` and `-Port` are missing.
+/// accepted but changes nothing: the client lines are still removed after
+/// the patch to `false`. For the default, read the absent key as `false` in
+/// `HttpsListener::get_elide_client_forwarding_headers`: every
+/// [`CLIENT_ONLY`] line reaches the backend from the unpatched listener, and
+/// Sōzu's own `X-Forwarded-Proto` and `-Port` are missing.
 #[test]
-fn test_h2_elide_client_forwarding_headers_after_a_hot_patch() {
+fn test_h2_elide_client_forwarding_headers_default_and_hot_patch() {
     assert_eq!(
         repeat_until_error_or(
             2,
-            "H2: a hot patch of elide_client_forwarding_headers removes what the client claims",
-            try_h2_elide_client_forwarding_headers_after_a_hot_patch,
+            "H2: client forwarding headers removed by default, kept after a hot patch to false",
+            try_h2_elide_client_forwarding_headers_default_and_hot_patch,
         ),
         State::Success
     );
