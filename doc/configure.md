@@ -197,7 +197,9 @@ interface = "wg0"
   `os-build/systemd/` run Sōzu as root without a capability bounding set, so
   they need nothing more; a unit that drops privileges (`User=`,
   `CapabilityBoundingSet=`, `AmbientCapabilities=`) on a kernel before 5.7 must
-  keep `CAP_NET_RAW` in both sets.
+  keep `CAP_NET_RAW` in both sets. The opt-in drop-in
+  `os-build/systemd/hardening.conf` is one such unit: see
+  [Running Sōzu as an unprivileged user under systemd](./recipes.md#running-sōzu-as-an-unprivileged-user-under-systemd).
 - A definitive runtime refusal of an activation restores an inactive listener
   in both main-process and worker configuration state, and the activation can
   be retried after correcting the bind failure. A fan-out timeout is

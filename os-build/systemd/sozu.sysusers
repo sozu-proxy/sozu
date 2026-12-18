@@ -1,0 +1,3 @@
+# Install as /usr/lib/sysusers.d/sozu.conf, then run `systemd-sysusers sozu.conf`.
+# The unprivileged account `hardening.conf`, beside this file, runs Sōzu as.
+u sozu - "Sozu reverse proxy" /var/lib/sozu /usr/sbin/nologin
