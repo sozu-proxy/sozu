@@ -434,11 +434,18 @@ impl Checkout {
         self.check_invariants();
     }
 
+    /// Removes `length` bytes, `start` bytes into the readable data, and
+    /// closes the gap. Returns the amount of readable data left, or `None`,
+    /// with the buffer untouched, unless the removed range ends strictly
+    /// before the end of the readable data.
     pub fn delete_slice(&mut self, start: usize, length: usize) -> Option<usize> {
         #[cfg(debug_assertions)]
         self.check_invariants();
         let data_before = self.available_data();
-        if start + length >= self.available_data() {
+        let in_range = start
+            .checked_add(length)
+            .is_some_and(|deleted_end| deleted_end < data_before);
+        if !in_range {
             // Out-of-range deletes are a graceful no-op: nothing changed.
             debug_assert_eq!(
                 self.available_data(),
@@ -448,21 +455,20 @@ impl Checkout {
             return None;
         }
 
-        // SAFETY: src and dst point into the same checkout buffer
-        // (`self.inner.extra`). The early-return above guarantees
-        // `start + length < available_data`, and slice indexing
-        // bounds-checks both `begin+length..end` and `begin..next_end`
-        // against the live buffer length. `ptr::copy` is overlap-safe.
-        unsafe {
-            let begin = self.inner.position + start;
-            let next_end = self.inner.end - length;
-            ptr::copy(
-                self.inner.extra()[begin + length..self.inner.end].as_ptr(),
-                self.inner.extra_mut()[begin..next_end].as_mut_ptr(),
-                self.inner.end - (begin + length),
-            );
-            self.inner.end = next_end;
-        }
+        let begin = self.inner.position + start;
+        let end = self.inner.end;
+        // Pre-condition: the deleted range and the tail behind it both lie in
+        // the readable window (guaranteed by the early-return above).
+        debug_assert!(
+            begin + length < end,
+            "delete_slice range must end before the readable data does"
+        );
+        // `copy_within` checks both ranges against the buffer and allows them
+        // to overlap.
+        self.inner
+            .extra_mut()
+            .copy_within(begin + length..end, begin);
+        self.inner.end = end - length;
         // Post-condition: removing `length` bytes from the middle shrinks the
         // readable window by exactly `length`.
         debug_assert_eq!(
@@ -475,14 +481,24 @@ impl Checkout {
         Some(self.available_data())
     }
 
+    /// Replaces the `length` bytes found `start` bytes into the readable data
+    /// with `data`, moving what follows them down or up. Returns the new
+    /// amount of readable data, or `None`, with the buffer untouched, when
+    /// the replaced range is not entirely readable data or when a longer
+    /// `data` would push the end of the readable data past the capacity.
     pub fn replace_slice(&mut self, data: &[u8], start: usize, length: usize) -> Option<usize> {
         #[cfg(debug_assertions)]
         self.check_invariants();
         let data_before = self.available_data();
         let data_len = data.len();
-        if start + length > self.available_data()
-            || self.inner.position + start + data_len > self.capacity()
-        {
+        let in_range = start
+            .checked_add(length)
+            .is_some_and(|replaced_end| replaced_end <= data_before);
+        // A longer replacement moves the tail up by `data_len - length`. The
+        // tail must still end inside the buffer: checking where `data` ends
+        // is not enough, the tail ends later.
+        let fits = data_len <= length || data_len - length <= self.available_space();
+        if !in_range || !fits {
             // Rejected replace is a graceful no-op.
             debug_assert_eq!(
                 self.available_data(),
@@ -491,61 +507,37 @@ impl Checkout {
             );
             return None;
         }
-        // Pre-condition: the replacement window lies within the readable data
-        // (guaranteed by the early-return above). The net length change is
-        // `data_len - length`.
+
+        // `start` counts from the first readable byte, never from the start
+        // of the buffer.
+        let begin = self.inner.position + start;
+        let end = self.inner.end;
+        let slice_end = begin + data_len;
+        let next_end = end - length + data_len;
+        // Pre-conditions: the replaced window lies within the readable data,
+        // and the replacement with the tail behind it fits the buffer (both
+        // guaranteed by the early-return above).
         debug_assert!(
-            start + length <= data_before,
+            begin + length <= end,
             "replace_slice window [{start}, {}) must lie within available data ({data_before})",
             start + length
         );
-
-        // SAFETY: every `ptr::copy` below moves bytes inside the same
-        // checkout buffer (`self.inner.extra`) or copies from the caller's
-        // `data` slice into it. The two early-return checks above bound
-        // the affected ranges against `available_data()` and `capacity()`,
-        // and each slice indexing site is bounds-checked. `ptr::copy` is
-        // overlap-safe.
-        unsafe {
-            let begin = self.inner.position + start;
-            let slice_end = begin + data_len;
-            // we reduced the data size
-            if data_len < length {
-                ptr::copy(
-                    data.as_ptr(),
-                    self.inner.extra_mut()[begin..slice_end].as_mut_ptr(),
-                    data_len,
-                );
-
-                ptr::copy(
-                    self.inner.extra()[start + length..self.inner.end].as_ptr(),
-                    self.inner.extra_mut()[slice_end..].as_mut_ptr(),
-                    self.inner.end - (start + length),
-                );
-                self.inner.end -= length - data_len;
-
-            // we put more data in the buffer
-            } else {
-                ptr::copy(
-                    self.inner.extra()[start + length..self.inner.end].as_ptr(),
-                    self.inner.extra_mut()[start + data_len..].as_mut_ptr(),
-                    self.inner.end - (start + length),
-                );
-                ptr::copy(
-                    data.as_ptr(),
-                    self.inner.extra_mut()[begin..slice_end].as_mut_ptr(),
-                    data_len,
-                );
-                self.inner.end += data_len - length;
-            }
-        }
+        debug_assert!(
+            slice_end <= next_end && next_end <= self.capacity(),
+            "replace_slice must keep the replacement and its tail inside the buffer"
+        );
+        // The tail goes first, to where the replacement will end, then the
+        // replacement is written before it. `copy_within` checks both ranges
+        // against the buffer and allows them to overlap.
+        let memory = self.inner.extra_mut();
+        memory.copy_within(begin + length..end, slice_end);
+        memory[begin..slice_end].copy_from_slice(data);
+        self.inner.end = next_end;
         // Post-condition: the readable window grew/shrank by exactly the net
-        // difference between the inserted data and the replaced span. Compare
-        // as i64 to keep the arithmetic signed and avoid usize underflow in
-        // the assertion itself.
+        // difference between the inserted data and the replaced span.
         debug_assert_eq!(
-            self.available_data() as i64,
-            data_before as i64 + data_len as i64 - length as i64,
+            self.available_data() + length,
+            data_before + data_len,
             "replace_slice must change available data by exactly data_len - length"
         );
         #[cfg(debug_assertions)]
@@ -553,59 +545,25 @@ impl Checkout {
         Some(self.available_data())
     }
 
+    /// Inserts `data`, `start` bytes into the readable data, moving what
+    /// follows up. Returns the new amount of readable data, or `None`, with
+    /// the buffer untouched, when `start` is past the readable data or `data`
+    /// does not fit the free space.
     pub fn insert_slice(&mut self, data: &[u8], start: usize) -> Option<usize> {
-        #[cfg(debug_assertions)]
-        self.check_invariants();
         let data_before = self.available_data();
-        let data_len = data.len();
-        if start > self.available_data()
-            || self.inner.position + self.inner.end + data_len > self.capacity()
-        {
-            // Rejected insert is a graceful no-op.
-            debug_assert_eq!(
-                self.available_data(),
-                data_before,
-                "rejected insert_slice must not mutate the buffer"
-            );
-            return None;
-        }
-        // Pre-condition: the insertion point lies within the readable data and
-        // the resulting buffer stays within capacity (guaranteed above).
-        debug_assert!(
-            start <= data_before,
-            "insert_slice start ({start}) must lie within available data ({data_before})"
-        );
-
-        // SAFETY: both `ptr::copy` calls touch `self.inner.extra` (same
-        // allocation) or copy from `data` into it. The early-return checks
-        // bound `start <= available_data` and the resulting tail
-        // `position + end + data_len <= capacity`, and each slice indexing
-        // site is bounds-checked. `ptr::copy` is overlap-safe.
-        unsafe {
-            let begin = self.inner.position + start;
-            let slice_end = begin + data_len;
-            ptr::copy(
-                self.inner.extra()[start..self.inner.end].as_ptr(),
-                self.inner.extra_mut()[start + data_len..].as_mut_ptr(),
-                self.inner.end - start,
-            );
-            ptr::copy(
-                data.as_ptr(),
-                self.inner.extra_mut()[begin..slice_end].as_mut_ptr(),
-                data_len,
-            );
-            self.inner.end += data_len;
-        }
-        // Post-condition: inserting `data_len` bytes grows the readable window
-        // by exactly `data_len`.
+        let inserted = self.replace_slice(data, start, 0);
+        // Post-condition: an insert either grows the readable window by
+        // exactly `data.len()`, or is refused and leaves it as it was.
         debug_assert_eq!(
             self.available_data(),
-            data_before + data_len,
-            "insert_slice must grow available data by exactly the inserted length"
+            data_before + inserted.map_or(0, |_| data.len()),
+            "insert_slice must grow available data by the inserted length, or not at all"
         );
-        #[cfg(debug_assertions)]
-        self.check_invariants();
-        Some(self.available_data())
+        debug_assert!(
+            inserted.is_none() || start <= data_before,
+            "insert_slice start ({start}) must lie within available data ({data_before})"
+        );
+        inserted
     }
 }
 
@@ -818,7 +776,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // delete_slice() -- unsafe ptr::copy
+    // delete_slice()
     // -----------------------------------------------------------------------
 
     #[test]
@@ -874,7 +832,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // replace_slice() -- unsafe ptr::copy
+    // replace_slice()
     // -----------------------------------------------------------------------
 
     #[test]
@@ -954,7 +912,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // insert_slice() -- unsafe ptr::copy
+    // insert_slice()
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1012,7 +970,205 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Combined operations -- exercise multiple unsafe paths together
+    // Slice editors: where the tail ends, and where `start` counts from
+    // -----------------------------------------------------------------------
+
+    /// A replacement longer than what it replaces moves the tail up. The tail
+    /// must still fit: `Checkout::replace_slice` used to check only where the
+    /// replacement itself ended, and copied the tail past the buffer, onto
+    /// whatever the pool keeps behind it.
+    ///
+    /// TO SEE THIS RED: in `Checkout::replace_slice`, set `fits` to `true`.
+    /// The first assertion then trips the `debug_assert!` on where the tail
+    /// ends, and in a release build the bounds check of `copy_within`; before
+    /// the editors were rewritten without `unsafe` it was a write into the
+    /// header of the neighbouring pool entry.
+    #[test]
+    fn test_replace_slice_whose_tail_does_not_fit_returns_none() {
+        let mut pool = create_test_pool(64, 3);
+        let before = checkout_with_data(&mut pool, &[b'b'; 64]);
+        let mut buf = checkout_with_data(&mut pool, &[b'x'; 64]);
+        let after = checkout_with_data(&mut pool, &[b'a'; 64]);
+        assert_eq!(buf.available_space(), 0);
+
+        // Sixty-four readable bytes in sixty-four bytes: nothing can be added.
+        assert!(buf.replace_slice(&[b'A'; 64], 0, 0).is_none());
+        assert!(buf.replace_slice(b"AB", 63, 1).is_none());
+        assert!(buf.insert_slice(b"A", 0).is_none());
+        assert!(buf.insert_slice(b"A", 64).is_none());
+        assert_eq!(buf.capacity(), 64);
+        assert_eq!(buf.data(), &[b'x'; 64][..]);
+
+        // The buffers checked out around it kept their content and offsets.
+        for (neighbour, byte) in [(&before, b'b'), (&after, b'a')] {
+            assert_eq!(neighbour.capacity(), 64);
+            assert_eq!(neighbour.inner.position, 0);
+            assert_eq!(neighbour.inner.end, 64);
+            assert_eq!(neighbour.data(), &[byte; 64][..]);
+        }
+    }
+
+    #[test]
+    fn test_replace_slice_accepts_a_tail_that_ends_at_the_capacity() {
+        let mut pool = create_test_pool(16, 2);
+
+        // Ten readable bytes: six more fit, to the last byte of the buffer.
+        let mut buf = checkout_with_data(&mut pool, b"abcdefghij");
+        assert_eq!(buf.replace_slice(b"1234567", 2, 1), Some(16));
+        assert_eq!(buf.data(), b"ab1234567defghij");
+        assert_eq!(buf.available_space(), 0);
+
+        // Seven more do not, and the refusal leaves the buffer as it was.
+        let mut buf = checkout_with_data(&mut pool, b"abcdefghij");
+        assert_eq!(buf.replace_slice(b"12345678", 2, 1), None);
+        assert_eq!(buf.insert_slice(b"1234567", 10), None);
+        assert_eq!(buf.data(), b"abcdefghij");
+    }
+
+    /// `start` counts from the first readable byte. `Checkout::replace_slice`
+    /// and `Checkout::insert_slice` used to take the tail from `start` counted
+    /// from the start of the buffer, so they were only right on a buffer
+    /// whose data began at offset zero.
+    ///
+    /// TO SEE THIS RED: in `Checkout::replace_slice`, compute `begin` as
+    /// `start` alone.
+    #[test]
+    fn test_slice_editors_count_from_the_first_readable_byte() {
+        let mut pool = create_test_pool(1024, 2);
+        let mut buf = checkout_with_data(&mut pool, b"__abcdefgh");
+        assert_eq!(buf.consume(2), 2);
+        assert_eq!(buf.inner.position, 2, "the data must not start the buffer");
+        assert_eq!(buf.data(), b"abcdefgh");
+
+        // Shorter replacement.
+        assert_eq!(buf.replace_slice(b"XY", 2, 3), Some(7));
+        assert_eq!(buf.data(), b"abXYfgh");
+        // Longer replacement.
+        assert_eq!(buf.replace_slice(b"12345", 1, 1), Some(11));
+        assert_eq!(buf.data(), b"a12345XYfgh");
+        // Same length, up to the last readable byte.
+        assert_eq!(buf.replace_slice(b"zz", 9, 2), Some(11));
+        assert_eq!(buf.data(), b"a12345XYfzz");
+        // Insertion inside, then at the very end.
+        assert_eq!(buf.insert_slice(b"--", 1), Some(13));
+        assert_eq!(buf.data(), b"a--12345XYfzz");
+        assert_eq!(buf.insert_slice(b"!", 13), Some(14));
+        assert_eq!(buf.data(), b"a--12345XYfzz!");
+        // Deletion.
+        assert_eq!(buf.delete_slice(1, 2), Some(12));
+        assert_eq!(buf.data(), b"a12345XYfzz!");
+
+        assert_eq!(
+            buf.inner.position, 2,
+            "no editor moves the start of the data"
+        );
+    }
+
+    /// A range whose end does not fit a `usize` is refused like any other
+    /// range outside the readable data, without an arithmetic overflow.
+    #[test]
+    fn test_slice_editors_refuse_a_range_that_overflows() {
+        let mut pool = create_test_pool(64, 2);
+        let mut buf = checkout_with_data(&mut pool, b"abcdefgh");
+
+        assert_eq!(buf.delete_slice(usize::MAX, 2), None);
+        assert_eq!(buf.delete_slice(2, usize::MAX), None);
+        assert_eq!(buf.replace_slice(b"x", usize::MAX, 2), None);
+        assert_eq!(buf.replace_slice(b"x", 2, usize::MAX), None);
+        assert_eq!(buf.insert_slice(b"x", usize::MAX), None);
+
+        assert_eq!(buf.data(), b"abcdefgh");
+    }
+
+    /// The three editors against `Vec::splice` on a copy of the readable
+    /// data, over seeded sequences that also write, consume and shift, so
+    /// that the data sits at every offset and the buffer is often full. Two
+    /// more buffers of the same pool stay checked out and must never change.
+    #[test]
+    fn test_slice_editors_match_a_vec_model() {
+        const MARK: &[u8; 12] = b"0123456789AB";
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+
+        // Per editor (delete, replace, insert): calls accepted, calls refused.
+        let mut outcomes = [[0usize; 2]; 3];
+        for buffer_size in [1usize, 16, 33] {
+            let mut pool = create_test_pool(buffer_size, 3);
+            // The pool rounds a buffer size up: the capacity is the buffer's.
+            let capacity = pool.checkout().expect("checkout should succeed").capacity();
+            assert!(capacity >= buffer_size);
+            let before = checkout_with_data(&mut pool, &vec![b'b'; capacity]);
+            let mut buf = pool.checkout().expect("checkout should succeed");
+            let after = checkout_with_data(&mut pool, &vec![b'a'; capacity]);
+            let mut model: Vec<u8> = Vec::new();
+            for step in 0..4_000 {
+                let operation = next(6);
+                match operation {
+                    0 => {
+                        let bytes = &MARK[..next(MARK.len() + 1)];
+                        let written = buf.write(bytes).expect("write should succeed");
+                        model.extend_from_slice(&bytes[..written]);
+                    }
+                    1 => {
+                        let consumed = buf.consume(next(8));
+                        model.drain(..consumed);
+                    }
+                    2 => buf.shift(),
+                    3 => {
+                        let (start, length) = (next(capacity + 3), next(6));
+                        let expected = (start + length < model.len()).then(|| {
+                            model.drain(start..start + length);
+                            model.len()
+                        });
+                        assert_eq!(buf.delete_slice(start, length), expected, "step {step}");
+                        outcomes[0][usize::from(expected.is_none())] += 1;
+                    }
+                    _ => {
+                        let replace = operation == 4;
+                        let start = next(capacity + 3);
+                        let length = if replace { next(6) } else { 0 };
+                        let data = &MARK[..next(MARK.len() + 1)];
+                        let fits =
+                            data.len() <= length || data.len() - length <= buf.available_space();
+                        let expected = (start + length <= model.len() && fits).then(|| {
+                            model.splice(start..start + length, data.iter().copied());
+                            model.len()
+                        });
+                        let got = if replace {
+                            buf.replace_slice(data, start, length)
+                        } else {
+                            buf.insert_slice(data, start)
+                        };
+                        assert_eq!(got, expected, "step {step}, replace: {replace}");
+                        outcomes[if replace { 1 } else { 2 }][usize::from(expected.is_none())] += 1;
+                    }
+                }
+                assert_eq!(buf.data(), &model[..], "step {step}, operation {operation}");
+                assert_eq!(buf.capacity(), capacity, "step {step}");
+                for (neighbour, byte) in [(&before, b'b'), (&after, b'a')] {
+                    assert_eq!(neighbour.inner.position, 0, "step {step}");
+                    assert_eq!(neighbour.inner.end, capacity, "step {step}");
+                    assert_eq!(neighbour.data(), &vec![byte; capacity][..], "step {step}");
+                }
+            }
+        }
+        // The sequences must reach both answers of every editor, or the
+        // comparison above proves nothing about one of them.
+        for (editor, [accepted, refused]) in outcomes.into_iter().enumerate() {
+            assert!(
+                accepted >= 100 && refused >= 100,
+                "editor {editor}: {accepted} calls accepted, {refused} refused"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Combined operations -- exercise multiple paths together
     // -----------------------------------------------------------------------
 
     #[test]
