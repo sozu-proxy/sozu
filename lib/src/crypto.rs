@@ -204,6 +204,101 @@ pub fn any_supported_type(
     rustls_openssl::KeyProvider.load_private_key(der.clone_key())
 }
 
+/// A key the provider could not generate. Carries the library's own message,
+/// when it gives one.
+#[derive(thiserror::Error, Debug)]
+#[error("the crypto provider could not generate a P-256 key: {0}")]
+pub struct KeyGenerationError(String);
+
+/// Generate a fresh ECDSA P-256 private key, as an unencrypted PKCS#8 v1
+/// document holding its public key, with the library behind the provider
+/// this build selects (the same precedence chain as `default_provider`).
+///
+/// No `rustls` provider generates keys, so each arm calls its library
+/// directly: the key the certificate resolver serves to a name no
+/// certificate covers (`DEFAULT_CERTIFICATE`, `lib/src/tls.rs`) is then
+/// produced by the code that signs with it, and a `fips` build generates it
+/// in FIPS mode.
+pub fn generate_p256_pkcs8()
+-> Result<rustls::pki_types::PrivatePkcs8KeyDer<'static>, KeyGenerationError> {
+    let pkcs8 = generate_p256_pkcs8_bytes()?;
+    // PKCS#8 v1 for a P-256 key with its public point is 138 bytes from
+    // aws-lc-rs and ring, a few more from OpenSSL (optional parameters).
+    // Anything far from that is not the key this function promises.
+    debug_assert!(
+        (100..=256).contains(&pkcs8.len()),
+        "a P-256 PKCS#8 document must be about 138 bytes, got {}",
+        pkcs8.len()
+    );
+    debug_assert_eq!(
+        pkcs8.first(),
+        Some(&0x30),
+        "a PKCS#8 document must start with a DER SEQUENCE"
+    );
+    Ok(rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8))
+}
+
+#[cfg(feature = "fips")]
+fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
+    generate_p256_pkcs8_aws_lc_rs()
+}
+
+#[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    EcdsaKeyPair::generate_pkcs8(
+        &ECDSA_P256_SHA256_ASN1_SIGNING,
+        &ring::rand::SystemRandom::new(),
+    )
+    .map(|document| document.as_ref().to_owned())
+    .map_err(|error| KeyGenerationError(error.to_string()))
+}
+
+#[cfg(all(
+    feature = "crypto-aws-lc-rs",
+    not(feature = "fips"),
+    not(feature = "crypto-ring")
+))]
+fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
+    generate_p256_pkcs8_aws_lc_rs()
+}
+
+/// The `fips` and `crypto-aws-lc-rs` arms. Under `fips`, `rustls/fips` turns
+/// on `aws-lc-rs/fips`, so this is the FIPS module's key generation.
+#[cfg(all(
+    feature = "crypto-aws-lc-rs",
+    any(feature = "fips", not(feature = "crypto-ring"))
+))]
+fn generate_p256_pkcs8_aws_lc_rs() -> Result<Vec<u8>, KeyGenerationError> {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
+        .and_then(|pair| pair.to_pkcs8v1())
+        .map(|document| document.as_ref().to_owned())
+        .map_err(|error| KeyGenerationError(error.to_string()))
+}
+
+#[cfg(all(
+    feature = "crypto-openssl",
+    not(feature = "fips"),
+    not(feature = "crypto-ring"),
+    not(feature = "crypto-aws-lc-rs")
+))]
+fn generate_p256_pkcs8_bytes() -> Result<Vec<u8>, KeyGenerationError> {
+    use openssl::{
+        ec::{EcGroup, EcKey},
+        nid::Nid,
+        pkey::PKey,
+    };
+
+    EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)
+        .and_then(|group| EcKey::generate(&group))
+        .and_then(PKey::from_ec_key)
+        .and_then(|key| key.private_key_to_pkcs8())
+        .map_err(|error| KeyGenerationError(error.to_string()))
+}
+
 /// Look up a key exchange group by its string name.
 ///
 /// Accepts the standard TLS named group identifiers used in sozu configuration,
