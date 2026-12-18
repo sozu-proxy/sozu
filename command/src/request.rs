@@ -242,6 +242,107 @@ impl HttpsListenerConfig {
 }
 
 impl RequestType {
+    /// True for an order on running workers, or a question to them, that
+    /// leaves the configuration as it was: a stop, the return of the listen
+    /// sockets, the closing of sessions, the log level, the metrics
+    /// collection, the process-wide connection limits, and every query.
+    ///
+    /// `ConfigState::dispatch` (`command/src/state.rs`) accepts such a request
+    /// and records nothing of it but one more request received, so that the
+    /// main process fans it out to the workers like any order it was sent.
+    /// Nothing of it is saved, and it has no place in what is replayed: a
+    /// state file describes what to serve, and the main process refuses these
+    /// requests in one (`validate_request`, `bin/src/command/requests.rs`).
+    /// Before it did, a `HARD_STOP` record in a state file stopped every
+    /// worker of the instance that loaded it.
+    ///
+    /// The match names every request and has no wildcard: a new one does not
+    /// compile until it is filed here, as a runtime order or not.
+    pub fn is_runtime_only(&self) -> bool {
+        match self {
+            // Orders on running workers, and questions the workers answer.
+            RequestType::Logging(_)
+            | RequestType::CountRequests(_)
+            | RequestType::Status(_)
+            | RequestType::SoftStop(_)
+            | RequestType::HardStop(_)
+            | RequestType::ReturnListenSockets(_)
+            | RequestType::CloseSessions(_)
+            | RequestType::ConfigureMetrics(_)
+            | RequestType::SetMetricDetail(_)
+            | RequestType::SetMaxConnectionsPerIp(_)
+            | RequestType::SetMaxConnectionsPerSubnet(_)
+            | RequestType::SetMaxConnectionAttempts(_)
+            | RequestType::QueryMaxConnectionsPerIp(_)
+            | RequestType::QueryMaxConnectionsPerSubnet(_)
+            | RequestType::QueryCertificatesFromWorkers(_)
+            | RequestType::QueryClusterById(_)
+            | RequestType::QueryClustersByDomain(_)
+            | RequestType::QueryClustersHashes(_)
+            | RequestType::QueryMetrics(_) => true,
+
+            // Configuration, which `ConfigState::dispatch` records.
+            RequestType::AddCluster(_)
+            | RequestType::RemoveCluster(_)
+            | RequestType::AddHttpListener(_)
+            | RequestType::AddHttpsListener(_)
+            | RequestType::AddHttpsListenerWithClientAuth(_)
+            | RequestType::AddTcpListener(_)
+            | RequestType::AddUdpListener(_)
+            | RequestType::UpdateHttpListener(_)
+            | RequestType::UpdateHttpsListener(_)
+            | RequestType::UpdateHttpsListenerWithClientAuth(_)
+            | RequestType::UpdateTcpListener(_)
+            | RequestType::UpdateUdpListener(_)
+            | RequestType::RemoveListener(_)
+            | RequestType::ActivateListener(_)
+            | RequestType::DeactivateListener(_)
+            | RequestType::AddHttpFrontend(_)
+            | RequestType::AddHttpFrontendWithSilentClose(_)
+            | RequestType::AddHttpFrontendWithAnswer(_)
+            | RequestType::AddHttpFrontendWithHeaderPredicates(_)
+            | RequestType::RemoveHttpFrontend(_)
+            | RequestType::RemoveHttpFrontendWithHeaderPredicates(_)
+            | RequestType::AddHttpsFrontend(_)
+            | RequestType::AddHttpsFrontendWithSilentClose(_)
+            | RequestType::AddHttpsFrontendWithAnswer(_)
+            | RequestType::AddHttpsFrontendWithHeaderPredicates(_)
+            | RequestType::RemoveHttpsFrontend(_)
+            | RequestType::RemoveHttpsFrontendWithHeaderPredicates(_)
+            | RequestType::AddTcpFrontend(_)
+            | RequestType::RemoveTcpFrontend(_)
+            | RequestType::AddUdpFrontend(_)
+            | RequestType::RemoveUdpFrontend(_)
+            | RequestType::AddCertificate(_)
+            | RequestType::ReplaceCertificate(_)
+            | RequestType::RemoveCertificate(_)
+            | RequestType::AddBackend(_)
+            | RequestType::AddUnixBackend(_)
+            | RequestType::RemoveBackend(_)
+            | RequestType::SetHealthCheck(_)
+            | RequestType::SetProtectedHealthCheck(_)
+            | RequestType::RemoveHealthCheck(_) => false,
+
+            // Served by the main process, or part of a protocol between it
+            // and a worker: `ConfigState::dispatch` refuses them.
+            RequestType::SaveState(_)
+            | RequestType::LoadState(_)
+            | RequestType::ListWorkers(_)
+            | RequestType::ListFrontends(_)
+            | RequestType::ListListeners(_)
+            | RequestType::LaunchWorker(_)
+            | RequestType::UpgradeMain(_)
+            | RequestType::UpgradeWorker(_)
+            | RequestType::SubscribeEvents(_)
+            | RequestType::ReloadConfiguration(_)
+            | RequestType::QueryCertificatesFromTheState(_)
+            | RequestType::QueryHealthChecks(_)
+            | RequestType::QueryProtectedHealthCheckSupport(_)
+            | RequestType::ProtectedHealthCheckOrder(_)
+            | RequestType::ListenerHandoff(_) => false,
+        }
+    }
+
     /// The request that adds this HTTPS listener, on the verb its client
     /// authentication policy calls for.
     ///
