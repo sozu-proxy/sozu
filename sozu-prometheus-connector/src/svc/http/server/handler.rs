@@ -31,7 +31,11 @@ pub const X_TIMESTAMP: &str = "X-Timestamp";
 #[derive(Debug)]
 enum QueryMetricsError {
     Client(sozu_client::Error),
-    InvalidResponse(command::Response),
+    /// Boxed: `command::Response` is the largest thing this module can fail
+    /// with, and carrying it inline makes every `Result<_, QueryMetricsError>`
+    /// oversized (`clippy::result_large_err`) for an error path taken only when
+    /// Sōzu answers something other than metrics.
+    InvalidResponse(Box<command::Response>),
 }
 
 async fn query_metrics(
@@ -52,7 +56,7 @@ async fn query_metrics(
                 }),
             ..
         }) => Ok(aggregated_metrics),
-        Ok(response) => Err(QueryMetricsError::InvalidResponse(response)),
+        Ok(response) => Err(QueryMetricsError::InvalidResponse(Box::new(response))),
         Err(err) => Err(QueryMetricsError::Client(err)),
     }
 }

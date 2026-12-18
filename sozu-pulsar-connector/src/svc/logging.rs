@@ -6,7 +6,7 @@ use sentry_tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 use tracing_subscriber::{
-    filter::{filter_fn, LevelFilter},
+    filter::{LevelFilter, filter_fn},
     prelude::*,
 };
 

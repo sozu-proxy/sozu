@@ -3,8 +3,9 @@
 # root `[workspace.dependencies]` table (so `version` / `default-features` are
 # owned there), and `sozu-command-lib` / `sozu-client` are the in-workspace path
 # crates. `version` was aligned to the sozu release train (upstream was 0.3.0);
-# `edition` is kept exactly as upstream had it, and `rust-version` follows the
-# workspace MSRV (upstream had 1.95.0). No `.rs` file was touched.
+# `rust-version` follows the workspace MSRV (upstream had 1.95.0), and `edition`
+# was moved off upstream's 2021 onto the workspace's 2024 in #2003, once CI
+# built and tested this crate. No `.rs` file was touched by the vendoring.
 [package]
 name = "sozu-pki-connector"
 description = "This application retrieve pki in a directory and load them into Sōzu"
@@ -12,9 +13,7 @@ homepage = "https://github.com/CleverCloud/sozu-pki-connector"
 documentation = "https://github.com/CleverCloud/sozu-pki-connector/blob/main/README.md"
 version = "2.3.8"
 rust-version = "1.98.0"
-# Upstream is edition 2021 while most of this workspace is 2024. Kept at 2021 on
-# purpose: an edition bump carries breaking changes that cannot be verified here.
-edition = "2021"
+edition = "2024"
 # Apache-2.0, NOT sozu's AGPL/LGPL. This is third-party code; vendoring it into
 # this workspace does not and must not relicense it. Keep `LICENSE` beside this
 # manifest.

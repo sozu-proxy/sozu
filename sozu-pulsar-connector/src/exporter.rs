@@ -25,17 +25,17 @@
 use std::{path::PathBuf, time::Duration};
 
 use magnetar::{
-    proto::TokenAuth, runtime_tokio::Producer, send_with_interceptors, OutgoingMessage,
-    PulsarClient,
+    OutgoingMessage, PulsarClient, proto::TokenAuth, runtime_tokio::Producer,
+    send_with_interceptors,
 };
 use prost::Message as _;
 use sozu_command_lib::proto::command::{
-    response_content::ContentType, BackendEvent, Response, ResponseContent,
+    BackendEvent, Response, ResponseContent, response_content::ContentType,
 };
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
-    time::{sleep, Instant},
+    time::{Instant, sleep},
 };
 use tracing::{debug, error, info, warn};
 

@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use magnetar::{proto::pb, proto::TokenAuth, PulsarClient};
+use magnetar::{PulsarClient, proto::TokenAuth, proto::pb};
 use prost::Message;
 use tokio::{
     io::AsyncReadExt,

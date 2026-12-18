@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use axum::{
+    Router,
     middleware::{self},
     routing::{any, get},
-    Router,
 };
 use tokio::net::TcpListener;
 use tracing::info;

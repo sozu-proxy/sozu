@@ -51,7 +51,7 @@ impl RequestMessage {
 
 #[cfg(test)]
 mod tests {
-    use sozu_command_lib::proto::command::{request::RequestType, Request};
+    use sozu_command_lib::proto::command::{Request, request::RequestType};
 
     use super::*;
 

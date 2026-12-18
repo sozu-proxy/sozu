@@ -33,8 +33,11 @@ pub enum Error {
     Serve(SocketAddr, std::io::Error),
     #[error("failed to create client, {0}")]
     CreateClient(sozu_client::Error),
+    /// Boxed: `sozu_client::config::Error` is large enough that carrying it
+    /// inline makes every `Result<_, Error>` in this module oversized
+    /// (`clippy::result_large_err`), and this error is the rare path.
     #[error("failed to canonicalize path to command socket, {0}")]
-    CanonicalizeSocket(sozu_client::config::Error),
+    CanonicalizeSocket(Box<sozu_client::config::Error>),
 }
 
 // -----------------------------------------------------------------------------
@@ -66,7 +69,7 @@ pub async fn serve(
     let mut opts = ConnectionProperties::from(&*sozu_config);
     if opts.socket.is_relative() {
         opts.socket = canonicalize_command_socket(&config.sozu.configuration, &sozu_config)
-            .map_err(Error::CanonicalizeSocket)?;
+            .map_err(|error| Error::CanonicalizeSocket(Box::new(error)))?;
     }
 
     debug!("Sōzu command socket is {:?}", opts.socket);
