@@ -428,10 +428,11 @@ pub mod http {
     /// `both` and `rfc7239` `forwarded_headers` modes, which extend the chain,
     /// remove such a line; the request itself is still forwarded.
     pub const FORWARDED_MALFORMED_ELIDED: &str = "http.forwarded_malformed_elided";
-    /// Client request headers removed because the listener sets
-    /// `elide_client_forwarding_headers`: `X-Forwarded-Proto`, `-Port`,
-    /// `-Host`, `X-Real-IP`, the correlation header, or one of their
-    /// spellings with `_` (`HttpContext::on_request_headers`,
+    /// Client request headers removed because the listener's
+    /// `elide_client_forwarding_headers` is on, its default:
+    /// `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP`, the correlation
+    /// header, or one of their spellings with `_`
+    /// (`HttpContext::on_request_headers`,
     /// `lib/src/protocol/kawa_h1/editor.rs`). One increment per field; the
     /// request is still forwarded.
     pub const CLIENT_FORWARDING_HEADER_ELIDED: &str = "http.client_forwarding_header_elided";

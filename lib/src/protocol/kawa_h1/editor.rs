@@ -1833,7 +1833,9 @@ impl HttpContext {
             elide_x_real_ip,
             send_x_real_ip,
             forwarded_headers: ForwardedHeaders::Both,
-            elide_client_forwarding_headers: false,
+            // The listener default, as `strict_sni_binding` above:
+            // `Context::create_stream` overwrites it from the listener.
+            elide_client_forwarding_headers: true,
             max_trailer_fields: crate::protocol::mux::H2FloodConfig::default().max_header_fields(),
             trailer_fields: 0,
             tls_version: None,
@@ -5125,8 +5127,10 @@ mod tests {
 
     /// The request `on_request_headers` forwards for `request` on a
     /// connection from `10.0.0.1:54321` to `127.0.0.1:8080` whose listener
-    /// has the forwarding header family `mode` and `send_x_real_ip` on,
-    /// with the context left for the caller to inspect.
+    /// has the forwarding header family `mode`, `send_x_real_ip` on and
+    /// `elide_client_forwarding_headers` off, so that the mode alone decides
+    /// what becomes of the client's headers (the key has its own tests
+    /// below), with the context left for the caller to inspect.
     fn forwarded_in_mode(mode: ForwardedHeaders, request: &[u8]) -> (String, HttpContext) {
         let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
         let mut kawa = warm_request_kawa(&mut pool);
@@ -5137,6 +5141,7 @@ mod tests {
             true,
         );
         ctx.forwarded_headers = mode;
+        ctx.elide_client_forwarding_headers = false;
         allocations_of_request_parse(&mut ctx, &mut kawa, request);
         (serialized_request(&mut kawa), ctx)
     }
@@ -5557,8 +5562,9 @@ mod tests {
     /// `X-Forwarded-For` and `Forwarded` chains are extended as before, and
     /// `X-Request-Id` and `X-Forwarded-Prefix` pass through.
     ///
-    /// Pair: the same request without the option keeps every client line,
-    /// the historical behaviour a listener behind a load balancer relies on.
+    /// Pair: the same request with the option off keeps every client line,
+    /// the historical behaviour a listener behind a load balancer sets
+    /// `elide_client_forwarding_headers = false` to keep.
     ///
     /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop the
     /// `elide_client_forwarding_headers` branch at the top of the header
@@ -5808,12 +5814,16 @@ mod tests {
         );
     }
 
+    /// A context starts with the listener default, on, and the key is
+    /// listener-scoped: `reset` carries an operator's `false` to the next
+    /// request of a keep-alive connection.
     #[test]
     fn elide_client_forwarding_headers_survives_reset() {
         let mut ctx = make_context();
-        ctx.elide_client_forwarding_headers = true;
-        ctx.reset(Ulid::generate());
         assert!(ctx.elide_client_forwarding_headers);
+        ctx.elide_client_forwarding_headers = false;
+        ctx.reset(Ulid::generate());
+        assert!(!ctx.elide_client_forwarding_headers);
     }
 
     // ── request framing: no Content-Length, no Transfer-Encoding ───────

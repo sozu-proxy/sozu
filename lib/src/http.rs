@@ -1273,7 +1273,9 @@ impl L7ListenerHandler for HttpListener {
     }
 
     fn get_elide_client_forwarding_headers(&self) -> bool {
-        self.config.elide_client_forwarding_headers.unwrap_or(false)
+        // An absent key reads as on, the default
+        // `L7ListenerHandler::get_elide_client_forwarding_headers` (`lib/src/lib.rs`) documents.
+        self.config.elide_client_forwarding_headers.unwrap_or(true)
     }
 }
 
@@ -3305,8 +3307,8 @@ mod tests {
         );
     }
 
-    /// `elide_client_forwarding_headers` is off on a listener built without
-    /// the key, and a worker patch turns it on and off again; a patch that
+    /// `elide_client_forwarding_headers` is on for a listener built without
+    /// the key, and a worker patch turns it off and on again; a patch that
     /// does not name it leaves it as it is. `Context::create_stream`
     /// (`lib/src/protocol/mux/mod.rs`) reads the getter for every stream.
     ///
@@ -3319,9 +3321,9 @@ mod tests {
             .to_http(None)
             .expect("default HTTP listener config");
         let mut listener = HttpListener::new(config, Token(0)).expect("build listener");
-        assert!(!listener.get_elide_client_forwarding_headers());
+        assert!(listener.get_elide_client_forwarding_headers());
 
-        for (patch, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+        for (patch, expected) in [(Some(false), false), (None, false), (Some(true), true)] {
             listener
                 .update_config(&UpdateHttpListenerConfig {
                     address,
