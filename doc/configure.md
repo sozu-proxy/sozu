@@ -3284,7 +3284,8 @@ original query string, `?` included, is **appended** to the rewritten path,
 unless the rewritten path already carries a `?` of its own: then its query is
 kept as written and the original one is dropped. A request without a `?` gets
 nothing appended; a request ending in a bare `?` keeps it. The redirect
-`Location` of a `redirect = "permanent"` / `"found"` / `"permanent_redirect"`
+`Location` of a `redirect = "permanent"` / `"found"` / `"see_other"` /
+`"temporary_redirect"` / `"permanent_redirect"`
 frontend is built from the same rewritten path, so it carries the query over
 too:
 
@@ -4591,7 +4592,7 @@ Three top-level knobs drive different policies:
 address  = "0.0.0.0:80"
 hostname = "old.example.com"
 # Force a permanent 301 to the canonical name on a different port.
-redirect        = "permanent"      # forward (default) | permanent | found | permanent_redirect | unauthorized | silent_close | answer
+redirect        = "permanent"      # forward (default) | permanent | found | see_other | temporary_redirect | permanent_redirect | unauthorized | silent_close | answer
 redirect_scheme = "use-https"      # use-same (default) | use-http | use-https
 rewrite_host    = "new.example.com"
 rewrite_port    = 8443             # paired with `cluster.https_redirect_port`
@@ -4600,14 +4601,32 @@ rewrite_port    = 8443             # paired with `cluster.https_redirect_port`
 `redirect = "permanent"` returns a 301 with a resolved `Location` URL built from
 `redirect_scheme`, the (optionally rewritten) host, the cluster's
 `https_redirect_port` (or the rewritten `rewrite_port`), and the original
-request path. `redirect = "found"` and `redirect = "permanent_redirect"` share
-the same `Location`-resolution machinery and emit 302 (RFC 9110 §15.4.3) or 308
-(RFC 9110 §15.4.9) respectively. The semantic distinction matters to clients:
-301 and 302 permit user agents to rewrite POST → GET on follow, whereas 308 (and
-the IETF-modern 307) MUST preserve the request method. Pick `permanent_redirect`
-(308) when you want a stable cacheable redirect that keeps method semantics —
-e.g. an API endpoint relocation. Pick `found` (302) for short-lived forwards
-(login flows, A/B-testing gates). `redirect = "unauthorized"` returns 401
+request path. `found`, `see_other`, `temporary_redirect` and
+`permanent_redirect` share the same `Location`-resolution machinery and emit
+302 (RFC 9110 §15.4.3), 303 (§15.4.4), 307 (§15.4.8) and 308 (§15.4.9)
+respectively. All five values Sōzu accepts are the five the Kubernetes Gateway
+API allows in a redirect filter.
+
+What separates them is what the client does with the request METHOD on follow:
+
+| value | status | permanence | method on follow |
+|---|---|---|---|
+| `permanent` | 301 | permanent | user agent MAY rewrite POST → GET |
+| `found` | 302 | temporary | user agent MAY rewrite POST → GET |
+| `see_other` | 303 | temporary | ALWAYS GET, whatever the original method |
+| `temporary_redirect` | 307 | temporary | MUST be preserved |
+| `permanent_redirect` | 308 | permanent | MUST be preserved |
+
+Pick `permanent_redirect` (308) when you want a stable cacheable redirect that
+keeps method semantics — e.g. an API endpoint relocation — and
+`temporary_redirect` (307) when you want the same method guarantee without the
+cacheable permanence. Pick `see_other` (303) to send a client to a result page
+after a POST, which is the one case where turning the follow-up into a GET is
+the point rather than an accident. `found` (302) is the loose historical
+spelling of a temporary redirect: a client may replay a POST as a GET but is
+not obliged to, so prefer 303 or 307 when the method matters either way.
+
+`redirect = "unauthorized"` returns 401
 unconditionally — useful for blanket deny-by-default frontends that still want
 to surface a login prompt with the cluster's `www_authenticate` realm.
 
@@ -4732,7 +4751,8 @@ line beside the rewritten `Host`, so a server that reads it (Go's `net/http`
 sets `r.Host` from it) still sees the client's name.
 
 The path `rewrite_path` produces is the request target sent to the backend and
-the path of the `Location` of a `permanent` / `found` / `permanent_redirect`
+the path of the `Location` of a `permanent` / `found` / `see_other` /
+`temporary_redirect` / `permanent_redirect`
 frontend, and captures are copied into it as the client wrote them. It must be
 an absolute path that stays under what the template wrote. One shape is
 completed first: an empty rewritten path becomes `/`, and one that starts with
@@ -4843,7 +4863,8 @@ is appended to the rewritten `/`.
 
 The host `rewrite_host` produces is the authority sent to the backend — the
 `Host` of an HTTP/1.1 backend, the `:authority` of an HTTP/2 one — and the
-authority of the `Location` of a `permanent` / `found` / `permanent_redirect`
+authority of the `Location` of a `permanent` / `found` / `see_other` /
+`temporary_redirect` / `permanent_redirect`
 frontend, and `$PATH[n]` captures are copied into it as the client wrote them.
 It must be `host[:port]`: `host` is a non-empty sequence of labels of ASCII
 letters, digits, `-` and `_` separated by single dots, with an optional single
@@ -5846,6 +5867,8 @@ Incremented when Sōzu generates a default error response instead of proxying:
 | -------------------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------ |
 | `http.301.redirection`                 | counter | proxy | 301 Moved Permanently (HTTP→HTTPS redirect, `RedirectPolicy::Permanent`)                                                 |
 | `http.302.redirection`                 | counter | proxy | 302 Found (`RedirectPolicy::Found` — UA may rewrite POST → GET)                                                          |
+| `http.303.redirection`                 | counter | proxy | 303 See Other (`RedirectPolicy::SeeOther` — the client follows with a GET whatever the original method was)               |
+| `http.307.redirection`                 | counter | proxy | 307 Temporary Redirect (`RedirectPolicy::TemporaryRedirect` — method MUST be preserved)                                 |
 | `http.308.redirection`                 | counter | proxy | 308 Permanent Redirect (`RedirectPolicy::PermanentRedirect` — method MUST be preserved)                                  |
 | `http.redirect_template.compile_error` | counter | proxy | Operator-supplied per-frontend `redirect_template` failed to compile at request time; the listener default fired instead |
 | `http.400.errors`                      | counter | proxy | 400 Bad Request (cannot parse hostname)                                                                                  |

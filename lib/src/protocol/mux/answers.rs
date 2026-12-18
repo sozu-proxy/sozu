@@ -147,6 +147,12 @@ fn default_answer_for_code(
         302 => DefaultAnswer::Answer302 {
             location: redirect_location.unwrap_or_default().to_owned(),
         },
+        303 => DefaultAnswer::Answer303 {
+            location: redirect_location.unwrap_or_default().to_owned(),
+        },
+        307 => DefaultAnswer::Answer307 {
+            location: redirect_location.unwrap_or_default().to_owned(),
+        },
         308 => DefaultAnswer::Answer308 {
             location: redirect_location.unwrap_or_default().to_owned(),
         },
@@ -226,6 +232,8 @@ pub(crate) fn set_default_answer_with_retry_after(
     let key = match code {
         301 => "http.301.redirection",
         302 => "http.302.redirection",
+        303 => "http.303.redirection",
+        307 => "http.307.redirection",
         308 => "http.308.redirection",
         400 => names::http::ERR_400,
         401 => "http.401.errors",

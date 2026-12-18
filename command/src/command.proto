@@ -1312,6 +1312,26 @@ enum RedirectPolicy {
     PERMANENT_REDIRECT = 4;
     SILENT_CLOSE = 5;
     ANSWER = 6;
+    // SEE_OTHER answers 303 (RFC 9110 §15.4.4): the client follows with a GET
+    // whatever the original method was, which is the "result page after a
+    // POST" redirect. TEMPORARY_REDIRECT answers 307 (RFC 9110 §15.4.8): the
+    // method MUST be preserved, so it is the temporary counterpart of
+    // PERMANENT_REDIRECT's 308, where FOUND's 302 merely permits the client to
+    // rewrite POST into GET. Both build their `Location` from
+    // `redirect_scheme` and the `rewrite_*` fields exactly as the other
+    // redirects do (sozu-proxy/sozu#2010).
+    //
+    // Like FOUND and PERMANENT_REDIRECT, and unlike SILENT_CLOSE and ANSWER,
+    // these get NO guarded verb. A worker that predates them resolves the
+    // unknown value to FORWARD and treats the frontend as an ordinary one, so
+    // during a mixed-fleet window a request is forwarded, or answered 401 when
+    // the frontend has no cluster, instead of redirected. That is the failure
+    // FOUND already has; a guard on these two alone would make the behaviour
+    // depend on which redirect status an operator picked, and retro-fitting
+    // one onto FOUND would start failing requests on workers that serve it
+    // correctly today. See the upgrade note in `CHANGELOG.md`.
+    SEE_OTHER = 7;
+    TEMPORARY_REDIRECT = 8;
 }
 
 // Scheme to use when building the `Location` header for a permanent redirect.

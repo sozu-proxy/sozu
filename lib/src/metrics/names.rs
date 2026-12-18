@@ -396,6 +396,8 @@ pub mod http {
     pub const ERRORS: &str = "http.errors";
     pub const REDIRECTION_301: &str = "http.301.redirection";
     pub const REDIRECTION_302: &str = "http.302.redirection";
+    pub const REDIRECTION_303: &str = "http.303.redirection";
+    pub const REDIRECTION_307: &str = "http.307.redirection";
     pub const REDIRECTION_308: &str = "http.308.redirection";
     pub const ACTIVE_REQUESTS: &str = "http.active_requests";
     pub const ALPN_H2: &str = "http.alpn.h2";

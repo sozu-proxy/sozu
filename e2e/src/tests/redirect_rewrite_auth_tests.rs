@@ -212,6 +212,8 @@ fn test_redirect_permanent_h1_skips_backend() {
 /// `repeat_until_error_or` (M5 from the PR #1238 review).
 const REDIR_302_CLIENT: &str = "redir_302_client";
 const REDIR_308_CLIENT: &str = "redir_308_client";
+const REDIR_303_CLIENT: &str = "redir_303_client";
+const REDIR_307_CLIENT: &str = "redir_307_client";
 
 /// Helper: drive a single H1 redirect request through `policy` and assert
 /// the response carries the expected status line, a `Location: https://...`
@@ -306,6 +308,51 @@ pub fn try_redirect_permanent_redirect_h1_emits_308() -> State {
         RedirectPolicy::PermanentRedirect,
         308,
     )
+}
+
+/// `RedirectPolicy::SeeOther` emits 303 with the resolved HTTPS `Location`.
+/// Closes #2010 (303 leg). 303 differs from 302 in that the client follows
+/// with a GET whatever the original method was, rather than being merely
+/// permitted to rewrite it.
+pub fn try_redirect_see_other_h1_emits_303() -> State {
+    try_redirect_emits_status(
+        "REDIR-H1-303",
+        REDIR_303_CLIENT,
+        RedirectPolicy::SeeOther,
+        303,
+    )
+}
+
+#[test]
+fn test_redirect_see_other_h1_emits_303() {
+    assert_eq!(
+        repeat_until_error_or(2, "303 redirect", try_redirect_see_other_h1_emits_303),
+        State::Success
+    );
+}
+
+/// `RedirectPolicy::TemporaryRedirect` emits 307 with the resolved HTTPS
+/// `Location`. Closes #2010 (307 leg). 307 is the temporary counterpart of
+/// 308: the HTTP method MUST be preserved on follow.
+pub fn try_redirect_temporary_redirect_h1_emits_307() -> State {
+    try_redirect_emits_status(
+        "REDIR-H1-307",
+        REDIR_307_CLIENT,
+        RedirectPolicy::TemporaryRedirect,
+        307,
+    )
+}
+
+#[test]
+fn test_redirect_temporary_redirect_h1_emits_307() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "307 redirect",
+            try_redirect_temporary_redirect_h1_emits_307
+        ),
+        State::Success
+    );
 }
 
 #[test]

@@ -1631,9 +1631,15 @@ impl Router {
         //   Permanent          → 301 (RFC 9110 §15.4.2)
         //   Found              → 302 (RFC 9110 §15.4.3) — UA may rewrite POST→GET
         //   PermanentRedirect  → 308 (RFC 9110 §15.4.9) — method MUST be preserved
+        //
+        // and, closing #2010:
+        //   SeeOther           → 303 (RFC 9110 §15.4.4) — UA follows with GET
+        //   TemporaryRedirect  → 307 (RFC 9110 §15.4.8) — method MUST be preserved
         let redirect_status = match redirect {
             RedirectPolicy::Permanent => Some(301u16),
             RedirectPolicy::Found => Some(302u16),
+            RedirectPolicy::SeeOther => Some(303u16),
+            RedirectPolicy::TemporaryRedirect => Some(307u16),
             RedirectPolicy::PermanentRedirect => Some(308u16),
             // Forward / Unauthorized are handled by other branches
             // below; keeping them named here forces an exhaustive

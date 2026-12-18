@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:see-other-temporary-redirect -->
+
+### Added
+
+- `redirect = "see_other"` (303) and `redirect = "temporary_redirect"` (307) on a frontend ([#2010](https://github.com/sozu-proxy/sozu/issues/2010)), as `RedirectPolicy` values `SEE_OTHER = 7` and `TEMPORARY_REDIRECT = 8`, in the configuration file, on `sozu frontend http add --redirect` and over the command API. They complete the set the Kubernetes Gateway API allows in a redirect filter, and they fill the two gaps in Sōzu's own: no temporary redirect guaranteed to preserve a `POST` (302 lets the client replay it as a `GET`, 308 is permanent), and no way to send a client to a result page with a `GET` after a `POST`. Both build their `Location` from `redirect_scheme` and the `rewrite_*` fields like every other redirect, both render a built-in template that the listener's `answers` and the frontend's `redirect_template` override, and both count under a new `http.303.redirection` / `http.307.redirection`. Covered by `every_redirect_status_renders_its_own_status_line`, `every_documented_redirect_policy_parses`, `test_redirect_see_other_h1_emits_303` and `test_redirect_temporary_redirect_h1_emits_307`.
+
+### Upgrade notes
+
+- `SEE_OTHER` and `TEMPORARY_REDIRECT` are additive enum values and, like `FOUND` and `PERMANENT_REDIRECT` before them, **not** fail-closed: a worker older than this release resolves the unknown value to `FORWARD` and treats the frontend as an ordinary one, so during a mixed-fleet window such a request is forwarded to the cluster, or answered `401` when the frontend has none, instead of redirected. `SILENT_CLOSE` and `ANSWER` carry guarded verbs because an old worker would otherwise forward traffic the operator asked to drop or bypass a configured answer; a redirect that forwards is the failure `FOUND` has always had, and guarding these two alone would make the behaviour depend on which redirect status was picked. Upgrade every worker before declaring a `see_other` or `temporary_redirect` frontend.
+
 <!-- changelog-slot:pulsar-broker-tls -->
 
 ### Security

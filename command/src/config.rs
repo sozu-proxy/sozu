@@ -767,10 +767,10 @@ pub enum ConfigError {
     },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
     /// recognise. Accepted values are `forward`, `permanent`, `found`,
-    /// `permanent_redirect`, `unauthorized`, `silent_close`, `answer`
-    /// (case-insensitive).
+    /// `see_other`, `temporary_redirect`, `permanent_redirect`,
+    /// `unauthorized`, `silent_close`, `answer` (case-insensitive).
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"see_other\", \"temporary_redirect\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
     /// A frontend's `redirect = "answer"` and `answer_status` do not agree
@@ -3042,6 +3042,8 @@ pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, Confi
         "permanent" => Ok(RedirectPolicy::Permanent),
         "found" => Ok(RedirectPolicy::Found),
         "permanent_redirect" => Ok(RedirectPolicy::PermanentRedirect),
+        "see_other" => Ok(RedirectPolicy::SeeOther),
+        "temporary_redirect" => Ok(RedirectPolicy::TemporaryRedirect),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
         "answer" => Ok(RedirectPolicy::Answer),
@@ -7227,6 +7229,8 @@ mod tests {
             ("permanent", RedirectPolicy::Permanent),
             ("found", RedirectPolicy::Found),
             ("permanent_redirect", RedirectPolicy::PermanentRedirect),
+            ("see_other", RedirectPolicy::SeeOther),
+            ("temporary_redirect", RedirectPolicy::TemporaryRedirect),
             ("unauthorized", RedirectPolicy::Unauthorized),
             ("silent_close", RedirectPolicy::SilentClose),
             ("answer", RedirectPolicy::Answer),

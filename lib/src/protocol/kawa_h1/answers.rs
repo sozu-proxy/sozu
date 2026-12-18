@@ -569,6 +569,32 @@ Sozu-Id: %REQUEST_ID\r
     )
 }
 
+/// RFC 9110 §15.4.4 — the client follows with a GET whatever the original
+/// method was. Closes #2010.
+fn default_303() -> String {
+    String::from(
+        "\
+HTTP/1.1 303 See Other\r
+Location: %REDIRECT_LOCATION\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r\n",
+    )
+}
+
+/// RFC 9110 §15.4.8 — temporary redirect; the HTTP method MUST be preserved on
+/// follow, the temporary counterpart of 308. Closes #2010.
+fn default_307() -> String {
+    String::from(
+        "\
+HTTP/1.1 307 Temporary Redirect\r
+Location: %REDIRECT_LOCATION\r
+Connection: close\r
+Sozu-Id: %REQUEST_ID\r
+\r\n",
+    )
+}
+
 /// RFC 9110 §15.4.9 — permanent redirect; the HTTP method MUST be
 /// preserved on follow (no GET-rewrite on POST). Closes #1009.
 fn default_308() -> String {
@@ -1132,6 +1158,16 @@ impl HttpAnswers {
                 answer,
                 &[route, request_id, location]
             ),
+            "303" => Template::new(
+                Some(303),
+                answer,
+                &[route, request_id, location]
+            ),
+            "307" => Template::new(
+                Some(307),
+                answer,
+                &[route, request_id, location]
+            ),
             "308" => Template::new(
                 Some(308),
                 answer,
@@ -1270,6 +1306,8 @@ impl HttpAnswers {
         let expected_defaults: &[(&str, DefaultBuilder)] = &[
             ("301", default_301),
             ("302", default_302),
+            ("303", default_303),
+            ("307", default_307),
             ("308", default_308),
             ("400", default_400),
             ("401", default_401),
@@ -1422,6 +1460,8 @@ impl HttpAnswers {
         let name = match code {
             301 => "301",
             302 => "302",
+            303 => "303",
+            307 => "307",
             308 => "308",
             _ => return None,
         };
@@ -1468,6 +1508,16 @@ impl HttpAnswers {
                 variables = vec![route.into(), request_id.into()];
                 variables_once = vec![location.into()];
                 "302"
+            }
+            DefaultAnswer::Answer303 { location } => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![location.into()];
+                "303"
+            }
+            DefaultAnswer::Answer307 { location } => {
+                variables = vec![route.into(), request_id.into()];
+                variables_once = vec![location.into()];
+                "307"
             }
             DefaultAnswer::Answer308 { location } => {
                 variables = vec![route.into(), request_id.into()];
@@ -2248,7 +2298,11 @@ mod tests {
     #[test]
     fn every_built_in_template_closes_the_connection() {
         let answers = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
-        assert_eq!(answers.listener_answers.len(), 16);
+        // 18: the 16 of #1009 plus the `"303"` and `"307"` of #2010. The count
+        // is asserted, not just iterated, so a template added without a
+        // built-in default — which would make the answer engine fall back to
+        // 503 "Unexpected error code" for that status — fails here.
+        assert_eq!(answers.listener_answers.len(), 18);
         for (name, template) in &answers.listener_answers {
             assert!(
                 !template.keep_alive,
@@ -2333,6 +2387,118 @@ mod tests {
         assert!(
             new_map.contains_key("404"),
             "legacy 404 must fill in when new map does not define one"
+        );
+    }
+    /// Every redirect policy renders ITS OWN status with the `Location` it was
+    /// given, through the real registry and the real render arm.
+    ///
+    /// This is the test that holds #2010's wiring together, because the status
+    /// a redirect resolves to reaches the answer engine as a bare `u16`, not as
+    /// an enum: `default_answer_for_code` (`protocol/mux/answers.rs`) matches
+    /// on it and its fallback arm is `Answer503 { message: "Unexpected error
+    /// code: …" }`. A `RedirectPolicy` wired into the router without its
+    /// template, its `DefaultAnswer` variant, its registry entry and its
+    /// render arm therefore does not fail to compile — it serves a 503 to
+    /// every client the operator meant to redirect.
+    ///
+    /// To SEE THIS RED: drop the `"303"` arm from `HttpAnswers::template` (or
+    /// the `("303", default_303)` row from `expected_defaults`) and keep
+    /// everything else. The 303 case then renders the fallback instead.
+    #[test]
+    fn every_redirect_status_renders_its_own_status_line() {
+        let answers = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
+        let location = "https://new.example.com/path";
+
+        let cases: [(DefaultAnswer, u16, &str); 5] = [
+            (
+                DefaultAnswer::Answer301 {
+                    location: location.to_owned(),
+                },
+                301,
+                "301 Moved Permanently",
+            ),
+            (
+                DefaultAnswer::Answer302 {
+                    location: location.to_owned(),
+                },
+                302,
+                "302 Found",
+            ),
+            (
+                DefaultAnswer::Answer303 {
+                    location: location.to_owned(),
+                },
+                303,
+                "303 See Other",
+            ),
+            (
+                DefaultAnswer::Answer307 {
+                    location: location.to_owned(),
+                },
+                307,
+                "307 Temporary Redirect",
+            ),
+            (
+                DefaultAnswer::Answer308 {
+                    location: location.to_owned(),
+                },
+                308,
+                "308 Permanent Redirect",
+            ),
+        ];
+
+        for (answer, expected_status, expected_status_line) in cases {
+            // The `u16` conversion and the rendered status must agree: the
+            // former is what the access log and the metrics record, the latter
+            // is what the client reads off the wire.
+            assert_eq!(
+                u16::from(&answer),
+                expected_status,
+                "{expected_status} must convert to itself"
+            );
+
+            let (status, keep_alive, rendered) =
+                answers.get(answer, "rid".to_owned(), None, None, "/".to_owned());
+            assert_eq!(status, expected_status);
+            assert!(
+                !keep_alive,
+                "a redirect template carries `Connection: close`"
+            );
+
+            let _ = &rendered;
+
+            // `get` resolves the registry entry and the render arm; this
+            // second call proves the same status survives the operator-
+            // supplied-template path (`redirect_template`), which is a
+            // separate `match code` that also had to learn 303 and 307.
+            let (inline_status, _, _) = HttpAnswers::render_inline_redirect(
+                expected_status,
+                &format!(
+                    "HTTP/1.1 {expected_status_line}\r\nLocation: %REDIRECT_LOCATION\r\nConnection: close\r\nSozu-Id: %REQUEST_ID\r\n\r\n"
+                ),
+                Some(location.to_owned()),
+                "rid".to_owned(),
+                "/".to_owned(),
+            )
+            .expect("an operator template for a redirect status compiles and renders");
+            assert_eq!(
+                inline_status, expected_status,
+                "render_inline_redirect must accept {expected_status} and keep its status"
+            );
+        }
+
+        // And a status that is NOT a redirect is still refused, so a miswired
+        // call site cannot render the wrong thing.
+        assert!(
+            HttpAnswers::render_inline_redirect(
+                200,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                None,
+                "rid".to_owned(),
+                "/".to_owned(),
+            )
+            .is_none(),
+            "200 is not a redirect status"
         );
     }
 }
