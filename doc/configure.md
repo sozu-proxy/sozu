@@ -343,8 +343,12 @@ These answers are to be provided in plain text files of whichever extension (we
 recommend `.http` for clarity) and may look like this:
 
 ```html
-HTTP/1.1 404 Not Found Cache-Control: no-cache Connection: close Sozu-Id:
-%REQUEST_ID
+HTTP/1.1 404 Not Found
+Cache-Control: no-cache
+Content-Type: text/html; charset=utf-8
+X-Content-Type-Options: nosniff
+Connection: close
+Sozu-Id: %REQUEST_ID
 
 <style>
   pre {
@@ -373,7 +377,10 @@ HTTP/1.1 404 Not Found Cache-Control: no-cache Connection: close Sozu-Id:
 
 There are a number of available template variables, like `REQUEST_ID` or
 `CLUSTER_ID`, that will be replaced by the proxying logic when producing the
-error.
+error. A value written into the body is escaped for the `Content-Type` the
+template declares, and as HTML when it declares none: see
+[Custom HTTP answer templates](#custom-http-answer-templates) before writing a
+body that is not HTML.
 
 To create your own custom HTTP answers, we highly suggest you first copy the
 default answers present in `lib/src/protocol/kawa_h1/answers.rs`, and then
@@ -4666,6 +4673,37 @@ optional placeholders. Sōzu substitutes the placeholders at render time:
 | `%REDIRECT_LOCATION`                                                                                    | header & body | Resolved `Location` URL (301 only)                  |
 | `%WWW_AUTHENTICATE`                                                                                     | header only   | Realm string for 401 (header is elided when empty)  |
 | `%MESSAGE`, `%PHASE`, `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`, `%CAPACITY`, `%DURATION` | varies        | Diagnostic detail for parse / size / timeout errors |
+
+A value substituted into the **body** is escaped for the kind of document the
+template declares, because some values carry bytes the client chose: `%ROUTE`
+is its method, authority and path, and `%REDIRECT_LOCATION` carries its path.
+The template's own `Content-Type` header decides:
+
+| `Content-Type` of the template                 | A value in the body is written                                                                              |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| none, `text/html`, `<type>/xml`, `<type>+xml`  | with `&`, `<`, `>`, `"` and `'` as `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`                            |
+| `application/json`, `<type>+json`              | as the inside of a JSON string: `\"`, `\\`, and `\u00XX` for control characters and for `<`, `>` and `&` |
+| any other (`text/plain`, …)                    | as it is                                                                                                    |
+
+The media type is compared without its parameters and without regard to case.
+A template with no `Content-Type` is escaped as markup, because a browser
+sniffs such a body and may render it as HTML; so is a template whose
+`Content-Type` lines disagree. A value substituted into a **header** is never
+escaped. `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED` and `%INVALID` are never
+escaped either: Sōzu writes each as a literal, `null` or a quoted string of
+hexadecimal digits, to be used without quotes as a value in a script or a JSON
+document, as the built-in 400 and 502 pages do.
+
+The markup escaping makes a value inert as the text of an element and inside a
+quoted attribute value. It does not make it safe inside a `<script>` or
+`<style>` element, in an attribute value written without quotes, or as a URL
+(`href`, `src`): keep the escaped placeholders out of those places.
+
+Declare what the body is. The built-in pages carry
+`Content-Type: text/html; charset=utf-8` and `X-Content-Type-Options: nosniff`;
+Sōzu adds neither to a custom template, which is sent with the headers it was
+written with. A template whose body is plain text should say
+`Content-Type: text/plain`, or a `&` in a route is shown as `&amp;`.
 
 When the template carries a `Content-Length: <N>` header, the engine recomputes
 the value from the actual rendered body size after `%`-substitutions — so a

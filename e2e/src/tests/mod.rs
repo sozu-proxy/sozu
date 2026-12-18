@@ -31,6 +31,7 @@ mod backend_max_connections_tests;
 mod close_sessions_tests;
 mod cluster_ip_limit_tests;
 mod command_channel_security_tests;
+mod default_answer_escaping_tests;
 mod drain_tests;
 mod eviction_tests;
 mod fail_open_tests;
