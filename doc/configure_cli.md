@@ -430,6 +430,14 @@ sozu --config /etc/sozu/config.toml state load --file state.json
 
 You should be able to request your cluster like before the shutdown.
 
+### What a state file may hold
+
+A state file holds configuration: listeners, clusters, frontends, backends, certificates and health checks, which is all `state save` writes. A record that is an order on running workers or a question to them is not configuration, and `state load` skips it: `SoftStop`, `HardStop`, `ReturnListenSockets`, `CloseSessions`, `Logging`, `ConfigureMetrics`, `SetMetricDetail`, `SetMaxConnectionsPerIp`, `SetMaxConnectionsPerSubnet`, `SetMaxConnectionAttempts`, `Status`, `CountRequests` and the `Query…` requests the workers answer. Send those on the command socket instead (`sozu shutdown`, `sozu logging`, `sozu connection-limit`, and so on).
+
+Each skipped record is logged by the main process at `warn` and counted in `config.load_skipped_invalid`, and the client is sent the progress message `load_state: skipped N invalid entries`, which `sozu state load` does not print. The other records of the file are applied, and the final answer counts the workers' acknowledgements of those: a file that held nothing else reports `0 ok messages, 0 errors`. The same holds for the `saved_state` file read at startup, and for the batches `sozu-pulsar-connector` sends.
+
+Releases up to 2.3.8 fanned such a record out to every worker like the configuration around it: one `HardStop` or `SoftStop` record stopped all the workers of the instance that loaded the file.
+
 ### Who may name a file
 
 `state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
