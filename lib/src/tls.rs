@@ -27,7 +27,7 @@ use sozu_command::{
         split_certificate_chain,
     },
     logging::ansi_palette,
-    proto::command::{AddCertificate, CertificateAndKey, ReplaceCertificate, SocketAddress},
+    proto::command::{AddCertificate, CertificateAndKey, ReplaceCertificate},
 };
 
 use crate::metrics::names;
@@ -54,22 +54,165 @@ macro_rules! log_module_context {
 }
 
 // -----------------------------------------------------------------------------
-// Default ParsedCertificateAndKey
+// Default certificate
 
+/// The only name on the default certificate, as its common name and its one
+/// DNS subject alternative name. `.invalid` is reserved (RFC 6761 §6.4): no
+/// client resolves it and no certificate authority issues it, so a client
+/// that checks the certificate refuses it whatever name it asked for.
+pub const DEFAULT_CERTIFICATE_NAME: &str = "default.invalid";
+
+/// DER prefix of a P-256 `SubjectPublicKeyInfo` (RFC 5480): the
+/// `id-ecPublicKey` and `secp256r1` identifiers, then the BIT STRING header of
+/// the 65-byte uncompressed point that follows it.
+const P256_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// The certificate served to a client whose SNI no certificate covers, and
+/// when the resolver lock is poisoned (`MutexCertificateResolver::resolve`).
+///
+/// Each process generates its own, once, with the provider the build selects
+/// (`generate_default_certificate`); the private key exists in that process's
+/// memory only. No key is compiled into the binary: one that is ships to
+/// everyone who downloads it, so anyone could present this certificate and a
+/// client that ever pinned or trusted it would accept them.
+/// `HttpsListener::try_new` (`lib/src/https.rs`) forces the generation through
+/// `prepare_default_certificate`, so a worker pays for it when it creates a
+/// listener rather than on its first unknown name.
+///
+/// `None` when the generation fails, which is logged once: a handshake for a
+/// name no certificate covers then fails.
 static DEFAULT_CERTIFICATE: LazyLock<Option<Arc<CertifiedKey>>> = LazyLock::new(|| {
-    let add = AddCertificate {
-        certificate: CertificateAndKey {
-            certificate: include_str!("../assets/certificate.pem").to_string(),
-            certificate_chain: vec![include_str!("../assets/certificate_chain.pem").to_string()],
-            key: include_str!("../assets/key.pem").to_string(),
-            versions: vec![],
-            names: vec![],
-        },
-        address: SocketAddress::new_v4(0, 0, 0, 0, 8080), // not used anyway
-        expired_at: None,
-    };
-    build_validated_certificate(&add).ok().map(|c| c.inner)
+    match generate_default_certificate() {
+        Ok(certified) => Some(certified),
+        Err(error) => {
+            error!(
+                "{} could not generate the default certificate, a name no certificate covers will fail its handshake: {}",
+                log_module_context!(),
+                error
+            );
+            None
+        }
+    }
 });
+
+/// Generate this process's default certificate now if it has not been, and
+/// tell whether it exists. Idempotent and cheap after the first call.
+pub fn prepare_default_certificate() -> bool {
+    DEFAULT_CERTIFICATE.is_some()
+}
+
+/// Why the default certificate could not be generated. Each variant is an
+/// internal failure of the crypto provider or of the certificate writer, not
+/// something a client or a configuration can cause.
+#[derive(thiserror::Error, Debug)]
+pub enum DefaultCertificateError {
+    #[error(transparent)]
+    KeyGeneration(#[from] crate::crypto::KeyGenerationError),
+    #[error("the crypto provider refused the key it generated: {0}")]
+    KeyLoading(rustls::Error),
+    #[error("the generated key offers no ECDSA P-256 SHA-256 signature")]
+    NoSignatureScheme,
+    #[error("the generated key's public half is not a P-256 point")]
+    UnexpectedPublicKey,
+    #[error("could not write the certificate: {0}")]
+    Certificate(#[from] rcgen::Error),
+    #[error("the generated certificate does not match its key: {0}")]
+    KeyMismatch(rustls::Error),
+}
+
+/// Lets rcgen sign the certificate with the key rustls will serve it with,
+/// through the provider's own signer.
+struct ProviderSigner<'a> {
+    signer: Box<dyn rustls::sign::Signer>,
+    /// The uncompressed P-256 point, as rcgen writes it into the certificate.
+    point: &'a [u8],
+}
+
+impl rcgen::PublicKeyData for ProviderSigner<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.point
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for ProviderSigner<'_> {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        // `ECDSA_NISTP256_SHA256` signers return the DER `Ecdsa-Sig-Value`
+        // (RFC 8446 §4.2.3), the encoding X.509 expects (RFC 5758 §3.2).
+        self.signer
+            .sign(message)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+/// Generate a self-signed ECDSA P-256 certificate for
+/// `DEFAULT_CERTIFICATE_NAME`, and its key, both new on every call.
+///
+/// Nothing in it depends on the process or the moment: the validity runs
+/// from 1970-01-01 to 9999-12-31T23:59:59Z, the value RFC 5280 §4.1.2.5 gives
+/// a certificate with no expiration, and the serial number is taken from the
+/// public key. A client therefore learns from it neither when the process
+/// started nor anything about its host.
+fn generate_default_certificate() -> Result<Arc<CertifiedKey>, DefaultCertificateError> {
+    let pkcs8 = crate::crypto::generate_p256_pkcs8()?;
+    let key = any_supported_type(&PrivateKeyDer::Pkcs8(pkcs8))
+        .map_err(DefaultCertificateError::KeyLoading)?;
+    let signer = key
+        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .ok_or(DefaultCertificateError::NoSignatureScheme)?;
+    let spki = key
+        .public_key()
+        .ok_or(DefaultCertificateError::UnexpectedPublicKey)?;
+    let point = spki
+        .as_ref()
+        .strip_prefix(P256_SPKI_PREFIX)
+        .filter(|point| point.len() == 65 && point[0] == 0x04)
+        .ok_or(DefaultCertificateError::UnexpectedPublicKey)?;
+
+    // 16 bytes of the key's digest, first bit clear so the INTEGER is
+    // positive and second bit set so it is never zero nor shortened
+    // (RFC 5280 §4.1.2.2).
+    let digest = Sha256::digest(spki.as_ref());
+    let mut serial = digest[..16].to_vec();
+    serial[0] = (serial[0] & 0x7f) | 0x40;
+
+    let mut params = rcgen::CertificateParams::new(vec![DEFAULT_CERTIFICATE_NAME.to_owned()])?;
+    let mut subject = rcgen::DistinguishedName::new();
+    subject.push(rcgen::DnType::CommonName, DEFAULT_CERTIFICATE_NAME);
+    params.distinguished_name = subject;
+    params.not_before = rcgen::date_time_ymd(1970, 1, 1);
+    params.not_after =
+        rcgen::date_time_ymd(9999, 12, 31) + std::time::Duration::from_secs(24 * 3600 - 1);
+    params.serial_number = Some(rcgen::SerialNumber::from(serial));
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+
+    let certificate = params.self_signed(&ProviderSigner { signer, point })?;
+    let certified = CertifiedKey::new(vec![certificate.der().clone()], key);
+    // Every provider Sōzu builds with exposes the public key, so the check
+    // runs for real: `InconsistentKeys::Unknown` is a failure here.
+    certified
+        .keys_match()
+        .map_err(DefaultCertificateError::KeyMismatch)?;
+
+    debug_assert_eq!(
+        certified.cert.len(),
+        1,
+        "the default certificate has no chain"
+    );
+    debug_assert!(
+        certified.end_entity_cert().is_ok(),
+        "the default certificate must expose its end-entity certificate"
+    );
+    Ok(Arc::new(certified))
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum CertificateResolverError {
@@ -2000,6 +2143,300 @@ mod tests {
                 .domain_lookup(b"tenant.example.com", true)
                 .is_some(),
             "the wildcard certificate must still serve a subdomain",
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Default certificate
+
+    /// The certificate rustls hands a client that offers `server_name`,
+    /// after a complete in-memory handshake at `version`, for a resolver that
+    /// holds the test certificate under `lolcatho.st` only.
+    fn served_certificate(
+        server_name: &str,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        let resolver = Arc::new(MutexCertificateResolver::default());
+        resolver
+            .0
+            .lock()
+            .expect("test resolver lock must be available")
+            .add_certificate(&AddCertificate {
+                address: SocketAddress::new_v4(127, 0, 0, 1, 8443),
+                certificate: CertificateAndKey {
+                    certificate: include_str!("../assets/certificate.pem").to_owned(),
+                    key: include_str!("../assets/key.pem").to_owned(),
+                    names: vec!["lolcatho.st".to_owned()],
+                    ..Default::default()
+                },
+                expired_at: None,
+            })
+            .expect("test certificate must load into the resolver");
+
+        let provider = Arc::new(crate::crypto::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .expect("test server provider must support the version")
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .expect("test client provider must support the version")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(
+                crate::socket::rustls_read_tests::AcceptAnyServerCertificate,
+            ))
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            rustls::pki_types::ServerName::try_from(server_name.to_owned())
+                .expect("test SNI must be a valid DNS name"),
+        )
+        .expect("test client connection must initialize");
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config))
+            .expect("test server connection must initialize");
+
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client
+                    .write_tls(&mut wire)
+                    .expect("client flight must serialize");
+            }
+            let mut cursor = Cursor::new(wire);
+            while (cursor.position() as usize) < cursor.get_ref().len() {
+                server
+                    .read_tls(&mut cursor)
+                    .expect("server must read the client flight");
+                server
+                    .process_new_packets()
+                    .expect("server must accept the client flight");
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server
+                    .write_tls(&mut wire)
+                    .expect("server flight must serialize");
+            }
+            let mut cursor = Cursor::new(wire);
+            while (cursor.position() as usize) < cursor.get_ref().len() {
+                client
+                    .read_tls(&mut cursor)
+                    .expect("client must read the server flight");
+                client
+                    .process_new_packets()
+                    .expect("client must accept the server flight");
+            }
+        }
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "premise: the in-memory handshake for {server_name} must complete"
+        );
+        client
+            .peer_certificates()
+            .expect("a completed handshake must carry the server's certificate")
+            .iter()
+            .map(|certificate| certificate.clone().into_owned())
+            .collect()
+    }
+
+    fn der_of(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("test PEM must parse")
+    }
+
+    /// A client whose SNI no certificate covers gets a certificate this
+    /// process generated: not one of the files under `lib/assets/`, whose
+    /// private key is public in the repository, but a P-256 certificate for
+    /// `DEFAULT_CERTIFICATE_NAME` alone. Pair assertion: the name the
+    /// resolver does hold still gets its own certificate. Both TLS versions,
+    /// because TLS 1.2 needs an ECDHE-ECDSA suite for this key.
+    ///
+    /// TO SEE THIS RED: give `DEFAULT_CERTIFICATE` back its old body, an
+    /// `AddCertificate` of `include_str!("../assets/certificate.pem")`,
+    /// `certificate_chain.pem` and `key.pem` passed to
+    /// `build_validated_certificate`. The handshake then serves the embedded
+    /// certificate alone (`certificate_chain.pem` repeats the leaf, which the
+    /// chain deduplication drops), and the test fails on "TLSv1_3: an
+    /// unknown name got a certificate embedded in the binary".
+    #[test]
+    fn a_name_no_certificate_covers_gets_a_certificate_this_process_generated() {
+        let embedded: Vec<_> = [
+            include_str!("../assets/certificate.pem"),
+            include_str!("../assets/certificate_chain.pem"),
+        ]
+        .into_iter()
+        .flat_map(der_of)
+        .collect();
+        assert!(
+            super::prepare_default_certificate(),
+            "the default certificate must be generated"
+        );
+
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let served = served_certificate("unknown.example", version);
+            assert_eq!(
+                served.len(),
+                1,
+                "{version:?}: the default certificate is served alone, without a chain"
+            );
+            assert!(
+                !embedded.contains(&served[0]),
+                "{version:?}: an unknown name got a certificate embedded in the binary"
+            );
+            let x509 = sozu_command::certificate::parse_x509(served[0].as_ref())
+                .expect("the served certificate must parse");
+            assert_eq!(
+                sozu_command::certificate::get_cn_and_san_attributes(&x509),
+                vec![super::DEFAULT_CERTIFICATE_NAME.to_owned()],
+                "{version:?}: the default certificate names nothing but its reserved name"
+            );
+            assert_eq!(
+                x509.public_key().algorithm.algorithm.to_id_string(),
+                "1.2.840.10045.2.1",
+                "{version:?}: the default certificate carries an EC public key"
+            );
+
+            let known = served_certificate("lolcatho.st", version);
+            assert_eq!(
+                known,
+                der_of(include_str!("../assets/certificate.pem")),
+                "{version:?}: a name the resolver holds must get its own certificate"
+            );
+        }
+    }
+
+    /// Two generations give two keys and two certificates, so two
+    /// processes never share a default key. The process's own default
+    /// certificate is a third one.
+    ///
+    /// TO SEE THIS RED: make `generate_p256_pkcs8` (`lib/src/crypto.rs`)
+    /// return the first key it generated on every later call (keep it in a
+    /// `static OnceLock`). The test fails on "two generations shared a
+    /// key".
+    #[test]
+    fn every_generation_has_its_own_key() {
+        let first = super::generate_default_certificate().expect("first generation");
+        let second = super::generate_default_certificate().expect("second generation");
+        let process = super::DEFAULT_CERTIFICATE
+            .clone()
+            .expect("the process's default certificate must exist");
+
+        let spki = |certified: &rustls::sign::CertifiedKey| {
+            certified
+                .key
+                .public_key()
+                .expect("every provider exposes the public key")
+                .as_ref()
+                .to_owned()
+        };
+        assert_ne!(spki(&first), spki(&second), "two generations shared a key");
+        assert_ne!(
+            spki(&first),
+            spki(&process),
+            "a generation reused the process's key"
+        );
+        assert_ne!(
+            first.cert, second.cert,
+            "two generations wrote the same certificate"
+        );
+        assert_eq!(first.cert.len(), 1, "a generation writes one certificate");
+    }
+
+    /// The certificate says nothing about the process that made it nor
+    /// about when: fixed validity, serial taken from the key, subject and
+    /// issuer the reserved name. It is a leaf for server authentication,
+    /// and its self-signature verifies with the provider's own ECDSA P-256
+    /// verifier, which proves rcgen signed the bytes it wrote, in the
+    /// encoding X.509 expects.
+    ///
+    /// TO SEE THIS RED: in `generate_default_certificate`, set
+    /// `params.not_before` to the day the process starts (replace
+    /// `rcgen::date_time_ymd(1970, 1, 1)` with today's date); the test fails
+    /// on "not_before". Making `ProviderSigner::sign` sign
+    /// `&message[1..]` fails it on "the self-signature must verify with the
+    /// certificate's own key" instead.
+    #[test]
+    fn the_default_certificate_tells_nothing_about_the_process() {
+        let certified = super::generate_default_certificate().expect("generation");
+        let x509 = sozu_command::certificate::parse_x509(certified.cert[0].as_ref())
+            .expect("the generated certificate must parse");
+
+        assert_eq!(x509.validity().not_before.timestamp(), 0, "not_before");
+        assert_eq!(
+            x509.validity().not_after.timestamp(),
+            253_402_300_799,
+            "not_after must be 9999-12-31T23:59:59Z"
+        );
+
+        let spki = certified
+            .key
+            .public_key()
+            .expect("every provider exposes the public key");
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(spki.as_ref());
+        let mut serial = digest[..16].to_vec();
+        serial[0] = (serial[0] & 0x7f) | 0x40;
+        assert_eq!(x509.raw_serial(), serial.as_slice(), "serial");
+
+        let subject: Vec<&str> = x509
+            .subject()
+            .iter_common_name()
+            .map(|cn| cn.as_str().expect("the common name is a string"))
+            .collect();
+        assert_eq!(subject, vec![super::DEFAULT_CERTIFICATE_NAME], "subject");
+        assert_eq!(
+            x509.issuer().as_raw(),
+            x509.subject().as_raw(),
+            "the certificate is self-issued"
+        );
+        assert_eq!(
+            x509.basic_constraints()
+                .expect("basic constraints must parse")
+                .map(|extension| extension.value.ca),
+            Some(false),
+            "the certificate is not a certificate authority"
+        );
+        assert_eq!(
+            x509.extended_key_usage()
+                .expect("extended key usage must parse")
+                .map(|extension| (extension.value.server_auth, extension.value.client_auth)),
+            Some((true, false)),
+            "the certificate authenticates a server and nothing else"
+        );
+        assert_eq!(
+            x509.key_usage()
+                .expect("key usage must parse")
+                .map(|extension| extension.value.digital_signature()),
+            Some(true),
+            "the key signs handshakes"
+        );
+
+        let provider = crate::crypto::default_provider();
+        let verifiers = provider
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .map(|(_, algorithms)| *algorithms)
+            .expect("every provider verifies ECDSA P-256 SHA-256");
+        let point = x509.public_key().subject_public_key.data.as_ref();
+        let signature = x509.signature_value.data.as_ref();
+        assert!(
+            verifiers.iter().any(|algorithm| algorithm
+                .verify_signature(point, x509.tbs_certificate.as_ref(), signature)
+                .is_ok()),
+            "the self-signature must verify with the certificate's own key"
+        );
+        assert!(
+            verifiers.iter().all(|algorithm| algorithm
+                .verify_signature(point, &x509.tbs_certificate.as_ref()[1..], signature)
+                .is_err()),
+            "premise: the verifier refuses a signature over other bytes"
         );
     }
 }

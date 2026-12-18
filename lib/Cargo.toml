@@ -32,6 +32,7 @@ include = [
 
 [dependencies]
 anyhow = { workspace = true }
+aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true }
 cookie-factory = { workspace = true }
 hdrhistogram = { workspace = true }
@@ -43,9 +44,12 @@ libc = { workspace = true }
 memchr = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "os-ext", "net"] }
 nom = { workspace = true, features = ["std"] }
+openssl = { workspace = true, optional = true }
 poule = { workspace = true }
 rand = { workspace = true }
+rcgen = { workspace = true }
 regex = { workspace = true }
+ring = { workspace = true, optional = true }
 rustls = { workspace = true }
 rustls-openssl = { workspace = true, optional = true }
 rustls-webpki = { workspace = true }
@@ -125,9 +129,14 @@ e2e-hooks = []
 # the chain, a `--features fips` binary always runs aws-lc-rs in FIPS
 # mode regardless of which other provider features are simultaneously
 # enabled.
-crypto-ring = ["rustls/ring"]
-crypto-aws-lc-rs = ["rustls/aws-lc-rs"]
-crypto-openssl = ["dep:rustls-openssl"]
+#
+# Each provider feature also enables the crate that generates the key of the
+# certificate served to a name no certificate covers
+# (`crypto::generate_p256_pkcs8`): the provider's own library, already in its
+# tree, so a build links no second crypto library for it.
+crypto-ring = ["rustls/ring", "dep:ring"]
+crypto-aws-lc-rs = ["rustls/aws-lc-rs", "dep:aws-lc-rs"]
+crypto-openssl = ["dep:rustls-openssl", "dep:openssl"]
 fips = ["crypto-aws-lc-rs", "rustls/fips"]
 # `debug!`/`trace!` are `macro_rules!` exported by `sozu-command-lib`; their
 # `cfg(feature = ...)` is evaluated in the crate that expands them. Forward both
