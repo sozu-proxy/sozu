@@ -1271,6 +1271,10 @@ impl L7ListenerHandler for HttpListener {
         // getter; `update_config` and the main-process state refuse one.
         self.config.forwarded_headers()
     }
+
+    fn get_elide_client_forwarding_headers(&self) -> bool {
+        self.config.elide_client_forwarding_headers.unwrap_or(false)
+    }
 }
 
 pub struct HttpProxy {
@@ -1988,6 +1992,9 @@ impl HttpListener {
         }
         if let Some(v) = patch.forwarded_headers {
             config.forwarded_headers = Some(v);
+        }
+        if let Some(v) = patch.elide_client_forwarding_headers {
+            config.elide_client_forwarding_headers = Some(v);
         }
         // Read once per accepted connection by `HttpSession::new`, so the
         // patch reaches new connections only.
@@ -3296,6 +3303,38 @@ mod tests {
                 .contains_key("cluster_1"),
             "the published registry must carry the cluster overrides forward"
         );
+    }
+
+    /// `elide_client_forwarding_headers` is off on a listener built without
+    /// the key, and a worker patch turns it on and off again; a patch that
+    /// does not name it leaves it as it is. `Context::create_stream`
+    /// (`lib/src/protocol/mux/mod.rs`) reads the getter for every stream.
+    ///
+    /// TO SEE THIS RED: drop the `patch.elide_client_forwarding_headers` arm
+    /// from `HttpListener::update_config`.
+    #[test]
+    fn a_patch_toggles_elide_client_forwarding_headers() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 1043);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("default HTTP listener config");
+        let mut listener = HttpListener::new(config, Token(0)).expect("build listener");
+        assert!(!listener.get_elide_client_forwarding_headers());
+
+        for (patch, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+            listener
+                .update_config(&UpdateHttpListenerConfig {
+                    address,
+                    elide_client_forwarding_headers: patch,
+                    ..Default::default()
+                })
+                .expect("the patch must be accepted");
+            assert_eq!(
+                listener.get_elide_client_forwarding_headers(),
+                expected,
+                "{patch:?}"
+            );
+        }
     }
 
     /// A patch the worker refuses leaves the listener exactly as it was

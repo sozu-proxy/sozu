@@ -490,6 +490,10 @@ impl std::fmt::Debug for command::HttpListenerConfig {
             .field("elide_x_real_ip", &self.elide_x_real_ip)
             .field("send_x_real_ip", &self.send_x_real_ip)
             .field("forwarded_headers", &self.forwarded_headers)
+            .field(
+                "elide_client_forwarding_headers",
+                &self.elide_client_forwarding_headers,
+            )
             .field("h2c_prior_knowledge", &self.h2c_prior_knowledge)
             .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .finish_non_exhaustive()
@@ -521,6 +525,10 @@ impl std::fmt::Debug for command::UpdateHttpListenerConfig {
             .field("answers_key_len", &answers_key_len)
             .field("answers_value_len", &answers_value_len)
             .field("forwarded_headers", &self.forwarded_headers)
+            .field(
+                "elide_client_forwarding_headers",
+                &self.elide_client_forwarding_headers,
+            )
             .field("h2c_prior_knowledge", &self.h2c_prior_knowledge)
             .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .field(
@@ -569,6 +577,10 @@ impl std::fmt::Debug for command::UpdateHttpsListenerConfig {
             .field("answers_key_len", &answers_key_len)
             .field("answers_value_len", &answers_value_len)
             .field("forwarded_headers", &self.forwarded_headers)
+            .field(
+                "elide_client_forwarding_headers",
+                &self.elide_client_forwarding_headers,
+            )
             .field("client_auth_policy", &self.client_auth_policy)
             .field("drain_timeout_seconds", &self.drain_timeout_seconds)
             .field(
@@ -723,6 +735,10 @@ impl std::fmt::Debug for command::HttpsListenerConfig {
             .field("elide_x_real_ip", &self.elide_x_real_ip)
             .field("send_x_real_ip", &self.send_x_real_ip)
             .field("forwarded_headers", &self.forwarded_headers)
+            .field(
+                "elide_client_forwarding_headers",
+                &self.elide_client_forwarding_headers,
+            )
             .field("hsts", &self.hsts)
             .field("h2_max_header_fields", &self.h2_max_header_fields)
             .field("h2_stream_refusal_percent", &self.h2_stream_refusal_percent)

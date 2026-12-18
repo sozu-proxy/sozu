@@ -404,6 +404,15 @@ address = "0.0.0.0:8080"
 # Independent of `elide_x_real_ip` and `send_x_real_ip`.
 # forwarded_headers = "both"
 
+# When true, remove the forwarding headers a client sends instead of trusting
+# them: X-Forwarded-Proto, -Port, -Host, X-Real-IP, the correlation header
+# (sozu_id_header), and their spellings with `_` for `-`, plus X_Forwarded_For.
+# Sōzu then adds its own values; the X-Forwarded-For and Forwarded chains are
+# still extended. For a listener clients reach directly; leave it off behind a
+# load balancer that sets these headers (doc/configure.md, "Headers a client
+# sends to pose as a proxy"). Default: false.
+# elide_client_forwarding_headers = false
+
 # When true, serve cleartext HTTP/2 (h2c) to a client whose first bytes are the
 # HTTP/2 connection preface (prior knowledge, e.g. a cleartext gRPC client);
 # every other connection stays HTTP/1.x. `Upgrade: h2c` is never supported.
@@ -487,6 +496,15 @@ address = "0.0.0.0:8443"
 # first ("Fields a peer names in `Connection`" in doc/configure.md).
 # Independent of `elide_x_real_ip` and `send_x_real_ip`.
 # forwarded_headers = "both"
+
+# When true, remove the forwarding headers a client sends instead of trusting
+# them: X-Forwarded-Proto, -Port, -Host, X-Real-IP, the correlation header
+# (sozu_id_header), and their spellings with `_` for `-`, plus X_Forwarded_For.
+# Sōzu then adds its own values; the X-Forwarded-For and Forwarded chains are
+# still extended. For a listener clients reach directly; leave it off behind a
+# load balancer that sets these headers (doc/configure.md, "Headers a client
+# sends to pose as a proxy"). Default: false.
+# elide_client_forwarding_headers = false
 
 # HSTS = HTTP Strict Transport Security (RFC 6797). Listener-level default
 # inherited by every HTTPS frontend on this listener that does not declare

@@ -867,6 +867,45 @@ fn is_managed_x_forwarded(key: &[u8]) -> bool {
         || compare_no_case(key, b"X-Forwarded-Host")
 }
 
+/// Whether `a` and `b` are the same header name once case is ignored and
+/// `_` is read as `-`, the way CGI and WSGI servers fold a header into the
+/// same `HTTP_*` variable (RFC 3875 §4.1.18).
+fn same_folded_name(a: &[u8], b: &[u8]) -> bool {
+    let fold = |byte: u8| match byte {
+        b'_' => b'-',
+        other => other.to_ascii_lowercase(),
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold(*x) == fold(*y))
+}
+
+/// Whether a listener with `elide_client_forwarding_headers` removes a
+/// client header named `key`: a header a client sends to pose as a proxy in
+/// front of Sōzu. That is `X-Forwarded-Proto`, `X-Forwarded-Port`,
+/// `X-Forwarded-Host`, `X-Real-IP` and the listener's correlation header
+/// (`correlation`, `Sozu-Id` unless renamed), in any case and with `_` in
+/// place of any `-`; and `X-Forwarded-For` written with a `_`, which a CGI
+/// or WSGI backend reads as the `X-Forwarded-For` chain Sōzu extends.
+/// `X-Forwarded-For` itself, `Forwarded` and `X-Request-Id` are not matched:
+/// Sōzu extends the first two and keeps the third on purpose.
+fn is_client_forwarding_header(key: &[u8], correlation: &str) -> bool {
+    // The chains Sōzu extends are never removed, even under a correlation
+    // header renamed after one of them: the option would otherwise cut the
+    // chain it is meant to protect.
+    if compare_no_case(key, b"X-Forwarded-For") || compare_no_case(key, b"Forwarded") {
+        return false;
+    }
+    [
+        b"x-forwarded-proto".as_slice(),
+        b"x-forwarded-port",
+        b"x-forwarded-host",
+        b"x-real-ip",
+        correlation.as_bytes(),
+    ]
+    .iter()
+    .any(|name| same_folded_name(key, name))
+        || (key.contains(&b'_') && same_folded_name(key, b"x-forwarded-for"))
+}
+
 /// Whether `byte` is an RFC 9110 §5.6.2 `tchar`.
 fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -1260,6 +1299,16 @@ pub struct HttpContext {
     /// `elide_x_real_ip` and `send_x_real_ip`: `X-Real-IP` belongs to
     /// neither family. `Both`, the default, is the historical behaviour.
     pub forwarded_headers: ForwardedHeaders,
+    /// When `true`, `on_request_headers` removes the forwarding headers a
+    /// client sends instead of trusting them: the names
+    /// `is_client_forwarding_header` matches. Sōzu's own values are still
+    /// added as `forwarded_headers`, `send_x_real_ip` and the correlation
+    /// header say. Mirrors
+    /// `HttpListenerConfig::elide_client_forwarding_headers` /
+    /// `HttpsListenerConfig::elide_client_forwarding_headers`. Set from the
+    /// mux `Context` at stream creation (see `Context::create_stream`);
+    /// listener-scoped and never reset across keep-alive requests.
+    pub elide_client_forwarding_headers: bool,
     /// Most trailer fields an H1 chunked request may carry, elided ones
     /// included; one more makes `HttpContext::filter_request_trailers`
     /// reject the request. Mirrors the listener's `h2_max_header_fields`,
@@ -1784,6 +1833,7 @@ impl HttpContext {
             elide_x_real_ip,
             send_x_real_ip,
             forwarded_headers: ForwardedHeaders::Both,
+            elide_client_forwarding_headers: false,
             max_trailer_fields: crate::protocol::mux::H2FloodConfig::default().max_header_fields(),
             trailer_fields: 0,
             tls_version: None,
@@ -2194,6 +2244,23 @@ impl HttpContext {
                     if compare_no_case(key, b"connection") {
                         let val = header.val.data(buf);
                         self.keep_alive_frontend &= !has_connection_option(val, b"close");
+                    } else if self.elide_client_forwarding_headers
+                        && is_client_forwarding_header(key, &self.sozu_id_header)
+                    {
+                        // A listener clients reach directly: whatever they
+                        // send under these names is their own claim, not an
+                        // earlier proxy's, so it is removed instead of
+                        // trusted (RFC 7239 §8.1). With it gone, the
+                        // walk below sees no client X-Forwarded-Proto or
+                        // -Port and Sōzu adds its own, as `forwarded_headers`
+                        // says; `send_x_real_ip` and the correlation header
+                        // are added after the walk as usual.
+                        incr!(names::http::CLIENT_FORWARDING_HEADER_ELIDED);
+                        header.elide();
+                        debug_assert!(
+                            header.is_elided(),
+                            "a client forwarding header must be elided when the listener says so"
+                        );
                     } else if strips_x_forwarded && is_managed_x_forwarded(key) {
                         // `rfc7239`: a client X-Forwarded-For, -Proto,
                         // -Port or -Host is removed, not trusted. The
@@ -3171,6 +3238,7 @@ impl HttpContext {
         let elide_before = self.elide_x_real_ip;
         let send_before = self.send_x_real_ip;
         let forwarded_headers_before = self.forwarded_headers;
+        let elide_client_forwarding_before = self.elide_client_forwarding_headers;
         let max_trailer_fields_before = self.max_trailer_fields;
         let tls_version_before = self.tls_version;
         let tls_cipher_before = self.tls_cipher;
@@ -3227,7 +3295,8 @@ impl HttpContext {
         self.upgrade_offer.clear();
         // Note: tls_server_name, tls_version, tls_cipher, tls_alpn,
         // strict_sni_binding, elide_x_real_ip, send_x_real_ip,
-        // forwarded_headers and max_trailer_fields are
+        // forwarded_headers, elide_client_forwarding_headers and
+        // max_trailer_fields are
         // connection-scoped — set once at handshake completion and reused
         // across every keep-alive request, so reset() intentionally leaves
         // them in place. So is forwarding_hop, rendered from connection-
@@ -3270,6 +3339,7 @@ impl HttpContext {
                 && self.elide_x_real_ip == elide_before
                 && self.send_x_real_ip == send_before
                 && self.forwarded_headers == forwarded_headers_before
+                && self.elide_client_forwarding_headers == elide_client_forwarding_before
                 && self.max_trailer_fields == max_trailer_fields_before
                 && self.tls_version == tls_version_before
                 && self.tls_cipher == tls_cipher_before
@@ -5282,6 +5352,315 @@ mod tests {
         ctx.forwarded_headers = ForwardedHeaders::Rfc7239;
         ctx.reset(Ulid::generate());
         assert_eq!(ctx.forwarded_headers, ForwardedHeaders::Rfc7239);
+    }
+
+    // ── client forwarding headers (`elide_client_forwarding_headers`) ──
+
+    /// Every header a client can send to pose as a proxy in front of Sōzu,
+    /// in the spellings a CGI or WSGI backend folds together, beside the
+    /// chains Sōzu extends, the `X-Request-Id` it keeps, and a forwarding
+    /// header it does not manage.
+    const CLIENT_CLAIMS_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.com\r\n\
+        X-Forwarded-For: 192.0.2.7\r\n\
+        Forwarded: for=192.0.2.7\r\n\
+        X-Forwarded-Proto: https\r\n\
+        X-Forwarded-Port: 443\r\n\
+        X-Forwarded-Host: public.example\r\n\
+        X-Real-IP: 203.0.113.9\r\n\
+        Sozu-Id: client-chosen\r\n\
+        X_Forwarded_Proto: https\r\n\
+        x-forwarded_port: 443\r\n\
+        X_FORWARDED_HOST: public.example\r\n\
+        X_Real_IP: 203.0.113.9\r\n\
+        sozu_id: client-chosen\r\n\
+        X_Forwarded_For: 6.6.6.6\r\n\
+        X-Request-Id: client-request\r\n\
+        X-Forwarded-Prefix: /app\r\n\r\n";
+
+    /// The request forwarded for [`CLIENT_CLAIMS_REQUEST`] by a listener in
+    /// `mode` with `send_x_real_ip` on and `elide_client_forwarding_headers`
+    /// set to `elide`.
+    fn forwarded_eliding(mode: ForwardedHeaders, elide: bool) -> (String, HttpContext) {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut kawa = warm_request_kawa(&mut pool);
+        let mut ctx = forwarding_context(
+            Protocol::HTTP,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 54321),
+            true,
+        );
+        ctx.forwarded_headers = mode;
+        ctx.elide_client_forwarding_headers = elide;
+        allocations_of_request_parse(&mut ctx, &mut kawa, CLIENT_CLAIMS_REQUEST);
+        (serialized_request(&mut kawa), ctx)
+    }
+
+    /// With `elide_client_forwarding_headers`, nothing the backend reads as
+    /// the scheme, port, host, client address or request id of Sōzu's hop
+    /// comes from the client. In `both` the client `X-Forwarded-Proto`,
+    /// `-Port`, `-Host`, `X-Real-IP` and `Sozu-Id` are removed, with their
+    /// `_` spellings and an `X_Forwarded_For`; Sōzu writes its own
+    /// `X-Forwarded-Proto`, `-Port`, `X-Real-IP` and `Sozu-Id`. The client
+    /// `X-Forwarded-For` and `Forwarded` chains are extended as before, and
+    /// `X-Request-Id` and `X-Forwarded-Prefix` pass through.
+    ///
+    /// Pair: the same request without the option keeps every client line,
+    /// the historical behaviour a listener behind a load balancer relies on.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop the
+    /// `elide_client_forwarding_headers` branch at the top of the header
+    /// walk. The first assertion fails: every client line is forwarded, and
+    /// Sōzu's `X-Forwarded-Port` and `X-Forwarded-Proto` are missing because
+    /// it trusts the client's.
+    #[test]
+    fn elide_client_forwarding_headers_removes_what_the_client_claims() {
+        let (forwarded, ctx) = forwarded_eliding(ForwardedHeaders::Both, true);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            forwarded,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 X-Forwarded-For: 192.0.2.7, 10.0.0.1\r\n\
+                 Forwarded: for=192.0.2.7, proto=http;for=\"10.0.0.1:54321\";by=127.0.0.1\r\n\
+                 X-Request-Id: client-request\r\n\
+                 X-Forwarded-Prefix: /app\r\n\
+                 X-Real-IP: 10.0.0.1\r\n\
+                 {traceparent}\
+                 X-Forwarded-Port: 8080\r\n\
+                 X-Forwarded-Proto: http\r\n\
+                 Sozu-Id: {id}\r\n\r\n"
+            )
+        );
+        assert_eq!(ctx.xff_chain.as_deref(), Some("192.0.2.7"));
+
+        let (kept, ctx) = forwarded_eliding(ForwardedHeaders::Both, false);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            kept,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 X-Forwarded-For: 192.0.2.7, 10.0.0.1\r\n\
+                 Forwarded: for=192.0.2.7, proto=http;for=\"10.0.0.1:54321\";by=127.0.0.1\r\n\
+                 X-Forwarded-Proto: https\r\n\
+                 X-Forwarded-Port: 443\r\n\
+                 X-Forwarded-Host: public.example\r\n\
+                 X-Real-IP: 203.0.113.9\r\n\
+                 Sozu-Id: client-chosen\r\n\
+                 X_Forwarded_Proto: https\r\n\
+                 x-forwarded_port: 443\r\n\
+                 X_FORWARDED_HOST: public.example\r\n\
+                 X_Real_IP: 203.0.113.9\r\n\
+                 sozu_id: client-chosen\r\n\
+                 X_Forwarded_For: 6.6.6.6\r\n\
+                 X-Request-Id: client-request\r\n\
+                 X-Forwarded-Prefix: /app\r\n\
+                 X-Real-IP: 10.0.0.1\r\n\
+                 {traceparent}\
+                 Sozu-Id: {id}\r\n\r\n"
+            )
+        );
+    }
+
+    /// The option removes the same client lines whatever `forwarded_headers`
+    /// says, and Sōzu then adds what the mode adds: `x_forwarded` its own
+    /// `X-Forwarded-*` family, `rfc7239` only `Forwarded` (the client
+    /// `X-Forwarded-For` is removed by the mode itself), `none` nothing but
+    /// the `X-Real-IP` of `send_x_real_ip` and the correlation header.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, guard the
+    /// `elide_client_forwarding_headers` branch with `emits_x_forwarded`.
+    /// The `rfc7239` assertion fails: the client `X-Real-IP`, `Sozu-Id` and
+    /// every `_` spelling reach the backend.
+    #[test]
+    fn elide_client_forwarding_headers_applies_in_every_forwarding_mode() {
+        let (x_forwarded, ctx) = forwarded_eliding(ForwardedHeaders::XForwarded, true);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            x_forwarded,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 X-Forwarded-For: 192.0.2.7, 10.0.0.1\r\n\
+                 Forwarded: for=192.0.2.7\r\n\
+                 X-Request-Id: client-request\r\n\
+                 X-Forwarded-Prefix: /app\r\n\
+                 X-Real-IP: 10.0.0.1\r\n\
+                 {traceparent}\
+                 X-Forwarded-Port: 8080\r\n\
+                 X-Forwarded-Proto: http\r\n\
+                 Sozu-Id: {id}\r\n\r\n"
+            ),
+            "x_forwarded"
+        );
+
+        let (rfc7239, ctx) = forwarded_eliding(ForwardedHeaders::Rfc7239, true);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            rfc7239,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 Forwarded: for=192.0.2.7, proto=http;for=\"10.0.0.1:54321\";by=127.0.0.1\r\n\
+                 X-Request-Id: client-request\r\n\
+                 X-Forwarded-Prefix: /app\r\n\
+                 X-Real-IP: 10.0.0.1\r\n\
+                 {traceparent}\
+                 Sozu-Id: {id}\r\n\r\n"
+            ),
+            "rfc7239"
+        );
+
+        let (none, ctx) = forwarded_eliding(ForwardedHeaders::None, true);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            none,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 X-Forwarded-For: 192.0.2.7\r\n\
+                 Forwarded: for=192.0.2.7\r\n\
+                 X-Request-Id: client-request\r\n\
+                 X-Forwarded-Prefix: /app\r\n\
+                 X-Real-IP: 10.0.0.1\r\n\
+                 {traceparent}\
+                 Sozu-Id: {id}\r\n\r\n"
+            ),
+            "none"
+        );
+    }
+
+    /// Each removed line is counted once in
+    /// `http.client_forwarding_header_elided`, so an operator who turns the
+    /// option on behind a load balancer that does send these headers sees it
+    /// at once. Without the option nothing is counted.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, drop the
+    /// `incr!(names::http::CLIENT_FORWARDING_HEADER_ELIDED)` on the removal
+    /// path.
+    #[test]
+    fn a_removed_client_forwarding_header_is_counted_once_per_line() {
+        let elided = || proxy_counter(names::http::CLIENT_FORWARDING_HEADER_ELIDED);
+
+        let before = elided();
+        forwarded_eliding(ForwardedHeaders::Both, false);
+        assert_eq!(elided(), before, "nothing is removed without the option");
+
+        let before = elided();
+        forwarded_eliding(ForwardedHeaders::Both, true);
+        // X-Forwarded-Proto, -Port, -Host, X-Real-IP, Sozu-Id, their five
+        // `_` spellings, and X_Forwarded_For.
+        assert_eq!(elided(), before + 11, "one increment per removed line");
+    }
+
+    /// The names the option removes: the managed headers in any case and
+    /// with `_` for `-`, the correlation header under its configured name,
+    /// and `X-Forwarded-For` only when spelled with a `_`. Pair: the chains,
+    /// `X-Request-Id`, a longer or shorter name, and a name with the
+    /// separators dropped are never matched, nor is `Sozu-Id` once the
+    /// correlation header is renamed, nor a chain renamed into the
+    /// correlation header.
+    #[test]
+    fn is_client_forwarding_header_matches_spellings_not_chains() {
+        for name in [
+            "X-Forwarded-Proto",
+            "x-forwarded-proto",
+            "X_Forwarded_Proto",
+            "X-FORWARDED_PORT",
+            "x-forwarded-host",
+            "X_Real_IP",
+            "x-real-ip",
+            "Sozu-Id",
+            "sozu_id",
+            "X_Forwarded_For",
+            "x-forwarded_for",
+        ] {
+            assert!(
+                is_client_forwarding_header(name.as_bytes(), "Sozu-Id"),
+                "{name} must be removed"
+            );
+        }
+        for name in [
+            "X-Forwarded-For",
+            "x-forwarded-for",
+            "Forwarded",
+            "X-Request-Id",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Protocol",
+            "X-Forwarded-Pro",
+            "X-Real-IP2",
+            "XForwardedProto",
+            "X.Forwarded.Proto",
+            "Host",
+            "",
+        ] {
+            assert!(
+                !is_client_forwarding_header(name.as_bytes(), "Sozu-Id"),
+                "{name} must be kept"
+            );
+        }
+
+        assert!(is_client_forwarding_header(b"x_edge_id", "X-Edge-Id"));
+        assert!(!is_client_forwarding_header(b"Sozu-Id", "X-Edge-Id"));
+        assert!(!is_client_forwarding_header(
+            b"X-Forwarded-For",
+            "X-Forwarded-For"
+        ));
+        assert!(!is_client_forwarding_header(b"forwarded", "Forwarded"));
+    }
+
+    /// The correlation header the option removes is the listener's, under
+    /// its configured name: with `sozu_id_header = "X-Edge-Id"`, a client
+    /// `X-Edge-Id` is removed and Sōzu's own is the only one forwarded, while
+    /// a client `Sozu-Id`, no longer Sōzu's header, passes through.
+    ///
+    /// TO SEE THIS RED: in `HttpContext::on_request_headers`, pass `"Sozu-Id"`
+    /// to `is_client_forwarding_header` instead of `self.sozu_id_header`.
+    /// The client `X-Edge-Id` is forwarded beside Sōzu's, and the client
+    /// `Sozu-Id` is removed.
+    #[test]
+    fn elide_client_forwarding_headers_follows_a_renamed_correlation_header() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut kawa = warm_request_kawa(&mut pool);
+        let mut ctx = forwarding_context(
+            Protocol::HTTP,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 54321),
+            false,
+        );
+        ctx.forwarded_headers = ForwardedHeaders::None;
+        ctx.sozu_id_header = "X-Edge-Id".to_owned();
+        ctx.elide_client_forwarding_headers = true;
+        allocations_of_request_parse(
+            &mut ctx,
+            &mut kawa,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\
+              X-Edge-Id: client-chosen\r\n\
+              Sozu-Id: not-ours\r\n\
+              X-Request-Id: client-request\r\n\r\n",
+        );
+        let forwarded = serialized_request(&mut kawa);
+        let id = ctx.id.to_string();
+        let traceparent = synthesised_traceparent_line(&ctx);
+        assert_eq!(
+            forwarded,
+            format!(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\
+                 Sozu-Id: not-ours\r\n\
+                 X-Request-Id: client-request\r\n\
+                 {traceparent}\
+                 X-Edge-Id: {id}\r\n\r\n"
+            )
+        );
+    }
+
+    #[test]
+    fn elide_client_forwarding_headers_survives_reset() {
+        let mut ctx = make_context();
+        ctx.elide_client_forwarding_headers = true;
+        ctx.reset(Ulid::generate());
+        assert!(ctx.elide_client_forwarding_headers);
     }
 
     // ── request framing: no Content-Length, no Transfer-Encoding ───────
