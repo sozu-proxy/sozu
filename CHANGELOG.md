@@ -355,6 +355,11 @@
   `test_an_https_listener_added_back_keeps_protecting_admin_on_a_regex_hostname`
   (`e2e/src/tests/state_replay_regex_hostname_order_tests.rs`).
 
+<!-- changelog-slot:metrics-writer-packets -->
+
+### Security
+
+- A statsd collector that refuses datagrams can no longer stop a worker, nor corrupt what the worker sends afterwards. `MetricsWriter` (`lib/src/metrics/writer.rs`, Linux) keeps the metric lines of a process in one buffer, cut into packets, and sends the closed packets with `sendmmsg(2)`. Its packet offsets went out of step with the buffer in two cases: when the kernel took part of a batch and the next call failed, the bytes that had left were removed and the offsets of the packets that stayed were not moved; and when a flush failed, two offsets were reset as if the buffer had left. From then on the writer described packets that were not there. On a release build with `[metrics]` configured, one batch cut after two datagrams and followed by `ECONNREFUSED` stopped the worker within a second when metric lines were long (cluster identifiers of 250 and 400 bytes), and otherwise left it sending malformed lines for good: 18 199 of the 192 725 lines a local collector received in 45 seconds, with `metrics socket write error` logged eleven times a second. A debug build panicked on the first subtraction. That sequence is what a collector's ICMP errors produce when they arrive between two calls, or a socket buffer that fills; it was injected for the measurement, because the loopback interface reports such errors at once. The offsets now move in one place, each time packets leave, a failed send leaves them alone, and the writer checks that they describe its buffer before it hands a pointer to the kernel. Two smaller faults of the same code are fixed with it: a line refused because the buffer was full left its first bytes in the buffer, where the next line followed them, and a first line longer than a packet queued an empty datagram that every flush sent again before failing with `WriteZero`. Only a process with `[metrics]` configured is concerned.
 <!-- changelog-slot:dependency-advisories -->
 
 ### Security

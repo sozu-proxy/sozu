@@ -5514,6 +5514,13 @@ Metrics are sent at most once per second per key (if updated). Cluster/backend
 metrics that have not been updated for 10 minutes are automatically dropped from
 the network drain.
 
+A datagram holds whole lines and at most 502 bytes, unless one line is longer.
+On Linux, each process keeps up to 16 kB of lines in memory and sends them in
+batches. While the collector refuses datagrams or the socket buffer is full, a
+line that does not fit is refused whole. A counter or a gauge then stays pending
+and is written again on a later turn of the event loop; the timing samples
+queued at that moment are dropped.
+
 #### Metrics scopes (local CLI vs network drain)
 
 - The **network drain** (StatsD UDP) sends per-second deltas; counters are
