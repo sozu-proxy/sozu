@@ -121,6 +121,7 @@ pub mod secret;
 /// A representation of Sōzu's state
 pub mod state;
 pub mod tags;
+pub mod trusted_sources;
 /// A writer used for logging
 pub mod writer;
 

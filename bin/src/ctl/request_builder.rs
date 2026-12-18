@@ -14,14 +14,14 @@ use sozu_command_lib::{
         CountRequests, CustomHttpAnswers, DeactivateListener, ForwardedHeaders, FrontendFilters,
         HardStop, HealthCheckConfig, HealthCheckHeader, HealthCheckHeaderValue, HealthCheckMode,
         ListListeners, ListedFrontends, ListenerType, LoadBalancingParams, MetricsConfiguration,
-        ObserveMode, OnError, PathRule, ProxyProtocolConfig, QueryCertificatesFilters,
-        QueryClusterByDomain, QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
-        QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate, RemoveListener,
-        ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend,
-        ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck, ShardMode,
-        SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion, UpdateHttpListenerConfig,
-        UpdateHttpsListenerConfig, UpdateTcpListenerConfig, UpdateUdpListenerConfig,
-        request::RequestType, response_content::ContentType,
+        ObserveMode, OnError, PathRule, ProxyProtocolConfig, ProxyProtocolTrustedSources,
+        QueryCertificatesFilters, QueryClusterByDomain, QueryClustersHashes, QueryHealthChecks,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, RemoveBackend, RemoveCertificate,
+        RemoveListener, ReplaceCertificate, RequestHttpFrontend, RequestTcpFrontend,
+        RequestUdpFrontend, ResponseContent, RulePosition, SetHealthCheck, SetProtectedHealthCheck,
+        ShardMode, SocketAddress, SoftStop, Status, SubscribeEvents, TlsVersion,
+        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
+        UpdateUdpListenerConfig, request::RequestType, response_content::ContentType,
     },
     proto::display::print_json_response,
     secret::read_header_value,
@@ -904,6 +904,7 @@ impl CommandManager {
                 tls_versions,
                 cipher_list,
                 expect_proxy,
+                proxy_protocol_trusted_sources,
                 sticky_name,
                 front_timeout,
                 back_timeout,
@@ -925,6 +926,7 @@ impl CommandManager {
                     .with_tls_versions(tls_versions)
                     .with_cipher_list(cipher_list)
                     .with_expect_proxy(expect_proxy)
+                    .with_proxy_protocol_trusted_sources(proxy_protocol_trusted_sources)
                     .with_sticky_name(sticky_name)
                     .with_front_timeout(front_timeout)
                     .with_back_timeout(back_timeout)
@@ -954,6 +956,8 @@ impl CommandManager {
                 request_timeout,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
                 strict_sni_binding,
                 no_strict_sni_binding,
                 disable_http11,
@@ -1008,6 +1012,8 @@ impl CommandManager {
                 request_timeout,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
                 strict_sni_binding,
                 no_strict_sni_binding,
                 disable_http11,
@@ -1065,6 +1071,7 @@ impl CommandManager {
                 answer_404,
                 answer_503,
                 expect_proxy,
+                proxy_protocol_trusted_sources,
                 sticky_name,
                 front_timeout,
                 back_timeout,
@@ -1090,6 +1097,7 @@ impl CommandManager {
                     .with_answer_404_path(answer_404)
                     .with_answer_503_path(answer_503)
                     .with_expect_proxy(expect_proxy)
+                    .with_proxy_protocol_trusted_sources(proxy_protocol_trusted_sources)
                     .with_sticky_name(sticky_name)
                     .with_front_timeout(front_timeout)
                     .with_request_timeout(request_timeout)
@@ -1119,6 +1127,8 @@ impl CommandManager {
                 request_timeout,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
                 h2c_prior_knowledge,
                 no_h2c_prior_knowledge,
                 h2_max_rst_stream_per_window,
@@ -1164,6 +1174,8 @@ impl CommandManager {
                 request_timeout,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
                 h2c_prior_knowledge,
                 no_h2c_prior_knowledge,
                 h2_max_rst_stream_per_window,
@@ -1210,6 +1222,7 @@ impl CommandManager {
                 interface,
                 public_address,
                 expect_proxy,
+                proxy_protocol_trusted_sources,
                 sni_preread_timeout,
                 sni_preread_max_bytes,
                 drain_timeout_seconds,
@@ -1219,6 +1232,7 @@ impl CommandManager {
                     .with_interface(interface)
                     .with_public_address(public_address)
                     .with_expect_proxy(expect_proxy)
+                    .with_proxy_protocol_trusted_sources(proxy_protocol_trusted_sources)
                     .with_drain_timeout_seconds(drain_timeout_seconds);
                 // No `with_sni_preread_timeout`/`with_sni_preread_max_bytes`
                 // builder methods exist yet — `ListenerBuilder`'s fields are
@@ -1250,6 +1264,8 @@ impl CommandManager {
                 drain_timeout_seconds,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
             } => self.update_tcp_listener_command(
                 address,
                 public_address,
@@ -1259,6 +1275,8 @@ impl CommandManager {
                 drain_timeout_seconds,
                 expect_proxy,
                 no_expect_proxy,
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
             ),
         }
     }
@@ -1337,6 +1355,8 @@ impl CommandManager {
         request_timeout: Option<u32>,
         expect_proxy_flag: bool,
         no_expect_proxy_flag: bool,
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        clear_proxy_protocol_trusted_sources: bool,
         h2c_prior_knowledge_flag: bool,
         no_h2c_prior_knowledge_flag: bool,
         h2_max_rst_stream_per_window: Option<u32>,
@@ -1398,6 +1418,10 @@ impl CommandManager {
             address: address.into(),
             public_address: public_address.map(|a| a.into()),
             expect_proxy,
+            proxy_protocol_trusted_sources: trusted_sources_patch(
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
+            ),
             sticky_name,
             front_timeout,
             back_timeout,
@@ -1447,6 +1471,8 @@ impl CommandManager {
         request_timeout: Option<u32>,
         expect_proxy_flag: bool,
         no_expect_proxy_flag: bool,
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        clear_proxy_protocol_trusted_sources: bool,
         strict_sni_binding_flag: bool,
         no_strict_sni_binding_flag: bool,
         disable_http11_flag: bool,
@@ -1546,6 +1572,10 @@ impl CommandManager {
             address: address.into(),
             public_address: public_address.map(|a| a.into()),
             expect_proxy,
+            proxy_protocol_trusted_sources: trusted_sources_patch(
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
+            ),
             sticky_name,
             front_timeout,
             back_timeout,
@@ -1596,6 +1626,8 @@ impl CommandManager {
         drain_timeout_seconds: Option<u32>,
         expect_proxy_flag: bool,
         no_expect_proxy_flag: bool,
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+        clear_proxy_protocol_trusted_sources: bool,
     ) -> Result<(), CtlError> {
         let expect_proxy = if expect_proxy_flag {
             Some(true)
@@ -1609,6 +1641,10 @@ impl CommandManager {
             address: address.into(),
             public_address: public_address.map(|a| a.into()),
             expect_proxy,
+            proxy_protocol_trusted_sources: trusted_sources_patch(
+                proxy_protocol_trusted_sources,
+                clear_proxy_protocol_trusted_sources,
+            ),
             front_timeout,
             back_timeout,
             connect_timeout,
@@ -2367,6 +2403,33 @@ fn read_answer_path(path: &Option<PathBuf>) -> Result<Option<String>, CtlError> 
     Ok(Some(content))
 }
 
+/// Fold the two `sozu listener ... update` flags for the PROXY protocol
+/// sources into the patch field:
+///
+/// - `--clear-proxy-protocol-trusted-sources`: `Some` of an empty list, any
+///   peer may send the header again;
+/// - `--proxy-protocol-trusted-sources a,b`: `Some` of that list;
+/// - neither: `None`, the listener keeps the list it has.
+///
+/// clap refuses the two flags together, and has checked each entry
+/// (`parse_trusted_source` in `bin/src/cli.rs`).
+fn trusted_sources_patch(
+    sources: Option<Vec<String>>,
+    clear: bool,
+) -> Option<ProxyProtocolTrustedSources> {
+    debug_assert!(
+        !(clear && sources.is_some()),
+        "clap must refuse a list together with the flag that clears it"
+    );
+    if clear {
+        Some(ProxyProtocolTrustedSources {
+            sources: Vec::new(),
+        })
+    } else {
+        sources.map(|sources| ProxyProtocolTrustedSources { sources })
+    }
+}
+
 /// Build a [`CustomHttpAnswers`] proto from optional file-path arguments.
 /// Returns `None` when every path argument is `None` (no-op on the listener).
 #[allow(clippy::too_many_arguments)]
@@ -2679,6 +2742,35 @@ mod tests {
         ] {
             assert_eq!(count, 1, "one frontend of `wanted` per protocol");
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_sources_cli_tests {
+    use super::*;
+
+    /// The two `listener ... update` flags fold into the three states of the
+    /// patch field: absent keeps the list, a list replaces it, and the clear
+    /// flag sends an empty list, which is a value and not an absence.
+    ///
+    /// To SEE THIS RED: make the `clear` branch of `trusted_sources_patch`
+    /// answer `None`. `--clear-proxy-protocol-trusted-sources` then changes
+    /// nothing on the listener.
+    #[test]
+    fn the_update_flags_fold_into_keep_replace_or_clear() {
+        assert_eq!(trusted_sources_patch(None, false), None);
+        assert_eq!(
+            trusted_sources_patch(Some(vec!["192.0.2.7".to_owned()]), false),
+            Some(ProxyProtocolTrustedSources {
+                sources: vec!["192.0.2.7".to_owned()],
+            })
+        );
+        assert_eq!(
+            trusted_sources_patch(None, true),
+            Some(ProxyProtocolTrustedSources {
+                sources: Vec::new(),
+            })
+        );
     }
 }
 

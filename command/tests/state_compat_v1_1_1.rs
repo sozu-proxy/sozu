@@ -23,7 +23,10 @@
 
 use sozu_command_lib::{
     parser::parse_several_requests,
-    proto::command::{HttpListenerConfig, SocketAddress, WorkerRequest, request::RequestType},
+    proto::command::{
+        HttpListenerConfig, HttpsListenerConfig, SocketAddress, TcpListenerConfig, WorkerRequest,
+        request::RequestType,
+    },
     state::ConfigState,
 };
 
@@ -258,6 +261,131 @@ fn legacy_config_state_json_without_interface_deserializes() {
 
     let legacy: ConfigState =
         serde_json::from_value(json).expect("a pre-#719 ConfigState must deserialize");
+    assert!(
+        legacy == state,
+        "the legacy state must rebuild the same state"
+    );
+}
+
+/// Listeners gained `proxy_protocol_trusted_sources`, a `repeated` field. A
+/// record written before it has no such key, whether it sits in a saved state
+/// or in the `ConfigState` an older main serializes across an upgrade
+/// (`UpgradeData` in `bin/src/command/upgrade.rs`). Each kind of listener must
+/// still load, with the empty list those listeners enforced: any peer may send
+/// a PROXY protocol header.
+///
+/// TO SEE THIS RED: drop one of the three
+/// `proxy_protocol_trusted_sources` lines from `command/build.rs`; the
+/// matching listener kind then fails with `missing field`.
+#[test]
+fn listener_records_without_trusted_sources_load_with_an_empty_list() {
+    let timeouts = (60, 30, 3);
+    let requests = [
+        RequestType::AddHttpListener(HttpListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            expect_proxy: true,
+            sticky_name: "SOZUBALANCEID".to_owned(),
+            front_timeout: timeouts.0,
+            back_timeout: timeouts.1,
+            connect_timeout: timeouts.2,
+            request_timeout: 10,
+            ..Default::default()
+        }),
+        RequestType::AddHttpsListener(HttpsListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8443),
+            expect_proxy: true,
+            sticky_name: "SOZUBALANCEID".to_owned(),
+            front_timeout: timeouts.0,
+            back_timeout: timeouts.1,
+            connect_timeout: timeouts.2,
+            request_timeout: 10,
+            ..Default::default()
+        }),
+        RequestType::AddTcpListener(TcpListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, 9000),
+            expect_proxy: true,
+            front_timeout: timeouts.0,
+            back_timeout: timeouts.1,
+            connect_timeout: timeouts.2,
+            ..Default::default()
+        }),
+    ];
+
+    // The records an older writer emits: the current ones, minus the key.
+    let mut payload = Vec::new();
+    for (index, request_type) in requests.into_iter().enumerate() {
+        let record = WorkerRequest {
+            id: format!("LEGACY-TRUSTED-SOURCES-{index}"),
+            content: request_type.into(),
+        };
+        let mut json = serde_json::to_value(&record).expect("serialize the record");
+        let listener = json["content"]["request_type"]
+            .as_object_mut()
+            .expect("request_type is a JSON object")
+            .values_mut()
+            .next()
+            .expect("one request per record")
+            .as_object_mut()
+            .expect("a listener is a JSON object");
+        listener
+            .remove("proxy_protocol_trusted_sources")
+            .expect("the current schema writes the key");
+        payload.extend_from_slice(json.to_string().as_bytes());
+        payload.extend_from_slice(b"\n\0");
+    }
+
+    let (rest, requests) = parse_several_requests::<WorkerRequest>(&payload)
+        .expect("listener records without the key must parse against the current schema");
+    assert!(rest.is_empty(), "{} leftover bytes", rest.len());
+    assert_eq!(requests.len(), 3);
+
+    let mut state = ConfigState::new();
+    for request in &requests {
+        state
+            .dispatch(&request.content)
+            .expect("a listener record without the key must dispatch");
+    }
+    let listeners = state.list_listeners();
+    let http = &listeners.http_listeners["127.0.0.1:8080"];
+    let https = &listeners.https_listeners["127.0.0.1:8443"];
+    let tcp = &listeners.tcp_listeners["127.0.0.1:9000"];
+    for (kind, expect_proxy, sources) in [
+        (
+            "http",
+            http.expect_proxy,
+            &http.proxy_protocol_trusted_sources,
+        ),
+        (
+            "https",
+            https.expect_proxy,
+            &https.proxy_protocol_trusted_sources,
+        ),
+        ("tcp", tcp.expect_proxy, &tcp.proxy_protocol_trusted_sources),
+    ] {
+        assert!(expect_proxy, "the {kind} listener keeps expect_proxy");
+        assert!(
+            sources.is_empty(),
+            "the {kind} listener must load without a list, not with {sources:?}"
+        );
+    }
+
+    // The same holds for the whole state an older main hands over.
+    let mut json = serde_json::to_value(&state).expect("serialize the state");
+    for map in ["http_listeners", "https_listeners", "tcp_listeners"] {
+        for listener in json[map]
+            .as_object_mut()
+            .expect("a listener map is a JSON object")
+            .values_mut()
+        {
+            listener
+                .as_object_mut()
+                .expect("a listener is a JSON object")
+                .remove("proxy_protocol_trusted_sources")
+                .expect("the current schema writes the key");
+        }
+    }
+    let legacy: ConfigState =
+        serde_json::from_value(json).expect("a state without the key must deserialize");
     assert!(
         legacy == state,
         "the legacy state must rebuild the same state"

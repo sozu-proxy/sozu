@@ -467,6 +467,10 @@ impl std::fmt::Debug for command::HttpListenerConfig {
             .field("interface", &self.interface)
             .field("public_address", &self.public_address)
             .field("expect_proxy", &self.expect_proxy)
+            .field(
+                "proxy_protocol_trusted_sources_count",
+                &self.proxy_protocol_trusted_sources.len(),
+            )
             .field("sticky_name_len", &self.sticky_name.len())
             .field("front_timeout", &self.front_timeout)
             .field("back_timeout", &self.back_timeout)
@@ -519,6 +523,13 @@ impl std::fmt::Debug for command::UpdateHttpListenerConfig {
             .field("forwarded_headers", &self.forwarded_headers)
             .field("h2c_prior_knowledge", &self.h2c_prior_knowledge)
             .field("drain_timeout_seconds", &self.drain_timeout_seconds)
+            .field(
+                "proxy_protocol_trusted_sources_count",
+                &self
+                    .proxy_protocol_trusted_sources
+                    .as_ref()
+                    .map(|patch| patch.sources.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -560,6 +571,13 @@ impl std::fmt::Debug for command::UpdateHttpsListenerConfig {
             .field("forwarded_headers", &self.forwarded_headers)
             .field("client_auth_policy", &self.client_auth_policy)
             .field("drain_timeout_seconds", &self.drain_timeout_seconds)
+            .field(
+                "proxy_protocol_trusted_sources_count",
+                &self
+                    .proxy_protocol_trusted_sources
+                    .as_ref()
+                    .map(|patch| patch.sources.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -604,6 +622,10 @@ impl std::fmt::Debug for command::HttpsListenerConfig {
             .field("interface", &self.interface)
             .field("public_address", &self.public_address)
             .field("expect_proxy", &self.expect_proxy)
+            .field(
+                "proxy_protocol_trusted_sources_count",
+                &self.proxy_protocol_trusted_sources.len(),
+            )
             .field("sticky_name_len", &self.sticky_name.len())
             .field("front_timeout", &self.front_timeout)
             .field("back_timeout", &self.back_timeout)

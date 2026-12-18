@@ -375,6 +375,13 @@ address = "0.0.0.0:8080"
 # this option is incompatible with public_address
 # expect_proxy = false
 
+# The peers allowed to send that PROXY protocol header, as IP addresses and
+# CIDR networks: a connection from any other peer is closed when it is
+# accepted. Requires expect_proxy = true. Unset, any peer that can reach the
+# listener is believed, so it must then be reachable by your load balancer
+# only.
+# proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8"]
+
 # When true, strip any client-supplied `X-Real-IP` header from forwarded
 # requests (anti-spoofing). Independently combinable with `send_x_real_ip`.
 # Default: false.
@@ -451,6 +458,13 @@ address = "0.0.0.0:8443"
 # Configures the client socket to receive a PROXY protocol header
 # this option is incompatible with public_address
 # expect_proxy = false
+
+# The peers allowed to send that PROXY protocol header, as IP addresses and
+# CIDR networks: a connection from any other peer is closed when it is
+# accepted. Requires expect_proxy = true. Unset, any peer that can reach the
+# listener is believed, so it must then be reachable by your load balancer
+# only.
+# proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8"]
 
 # When true, strip any client-supplied `X-Real-IP` header from forwarded
 # requests (anti-spoofing). Independently combinable with `send_x_real_ip`.
@@ -684,6 +698,12 @@ cipher_list = [
 # Configures the client socket to receive a PROXY protocol header
 # this option is incompatible with public_address
 # expect_proxy = false
+#
+# The peers allowed to send that PROXY protocol header, as IP addresses and
+# CIDR networks: a connection from any other peer is closed when it is
+# accepted. Requires expect_proxy = true. Unset, any peer that can reach the
+# listener is believed.
+# proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8"]
 #
 # How long a TCP session keeps forwarding after a soft stop, in seconds: it
 # ends when a peer closes it, or at this deadline, counted from the soft stop.

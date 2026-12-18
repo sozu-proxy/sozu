@@ -27,6 +27,7 @@ use sozu_command::{
     response::HttpFrontend,
     state::{
         ClusterId, validate_forwarded_headers, validate_h2_flood_knobs_http,
+        validate_proxy_protocol_trusted_sources, validate_proxy_protocol_trusted_sources_patch,
         validate_sozu_id_header,
     },
 };
@@ -46,7 +47,7 @@ use crate::{
             parser::{Method, hostname_and_port},
         },
         mux::{self, Mux, MuxClear},
-        proxy_protocol::expect::ExpectProxyProtocol,
+        proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
@@ -1076,6 +1077,10 @@ pub struct HttpListener {
     /// and whatever a fresh socket queued between `listen(2)` and
     /// `activate()`. The first accept drain takes exactly that backlog.
     nodelay_backlog: bool,
+    /// The peers this listener accepts a PROXY protocol header from, parsed
+    /// from `config.proxy_protocol_trusted_sources`. `accept()` closes a
+    /// connection from any other peer before a session exists for it.
+    proxy_sources: ProxySourceGate,
     tags: BTreeMap<String, CachedTags>,
     token: Token,
 }
@@ -1769,6 +1774,10 @@ impl HttpListener {
             validate_forwarded_headers(v)?;
         }
         let answers = Self::build_answers(&config)?;
+        let proxy_sources = ProxySourceGate::new(validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?);
         Ok(HttpListener {
             active: false,
             address: config.address.into(),
@@ -1778,6 +1787,7 @@ impl HttpListener {
             listener: None,
             parked_listener: None,
             nodelay_backlog: false,
+            proxy_sources,
             tags: BTreeMap::new(),
             token,
         })
@@ -1814,6 +1824,10 @@ impl HttpListener {
     /// `bin/src/command/requests.rs::validate_h2_knob_floors`.
     pub fn validate_config(config: &HttpListenerConfig) -> Result<(), ListenerError> {
         Self::build_answers(config)?;
+        validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?;
         Ok(())
     }
 
@@ -1928,6 +1942,14 @@ impl HttpListener {
         }
         HttpAnswers::validate_patch_templates(patch.http_answers.as_ref(), &patch.answers)
             .map_err(|(name, error)| ListenerError::TemplateParse(name, error))?;
+        // The list this listener would enforce once patched, parsed; `None`
+        // when the patch touches neither it nor `expect_proxy`.
+        let new_proxy_sources = validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &self.config.proxy_protocol_trusted_sources,
+            self.config.expect_proxy,
+        )?;
 
         let mut config = self.config.clone();
 
@@ -1936,6 +1958,9 @@ impl HttpListener {
         }
         if let Some(v) = patch.expect_proxy {
             config.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            config.proxy_protocol_trusted_sources = v.sources.to_owned();
         }
         if let Some(ref v) = patch.sticky_name {
             config.sticky_name = v.to_owned();
@@ -2064,6 +2089,11 @@ impl HttpListener {
 
         // Commit: nothing below can fail.
         self.config = config;
+        if let Some(sources) = new_proxy_sources {
+            // Connections accepted from here on are judged against the new
+            // list; the sessions already open are left alone.
+            self.proxy_sources = ProxySourceGate::new(sources);
+        }
         if let Some(mut new_answers) = new_answers {
             // Per-cluster overrides in `HttpAnswers::cluster_answers` are
             // preserved across the rebuild.
@@ -2106,10 +2136,29 @@ impl HttpListener {
             .map_err(ListenerError::RemoveFrontend)
     }
 
+    /// Accept the next connection this listener keeps.
+    ///
+    /// A connection from a peer outside `proxy_protocol_trusted_sources` is
+    /// closed here and the next one is taken, so the caller never sees it:
+    /// no session, buffer or timer is spent on it, and the edge-triggered
+    /// drain of `Server::accept` (`lib/src/server.rs`) still runs until
+    /// `WouldBlock`.
     fn accept(&mut self) -> Result<(TcpStream, SocketAddr), AcceptError> {
-        if let Some(ref sock) = self.listener {
+        let Some(ref sock) = self.listener else {
+            error!(
+                "{} cannot accept connections, no listening socket available",
+                log_module_context!()
+            );
+            return Err(AcceptError::NoListenSocket);
+        };
+        loop {
             match sock.accept() {
                 Ok((frontend_sock, peer)) => {
+                    if !self.proxy_sources.admits(&peer) {
+                        self.proxy_sources
+                            .refuse(frontend_sock, &peer, &self.address);
+                        continue;
+                    }
                     if self.nodelay_backlog
                         && let Err(e) = frontend_sock.set_nodelay(true)
                     {
@@ -2120,24 +2169,18 @@ impl HttpListener {
                             e
                         );
                     }
-                    Ok((frontend_sock, peer))
+                    return Ok((frontend_sock, peer));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     // The backlog queued before `activate()` is drained.
                     self.nodelay_backlog = false;
-                    Err(AcceptError::WouldBlock)
+                    return Err(AcceptError::WouldBlock);
                 }
                 Err(e) => {
                     error!("{} accept() IO error: {:?}", log_module_context!(), e);
-                    Err(AcceptError::IoError)
+                    return Err(AcceptError::IoError);
                 }
             }
-        } else {
-            error!(
-                "{} cannot accept connections, no listening socket available",
-                log_module_context!()
-            );
-            Err(AcceptError::NoListenSocket)
         }
     }
 }
@@ -3049,6 +3092,7 @@ mod tests {
         let listener = HttpListener {
             parked_listener: None,
             nodelay_backlog: false,
+            proxy_sources: ProxySourceGate::default(),
             listener: None,
             address: address.into(),
             fronts,
@@ -3489,6 +3533,130 @@ mod tests {
             "the peer address handed over must be the client's"
         );
         drop(parts.event_loop);
+    }
+
+    /// An `expect_proxy` listener that names its PROXY protocol sources
+    /// closes a connection from any other peer when it accepts it, counts
+    /// it, and goes on to the next one: only the listed peer's connection
+    /// reaches the caller, which would otherwise read a PROXY protocol
+    /// header from whoever connected and report the client address it
+    /// claims.
+    ///
+    /// To SEE THIS RED: drop the `self.proxy_sources.admits(&peer)` branch of
+    /// `HttpListener::accept`. The first call then hands over the unlisted
+    /// connection queued first.
+    #[test]
+    fn a_connection_from_outside_the_trusted_sources_is_closed_at_accept() {
+        use crate::protocol::proxy_protocol::source::testing::{
+            LISTED_PEER, assert_only_listed_peers_are_accepted,
+        };
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, crate::testing::provide_port());
+        let parts = crate::testing::prebuild_server(4, 16_384, false)
+            .expect("test server parts must build");
+        let listener_token = {
+            let mut sessions = parts.sessions.borrow_mut();
+            let entry = sessions.slab.vacant_entry();
+            let key = entry.key();
+            entry.insert(Rc::new(RefCell::new(crate::server::ListenSession {
+                protocol: Protocol::HTTPListen,
+            })));
+            Token(key)
+        };
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        proxy
+            .add_listener(
+                ListenerBuilder::new_http(address)
+                    .with_expect_proxy(true)
+                    .with_proxy_protocol_trusted_sources(Some(vec![LISTED_PEER.to_owned()]))
+                    .to_http(None)
+                    .expect("test listener config must build"),
+                listener_token,
+            )
+            .expect("test listener must register");
+        proxy
+            .activate_listener(&address.into(), None)
+            .expect("test listener must activate");
+
+        assert_only_listed_peers_are_accepted(address.into(), || {
+            proxy.accept(ListenToken(listener_token.0))
+        });
+        drop(parts.event_loop);
+    }
+
+    /// A patch of `proxy_protocol_trusted_sources` replaces what `accept`
+    /// enforces, an empty list lets any peer in again, and a patch the
+    /// listener refuses leaves both the configuration and the filter as
+    /// they were.
+    ///
+    /// To SEE THIS RED: drop the `self.proxy_sources = ...` commit of
+    /// `HttpListener::update_config`. The configuration then names the new
+    /// list while `accept` still enforces the old one.
+    #[test]
+    fn a_trusted_sources_patch_replaces_what_accept_enforces() {
+        use sozu_command::proto::command::ProxyProtocolTrustedSources;
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, crate::testing::provide_port());
+        let mut listener = HttpListener::new(
+            ListenerBuilder::new_http(address)
+                .with_expect_proxy(true)
+                .to_http(None)
+                .expect("test listener config must build"),
+            Token(0),
+        )
+        .expect("test listener must build");
+        let listed: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let unlisted: SocketAddr = "192.0.2.8:4000".parse().unwrap();
+        let patch = |sources: &[&str]| UpdateHttpListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: Some(ProxyProtocolTrustedSources {
+                sources: sources.iter().map(|&source| source.to_owned()).collect(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "a listener without a list admits every peer"
+        );
+
+        listener
+            .update_config(&patch(&["192.0.2.7"]))
+            .expect("a valid list is accepted");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        // Refused: an entry that does not parse, then `expect_proxy` turned
+        // off under the list. Neither changes anything.
+        listener
+            .update_config(&patch(&["192.0.2.8", "10.1.2.3/8"]))
+            .expect_err("a list with a bad entry is refused");
+        listener
+            .update_config(&UpdateHttpListenerConfig {
+                address,
+                expect_proxy: Some(false),
+                ..Default::default()
+            })
+            .expect_err("expect_proxy cannot be turned off under a list");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.config.expect_proxy);
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        listener
+            .update_config(&patch(&[]))
+            .expect("an empty list is accepted");
+        assert!(listener.config.proxy_protocol_trusted_sources.is_empty());
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "an empty list admits every peer again"
+        );
     }
 
     /// The current process-local value of the gauge `name`, treating an

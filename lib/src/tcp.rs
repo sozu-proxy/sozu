@@ -44,6 +44,7 @@ use crate::{
         pipe::WebSocketContext,
         proxy_protocol::{
             expect::ExpectProxyProtocol, relay::RelayProxyProtocol, send::SendProxyProtocol,
+            source::ProxySourceGate,
         },
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
@@ -56,7 +57,10 @@ use crate::{
             WorkerResponse,
         },
         ready::Ready,
-        state::ClusterId,
+        state::{
+            ClusterId, validate_proxy_protocol_trusted_sources,
+            validate_proxy_protocol_trusted_sources_patch,
+        },
     },
     timer::TimeoutContainer,
 };
@@ -2451,6 +2455,13 @@ pub struct TcpListener {
     /// flag on the listener did not inherit it. See the field of the same
     /// name on `HttpListener` (`lib/src/http.rs`).
     nodelay_backlog: bool,
+    /// The peers this listener accepts a PROXY protocol header from, parsed
+    /// from `config.proxy_protocol_trusted_sources`. `TcpProxy::accept`
+    /// closes a connection from any other peer before a session exists for
+    /// it. The header itself is read by whichever state the session starts
+    /// in: `ExpectProxyProtocol` or `RelayProxyProtocol` for a cluster that
+    /// expects or relays one, `SniPreread` for a listener with SNI routes.
+    proxy_sources: ProxySourceGate,
     /// SNI -> `(AlpnMatcher, ClusterId)` route table (sozu-proxy/sozu#1279).
     /// Populated by `add_tcp_front`/`remove_tcp_front` from
     /// `RequestTcpFrontend.sni`/`.alpn`; empty for a listener whose fronts
@@ -2540,11 +2551,18 @@ impl TcpListener {
     }
 
     fn new(config: TcpListenerConfig, token: Token) -> Result<TcpListener, ListenerError> {
+        // Defense in depth, as `update_config`: the main-process state
+        // refuses a list that does not parse, a raw protobuf client may not.
+        let proxy_sources = ProxySourceGate::new(validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?);
         Ok(TcpListener {
             cluster_id: None,
             listener: None,
             parked_listener: None,
             nodelay_backlog: false,
+            proxy_sources,
             token,
             address: config.address.into(),
             config,
@@ -2555,14 +2573,18 @@ impl TcpListener {
     }
 
     /// Validate that a worker can build this TCP listener configuration WITHOUT
-    /// constructing the full listener or binding a socket. TCP listener
-    /// construction has no fallible config today (no rustls context, no answer
-    /// templates; a bad bind surfaces later as an `ActivateListener` failure),
-    /// so this currently always succeeds. It exists for surface parity with the
-    /// HTTP/HTTPS validators the main process calls before committing an
-    /// `Add*Listener` to `ConfigState` and fanning it out (sozu#1301), and is
-    /// the hook for any future TCP-config validation.
-    pub fn validate_config(_config: &TcpListenerConfig) -> Result<(), ListenerError> {
+    /// constructing the full listener or binding a socket: its
+    /// `proxy_protocol_trusted_sources` must parse, the one fallible step of
+    /// `TcpListener::new` (no rustls context, no answer templates; a bad bind
+    /// surfaces later as an `ActivateListener` failure). It exists for
+    /// surface parity with the HTTP/HTTPS validators the main process calls
+    /// before committing an `Add*Listener` to `ConfigState` and fanning it
+    /// out (sozu#1301).
+    pub fn validate_config(config: &TcpListenerConfig) -> Result<(), ListenerError> {
+        validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?;
         Ok(())
     }
 
@@ -2909,12 +2931,36 @@ impl TcpListener {
     /// Apply a partial-update patch to this TCP listener's live configuration.
     ///
     /// Fields absent in the patch (i.e. `None`) are preserved unchanged.
+    ///
+    /// All-or-nothing, as `HttpListener::update_config` (`lib/src/http.rs`):
+    /// the one fallible check, on `proxy_protocol_trusted_sources`, runs
+    /// before the first write, so a refused patch leaves the listener as it
+    /// was. The main process runs the same check
+    /// (`ConfigState::update_tcp_listener`, `command/src/state.rs`), so both
+    /// refuse the same patches.
     pub fn update_config(&mut self, patch: &UpdateTcpListenerConfig) -> Result<(), ListenerError> {
+        // The list this listener would enforce once patched, parsed; `None`
+        // when the patch touches neither it nor `expect_proxy`.
+        let new_proxy_sources = validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &self.config.proxy_protocol_trusted_sources,
+            self.config.expect_proxy,
+        )?;
+
         if let Some(v) = patch.public_address {
             self.config.public_address = Some(v);
         }
         if let Some(v) = patch.expect_proxy {
             self.config.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            self.config.proxy_protocol_trusted_sources = v.sources.to_owned();
+        }
+        if let Some(sources) = new_proxy_sources {
+            // Connections accepted from here on are judged against the new
+            // list; the sessions already open are left alone.
+            self.proxy_sources = ProxySourceGate::new(sources);
         }
         if let Some(v) = patch.front_timeout {
             self.config.front_timeout = v;
@@ -3601,16 +3647,29 @@ impl ProxyConfiguration for TcpProxy {
         }
     }
 
+    /// Accept the next connection the listener at `token` keeps. A
+    /// connection from a peer outside its `proxy_protocol_trusted_sources`
+    /// is closed here and the next one is taken, as `HttpListener::accept`
+    /// (`lib/src/http.rs`) does.
     fn accept(&mut self, token: ListenToken) -> Result<(MioTcpStream, SocketAddr), AcceptError> {
         let internal_token = Token(token.0);
-        if let Some(listener) = self.listeners.get(&internal_token) {
-            let mut listener = listener.borrow_mut();
+        let Some(listener) = self.listeners.get(&internal_token) else {
+            return Err(AcceptError::NoListenSocket);
+        };
+        let mut listener = listener.borrow_mut();
+        loop {
             let accepted = match &listener.listener {
                 Some(tcp_listener) => tcp_listener.accept(),
                 None => return Err(AcceptError::NoListenSocket),
             };
             match accepted {
                 Ok((frontend_sock, peer)) => {
+                    if !listener.proxy_sources.admits(&peer) {
+                        listener
+                            .proxy_sources
+                            .refuse(frontend_sock, &peer, &listener.address);
+                        continue;
+                    }
                     if listener.nodelay_backlog
                         && let Err(e) = frontend_sock.set_nodelay(true)
                     {
@@ -3621,20 +3680,18 @@ impl ProxyConfiguration for TcpProxy {
                             e
                         );
                     }
-                    Ok((frontend_sock, peer))
+                    return Ok((frontend_sock, peer));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     // The backlog queued before `activate()` is drained.
                     listener.nodelay_backlog = false;
-                    Err(AcceptError::WouldBlock)
+                    return Err(AcceptError::WouldBlock);
                 }
                 Err(e) => {
                     error!("{} accept() IO error: {:?}", log_module_context!(), e);
-                    Err(AcceptError::IoError)
+                    return Err(AcceptError::IoError);
                 }
             }
-        } else {
-            Err(AcceptError::NoListenSocket)
         }
     }
 
@@ -4143,6 +4200,135 @@ mod sni_routing_tests {
             alpn: alpn.iter().map(|p| p.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    // ---- proxy_protocol_trusted_sources --------------------------------
+
+    /// The TCP counterpart of
+    /// `a_connection_from_outside_the_trusted_sources_is_closed_at_accept`
+    /// (`lib/src/http.rs`): `TcpProxy::accept` carries its own copy of the
+    /// loop. On a TCP listener the header is read by `ExpectProxyProtocol`,
+    /// `RelayProxyProtocol` or `SniPreread`, whichever the session starts
+    /// in; the refusal comes before any of them exists.
+    ///
+    /// To SEE THIS RED: drop the `listener.proxy_sources.admits(&peer)`
+    /// branch of `TcpProxy::accept`. The first call then hands over the
+    /// unlisted connection queued first.
+    #[test]
+    fn a_connection_from_outside_the_trusted_sources_is_closed_at_accept() {
+        use crate::protocol::proxy_protocol::source::testing::{
+            LISTED_PEER, assert_only_listed_peers_are_accepted,
+        };
+
+        let ServerParts {
+            event_loop,
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(4, 16_384, false).expect("could not prebuild a test server");
+        let mut proxy = TcpProxy::new(registry, sessions, pool, backends);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        proxy
+            .add_listener(
+                ListenerBuilder::new_tcp(address)
+                    .with_expect_proxy(true)
+                    .with_proxy_protocol_trusted_sources(Some(vec![LISTED_PEER.to_owned()]))
+                    .to_tcp(None)
+                    .expect("test listener config must build"),
+                Token(0),
+            )
+            .expect("test listener must register");
+        proxy
+            .activate_listener(&address.into(), None)
+            .expect("test listener must activate");
+
+        assert_only_listed_peers_are_accepted(address.into(), || proxy.accept(ListenToken(0)));
+        drop(event_loop);
+    }
+
+    /// The TCP counterpart of
+    /// `a_trusted_sources_patch_replaces_what_accept_enforces`
+    /// (`lib/src/http.rs`). A TCP listener patch had no fallible check
+    /// before this one, so the test also holds that a refused patch writes
+    /// none of its other fields.
+    ///
+    /// To SEE THIS RED: drop the `self.proxy_sources = ...` write of
+    /// `TcpListener::update_config`, or move its validation below the
+    /// `front_timeout` write (the refused patch then leaves 99 behind).
+    #[test]
+    fn a_trusted_sources_patch_replaces_what_accept_enforces() {
+        use sozu_command::proto::command::ProxyProtocolTrustedSources;
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let mut listener = TcpListener::new(
+            ListenerBuilder::new_tcp(address)
+                .with_expect_proxy(true)
+                .to_tcp(None)
+                .expect("test listener config must build"),
+            Token(0),
+        )
+        .expect("test listener must build");
+        let listed: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let unlisted: SocketAddr = "192.0.2.8:4000".parse().unwrap();
+        let patch = |sources: &[&str]| UpdateTcpListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: Some(ProxyProtocolTrustedSources {
+                sources: sources.iter().map(|&source| source.to_owned()).collect(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "a listener without a list admits every peer"
+        );
+
+        listener
+            .update_config(&patch(&["192.0.2.7"]))
+            .expect("a valid list is accepted");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        let front_timeout = listener.config.front_timeout;
+        listener
+            .update_config(&UpdateTcpListenerConfig {
+                front_timeout: Some(99),
+                ..patch(&["192.0.2.8", "10.1.2.3/8"])
+            })
+            .expect_err("a list with a bad entry is refused");
+        listener
+            .update_config(&UpdateTcpListenerConfig {
+                address,
+                expect_proxy: Some(false),
+                front_timeout: Some(99),
+                ..Default::default()
+            })
+            .expect_err("expect_proxy cannot be turned off under a list");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.config.expect_proxy);
+        assert_eq!(
+            listener.config.front_timeout, front_timeout,
+            "a refused patch must write none of its fields"
+        );
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        listener
+            .update_config(&patch(&[]))
+            .expect("an empty list is accepted");
+        assert!(listener.config.proxy_protocol_trusted_sources.is_empty());
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "an empty list admits every peer again"
+        );
     }
 
     // ---- effective_sni_preread_max_bytes ------------------------------

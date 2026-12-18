@@ -6288,6 +6288,17 @@ impl Gatherer for StopTask {
 // Helpers live inline as macros instead of functions so `stringify!($field)`
 // picks up each field name without runtime formatting.
 
+/// One side of a `proxy_protocol_trusted_sources` change in the audit trail:
+/// the entries joined by commas, `<any>` for an empty list, which lets any
+/// peer send the PROXY protocol header.
+fn trusted_sources_label(sources: &[String]) -> String {
+    if sources.is_empty() {
+        "<any>".to_owned()
+    } else {
+        sources.join(",")
+    }
+}
+
 fn format_patch_diff_http(
     p: &UpdateHttpListenerConfig,
     current: Option<&sozu_command_lib::proto::command::HttpListenerConfig>,
@@ -6346,6 +6357,15 @@ fn format_patch_diff_http(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
+    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+        let old = current
+            .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
+            .unwrap_or_else(|| "?".to_owned());
+        parts.push(format!(
+            "proxy_protocol_trusted_sources={old}→{}",
+            trusted_sources_label(&patch.sources)
+        ));
+    }
     diff_req_str!(sticky_name);
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
@@ -6447,6 +6467,15 @@ fn format_patch_diff_https(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
+    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+        let old = current
+            .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
+            .unwrap_or_else(|| "?".to_owned());
+        parts.push(format!(
+            "proxy_protocol_trusted_sources={old}→{}",
+            trusted_sources_label(&patch.sources)
+        ));
+    }
     diff_req_str!(sticky_name);
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
@@ -6544,6 +6573,15 @@ fn format_patch_diff_tcp(
         parts.push(format!("public_address={old}→{v}"));
     }
     diff_req_copy!(expect_proxy);
+    if let Some(patch) = p.proxy_protocol_trusted_sources.as_ref() {
+        let old = current
+            .map(|c| trusted_sources_label(&c.proxy_protocol_trusted_sources))
+            .unwrap_or_else(|| "?".to_owned());
+        parts.push(format!(
+            "proxy_protocol_trusted_sources={old}→{}",
+            trusted_sources_label(&patch.sources)
+        ));
+    }
     diff_req_copy!(front_timeout);
     diff_req_copy!(back_timeout);
     diff_req_copy!(connect_timeout);
@@ -7123,8 +7161,8 @@ mod listener_validation_tests {
     fn listener_patches_are_refused_by_the_main_process_exactly_when_a_worker_refuses_them() {
         use mio::Token;
         use sozu_command_lib::proto::command::{
-            AlpnProtocols, CustomHttpAnswers, HstsConfig, UpdateHttpListenerConfig,
-            UpdateHttpsListenerConfig,
+            AlpnProtocols, CustomHttpAnswers, HstsConfig, ProxyProtocolTrustedSources,
+            UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
         };
 
         const BAD: &str = "not a valid http response";
@@ -7159,6 +7197,11 @@ mod listener_validation_tests {
             Some(CustomHttpAnswers {
                 answer_404: Some(body.to_owned()),
                 ..Default::default()
+            })
+        };
+        let trusted_sources = |sources: &[&str]| {
+            Some(ProxyProtocolTrustedSources {
+                sources: sources.iter().map(|&source| source.to_owned()).collect(),
             })
         };
         let http_cases = [
@@ -7217,6 +7260,32 @@ mod listener_validation_tests {
                 UpdateHttpListenerConfig {
                     answers: BTreeMap::from([("404".to_owned(), GOOD.to_owned())]),
                     http_answers: legacy_404(BAD),
+                    ..http_prefix.clone()
+                },
+            ),
+            (
+                "trusted sources with expect_proxy",
+                false,
+                UpdateHttpListenerConfig {
+                    expect_proxy: Some(true),
+                    proxy_protocol_trusted_sources: trusted_sources(&["192.0.2.7", "fd00::/8"]),
+                    ..http_prefix.clone()
+                },
+            ),
+            (
+                "trusted sources on a listener without expect_proxy",
+                true,
+                UpdateHttpListenerConfig {
+                    proxy_protocol_trusted_sources: trusted_sources(&["192.0.2.7"]),
+                    ..http_prefix.clone()
+                },
+            ),
+            (
+                "trusted sources entry with host bits",
+                true,
+                UpdateHttpListenerConfig {
+                    expect_proxy: Some(true),
+                    proxy_protocol_trusted_sources: trusted_sources(&["10.1.2.3/8"]),
                     ..http_prefix.clone()
                 },
             ),
@@ -7286,6 +7355,32 @@ mod listener_validation_tests {
                     ..https_prefix.clone()
                 },
             ),
+            (
+                "trusted sources with expect_proxy",
+                false,
+                UpdateHttpsListenerConfig {
+                    expect_proxy: Some(true),
+                    proxy_protocol_trusted_sources: trusted_sources(&["192.0.2.7", "fd00::/8"]),
+                    ..https_prefix.clone()
+                },
+            ),
+            (
+                "trusted sources on a listener without expect_proxy",
+                true,
+                UpdateHttpsListenerConfig {
+                    proxy_protocol_trusted_sources: trusted_sources(&["192.0.2.7"]),
+                    ..https_prefix.clone()
+                },
+            ),
+            (
+                "trusted sources entry with host bits",
+                true,
+                UpdateHttpsListenerConfig {
+                    expect_proxy: Some(true),
+                    proxy_protocol_trusted_sources: trusted_sources(&["10.1.2.3/8"]),
+                    ..https_prefix.clone()
+                },
+            ),
         ];
         for (label, expected, patch) in https_cases {
             let mut state = ConfigState::new();
@@ -7303,6 +7398,116 @@ mod listener_validation_tests {
                 "HTTPS {label}: main-process verdict"
             );
         }
+    }
+
+    /// The audit trail of a listener patch records a change of
+    /// `proxy_protocol_trusted_sources` with the list it replaces: who may
+    /// claim a client address is exactly what an audit is read for. An
+    /// empty list reads `<any>` on either side, never as a blank.
+    ///
+    /// To SEE THIS RED: drop the `proxy_protocol_trusted_sources` block of
+    /// `format_patch_diff_tcp`. The TCP diff then reads `(no-op)`.
+    #[test]
+    fn a_trusted_sources_patch_is_recorded_in_the_audit_diff() {
+        use sozu_command_lib::proto::command::{
+            ProxyProtocolTrustedSources, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+            UpdateTcpListenerConfig,
+        };
+
+        use super::{format_patch_diff_http, format_patch_diff_https, format_patch_diff_tcp};
+
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8092);
+        let sources = |sources: &[&str]| -> Vec<String> {
+            sources.iter().map(|&source| source.to_owned()).collect()
+        };
+        let patch = |list: &[&str]| {
+            Some(ProxyProtocolTrustedSources {
+                sources: sources(list),
+            })
+        };
+        let listed = sources(&["192.0.2.7", "10.0.0.0/8"]);
+        const SET: &str = "proxy_protocol_trusted_sources=<any>→192.0.2.7,10.0.0.0/8";
+        const CLEARED: &str = "proxy_protocol_trusted_sources=192.0.2.7,10.0.0.0/8→<any>";
+        const UNKNOWN: &str = "proxy_protocol_trusted_sources=?→192.0.2.7,10.0.0.0/8";
+
+        let http = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("default HTTP listener config");
+        let http_listed = sozu_command_lib::proto::command::HttpListenerConfig {
+            expect_proxy: true,
+            proxy_protocol_trusted_sources: listed.to_owned(),
+            ..http.clone()
+        };
+        let http_patch = |list: &[&str]| UpdateHttpListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: patch(list),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_patch_diff_http(&http_patch(&["192.0.2.7", "10.0.0.0/8"]), Some(&http)),
+            SET
+        );
+        assert_eq!(
+            format_patch_diff_http(&http_patch(&[]), Some(&http_listed)),
+            CLEARED
+        );
+        assert_eq!(
+            format_patch_diff_http(&http_patch(&["192.0.2.7", "10.0.0.0/8"]), None),
+            UNKNOWN
+        );
+
+        let https = https_config(address, true);
+        let https_listed = sozu_command_lib::proto::command::HttpsListenerConfig {
+            expect_proxy: true,
+            proxy_protocol_trusted_sources: listed.to_owned(),
+            ..https.clone()
+        };
+        let https_patch = |list: &[&str]| UpdateHttpsListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: patch(list),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_patch_diff_https(&https_patch(&["192.0.2.7", "10.0.0.0/8"]), Some(&https)),
+            SET
+        );
+        assert_eq!(
+            format_patch_diff_https(&https_patch(&[]), Some(&https_listed)),
+            CLEARED
+        );
+
+        let tcp = ListenerBuilder::new_tcp(address)
+            .to_tcp(None)
+            .expect("default TCP listener config");
+        let tcp_listed = sozu_command_lib::proto::command::TcpListenerConfig {
+            expect_proxy: true,
+            proxy_protocol_trusted_sources: listed,
+            ..tcp.clone()
+        };
+        let tcp_patch = |list: &[&str]| UpdateTcpListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: patch(list),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_patch_diff_tcp(&tcp_patch(&["192.0.2.7", "10.0.0.0/8"]), Some(&tcp)),
+            SET
+        );
+        assert_eq!(
+            format_patch_diff_tcp(&tcp_patch(&[]), Some(&tcp_listed)),
+            CLEARED
+        );
+        // A patch that does not carry the field says nothing about it.
+        assert_eq!(
+            format_patch_diff_tcp(
+                &UpdateTcpListenerConfig {
+                    address,
+                    ..Default::default()
+                },
+                Some(&tcp_listed)
+            ),
+            "(no-op)"
+        );
     }
 
     #[test]

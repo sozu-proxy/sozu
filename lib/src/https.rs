@@ -50,7 +50,8 @@ use sozu_command::{
     response::HttpFrontend,
     state::{
         ClusterId, validate_alpn_protocols, validate_forwarded_headers,
-        validate_h2_flood_knobs_https, validate_sozu_id_header,
+        validate_h2_flood_knobs_https, validate_proxy_protocol_trusted_sources,
+        validate_proxy_protocol_trusted_sources_patch, validate_sozu_id_header,
     },
 };
 
@@ -67,7 +68,7 @@ use crate::{
         http::answers::HttpAnswers,
         http::parser::{Method, hostname_and_port},
         mux::{self, Mux, MuxTls},
-        proxy_protocol::expect::ExpectProxyProtocol,
+        proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
         rustls::TlsHandshake,
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
@@ -1434,6 +1435,11 @@ pub struct HttpsListener {
     /// flag on the listener did not inherit it. See the field of the same
     /// name on `HttpListener` (`lib/src/http.rs`).
     nodelay_backlog: bool,
+    /// The peers this listener accepts a PROXY protocol header from, parsed
+    /// from `config.proxy_protocol_trusted_sources`. `accept()` closes a
+    /// connection from any other peer before a session exists for it, so
+    /// before any TLS work.
+    proxy_sources: ProxySourceGate,
     resolver: Arc<MutexCertificateResolver>,
     rustls_details: Arc<RustlsServerConfig>,
     tags: BTreeMap<String, CachedTags>,
@@ -1721,11 +1727,16 @@ impl HttpsListener {
         let server_config = Arc::new(Self::create_rustls_context(&config, resolver.to_owned())?);
 
         let answers = Self::build_answers(&config)?;
+        let proxy_sources = ProxySourceGate::new(validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?);
 
         Ok(HttpsListener {
             listener: None,
             parked_listener: None,
             nodelay_backlog: false,
+            proxy_sources,
             address: config.address.into(),
             resolver,
             rustls_details: server_config,
@@ -1775,6 +1786,10 @@ impl HttpsListener {
         // exercised here.
         Self::create_rustls_context(config, Arc::new(MutexCertificateResolver::default()))?;
         Self::build_answers(config)?;
+        validate_proxy_protocol_trusted_sources(
+            &config.proxy_protocol_trusted_sources,
+            config.expect_proxy,
+        )?;
         Ok(())
     }
 
@@ -2233,6 +2248,14 @@ impl HttpsListener {
         }
         HttpAnswers::validate_patch_templates(patch.http_answers.as_ref(), &patch.answers)
             .map_err(|(name, error)| ListenerError::TemplateParse(name, error))?;
+        // The list this listener would enforce once patched, parsed; `None`
+        // when the patch touches neither it nor `expect_proxy`.
+        let new_proxy_sources = validate_proxy_protocol_trusted_sources_patch(
+            patch.proxy_protocol_trusted_sources.as_ref(),
+            patch.expect_proxy,
+            &self.config.proxy_protocol_trusted_sources,
+            self.config.expect_proxy,
+        )?;
 
         let mut config = self.config.clone();
 
@@ -2242,6 +2265,9 @@ impl HttpsListener {
         }
         if let Some(v) = patch.expect_proxy {
             config.expect_proxy = v;
+        }
+        if let Some(ref v) = patch.proxy_protocol_trusted_sources {
+            config.proxy_protocol_trusted_sources = v.sources.to_owned();
         }
         if let Some(ref v) = patch.sticky_name {
             config.sticky_name = v.to_owned();
@@ -2402,6 +2428,11 @@ impl HttpsListener {
 
         // Commit: nothing below can fail.
         self.config = config;
+        if let Some(sources) = new_proxy_sources {
+            // Connections accepted from here on are judged against the new
+            // list; the sessions already open are left alone.
+            self.proxy_sources = ProxySourceGate::new(sources);
+        }
         if let Some(new_rustls) = new_rustls {
             self.rustls_details = new_rustls;
         }
@@ -2501,10 +2532,25 @@ impl HttpsListener {
             .map_err(ListenerError::RemoveFrontend)
     }
 
+    /// Accept the next connection this listener keeps. A connection from a
+    /// peer outside `proxy_protocol_trusted_sources` is closed here and the
+    /// next one is taken, as `HttpListener::accept` (`lib/src/http.rs`) does.
     fn accept(&mut self) -> Result<(MioTcpStream, StdSocketAddr), AcceptError> {
-        if let Some(ref sock) = self.listener {
+        let Some(ref sock) = self.listener else {
+            error!(
+                "{} cannot accept connections, no listening socket available",
+                log_module_context!()
+            );
+            return Err(AcceptError::NoListenSocket);
+        };
+        loop {
             match sock.accept() {
                 Ok((frontend_sock, peer)) => {
+                    if !self.proxy_sources.admits(&peer) {
+                        self.proxy_sources
+                            .refuse(frontend_sock, &peer, &self.address);
+                        continue;
+                    }
                     if self.nodelay_backlog
                         && let Err(e) = frontend_sock.set_nodelay(true)
                     {
@@ -2515,24 +2561,18 @@ impl HttpsListener {
                             e
                         );
                     }
-                    Ok((frontend_sock, peer))
+                    return Ok((frontend_sock, peer));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     // The backlog queued before `activate()` is drained.
                     self.nodelay_backlog = false;
-                    Err(AcceptError::WouldBlock)
+                    return Err(AcceptError::WouldBlock);
                 }
                 Err(e) => {
                     error!("{} accept() IO error: {:?}", log_module_context!(), e);
-                    Err(AcceptError::IoError)
+                    return Err(AcceptError::IoError);
                 }
             }
-        } else {
-            error!(
-                "{} cannot accept connections, no listening socket available",
-                log_module_context!()
-            );
-            Err(AcceptError::NoListenSocket)
         }
     }
 }
@@ -4051,6 +4091,7 @@ mod tests {
         let listener = HttpsListener {
             parked_listener: None,
             nodelay_backlog: false,
+            proxy_sources: ProxySourceGate::default(),
             listener: None,
             address: address.into(),
             fronts,
@@ -6677,5 +6718,129 @@ mod absolute_form_twin_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_sources_tests {
+    use sozu_command::{
+        config::ListenerBuilder,
+        proto::command::{ProxyProtocolTrustedSources, SocketAddress},
+    };
+
+    use super::*;
+    use crate::{
+        protocol::proxy_protocol::source::testing::{
+            LISTED_PEER, assert_only_listed_peers_are_accepted,
+        },
+        testing::{ServerParts, prebuild_server, provide_port},
+    };
+
+    /// The HTTPS counterpart of
+    /// `a_connection_from_outside_the_trusted_sources_is_closed_at_accept`
+    /// (`lib/src/http.rs`): `HttpsListener::accept` carries its own copy of
+    /// the loop. The refusal comes before any TLS work, since no session
+    /// exists yet.
+    ///
+    /// To SEE THIS RED: drop the `self.proxy_sources.admits(&peer)` branch of
+    /// `HttpsListener::accept`. The first call then hands over the unlisted
+    /// connection queued first.
+    #[test]
+    fn a_connection_from_outside_the_trusted_sources_is_closed_at_accept() {
+        let ServerParts {
+            event_loop,
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(4, 16_384, false).expect("could not prebuild a test server");
+        let mut proxy = HttpsProxy::new(registry, sessions, pool, backends);
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        proxy
+            .add_listener(
+                ListenerBuilder::new_https(address)
+                    .with_expect_proxy(true)
+                    .with_proxy_protocol_trusted_sources(Some(vec![LISTED_PEER.to_owned()]))
+                    .to_tls(None)
+                    .expect("test listener config must build"),
+                Token(0),
+            )
+            .expect("test listener must register");
+        proxy
+            .activate_listener(&address.into(), None)
+            .expect("test listener must activate");
+
+        assert_only_listed_peers_are_accepted(address.into(), || proxy.accept(ListenToken(0)));
+        drop(event_loop);
+    }
+
+    /// The HTTPS counterpart of
+    /// `a_trusted_sources_patch_replaces_what_accept_enforces`
+    /// (`lib/src/http.rs`).
+    ///
+    /// To SEE THIS RED: drop the `self.proxy_sources = ...` commit of
+    /// `HttpsListener::update_config`.
+    #[test]
+    fn a_trusted_sources_patch_replaces_what_accept_enforces() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let mut listener = HttpsListener::try_new(
+            ListenerBuilder::new_https(address)
+                .with_expect_proxy(true)
+                .to_tls(None)
+                .expect("test listener config must build"),
+            Token(0),
+        )
+        .expect("test listener must build");
+        let listed: StdSocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let unlisted: StdSocketAddr = "192.0.2.8:4000".parse().unwrap();
+        let patch = |sources: &[&str]| UpdateHttpsListenerConfig {
+            address,
+            proxy_protocol_trusted_sources: Some(ProxyProtocolTrustedSources {
+                sources: sources.iter().map(|&source| source.to_owned()).collect(),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "a listener without a list admits every peer"
+        );
+
+        listener
+            .update_config(&patch(&["192.0.2.7"]))
+            .expect("a valid list is accepted");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        listener
+            .update_config(&patch(&["192.0.2.8", "10.1.2.3/8"]))
+            .expect_err("a list with a bad entry is refused");
+        listener
+            .update_config(&UpdateHttpsListenerConfig {
+                address,
+                expect_proxy: Some(false),
+                ..Default::default()
+            })
+            .expect_err("expect_proxy cannot be turned off under a list");
+        assert_eq!(
+            listener.config.proxy_protocol_trusted_sources,
+            ["192.0.2.7"]
+        );
+        assert!(listener.config.expect_proxy);
+        assert!(listener.proxy_sources.admits(&listed));
+        assert!(!listener.proxy_sources.admits(&unlisted));
+
+        listener
+            .update_config(&patch(&[]))
+            .expect("an empty list is accepted");
+        assert!(listener.config.proxy_protocol_trusted_sources.is_empty());
+        assert!(
+            listener.proxy_sources.admits(&listed) && listener.proxy_sources.admits(&unlisted),
+            "an empty list admits every peer again"
+        );
     }
 }

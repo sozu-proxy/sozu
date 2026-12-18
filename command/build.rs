@@ -120,6 +120,22 @@ pub fn main() {
             "#[serde(default)]",
         )
         .field_attribute("ClientAuthPolicy.client_ca_crls", "#[serde(default)]")
+        // A listener record written before `proxy_protocol_trusted_sources`
+        // carries no such key, in a saved state as in the `ConfigState` an
+        // older main hands over on upgrade. It must load as the empty list,
+        // which is what those listeners enforced: any peer may send a header.
+        .field_attribute(
+            "HttpListenerConfig.proxy_protocol_trusted_sources",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "HttpsListenerConfig.proxy_protocol_trusted_sources",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "TcpListenerConfig.proxy_protocol_trusted_sources",
+            "#[serde(default)]",
+        )
         .skip_debug([
             "CertificateAndKey",
             "CertificateSummary",

@@ -135,6 +135,12 @@ address = "0.0.0.0:8080"
 # Configures the client socket to receive a PROXY protocol header
 # (TCP listeners only — not supported on UDP listeners)
 # expect_proxy = false
+
+# The peers allowed to send that header, as IP addresses and CIDR networks.
+# A connection from any other peer is closed when it is accepted. Requires
+# expect_proxy = true. Unset: any peer that can reach the listener is believed
+# (see "Restricting who may send a PROXY protocol header").
+# proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8"]
 ```
 
 #### Binding a listener to a network interface
@@ -1306,6 +1312,17 @@ on `update`:
 
 ```
 sozu listener tcp update --address 0.0.0.0:8443 --drain-timeout-seconds 300
+```
+
+`--proxy-protocol-trusted-sources` sets the listener's
+`proxy_protocol_trusted_sources` (see "Restricting who may send a PROXY
+protocol header") on `add`, next to `--expect-proxy`, and replaces it on
+`update`, where `--clear-proxy-protocol-trusted-sources` empties it:
+
+```
+sozu listener tcp add --address 0.0.0.0:8443 --expect-proxy --proxy-protocol-trusted-sources 192.0.2.7,10.0.0.0/8
+sozu listener tcp update --address 0.0.0.0:8443 --proxy-protocol-trusted-sources 192.0.2.7
+sozu listener tcp update --address 0.0.0.0:8443 --clear-proxy-protocol-trusted-sources
 ```
 
 #### Options specific to UDP listeners
@@ -5111,6 +5128,7 @@ immediately after the patch is acknowledged.
 | ----------------------------------------- | --------------- | -------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Source address reported to backends / logs                                                                                                                   |
 | `expect_proxy`                            | `bool`          | session-at-accept    | `false`                 | Enable PROXY protocol v2 on new sessions                                                                                                                     |
+| `proxy_protocol_trusted_sources`          | `string[]`      | session-at-accept    | `[]` (any peer)         | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` (see "Restricting who may send a PROXY protocol header") |
 | `sticky_name`                             | `string`        | session-at-accept    | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
 | `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket                                                                                                                           |
 | `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket                                                                                                                          |
@@ -5162,6 +5180,7 @@ The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change
 | ----------------- | --------------- | ----------------- | ------- | ----- |
 | `public_address`  | `SocketAddr`    | session-at-accept | —       |       |
 | `expect_proxy`    | `bool`          | session-at-accept | `false` |       |
+| `proxy_protocol_trusted_sources` | `string[]` | session-at-accept | `[]` (any peer) | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` |
 | `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    |       |
 | `back_timeout`    | `u32` (seconds) | session-at-accept | `30`    |       |
 | `connect_timeout` | `u32` (seconds) | session-at-accept | `3`     |       |
@@ -6599,6 +6618,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.trusting.x_port.diff`    | counter | proxy            | Trusted `X-Forwarded-Port` differed from actual port         |
 | `pipe.errors`                  | counter | proxy            | Pipe/WebSocket protocol errors                               |
 | `proxy_protocol.errors`        | counter | proxy            | PROXY protocol v2 parsing and framing errors                 |
+| `proxy_protocol.untrusted_source` | counter | proxy         | Connections closed when accepted because their peer is not in the listener's `proxy_protocol_trusted_sources` |
 | `unsent-access-logs`           | counter | proxy            | Access log entries that could not be sent                    |
 | `access_logs.count`            | counter | cluster, backend | Access log entries emitted per cluster/backend               |
 
@@ -6734,6 +6754,69 @@ _Configuration:_
 address = "0.0.0.0:80"
 expect_proxy = true
 ```
+
+### Restricting who may send a PROXY protocol header
+
+A PROXY protocol header is not authenticated. A listener with
+`expect_proxy = true` reads one from whoever connects to it, and from then on
+the address the header carries **is** the client address: in the access log,
+in `X-Forwarded-For`, `Forwarded` and `X-Real-IP`, for `max_connections_per_ip`
+and `max_connections_per_subnet`, for client-address load balancing, and
+towards the backend. A peer that can reach such a listener directly can
+therefore be taken for any address it likes, and a fresh one per connection
+defeats every per-address limit. The PROXY protocol specification leaves the
+control to the receiver: "The receiver SHOULD ensure proper access filtering
+so that only trusted proxies are allowed to use this protocol".
+
+By default Sōzu applies no such filter: the listener must be reachable by the
+trusted load balancer only (private network, firewall). To have Sōzu enforce
+it, name the load balancers on the listener:
+
+```toml
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:443"
+expect_proxy = true
+# only these peers may send the PROXY protocol header
+proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8", "fd00:1234::/48"]
+```
+
+- Available on `tcp`, `http` and `https` listeners, and only together with
+  `expect_proxy = true`: a list on a listener that reads no header is refused
+  when the configuration is loaded, and a `udp` listener refuses the key.
+- A connection from a peer outside the list is closed when it is accepted,
+  before a session, a buffer or a TLS handshake is spent on it. The peer reads
+  an end of stream, or a reset if it had already sent bytes. Sōzu does not fall
+  back to treating it as a direct client: a listener with `expect_proxy` serves
+  proxies only.
+- Each refusal counts in `proxy_protocol.untrusted_source`. The first one
+  after the list is set is logged at `warn` level with the peer address, which
+  is how a load balancer missing from the list shows up; the next ones are
+  logged at `debug` level only, since the peer chooses how often it is refused.
+- Unset or empty, the default: any peer may send the header, exactly as before
+  the key existed.
+- Entries are IPv4 or IPv6 addresses, or networks in CIDR notation, at most
+  1024 per listener. The syntax is strict, since a typo in an allow-list fails
+  without a word: a network must be written with its host bits at zero
+  (`10.1.2.3/8` is refused, `10.0.0.0/8` is what to write), a host name is
+  refused, and so is an IPv4-mapped IPv6 network (`::ffff:10.0.0.0/104`).
+  Write the IPv4 form: an IPv4 peer is matched as IPv4 even when a dual-stack
+  socket reports it as `::ffff:a.b.c.d`. One bad entry refuses the whole
+  listener.
+- The match is on the address of the TCP peer, so name the hop that connects to
+  Sōzu, not the clients behind it. On a TCP listener it covers every way a
+  header is read: a cluster that expects or relays one, and the SNI preread.
+- At runtime, `sozu listener {tcp,http,https} update --address <addr>
+  --proxy-protocol-trusted-sources 192.0.2.7,10.0.0.0/8` replaces the list and
+  `--clear-proxy-protocol-trusted-sources` empties it. The change applies to
+  connections accepted from then on; a session already open is left alone.
+  Turning `expect_proxy` off on a listener that holds a list is refused unless
+  the same command clears the list. As for every listener key but the mTLS
+  policy, `sozu reload` does not apply a change made to the key of a listener
+  that is already running: use the `update` command.
+
+This does not make the content of a header from a trusted source any more
+checked than before: Sōzu still believes what a listed load balancer says.
 
 ### Configuring Sōzu to _send_ a PROXY Protocol header to an upstream backend
 

@@ -94,6 +94,17 @@ context macros (`log_context!` in each module: `expect.rs`,
 `relay.rs`, `send.rs`) so a session is grep-correlatable across the
 PROXY phase and the downstream protocol.
 
+A fourth piece sits in front of them and is not a `SessionState`:
+`ProxySourceGate` (`lib/src/protocol/proxy_protocol/source.rs`), the
+accept-time filter of a listener that names its
+`proxy_protocol_trusted_sources`. Each listener holds one, and its accept
+path — `HttpListener::accept` (`lib/src/http.rs`), `HttpsListener::accept`
+(`lib/src/https.rs`), `TcpProxy::accept` (`lib/src/tcp.rs`) — asks
+`ProxySourceGate::admits` for every connection `accept(2)` returns. A
+connection from a peer outside the list goes to `ProxySourceGate::refuse` and
+the loop takes the next one, so none of the three states above is ever built
+for it. See §4, rule 7.
+
 ### 2.1 `ExpectProxyProtocol`
 
 - Type: `ExpectProxyProtocol<Front: SocketHandler>` (`expect.rs`).
@@ -396,6 +407,29 @@ which makes it an attractive target. These rules are load-bearing.
    variant is never produced or consumed; tests are commented out
    (`header.rs:110-141`). Removing it is a documented follow-up — until
    then, do not extend it.
+7. **The header is believed, so its sender is filtered.** Nothing in a v2
+   header authenticates it: the peer that sends one picks the client address
+   every consumer of §1 attributes the session to. The specification puts
+   the control on the receiver: "The receiver SHOULD ensure proper access
+   filtering so that only trusted proxies are allowed to use this protocol".
+   `ProxySourceGate` (`lib/src/protocol/proxy_protocol/source.rs`) is that
+   filter, built from the listener's `proxy_protocol_trusted_sources`. It is
+   enforced at accept rather than inside the three states for two reasons. A
+   refused peer costs one `accept4(2)` and one `close(2)`, with no session,
+   buffer or timer. And one place covers every way a header is read,
+   including the TCP SNI preread, which parses it outside this module. An
+   empty list admits every peer, which is what a listener did before the key
+   existed: the filter is opt-in. A worker enforces a non-empty list whatever
+   `expect_proxy` says, so a list is never held and ignored;
+   `validate_proxy_protocol_trusted_sources` (`command/src/state.rs`), which
+   the main process and each listener constructor call, refuses a non-empty
+   list without `expect_proxy`, so the two cannot disagree. A refusal counts
+   in `proxy_protocol.untrusted_source`, not in `proxy_protocol.errors`: no
+   header was read. Only the first refusal of a gate is logged at `warn`,
+   because the peer chooses how often it is refused; a listener patch builds
+   a new gate (`HttpListener::update_config` in `lib/src/http.rs`, and its
+   HTTPS and TCP counterparts), which warns once again. The patch applies to
+   the connections accepted after it; a session already open is left alone.
 
 ---
 

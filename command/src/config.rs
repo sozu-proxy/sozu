@@ -75,6 +75,7 @@ use crate::{
         ShardMode, SocketAddress, TcpListenerConfig, TlsVersion, UdpAffinityKey, UdpClusterConfig,
         UdpHealthConfig, UdpHealthMode, UdpListenerConfig, WorkerRequest, request::RequestType,
     },
+    trusted_sources::{TrustedSourceError, TrustedSources},
 };
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
@@ -542,6 +543,19 @@ pub enum ConfigError {
         "drain_timeout_seconds is not supported on UDP listener {0}: a soft stop closes its flows at once"
     )]
     DrainTimeoutOnUdp(String),
+    #[error("listener {address}: proxy_protocol_trusted_sources: {error}")]
+    ProxyProtocolTrustedSources {
+        address: SocketAddr,
+        error: TrustedSourceError,
+    },
+    #[error(
+        "listener {0}: proxy_protocol_trusted_sources is set without expect_proxy = true, so no PROXY protocol header is read there and the list would restrict nothing"
+    )]
+    ProxyProtocolTrustedSourcesWithoutExpectProxy(SocketAddr),
+    #[error(
+        "proxy_protocol_trusted_sources is not supported on UDP listener {0}: it reads no PROXY protocol header"
+    )]
+    ProxyProtocolTrustedSourcesOnUdp(String),
     #[error("missing {0:?}")]
     Missing(MissingKind),
     #[error("could not get parent directory for file {0}")]
@@ -1192,6 +1206,14 @@ pub struct ListenerBuilder {
     /// Unset or `0`: such a session closes on the first pass of the soft
     /// stop, as it always has. Not supported on UDP listeners.
     pub drain_timeout_seconds: Option<u32>,
+    /// The peers allowed to send this listener a PROXY protocol header: IP
+    /// addresses and networks in CIDR notation (`192.0.2.7`, `10.0.0.0/8`,
+    /// `fd00::/8`). Requires `expect_proxy = true`. A connection from any
+    /// other peer is closed when it is accepted. Unset or empty: any peer
+    /// may send the header, so the listener must be reachable by the trusted
+    /// load balancer only. See [`crate::trusted_sources`]. Not supported on
+    /// UDP listeners.
+    pub proxy_protocol_trusted_sources: Option<Vec<String>>,
     /// When true, every HTTP request served on this listener must have its
     /// `:authority` / `Host` host exact-match the TLS SNI negotiated at
     /// handshake (CWE-346 / CWE-444). Applies to HTTPS listeners only;
@@ -1365,6 +1387,7 @@ impl ListenerBuilder {
             h2_stream_idle_timeout_seconds: None,
             h2_graceful_shutdown_deadline_seconds: None,
             drain_timeout_seconds: None,
+            proxy_protocol_trusted_sources: None,
             strict_sni_binding: None,
             disable_http11: None,
             elide_x_real_ip: None,
@@ -1544,6 +1567,40 @@ impl ListenerBuilder {
     pub fn with_drain_timeout_seconds(&mut self, drain_timeout_seconds: Option<u32>) -> &mut Self {
         self.drain_timeout_seconds = drain_timeout_seconds;
         self
+    }
+
+    /// Set the peers allowed to send this listener a PROXY protocol header;
+    /// `None` or an empty list lets any peer send it. The entries are
+    /// checked when the listener is built.
+    pub fn with_proxy_protocol_trusted_sources(
+        &mut self,
+        proxy_protocol_trusted_sources: Option<Vec<String>>,
+    ) -> &mut Self {
+        self.proxy_protocol_trusted_sources = proxy_protocol_trusted_sources;
+        self
+    }
+
+    /// The `proxy_protocol_trusted_sources` of a TCP, HTTP or HTTPS listener,
+    /// checked: every entry parses, and a list that names someone goes with
+    /// `expect_proxy = true`. Returned as written, since the listener
+    /// configuration carries the text and each worker parses it again.
+    fn validated_proxy_protocol_trusted_sources(&self) -> Result<Vec<String>, ConfigError> {
+        let sources = self
+            .proxy_protocol_trusted_sources
+            .clone()
+            .unwrap_or_default();
+        let parsed = TrustedSources::parse(&sources).map_err(|error| {
+            ConfigError::ProxyProtocolTrustedSources {
+                address: self.address,
+                error,
+            }
+        })?;
+        if !parsed.is_empty() && !self.expect_proxy.unwrap_or(false) {
+            return Err(ConfigError::ProxyProtocolTrustedSourcesWithoutExpectProxy(
+                self.address,
+            ));
+        }
+        Ok(sources)
     }
 
     /// Register a single per-status answer template file path on this
@@ -1729,6 +1786,7 @@ impl ListenerBuilder {
         let answers = self.get_listener_answers()?;
 
         let interface = self.validated_interface()?;
+        let proxy_protocol_trusted_sources = self.validated_proxy_protocol_trusted_sources()?;
         let configuration = HttpListenerConfig {
             address: self.address.into(),
             interface,
@@ -1761,6 +1819,7 @@ impl ListenerBuilder {
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
+            proxy_protocol_trusted_sources,
             sozu_id_header: self.sozu_id_header.clone(),
             elide_x_real_ip: Some(self.elide_x_real_ip.unwrap_or(false)),
             send_x_real_ip: Some(self.send_x_real_ip.unwrap_or(false)),
@@ -1957,6 +2016,7 @@ impl ListenerBuilder {
             self.assign_config_timeouts(config);
         }
 
+        let proxy_protocol_trusted_sources = self.validated_proxy_protocol_trusted_sources()?;
         let https_listener_config = HttpsListenerConfig {
             interface: self.validated_interface()?,
             address: self.address.into(),
@@ -2004,6 +2064,7 @@ impl ListenerBuilder {
             h2_stream_idle_timeout_seconds: self.h2_stream_idle_timeout_seconds,
             h2_graceful_shutdown_deadline_seconds: self.h2_graceful_shutdown_deadline_seconds,
             drain_timeout_seconds: self.drain_timeout_seconds,
+            proxy_protocol_trusted_sources,
             sozu_id_header: self.sozu_id_header.clone(),
             elide_x_real_ip: Some(self.elide_x_real_ip.unwrap_or(false)),
             send_x_real_ip: Some(self.send_x_real_ip.unwrap_or(false)),
@@ -2083,6 +2144,7 @@ impl ListenerBuilder {
             self.assign_config_timeouts(config);
         }
 
+        let proxy_protocol_trusted_sources = self.validated_proxy_protocol_trusted_sources()?;
         let tcp_listener_config = TcpListenerConfig {
             interface: self.validated_interface()?,
             address: self.address.into(),
@@ -2103,6 +2165,7 @@ impl ListenerBuilder {
             // Passed through as-is: unset stays absent on the wire, so a
             // listener that never names the key serializes exactly as before.
             drain_timeout_seconds: self.drain_timeout_seconds,
+            proxy_protocol_trusted_sources,
         };
 
         // POST: the built listener binds exactly the requested address and is
@@ -2152,6 +2215,17 @@ impl ListenerBuilder {
             .is_some_and(|seconds| seconds > 0)
         {
             return Err(ConfigError::DrainTimeoutOnUdp(self.address.to_string()));
+        }
+        // A UDP listener reads no PROXY protocol header from its clients, so
+        // the list would restrict nothing: refuse it rather than drop it.
+        if self
+            .proxy_protocol_trusted_sources
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty())
+        {
+            return Err(ConfigError::ProxyProtocolTrustedSourcesOnUdp(
+                self.address.to_string(),
+            ));
         }
 
         let mut max_rx_datagram_size = self
@@ -8300,6 +8374,184 @@ mod tests {
             .with_drain_timeout_seconds(Some(0))
             .to_udp(None)
             .expect("drain_timeout_seconds = 0 is no drain, accepted everywhere");
+    }
+
+    /// `proxy_protocol_trusted_sources` reaches TCP, HTTP and HTTPS listeners
+    /// from TOML as it is written, and a listener that does not name the key
+    /// carries an empty list: any peer may send the header, as before the
+    /// key existed.
+    #[test]
+    fn proxy_protocol_trusted_sources_is_parsed_from_toml_and_empty_when_unset() {
+        let toml_content = r#"
+            [[listeners]]
+            protocol = "tcp"
+            address = "127.0.0.1:9000"
+            expect_proxy = true
+            proxy_protocol_trusted_sources = ["192.0.2.7", "10.0.0.0/8"]
+
+            [[listeners]]
+            protocol = "tcp"
+            address = "127.0.0.1:9001"
+            expect_proxy = true
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8080"
+            expect_proxy = true
+            proxy_protocol_trusted_sources = ["fd00::/8"]
+
+            [[listeners]]
+            protocol = "http"
+            address = "127.0.0.1:8081"
+            proxy_protocol_trusted_sources = []
+
+            [[listeners]]
+            protocol = "https"
+            address = "127.0.0.1:8443"
+            expect_proxy = true
+            proxy_protocol_trusted_sources = ["127.0.0.1"]
+        "#;
+
+        let file_config: FileConfig =
+            toml::from_str(toml_content).expect("Could not parse TOML config");
+        let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+            .into_config()
+            .expect("Could not build config");
+
+        let at = |address: &str| -> SocketAddr { address.parse().unwrap() };
+        let tcp = |address: &str| {
+            config
+                .tcp_listeners
+                .iter()
+                .find(|l| SocketAddr::from(l.address) == at(address))
+                .unwrap_or_else(|| panic!("listener on {address} not found"))
+                .proxy_protocol_trusted_sources
+                .to_owned()
+        };
+        let http = |address: &str| {
+            config
+                .http_listeners
+                .iter()
+                .find(|l| SocketAddr::from(l.address) == at(address))
+                .unwrap_or_else(|| panic!("listener on {address} not found"))
+                .proxy_protocol_trusted_sources
+                .to_owned()
+        };
+        assert_eq!(tcp("127.0.0.1:9000"), ["192.0.2.7", "10.0.0.0/8"]);
+        assert!(tcp("127.0.0.1:9001").is_empty());
+        assert_eq!(http("127.0.0.1:8080"), ["fd00::/8"]);
+        assert!(
+            http("127.0.0.1:8081").is_empty(),
+            "an empty list names nobody, so it needs no expect_proxy"
+        );
+        assert_eq!(
+            config.https_listeners[0].proxy_protocol_trusted_sources,
+            ["127.0.0.1"]
+        );
+    }
+
+    /// One entry that does not parse refuses the listener, and the error
+    /// names the listener and the entry: a list read leniently would trust
+    /// someone its author did not name, or nobody.
+    ///
+    /// TO SEE THIS RED: make
+    /// `ListenerBuilder::validated_proxy_protocol_trusted_sources` return the
+    /// list without parsing it. Each of the three builders then accepts
+    /// `10.1.2.3/8`.
+    #[test]
+    fn proxy_protocol_trusted_sources_with_a_bad_entry_refuses_the_listener() {
+        let address: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let sources = Some(vec!["192.0.2.7".to_owned(), "10.1.2.3/8".to_owned()]);
+        let builder = |mut builder: ListenerBuilder| {
+            builder
+                .with_expect_proxy(true)
+                .with_proxy_protocol_trusted_sources(sources.to_owned());
+            builder
+        };
+        let errors = [
+            builder(ListenerBuilder::new_http(address.into()))
+                .to_http(None)
+                .expect_err("an HTTP listener with a bad entry must not build"),
+            builder(ListenerBuilder::new_https(address.into()))
+                .to_tls(None)
+                .expect_err("an HTTPS listener with a bad entry must not build"),
+            builder(ListenerBuilder::new_tcp(address.into()))
+                .to_tcp(None)
+                .expect_err("a TCP listener with a bad entry must not build"),
+        ];
+        for error in errors {
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::ProxyProtocolTrustedSources {
+                        address: listener,
+                        error: TrustedSourceError::HostBitsSet { entry, prefix: 8, .. },
+                    } if *listener == address && entry == "10.1.2.3/8"
+                ),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains("127.0.0.1:8080") && text.contains("10.0.0.0/8"),
+                "the message must name the listener and the spelling to use: {text}"
+            );
+        }
+    }
+
+    /// A list that names someone on a listener that reads no PROXY protocol
+    /// header would restrict nothing its author expects: it is refused, on
+    /// each of the three listener kinds.
+    ///
+    /// TO SEE THIS RED: drop the `expect_proxy` check of
+    /// `ListenerBuilder::validated_proxy_protocol_trusted_sources`.
+    #[test]
+    fn proxy_protocol_trusted_sources_requires_expect_proxy() {
+        let address: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let sources = Some(vec!["192.0.2.7".to_owned()]);
+        let errors = [
+            ListenerBuilder::new_http(address.into())
+                .with_proxy_protocol_trusted_sources(sources.to_owned())
+                .to_http(None)
+                .expect_err("an HTTP listener without expect_proxy must not build"),
+            ListenerBuilder::new_https(address.into())
+                .with_proxy_protocol_trusted_sources(sources.to_owned())
+                .to_tls(None)
+                .expect_err("an HTTPS listener without expect_proxy must not build"),
+            ListenerBuilder::new_tcp(address.into())
+                .with_expect_proxy(false)
+                .with_proxy_protocol_trusted_sources(sources.to_owned())
+                .to_tcp(None)
+                .expect_err("a TCP listener without expect_proxy must not build"),
+        ];
+        for error in errors {
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::ProxyProtocolTrustedSourcesWithoutExpectProxy(listener)
+                        if *listener == address
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A UDP listener reads no PROXY protocol header: a list that names
+    /// someone is refused rather than dropped, an empty one is accepted.
+    #[test]
+    fn proxy_protocol_trusted_sources_is_refused_on_a_udp_listener() {
+        let address: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let error = ListenerBuilder::new_udp(address.into())
+            .with_proxy_protocol_trusted_sources(Some(vec!["192.0.2.7".to_owned()]))
+            .to_udp(None)
+            .expect_err("a UDP listener has no PROXY protocol header to restrict");
+        assert!(
+            matches!(&error, ConfigError::ProxyProtocolTrustedSourcesOnUdp(listener) if listener == "127.0.0.1:5353"),
+            "{error:?}"
+        );
+        ListenerBuilder::new_udp(address.into())
+            .with_proxy_protocol_trusted_sources(Some(Vec::new()))
+            .to_udp(None)
+            .expect("an empty list names nobody, accepted everywhere");
     }
 
     /// #347: builds the HTTP cluster `cluster` from a TOML backend list.

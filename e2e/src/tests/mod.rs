@@ -78,6 +78,7 @@ mod path_canonicalization_tests;
 mod protocol_pair_matrix;
 mod proxy_protocol_local_tests;
 mod proxy_protocol_payload_tests;
+mod proxy_protocol_trusted_sources_tests;
 mod real_services_tcp;
 #[cfg(feature = "service-coredns")]
 mod real_services_udp;
