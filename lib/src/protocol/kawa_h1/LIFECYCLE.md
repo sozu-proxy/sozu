@@ -561,6 +561,41 @@ Covered by `a_request_target_carrying_a_fragment_is_rejected` and
 `test_h1_request_target_fragment_refused` in
 `e2e/src/tests/h1_security_tests.rs`.
 
+#### CONNECT clause
+
+Right after the request-target clause, `on_request_headers` rejects a request
+whose method is `CONNECT`. RFC 9110 §9.3.6 makes `CONNECT` a request for a
+tunnel to the authority in its target, and Sōzu sets up no tunnel. kawa parses
+the authority form (`CONNECT host:port HTTP/1.1`) like any request line, so the
+request used to be routed on its authority and forwarded as received, and the
+backend's answer relayed as an ordinary response. After a 2xx the client and
+the backend each believe they hold a tunnel, and no byte of it is relayed: Sōzu
+goes on reading the client as HTTP. Behind a 2xx with no framing, which it takes
+for a body that ends when the backend closes, it holds the client's bytes back;
+behind a framed one it parses them as a new request, which it routes and
+forwards on its own.
+
+The method is compared without case, as kawa's `parse_url` compares it to pick
+the authority form for the target. A method that only starts or ends with
+`CONNECT` is a token like any other and is forwarded. kawa refuses none of
+these requests itself, so the clause fires on traffic kawa accepts, and deleting
+it turns its tests red. The guard increments
+`names::http::FRONTEND_CONNECT_METHOD`, logs a `warn!` and errors the parse,
+which is answered 400 before routing at the same two parse sites as the
+request-target clause, with the same `http.frontend_parse_errors` accounting.
+
+The clause cannot fire for an H2 request: `pkawa::handle_header` already resets
+a stream whose `:method` is `CONNECT` with `RejectReason::ConnectMethod`
+(`h2.headers.rejected.connect_method`) before this callback runs, whether the
+request follows RFC 9113 §8.5 or carries `:scheme` and `:path`.
+
+Covered by `a_connect_request_is_rejected` and
+`a_method_that_is_not_connect_is_forwarded` (unit, in `editor.rs`), by
+`test_h1_connect_method_refused` in `e2e/src/tests/h1_security_tests.rs` and,
+for HTTP/2, by `a_connect_request_is_refused_whatever_its_pseudo_headers`
+(unit, in `lib/src/protocol/mux/pkawa.rs`) and `test_h2_connect_refused` in
+`e2e/src/tests/h2_security_header_injection.rs`.
+
 ### 2.2 A request without Content-Length or Transfer-Encoding has no body
 
 RFC 9112 §6.3 rule 7: a request with neither header has a zero-length body,

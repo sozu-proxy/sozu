@@ -2289,11 +2289,12 @@ fn apply_request_rewrites_and_headers(
 /// - the origin form (`/x?k=v`), the asterisk form of `OPTIONS` (`*`) and an
 ///   empty target name no authority;
 /// - the authority form of `CONNECT` (`host:port`) is nothing but an
-///   authority, the client's, and stays on the request line beside the
-///   rewritten `Host`: a server that reads it (Go's `net/http` sets `r.Host`
-///   from it) still sees the client's name. It is left alone here, because
-///   what a frontend that rewrites the authority should do with a `CONNECT`
-///   is a decision of its own;
+///   authority, and is never turned into a path. No `CONNECT` gets here from
+///   a session: `HttpContext::on_request_headers`
+///   (`lib/src/protocol/kawa_h1/editor.rs`) refuses the method before
+///   routing, and `handle_header` (`lib/src/protocol/mux/pkawa.rs`) resets an
+///   HTTP/2 stream that carries it. The branch stays so that this function is
+///   right on its own for every request line kawa accepts;
 /// - anything else is the absolute form (`http://host/x`), whose `path` is
 ///   what follows the authority, which kawa ends at the first `/`, `?` or `#`
 ///   and strips of any userinfo. A `path` that does not start with `/`
@@ -8635,11 +8636,10 @@ mod request_target_rewrite_tests {
 
     /// A target that is not in absolute form is forwarded as sent when the
     /// authority is rewritten: the origin form and the asterisk form of
-    /// `OPTIONS`, which name no authority, and the authority form of
-    /// `CONNECT`, which names only one, the client's. That last row records
-    /// a residual rather than a guarantee: a backend that reads the
-    /// `CONNECT` target still sees the client's name beside the rewritten
-    /// `Host`, and this change leaves `CONNECT` as it was.
+    /// `OPTIONS`, which name no authority. The authority form of `CONNECT`
+    /// has no row: `HttpContext::on_request_headers` refuses the method, so
+    /// such a request never reaches the rewrite (see
+    /// `a_connect_target_is_never_rewritten_as_a_path`).
     #[test]
     fn an_authority_rewrite_keeps_a_target_that_is_not_in_absolute_form() {
         for (request, expected_head) in [
@@ -8651,10 +8651,6 @@ mod request_target_rewrite_tests {
                 b"OPTIONS * HTTP/1.1\r\nHost: admin.c.test\r\n\r\n",
                 "OPTIONS * HTTP/1.1\r\nHost: pinned.internal",
             ),
-            (
-                b"CONNECT admin.c.test:443 HTTP/1.1\r\nHost: admin.c.test:443\r\n\r\n",
-                "CONNECT admin.c.test:443 HTTP/1.1\r\nHost: pinned.internal",
-            ),
         ] {
             let (_, head) = forwarded(request, Some("pinned.internal"), None, &[]);
             assert_eq!(
@@ -8664,6 +8660,40 @@ mod request_target_rewrite_tests {
                 String::from_utf8_lossy(request)
             );
         }
+    }
+
+    /// The authority form of `CONNECT` (`host:port`) names an authority and
+    /// no path: kawa parses it into the authority and the placeholder path
+    /// `/`. `origin_form_target` leaves it alone, in any case of the method,
+    /// where the same target under another method is an absolute form and
+    /// gets its path. `HttpContext::on_request_headers` refuses `CONNECT`
+    /// before routing, so the function is called here directly, with what
+    /// kawa's `parse_url` yields for these request lines.
+    ///
+    /// TO SEE THIS RED: drop `|| is_connect` from `origin_form_target`. The
+    /// two `CONNECT` rows then fail with `left: Some("/")`, `right: None`.
+    #[test]
+    fn a_connect_target_is_never_rewritten_as_a_path() {
+        const TARGET: &[u8] = b"admin.c.test:443";
+        let rewritten = |method: &'static [u8]| {
+            super::origin_form_target(
+                &[],
+                &kawa::Store::Static(method),
+                &kawa::Store::Static(TARGET),
+                &kawa::Store::Static(b"/"),
+            )
+            .map(|target| {
+                String::from_utf8_lossy(target.data_opt(&[]).expect("a static store has data"))
+                    .into_owned()
+            })
+        };
+        assert_eq!(rewritten(b"CONNECT"), None);
+        assert_eq!(rewritten(b"connect"), None);
+        assert_eq!(
+            rewritten(b"GET").as_deref(),
+            Some("/"),
+            "control: under another method the same target is an absolute form"
+        );
     }
 
     /// A `rewrite_path` on the same frontend still replaces the whole

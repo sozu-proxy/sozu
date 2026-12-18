@@ -714,6 +714,262 @@ fn test_h2_length_framed_request_trailers_keep_h1_backend_framing() {
 }
 
 // ============================================================================
+// CONNECT is refused (RFC 9113 §8.5)
+// ============================================================================
+
+/// The reason `handle_header` (`lib/src/protocol/mux/pkawa.rs`) counts a
+/// refused CONNECT under.
+const CONNECT_COUNTER: &str = "h2.headers.rejected.connect_method";
+
+/// Whether nothing reaches `backend` for 300 ms: no new connection, and no
+/// byte on connection `0` when one is already open. Prints what a new
+/// connection carries.
+fn backend_stays_silent(backend: &mut SyncBackend) -> bool {
+    let mut silent = true;
+    for _ in 0..3 {
+        if backend.accept(9) {
+            println!(
+                "backend — a new connection was opened, carrying {:?}",
+                backend.receive(9)
+            );
+            silent = false;
+        }
+    }
+    if let Some(bytes) = backend.receive(0) {
+        println!("backend — received {bytes:?}");
+        silent = false;
+    }
+    silent
+}
+
+/// Sōzu sets up no tunnel and sends `SETTINGS_ENABLE_CONNECT_PROTOCOL` as 0.
+/// A CONNECT that carried `:scheme` and `:path`, which RFC 9113 §8.5 forbids,
+/// used to pass as an ordinary request and reach an HTTP/1.1 backend as
+/// `CONNECT / HTTP/1.1`. Every CONNECT is reset with PROTOCOL_ERROR, in any
+/// case of the method, nothing reaches the backend, each is counted, and the
+/// connection goes on serving requests.
+///
+/// TO SEE THIS RED: delete the CONNECT clause of `handle_header`
+/// (`lib/src/protocol/mux/pkawa.rs`), the one that counts
+/// `RejectReason::ConnectMethod`.
+/// The two CONNECT with four pseudo-headers are then no longer reset: the
+/// CONNECT clause of `HttpContext::on_request_headers`
+/// (`lib/src/protocol/kawa_h1/editor.rs`), which runs as the decoder's
+/// callback, errors them and they are answered 503. Delete that clause too,
+/// which is the code before this change, and each opens a backend connection
+/// that carries `CONNECT / HTTP/1.1`. Either way the counter stays at 0: the
+/// CONNECT in the form of RFC 9113 §8.5 is still reset, for its missing
+/// pseudo-headers, but not counted.
+fn try_h2_connect_refused() -> State {
+    let (mut worker, mut backend, front_port) = setup_h2_with_sync_backend("H2-SEC-CONNECT");
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake(&mut tls);
+
+    // `:method` as a literal on the static name of index 2, then the rest of
+    // an ordinary request: `:path /`, `:scheme https`, `:authority localhost`.
+    let with_four_pseudo_headers = |method: &[u8]| {
+        let mut block = Vec::new();
+        push_literal_indexed_name(&mut block, 0x02, method);
+        block.extend_from_slice(&request_prefix_localhost()[1..]);
+        block
+    };
+    // The form RFC 9113 §8.5 gives a CONNECT: `:method` and `:authority`.
+    let mut well_formed = Vec::new();
+    push_literal_indexed_name(&mut well_formed, 0x02, b"CONNECT");
+    push_literal_indexed_name(&mut well_formed, 0x01, b"localhost:443");
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("four pseudo-headers", with_four_pseudo_headers(b"CONNECT")),
+        ("lowercase", with_four_pseudo_headers(b"connect")),
+        ("RFC 9113 §8.5 form", well_formed),
+    ];
+    let refused = cases.len() as i64;
+
+    let mut passed = true;
+    let mut stream_id: u32 = 1;
+    for (label, block) in cases {
+        tls.write_all(&H2Frame::headers(stream_id, block, true, true).encode())
+            .unwrap();
+        tls.flush().unwrap();
+        let frames = collect_response_frames(&mut tls, 100, 1, 100);
+        log_frames(&format!("CONNECT ({label})"), &frames);
+        // RST_STREAM with PROTOCOL_ERROR (0x1) on the stream, and no GOAWAY.
+        let reset = super::h2_utils::contains_rst_stream_with_error(&frames, stream_id, 0x1);
+        let silent = backend_stays_silent(&mut backend);
+        if !reset || contains_goaway(&frames) || !silent {
+            println!(
+                "CONNECT ({label}) FAIL — reset={reset} goaway={} backend_silent={silent}",
+                contains_goaway(&frames)
+            );
+            passed = false;
+        }
+        stream_id += 2;
+    }
+
+    // The connection still serves a request, which reaches the backend.
+    tls.write_all(&H2Frame::headers(stream_id, request_prefix_localhost(), true, true).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    let accepted = (0..200).any(|_| {
+        if backend.accept(0) {
+            true
+        } else {
+            thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    let forwarded = if accepted {
+        drain_backend(&mut backend)
+    } else {
+        String::new()
+    };
+    if accepted {
+        backend.send(0);
+    }
+    let frames = collect_response_frames(&mut tls, 100, 1, 100);
+    let served = forwarded.starts_with("GET / HTTP/1.1\r\n")
+        && stream_status_matches(&frames, stream_id, 200);
+    if !served {
+        println!("CONNECT FAIL — the request after the refusals: backend received {forwarded:?}");
+        passed = false;
+    }
+
+    let counted = super::h2_security_sni::read_counter(&mut worker, CONNECT_COUNTER);
+    println!("CONNECT — {CONNECT_COUNTER} = {counted}, {refused} CONNECT sent");
+    if counted != refused {
+        println!("CONNECT FAIL — every refused CONNECT is counted once");
+        passed = false;
+    }
+
+    backend.disconnect();
+    drop(tls);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if passed && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_connect_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 security: a CONNECT is reset and never forwarded (RFC 9113 §8.5)",
+            try_h2_connect_refused
+        ),
+        State::Success
+    );
+}
+
+// ============================================================================
+// content-length repeated with one value towards an H1 backend
+// ============================================================================
+
+/// RFC 9110 §8.6: a recipient may take a Content-Length repeated with one
+/// value as that value once. An H2 request that sends `content-length: 5`
+/// twice used to reach an HTTP/1.1 backend with two `content-length: 5`
+/// lines, which a backend may refuse or read as the list `5, 5`. It reaches
+/// it with one, and with its body. A request that repeats the field with
+/// another value is still reset, and nothing of it is forwarded.
+///
+/// TO SEE THIS RED: delete the `has_content_length` early return of
+/// `write_regular_header` (`lib/src/protocol/mux/pkawa.rs`). In a build with
+/// debug assertions the worker then stops on that function's post-condition,
+/// `a stored content-length must be the only one`, and the test fails on its
+/// command channel. Relax the post-condition as well and the backend reads
+/// the field twice: `lengths=["content-length: 5", "content-length: 5"]`.
+fn try_h2_repeated_content_length_reaches_an_h1_backend_once() -> State {
+    let (mut worker, mut backend, front_port) = setup_h2_with_sync_backend("H2-SEC-CL-REPEATED");
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake(&mut tls);
+
+    let post_with = |lengths: &[&[u8]]| {
+        let mut block = request_prefix_localhost();
+        block[0] = 0x83; // :method POST
+        for length in lengths {
+            push_literal(&mut block, b"content-length", length);
+        }
+        block
+    };
+
+    tls.write_all(&H2Frame::headers(1, post_with(&[b"5", b"5"]), true, false).encode())
+        .unwrap();
+    tls.write_all(&H2Frame::data(1, b"hello".to_vec(), true).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    let accepted = (0..200).any(|_| {
+        if backend.accept(0) {
+            true
+        } else {
+            thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    let forwarded = if accepted {
+        drain_backend(&mut backend)
+    } else {
+        String::new()
+    };
+    println!("repeated content-length — backend received {forwarded:?}");
+    if accepted {
+        backend.send(0);
+    }
+    let frames = collect_response_frames(&mut tls, 100, 1, 100);
+    let answered = stream_status_matches(&frames, 1, 200);
+
+    let (head, body) = forwarded.split_once("\r\n\r\n").unwrap_or_default();
+    let lengths: Vec<&str> = head
+        .split("\r\n")
+        .filter(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+        .collect();
+    let once = lengths.len() == 1
+        && lengths[0]
+            .split_once(':')
+            .is_some_and(|(_, value)| value.trim() == "5");
+
+    // The same field with another value: reset, and nothing forwarded.
+    tls.write_all(&H2Frame::headers(3, post_with(&[b"5", b"6"]), true, false).encode())
+        .unwrap();
+    tls.write_all(&H2Frame::data(3, b"hello".to_vec(), true).encode())
+        .unwrap();
+    tls.flush().unwrap();
+    let frames = collect_response_frames(&mut tls, 100, 1, 100);
+    log_frames("content-length 5 then 6", &frames);
+    let refused = rejected_with_goaway_or_rst(&frames);
+    let silent = backend_stays_silent(&mut backend);
+
+    backend.disconnect();
+    drop(tls);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if once && body == "hello" && answered && refused && silent && stopped {
+        State::Success
+    } else {
+        println!(
+            "repeated content-length FAIL — lengths={lengths:?} body={body:?} \
+             answered={answered} refused={refused} silent={silent} stopped={stopped}"
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_repeated_content_length_reaches_an_h1_backend_once() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H1: a content-length repeated with one value is forwarded once (RFC 9110 §8.6)",
+            try_h2_repeated_content_length_reaches_an_h1_backend_once
+        ),
+        State::Success
+    );
+}
+
+// ============================================================================
 // Trailers of a response without a body towards an H1 client
 // ============================================================================
 

@@ -2050,6 +2050,38 @@ impl HttpContext {
             return;
         }
 
+        // RFC 9110 §9.3.6: CONNECT asks the recipient for a tunnel to the
+        // authority in its target. Sōzu sets up no tunnel. It used to forward
+        // the request as any other, to the cluster its authority routed to,
+        // and to relay the backend's answer as an ordinary response. After a
+        // 2xx the client and the backend each believe they hold a tunnel, and
+        // no byte of it is relayed: behind a 2xx with no framing Sōzu holds
+        // the client's bytes back until the backend closes, and behind a
+        // framed one it parses them as a new request. Refuse it with a 400,
+        // before routing. The method is compared without case, as kawa's
+        // `parse_url` does when it picks the authority form for the target.
+        // Mirrors `RejectReason::ConnectMethod` on the H2 side
+        // (`pkawa::handle_header`, `lib/src/protocol/mux/pkawa.rs`), which
+        // resets the stream before calling this callback, which is why this
+        // cannot fire for an H2 request.
+        let method_is_connect = match &request.detached.status_line {
+            kawa::StatusLine::Request { method, .. } => method
+                .data_opt(request.storage.buffer())
+                .is_some_and(|method| compare_no_case(method, b"CONNECT")),
+            kawa::StatusLine::Response { .. } | kawa::StatusLine::Unknown => false,
+        };
+        if method_is_connect {
+            incr!(names::http::FRONTEND_CONNECT_METHOD);
+            warn!(
+                "{} rejecting request: the CONNECT method is not supported",
+                self.log_context()
+            );
+            request
+                .parsing_phase
+                .error("the CONNECT method is not supported".into());
+            return;
+        }
+
         // RFC 9110 §7.6.1: a field the client's `Connection` nominates is
         // for this hop only. Removed here, after the framing checks above
         // (whose fields survive a nomination) and before anything else
@@ -4216,6 +4248,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── method: no CONNECT ─────────────────────────────────────────────
+
+    /// RFC 9110 §9.3.6: CONNECT asks the recipient for a tunnel to the
+    /// authority in its target. Sōzu sets up none: it forwarded the request
+    /// as any other, to the cluster its authority routed to, and relayed the
+    /// backend's answer as a framed response. Every CONNECT is refused, in
+    /// any case of the method, with or without a body, and counted in
+    /// `http.frontend.connect_method`.
+    ///
+    /// kawa refuses none of these rows itself, so this test goes red on the
+    /// clause alone. TO SEE THIS RED, delete the CONNECT clause of
+    /// `on_request_headers`: every row then parses clean.
+    #[test]
+    fn a_connect_request_is_rejected() {
+        let cases: [(&str, &[u8]); 5] = [
+            (
+                "authority-form",
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            ),
+            (
+                "lowercase",
+                b"connect example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            ),
+            (
+                "mixed-case",
+                b"Connect example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            ),
+            (
+                "without-a-port",
+                b"CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ),
+            (
+                "with-a-body",
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\
+                  Content-Length: 3\r\n\r\nabc",
+            ),
+        ];
+        let counter = names::http::FRONTEND_CONNECT_METHOD;
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (label, request) in cases {
+            let before = proxy_counter(counter);
+            let kawa = parse_framed(&mut pool, kawa::Kind::Request, request);
+            assert!(
+                matches!(
+                    kawa.parsing_phase,
+                    kawa::ParsingPhase::Error {
+                        kind: kawa::ParsingErrorKind::Processing {
+                            message: "the CONNECT method is not supported"
+                        },
+                        ..
+                    }
+                ),
+                "{label}: a CONNECT must be refused by the CONNECT clause, got {:?}",
+                kawa.parsing_phase
+            );
+            assert_eq!(
+                proxy_counter(counter) - before,
+                1,
+                "{label}: the refusal is counted once in {counter}"
+            );
+        }
+    }
+
+    /// Non-regression for the CONNECT clause of `on_request_headers`: it
+    /// judges the whole method, and the method alone. A method that only
+    /// starts with, ends with or is a prefix of `CONNECT` is a token like any
+    /// other, and `CONNECT` in a path, a header value or a body is not a
+    /// method. None of them is counted.
+    #[test]
+    fn a_method_that_is_not_connect_is_forwarded() {
+        let cases: [(&str, &[u8], &str); 6] = [
+            (
+                "longer-method",
+                b"CONNECTX /x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                "CONNECTX /x HTTP/1.1\r\n",
+            ),
+            (
+                "shorter-method",
+                b"CONNEC /x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                "CONNEC /x HTTP/1.1\r\n",
+            ),
+            (
+                "suffix-method",
+                b"XCONNECT /x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                "XCONNECT /x HTTP/1.1\r\n",
+            ),
+            (
+                "path",
+                b"GET /CONNECT HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                "GET /CONNECT HTTP/1.1\r\n",
+            ),
+            (
+                "header-value",
+                b"GET /x HTTP/1.1\r\nHost: example.com\r\nX-Method: CONNECT\r\n\r\n",
+                "X-Method: CONNECT\r\n",
+            ),
+            (
+                "body",
+                b"POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 7\r\n\r\nCONNECT",
+                "\r\n\r\nCONNECT",
+            ),
+        ];
+        let counter = names::http::FRONTEND_CONNECT_METHOD;
+        let before = proxy_counter(counter);
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (label, request, expected) in cases {
+            let mut kawa = parse_framed(&mut pool, kawa::Kind::Request, request);
+            assert!(
+                !kawa.is_error(),
+                "{label}: must be accepted, got {:?}",
+                kawa.parsing_phase
+            );
+            let forwarded = serialized_request(&mut kawa);
+            assert!(
+                forwarded.contains(expected),
+                "{label}: expected {expected:?} in {forwarded:?}"
+            );
+        }
+        assert_eq!(proxy_counter(counter), before, "nothing here is a CONNECT");
     }
 
     // ── header-editing allocations ─────────────────────────────────────
