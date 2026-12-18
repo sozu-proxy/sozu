@@ -4,6 +4,7 @@
 - [Using port 80 or 443 as non root user](#using-port-80-or-443-as-non-root-user)
   - [Capabilities](#capabilities)
   - [iptables](#iptables)
+- [Running Sōzu as an unprivileged user under systemd](#running-sōzu-as-an-unprivileged-user-under-systemd)
 - [High availability architecture](#high-availability-architecture)
 
 # Using port 80 or 443 as non root user
@@ -18,26 +19,10 @@ Recent linux versions (> 2.2) come with a feature called capabilities, that can 
 activated depending on the context. To create a listen socket on reserved ports,
 we need the `CAP_NET_BIND_SERVICE` capability.
 
-We can set it up by creating an unprivileged `sozu` user, and writing the following
-systemd unit file:
-
-```
-[Unit]
-Description=Sozu - A HTTP reverse proxy, configurable at runtime, fast and safe, built in Rust.
-Documentation=https://docs.rs/sozu/
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/bin/sozu start --config /etc/sozu/config.toml
-ExecReload=/usr/bin/sozu --config /etc/sozu/config.toml reload
-Restart=on-failure
-User=sozu
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-[Install]
-WantedBy=multi-user.target
-```
+Under systemd, the unit grants it with `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+to an unprivileged `sozu` user. The drop-in `os-build/systemd/hardening.conf` does
+that for the packaged unit, and confines Sōzu further: see
+[Running Sōzu as an unprivileged user under systemd](#running-sōzu-as-an-unprivileged-user-under-systemd).
 
 It is also possible to give the capability directly to the sozu binary with
 `setcap 'cap_net_bind_service=+eip' /usr/bin/sozu`,
@@ -71,6 +56,115 @@ firewall-cmd --direct --add-rule ipv4 nat PREROUTING 0 -p tcp --dport 443 -j RED
 Note that any software running under the same uid as sōzu will be able to listen on
 the 8080 and 8443 ports, because those ports are unprivileged and sōzu sets up
 listen socket with the `SO_REUSEPORT` option.
+
+# Running Sōzu as an unprivileged user under systemd
+
+The units in `os-build/systemd/` run Sōzu as root. Sōzu does not need root: it needs
+to bind its ports, to read its configuration and its keys, and to write in three
+directories. `os-build/systemd/hardening.conf` is an opt-in drop-in for those units
+that gives it exactly that:
+
+- the main process and its workers run as the `sozu` user, with
+  `CAP_NET_BIND_SERVICE` as their only capability and no way to gain another
+  (`NoNewPrivileges=`, a bounding set of one capability);
+- the file system is read-only for them, except `/run/sozu`, `/var/lib/sozu`,
+  `/var/log/sozu` and a private `/tmp`; `/home` and `/root` are out of reach;
+- a system call filter (`@system-service`) refuses, among others, `mount(2)`,
+  `bpf(2)`, `ptrace(2)` and kernel module loading.
+
+On systemd 255, `systemd-analyze security sozu.service` rates the packaged unit 9.6
+("UNSAFE") and the same unit with the drop-in 1.8 ("OK").
+
+The drop-in limits what a process of Sōzu can do to the host once it is taken over.
+It does not separate the workers from the main process: they share the `sozu`
+account, so a worker can still read the private keys and reach the command socket.
+The container image is not concerned either, it still runs Sōzu as root.
+
+## Installing the drop-in
+
+As root, from a checkout of this repository:
+
+```
+# 1. The account.
+install -D -m 0644 os-build/systemd/sozu.sysusers /usr/lib/sysusers.d/sozu.conf
+systemd-sysusers sozu.conf
+
+# 2. What Sōzu reads stays owned by root: `sozu` may read it, never change it.
+#    The last line takes the configuration and each private key it names.
+chgrp -R sozu /etc/sozu
+chmod 0750 /etc/sozu
+chmod 0640 /etc/sozu/config.toml /etc/sozu/pki/key.pem
+
+# 3. The drop-in, then a restart: a reload or `sozu upgrade` keeps the identity
+#    of the running processes.
+install -D -m 0644 os-build/systemd/hardening.conf /etc/systemd/system/sozu.service.d/hardening.conf
+systemctl daemon-reload
+systemctl restart sozu
+```
+
+Before the restart, check the configuration against what the unit can reach:
+
+- every file it names (certificates, keys, custom answers, saved state) must be
+  readable by `sozu`, and none may live under `/home`, `/root` or `/tmp`;
+- `command_socket` and `pid_file_path` belong under `/run/sozu/`, and
+  `saved_state` under `/var/lib/sozu/`, as in `os-build/config.toml`. systemd
+  creates both directories, and hands an existing `/var/lib/sozu` and its
+  content over to `sozu` at the first start, so a saved state written by a
+  root-run Sōzu needs no `chown`;
+- a `file://` log target belongs under `/var/log/sozu/`, which systemd creates
+  too. `stdout`, the packaged default, goes to the journal and needs nothing.
+
+Then check the result:
+
+```
+systemctl show -p User -p NoNewPrivileges -p ProtectSystem sozu.service
+ps -o user,pid,args -u sozu
+systemd-analyze security sozu.service
+```
+
+## What changes in daily use
+
+- **The command line needs root or `sozu`.** The command socket belongs to `sozu`
+  with mode `0600`: `sudo sozu --config /etc/sozu/config.toml status`.
+- **`sozu state save --file` belongs under `/var/lib/sozu`.** The main process
+  writes the file, not the command line. A path under `/etc` is refused as a
+  read-only file system, and one under `/home` or `/root` for lack of permission.
+  A path under `/tmp` succeeds, in the unit's private `/tmp`: the file is not
+  where the operator looks for it.
+- **A `file://` log target must exist before root touches it.** Every `sozu`
+  command opens the log targets of the configuration it is given, and creates a
+  missing file. Run as root before the service created the file, or after a
+  rotation removed it, a command leaves a file owned by root that the service
+  cannot open, and Sōzu does not start (`could not open log file`, `Permission
+  denied`). Create the file for `sozu` first
+  (`install -o sozu -g sozu -m 0640 /dev/null /var/log/sozu/access.log`), and
+  have log rotation recreate it with the same owner.
+- **A listener `interface` on a kernel before 5.7** needs `CAP_NET_RAW`: add it to
+  `AmbientCapabilities=` and `CapabilityBoundingSet=` in the drop-in (see
+  [configure.md](./configure.md)).
+- **`sozu@.service`.** The same file works as
+  `/etc/systemd/system/sozu@.service.d/hardening.conf` once the PID file lives in
+  the instance's own runtime directory, the only one of the two it may write:
+  uncomment the `PIDFile=/run/sozu-%i/sozu.pid` line at the end of the drop-in and
+  set `pid_file_path = "/run/sozu-<instance>/sozu.pid"` in
+  `/etc/sozu/<instance>.toml`.
+
+If a legitimate use is refused, relax one directive in a second drop-in instead
+of removing this one. The drop-in itself lists three directives that were left
+out, and why.
+
+## How it is tested
+
+`os-build/systemd/test-hardening.sh` installs the packaged unit and the drop-in on
+a throwaway machine, under a real systemd, and drives a start, traffic on ports
+below 1024, a reload, a worker upgrade, a main process upgrade, a listener added
+at run time, a restart and a stop. After the start, each upgrade and the restart
+it reads the credentials of every process of the unit from `/proc`. It runs the
+scenario a second time with the system call filter killing instead of returning
+`EPERM`, so that a call outside the filter cannot go unnoticed. The
+`systemd-hardening` CI job runs it on every change, on GitHub's `ubuntu-latest`
+image (systemd 255 when this was written), with the default build (jemalloc and
+aws-lc-rs). Other feature sets and older systemd versions are not covered.
 
 # High availability architecture
 
