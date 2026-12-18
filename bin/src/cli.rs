@@ -1085,7 +1085,7 @@ pub enum HttpFrontendCmd {
         tags: Option<BTreeMap<String, String>>,
         #[clap(
             long = "redirect",
-            help = "Redirect policy. Possible values: 'forward' (default), 'permanent', 'unauthorized', 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
+            help = "Redirect policy. Possible values: 'forward' (default), 'permanent' (301), 'found' (302), 'permanent_redirect' (308), 'unauthorized' (401), 'silent_close' (close without any response), 'answer' (answer --answer-status without contacting a backend)"
         )]
         redirect: Option<String>,
         #[clap(

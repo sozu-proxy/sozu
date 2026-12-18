@@ -1984,19 +1984,27 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         ));
     };
 
-    // Map `--redirect <forward|permanent|unauthorized|silent_close|answer>` onto
-    // the proto enum. Unknown / mistyped value surfaces a typed error here.
+    // Map `--redirect <forward|permanent|found|permanent_redirect|unauthorized|
+    // silent_close|answer>` onto the proto enum. Unknown / mistyped value
+    // surfaces a typed error here. The spellings are the ones
+    // `sozu_command_lib::config::parse_redirect_policy` accepts for the TOML
+    // `redirect` key, so a frontend declares the same policy the same way
+    // whichever surface it comes from.
     let redirect_proto = match redirect.as_deref() {
         None => None,
         Some(s) => Some(match s.to_ascii_lowercase().as_str() {
             "forward" => sozu_command_lib::proto::command::RedirectPolicy::Forward as i32,
             "permanent" => sozu_command_lib::proto::command::RedirectPolicy::Permanent as i32,
+            "found" => sozu_command_lib::proto::command::RedirectPolicy::Found as i32,
+            "permanent_redirect" => {
+                sozu_command_lib::proto::command::RedirectPolicy::PermanentRedirect as i32
+            }
             "unauthorized" => sozu_command_lib::proto::command::RedirectPolicy::Unauthorized as i32,
             "silent_close" => sozu_command_lib::proto::command::RedirectPolicy::SilentClose as i32,
             "answer" => sozu_command_lib::proto::command::RedirectPolicy::Answer as i32,
             other => {
                 return Err(CtlError::ArgsNeeded(
-                    "redirect in {forward, permanent, unauthorized, silent_close, answer}"
+                    "redirect in {forward, permanent, found, permanent_redirect, unauthorized, silent_close, answer}"
                         .to_owned(),
                     format!("got --redirect={other:?}"),
                 ));

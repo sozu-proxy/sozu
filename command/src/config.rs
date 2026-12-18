@@ -766,10 +766,11 @@ pub enum ConfigError {
         minimum: u64,
     },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
-    /// recognise. Accepted values are `forward`, `permanent`, `unauthorized`,
-    /// `silent_close`, `answer` (case-insensitive).
+    /// recognise. Accepted values are `forward`, `permanent`, `found`,
+    /// `permanent_redirect`, `unauthorized`, `silent_close`, `answer`
+    /// (case-insensitive).
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"unauthorized\", \"silent_close\", \"answer\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
     /// A frontend's `redirect = "answer"` and `answer_status` do not agree
@@ -3039,6 +3040,8 @@ pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, Confi
     match value.to_ascii_lowercase().as_str() {
         "forward" => Ok(RedirectPolicy::Forward),
         "permanent" => Ok(RedirectPolicy::Permanent),
+        "found" => Ok(RedirectPolicy::Found),
+        "permanent_redirect" => Ok(RedirectPolicy::PermanentRedirect),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
         "answer" => Ok(RedirectPolicy::Answer),
@@ -7208,6 +7211,60 @@ mod tests {
             parse_redirect_policy("silent-close"),
             Err(ConfigError::InvalidRedirectPolicy(value)) if value == "silent-close"
         ));
+    }
+
+    /// Every spelling `doc/configure.md` documents for the `redirect` key
+    /// parses, in any case. `found` and `permanent_redirect` were documented
+    /// from the day #1009 added the policies but were never added to
+    /// `parse_redirect_policy`, so no TOML frontend could declare a 302 or a
+    /// 308 — only the command API could (sozu-proxy/sozu#2010). Asserting the
+    /// whole set, rather than the two that were missing, is what keeps the
+    /// documented table and the parser from drifting apart again.
+    #[test]
+    fn every_documented_redirect_policy_parses() {
+        let documented = [
+            ("forward", RedirectPolicy::Forward),
+            ("permanent", RedirectPolicy::Permanent),
+            ("found", RedirectPolicy::Found),
+            ("permanent_redirect", RedirectPolicy::PermanentRedirect),
+            ("unauthorized", RedirectPolicy::Unauthorized),
+            ("silent_close", RedirectPolicy::SilentClose),
+            ("answer", RedirectPolicy::Answer),
+        ];
+
+        for (spelling, expected) in documented {
+            for cased in [
+                spelling.to_owned(),
+                spelling.to_ascii_uppercase(),
+                // `Found` / `Permanent_Redirect`: the mixed case an operator
+                // actually types.
+                {
+                    let mut chars = spelling.chars();
+                    match chars.next() {
+                        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                        None => String::new(),
+                    }
+                },
+            ] {
+                assert_eq!(
+                    parse_redirect_policy(&cased).ok(),
+                    Some(expected),
+                    "{cased} must parse to {expected:?}"
+                );
+            }
+        }
+
+        // The hyphenated spellings are NOT aliases, for any policy: only
+        // `redirect_scheme` accepts both separators.
+        for hyphenated in ["silent-close", "permanent-redirect"] {
+            assert!(
+                matches!(
+                    parse_redirect_policy(hyphenated),
+                    Err(ConfigError::InvalidRedirectPolicy(value)) if value == hyphenated
+                ),
+                "{hyphenated} must be refused"
+            );
+        }
     }
 
     #[test]
