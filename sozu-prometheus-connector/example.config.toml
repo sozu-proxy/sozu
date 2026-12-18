@@ -1,5 +1,13 @@
-# Socket address on which to listen
-listening-address = "0.0.0.0:3000"
+# Socket address on which to listen. The routes are served without
+# authentication: listen on the loopback interface when Prometheus runs on the
+# same host, else on an address that only your Prometheus servers can reach.
+listening-address = "127.0.0.1:3000"
+
+# How long, in seconds, the outcome of a metrics query to Sōzu answers the
+# `/metrics` requests that follow it. Sōzu is queried at most once per such
+# period, and never by two requests at once. Keep it below your scrape
+# interval. Optional, defaults to 5; 0 keeps nothing.
+# metrics-cache-ttl-seconds = 5
 
 # Emit per-worker metric series (labelled with `worker_id`) in addition to the
 # aggregated ones. Optional, defaults to false.
