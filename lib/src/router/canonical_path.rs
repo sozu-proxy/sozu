@@ -11,16 +11,19 @@
 //! same class).
 //!
 //! The router keeps routing on the raw target, so captures, rewrites and the
-//! bytes a backend receives are unchanged. When some reading would change the
-//! target, it looks the request up again under every reading of the target —
-//! a [`Decoding`] of its escapes followed by a [`Reading`] of its segments:
-//! its canonical forms, the partial normalizations a backend may apply
-//! instead, the same after a backend decodes more escapes than the canonical
-//! form does, and the same once a WHATWG URL parser has read its separators
-//! and dot segments ([`Stage`]) — and refuses the request when any of them
-//! selects another rule than the raw target, no rule at all included
-//! ([`RouterError::PathDivergence`], answered 400). Every request therefore
-//! gets either the route it got before, or a 400. Forwarding a canonical form
+//! bytes a backend receives are unchanged. When the raw target selects a rule
+//! and some reading would change it, the router looks the request up again
+//! under every reading of the target — a [`Decoding`] of its escapes followed
+//! by a [`Reading`] of its segments: its canonical forms, the partial
+//! normalizations a backend may apply instead, the same after a backend
+//! decodes more escapes than the canonical form does, and the same once a
+//! WHATWG URL parser has read its separators and dot segments ([`Stage`]) —
+//! and refuses the request when any of them selects another rule than the
+//! raw target, no rule at all included ([`RouterError::PathDivergence`],
+//! answered 400). A raw target that selects no rule is answered 404 and never
+//! forwarded, so no reading of it reaches a backend and it is not checked.
+//! Every request therefore gets either the route it got before, or a 400.
+//! Forwarding a canonical form
 //! instead, or refusing every non-canonical target, would break legitimate
 //! clients on every host with one frontend (a `//` from string concatenation,
 //! an object-store key holding `/./` or `%2F`, a signed URL); routing on the
@@ -124,23 +127,33 @@
 //! reference with one (`new URL(target, base)`, Go's `url.Parse`, Python's
 //! `urlsplit`) reads `//a/admin/s` as `/admin/s`, and one that decodes
 //! before it parses reads `/%2Fa/admin/s` the same way: such a target is
-//! refused only when a reading of it selects another rule, as `//admin/s`
-//! does once its slashes are merged.
+//! refused only when a reading of it selects another rule than the target
+//! itself, as `//admin/s` does once its slashes are merged on a host whose
+//! `/` frontend routes it (on a host without one, it is answered 404).
 //!
 //! # Cost
 //!
-//! A target every reading leaves unchanged ([`is_stable`]) costs one scan, the
-//! scan of the canonical form with `\` among the bytes it stops on. Any other
-//! target is looked up once per form it has not already been looked up
-//! under, at most [`MAX_CHECK_LOOKUPS`] times, 34: five readings after each
-//! of four decodings as sent, and fourteen forms at [`Stage::UrlPath`] when
-//! it runs, where the two decodings that write no separator leave two
-//! distinct readings each instead of five. A decoding that decodes nothing in
-//! the target that the decoding before it keeps, and that reads no installed
-//! pattern differently, is skipped before its forms are computed, so a
-//! target holding no escape of a reserved or non-ASCII byte and no `\` takes
-//! the lookups and allocations of the canonical form alone. A target holding
-//! `%20` or `%C3%A9` takes one lookup more, its readings after
+//! A target the raw lookup routes nowhere costs that lookup alone: it is
+//! answered 404 whatever its readings select, so a request for a host the
+//! listener does not serve, or for a path no frontend of a host covers, pays
+//! nothing for the check, however long and irregular its target. An HTTP/2
+//! client can resend a long target for a few bytes through its HPACK table, so
+//! this keeps such requests from costing the worker up to
+//! [`MAX_CHECK_LOOKUPS`] lookups each for nothing it serves. A routed target
+//! pays what follows, whoever sends it.
+//!
+//! A routed target every reading leaves unchanged ([`is_stable`]) costs one
+//! scan, the scan of the canonical form with `\` among the bytes it stops on.
+//! Any other routed target is looked up once per form it has not already been
+//! looked up under, at most [`MAX_CHECK_LOOKUPS`] times, 34: five readings
+//! after each of four decodings as sent, and fourteen forms at
+//! [`Stage::UrlPath`] when it runs, where the two decodings that write no
+//! separator leave two distinct readings each instead of five. A decoding that
+//! decodes nothing in the target that the decoding before it keeps, and that
+//! reads no installed pattern differently, is skipped before its forms are
+//! computed, so a target holding no escape of a reserved or non-ASCII byte and
+//! no `\` takes the lookups and allocations of the canonical form alone. A
+//! target holding `%20` or `%C3%A9` takes one lookup more, its readings after
 //! [`Decoding::Escapes`] being read alike ([`read_alike`]): a backend that
 //! decodes it serves a path another pattern may claim.
 //! `lib/benches/router_lookup.rs` measures each case.
@@ -162,13 +175,13 @@
 //! and is read as a target.
 //!
 //! While a router holds a pattern some reading rewrites (`/%61dmin`, `/a//b`,
-//! `/.%67it`, `/%40admin`, `/a%2Fb`, `/a\b`), every request of that listener
-//! runs the check, stable targets included: otherwise `/admin/x`, stable,
-//! would keep reaching the `/` frontend that the operator meant `/%61dmin` to
-//! shadow. While it holds one [`Stage::UrlPath`] reads differently from the
-//! target as sent (`/a\b`, `/a/../b`), that stage runs for every request
-//! the check runs for. A `REGEX` or `REGEX_PATH` pattern is matched as
-//! written in every lookup.
+//! `/.%67it`, `/%40admin`, `/a%2Fb`, `/a\b`), every routed request of that
+//! listener runs the check, stable targets included: otherwise `/admin/x`,
+//! stable, would keep reaching the `/` frontend that the operator meant
+//! `/%61dmin` to shadow. While it holds one [`Stage::UrlPath`] reads
+//! differently from the target as sent (`/a\b`, `/a/../b`), that stage runs for
+//! every request the check runs for. A `REGEX` or `REGEX_PATH` pattern is
+//! matched as written in every lookup.
 
 use std::borrow::Cow;
 
@@ -1156,7 +1169,11 @@ thread_local! {
 
 impl Router {
     /// Refuse the request when a reading of `path` selects another rule than
-    /// `path` itself (`raw`, the rule the raw lookup selected).
+    /// `path` itself (`raw`, the rule the raw lookup selected), or no rule.
+    ///
+    /// Only called for a target that selects a rule: one that selects none
+    /// is answered 404 without being forwarded, so no reading of it can reach
+    /// a backend (`Router::lookup_with_headers`).
     ///
     /// [`Stage::UrlPath`] runs for the targets [`stage_reads`] names, and for
     /// every target while an installed pattern is read differently there.
@@ -1180,7 +1197,7 @@ impl Router {
         path: &[u8],
         method: &Method,
         headers: &dyn RequestHeaders,
-        raw: Option<&PathRule>,
+        raw: &PathRule,
     ) -> Result<(), RouterError> {
         debug_assert!(
             self.patterns.any_rewritten() || !is_stable(path),
@@ -1264,10 +1281,7 @@ impl Router {
                             &mut InlineTrieMatches::new(),
                         )
                         .map(|selected| selected.rule());
-                    if !std::ptr::eq(
-                        selected.map_or(std::ptr::null(), |rule| rule as *const PathRule),
-                        raw.map_or(std::ptr::null(), |rule| rule as *const PathRule),
-                    ) {
+                    if !selected.is_some_and(|rule| std::ptr::eq(rule, raw)) {
                         return Err(RouterError::PathDivergence {
                             method: method.to_owned(),
                             host_bytes: hostname.len(),
@@ -2818,8 +2832,10 @@ mod tests {
         }
     }
 
-    /// A host without a catch-all frontend: a spelling that reached no
-    /// frontend, or reached one its canonical form leaves, is refused.
+    /// A host without a catch-all frontend: a spelling that reached a
+    /// frontend its canonical form leaves is refused. One that reached no
+    /// frontend stays unrouted, answered 404 and never forwarded, whatever
+    /// its readings select: `//api/x` reads `/api/x`, but no backend sees it.
     #[test]
     fn a_host_without_a_catch_all_refuses_spellings_that_cross_its_edge() {
         let rules = [(Kind::Prefix, "/api", "api")];
@@ -2827,8 +2843,109 @@ mod tests {
         assert_eq!(lookup(&router, "/x"), Ok(None));
         assert_eq!(lookup(&router, "//x"), Ok(None));
         assert_eq!(lookup(&router, "/api/./x"), Ok(Some("api".to_owned())));
-        assert_eq!(lookup(&router, "//api/x"), Err(()));
+        assert_eq!(lookup(&router, "//api/x"), Ok(None));
         assert_eq!(lookup(&router, "/api/../x"), Err(()));
+    }
+
+    /// A target that selects no rule costs no lookup of the check: for a
+    /// host the router does not hold, and for a path no rule of a host it
+    /// holds covers, as sent and under every reading, also on a router
+    /// holding a pattern some reading rewrites (where every routed target is
+    /// checked, stable ones included). Such a target is answered 404 and
+    /// never forwarded, so no reading of it can reach a backend; the check
+    /// could only turn that 404 into a 400. Pair assertions: a routed target
+    /// with the same shape is still checked, and still refused when a
+    /// reading of it selects another rule.
+    ///
+    /// TO SEE THIS RED: in `Router::lookup_with_headers`
+    /// (`lib/src/router/mod.rs`), run the check whatever the raw lookup
+    /// selected, as before (`raw` an `Option`, compared with
+    /// `std::ptr::eq` on `map_or(std::ptr::null(), ..)`). The first case
+    /// fails, measured: [`EVERY_LOOKUP_DISTINCT`] sent to `unknown.example`
+    /// costs 34 lookups ([`MAX_CHECK_LOOKUPS`]), all of them selecting
+    /// nothing, where 0 is expected. With that change alone,
+    /// `a_host_without_a_catch_all_refuses_spellings_that_cross_its_edge`
+    /// fails too: `//api/x` is refused.
+    #[test]
+    fn a_target_that_selects_no_rule_is_not_checked() {
+        let routed_and_rewritten = |with_rewritten_pattern: bool| {
+            let mut router = Router::new();
+            let any_method = MethodRule::new(None);
+            for path in ["/admin", "/api"] {
+                assert!(router.add_tree_rule(
+                    HOST.as_bytes(),
+                    &PathRule::Prefix(path.to_owned()),
+                    &any_method,
+                    &Route::ClusterId(path.into()),
+                ));
+            }
+            if with_rewritten_pattern {
+                assert!(router.add_tree_rule(
+                    b"other.example",
+                    &PathRule::Prefix("/%61pi".to_owned()),
+                    &any_method,
+                    &Route::ClusterId("encoded".into()),
+                ));
+            }
+            assert_eq!(router.patterns.any_rewritten(), with_rewritten_pattern);
+            router
+        };
+        // (rewritten pattern installed, host, target, answer, checked)
+        type Case = (
+            bool,
+            &'static str,
+            &'static str,
+            Result<Option<String>, ()>,
+            bool,
+        );
+        let cases: [Case; 8] = [
+            (
+                false,
+                "unknown.example",
+                EVERY_LOOKUP_DISTINCT,
+                Ok(None),
+                false,
+            ),
+            (true, "unknown.example", "/x", Ok(None), false),
+            (false, HOST, "/static/./x//y", Ok(None), false),
+            // Its readings select `/admin`: refused before, unrouted now.
+            (false, HOST, "//admin/x", Ok(None), false),
+            (true, HOST, "/static/x", Ok(None), false),
+            // Pairs: routed, so checked.
+            (
+                false,
+                HOST,
+                "/admin/./x",
+                Ok(Some("/admin".to_owned())),
+                true,
+            ),
+            (true, HOST, "/admin/x", Ok(Some("/admin".to_owned())), true),
+            (false, HOST, "/admin/../api/x", Err(()), true),
+        ];
+        for (with_rewritten_pattern, host, target, answer, checked) in cases {
+            let router = routed_and_rewritten(with_rewritten_pattern);
+            let before = CHECK_LOOKUPS.with(std::cell::Cell::get);
+            assert_eq!(
+                lookup_as(
+                    &router,
+                    host,
+                    target,
+                    &Method::Get,
+                    &super::super::NoHeaders
+                ),
+                answer,
+                "{host} {target:?}"
+            );
+            let lookups = CHECK_LOOKUPS.with(std::cell::Cell::get) - before;
+            if checked {
+                assert!(
+                    lookups >= 1,
+                    "{host} {target:?}: a routed target is checked"
+                );
+            } else {
+                assert_eq!(lookups, 0, "{host} {target:?}: check lookups");
+            }
+        }
     }
 
     /// A `PREFIX` pattern is a byte prefix: its last segment may be partial,
