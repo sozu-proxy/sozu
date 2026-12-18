@@ -275,8 +275,9 @@ accept time. The relevant fields:
 
 `peer_comm` (`bin/src/command/server.rs`, one `#[cfg]` arm per target)
 reads `/proc/<pid>/comm` to capture the command-line basename used by the
-peer. Between the `SO_PEERCRED` snapshot and the `/proc` read the kernel
-could (a) recycle the PID into a different process, or (b) the original
+peer. The value is the peer's own choice of bytes and is stored as read; every
+line that prints it sanitises it (§5.2). Between the `SO_PEERCRED` snapshot
+and the `/proc` read the kernel could (a) recycle the PID into a different process, or (b) the original
 process could `execve()` and become a different binary. To prevent (a)
 from leaking the recycled owner's name into the audit line, the function
 opens `/proc/<pid>/stat` first (the PID-reuse guard at the top of `peer_comm`); if the stat read fails
@@ -855,6 +856,16 @@ The two helpers `display_or_unknown` (`sessions.rs`) and
 "render `Option<T>` as `"unknown"` when missing" pattern so the five
 near-identical `actor_*_display` accessors on `ClientSession` cannot
 regress against the sanitization rule.
+
+`actor_comm` has a helper of its own, `display_sanitized_kv_or_unknown`
+(`sessions.rs`), which renders through `sanitize_for_audit_kv`. A process
+names itself (the file it was executed from, or `prctl(PR_SET_NAME)`), in 15
+bytes that can hold a newline, a comma or an equals sign: through
+`sanitize_for_audit` alone, a client named `sh, actor_uid=0` added an
+`actor_uid=0` pair of its own behind the real one on every audit line of its
+commands. The same helper renders the `comm` of a peer refused on the events
+socket (`refused_event_reader_line`, `server.rs`), which was printed as read
+and could add a line to the main process's log.
 
 ### 5.3 PID-reuse-guarded `peer_comm` — commit `a5a41b1d`
 

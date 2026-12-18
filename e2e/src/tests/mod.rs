@@ -25,6 +25,7 @@
 #![allow(clippy::useless_format)]
 #![allow(clippy::useless_vec)]
 
+mod access_log_tests;
 mod affinity_key_tests;
 mod backend_failover_tests;
 mod backend_max_connections_tests;
