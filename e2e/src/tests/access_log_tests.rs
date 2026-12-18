@@ -132,6 +132,39 @@ fn body(line: &str) -> &str {
     line.split_once('\t').map_or(line, |(_prompt, body)| body)
 }
 
+/// `body` with its trace column written `None`, as a build without the
+/// `opentelemetry` feature writes it. With the feature, Sōzu writes there
+/// `Some(<trace id> <span id> <parent id or ->)`, ids it draws for each
+/// request, so the end a line must have is compared on this form.
+///
+/// The column follows the `]` of the tags, and no client value can hold
+/// `] Some(`: the space is escaped in every field this test fills. A
+/// column that does not hold three ids is left as it is, and the
+/// comparison fails on it.
+fn with_trace_column_as_none(body: &str) -> String {
+    const OPEN: &str = "] Some(";
+    let Some(open) = body.find(OPEN) else {
+        return body.to_owned();
+    };
+    let ids_start = open + OPEN.len();
+    let Some(ids_len) = body[ids_start..].find(')') else {
+        return body.to_owned();
+    };
+    let ids: Vec<&str> = body[ids_start..ids_start + ids_len].split(' ').collect();
+    let are_ids = ids.len() == 3
+        && ids.iter().all(|id| {
+            *id == "-" || (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        });
+    if !are_ids {
+        return body.to_owned();
+    }
+    format!(
+        "{}] None{}",
+        &body[..open],
+        &body[ids_start + ids_len + 1..]
+    )
+}
+
 /// To SEE THIS RED, write the three endpoint fields as they are again in
 /// `EndpointRecord`'s `Display` (`authority.unwrap_or("-")` and so on) and
 /// copy every byte but the space and the brackets in `EscapedUserAgent`
@@ -339,7 +372,7 @@ fn try_access_log_client_values_stay_in_their_column() -> State {
             .chars()
             .all(|character| character == ' ' || character == 'μ' || character.is_ascii_graphic());
         let same_columns = Some(body.split(' ').count()) == columns_of_the_control;
-        let expected_end = body.ends_with(end.as_str());
+        let expected_end = with_trace_column_as_none(body).ends_with(end.as_str());
         if !(only_what_sozu_writes && same_columns && expected_end) {
             println!(
                 "{WORKER_TAG} - FAIL {label}: only_what_sozu_writes={only_what_sozu_writes} \
@@ -356,6 +389,32 @@ fn try_access_log_client_values_stay_in_their_column() -> State {
         println!("{WORKER_TAG} - answers_ok={answers_ok} lines_ok={lines_ok} stopped={stopped}");
         State::Fail
     }
+}
+
+/// `with_trace_column_as_none` reads the trace column of a build with the
+/// `opentelemetry` feature, here a line that build logged for the control
+/// request, and leaves every other line as it is.
+///
+/// TO SEE THIS RED: return `body.to_owned()` at once. Measured: the first
+/// assertion fails, the line still holding `Some(0f1d… ed3d… -)`.
+#[test]
+fn the_trace_column_is_compared_as_none() {
+    let traced = "[01MA4A0P5EZZP2AMT3TGTZBYSM 01MA4A0P5D58QJHQX8D70R4Z9F cluster_0 cluster_0-0] \
+                  127.0.0.1:58992 127.0.0.1:20020 10ms/10ms/376μs/36μs/31μs 95 79 \
+                  [user-agent=curl/8.18.0_(x86_64)_{en}] \
+                  Some(0f1d559e4661c46fa8de75845bccbbdb ed3d568097056581 -) \
+                  http localhost GET /ok 200 | H1::Complete";
+    assert!(
+        with_trace_column_as_none(traced).ends_with(
+            "[user-agent=curl/8.18.0_(x86_64)_{en}] None http localhost GET /ok 200 | H1::Complete"
+        ),
+        "{}",
+        with_trace_column_as_none(traced)
+    );
+    let untraced = "[a b - -] 127.0.0.1:1 - 1μs 1 1 [] None http - GET /empty 400 | H1::Complete";
+    assert_eq!(with_trace_column_as_none(untraced), untraced);
+    let not_ids = "[a b - -] 127.0.0.1:1 - 1μs 1 1 [] Some(forged) http - GET / 400 | H1::Complete";
+    assert_eq!(with_trace_column_as_none(not_ids), not_ids);
 }
 
 /// Seven requests, HTTP/1.1 and HTTP/2, whose `Host`, `:authority`, `:path`
