@@ -46,13 +46,12 @@ package() {
   install -d "$pkgdir/var/lib/sozu"
 
   install -d "$pkgdir/etc/sozu"
+  # Left empty, for the certificates of the operator: those of the source tree
+  # are test fixtures, and their private keys are public.
   install -d "$pkgdir/etc/sozu/pki"
   install -d "$pkgdir/etc/sozu/html"
 
   install -Dm644 "$srcdir/config.toml" "$pkgdir/etc/sozu/config.toml"
-  for file in certificate.pem key.pem certificate_chain.pem; do
-    install -Dm644 "lib/assets/$file" "$pkgdir/etc/sozu/pki/$file"
-  done
 
   for file in 404.html 503.html; do
     install -Dm644 "lib/assets/$file" "$pkgdir/etc/sozu/html/$file"
