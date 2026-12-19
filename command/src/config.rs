@@ -1243,6 +1243,16 @@ pub struct ListenerBuilder {
     /// request (see [`ForwardedHeadersMode`]). Independent of
     /// `elide_x_real_ip` and `send_x_real_ip`. Default: `both`.
     pub forwarded_headers: Option<ForwardedHeadersMode>,
+    /// When true, the forwarding headers a client sends are removed instead
+    /// of trusted: `X-Forwarded-Proto`, `X-Forwarded-Port`,
+    /// `X-Forwarded-Host`, `X-Real-IP`, the correlation header
+    /// (`sozu_id_header`), and their spellings with `_` for `-`, as well as
+    /// `X-Forwarded-For` spelled that way. Sōzu then adds its own values;
+    /// the `X-Forwarded-For` and `Forwarded` chains are still extended. On
+    /// by default, for a listener clients reach directly; set it to false
+    /// behind a load balancer that writes these headers. HTTP and HTTPS
+    /// listeners only. Absent, the worker reads it as true.
+    pub elide_client_forwarding_headers: Option<bool>,
     /// Per-status HTTP answer templates at listener scope — the **global
     /// default** that fires whenever no cluster-level override matches.
     /// Map key is the HTTP status code (e.g. `"503"`); map value is
@@ -1394,6 +1404,7 @@ impl ListenerBuilder {
             send_x_real_ip: None,
             h2c_prior_knowledge: None,
             forwarded_headers: None,
+            elide_client_forwarding_headers: None,
             answers: None,
             hsts: None,
             max_rx_datagram_size: None,
@@ -1503,6 +1514,14 @@ impl ListenerBuilder {
     /// request. Default: [`ForwardedHeadersMode::Both`].
     pub fn with_forwarded_headers(&mut self, forwarded_headers: ForwardedHeadersMode) -> &mut Self {
         self.forwarded_headers = Some(forwarded_headers);
+        self
+    }
+
+    /// When true, remove the forwarding headers a client sends instead of
+    /// trusting them (see [`ListenerBuilder::elide_client_forwarding_headers`]).
+    /// Default: true.
+    pub fn with_elide_client_forwarding_headers(&mut self, elide: bool) -> &mut Self {
+        self.elide_client_forwarding_headers = Some(elide);
         self
     }
 
@@ -1826,6 +1845,9 @@ impl ListenerBuilder {
             forwarded_headers: Some(ForwardedHeaders::from(
                 self.forwarded_headers.unwrap_or_default(),
             ) as i32),
+            // Passed through as-is: a listener that never names the key
+            // serializes exactly as before it existed.
+            elide_client_forwarding_headers: self.elide_client_forwarding_headers,
             // Passed through as-is: unset stays absent on the wire, so a
             // listener that never names the key serializes exactly as before.
             h2c_prior_knowledge: self.h2c_prior_knowledge,
@@ -2071,6 +2093,9 @@ impl ListenerBuilder {
             forwarded_headers: Some(ForwardedHeaders::from(
                 self.forwarded_headers.unwrap_or_default(),
             ) as i32),
+            // Passed through as-is: a listener that never names the key
+            // serializes exactly as before it existed.
+            elide_client_forwarding_headers: self.elide_client_forwarding_headers,
             hsts: match self.hsts.as_ref() {
                 Some(h) => Some(h.to_proto("listener")?),
                 None => None,
@@ -11765,6 +11790,55 @@ mod tests {
                 "{invalid:?}: unexpected error: {error}",
             );
         }
+    }
+
+    /// `elide_client_forwarding_headers` reaches the HTTP and HTTPS listener
+    /// records as written, and stays absent when the key is not written, so a
+    /// configuration that never names it serializes the same listeners as
+    /// before the key existed; the worker reads the absent key as its
+    /// default, true.
+    ///
+    /// TO SEE THIS RED: in `ListenerBuilder::to_http` or
+    /// `ListenerBuilder::to_tls`, drop the `elide_client_forwarding_headers`
+    /// field from the built listener.
+    #[test]
+    fn elide_client_forwarding_headers_reaches_the_listeners_as_written() {
+        let load = |line: &str| {
+            let text = format!(
+                r#"
+            command_socket = "/tmp/sozu_test.sock"
+            worker_count = 1
+
+            [[listeners]]
+            protocol = "http"
+            address  = "127.0.0.1:8080"
+            {line}
+
+            [[listeners]]
+            protocol = "https"
+            address  = "127.0.0.1:8443"
+            {line}
+            "#
+            );
+            let file_config: FileConfig = toml::from_str(&text).expect("the listeners must parse");
+            let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .expect("the listeners must load");
+            (
+                config.http_listeners[0].elide_client_forwarding_headers,
+                config.https_listeners[0].elide_client_forwarding_headers,
+            )
+        };
+
+        assert_eq!(load(""), (None, None));
+        assert_eq!(
+            load("elide_client_forwarding_headers = true"),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            load("elide_client_forwarding_headers = false"),
+            (Some(false), Some(false))
+        );
     }
 
     /// `hostname` on a TCP frontend maps to the wire `sni` field, exact

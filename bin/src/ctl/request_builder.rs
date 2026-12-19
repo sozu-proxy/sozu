@@ -911,11 +911,21 @@ impl CommandManager {
                 request_timeout,
                 connect_timeout,
                 forwarded_headers,
+                elide_client_forwarding_headers,
+                no_elide_client_forwarding_headers,
                 drain_timeout_seconds,
             } => {
                 let mut builder = ListenerBuilder::new_https(address.into());
                 if let Some(mode) = forwarded_headers {
                     builder.with_forwarded_headers(mode.into());
+                }
+                // Only an explicit flag reaches the wire: an unset key stays
+                // absent and the worker reads it as its default, on.
+                if let Some(elide) = flag_pair(
+                    elide_client_forwarding_headers,
+                    no_elide_client_forwarding_headers,
+                ) {
+                    builder.with_elide_client_forwarding_headers(elide);
                 }
                 let https_listener = builder
                     .with_drain_timeout_seconds(drain_timeout_seconds)
@@ -986,6 +996,8 @@ impl CommandManager {
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
+                elide_client_forwarding_headers,
+                no_elide_client_forwarding_headers,
                 answer_301,
                 answer_401,
                 answer_404,
@@ -1042,6 +1054,10 @@ impl CommandManager {
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
+                flag_pair(
+                    elide_client_forwarding_headers,
+                    no_elide_client_forwarding_headers,
+                ),
                 answer_301,
                 answer_401,
                 answer_404,
@@ -1078,12 +1094,22 @@ impl CommandManager {
                 request_timeout,
                 connect_timeout,
                 forwarded_headers,
+                elide_client_forwarding_headers,
+                no_elide_client_forwarding_headers,
                 h2c_prior_knowledge,
                 drain_timeout_seconds,
             } => {
                 let mut builder = ListenerBuilder::new_http(address.into());
                 if let Some(mode) = forwarded_headers {
                     builder.with_forwarded_headers(mode.into());
+                }
+                // Only an explicit flag reaches the wire: an unset key stays
+                // absent and the worker reads it as its default, on.
+                if let Some(elide) = flag_pair(
+                    elide_client_forwarding_headers,
+                    no_elide_client_forwarding_headers,
+                ) {
+                    builder.with_elide_client_forwarding_headers(elide);
                 }
                 // Only an explicit flag reaches the wire: an unset key stays
                 // absent, exactly as before the knob existed.
@@ -1153,6 +1179,8 @@ impl CommandManager {
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
+                elide_client_forwarding_headers,
+                no_elide_client_forwarding_headers,
                 answer_301,
                 answer_401,
                 answer_404,
@@ -1200,6 +1228,10 @@ impl CommandManager {
                 h2_max_window_update_stream0_per_window,
                 sozu_id_header,
                 forwarded_headers,
+                flag_pair(
+                    elide_client_forwarding_headers,
+                    no_elide_client_forwarding_headers,
+                ),
                 answer_301,
                 answer_401,
                 answer_404,
@@ -1381,6 +1413,7 @@ impl CommandManager {
         h2_max_window_update_stream0_per_window: Option<u32>,
         sozu_id_header: Option<String>,
         forwarded_headers: Option<ForwardedHeadersArg>,
+        elide_client_forwarding_headers: Option<bool>,
         answer_301: Option<PathBuf>,
         answer_401: Option<PathBuf>,
         answer_404: Option<PathBuf>,
@@ -1451,6 +1484,7 @@ impl CommandManager {
             sozu_id_header,
             forwarded_headers: forwarded_headers
                 .map(|mode| ForwardedHeaders::from(ForwardedHeadersMode::from(mode)) as i32),
+            elide_client_forwarding_headers,
             h2c_prior_knowledge,
             ..Default::default()
         };
@@ -1501,6 +1535,7 @@ impl CommandManager {
         h2_max_window_update_stream0_per_window: Option<u32>,
         sozu_id_header: Option<String>,
         forwarded_headers: Option<ForwardedHeadersArg>,
+        elide_client_forwarding_headers: Option<bool>,
         answer_301: Option<PathBuf>,
         answer_401: Option<PathBuf>,
         answer_404: Option<PathBuf>,
@@ -1608,6 +1643,7 @@ impl CommandManager {
             sozu_id_header,
             forwarded_headers: forwarded_headers
                 .map(|mode| ForwardedHeaders::from(ForwardedHeadersMode::from(mode)) as i32),
+            elide_client_forwarding_headers,
             hsts,
             ..Default::default()
         };
@@ -2403,6 +2439,22 @@ fn read_answer_path(path: &Option<PathBuf>) -> Result<Option<String>, CtlError> 
     Ok(Some(content))
 }
 
+/// The value an `--X` / `--no-X` pair of `listener ... add|update` flags
+/// gives a listener key: `Some(true)` for the first, `Some(false)` for the
+/// second, `None` when neither is given, so the key is left out (`add`) or
+/// left as it is (`update`). clap's `overrides_with` keeps only the last of
+/// the two, so they never arrive together.
+fn flag_pair(on: bool, off: bool) -> Option<bool> {
+    debug_assert!(!(on && off), "clap must keep only the last of a flag pair");
+    if on {
+        Some(true)
+    } else if off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Fold the two `sozu listener ... update` flags for the PROXY protocol
 /// sources into the patch field:
 ///
@@ -2742,6 +2794,25 @@ mod tests {
         ] {
             assert_eq!(count, 1, "one frontend of `wanted` per protocol");
         }
+    }
+}
+
+#[cfg(test)]
+mod flag_pair_tests {
+    use super::*;
+
+    /// An `--X` / `--no-X` pair folds into the three states of a listener
+    /// key: on, off, or absent. Absent matters for
+    /// `elide_client_forwarding_headers`, whose default is on: a listener
+    /// added without either flag must not carry `false`.
+    ///
+    /// To SEE THIS RED: make the last branch of `flag_pair` answer
+    /// `Some(false)`.
+    #[test]
+    fn a_flag_pair_folds_into_on_off_or_absent() {
+        assert_eq!(flag_pair(true, false), Some(true));
+        assert_eq!(flag_pair(false, true), Some(false));
+        assert_eq!(flag_pair(false, false), None);
     }
 }
 

@@ -507,6 +507,10 @@ message UpdateHttpListenerConfig {
     // HttpListenerConfig. An empty list lets any peer send one again.
     // Affects new connections only.
     optional ProxyProtocolTrustedSources proxy_protocol_trusted_sources = 46;
+    // Remove the forwarding headers a client sends instead of trusting them
+    // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
+    // next HTTP/2 stream.
+    optional bool elide_client_forwarding_headers   = 47;
 }
 
 // Partial-update patch for a running HTTPS listener.
@@ -628,6 +632,10 @@ message UpdateHttpsListenerConfig {
     // HttpListenerConfig. An empty list lets any peer send one again.
     // Affects new connections only.
     optional ProxyProtocolTrustedSources proxy_protocol_trusted_sources = 47;
+    // Remove the forwarding headers a client sends instead of trusting them
+    // — see HttpListenerConfig. Reaches the next HTTP/1.1 connection and the
+    // next HTTP/2 stream.
+    optional bool elide_client_forwarding_headers   = 48;
 }
 
 // The peers allowed to send a PROXY protocol header to a listener, as carried
@@ -866,6 +874,20 @@ message HttpListenerConfig {
     // default: any peer may send the header, as before this field existed, so
     // the listener must then be reachable by the trusted load balancer only.
     repeated string proxy_protocol_trusted_sources = 40;
+    // When true, the request headers a client could send to pose as a proxy
+    // in front of Sōzu are removed before the request is forwarded:
+    // `X-Forwarded-Proto`, `X-Forwarded-Port`, `X-Forwarded-Host`,
+    // `X-Real-IP` and the correlation header (`sozu_id_header`, `Sozu-Id` by
+    // default), plus any spelling of these or of `X-Forwarded-For` with `_`
+    // in place of `-`, which CGI and WSGI servers read as the same field.
+    // Sōzu then adds its own values, as `forwarded_headers`,
+    // `send_x_real_ip` and the correlation header say. The `X-Forwarded-For`
+    // and `Forwarded` chains are still extended, not replaced. On by
+    // default, for a listener that clients reach directly; behind a load
+    // balancer that sets these headers, set it to false so the backend keeps
+    // receiving them. An absent field reads as true.
+    // Default: true.
+    optional bool elide_client_forwarding_headers = 41 [default = true];
 }
 
 // details of an HTTPS listener
@@ -1068,6 +1090,9 @@ message HttpsListenerConfig {
     // HttpListenerConfig. Only read when `expect_proxy` is set. Empty: any
     // peer may send it.
     repeated string proxy_protocol_trusted_sources = 55;
+    // Remove the forwarding headers a client sends instead of trusting them
+    // — see HttpListenerConfig. Default: true.
+    optional bool elide_client_forwarding_headers = 56 [default = true];
 }
 
 // details of an TCP listener

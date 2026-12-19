@@ -2086,6 +2086,9 @@ impl ConfigState {
         if let Some(v) = patch.send_x_real_ip {
             listener.send_x_real_ip = Some(v);
         }
+        if let Some(v) = patch.elide_client_forwarding_headers {
+            listener.elide_client_forwarding_headers = Some(v);
+        }
         if let Some(v) = patch.h2c_prior_knowledge {
             listener.h2c_prior_knowledge = Some(v);
         }
@@ -2272,6 +2275,9 @@ impl ConfigState {
         }
         if let Some(v) = patch.send_x_real_ip {
             listener.send_x_real_ip = Some(v);
+        }
+        if let Some(v) = patch.elide_client_forwarding_headers {
+            listener.elide_client_forwarding_headers = Some(v);
         }
         if let Some(patch_answers) = patch.http_answers.as_ref() {
             merge_custom_http_answers(&mut listener.http_answers, patch_answers);
@@ -14087,6 +14093,96 @@ mod tests {
         assert_eq!(listener.send_x_real_ip, Some(true));
         // untouched
         assert_eq!(listener.front_timeout, 60);
+    }
+
+    /// A hot patch of `elide_client_forwarding_headers` on an HTTP or HTTPS
+    /// listener is recorded in the main state, which `listener list` and
+    /// `SaveState` read, and a later patch that does not name it leaves it
+    /// set. A listener added without the key keeps it absent, so its saved
+    /// state is unchanged.
+    ///
+    /// TO SEE THIS RED: drop either `patch.elide_client_forwarding_headers`
+    /// arm from `ConfigState::update_http_listener` or
+    /// `ConfigState::update_https_listener`.
+    #[test]
+    fn update_listener_elide_client_forwarding_headers_patch_applied_and_preserved() {
+        let http = SocketAddress::new_v4(0, 0, 0, 0, 8080);
+        let https = SocketAddress::new_v4(0, 0, 0, 0, 8443);
+        let mut state = ConfigState::new();
+        state
+            .dispatch(&RequestType::AddHttpListener(make_http_listener(http)).into())
+            .unwrap();
+        state
+            .dispatch(&RequestType::AddHttpsListener(make_https_listener(https)).into())
+            .unwrap();
+        assert_eq!(
+            state.http_listeners[&http.into()].elide_client_forwarding_headers,
+            None
+        );
+        assert_eq!(
+            state.https_listeners[&https.into()].elide_client_forwarding_headers,
+            None
+        );
+
+        state
+            .dispatch(
+                &RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                    address: http,
+                    elide_client_forwarding_headers: Some(true),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("HTTP update must succeed");
+        state
+            .dispatch(
+                &RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                    address: https,
+                    elide_client_forwarding_headers: Some(true),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("HTTPS update must succeed");
+        assert_eq!(
+            state.http_listeners[&http.into()].elide_client_forwarding_headers,
+            Some(true)
+        );
+        assert_eq!(
+            state.https_listeners[&https.into()].elide_client_forwarding_headers,
+            Some(true)
+        );
+
+        // A patch that does not name the key leaves it alone.
+        state
+            .dispatch(
+                &RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                    address: http,
+                    send_x_real_ip: Some(true),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("HTTP update must succeed");
+        assert_eq!(
+            state.http_listeners[&http.into()].elide_client_forwarding_headers,
+            Some(true)
+        );
+
+        state
+            .dispatch(
+                &RequestType::UpdateHttpsListener(UpdateHttpsListenerConfig {
+                    address: https,
+                    elide_client_forwarding_headers: Some(false),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("HTTPS update must succeed");
+        assert_eq!(
+            state.https_listeners[&https.into()].elide_client_forwarding_headers,
+            Some(false)
+        );
     }
 
     /// A hot patch of `h2c_prior_knowledge` on an HTTP listener is recorded in
