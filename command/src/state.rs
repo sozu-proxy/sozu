@@ -973,6 +973,19 @@ impl ConfigState {
         }
 
         let result = match request_type {
+            // This is to avoid the error message. These request types are
+            // worker-only / runtime-only and do not affect the persisted
+            // ConfigState (e.g., a worker-side global limit set via
+            // SetMaxConnectionsPerIp does NOT survive a worker restart;
+            // operators must mirror the change in the TOML to make it
+            // sticky). `RequestType::is_runtime_only`
+            // (`command/src/request.rs`) names them, and it is also what a
+            // state replay refuses: accepted here, recorded nowhere, never
+            // saved and never replayed. The arm comes first, so the two can
+            // not disagree: a request filed as a runtime order by mistake
+            // would no longer be recorded at all.
+            runtime_only if runtime_only.is_runtime_only() => Ok(()),
+
             RequestType::AddCluster(cluster) => self.add_cluster(cluster),
             RequestType::RemoveCluster(cluster_id) => self.remove_cluster(cluster_id),
             RequestType::AddHttpListener(listener) => self.add_http_listener(listener),
@@ -1023,38 +1036,9 @@ impl ConfigState {
             }
             RequestType::UpdateTcpListener(patch) => self.update_tcp_listener(patch),
             RequestType::UpdateUdpListener(patch) => self.update_udp_listener(patch),
-            RequestType::SetHealthCheck(set) => {
-                self.set_health_check(&set.cluster_id, &set.config)
-            }
+            RequestType::SetHealthCheck(set) => self.set_health_check(&set.cluster_id, &set.config),
             RequestType::SetProtectedHealthCheck(set) => self.set_protected_health_check(set),
             RequestType::RemoveHealthCheck(cluster_id) => self.remove_health_check(cluster_id),
-
-            // This is to avoid the error message. These request types are
-            // worker-only / runtime-only and do not affect the persisted
-            // ConfigState (e.g., a worker-side global limit set via
-            // SetMaxConnectionsPerIp does NOT survive a worker restart;
-            // operators must mirror the change in the TOML to make it
-            // sticky).
-            RequestType::Logging(_)
-            | RequestType::CountRequests(_)
-            | RequestType::Status(_)
-            | RequestType::SoftStop(_)
-            | RequestType::QueryCertificatesFromWorkers(_)
-            | RequestType::QueryClusterById(_)
-            | RequestType::QueryClustersByDomain(_)
-            | RequestType::QueryMetrics(_)
-            | RequestType::QueryClustersHashes(_)
-            | RequestType::ConfigureMetrics(_)
-            | RequestType::SetMetricDetail(_)
-            | RequestType::ReturnListenSockets(_)
-            | RequestType::SetMaxConnectionsPerIp(_)
-            | RequestType::QueryMaxConnectionsPerIp(_)
-            | RequestType::SetMaxConnectionsPerSubnet(_)
-            | RequestType::QueryMaxConnectionsPerSubnet(_)
-            | RequestType::SetMaxConnectionAttempts(_)
-            // an action on live sessions: never saved, never replayed
-            | RequestType::CloseSessions(_)
-            | RequestType::HardStop(_) => Ok(()),
 
             _other_request => Err(StateError::UndispatchableRequest),
         };
@@ -6150,10 +6134,13 @@ mod tests {
 
     use super::*;
     use crate::proto::command::{
-        ClientAuthMode, CloseSessions, CustomHttpAnswers, Header, HeaderPosition, HstsConfig,
-        LoadBalancingParams, PathRuleKind, RedirectPolicy, RedirectScheme, RequestHttpFrontend,
-        RequestTcpFrontend, RequestUdpFrontend, RulePosition, UdpListenerConfig,
-        UpdateUdpListenerConfig,
+        ClientAuthMode, CloseSessions, CountRequests, CustomHttpAnswers, HardStop, Header,
+        HeaderPosition, HstsConfig, ListWorkers, LoadBalancingParams, MetricsConfiguration,
+        PathRuleKind, QueryCertificatesFilters, QueryClusterByDomain, QueryClustersHashes,
+        QueryMaxConnectionsPerIp, QueryMaxConnectionsPerSubnet, QueryMetricsOptions,
+        RedirectPolicy, RedirectScheme, RequestHttpFrontend, RequestTcpFrontend,
+        RequestUdpFrontend, ReturnListenSockets, RulePosition, SetMetricDetail, SoftStop, Status,
+        UdpListenerConfig, UpdateUdpListenerConfig, UpgradeMain,
     };
 
     fn capture_test_logs(run: impl FnOnce() + Send + 'static) -> String {
@@ -8072,6 +8059,124 @@ mod tests {
             .dispatch(&RequestType::AddHttpFrontend(cascade_deny_route()).into())
             .expect("could not add the deny route");
         state
+    }
+
+    /// One request of each kind `RequestType::is_runtime_only` names.
+    fn runtime_orders() -> Vec<RequestType> {
+        vec![
+            RequestType::Logging(String::from("off")),
+            RequestType::CountRequests(CountRequests {}),
+            RequestType::Status(Status {}),
+            RequestType::SoftStop(SoftStop {}),
+            RequestType::HardStop(HardStop {}),
+            RequestType::ReturnListenSockets(ReturnListenSockets {}),
+            RequestType::CloseSessions(CloseSessions {
+                cluster_id: String::from("cascade_a"),
+                ..Default::default()
+            }),
+            RequestType::ConfigureMetrics(MetricsConfiguration::Disabled as i32),
+            RequestType::SetMetricDetail(SetMetricDetail::default()),
+            RequestType::SetMaxConnectionsPerIp(1),
+            RequestType::SetMaxConnectionsPerSubnet(1),
+            RequestType::SetMaxConnectionAttempts(1),
+            RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {}),
+            RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {}),
+            RequestType::QueryCertificatesFromWorkers(QueryCertificatesFilters::default()),
+            RequestType::QueryClusterById(String::from("cascade_a")),
+            RequestType::QueryClustersByDomain(QueryClusterByDomain::default()),
+            RequestType::QueryClustersHashes(QueryClustersHashes {}),
+            RequestType::QueryMetrics(QueryMetricsOptions::default()),
+        ]
+    }
+
+    /// An order on running workers is accepted by the state, so that the main
+    /// process fans it out, and recorded nowhere but in the census of
+    /// requests received: the state holds what it held, and saves what it
+    /// saved. That is what lets a replay refuse these
+    /// requests (`validate_request`, `bin/src/command/requests.rs`) without
+    /// losing anything a state can hold.
+    ///
+    /// To SEE THIS RED, take a request out of the runtime orders (move
+    /// `RequestType::HardStop(_)` to the third group of
+    /// `RequestType::is_runtime_only`): the `is_runtime_only` assertion fails
+    /// on `HardStop`. Or drop the runtime arm of `ConfigState::dispatch`:
+    /// `Logging must be accepted: State can not handle this request`.
+    #[test]
+    fn a_runtime_order_is_accepted_and_recorded_nowhere() {
+        let orders = runtime_orders();
+        let names: BTreeSet<&str> = orders.iter().map(format_request_type).collect();
+        assert_eq!(names.len(), orders.len(), "one request of each kind");
+        assert_eq!(names.len(), 19, "{names:?}");
+
+        let mut state = state_with_clusters_owning_every_object_kind(&["cascade_a", "cascade_b"]);
+        let mut before = state.clone();
+        let saved_before = state.generate_requests();
+        assert!(!saved_before.is_empty());
+        for order in orders {
+            assert!(order.is_runtime_only(), "{order:?}");
+            state
+                .dispatch(&order.clone().into())
+                .unwrap_or_else(|error| panic!("{order:?} must be accepted: {error}"));
+            // The census of requests received is the one thing that moves,
+            // by one, under the name of the request.
+            let name = format_request_type(&order);
+            assert_eq!(state.request_counts.get(name), Some(&1), "{name}");
+            before.request_counts.insert(name.to_owned(), 1);
+            assert!(state == before, "{order:?} changed the state");
+            assert_eq!(
+                state.generate_requests(),
+                saved_before,
+                "{order:?} changed what the state saves"
+            );
+        }
+    }
+
+    /// Nothing a state saves is a runtime order, so a replay that refuses
+    /// runtime orders replays a saved state whole. Requests the main process
+    /// serves alone are not runtime orders either: the state refuses those
+    /// itself.
+    ///
+    /// To SEE THIS RED, file a request the state records as a runtime order
+    /// (move `RequestType::AddBackend(_)` to the first group of
+    /// `RequestType::is_runtime_only`): the state records no backend any
+    /// more, this test stops on its fixture (`saved {"AddCluster",
+    /// "AddHttpFrontend", "AddHttpsFrontend", "AddTcpFrontend",
+    /// "AddUdpFrontend"}`), and fourteen other tests of the state fail with
+    /// it.
+    #[test]
+    fn a_saved_state_holds_no_runtime_order() {
+        let state = state_with_clusters_owning_every_object_kind(&["cascade_a", "cascade_b"]);
+        let saved = state.generate_requests();
+        let kinds: BTreeSet<&str> = saved
+            .iter()
+            .filter_map(|request| request.request_type.as_ref())
+            .map(format_request_type)
+            .collect();
+        assert!(
+            kinds.len() >= 6,
+            "the fixture must save several kinds of requests, saved {kinds:?}"
+        );
+        for request in &saved {
+            let request_type = request.request_type.as_ref().expect("a saved request");
+            assert!(!request_type.is_runtime_only(), "{request_type:?}");
+        }
+
+        for main_only in [
+            RequestType::SaveState(String::from("/tmp/state.json")),
+            RequestType::LoadState(String::from("/tmp/state.json")),
+            RequestType::ReloadConfiguration(String::new()),
+            RequestType::ListWorkers(ListWorkers {}),
+            RequestType::UpgradeMain(UpgradeMain {}),
+        ] {
+            assert!(!main_only.is_runtime_only(), "{main_only:?}");
+            assert!(
+                matches!(
+                    ConfigState::new().dispatch(&main_only.clone().into()),
+                    Err(StateError::UndispatchableRequest)
+                ),
+                "{main_only:?}"
+            );
+        }
     }
 
     /// A route that belongs to no cluster, on the hostname `cascade_a` serves.

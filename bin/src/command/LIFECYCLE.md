@@ -397,6 +397,19 @@ uses a `\n\0` separator (`ConfigState::write_requests_to_file`,
 the `usize`-prefixed channel framing (`Channel::write_delimited_message`,
 `command/src/channel.rs`).
 
+A state file carries configuration and nothing else. `ConfigState::dispatch`
+(`command/src/state.rs`) also accepts the requests that act on running workers
+or question them, recording nothing of them, so that a client's order is
+fanned out like any other: a stop, the return of the listen sockets, the
+closing of sessions, the log level, the metrics collection, a process-wide
+connection limit, every query (`RequestType::is_runtime_only`,
+`command/src/request.rs`). `SaveState` writes none of them, and `load_state`
+refuses each one it reads (`validate_replayable`, called by `validate_request`
+for `RequestOrigin::Replayed`): the record is skipped, logged at `warn`,
+counted in `config.load_skipped_invalid` and in the tally the client is sent.
+Replayed, one `HARD_STOP` or `SOFT_STOP` record stopped every worker of the
+instance, and at each start when the file was its `saved_state`.
+
 `load_state` and `load_static_config` are the two BULK apply paths: they
 scatter hundreds of independent entries onto ONE `GatheringTask`. Both
 gather through `PerEntryGatherer` (`requests.rs`), which keeps the

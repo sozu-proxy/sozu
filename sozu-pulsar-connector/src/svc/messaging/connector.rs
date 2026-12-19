@@ -497,6 +497,14 @@ impl PulsarConnector {
                     }
                 };
 
+                if !is_batchable(&request) {
+                    warn!(
+                        request = request.short_name(),
+                        "Received an order on running workers, which a batch of state cannot carry, skipping..."
+                    );
+                    continue;
+                }
+
                 if self.config.sozu.deduplicate {
                     // Check if the request is legit and write it on the batch file if it is the case.
                     // if the state returns an error when dispatching a request,
@@ -514,9 +522,64 @@ impl PulsarConnector {
     }
 }
 
+/// Whether a request consumed from the topic goes into the batch file.
+///
+/// A batch is applied by Sōzu as a state file (`LoadState`), and a state file
+/// carries configuration: listeners, clusters, frontends, backends,
+/// certificates, health checks. An order on running workers or a question to
+/// them (`RequestType::is_runtime_only`: a stop, the return of the listen
+/// sockets, the log level, a connection limit, a query) is not configuration.
+/// A Sōzu that predates this check replays such a record to every worker, so
+/// one `HardStop` message on the topic stopped them all; a current one refuses
+/// the record. The connector leaves it out of the batch either way, so that
+/// what a topic can do does not depend on the version of the proxy behind it.
+fn is_batchable(request: &Request) -> bool {
+    request
+        .request_type
+        .as_ref()
+        .is_some_and(|request_type| !request_type.is_runtime_only())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message of the topic that is an order on running workers never
+    /// reaches a batch file, and configuration does.
+    ///
+    /// To SEE THIS RED, make `is_batchable` answer for the presence of a
+    /// request alone (`request.request_type.is_some()`): the first assertion
+    /// fails on `HardStop`.
+    #[test]
+    fn an_order_on_running_workers_is_left_out_of_the_batch() {
+        use sozu_command_lib::proto::command::{
+            Cluster, HardStop, QueryMetricsOptions, ReturnListenSockets, SoftStop, Status,
+        };
+
+        for order in [
+            RequestType::HardStop(HardStop {}),
+            RequestType::SoftStop(SoftStop {}),
+            RequestType::ReturnListenSockets(ReturnListenSockets {}),
+            RequestType::Logging(String::from("off")),
+            RequestType::SetMaxConnectionsPerIp(1),
+            RequestType::Status(Status {}),
+            RequestType::QueryMetrics(QueryMetricsOptions::default()),
+        ] {
+            let request = Request::from(order);
+            assert!(!is_batchable(&request), "{}", request.short_name());
+        }
+        for configuration in [
+            RequestType::AddCluster(Cluster {
+                cluster_id: String::from("cluster_1"),
+                ..Default::default()
+            }),
+            RequestType::RemoveCluster(String::from("cluster_1")),
+        ] {
+            let request = Request::from(configuration);
+            assert!(is_batchable(&request), "{}", request.short_name());
+        }
+        assert!(!is_batchable(&Request { request_type: None }));
+    }
 
     #[test]
     fn client_retry_tuning_follows_the_retry_configuration() {
