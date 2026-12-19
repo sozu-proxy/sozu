@@ -356,14 +356,17 @@ impl Router {
         // target, so `admin.example.com.` is compared against the frontends of
         // `admin.example.com` it was routed to, never against a catch-all its
         // dot used to reach.
-        if self.patterns.any_rewritten() || !canonical_path::is_stable(path_b) {
-            self.refuse_divergent_path(
-                hostname_b,
-                path_b,
-                method,
-                headers,
-                selected.as_ref().map(Selected::rule),
-            )?;
+        //
+        // A target that selects no rule is never forwarded: it is answered 404
+        // whatever its readings select, so the check would only change that
+        // answer to a 400. It is skipped, which keeps a request for a host
+        // the listener does not serve, or for a path no frontend covers, from
+        // paying up to `MAX_CHECK_LOOKUPS` lookups of a long target that one
+        // HTTP/2 client can resend for a few bytes through its HPACK table.
+        if let Some(raw) = selected.as_ref().map(Selected::rule)
+            && (self.patterns.any_rewritten() || !canonical_path::is_stable(path_b))
+        {
+            self.refuse_divergent_path(hostname_b, path_b, method, headers, raw)?;
         }
 
         match selected {

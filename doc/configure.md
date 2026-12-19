@@ -3374,22 +3374,29 @@ client reach a protected path through another frontend. With an open `path =
 CVE-2019-9901 is the same class.
 
 Sōzu still routes on the bytes it received, and still forwards them unchanged.
-When some reading would change a request path, the router looks the request up
-again under each **reading** of the path, the ways a backend may decode and
-normalize it (below), and **answers 400 when one of them selects another
-frontend** than the path as received, or selects a frontend where the path as
-received selected none. Otherwise the request is served exactly as before.
-Every request therefore gets the frontend it got before this check existed, or
-a 400; the check never moves a request to another frontend. The one request
+When a request path selects a frontend and some reading would change it, the
+router looks the request up again under each **reading** of the path, the ways
+a backend may decode and normalize it (below), and **answers 400 when one of
+them selects another frontend** than the path as received, or none. Otherwise
+the request is served exactly as before. A path that selects no frontend is
+not checked: it is answered 404 and never forwarded, whatever its readings
+select, so no reading of it reaches a backend. Every request therefore gets
+the frontend it got before this check existed, or a 400; the check never moves
+a request to another frontend. The one request
 routed differently is a bare query, now looked up under `/` (below). Each refusal
 increments `http.path_divergence` and logs a `warn` line ``rejecting request:
 the path does not start with `/`, or a reading of it selects another
 frontend``, with the lengths of the authority and the path and never the path
 itself.
 
-The cost, measured in `lib/benches/router_lookup.rs`, whose lookup and
-allocation counts the unit test `a_lookup_allocates_what_the_raw_lookup_did`
-holds: on a listener where no `PREFIX` or `EQUALS` value is rewritten by a
+A path that selects no frontend, on a host the listener does not serve or
+outside every frontend of its host, costs its lookup alone, however long and
+irregular it is: an HTTP/2 client can resend a long `:path` for a few bytes
+through its HPACK table, and without this each such request would cost up to
+the 34 lookups below for a 404. A path that selects a frontend pays the
+check whoever sends it. The cost, measured in `lib/benches/router_lookup.rs`,
+whose lookup and allocation counts the unit test
+`a_lookup_allocates_what_the_raw_lookup_did` holds: on a listener where no `PREFIX` or `EQUALS` value is rewritten by a
 reading (see below), a path every reading leaves unchanged — the common case, a
 canonical path holding no `\` and no escape but `%00`, `%25`, `%3F` or `%23` —
 costs one scan of its bytes, and its lookup makes the same 2 allocations it
@@ -3659,10 +3666,11 @@ What a client can see change:
   bytes selected, in both directions: `/%61dmin/x` and `/%61dmin/../x` beside
   an `/admin` frontend, and `/admin/../public/x`, which the `/admin` frontend
   used to serve.
-- On a host without a catch-all frontend, a spelling that used to reach no
-  frontend and now has a reading that does is answered 400 instead of 404: with
-  only an `/api` frontend, `//api/x` was a 404 and is a 400, and `/api/../x`,
-  which the `/api` prefix used to serve, is a 400 too.
+- On a host without a catch-all frontend, a spelling that a frontend serves
+  and one of whose readings leaves it is answered 400: with only an `/api`
+  frontend, `/api/../x`, which the `/api` prefix used to serve, is a 400. A
+  spelling that reaches no frontend is still a 404, even when a reading of it
+  would reach one: `//api/x` is a 404, since it is never forwarded.
 - An encoded or backslash separator, or the escape of a reserved or non-ASCII
   byte, whose decoded reading enters or leaves a frontend is a 400:
   `/%2Fadmin/secret.txt`, `/x%2F..%2Fadmin/secret.txt`,
@@ -6638,7 +6646,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.infinite_loop.error`     | counter | proxy            | HTTP event loop safety breaker triggered                     |
 | `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while forwarding bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
-| `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `lib/src/protocol/mux/router.rs` |
+| `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `lib/src/protocol/mux/router.rs` |
 | `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |
