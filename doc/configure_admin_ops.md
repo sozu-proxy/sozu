@@ -196,9 +196,15 @@ the workload drops to a handful of in-flight streams.
 
 `h2_stream_shrink_ratio` (default `2`, minimum `2`) controls the
 shrink-back threshold: the Vec is shrunk when
-`total_slots > active_streams * ratio`. Tighten the ratio under
-memory-pressure investigations; loosen it on bursty topologies that
-prefer to keep the slots warm.
+`total_slots > active_streams * ratio`. The test runs when a stream is
+created and at the end of every pass over the connection, so a connection
+whose streams have all ended is back to `ratio` slots at once, not when it
+next opens a stream. Each slot holds two buffers of the worker's pool
+(`max_buffers`), which is what the shrink-back gives back: before it ran at
+the end of a pass, a few connections that had each opened
+`h2_max_concurrent_streams` streams could hold the whole pool while idle.
+Tighten the ratio under memory-pressure investigations; loosen it on bursty
+topologies that prefer to keep the slots warm.
 
 What to monitor: the Vec's effective size is not yet a public metric —
 the symptom is RSS growth on long-lived connections proportional to

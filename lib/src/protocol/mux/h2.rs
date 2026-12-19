@@ -10259,6 +10259,17 @@ impl<Front: SocketHandler> H2Shell<Front> {
     }
 }
 
+impl ConnectionH2 {
+    /// One past the highest slot of `Context::streams` this connection still
+    /// names, `0` when it names none: see `H2StreamTable::slots_named`
+    /// (`lib/src/protocol/mux/h2_stream_table.rs`). Read by
+    /// `Mux::release_idle_slots` (`lib/src/protocol/mux/mod.rs`), which drops
+    /// no slot below it.
+    pub(super) fn slots_named(&self) -> usize {
+        self.stream_table.slots_named()
+    }
+}
+
 #[cfg(test)]
 impl ConnectionH2 {
     /// Test-only setter: move `stream_id`'s liveness timestamp to `at`, and

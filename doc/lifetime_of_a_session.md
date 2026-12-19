@@ -368,6 +368,19 @@ session is counted and `check_limits` would admit a connection (room under
 counted session is alive, whose `decr` is still to come, so the backpressure a
 dry buffer pool applies while sessions hold the buffers is unchanged.
 
+Room also comes back while every counted session stays. An HTTP/2 connection
+holds two pool buffers per stream slot and hands them back without closing,
+when the pass that ended its streams is over (`Context::release_idle_slots`,
+`lib/src/protocol/mux/mod.rs`; see `lib/src/protocol/mux/LIFECYCLE.md` §6.4).
+A handful of connections with all their streams open can take the whole pool
+and a new connection then closes the gate; when the streams end, no `decr`
+runs and a session is still counted. The same turn therefore calls
+`Server::reopen_accept_gate_with_room`, which reopens a closed gate once
+`Server::has_room_for_a_session` holds again (the cap, the slab and the pool)
+and the connection count is under the threshold `decr` reopens at
+(`SessionManager::reopen_accept_gate_with_room`), so a gate closed at
+`max_connections` keeps its hysteresis.
+
 A refused connection is not necessarily dropped: `make_room_for_a_session`
 first evicts, in rounds of 1% of what the worker can hold (the lower of
 `max_connections` and the sessions the pool backs, at least one:

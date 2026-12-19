@@ -18,7 +18,7 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, ListenerType, RequestHttpFrontend,
-        SocketAddress, request::RequestType,
+        ServerConfig, SocketAddress, request::RequestType,
     },
 };
 
@@ -1073,10 +1073,21 @@ pub(crate) fn setup_h2_test(
     name: &str,
     nb_backends: usize,
 ) -> (Worker, Vec<AsyncBackend<SimpleAggregator>>, u16) {
+    setup_h2_test_with_config(name, nb_backends, |_| {})
+}
+
+/// [`setup_h2_test`] on a worker whose configuration `configure` adjusted
+/// first: the size of the buffer pool, the connection cap.
+pub(crate) fn setup_h2_test_with_config(
+    name: &str,
+    nb_backends: usize,
+    configure: impl FnOnce(&mut ServerConfig),
+) -> (Worker, Vec<AsyncBackend<SimpleAggregator>>, u16) {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
 
-    let (config, listeners, state) = Worker::empty_https_config(front_address.clone().into());
+    let (mut config, listeners, state) = Worker::empty_https_config(front_address.clone().into());
+    configure(&mut config);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
 
     worker.send_proxy_request_type(RequestType::AddHttpsListener(

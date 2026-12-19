@@ -20,6 +20,18 @@
 //! Each sends more resets on one connection than the pool can hold
 //! orphaned slots for, then asks for a valid request on that connection and
 //! on a second one, and both must be served.
+//!
+//! A slot given back is not yet a buffer given back: a recycled slot keeps
+//! its two buffers for the request that reuses it, and before
+//! `Context::release_idle_slots` (`lib/src/protocol/mux/mod.rs`) only
+//! `Context::create_stream` ever dropped one. A connection that opened many
+//! streams and then none kept every slot until it closed.
+//!
+//! * [`test_h2_streams_the_client_cancelled_give_their_buffers_back`] —
+//!   streams the CLIENT reset: one connection holds a small pool whole with
+//!   requests it never finishes, a new client is turned away, the first
+//!   cancels every stream and stays connected, and a new client must then be
+//!   served.
 
 use std::{
     io::{Read, Write},
@@ -28,9 +40,10 @@ use std::{
 };
 
 use super::h2_utils::{
-    H2_ERROR_PROTOCOL_ERROR, H2_ERROR_REFUSED_STREAM, H2_FLAG_END_STREAM, H2_FRAME_GOAWAY,
-    H2_FRAME_HEADERS, H2_FRAME_RST_STREAM, H2Frame, advance_one_frame, decode_status,
-    extract_rst_streams, h2_handshake, raw_h2_connection, setup_h2_test, teardown,
+    H2_CLIENT_PREFACE, H2_ERROR_PROTOCOL_ERROR, H2_ERROR_REFUSED_STREAM, H2_FLAG_ACK,
+    H2_FLAG_END_STREAM, H2_FRAME_GOAWAY, H2_FRAME_HEADERS, H2_FRAME_PING, H2_FRAME_RST_STREAM,
+    H2_FRAME_SETTINGS, H2Frame, advance_one_frame, decode_status, extract_rst_streams,
+    h2_handshake, raw_h2_connection, setup_h2_test, setup_h2_test_with_config, teardown,
 };
 use crate::tests::{State, repeat_until_error_or};
 
@@ -335,6 +348,184 @@ fn test_h2_content_length_resets_release_their_stream_slots() {
             1,
             "H2: streams reset for their Content-Length once linked give their slot back",
             try_h2_content_length_resets_release_their_stream_slots,
+        ),
+        State::Success,
+    );
+}
+
+// ============================================================================
+// Streams the client cancelled
+// ============================================================================
+
+/// A pool one connection can hold whole: its own buffer and thirty-one
+/// streams of two buffers each leave a single buffer, and a session needs
+/// two.
+const SMALL_POOL: u64 = 64;
+
+/// Requests the first connection leaves unfinished: more than
+/// [`SMALL_POOL`] backs, and fewer than one connection may hold open at once
+/// (`h2_max_concurrent_streams`, 100 by default), so a stream refused among
+/// them is refused for want of buffers.
+const HELD_STREAMS: u32 = 48;
+
+/// CANCEL (0x8), RFC 9113 §7.
+const H2_ERROR_CANCEL: u32 = 0x8;
+
+/// Whether the worker closed `stream`: EOF or a reset within a short wait,
+/// rather than a read that times out on a connection still open.
+fn closed_by_the_worker(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("the test client must take a read timeout");
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// A valid GET on a new connection, on stream 1: its `:status`, or `None`
+/// when the worker did not serve it. Unlike [`second_connection_status`] it
+/// answers `None`, instead of panicking, for a connection the worker turned
+/// away or left in its backlog.
+fn new_connection_status(front_addr: SocketAddr) -> Option<u16> {
+    let mut tls = raw_h2_connection(front_addr);
+    tls.write_all(H2_CLIENT_PREFACE).ok()?;
+    tls.write_all(&H2Frame::settings(&[]).encode()).ok()?;
+    tls.flush().ok()?;
+    let mut reader = FrameReader::new(&mut tls);
+    let greeted = reader.read_until(&mut tls, |frames| {
+        frames
+            .iter()
+            .any(|(kind, flags, _, _)| *kind == H2_FRAME_SETTINGS && flags & H2_FLAG_ACK == 0)
+    });
+    if !greeted {
+        return None;
+    }
+    tls.write_all(&H2Frame::settings_ack().encode()).ok()?;
+    get_status(&mut tls, &mut reader, 1)
+}
+
+/// One connection opens [`HELD_STREAMS`] requests it never finishes: a POST
+/// announcing a body that does not come. They hold the pool whole, which the
+/// streams refused for want of buffers show, and a new client is turned away
+/// at the accept gate, which closes. The connection then cancels every
+/// stream it still holds and stays connected, with a PING behind the resets
+/// whose acknowledgement says the worker has read them all.
+///
+/// From there the worker holds nothing for those streams, and a new client
+/// must be served. Before the fix it was not, for as long as the first
+/// connection stayed: its recycled slots kept their buffers, and the gate,
+/// reopened only by a session that closes, stayed shut.
+fn try_h2_streams_the_client_cancelled_give_their_buffers_back() -> State {
+    let (worker, backends, front_port) =
+        setup_h2_test_with_config("H2-SLOT-RELEASE-CANCELLED", 1, |config| {
+            config.max_buffers = SMALL_POOL;
+        });
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake(&mut tls);
+    let mut reader = FrameReader::new(&mut tls);
+
+    let stream_ids: Vec<u32> = (0..HELD_STREAMS).map(|i| 2 * i + 1).collect();
+    let mut burst = Vec::new();
+    for &stream_id in &stream_ids {
+        burst.extend(
+            H2Frame::headers(stream_id, post_with_length_five_block(), true, false).encode(),
+        );
+    }
+    tls.write_all(&burst).expect("the burst must be written");
+    tls.flush().expect("the burst must be flushed");
+    let all_settled = reader.read_until(&mut tls, |frames| {
+        stream_ids
+            .iter()
+            .all(|&stream_id| answered(frames, stream_id))
+    });
+    let resets = extract_rst_streams(&reader.frames);
+    let refused = resets
+        .iter()
+        .filter(|(_, code)| *code == H2_ERROR_REFUSED_STREAM)
+        .count();
+    let held: Vec<u32> = stream_ids
+        .iter()
+        .copied()
+        .filter(|stream_id| !resets.iter().any(|(id, _)| id == stream_id))
+        .collect();
+    let goaways_before = reader
+        .frames
+        .iter()
+        .filter(|(kind, _, _, _)| *kind == H2_FRAME_GOAWAY)
+        .count();
+
+    // The pool is held: a new client is turned away, and the gate closes.
+    let turned_away = TcpStream::connect(front_addr)
+        .map(|mut probe| closed_by_the_worker(&mut probe))
+        .unwrap_or(false);
+
+    // The first connection cancels what it holds, and stays.
+    let mut cancels = Vec::new();
+    for &stream_id in &held {
+        cancels.extend(H2Frame::rst_stream(stream_id, H2_ERROR_CANCEL).encode());
+    }
+    cancels.extend(H2Frame::ping(*b"released").encode());
+    tls.write_all(&cancels).expect("the resets must be written");
+    tls.flush().expect("the resets must be flushed");
+    let resets_read = reader.read_until(&mut tls, |frames| {
+        frames.iter().any(|(kind, flags, _, payload)| {
+            *kind == H2_FRAME_GOAWAY
+                || (*kind == H2_FRAME_PING && flags & H2_FLAG_ACK != 0 && payload == b"released")
+        })
+    });
+
+    let new_client_status = new_connection_status(front_addr);
+    // Pair: the first connection is still there, and still served.
+    let first_status = get_status(&mut tls, &mut reader, 2 * HELD_STREAMS + 1);
+    let goaways = reader
+        .frames
+        .iter()
+        .filter(|(kind, _, _, _)| *kind == H2_FRAME_GOAWAY)
+        .count();
+
+    println!(
+        "cancelled streams: all_settled={all_settled} held={} refused_stream={refused} \
+         goaways_before={goaways_before} turned_away={turned_away} resets_read={resets_read} \
+         new_client_status={new_client_status:?} first_connection_status={first_status:?} \
+         goaways={goaways}",
+        held.len()
+    );
+    let infra_ok = teardown(tls, front_port, worker, backends);
+    let premise = all_settled
+        && !held.is_empty()
+        && refused >= 1
+        && held.len() + refused == HELD_STREAMS as usize
+        && goaways_before == 0
+        && turned_away
+        && resets_read;
+    if infra_ok
+        && premise
+        && new_client_status == Some(200)
+        && first_status == Some(200)
+        && goaways == 0
+    {
+        State::Success
+    } else {
+        println!("cancelled streams - FAIL: infra_ok={infra_ok} premise={premise}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_streams_the_client_cancelled_give_their_buffers_back() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: streams the client cancelled give their buffers back while it stays connected",
+            try_h2_streams_the_client_cancelled_give_their_buffers_back,
         ),
         State::Success,
     );
