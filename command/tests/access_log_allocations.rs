@@ -10,14 +10,18 @@
 //!
 //! The record exercises every rendered field that has an allocating shape to
 //! avoid: both socket addresses, both ULIDs of the context, a frontend tag map
-//! followed by a user agent that needs escaping, an HTTP status, and an
-//! OpenTelemetry context. Two targets are measured, because they render
-//! through different paths: `file://` formats straight into its
+//! followed by a user agent that needs escaping, an authority and a path that
+//! need escaping too, an HTTP status, and an OpenTelemetry context. Two
+//! targets are measured, because they render through different paths:
+//! `file://` formats straight into its
 //! `MultiLineWriter`, `udp://` formats into the reused `LoggerBuffer` first.
 //!
 //! To SEE THIS RED, render the socket addresses with the public
 //! `AsString::as_string_or` again in `InnerLogger::log_access`: each line then
-//! allocates four times (a `String` per address, then its growth).
+//! allocates four times (a `String` per address, then its growth). Or build
+//! an escape in a `String` (`f.write_str(&format!("%{byte:02X}"))` in
+//! `write_percent_encoded`, `command/src/logging/display.rs`): each line then
+//! allocates 24 times, once per escaped byte.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -81,9 +85,18 @@ const WARM_UP: usize = 16;
 const MEASURED: usize = 64;
 
 /// A user agent holding every byte the renderer replaces (space, `[`, `]`)
-/// between spans it must copy verbatim.
-const USER_AGENT: &str = "Mozilla/5.0 [X11; Linux x86_64] curl/8.18.0";
-const ESCAPED_USER_AGENT: &str = "Mozilla/5.0_{X11;_Linux_x86_64}_curl/8.18.0";
+/// and bytes it writes `%XX` (a tab, a non-ASCII character) between spans it
+/// must copy verbatim.
+const USER_AGENT: &str = "Mozilla/5.0 [X11; Linux x86_64]\tcurl/8.18.0 caf\u{e9}";
+const ESCAPED_USER_AGENT: &str = "Mozilla/5.0_{X11;_Linux_x86_64}%09curl/8.18.0_caf%C3%A9";
+
+/// An authority and a path a client can send, each holding bytes the renderer
+/// writes `%XX`: a space, and a line separator and an ideographic space that
+/// a reader which decodes UTF-8 may split on.
+const AUTHORITY: &str = "example.com GET /admin 200";
+const ESCAPED_AUTHORITY: &str = "example.com%20GET%20/admin%20200";
+const PATH: &str = "/index.html\u{2028}next\u{3000}line";
+const ESCAPED_PATH: &str = "/index.html%E2%80%A8next%E3%80%80line";
 
 /// Everything a line borrows, built before the measured window: generating a
 /// ULID or building the tag map allocates, and must not be counted.
@@ -122,7 +135,7 @@ impl Fixture {
             "[{} {} cluster-1 backend-1] 127.0.0.1:49312 [::1]:8080 \
              1000μs/2000μs/3000μs/-/- 91 253 [env=prod, owner=team-a, user-agent={ESCAPED_USER_AGENT}] \
              Some(c49db9fb0f3cfc3320168d35aa769c45 d4f75b9c1e32aa03 -) HTTP \
-             example.com GET /index.html 200 | H1::Complete",
+             {ESCAPED_AUTHORITY} GET {ESCAPED_PATH} 200 | H1::Complete",
             self.session_id, self.request_id,
         )
     }
@@ -142,8 +155,8 @@ impl Fixture {
             protocol: "HTTP",
             endpoint: EndpointRecord::Http {
                 method: Some("GET"),
-                authority: Some("example.com"),
-                path: Some("/index.html"),
+                authority: Some(AUTHORITY),
+                path: Some(PATH),
                 status: Some(200),
                 reason: Some("OK"),
             },

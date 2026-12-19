@@ -68,7 +68,8 @@ use crate::{
         sessions::{
             ClientResult, ClientSession, EventSession, EventSessionResult, ListenerHandoffRecovery,
             OptionalClient, PausedClientSession, PausedWorkerSession, SessionSnapshotError,
-            WorkerResult, WorkerSession, display_or_unknown, wants_to_tick,
+            WorkerResult, WorkerSession, display_or_unknown, display_sanitized_kv_or_unknown,
+            wants_to_tick,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
@@ -1389,17 +1390,8 @@ impl CommandHub {
 
         if !self.event_reader_is_allowed(&peer_cred) {
             incr!(names::events_socket::REFUSED);
-            warn!(
-                "events socket: refusing a reader (uid={} gid={} pid={} comm={}), not in \
-                 events_socket_allowed_uids/gids",
-                display_or_unknown(peer_cred.uid),
-                display_or_unknown(peer_cred.gid),
-                display_or_unknown(peer_cred.pid),
-                peer_cred
-                    .pid
-                    .and_then(peer_comm)
-                    .unwrap_or_else(|| "unknown".to_owned()),
-            );
+            let comm = peer_cred.pid.and_then(peer_comm);
+            warn!("{}", refused_event_reader_line(&peer_cred, comm.as_deref()));
             return;
         }
 
@@ -4965,9 +4957,33 @@ pub(crate) fn peer_cred_from_stream(_stream: &UnixStream) -> PeerCred {
     PeerCred::default()
 }
 
+/// The line logged when a peer is refused on the events socket for not being
+/// in `events_socket_allowed_uids` / `events_socket_allowed_gids`.
+///
+/// `comm` is what [`peer_comm`] read, and the refused peer chose it: it goes
+/// through [`display_sanitized_kv_or_unknown`], like the `actor_comm` of an
+/// audit line, so that a peer named `a\nFAKE root ok` adds neither a line nor
+/// a `key=value` pair to the main process's log.
+fn refused_event_reader_line(peer_cred: &PeerCred, comm: Option<&str>) -> String {
+    format!(
+        "events socket: refusing a reader (uid={} gid={} pid={} comm={}), not in \
+         events_socket_allowed_uids/gids",
+        display_or_unknown(peer_cred.uid),
+        display_or_unknown(peer_cred.gid),
+        display_or_unknown(peer_cred.pid),
+        display_sanitized_kv_or_unknown(comm),
+    )
+}
+
 /// Read `/proc/<pid>/comm` to get the peer process's command name (up to
-/// 15 chars per kernel spec). Best-effort; returns `None` on any error.
+/// 15 bytes per kernel spec). Best-effort; returns `None` on any error.
 /// Cheap (one file read per accept, which happens once per sozu CLI invocation).
+///
+/// The bytes are the peer's own choice, the name of the file it was executed
+/// from or the argument of its last `prctl(PR_SET_NAME)`: any byte but NUL,
+/// a newline, a comma or an equals sign included. Only trailing line ends
+/// are trimmed here, so a caller that prints the value renders it through
+/// `display_sanitized_kv_or_unknown` (`bin/src/command/sessions.rs`).
 ///
 /// PID-reuse mitigation: between `getsockopt(SO_PEERCRED)` and this
 /// read, the peer PID could (a) exit and be recycled by the kernel, or
@@ -5098,6 +5114,68 @@ mod tests {
     use sozu_lib::metrics::METRICS;
 
     use sozu_command_lib::proto::command::{PathRule, RulePosition, filtered_metrics};
+
+    /// A process chooses its `comm`, newline included, and `peer_comm` hands
+    /// it over as it is: only a caller that sanitises it may print it.
+    ///
+    /// The thread names itself, which is what `prctl(PR_SET_NAME)` does, and
+    /// is looked up by its own thread id: `/proc/<tid>/comm` answers for a
+    /// thread as `/proc/<pid>/comm` does for a process.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_process_chooses_the_bytes_of_its_comm() {
+        const HOSTILE: &str = "a\nFAKE root ok";
+        let comm = std::thread::Builder::new()
+            .name(HOSTILE.to_owned())
+            .spawn(|| peer_comm(nix::unistd::gettid().as_raw()))
+            .expect("spawn the named thread")
+            .join()
+            .expect("join the named thread");
+        assert_eq!(comm.as_deref(), Some(HOSTILE));
+        // And the line that prints it holds neither its newline nor a pair.
+        let line = refused_event_reader_line(&PeerCred::default(), comm.as_deref());
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(line.contains("comm=a?FAKE root ok)"), "{line:?}");
+    }
+
+    /// The line of the report: a peer refused on the events socket whose
+    /// `comm` holds a newline wrote a second line in the main process's log,
+    /// `FAKE root ok), not in events_socket_allowed_uids/gids`.
+    ///
+    /// To SEE THIS RED, print `comm` as it is in `refused_event_reader_line`
+    /// (`comm.unwrap_or("unknown")`): the first assertion fails, `left`
+    /// holding `comm=a\nFAKE root ok)`, and
+    /// `a_process_chooses_the_bytes_of_its_comm` counts two lines. Through
+    /// `display_sanitized_or_unknown` instead, the second assertion fails,
+    /// `left` holding `comm=x) uid=0 gid=0)`.
+    #[test]
+    fn a_refused_reader_cannot_forge_a_log_line() {
+        let peer_cred = PeerCred {
+            uid: Some(30033),
+            gid: Some(30033),
+            pid: Some(10579),
+        };
+        assert_eq!(
+            refused_event_reader_line(&peer_cred, Some("a\nFAKE root ok")),
+            "events socket: refusing a reader (uid=30033 gid=30033 pid=10579 \
+             comm=a?FAKE root ok), not in events_socket_allowed_uids/gids"
+        );
+        assert_eq!(
+            refused_event_reader_line(&peer_cred, Some("x) uid=0 gid=0")),
+            "events socket: refusing a reader (uid=30033 gid=30033 pid=10579 \
+             comm=x) uid?0 gid?0), not in events_socket_allowed_uids/gids"
+        );
+        assert_eq!(
+            refused_event_reader_line(&peer_cred, Some("sozu")),
+            "events socket: refusing a reader (uid=30033 gid=30033 pid=10579 \
+             comm=sozu), not in events_socket_allowed_uids/gids"
+        );
+        assert_eq!(
+            refused_event_reader_line(&PeerCred::default(), None),
+            "events socket: refusing a reader (uid=unknown gid=unknown pid=unknown \
+             comm=unknown), not in events_socket_allowed_uids/gids"
+        );
+    }
 
     fn wait_for_eof(reader: &mut impl Read, resource: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(1);

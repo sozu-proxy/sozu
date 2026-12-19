@@ -473,11 +473,11 @@ impl ClientSession {
         crate::command::requests::rfc3339_utc(self.connect_ts)
     }
 
-    /// Render the captured `/proc/<pid>/comm` string, sanitized for audit
-    /// output (control chars stripped — `comm` is kernel-truncated but
-    /// cannot contain any tab/newline already). `"unknown"` when absent.
+    /// Render the captured `/proc/<pid>/comm` string for audit output,
+    /// through [`display_sanitized_kv_or_unknown`]: the peer chooses these
+    /// bytes. `"unknown"` when absent.
     pub fn actor_comm_display(&self) -> String {
-        display_sanitized_or_unknown(self.actor_comm.as_deref())
+        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
     }
 
     /// Render the resolved POSIX account name (`getpwuid_r(uid)`),
@@ -617,6 +617,37 @@ pub fn display_or_unknown<T: ToString>(value: Option<T>) -> String {
 pub fn display_sanitized_or_unknown(value: Option<&str>) -> String {
     match value {
         Some(s) => sanitize_for_audit(s),
+        None => String::from("unknown"),
+    }
+}
+
+/// Render the peer's `comm` (`peer_comm` in `bin/src/command/server.rs`), or
+/// any other value whose sender chooses every byte, for a line of
+/// `key=value` pairs. `None` → `"unknown"`.
+///
+/// A process names itself: `comm` is the name of the file it was executed
+/// from, or whatever it passed to `prctl(PR_SET_NAME)`, cut to 15 bytes. It
+/// can hold a newline, a tab, an escape, a comma or an equals sign. Through
+/// [`sanitize_for_audit`] alone, a client named `sh, actor_uid=0` would add
+/// an `actor_uid=0` pair of its own behind the real one on every audit line
+/// of its commands, and a reader that keeps the last value of a key would
+/// believe it. So this goes through [`sanitize_for_audit_kv`], which also
+/// replaces `,` and `=`.
+pub fn display_sanitized_kv_or_unknown(value: Option<&str>) -> String {
+    match value {
+        Some(s) => {
+            let sanitized = sanitize_for_audit_kv(s);
+            debug_assert!(
+                !sanitized.chars().any(is_unsafe_kv),
+                "a sanitised value holds no separator and no control"
+            );
+            debug_assert_eq!(
+                sanitized.chars().count(),
+                s.chars().count(),
+                "sanitising replaces characters one for one"
+            );
+            sanitized
+        }
         None => String::from("unknown"),
     }
 }
@@ -1677,6 +1708,85 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // the peer's `comm`: bytes the peer chose, on a line of key=value pairs
+    // -----------------------------------------------------------------
+
+    /// A process names itself, in 15 bytes, and `sh, actor_uid=0` is 15 of
+    /// them. A client of that name was run against a release build on
+    /// loopback: its audit lines read
+    /// `actor_uid=0, …, actor_comm=sh, actor_uid=0, client_id=1`, a second
+    /// `actor_uid` pair behind the real one.
+    ///
+    /// To SEE THIS RED, render the `comm` through `sanitize_for_audit` again
+    /// in `display_sanitized_kv_or_unknown`: its debug assertion "a sanitised
+    /// value holds no separator and no control" fires on the first call.
+    #[test]
+    fn a_comm_cannot_add_a_pair_of_its_own() {
+        let display = super::display_sanitized_kv_or_unknown;
+        assert_eq!(display(Some("sh, actor_uid=0")), "sh? actor_uid?0");
+        assert_eq!(display(Some("x actor_uid=0")), "x actor_uid?0");
+        assert_eq!(display(Some("a\nFAKE root ok")), "a?FAKE root ok");
+        assert_eq!(display(Some("a\tb\x1b[31m")), "a?b?[31m");
+        assert_eq!(display(Some("a\u{2028}b")), "a?b");
+        assert_eq!(display(None), "unknown");
+        // What a process is usually called goes through unchanged.
+        for comm in ["sozu", "sozu-cli", "python3.12", "kworker/0:1H", "(sd-pam)"] {
+            assert_eq!(display(Some(comm)), comm);
+        }
+    }
+
+    /// The same value, through the two sessions that print it.
+    ///
+    /// To SEE THIS RED, call `display_sanitized_or_unknown` again in either
+    /// `actor_comm_display`: the assertion on that session fails with
+    /// `left: "sh, actor_uid=0"`.
+    #[test]
+    fn a_session_renders_its_comm_without_a_second_pair() {
+        let peer_cred = PeerCred {
+            uid: Some(1000),
+            gid: Some(1001),
+            pid: Some(4242),
+        };
+        let hostile = || Some("sh, actor_uid=0".to_owned());
+
+        let (channel, _peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(32, 256).expect("could not generate client channels");
+        let client = ClientSession::new(
+            channel,
+            41,
+            Token(73),
+            peer_cred,
+            hostile(),
+            Some("operator".to_owned()),
+            Arc::from("/run/sozu/control.sock"),
+        );
+        assert_eq!(client.actor_comm_display(), "sh? actor_uid?0");
+
+        let (channel, _peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(32, 256).expect("could not generate reader channels");
+        let reader = super::EventSession::new(
+            channel,
+            7,
+            Token(74),
+            peer_cred,
+            hostile(),
+            Some("operator".to_owned()),
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        assert_eq!(reader.actor_comm_display(), "sh? actor_uid?0");
+        let line = reader.audit_context();
+        assert_eq!(line.matches("actor_uid=").count(), 1, "{line}");
+        assert!(
+            line.ends_with(
+                "actor_uid=1000 actor_gid=1001 actor_pid=4242 actor_user=operator \
+                 actor_comm=sh? actor_uid?0"
+            ),
+            "{line}"
+        );
+    }
+
+    // -----------------------------------------------------------------
     // oversized declared frame length: the supervisor must drop the peer
     // -----------------------------------------------------------------
 
@@ -2621,8 +2731,10 @@ impl EventSession {
         display_or_unknown(self.actor_gid)
     }
 
+    /// Same rendering as `ClientSession::actor_comm_display`: the reader
+    /// chooses the bytes of its `comm`.
     pub fn actor_comm_display(&self) -> String {
-        display_sanitized_or_unknown(self.actor_comm.as_deref())
+        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
     }
 
     pub fn actor_user_display(&self) -> String {
