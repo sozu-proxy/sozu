@@ -12,7 +12,9 @@ use sozu_command_lib::{
     certificate::CertificateError,
     channel::{Channel, ChannelError},
     config::{Config, ConfigError},
-    logging::{LogError, setup_logging_with_config},
+    logging::{
+        LogError, check_target, eprint_line, setup_default_logging, setup_logging_with_config,
+    },
     proto::{
         DisplayError,
         command::{Request, Response},
@@ -175,7 +177,11 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
 
     // prevent logging for json responses for a clean output
     if !args.json {
-        setup_logging_with_config(&config, "CTL").map_err(CtlError::SetupLogging)?;
+        if runs_as_a_service(&args.cmd) {
+            setup_logging_with_config(&config, "CTL").map_err(CtlError::SetupLogging)?;
+        } else {
+            setup_client_logging(&config, "CTL").map_err(CtlError::SetupLogging)?;
+        }
     }
 
     // If the command is `config check` then exit because if we are here, the configuration is valid
@@ -183,6 +189,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
         cmd: ConfigCmd::Check,
     } = args.cmd
     {
+        check_log_targets(&config).map_err(CtlError::SetupLogging)?;
         println!("Configuration file is valid");
         std::process::exit(0);
     }
@@ -226,6 +233,49 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     let mut command_manager = CommandManager::new(config, timeout, args.json)?;
 
     command_manager.handle_command(args.cmd)
+}
+
+/// Start the logger of a command that connects to the proxy, asks and leaves:
+/// on its standard output, at the level of the configuration.
+///
+/// `log_target` and `access_logs_target` say where the proxy writes, and such
+/// a command does not open them. Opening a `file://` target creates the file
+/// when it is missing and follows a symbolic link at its path, and a command
+/// is typed by root most of the time, while the log directory may belong to
+/// the account the proxy runs as. A command that opened the targets left
+/// there a log file owned by root, which the proxy could not open for
+/// writing, and created with root's rights the file a link of that account
+/// pointed to.
+pub(crate) fn setup_client_logging(config: &Config, tag: &str) -> Result<(), LogError> {
+    setup_default_logging(config.log_colored, &config.log_level, tag)
+}
+
+/// What `config check` tells of the two log targets, which it does not open:
+/// `check_target` (`command/src/logging/logs.rs`) only reads them.
+///
+/// The outcome is the one the proxy has at its start. A `log_target` it
+/// cannot use sends its logs to its standard output, with a line that says
+/// so, and an `access_logs_target` it cannot use stops it.
+fn check_log_targets(config: &Config) -> Result<(), LogError> {
+    if let Err(error) = check_target(&config.log_target) {
+        eprint_line(format_args!("{error}, defaulting to stdout"));
+    }
+    match &config.access_logs_target {
+        Some(target) => check_target(target),
+        None => Ok(()),
+    }
+}
+
+/// True for the subcommands that run as a service of their own, for as long
+/// as the proxy does. They keep the log targets of the configuration.
+fn runs_as_a_service(command: &SubCmd) -> bool {
+    match command {
+        #[cfg(feature = "connector-pulsar")]
+        SubCmd::Connector { .. } => true,
+        #[cfg(feature = "exporter-pulsar")]
+        SubCmd::Exporter { .. } => true,
+        _ => false,
+    }
 }
 
 /// The read timeout of a command, from `--timeout` or `ctl_command_timeout`

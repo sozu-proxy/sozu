@@ -108,6 +108,35 @@ Retention of the live log stream depends on the sink:
 - `tcp://` / `udp://`: forwarded to the remote collector; retention becomes the
   collector's responsibility. Confirm DPA coverage before routing logs to a
   third party.
+- `file://`: Sōzu appends to the file and keeps it open. Rotating and
+  retaining it are the operator's to arrange.
+
+A file Sōzu creates for a `file://` target is readable and writable by its
+owner and readable by its group, mode `0640`, which the umask can only narrow:
+the other accounts of the machine do not read the addresses of the clients. A
+file that exists keeps its mode: a log file created by a release up to 2.3.8
+is still `0644`, so run `chmod 640` on it. To let a log shipper that runs
+under another account read the log, give that account the file's group, or
+create the file beforehand with the mode you want.
+
+Sōzu follows a symbolic link at the path of a log file. Keep the directory of
+a log file writable only by root and by the account Sōzu runs as: whoever can
+write that directory can make Sōzu append its log to another file.
+
+The `sozu` commands (`sozu status`, `sozu state save`, …) never open these
+targets: a command writes its own log lines to its standard output, at
+`log_level`. `sozu connector pulsar` and `sozu exporter pulsar` run as
+services and do use them.
+
+`sozu config check` reads the two targets without opening them, so it creates
+no file and connects to no collector. It tells what the proxy will do at its
+start with a target that is not written as one (an unknown scheme, a `udp://`
+address that is not one), and with a `file://` path that is a directory or
+lies in a directory that does not exist: such a `log_target` is reported on
+the standard error and the configuration stays valid, because the proxy then
+logs to its standard output; such an `access_logs_target` is an error, because
+the proxy does not start. A file the proxy has no right to write, and a
+collector that does not answer, only show when the proxy starts.
 
 If logs egress beyond Clever Cloud infrastructure, the per-session ULID plus
 peer IP plus SNI combination is a durable cross-system correlator — treat it

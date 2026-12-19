@@ -2,10 +2,11 @@ use std::{
     cell::{Cell, RefCell},
     cmp, env,
     fmt::Arguments,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, Write, stderr, stdout},
     net::{SocketAddr, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     str::FromStr,
 };
@@ -832,9 +833,32 @@ fn target_or_default(target: &str) -> LoggerBackend {
     }
 }
 
-pub fn target_to_backend(target: &str) -> Result<LoggerBackend, LogError> {
+/// The mode of a log file Sōzu creates: its owner reads and writes it, its
+/// group reads it, the other users of the machine do not. Access logs hold
+/// the addresses of the clients and the targets they requested, and the logs
+/// at `debug` hold more.
+///
+/// It applies to the file a `file://` target creates. A file that exists
+/// keeps its mode, so a deployment that wants its logs readable by more
+/// users creates the file itself; the umask can only narrow this mode.
+pub const LOG_FILE_MODE: u32 = 0o640;
+
+/// A log target as the configuration writes it, read and not opened.
+enum LogTarget<'a> {
+    Stdout,
+    Udp(SocketAddr),
+    Tcp(&'a str),
+    Unix(&'a str),
+    File(&'a Path),
+}
+
+/// Read a log target without opening it: no file is created, no socket is
+/// bound or connected. [`target_to_backend`] opens what this returns, and
+/// [`check_target`] only looks at it, so the two cannot disagree on what a
+/// target names.
+fn parse_target(target: &str) -> Result<LogTarget<'_>, LogError> {
     if target == "stdout" {
-        return Ok(LoggerBackend::Stdout(stdout()));
+        return Ok(LogTarget::Stdout);
     }
 
     if let Some(addr) = target.strip_prefix("udp://") {
@@ -842,43 +866,107 @@ pub fn target_to_backend(target: &str) -> Result<LoggerBackend, LogError> {
             .parse::<SocketAddr>()
             .map_err(|e| LogError::InvalidSocketAddress(target.to_owned(), e))?;
 
-        let socket = UdpSocket::bind(("0.0.0.0", 0)).map_err(LogError::UdpBind)?;
-
-        return Ok(LoggerBackend::Udp(socket, address));
+        return Ok(LogTarget::Udp(address));
     }
 
     if let Some(addr) = target.strip_prefix("tcp://") {
-        let tcp_stream =
-            TcpStream::connect(addr).map_err(|e| LogError::TcpConnect(target.to_owned(), e))?;
-
-        return Ok(LoggerBackend::Tcp(tcp_stream));
+        return Ok(LogTarget::Tcp(addr));
     }
 
     if let Some(addr) = target.strip_prefix("unix://") {
-        let socket = UnixDatagram::unbound().map_err(LogError::CreateUnixSocket)?;
-
-        socket
-            .connect(addr)
-            .map_err(|e| LogError::ConnectToUnixSocket(target.to_owned(), e))?;
-
-        return Ok(LoggerBackend::Unix(socket));
+        return Ok(LogTarget::Unix(addr));
     }
 
     if let Some(addr) = target.strip_prefix("file://") {
-        let path = Path::new(addr);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| LogError::OpenFile(target.to_owned(), e))?;
-
-        return Ok(LoggerBackend::File(MultiLineWriter::new(file)));
+        return Ok(LogTarget::File(Path::new(addr)));
     }
 
     Err(LogError::InvalidLogTarget(
         target.to_owned(),
         "Log target is not parseable",
     ))
+}
+
+pub fn target_to_backend(target: &str) -> Result<LoggerBackend, LogError> {
+    match parse_target(target)? {
+        LogTarget::Stdout => Ok(LoggerBackend::Stdout(stdout())),
+        LogTarget::Udp(address) => {
+            let socket = UdpSocket::bind(("0.0.0.0", 0)).map_err(LogError::UdpBind)?;
+
+            Ok(LoggerBackend::Udp(socket, address))
+        }
+        LogTarget::Tcp(addr) => {
+            let tcp_stream =
+                TcpStream::connect(addr).map_err(|e| LogError::TcpConnect(target.to_owned(), e))?;
+
+            Ok(LoggerBackend::Tcp(tcp_stream))
+        }
+        LogTarget::Unix(addr) => {
+            let socket = UnixDatagram::unbound().map_err(LogError::CreateUnixSocket)?;
+
+            socket
+                .connect(addr)
+                .map_err(|e| LogError::ConnectToUnixSocket(target.to_owned(), e))?;
+
+            Ok(LoggerBackend::Unix(socket))
+        }
+        LogTarget::File(path) => {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(LOG_FILE_MODE)
+                .open(path)
+                .map_err(|e| LogError::OpenFile(target.to_owned(), e))?;
+
+            Ok(LoggerBackend::File(MultiLineWriter::new(file)))
+        }
+    }
+}
+
+/// Tell what can be told of a log target without opening it, for a command
+/// that reads the configuration of a proxy it is not: `sozu config check`.
+///
+/// Opening a target is not a check: [`target_to_backend`] creates a missing
+/// log file, follows a symbolic link at its path and connects to a collector.
+/// This creates nothing and connects to nothing. It refuses a target that is
+/// not written as one, and a `file://` target no account can open: its path
+/// is a directory, or the directory that would hold the file does not exist.
+/// Every target it refuses, [`target_to_backend`] refuses too. The reverse
+/// does not hold: a file the proxy has no right to write, or a collector that
+/// does not answer, is only found by the proxy at its start.
+pub fn check_target(target: &str) -> Result<(), LogError> {
+    match parse_target(target)? {
+        LogTarget::File(path) => {
+            check_log_file_path(path).map_err(|e| LogError::OpenFile(target.to_owned(), e))
+        }
+        LogTarget::Stdout | LogTarget::Udp(_) | LogTarget::Tcp(_) | LogTarget::Unix(_) => Ok(()),
+    }
+}
+
+/// The part of [`check_target`] that looks at the file system, with `stat`
+/// alone. The error is the one `open` gives the proxy.
+fn check_log_file_path(path: &Path) -> Result<(), IoError> {
+    let seen = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(IoError::from_raw_os_error(libc::EISDIR)),
+        // a file, a device, a FIFO or a socket: the proxy's to open
+        Ok(_) => Ok(()),
+        // nothing there, or a link to nothing: the proxy creates the file, in
+        // a directory that has to exist
+        Err(error) if error.kind() == IoErrorKind::NotFound => match path.parent() {
+            // a bare file name, created in the working directory
+            Some(parent) if parent.as_os_str().is_empty() => Ok(()),
+            Some(parent) => fs::metadata(parent).map(|_| ()),
+            // the empty path
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    match seen {
+        // the account that checks may not look there, which says nothing of
+        // the account the proxy runs as
+        Err(error) if error.kind() == IoErrorKind::PermissionDenied => Ok(()),
+        seen => seen,
+    }
 }
 
 #[macro_export]
@@ -1761,6 +1849,244 @@ mod tests {
              second_written={second_written}, captured={}, expected={}, decoded={decoded:?}",
             captured.len(),
             expected.len(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod log_file_tests {
+    //! What a `file://` target does to the file it names.
+
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        net::TcpListener,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        path::Path,
+    };
+
+    use super::{LOG_FILE_MODE, LoggerBackend, check_target, target_to_backend};
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat the log file").mode() & 0o7777
+    }
+
+    /// The umask of this process, read without changing it; `None` where
+    /// `/proc/self/status` does not give it.
+    fn umask() -> Option<u32> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Umask:"))?;
+        u32::from_str_radix(line.trim(), 8).ok()
+    }
+
+    fn open(path: &Path) -> LoggerBackend {
+        let target = format!("file://{}", path.display());
+        target_to_backend(&target).unwrap_or_else(|error| panic!("{target} must open: {error}"))
+    }
+
+    /// A log file Sōzu creates is for its owner and its group, whatever the
+    /// umask lets through: no other user reads it.
+    ///
+    /// TO SEE THIS RED: remove `.mode(LOG_FILE_MODE)` from `target_to_backend`.
+    /// Measured under a umask of `022`: `created 644`, where `640` is
+    /// expected.
+    #[test]
+    fn a_log_file_is_created_for_its_owner_and_its_group() {
+        assert_eq!(
+            LOG_FILE_MODE, 0o640,
+            "the mode `doc/configure.md` and the CHANGELOG give: change them together"
+        );
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("access.log");
+        assert!(!path.exists(), "the target creates the file");
+
+        let backend = open(&path);
+        assert!(
+            matches!(backend, LoggerBackend::File(_)),
+            "a file target is a file backend"
+        );
+        let mode = mode_of(&path);
+        assert_eq!(
+            mode & !LOG_FILE_MODE,
+            0,
+            "created {mode:o}: nothing beyond {LOG_FILE_MODE:o} may be set"
+        );
+        assert_eq!(mode & 0o600, 0o600, "created {mode:o}: its owner writes it");
+        if let Some(umask) = umask() {
+            assert_eq!(
+                mode,
+                LOG_FILE_MODE & !umask,
+                "created {mode:o} under the umask {umask:o}"
+            );
+        }
+    }
+
+    /// A file that exists keeps its mode, wider or narrower, and its content:
+    /// the operator who created it chose who reads it.
+    ///
+    /// TO SEE THIS RED: make `target_to_backend` set the mode of the file it
+    /// opened (`file.set_permissions(Permissions::from_mode(LOG_FILE_MODE))`).
+    /// Measured: `a file created 644 is now 640`.
+    #[test]
+    fn an_existing_log_file_keeps_its_mode_and_its_content() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for existing in [0o644, 0o600, 0o660] {
+            let path = directory.path().join(format!("existing-{existing:o}.log"));
+            fs::write(&path, b"written before\n").expect("create the file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(existing)).expect("set its mode");
+
+            let LoggerBackend::File(mut file) = open(&path) else {
+                panic!("a file target is a file backend");
+            };
+            file.write_all(b"written by the logger\n")
+                .expect("write a line");
+            file.flush().expect("flush");
+
+            let mode = mode_of(&path);
+            assert_eq!(
+                mode, existing,
+                "a file created {existing:o} is now {mode:o}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).expect("read the file"),
+                "written before\nwritten by the logger\n",
+                "the logger appends"
+            );
+        }
+    }
+
+    /// `check_target` reads a target and opens nothing: no file is created,
+    /// no link is followed to create one, a file that exists is left as it
+    /// is, and no collector is connected to.
+    ///
+    /// TO SEE THIS RED: make `check_target` open the target
+    /// (`target_to_backend(target).map(|_| ())`). Measured: `the check created
+    /// the log file`.
+    #[test]
+    fn a_check_opens_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = |name: &str| format!("file://{}", directory.path().join(name).display());
+
+        let absent = directory.path().join("absent.log");
+        check_target(&file("absent.log")).expect("a file to create in a directory that exists");
+        assert!(!absent.exists(), "the check created the log file");
+
+        let beyond = directory.path().join("beyond-the-link");
+        symlink(&beyond, directory.path().join("link.log")).expect("plant the link");
+        check_target(&file("link.log")).expect("a link to nothing, in a directory that exists");
+        assert!(!beyond.exists(), "the check created the target of the link");
+
+        let existing = directory.path().join("existing.log");
+        fs::write(&existing, b"written before\n").expect("create the file");
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).expect("set its mode");
+        check_target(&file("existing.log")).expect("a file that exists");
+        assert_eq!(mode_of(&existing), 0o600, "the check changed the mode");
+        assert_eq!(
+            fs::read(&existing).expect("read the file"),
+            b"written before\n",
+            "the check wrote to the file"
+        );
+
+        let collector = TcpListener::bind("127.0.0.1:0").expect("bind a collector");
+        collector.set_nonblocking(true).expect("nonblocking");
+        let address = collector.local_addr().expect("its address");
+        check_target(&format!("tcp://{address}")).expect("a TCP collector");
+        match collector.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("the check connected to the collector: {other:?}"),
+        }
+
+        // what the check cannot tell without opening, it leaves to the proxy
+        let socket = format!("unix://{}", directory.path().join("absent.sock").display());
+        check_target(&socket).expect("a socket the check does not connect to");
+        assert!(
+            target_to_backend(&socket).is_err(),
+            "the proxy itself cannot use a socket that does not exist"
+        );
+        check_target("stdout").expect("the standard output");
+        check_target("udp://127.0.0.1:9").expect("a UDP collector");
+
+        // a bare file name is created in the working directory, which exists
+        let bare = format!("sozu-log-check-{}.log", std::process::id());
+        check_target(&format!("file://{bare}")).expect("a bare file name");
+        assert!(!Path::new(&bare).exists(), "the check created {bare}");
+    }
+
+    /// What `check_target` refuses, the proxy cannot open either, and for the
+    /// same reason: the two give the same message. Nothing is created on the
+    /// way.
+    ///
+    /// TO SEE THIS RED: in `check_log_file_path`, accept a path whose
+    /// directory is missing (`Some(parent) => Ok(())` in place of the `stat`
+    /// of the parent). Measured: `file://…/missing/access.log must be
+    /// refused`. Dropping the `is_dir` arm gives the same line for the
+    /// directory, and `None => Ok(())` for the empty path.
+    #[test]
+    fn a_check_refuses_what_no_account_can_open() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| format!("file://{}", directory.path().join(name).display());
+        fs::create_dir(directory.path().join("a-directory")).expect("create a directory");
+        fs::write(directory.path().join("a-file"), b"").expect("create a file");
+
+        let refused = [
+            "gopher://collector".to_owned(),
+            "udp://not-an-address".to_owned(),
+            "file://".to_owned(),
+            at("missing/access.log"),
+            at("a-directory"),
+            at("a-file/access.log"),
+        ];
+        for target in &refused {
+            let Err(checked) = check_target(target) else {
+                panic!("{target} must be refused");
+            };
+            let Err(opened) = target_to_backend(target) else {
+                panic!("{target}: the check refuses a target the proxy opens");
+            };
+            assert_eq!(
+                checked.to_string(),
+                opened.to_string(),
+                "{target}: the check and the proxy give the same reason"
+            );
+        }
+        assert!(
+            !directory.path().join("missing").exists(),
+            "refusing a target created its directory"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("a-file")).expect("read the file"),
+            b"",
+            "refusing a target wrote to a file"
+        );
+    }
+
+    /// A directory the checking account may not search says nothing of the
+    /// account the proxy runs as: the target is not refused.
+    ///
+    /// TO SEE THIS RED: remove the `PermissionDenied` arm of
+    /// `check_log_file_path` and run the test as an account other than root,
+    /// which searches every directory. Measured under uid 30033: `a target
+    /// the checking account cannot look at must not be refused: could not
+    /// open log file …: Permission denied (os error 13)`.
+    #[test]
+    fn a_check_does_not_refuse_what_it_may_not_look_at() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let closed = directory.path().join("closed");
+        fs::create_dir(&closed).expect("create the directory");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("close it");
+
+        let target = format!("file://{}", closed.join("access.log").display());
+        let checked = check_target(&target);
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).expect("open it again");
+        if let Err(error) = checked {
+            panic!("a target the checking account cannot look at must not be refused: {error}");
+        }
+        assert!(
+            !closed.join("access.log").exists(),
+            "the check created the log file"
         );
     }
 }

@@ -1,15 +1,12 @@
 use std::time::{Duration, Instant};
 
-use sozu_command_lib::{
-    logging::setup_logging_with_config,
-    proto::command::{
-        ListWorkers, ProtectedHealthCheckPhase, QueryMetricsOptions,
-        QueryProtectedHealthCheckSupport, Request, Response, ResponseContent, ResponseStatus,
-        RunState, UpgradeMain, request::RequestType, response_content::ContentType,
-    },
+use sozu_command_lib::proto::command::{
+    ListWorkers, ProtectedHealthCheckPhase, QueryMetricsOptions, QueryProtectedHealthCheckSupport,
+    Request, Response, ResponseContent, ResponseStatus, RunState, UpgradeMain,
+    request::RequestType, response_content::ContentType,
 };
 
-use crate::ctl::{CommandManager, CtlError, create_channel};
+use crate::ctl::{CommandManager, CtlError, create_channel, setup_client_logging};
 
 /// Total time the main process has to confirm the protected health check
 /// protocol. It is its own budget: the global command timeout, which `0`
@@ -220,7 +217,7 @@ impl CommandManager {
                 worker.id,
                 std::thread::spawn(move || {
                     if let Err(e) =
-                        setup_logging_with_config(&config, &format!("UPGRADE-WRK-{}", worker.id))
+                        setup_client_logging(&config, &format!("UPGRADE-WRK-{}", worker.id))
                     {
                         error!("Could not setup logging: {}", e);
                     }

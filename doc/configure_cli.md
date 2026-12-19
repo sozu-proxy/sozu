@@ -9,6 +9,8 @@ You can specify its path by adding to your `config.toml`:
 command_socket = "path/to/your/command_folder/sock"
 ```
 
+A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention).
+
 ## Add a cluster with an http and https frontends
 
 First you need to create a new cluster with an id and a load balancing policy (`round_robin`, `random`,
