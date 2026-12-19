@@ -12,8 +12,14 @@
 //! runtime values when rendering. Variables with `or_elide_header: true`
 //! cause the surrounding header line to be dropped if the substituted value
 //! is empty (`%WWW_AUTHENTICATE` being the canonical case).
+//!
+//! A value substituted into a body is escaped for the kind of document the
+//! template declares (`BodyEscape`): several variables carry bytes the client
+//! chose (`%ROUTE` is its method, authority and path), and a body that a
+//! browser renders must not let those bytes become markup.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     rc::Rc,
@@ -69,7 +75,98 @@ pub struct TemplateVariable {
     valid_in_body: bool,
     valid_in_header: bool,
     or_elide_header: bool,
+    /// The value is a literal Sōzu writes itself (`null`, or a quoted string of
+    /// hexadecimal digits), meant to be read as a value by a script or a JSON
+    /// document: it is substituted as is in every body. Every other variable is
+    /// text, and is escaped for the body it lands in (`BodyEscape`).
+    literal: bool,
     typ: ReplacementType,
+}
+
+/// How a value is escaped when it is substituted into the body of a template.
+///
+/// The kind of document decides, and the template declares it with its
+/// `Content-Type` header (`BodyEscape::of_media_type`). A template that declares
+/// nothing is treated as markup: with no media type a browser sniffs the body,
+/// and Sōzu's own pages are HTML.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEscape {
+    /// HTML and XML: `&`, `<`, `>`, `"` and `'` become character references.
+    Markup,
+    /// JSON: the value is escaped as the inside of a string. `<`, `>` and `&`
+    /// are written `\u00XX` as well, so the result is also inert in markup.
+    Json,
+    /// Any other media type, `text/plain` among them: the value as it is.
+    Verbatim,
+}
+
+impl BodyEscape {
+    /// The escaping for the value of a `Content-Type` header.
+    fn of_media_type(content_type: &[u8]) -> Self {
+        let media_type = content_type
+            .split(|byte| *byte == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii()
+            .to_ascii_lowercase();
+        let media_type = media_type.as_slice();
+        if media_type == b"text/html"
+            || media_type.ends_with(b"/xml")
+            || media_type.ends_with(b"+xml")
+        {
+            BodyEscape::Markup
+        } else if media_type == b"application/json" || media_type.ends_with(b"+json") {
+            BodyEscape::Json
+        } else {
+            BodyEscape::Verbatim
+        }
+    }
+
+    /// What `byte` is replaced with, or `None` when it stays as it is.
+    fn replacement(self, byte: u8) -> Option<Cow<'static, str>> {
+        match (self, byte) {
+            (BodyEscape::Verbatim, _) => None,
+            (BodyEscape::Markup, b'&') => Some("&amp;".into()),
+            (BodyEscape::Markup, b'<') => Some("&lt;".into()),
+            (BodyEscape::Markup, b'>') => Some("&gt;".into()),
+            (BodyEscape::Markup, b'"') => Some("&quot;".into()),
+            (BodyEscape::Markup, b'\'') => Some("&#39;".into()),
+            (BodyEscape::Markup, _) => None,
+            (BodyEscape::Json, b'"') => Some("\\\"".into()),
+            (BodyEscape::Json, b'\\') => Some("\\\\".into()),
+            (BodyEscape::Json, b'<' | b'>' | b'&') | (BodyEscape::Json, 0x00..=0x1f) => {
+                Some(format!("\\u{byte:04x}").into())
+            }
+            (BodyEscape::Json, _) => None,
+        }
+    }
+
+    /// `value`, escaped. Borrowed when no byte of it needs escaping, which is
+    /// the common case: the answer then costs what it cost before.
+    fn apply(self, value: &[u8]) -> Cow<'_, [u8]> {
+        let Some(first) = value
+            .iter()
+            .position(|byte| self.replacement(*byte).is_some())
+        else {
+            return Cow::Borrowed(value);
+        };
+        let mut escaped = Vec::with_capacity(value.len() + 16);
+        escaped.extend_from_slice(&value[..first]);
+        for byte in &value[first..] {
+            match self.replacement(*byte) {
+                Some(replacement) => escaped.extend_from_slice(replacement.as_bytes()),
+                None => escaped.push(*byte),
+            }
+        }
+        // Post: escaping only ever adds bytes, and it leaves none of the bytes
+        // that open or close a tag.
+        debug_assert!(escaped.len() > value.len());
+        debug_assert!(
+            !escaped.iter().any(|byte| matches!(byte, b'<' | b'>')),
+            "an escaped value still carries a byte that opens or closes a tag"
+        );
+        Cow::Owned(escaped)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +180,10 @@ pub enum ReplacementType {
 pub struct Replacement {
     block_index: usize,
     or_elide_header: bool,
+    /// How the value is escaped. Always `BodyEscape::Verbatim` for a header: a
+    /// header value is not a document, and its own syntax is the template's
+    /// author's to respect.
+    escape: BodyEscape,
     typ: ReplacementType,
 }
 
@@ -222,6 +323,12 @@ impl Template {
         // specific Content-Length include it in their template; those
         // who don't get the bytes they wrote.
         let mut content_length_seen = false;
+        // How this template's body escapes what is substituted into it. The
+        // headers come before the body in the block sequence, so the answer is
+        // settled when the first body chunk is walked. No `Content-Type` line:
+        // markup. Lines that disagree: markup as well, which is the escaping a
+        // browser needs if it ends up rendering the body.
+        let mut body_escape: Option<BodyEscape> = None;
         for mut block in kawa.blocks.into_iter() {
             match &mut block {
                 Block::ChunkHeader(_) => return Err(TemplateError::UnsupportedStreaming),
@@ -241,6 +348,13 @@ impl Template {
                     {
                         keep_alive = false;
                     }
+                    if compare_no_case(key_data, b"content-type") {
+                        let declared = BodyEscape::of_media_type(val_data);
+                        body_escape = Some(match body_escape {
+                            Some(previous) if previous != declared => BodyEscape::Markup,
+                            _ => declared,
+                        });
+                    }
                     if compare_no_case(key_data, b"content-length") {
                         // Hand the operator's literal Content-Length over
                         // to the same `ContentLength` placeholder machinery
@@ -254,6 +368,7 @@ impl Template {
                         header_replacements.push(Replacement {
                             block_index: blocks.len(),
                             or_elide_header: false,
+                            escape: BodyEscape::Verbatim,
                             typ: ReplacementType::ContentLength,
                         });
                         blocks.push_back(block);
@@ -281,6 +396,7 @@ impl Template {
                                 header_replacements.push(Replacement {
                                     block_index: blocks.len(),
                                     or_elide_header: variable.or_elide_header,
+                                    escape: BodyEscape::Verbatim,
                                     typ: variable.typ,
                                 });
                                 break;
@@ -337,6 +453,11 @@ impl Template {
                                     body_replacements.push(Replacement {
                                         block_index: blocks.len(),
                                         or_elide_header: false,
+                                        escape: if variable.literal {
+                                            BodyEscape::Verbatim
+                                        } else {
+                                            body_escape.unwrap_or(BodyEscape::Markup)
+                                        },
                                         typ: variable.typ,
                                     });
                                     blocks.push_back(Block::Chunk(Chunk {
@@ -431,14 +552,18 @@ impl Template {
         for replacement in &self.body_replacements {
             match replacement.typ {
                 ReplacementType::Variable(var_index) => {
-                    let variable = &variables[var_index];
+                    let variable = replacement.escape.apply(&variables[var_index]);
                     body_size += variable.len();
                     blocks[replacement.block_index] = Block::Chunk(Chunk {
-                        data: Store::from_slice(variable),
+                        data: Store::from_slice(&variable),
                     })
                 }
                 ReplacementType::VariableOnce(var_index) => {
                     let variable = std::mem::take(&mut variables_once[var_index]);
+                    let variable = match replacement.escape.apply(&variable) {
+                        Cow::Borrowed(_) => variable,
+                        Cow::Owned(escaped) => escaped,
+                    };
                     body_size += variable.len();
                     blocks[replacement.block_index] = Block::Chunk(Chunk {
                         data: Store::from_vec(variable),
@@ -448,6 +573,13 @@ impl Template {
             }
         }
         for replacement in &self.header_replacements {
+            // A header value is substituted as it is: the escaping is the
+            // body's, and `Template::new` records none for a header.
+            debug_assert_eq!(
+                replacement.escape,
+                BodyEscape::Verbatim,
+                "a header replacement must not carry a body escaping"
+            );
             if let Block::Header(pair) = &mut blocks[replacement.block_index] {
                 match replacement.typ {
                     ReplacementType::Variable(var_index) => {
@@ -526,6 +658,8 @@ fn fallback() -> String {
         "\
 HTTP/1.1 404 Not Found\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -587,6 +721,8 @@ fn default_400() -> String {
         "\
 HTTP/1.1 400 Bad Request\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -635,6 +771,8 @@ fn default_401() -> String {
         "\
 HTTP/1.1 401 Unauthorized\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 WWW-Authenticate: %WWW_AUTHENTICATE\r
 Sozu-Id: %REQUEST_ID\r
@@ -660,6 +798,8 @@ fn default_403() -> String {
         "\
 HTTP/1.1 403 Forbidden\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -682,6 +822,8 @@ fn default_404() -> String {
         "\
 HTTP/1.1 404 Not Found\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -704,6 +846,8 @@ fn default_408() -> String {
         "\
 HTTP/1.1 408 Request Timeout\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -727,6 +871,8 @@ fn default_413() -> String {
         "\
 HTTP/1.1 413 Payload Too Large\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -750,6 +896,8 @@ fn default_421() -> String {
         "\
 HTTP/1.1 421 Misdirected Request\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -778,6 +926,8 @@ fn default_429() -> String {
         "\
 HTTP/1.1 429 Too Many Requests\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Retry-After: %RETRY_AFTER\r
 Sozu-Id: %REQUEST_ID\r
@@ -806,6 +956,8 @@ fn default_500() -> String {
         "\
 HTTP/1.1 500 Internal Server Error\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -828,6 +980,8 @@ fn default_502() -> String {
         "\
 HTTP/1.1 502 Bad Gateway\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -878,6 +1032,8 @@ fn default_503() -> String {
         "\
 HTTP/1.1 503 Service Unavailable\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -903,6 +1059,8 @@ fn default_504() -> String {
         "\
 HTTP/1.1 504 Gateway Timeout\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -928,6 +1086,8 @@ fn default_507() -> String {
         "\
 HTTP/1.1 507 Insufficient Storage\r
 Cache-Control: no-cache\r
+Content-Type: text/html; charset=utf-8\r
+X-Content-Type-Options: nosniff\r
 Connection: close\r
 Sozu-Id: %REQUEST_ID\r
 \r
@@ -1014,6 +1174,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let request_id = TemplateVariable {
@@ -1021,6 +1182,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let cluster_id = TemplateVariable {
@@ -1028,6 +1190,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let backend_id = TemplateVariable {
@@ -1035,6 +1198,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let duration = TemplateVariable {
@@ -1042,6 +1206,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let capacity = TemplateVariable {
@@ -1049,6 +1214,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
         let phase = TemplateVariable {
@@ -1056,6 +1222,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         };
 
@@ -1064,6 +1231,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         };
         let message = TemplateVariable {
@@ -1071,6 +1239,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: false,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         };
         let template_name = TemplateVariable {
@@ -1078,6 +1247,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         };
         let www_authenticate = TemplateVariable {
@@ -1086,6 +1256,7 @@ impl HttpAnswers {
             valid_in_header: true,
             // empty realm → drop the `WWW-Authenticate` header line entirely
             or_elide_header: true,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         };
         let retry_after = TemplateVariable {
@@ -1097,6 +1268,7 @@ impl HttpAnswers {
             // the per-(cluster, source-IP) limit, so we elide instead of
             // rendering a literal zero.
             or_elide_header: true,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         };
         let successfully_parsed = TemplateVariable {
@@ -1104,6 +1276,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: false,
             or_elide_header: false,
+            literal: true,
             typ: ReplacementType::Variable(0),
         };
         let partially_parsed = TemplateVariable {
@@ -1111,6 +1284,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: false,
             or_elide_header: false,
+            literal: true,
             typ: ReplacementType::Variable(0),
         };
         let invalid = TemplateVariable {
@@ -1118,6 +1292,7 @@ impl HttpAnswers {
             valid_in_body: true,
             valid_in_header: false,
             or_elide_header: false,
+            literal: true,
             typ: ReplacementType::Variable(0),
         };
 
@@ -1650,8 +1825,8 @@ mod tests {
     use kawa::BodySize;
 
     use super::{
-        HttpAnswers, ReplacementType, Template, TemplateError, TemplateVariable, legacy_to_map,
-        merge_legacy_into_map,
+        BodyEscape, DefaultAnswerStream, HttpAnswers, ReplacementType, Template, TemplateError,
+        TemplateVariable, legacy_to_map, merge_legacy_into_map,
     };
     use crate::protocol::http::DefaultAnswer;
 
@@ -1742,6 +1917,7 @@ mod tests {
             valid_in_body: true,
             valid_in_header: true,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::Variable(0),
         }
     }
@@ -1752,6 +1928,7 @@ mod tests {
             valid_in_body: false,
             valid_in_header: true,
             or_elide_header: true,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         }
     }
@@ -1762,6 +1939,7 @@ mod tests {
             valid_in_body: true,
             valid_in_header: false,
             or_elide_header: false,
+            literal: false,
             typ: ReplacementType::VariableOnce(0),
         }
     }
@@ -2334,5 +2512,330 @@ mod tests {
             new_map.contains_key("404"),
             "legacy 404 must fill in when new map does not define one"
         );
+    }
+
+    /// The body of a rendered answer.
+    fn body_of(rendered: &DefaultAnswerStream) -> String {
+        let buf = rendered.storage.buffer();
+        let mut body = Vec::new();
+        for block in &rendered.blocks {
+            if let kawa::Block::Chunk(kawa::Chunk { data }) = block {
+                body.extend_from_slice(data.data(buf));
+            }
+        }
+        String::from_utf8(body).expect("the body is UTF-8")
+    }
+
+    /// The values of the header `name` in a rendered answer, elided lines left out.
+    fn headers_of(rendered: &DefaultAnswerStream, name: &str) -> Vec<String> {
+        let buf = rendered.storage.buffer();
+        rendered
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                kawa::Block::Header(pair)
+                    if !pair.is_elided()
+                        && pair.key.data(buf).eq_ignore_ascii_case(name.as_bytes()) =>
+                {
+                    Some(String::from_utf8_lossy(pair.val.data(buf)).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What a client can put in a request target, and what must not reach a page as is.
+    const HOSTILE_ROUTE: &str = "GET h/<script>alert('x')</script>?a=1&b=\"2\"";
+
+    /// A body a browser renders as markup never receives the client's bytes as markup,
+    /// whether the template says it is HTML, says it is XML, or says nothing. The
+    /// template's `Content-Length`, 13 for its literal body, is rewritten to count the
+    /// escaped bytes.
+    ///
+    /// TO SEE THIS RED: in `Template::fill`, substitute `&variables[var_index]` without
+    /// `replacement.escape.apply`. The body then carries `<script>alert('x')</script>`.
+    #[test]
+    fn a_markup_body_escapes_the_bytes_the_client_chose() {
+        for content_type in [
+            "",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "content-type:   TEXT/HTML\r\n",
+            "Content-Type: application/xhtml+xml\r\n",
+            "Content-Type: image/svg+xml\r\n",
+            "Content-Type: text/xml\r\n",
+        ] {
+            let answer = format!(
+                "HTTP/1.1 404 Not Found\r\n{content_type}Content-Length: 13\r\n\r\n<p>%ROUTE</p>"
+            );
+            let template =
+                Template::new(Some(404), &answer, &[body_route()]).expect("template compiles");
+            let rendered = template.fill(&[HOSTILE_ROUTE.as_bytes().to_vec()], &mut []);
+            let body = body_of(&rendered);
+            assert_eq!(
+                body,
+                "<p>GET h/&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;?a=1&amp;b=&quot;2&quot;</p>",
+                "with {content_type:?}"
+            );
+            assert_eq!(
+                headers_of(&rendered, "Content-Length"),
+                [body.len().to_string()],
+                "the length must count the escaped bytes, with {content_type:?}"
+            );
+            assert_eq!(rendered.body_size, BodySize::Length(body.len()));
+        }
+    }
+
+    /// A JSON body receives the value as the inside of a string: a quote or a backslash
+    /// from the client cannot end the string, and the result is inert if a browser
+    /// renders it as markup anyway.
+    ///
+    /// TO SEE THIS RED: in `BodyEscape::of_media_type`, answer `BodyEscape::Markup` for
+    /// `application/json`. The body then carries `&quot;` where JSON wants `\"`.
+    #[test]
+    fn a_json_body_escapes_the_value_as_a_string() {
+        for content_type in [
+            "application/json",
+            "Application/JSON; charset=utf-8",
+            "application/problem+json",
+        ] {
+            let answer = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: {content_type}\r\n\r\n{{\"route\":\"%ROUTE\"}}"
+            );
+            let template =
+                Template::new(Some(404), &answer, &[body_route()]).expect("template compiles");
+            let route = b"GET h/a\"b\\c<d>&e\x01\n".to_vec();
+            let rendered = template.fill(&[route], &mut []);
+            assert_eq!(
+                body_of(&rendered),
+                r#"{"route":"GET h/a\"b\\c\u003cd\u003e\u0026e\u0001\u000a"}"#,
+                "with {content_type:?}"
+            );
+        }
+    }
+
+    /// Any other media type is not a document a browser renders as markup: the value
+    /// is substituted as it is, as it always was.
+    ///
+    /// TO SEE THIS RED: in `BodyEscape::of_media_type`, answer `BodyEscape::Markup` in
+    /// the last branch. The `text/plain` body then reads `route=GET h/&lt;script&gt;…`.
+    #[test]
+    fn any_other_media_type_keeps_the_value_as_it_is() {
+        for content_type in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/octet-stream",
+        ] {
+            let answer = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: {content_type}\r\n\r\nroute=%ROUTE"
+            );
+            let template =
+                Template::new(Some(404), &answer, &[body_route()]).expect("template compiles");
+            let rendered = template.fill(&[HOSTILE_ROUTE.as_bytes().to_vec()], &mut []);
+            assert_eq!(
+                body_of(&rendered),
+                format!("route={HOSTILE_ROUTE}"),
+                "with {content_type:?}"
+            );
+        }
+    }
+
+    /// `Content-Type` lines that disagree leave the reader of the answer to choose: the
+    /// body is escaped as markup, which is what a browser needs if it renders it.
+    ///
+    /// TO SEE THIS RED: in `Template::new`, let the last `Content-Type` line win
+    /// (`Some(previous) if previous != declared => declared`). The first body is then
+    /// escaped as JSON, `\u003ca\u003e`.
+    #[test]
+    fn content_type_lines_that_disagree_escape_as_markup() {
+        let answer = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\
+                      Content-Type: application/json\r\n\r\n%ROUTE";
+        let template =
+            Template::new(Some(404), answer, &[body_route()]).expect("template compiles");
+        let rendered = template.fill(&[b"<a>".to_vec()], &mut []);
+        assert_eq!(body_of(&rendered), "&lt;a&gt;");
+
+        // Lines that agree keep their escaping.
+        let answer = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\
+                      Content-Type: text/plain; charset=utf-8\r\n\r\n%ROUTE";
+        let template =
+            Template::new(Some(404), answer, &[body_route()]).expect("template compiles");
+        let rendered = template.fill(&[b"<a>".to_vec()], &mut []);
+        assert_eq!(body_of(&rendered), "<a>");
+    }
+
+    /// The escaping is the body's. The same variable in a header of the same template
+    /// is substituted as it is.
+    ///
+    /// TO SEE THIS RED: in `Template::new`, record `BodyEscape::Markup` for a header
+    /// replacement. The `debug_assert_eq!` of the header loop in `Template::fill` then
+    /// fails with "a header replacement must not carry a body escaping", here and in
+    /// five other tests of this module.
+    #[test]
+    fn a_header_value_is_not_escaped() {
+        let answer = "HTTP/1.1 404 Not Found\r\nX-Route: %ROUTE\r\n\r\n%ROUTE";
+        let template =
+            Template::new(Some(404), answer, &[body_route()]).expect("template compiles");
+        let rendered = template.fill(&[b"GET h/<a>&".to_vec()], &mut []);
+        assert_eq!(headers_of(&rendered, "X-Route"), ["GET h/<a>&"]);
+        assert_eq!(body_of(&rendered), "GET h/&lt;a&gt;&amp;");
+    }
+
+    /// A value with nothing to escape is not copied.
+    ///
+    /// TO SEE THIS RED: in `BodyEscape::apply`, return `Cow::Owned(value.to_vec())`
+    /// where no byte needs escaping. The first `matches!` then fails.
+    #[test]
+    fn a_value_with_nothing_to_escape_is_borrowed() {
+        for escape in [BodyEscape::Markup, BodyEscape::Json, BodyEscape::Verbatim] {
+            assert!(matches!(
+                escape.apply(b"GET example.com/a/b?c=d"),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+        assert!(matches!(
+            BodyEscape::Verbatim.apply(HOSTILE_ROUTE.as_bytes()),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            BodyEscape::Markup.apply(b"a&b"),
+            std::borrow::Cow::Owned(_)
+        ));
+    }
+
+    /// Every answer Sōzu can select, and the fallback page, rendered from the built-in
+    /// templates with markup in every value a request or the configuration can supply:
+    /// no page carries that markup, every page says it is HTML and forbids sniffing,
+    /// and the values that are literals for the page's script are still literals.
+    ///
+    /// TO SEE THIS RED: mark `ROUTE` as `literal: true` in `HttpAnswers::template`, and
+    /// the first page rendered, the 400, fails with "the 400 page carries markup from a
+    /// value". Or remove the `Content-Type` line of one built-in template, `fallback`
+    /// among them: that page fails with "must say what it is".
+    #[test]
+    fn no_built_in_page_carries_markup_from_a_request() {
+        const MARKUP: &str = "<i>pwn</i>";
+        let hostile = || format!("x{MARKUP}&\"'");
+        // What every page must hold, whichever template rendered it.
+        let check_page = |page: &str, rendered: &DefaultAnswerStream| {
+            let body = body_of(rendered);
+            assert!(
+                !body.contains(MARKUP),
+                "the {page} page carries markup from a value: {body}"
+            );
+            assert!(
+                body.contains("GET h/x&lt;i&gt;pwn&lt;/i&gt;&amp;&quot;&#39;"),
+                "the {page} page must show the route, escaped: {body}"
+            );
+            assert_eq!(
+                headers_of(rendered, "Content-Type"),
+                ["text/html; charset=utf-8"],
+                "the {page} page must say what it is"
+            );
+            assert_eq!(
+                headers_of(rendered, "X-Content-Type-Options"),
+                ["nosniff"],
+                "the {page} page must forbid sniffing"
+            );
+        };
+        let phase = kawa::ParsingPhaseMarker::Headers;
+        let answers = HttpAnswers::new(&BTreeMap::new()).expect("built-in templates parse");
+        let all = [
+            DefaultAnswer::Answer301 {
+                location: hostile(),
+            },
+            DefaultAnswer::Answer302 {
+                location: hostile(),
+            },
+            DefaultAnswer::Answer308 {
+                location: hostile(),
+            },
+            DefaultAnswer::Answer400 {
+                message: hostile(),
+                phase,
+                successfully_parsed: "\"47 45 54\"".to_owned(),
+                partially_parsed: "null".to_owned(),
+                invalid: "null".to_owned(),
+            },
+            DefaultAnswer::Answer401 {
+                www_authenticate: Some("Basic realm=\"x\"".to_owned()),
+            },
+            DefaultAnswer::Answer403 {},
+            DefaultAnswer::Answer404 {},
+            DefaultAnswer::Answer408 {
+                duration: hostile(),
+            },
+            DefaultAnswer::Answer413 {
+                message: hostile(),
+                phase,
+                capacity: 1,
+            },
+            DefaultAnswer::Answer421 {},
+            DefaultAnswer::Answer429 {
+                retry_after: Some(1),
+            },
+            DefaultAnswer::Answer500 {},
+            DefaultAnswer::Answer502 {
+                message: hostile(),
+                phase,
+                successfully_parsed: "\"47 45 54\"".to_owned(),
+                partially_parsed: "null".to_owned(),
+                invalid: "null".to_owned(),
+            },
+            DefaultAnswer::Answer503 { message: hostile() },
+            DefaultAnswer::Answer504 {
+                duration: hostile(),
+            },
+            DefaultAnswer::Answer507 {
+                phase,
+                message: hostile(),
+                capacity: 1,
+            },
+        ];
+
+        let mut pages = 0;
+        for answer in all {
+            let literals = matches!(
+                answer,
+                DefaultAnswer::Answer400 { .. } | DefaultAnswer::Answer502 { .. }
+            );
+            let (status, _, rendered) = answers.get(
+                answer,
+                "01M2WV005MHC6FDKVS19000JFY".to_owned(),
+                Some(&hostile()),
+                Some(&hostile()),
+                format!("GET h/{}", hostile()),
+            );
+            let body = body_of(&rendered);
+            if body.is_empty() {
+                assert!(matches!(status, 301 | 302 | 308), "{status} has no body");
+                continue;
+            }
+            pages += 1;
+            check_page(&status.to_string(), &rendered);
+            if literals {
+                assert!(
+                    body.contains("let p1 = \"47 45 54\";"),
+                    "the {status} page must keep the literal its script reads: {body}"
+                );
+            }
+        }
+        assert_eq!(
+            pages, 13,
+            "every answer with a page must have been rendered"
+        );
+
+        // The fallback page answers for a template that could not be found. No
+        // `DefaultAnswer` selects it while every built-in name has its template, so
+        // it is rendered directly, with the values `HttpAnswers::template` gives it:
+        // route, request and cluster, then location and template name.
+        let rendered = answers.fallback.fill(
+            &[
+                format!("GET h/{}", hostile()).into_bytes(),
+                b"01M2WV005MHC6FDKVS19000JFY".to_vec(),
+                hostile().into_bytes(),
+            ],
+            &mut [hostile().into_bytes(), hostile().into_bytes()],
+        );
+        check_page("fallback", &rendered);
     }
 }
