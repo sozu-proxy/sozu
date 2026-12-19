@@ -2,14 +2,21 @@
 
 Static fixtures (certificates, sample HTTP bodies) consumed by unit and
 integration tests. Production builds do NOT embed or rely on any file
-in this directory.
+in this directory, and must not: every private key here is public.
+
+`certificate.pem`, `certificate_chain.pem` and `key.pem` were the
+exception until the default certificate became a per-process one: they
+were compiled into every binary and served to any SNI no certificate
+covered. That certificate is now generated at startup
+(`DEFAULT_CERTIFICATES` in `lib/src/tls.rs`); keep any new `include_str!`
+or `include_bytes!` of this directory inside `#[cfg(test)]` code.
 
 ## Certificates
 
 | File                   | CN / SANs                                                      | Purpose                                  |
 |------------------------|----------------------------------------------------------------|------------------------------------------|
-| `certificate.pem`      | legacy sample                                                  | historical; avoid in new tests           |
-| `certificate_chain.pem`| legacy sample chain                                            | historical; avoid in new tests           |
+| `certificate.pem`      | CN=`lolcatho.st`, no SAN, RSA 4096                             | historical; avoid in new tests           |
+| `certificate_chain.pem`| the same certificate again                                     | historical; avoid in new tests           |
 | `cert_test.pem`        | legacy sample                                                  | historical; avoid in new tests           |
 | `local-certificate.pem`| CN=`localhost`, SAN=`localhost`                                | single-SNI happy-path tests              |
 | `multi-sni-cert.pem`   | CN=`foo.example.com`, SANs=`localhost`, `foo.example.com`, `bar.example.com`, `baz.example.com` | SNI routing / tenant-isolation E2E tests |
