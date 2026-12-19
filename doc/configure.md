@@ -3226,9 +3226,12 @@ changes behaviour on upgrade; workers that predate the key ignore it and keep
 trusting the client.
 
 The key is runtime-patchable through the `elide_client_forwarding_headers`
-field of `UpdateHttpListenerConfig` / `UpdateHttpsListenerConfig` (no
-`sozu listener` flag carries it yet), and takes effect at the same boundary as
-`forwarded_headers`: the next HTTP/2 stream, and the next HTTP/1.1 connection.
+field of `UpdateHttpListenerConfig` / `UpdateHttpsListenerConfig`, which
+`sozu listener {http,https} update --no-elide-client-forwarding-headers` (or
+`--elide-client-forwarding-headers`) sends, and takes effect at the same
+boundary as `forwarded_headers`: the next HTTP/2 stream, and the next HTTP/1.1
+connection. `sozu listener {http,https} add` takes the same two flags; without
+either, the listener gets the default.
 `sozu listener list` shows it once it is written in the configuration or
 patched; an absent key is not shown and reads as `true`.
 
