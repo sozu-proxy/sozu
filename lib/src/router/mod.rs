@@ -58,6 +58,41 @@ macro_rules! log_module_context {
 /// limit rejects it).
 pub const MAX_HOSTNAME_LENGTH: usize = 4096;
 
+/// The length of an `EQUALS` value that guards its path without covering the
+/// same path followed by a query string, `None` for any other rule.
+///
+/// An `EQUALS` rule compares the whole request-target. On a frontend that
+/// refuses what it matches or asks it for credentials (`redirect =
+/// "unauthorized"`, `"silent_close"` or `"answer"`, `required_auth`, or no
+/// cluster and no redirect, which `Frontend::new` stores as unauthorized),
+/// `/admin` therefore leaves `/admin?x` to the other rules of the hostname,
+/// while every backend serves that request under the path `/admin`.
+/// `EQUALS_PATH` is the kind written for that. A value that holds a `?` was
+/// written with the query in mind and is left alone, and so is a rule that
+/// forwards or redirects without restricting, with or without a cluster:
+/// there a miss changes which backend answers, not whether one may.
+fn restricting_equals_rule(path: &PathRule, route: &Route) -> Option<usize> {
+    let PathRule::Equals(value) = path else {
+        return None;
+    };
+    let restricts = match route {
+        Route::Deny => true,
+        Route::ClusterId(_) => false,
+        Route::Frontend(frontend) => {
+            // The stored policy, not the one that was sent: `Frontend::new`
+            // has already turned a clusterless forward into `Unauthorized`.
+            frontend.required_auth
+                || matches!(
+                    frontend.redirect,
+                    RedirectPolicy::Unauthorized
+                        | RedirectPolicy::SilentClose
+                        | RedirectPolicy::Answer
+                )
+        }
+    };
+    (restricts && !value.contains('?')).then_some(value.len())
+}
+
 /// Count a rule being added in `census`, and warn when a reading rewrites its
 /// pattern: from then on every request of the listener runs the divergence
 /// check (`lib/src/router/canonical_path.rs`), canonical targets included, and
@@ -70,6 +105,7 @@ fn count_added_pattern(census: &mut PatternCensus, path: &PathRule, forms: &Patt
             PathRule::Equals(value) => ("equals", value.len()),
             PathRule::Regex(value) => ("regex", value.as_str().len()),
             PathRule::RegexPath(value) => ("regex_path", value.as_str().len()),
+            PathRule::EqualsPath(value) => ("equals_path", value.len()),
         };
         warn!(
             "{} a reading rewrites the path pattern of an added rule (path_kind={}, path_bytes={}): every request of this listener now runs the path divergence check",
@@ -578,6 +614,16 @@ impl Router {
         };
         if !success {
             return Err(RouterError::AddRoute(format!("{front:?}")));
+        }
+        if let Some(path_bytes) = restricting_equals_rule(&path_rule, &route) {
+            // Said once per added rule, in the main process (which probes the
+            // frontend through this method) and in each worker. The length
+            // of the value only, never its bytes.
+            warn!(
+                "{} Frontend[path_kind=equals, path_bytes={}]: this frontend refuses the requests it matches or asks them for credentials, and an EQUALS rule compares the path together with its query string: the same path followed by `?` and a query does not match it and is routed by the other rules of the hostname. Use path_type EQUALS_PATH to match the path alone",
+                log_module_context!(),
+                path_bytes,
+            );
         }
         Ok(())
     }
@@ -2278,6 +2324,14 @@ pub enum PathRule {
     /// `?` only (`split_query`), the Gateway API `RegularExpression` path
     /// match. It shares `Regex`'s precedence class ([`PathRuleResult::Regex`]).
     RegexPath(Regex),
+    /// `EQUALS_PATH`: the same byte-for-byte comparison as
+    /// [`PathRule::Equals`], made with the request path up to its first `?`
+    /// only (`split_query`). `Equals` compares the whole request-target, so a
+    /// query string defeats it: beside a broader rule, `Equals("/admin")`
+    /// leaves `/admin?x` to that rule, and this one does not. The value
+    /// holds no `?` ([`PathRule::from_config`]). It shares `Equals`'s
+    /// precedence class ([`PathRuleResult::Equals`]).
+    EqualsPath(String),
 }
 
 /// Split a request-target into its path and its query: everything before
@@ -2385,6 +2439,10 @@ impl PathRule {
                 }
             }
             PathRule::Equals(pattern) => match_equals(pattern.as_bytes(), path),
+            PathRule::EqualsPath(pattern) => {
+                let (path_only, _) = split_query(path);
+                match_equals(pattern.as_bytes(), path_only)
+            }
         }
     }
 
@@ -2447,6 +2505,12 @@ impl PathRule {
             Ok(PathRuleKind::RegexPath) => {
                 Self::anchored_regex(&rule.value).map(PathRule::RegexPath)
             }
+            // A value holding a `?` could never equal a path that ends at
+            // its first `?`: the rule would be installed and match nothing.
+            // It is refused like a regex that does not compile, so a rule
+            // written to protect a path cannot be dead without a word.
+            Ok(PathRuleKind::EqualsPath) => CommandPathRule::is_matchable_equals_path(&rule.value)
+                .then_some(PathRule::EqualsPath(rule.value)),
             Err(_) => None,
         }
     }
@@ -2474,6 +2538,7 @@ impl std::cmp::PartialEq for PathRule {
             (PathRule::Regex(r1), PathRule::Regex(r2)) => r1.as_str() == r2.as_str(),
             (PathRule::Equals(s1), PathRule::Equals(s2)) => s1 == s2,
             (PathRule::RegexPath(r1), PathRule::RegexPath(r2)) => r1.as_str() == r2.as_str(),
+            (PathRule::EqualsPath(s1), PathRule::EqualsPath(s2)) => s1 == s2,
             _ => false,
         }
     }
@@ -3169,6 +3234,7 @@ impl Frontend {
                     PathRule::Regex(value) => ("regex", value.as_str().len()),
                     PathRule::Equals(value) => ("equals", value.len()),
                     PathRule::RegexPath(value) => ("regex_path", value.as_str().len()),
+                    PathRule::EqualsPath(value) => ("equals_path", value.len()),
                 };
                 warn!(
                     "{} Frontend[domain_kind={}, domain_bytes={}, path_kind={}, path_bytes={}]: forward on clusterless frontends are unauthorized",
@@ -3261,7 +3327,7 @@ impl Frontend {
             DomainRule::Regex(regex) => regex.captures_len(),
         };
         let mut capture_cap_path = match path_rule {
-            PathRule::Equals(_) => 1,
+            PathRule::Equals(_) | PathRule::EqualsPath(_) => 1,
             PathRule::Prefix(_) => 2,
             PathRule::Regex(regex) | PathRule::RegexPath(regex) => regex.captures_len(),
         };
@@ -3617,11 +3683,12 @@ impl RouteResult {
             };
         }
 
-        // A `REGEX_PATH` rule matched the path alone, so every `$PATH[n]`,
-        // index 0 included, is taken from the path alone too, and the query
-        // it never saw is carried over to the rewritten path below.
+        // A `REGEX_PATH` or `EQUALS_PATH` rule matched the path alone, so
+        // every `$PATH[n]`, index 0 included, is taken from the path alone
+        // too, and the query it never saw is carried over to the rewritten
+        // path below.
         let (path, original_query) = match path_rule {
-            PathRule::RegexPath(_) => split_query(path),
+            PathRule::RegexPath(_) | PathRule::EqualsPath(_) => split_query(path),
             _ => (path, &path[path.len()..]),
         };
         let mut captures_path: Vec<&str> = Vec::with_capacity(frontend.capture_cap_path);
@@ -3640,7 +3707,7 @@ impl RouteResult {
                         }));
                     }
                 }
-                PathRule::Equals(_) => {}
+                PathRule::Equals(_) | PathRule::EqualsPath(_) => {}
             }
         }
 
@@ -7277,6 +7344,414 @@ mod tests {
                 .as_deref(),
                 Some("/v2"),
                 "{redirect:?}: a REGEX rewrite gains no query it did not capture",
+            );
+        }
+    }
+
+    /// The cluster a `GET` for `path` reaches when one `EQUALS` (or, with
+    /// `path_only`, `EQUALS_PATH`) rule for `value` stands alone.
+    fn equals_rule_routes(value: &str, path: &str, path_only: bool) -> Option<String> {
+        let rule = if path_only {
+            CommandPathRule::equals_path(value)
+        } else {
+            CommandPathRule::equals(value)
+        };
+        let rule = PathRule::from_config(rule)
+            .unwrap_or_else(|| panic!("the rule for {value:?} must build"));
+        assert_eq!(
+            matches!(rule, PathRule::EqualsPath(_)),
+            path_only,
+            "an EQUALS_PATH config rule, and it alone, builds an EqualsPath router rule",
+        );
+        let mut router = Router::new();
+        assert!(add_path_rule(&mut router, rule, GET, "RULE"));
+        routed_cluster(&router, path)
+    }
+
+    /// `path_type = "EQUALS_PATH"` compares its value with the path up to
+    /// its first `?` and never with the query string, while `EQUALS` on the
+    /// very same value and request keeps comparing the whole request-target.
+    /// Each row names the `EQUALS` verdict beside the `EQUALS_PATH` one, so
+    /// the table is also the proof that `EQUALS` did not change.
+    ///
+    /// To SEE THIS RED: in `PathRule::matches`, make the `EqualsPath` arm
+    /// compare `path` instead of the `split_query` path half. Every row
+    /// whose two verdicts differ flips.
+    #[test]
+    fn a_path_only_equals_ignores_the_query_string_and_equals_still_spans_it() {
+        // (value, request path, EQUALS routes, EQUALS_PATH routes)
+        let cases: &[(&str, &str, bool, bool)] = &[
+            ("/secret", "/secret", true, true),
+            // What the kind is for: a query string no longer steps around it.
+            ("/secret", "/secret?x", false, true),
+            ("/secret", "/secret?x=1&y=2", false, true),
+            // An empty query still splits at its `?`.
+            ("/secret", "/secret?", false, true),
+            // Only the FIRST `?` splits: the rest is query, `?` included.
+            ("/secret", "/secret?a?b", false, true),
+            // Still the WHOLE path, byte for byte: neither a prefix nor a
+            // path some backend would read as this one.
+            ("/secret", "/secrets?x", false, false),
+            ("/secret", "/secre?t", false, false),
+            ("/secret", "/secret/", false, false),
+            ("/secret", "/secret/?x", false, false),
+            ("/secret", "/secret;x", false, false),
+            ("/secret", "/Secret?x", false, false),
+            ("/", "/?utm=1", false, true),
+            ("/", "/a?utm=1", false, false),
+        ];
+        for &(value, path, equals_routes, equals_path_routes) in cases {
+            assert_eq!(
+                equals_rule_routes(value, path, false).is_some(),
+                equals_routes,
+                "EQUALS {value:?} against {path:?} must keep its historical verdict",
+            );
+            assert_eq!(
+                equals_rule_routes(value, path, true).is_some(),
+                equals_path_routes,
+                "EQUALS_PATH {value:?} against {path:?}",
+            );
+        }
+    }
+
+    /// An `EQUALS` and an `EQUALS_PATH` rule on the same value are different
+    /// rules: they compare unequal, both register on one leaf, and each is
+    /// removed alone. A value holding a `?` is refused for the path-only
+    /// kind, where it could never match, and stays valid for `EQUALS`.
+    ///
+    /// To SEE THIS RED: drop the `(EqualsPath, EqualsPath)` arm of
+    /// `PathRule`'s `PartialEq`: the rule is no longer equal to itself, so
+    /// it is added twice and never removed. Or accept any value in the
+    /// `EqualsPath` arm of `PathRule::from_config`.
+    #[test]
+    fn a_path_only_equals_is_a_distinct_rule_from_the_same_equals() {
+        let build = |rule: CommandPathRule| PathRule::from_config(rule);
+        let equals = build(CommandPathRule::equals("/a")).expect("EQUALS builds");
+        let equals_path = build(CommandPathRule::equals_path("/a")).expect("EQUALS_PATH builds");
+        assert_ne!(equals, equals_path);
+        assert_eq!(equals_path, equals_path.clone());
+
+        let mut router = Router::new();
+        assert!(add_path_rule(&mut router, equals.clone(), GET, "EQUALS"));
+        assert!(add_path_rule(
+            &mut router,
+            equals_path.clone(),
+            GET,
+            "EQUALS_PATH"
+        ));
+        assert!(
+            !add_path_rule(&mut router, equals_path.clone(), GET, "EQUALS_PATH"),
+            "the same path-only rule is not added twice",
+        );
+        assert_eq!(routed_cluster(&router, "/a").as_deref(), Some("EQUALS"));
+        assert_eq!(
+            routed_cluster(&router, "/a?x").as_deref(),
+            Some("EQUALS_PATH"),
+            "only the path-only rule matches once a query follows",
+        );
+        assert!(router.remove_tree_rule(
+            b"www.example.com",
+            &equals_path,
+            &MethodRule::new(GET.map(str::to_owned)),
+        ));
+        assert_eq!(routed_cluster(&router, "/a").as_deref(), Some("EQUALS"));
+        assert_eq!(routed_cluster(&router, "/a?x"), None);
+
+        for value in ["/a?x=1", "/a?", "?"] {
+            assert!(
+                build(CommandPathRule::equals_path(value)).is_none(),
+                "an EQUALS_PATH value holding a `?` could never match: {value:?} is refused",
+            );
+            assert!(
+                build(CommandPathRule::equals(value)).is_some(),
+                "EQUALS still takes {value:?}, which it compares with the query",
+            );
+        }
+    }
+
+    /// The reason the kind exists. Beside a broader rule, an `EQUALS` deny
+    /// guards its path only while no query string follows it: `/secret?x`,
+    /// which every backend serves under the path `/secret`, reaches the
+    /// broader rule's cluster. The same deny written `EQUALS_PATH` refuses
+    /// it. A path a backend may or may not read as `/secret` is routed as
+    /// before under both kinds.
+    ///
+    /// To SEE THIS RED: in `PathRule::matches`, make the `EqualsPath` arm
+    /// compare `path` instead of the `split_query` path half. The
+    /// `EQUALS_PATH` router then forwards `/secret?x` to `OPEN` too.
+    #[test]
+    fn a_path_only_equals_deny_holds_against_a_query_string() {
+        let router_with_deny = |deny: CommandPathRule| {
+            let mut router = Router::new();
+            let deny = PathRule::from_config(deny).expect("the deny rule must build");
+            assert!(router.add_tree_rule(
+                b"www.example.com",
+                &deny,
+                &MethodRule::new(None),
+                &Route::Deny,
+            ));
+            assert!(add_path_rule(
+                &mut router,
+                PathRule::Prefix("/".to_owned()),
+                NO_METHOD,
+                "OPEN",
+            ));
+            router
+        };
+        let reaches = |router: &Router, path: &str| {
+            let result = router
+                .lookup("www.example.com", path, &Method::Get)
+                .expect("every path below is covered by the `/` prefix rule");
+            match result.cluster_id {
+                Some(cluster_id) => cluster_id.to_string(),
+                None => {
+                    assert_eq!(result.redirect, RedirectPolicy::Unauthorized);
+                    "DENIED".to_owned()
+                }
+            }
+        };
+
+        let equals = router_with_deny(CommandPathRule::equals("/secret"));
+        let equals_path = router_with_deny(CommandPathRule::equals_path("/secret"));
+        // (request path, with the EQUALS deny, with the EQUALS_PATH deny)
+        for (path, with_equals, with_equals_path) in [
+            ("/secret", "DENIED", "DENIED"),
+            ("/secret?x", "OPEN", "DENIED"),
+            ("/secret?", "OPEN", "DENIED"),
+            ("/secret?next=/public", "OPEN", "DENIED"),
+            ("/public?next=/secret", "OPEN", "OPEN"),
+            ("/secret/", "OPEN", "OPEN"),
+            ("/secret;x", "OPEN", "OPEN"),
+            ("/secrets", "OPEN", "OPEN"),
+        ] {
+            assert_eq!(reaches(&equals, path), with_equals, "EQUALS, {path:?}");
+            assert_eq!(
+                reaches(&equals_path, path),
+                with_equals_path,
+                "EQUALS_PATH, {path:?}"
+            );
+        }
+    }
+
+    /// A non-canonical spelling of the guarded path is refused under the
+    /// path-only kind as it is under `EQUALS`, with or without a query
+    /// string: the divergence check reads `/x/../secret?y` as `/secret?y`,
+    /// whose path the `EQUALS_PATH` deny selects where the request as
+    /// received selected the open rule. A value some reading rewrites
+    /// (`/%73ecret` reads `/secret`) is matched through its readings too.
+    ///
+    /// To SEE THIS RED: in `PathRule::matches_read`
+    /// (`lib/src/router/canonical_path.rs`), compare the read form of an
+    /// `EqualsPath` value with `path` instead of its `split_query` path
+    /// half. `/secret?y` then reaches `OPEN` beside the rewritten value.
+    #[test]
+    fn a_path_only_equals_takes_part_in_the_divergence_check() {
+        let router_with_deny = |value: &str| {
+            let mut front = test_http_frontend();
+            front.hostname = "www.example.com".to_owned();
+            front.cluster_id = None;
+            front.path = CommandPathRule::equals_path(value);
+            let mut open = test_http_frontend();
+            open.hostname = "www.example.com".to_owned();
+            open.cluster_id = Some("OPEN".into());
+            let mut router = Router::new();
+            router.add_http_front(&front).expect("the deny registers");
+            router
+                .add_http_front(&open)
+                .expect("the open rule registers");
+            router
+        };
+        let lookup = |router: &Router, path: &str| {
+            router
+                .lookup("www.example.com", path, &Method::Get)
+                .map(|result| match result.cluster_id {
+                    Some(cluster_id) => cluster_id.to_string(),
+                    None => "DENIED".to_owned(),
+                })
+        };
+
+        let router = router_with_deny("/secret");
+        assert_eq!(lookup(&router, "/secret?y").as_deref(), Ok("DENIED"));
+        assert_eq!(lookup(&router, "/other?y").as_deref(), Ok("OPEN"));
+        for divergent in [
+            "/x/../secret",
+            "/x/../secret?y",
+            "/%73ecret?y",
+            "//secret?y",
+            "/./secret?y",
+        ] {
+            assert!(
+                matches!(
+                    lookup(&router, divergent),
+                    Err(RouterError::PathDivergence { .. })
+                ),
+                "{divergent:?} reads as the guarded path and must be refused, got {:?}",
+                lookup(&router, divergent),
+            );
+        }
+
+        // The value itself is read: written `/%73ecret`, it guards `/secret`.
+        let rewritten = router_with_deny("/%73ecret");
+        assert_eq!(lookup(&rewritten, "/%73ecret?y").as_deref(), Ok("DENIED"));
+        assert!(
+            matches!(
+                lookup(&rewritten, "/secret?y"),
+                Err(RouterError::PathDivergence { .. })
+            ),
+            "the canonical spelling of a rewritten value is refused, not left open, got {:?}",
+            lookup(&rewritten, "/secret?y"),
+        );
+    }
+
+    /// `rewrite_path` on an `EQUALS_PATH` frontend follows `REGEX_PATH`:
+    /// `$PATH[0]` is the path alone, and the request's original `?query` is
+    /// appended unless the rewritten path carries a `?` of its own. An
+    /// `EQUALS` frontend is untouched: nothing is appended.
+    ///
+    /// To SEE THIS RED: drop `PathRule::EqualsPath(_)` from the `split_query`
+    /// arm of `RouteResult::from_frontend`. Nothing is appended any more, so
+    /// the literal rewrite loses the query.
+    #[test]
+    fn a_path_only_equals_rewrite_carries_the_query_over() {
+        let rewritten = |path_rule: CommandPathRule, rewrite: &str, path: &str| {
+            let mut front = test_http_frontend();
+            front.hostname = "www.example.com".to_owned();
+            front.path = path_rule;
+            front.rewrite_path = Some(rewrite.to_owned());
+            let mut router = Router::new();
+            router
+                .add_http_front(&front)
+                .expect("the rewriting frontend must register");
+            router
+                .lookup("www.example.com", path, &Method::Get)
+                .expect("the request must route")
+                .rewritten_path
+        };
+        let equals_path = || CommandPathRule::equals_path("/login");
+        assert_eq!(
+            rewritten(equals_path(), "/v2/login", "/login?next=/a").as_deref(),
+            Some("/v2/login?next=/a"),
+            "a literal rewrite keeps the query the rule never saw",
+        );
+        assert_eq!(
+            rewritten(equals_path(), "/v2$PATH[0]", "/login?next=/a").as_deref(),
+            Some("/v2/login?next=/a"),
+            "`$PATH[0]` is the path half, and the query follows it once",
+        );
+        assert_eq!(
+            rewritten(equals_path(), "/v2/login", "/login").as_deref(),
+            Some("/v2/login"),
+            "without a query nothing is appended",
+        );
+        assert_eq!(
+            rewritten(equals_path(), "/v2/login?src=old", "/login?next=/a").as_deref(),
+            Some("/v2/login?src=old"),
+            "a rewritten path with a query of its own keeps it alone",
+        );
+        assert_eq!(
+            rewritten(
+                CommandPathRule::equals("/login?next=/a"),
+                "/v2/login",
+                "/login?next=/a"
+            )
+            .as_deref(),
+            Some("/v2/login"),
+            "an EQUALS rewrite gains no query: its value already spelled it",
+        );
+    }
+
+    /// An `EQUALS` rule that guards a path is reported when it is added,
+    /// because the same path followed by a query string steps around it, and
+    /// the line names `EQUALS_PATH`. It carries the length of the value and
+    /// never its bytes. A rule that only routes, a value written with its
+    /// query, and the path-only kind are not reported.
+    ///
+    /// To SEE THIS RED: make `restricting_equals_rule` return `None`, drop a
+    /// policy from its `matches!`, or make it report every frontend that
+    /// has no cluster.
+    #[test]
+    fn an_equals_rule_that_guards_a_path_is_reported_once_added() {
+        const WARNING: &str = "Use path_type EQUALS_PATH";
+        const PATH_SECRET: &str = "/GUARDED_PATH_SECRET_SENTINEL";
+        type Edit = fn(&mut HttpFrontend);
+        let added = |edit: Edit| {
+            crate::capture_test_logs(move || {
+                let mut front = test_http_frontend();
+                front.path = CommandPathRule::equals(PATH_SECRET);
+                edit(&mut front);
+                Router::new()
+                    .add_http_front(&front)
+                    .expect("the frontend must register");
+                // The capture refuses an empty output, which is what a
+                // frontend that is not reported leaves.
+                info!("{} the frontend is added", log_module_context!());
+            })
+        };
+
+        let guards: [(&str, Edit); 6] = [
+            ("no cluster", |front| front.cluster_id = None),
+            ("unauthorized", |front| {
+                front.redirect = Some(RedirectPolicy::Unauthorized as i32)
+            }),
+            ("silent_close", |front| {
+                front.redirect = Some(RedirectPolicy::SilentClose as i32)
+            }),
+            ("answer", |front| {
+                front.redirect = Some(RedirectPolicy::Answer as i32);
+                front.answer_status = Some(403);
+            }),
+            ("required_auth", |front| front.required_auth = Some(true)),
+            // A policy field puts the frontend on the `Route::Frontend`
+            // shape, where a clusterless forward is stored as unauthorized.
+            ("no cluster, with a rewrite", |front| {
+                front.cluster_id = None;
+                front.rewrite_port = Some(8443);
+            }),
+        ];
+        for (name, edit) in guards {
+            let output = added(edit);
+            assert_eq!(
+                output.matches(WARNING).count(),
+                1,
+                "{name}: one warning per added rule: {output}"
+            );
+            assert!(
+                output.contains(&format!("path_bytes={}", PATH_SECRET.len())),
+                "{name}: the warning gives the length of the value: {output}"
+            );
+            assert!(
+                !output.contains(PATH_SECRET),
+                "{name}: the warning must not print the value: {output}"
+            );
+        }
+
+        let quiet: [(&str, Edit); 6] = [
+            ("a plain forward", |_| {}),
+            ("a redirect", |front| {
+                front.redirect = Some(RedirectPolicy::Permanent as i32)
+            }),
+            ("a redirect without a cluster", |front| {
+                front.cluster_id = None;
+                front.redirect = Some(RedirectPolicy::Permanent as i32);
+            }),
+            ("a value written with its query", |front| {
+                front.cluster_id = None;
+                front.path = CommandPathRule::equals("/guarded?token=1");
+            }),
+            ("the path-only kind", |front| {
+                front.cluster_id = None;
+                front.path = CommandPathRule::equals_path(PATH_SECRET);
+            }),
+            ("a prefix", |front| {
+                front.cluster_id = None;
+                front.path = CommandPathRule::prefix(PATH_SECRET);
+            }),
+        ];
+        for (name, edit) in quiet {
+            let output = added(edit);
+            assert!(
+                !output.contains(WARNING),
+                "{name} is not reported: {output}"
             );
         }
     }

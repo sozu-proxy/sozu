@@ -503,6 +503,12 @@ impl Display for RequestHttpFrontend {
             Ok(PathRuleKind::RegexPath) => {
                 format!("{};{};Q{}", self.address, self.hostname, self.path.value)
             }
+            // Its own key letter too: an `EQUALS` and an `EQUALS_PATH`
+            // frontend on one value answer a request with a query string
+            // differently, so both may be declared side by side.
+            Ok(PathRuleKind::EqualsPath) => {
+                format!("{};{};E{}", self.address, self.hostname, self.path.value)
+            }
             Err(e) => format!("Wrong variant of PathRuleKind: {e}"),
         };
 
@@ -1346,6 +1352,25 @@ mod tests {
         let regex_path = with_path(PathRule::regex_path("/a.*")).to_string();
         assert_ne!(regex, regex_path);
         assert_eq!(regex_path, "127.0.0.1:8080;example.com;Q/a.*");
+    }
+
+    /// An `EQUALS` and an `EQUALS_PATH` frontend on one value answer a
+    /// request with a query string differently, so their `ConfigState` keys
+    /// must differ: both can be declared, and removing one leaves the other.
+    ///
+    /// To SEE THIS RED: give `PathRuleKind::EqualsPath` the `=` key letter of
+    /// `EQUALS` in `RequestHttpFrontend`'s `Display`.
+    #[test]
+    fn a_path_only_equals_frontend_keys_apart_from_the_same_equals() {
+        let with_path = |path: PathRule| RequestHttpFrontend {
+            path,
+            ..frontend(false)
+        };
+        let equals = with_path(PathRule::equals("/admin")).to_string();
+        let equals_path = with_path(PathRule::equals_path("/admin")).to_string();
+        assert_ne!(equals, equals_path);
+        assert_eq!(equals, "127.0.0.1:8080;example.com;=/admin");
+        assert_eq!(equals_path, "127.0.0.1:8080;example.com;E/admin");
     }
 
     fn frontend(with_predicate: bool) -> RequestHttpFrontend {

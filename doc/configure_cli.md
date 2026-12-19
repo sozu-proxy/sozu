@@ -114,8 +114,11 @@ sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hos
 
 To route only a sub-path of a hostname to this cluster, add `--path-prefix`
 (use `--path-regex` or `--path-equals` for the other matching modes, or
-`--path-regex-path` for a regex matched against the path without its query
-string — see "Path matching precedence within a frontend" in `doc/configure.md`):
+`--path-regex-path` and `--path-equals-path` for a regex or an exact value
+matched against the path without its query string — see "Path matching
+precedence within a frontend" in `doc/configure.md`; a frontend that guards
+one exact path wants `--path-equals-path`, since `--path-equals /admin` does
+not match `/admin?x`):
 
 ```bash
 sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hostname <my_cluster_hostname> --path-prefix /api id <my_cluster_id>
