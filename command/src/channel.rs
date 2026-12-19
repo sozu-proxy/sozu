@@ -13,10 +13,10 @@ use std::{
     fmt::Debug,
     io::{self, ErrorKind, Read, Write},
     marker::PhantomData,
-    mem,
+    mem::{self, ManuallyDrop},
     ops::Deref,
     os::unix::{
-        io::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
+        io::{AsRawFd, FromRawFd, RawFd},
         net::UnixStream as StdUnixStream,
     },
     time::Duration,
@@ -696,49 +696,30 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
         }
     }
 
-    // Since MioUnixStream does not have a set_nonblocking method, we have to use the standard library.
-    // We get the file descriptor of the MioUnixStream socket, create a standard library UnixStream,
-    // set it to nonblocking, let go of the file descriptor
+    /// Switch the socket between blocking and nonblocking mode.
+    ///
+    /// On failure the mode, the `blocking` flag and the socket are as they were.
     fn set_nonblocking(&mut self, nonblocking: bool) -> Result<(), ChannelError> {
-        // SAFETY: `fd` is borrowed from `self.sock` for the duration of this
-        // block. We wrap it in a `StdUnixStream` to call `set_nonblocking`,
-        // then immediately release ownership again with `into_raw_fd` so the
-        // descriptor is not closed by `Drop`. `self.sock` retains the
-        // original ownership.
-        unsafe {
-            let fd = self.sock.as_raw_fd();
-            let stream = StdUnixStream::from_raw_fd(fd);
-            stream
-                .set_nonblocking(nonblocking)
-                .map_err(|error| ChannelError::BlockingStatus {
-                    fd,
-                    error: error.to_string(),
-                })?;
-            let _fd = stream.into_raw_fd();
-        }
+        with_std_view(&self.sock, |stream| stream.set_nonblocking(nonblocking)).map_err(
+            |error| ChannelError::BlockingStatus {
+                fd: self.sock.as_raw_fd(),
+                error: error.to_string(),
+            },
+        )?;
         self.blocking = !nonblocking;
         Ok(())
     }
 
     /// set the read_timeout of the unix stream. This works only temporary, be sure to set the timeout to None afterwards.
+    ///
+    /// On failure the timeout and the socket are as they were.
     fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<(), ChannelError> {
-        // SAFETY: `fd` is borrowed from `self.sock` for the duration of this
-        // block. We wrap it in a `StdUnixStream` to call `set_read_timeout`,
-        // then immediately release ownership again with `into_raw_fd` so the
-        // descriptor is not closed by `Drop`. `self.sock` retains the
-        // original ownership.
-        unsafe {
-            let fd = self.sock.as_raw_fd();
-            let stream = StdUnixStream::from_raw_fd(fd);
-            stream
-                .set_read_timeout(timeout)
-                .map_err(|error| ChannelError::SetTimeout {
-                    fd,
-                    error: error.to_string(),
-                })?;
-            let _fd = stream.into_raw_fd();
-        }
-        Ok(())
+        with_std_view(&self.sock, |stream| stream.set_read_timeout(timeout)).map_err(|error| {
+            ChannelError::SetTimeout {
+                fd: self.sock.as_raw_fd(),
+                error: error.to_string(),
+            }
+        })
     }
 
     /// set the channel to be blocking
@@ -1594,6 +1575,20 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
 /// the payload is prefixed with a delimiter of sizeof(usize) bytes
 pub const fn delimiter_size() -> usize {
     std::mem::size_of::<usize>()
+}
+
+/// Run `call` on a standard-library view of `sock`.
+///
+/// `MioUnixStream` has neither `set_nonblocking` nor `set_read_timeout`; the standard
+/// library's `UnixStream` has both. The view borrows the descriptor and is never dropped, so
+/// nothing `call` does or returns, an error or a panic, closes the socket `sock` owns.
+fn with_std_view<R>(sock: &MioUnixStream, call: impl FnOnce(&StdUnixStream) -> R) -> R {
+    // SAFETY: `sock` owns an open descriptor for as long as it is borrowed here, which
+    // outlives the view. `from_raw_fd` makes a second owner of that descriptor:
+    // `ManuallyDrop` keeps its destructor from ever running, and `call` only receives a
+    // shared reference, so it can neither close the descriptor nor keep the view.
+    let view = ManuallyDrop::new(unsafe { StdUnixStream::from_raw_fd(sock.as_raw_fd()) });
+    call(&view)
 }
 
 type ChannelResult<Tx, Rx> = Result<(Channel<Tx, Rx>, Channel<Rx, Tx>), ChannelError>;
@@ -2982,5 +2977,101 @@ mod tests {
             blocking.back_buf.available_data() > 0,
             "the unsent frame must stay in the back buffer"
         );
+    }
+
+    /// What the descriptor `fd` names: the device and inode of its open file, or `None`
+    /// once `fd` is closed. A number that was closed and given to another file answers
+    /// another identity, so a reused number cannot pass for the original.
+    fn identity(fd: RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut stat = mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` only writes one `stat` through the pointer, which is valid for
+        // one, and answers -1 for a descriptor that is not open.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: `fstat` answered 0, so it filled the structure.
+        let stat = unsafe { stat.assume_init() };
+        Some((stat.st_dev, stat.st_ino))
+    }
+
+    /// A timeout the standard library refuses is an error and nothing else: the channel
+    /// still owns its socket and still reads from it.
+    ///
+    /// `set_timeout` used to wrap the descriptor in a `StdUnixStream` and return on the
+    /// error before it released it, so the wrapper closed the socket under `self.sock`.
+    /// The channel then read from whatever file was given that number next.
+    ///
+    /// TO SEE THIS RED: give `Channel::set_timeout` its former body, which builds the
+    /// stream with `StdUnixStream::from_raw_fd`, returns on the error of
+    /// `set_read_timeout` with `?`, and only then calls `into_raw_fd`. In a release build
+    /// the identity below is `None`. In a debug build the standard library aborts the
+    /// process when the channel is dropped: `IO Safety violation: owned file descriptor
+    /// already closed`.
+    #[test]
+    fn a_refused_timeout_leaves_the_socket_to_the_channel() {
+        let (mut channel, mut peer) = test_channels();
+        let socket = identity(channel.fd()).expect("the channel owns an open socket");
+
+        // The standard library refuses a zero timeout before any system call.
+        match channel.set_timeout(Some(Duration::ZERO)) {
+            Err(ChannelError::SetTimeout { fd, .. }) => assert_eq!(fd, channel.fd()),
+            other => panic!("expected the zero timeout to be refused, got {other:?}"),
+        }
+        assert_eq!(
+            identity(channel.fd()),
+            Some(socket),
+            "the descriptor must still be the channel's socket"
+        );
+
+        peer.blocking().expect("could not block the peer");
+        peer.write_message(&ProtobufMessage { inner: 15 })
+            .expect("could not write to the channel");
+        assert_eq!(
+            channel
+                .read_message_blocking_timeout(Some(Duration::from_secs(5)))
+                .expect("the channel must still read from its socket"),
+            ProtobufMessage { inner: 15 }
+        );
+    }
+
+    /// The kernel refuses the mode change: same contract, and the `blocking` flag keeps
+    /// describing the mode the descriptor is in.
+    ///
+    /// No system call that sets the mode fails on a live socket, so the descriptor here is
+    /// one the kernel refuses every `ioctl(2)` on: a file opened with `O_PATH`.
+    ///
+    /// TO SEE THIS RED: the same change in `Channel::set_nonblocking`, with the same two
+    /// outcomes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_blocking_mode_leaves_the_descriptor_to_the_channel() {
+        use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+        let path_only = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/")
+            .expect("could not open a path-only descriptor");
+        let sock = MioUnixStream::from_std(StdUnixStream::from(OwnedFd::from(path_only)));
+        let mut channel: Channel<ProtobufMessage, ProtobufMessage> =
+            Channel::new(sock, 1000, 10000);
+        let file = identity(channel.fd()).expect("the channel owns an open descriptor");
+        assert!(!channel.is_blocking());
+
+        for attempt in [Channel::blocking, Channel::nonblocking] {
+            match attempt(&mut channel) {
+                Err(ChannelError::BlockingStatus { fd, .. }) => assert_eq!(fd, channel.fd()),
+                other => panic!("expected the mode change to be refused, got {other:?}"),
+            }
+            assert_eq!(
+                identity(channel.fd()),
+                Some(file),
+                "the descriptor must still be the channel's"
+            );
+            assert!(
+                !channel.is_blocking(),
+                "a refused change must not move the blocking flag"
+            );
+        }
     }
 }
