@@ -590,6 +590,18 @@ impl<Front: SocketHandler> Connection<Front> {
         }
     }
 
+    /// One past the highest slot of `Context::streams` this connection still
+    /// names, `0` when it names none: the one stream of an H1 connection, the
+    /// stream table of an H2 one (`H2StreamTable::slots_named`,
+    /// `lib/src/protocol/mux/h2_stream_table.rs`). `Mux::release_idle_slots`
+    /// drops no slot below it.
+    pub(super) fn slots_named(&self) -> usize {
+        match self {
+            Connection::H1(c) => c.stream.map_or(0, |gid| gid + 1),
+            Connection::H2(c) => c.core.slots_named(),
+        }
+    }
+
     /// True once an H2 frontend has decided to linger after a final GOAWAY
     /// that carried an error code: the linger is pending (its TLS
     /// `close_notify` still to flush) or draining. Its streams get no answer,
