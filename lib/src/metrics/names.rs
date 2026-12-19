@@ -760,10 +760,13 @@ pub mod udp {
     pub const ACTIVE_FLOWS: &str = "udp.active_flows";
     /// Flows admitted since boot.
     pub const FLOWS_CREATED: &str = "udp.flows.created";
-    /// Flows torn down (idle / teardown / drain).
+    /// Flows torn down (idle / teardown / drain / displaced at the cap).
     pub const FLOWS_EVICTED: &str = "udp.flows.evicted";
-    /// New flows shed at the `max_flows` cap, at a per-source limit, or
-    /// under fd pressure.
+    /// Flows that were not yet a conversation and gave their slot to a new
+    /// flow because the table was full. Also counted in [`FLOWS_EVICTED`].
+    pub const FLOWS_EVICTED_TABLE_FULL: &str = "udp.flows.evicted.table_full";
+    /// New flows shed at the `max_flows` cap when every flow in the table is
+    /// a conversation, at a per-source limit, or under fd pressure.
     pub const FLOWS_SHED: &str = "udp.flows.shed";
     /// New flows shed because their source IP or subnet held the cluster's
     /// `max_connections_per_ip` / `max_connections_per_subnet` flows. Also

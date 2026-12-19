@@ -121,7 +121,7 @@ which also enforces "an empty datagram is not a valid flow trigger" (`SourceTupl
    (`UdpManager::forward_on_existing_flow`). This is what makes affinity
    sticky: the same client always reaches the same backend for the life of the
    flow.
-5. **New key**, draining, at the per-source limit or at cap → shed,
+5. **New key**, draining or at the per-source limit → shed,
    allocate nothing. The per-source limit is the cluster's
    `max_flows_per_ip` / `max_flows_per_subnet` (`ClusterConfig`, resolved by
    the shell from the cluster's own `max_connections_per_ip` /
@@ -130,17 +130,105 @@ which also enforces "an empty datagram is not a valid flow trigger" (`SourceTupl
    and `(cluster, masked subnet)`; a shed there emits
    `MetricEvent::FlowShedSourceLimit`. Admission increments both counts and
    `close_flow` decrements them.
-6. Otherwise **select and admit**, in that order. `UdpManager` picks the
+6. **New key at the cap** → a flow that is not yet a conversation is chosen
+   to give its slot (`UdpManager::displaceable_flow`, `manager.rs`): among
+   those, the one whose idle deadline is the nearest, ties going to the lowest
+   `FlowId`. It is only chosen here and keeps its slot until step 7 has a
+   backend. No such flow (every flow is a conversation), or a table holding
+   more than the cap (a `SetMaxFlows` that shrank it), → shed, allocate
+   nothing (`MetricEvent::FlowShed`). §3.1 says what a conversation is and
+   why the line is drawn there.
+7. Otherwise **select and admit**, in that order. `UdpManager` picks the
    backend itself, from the `BackendSource` view the embedder handed in with
    this datagram (`mod.rs`). No backend available → `Drop(NoBackend)`,
-   allocating nothing. Otherwise one slab slot, the flow born `Established` on
-   the chosen backend, then `FlowCreated` + `OpenUpstream`, and the admission
-   datagram is forwarded immediately.
+   allocating nothing and displacing nobody. Otherwise the flow chosen at
+   step 6, if any, is closed (`MetricEvent::FlowDisplaced`, then
+   `FlowEvicted` + `CloseFlow`), then one slab slot, the flow born
+   `Established` on the chosen backend, then `FlowCreated` + `OpenUpstream`,
+   and the admission datagram is forwarded immediately.
 
 `FlowId` (`mod.rs`) is the slab index; it is stable for the flow's lifetime
 and reused after close. The shell additionally keeps `upstream_token -> FlowId`
 (`upstream_to_flow`) and `FlowId -> upstream_token` (`flow_to_upstream`), both
 `UdpListenerSession` fields in `udp.rs`, so a backend datagram can be tagged with its owning flow.
+
+### 3.1 A full table: who keeps a slot
+
+UDP has no handshake, so the source address of a first datagram proves
+nothing, and one datagram is all it takes to be admitted. A table that sheds
+every newcomer once full is therefore held shut by `max_flows` datagrams per
+idle timeout, each from another forged source: no flow of that kind ever
+speaks again, and each holds its slot for the whole timeout. That was the
+behaviour until this rule, and the audit's finding.
+
+A flow is a **conversation** once its client has sent a datagram *after* a
+backend reply was returned to it (`UdpFlow::is_conversation`, `flow.rs`; the
+latch is set in `UdpFlow::on_client_datagram` and never cleared). Until then
+it is one of three things:
+
+| The flow so far | Example | What losing the slot costs |
+|-----------------|---------|----------------------------|
+| client datagrams, no reply | a forged source; a one-way protocol (syslog, statsd); a backend that has not answered yet | a reply still on its way is lost with the upstream socket; the next datagram of that client opens a new flow, on a backend chosen again |
+| a datagram and its reply, nothing since | a DNS lookup | nothing: the exchange is over |
+| one client datagram, then replies only | a subscription the backend streams to | the stream stops until the client speaks again |
+
+At the cap those flows give their slot to a new one, nearest idle deadline
+first, which is the order the timer would have closed them in; a conversation
+never does. So a full table still serves new clients for as long as it holds
+one flow that is not a conversation, and sheds them, as before, when it holds
+none.
+
+Three properties the order of operations gives, each held by a test of
+`manager.rs`:
+
+- **Nothing is closed for a newcomer that cannot be served.** The flow is
+  chosen before the backend is selected and closed only after
+  (`a_newcomer_no_backend_can_serve_displaces_nobody`); a per-source limit or
+  a draining listener refuses the newcomer before the cap is even read
+  (`a_source_at_its_limit_or_a_draining_listener_displaces_nothing`).
+- **The displaced flow is closed before the newcomer is admitted**, in the
+  output queue too: `FlowDisplaced`, `FlowEvicted`, `CloseFlow(id)`, then
+  `FlowCreated`, `OpenUpstream { flow: id, .. }`. The slab hands the freed
+  index to the newcomer, so the shell must have torn down the old flow of
+  that id (upstream socket, the two token maps, the client key) before it
+  opens the new one
+  (`a_full_table_gives_a_new_flow_the_slot_of_a_flow_that_is_not_a_conversation`;
+  through real sockets,
+  `a_new_client_is_served_in_the_slot_of_a_flow_that_never_became_a_conversation`,
+  `udp.rs`).
+- **A table over its cap displaces nobody.** `SetMaxFlows` shrinking the cap
+  closes no flow; until the table is back at the cap one freed slot would not
+  make room, so new flows are shed
+  (`no_flow_is_displaced_while_the_table_is_over_a_shrunk_cap`).
+
+**What it does not prove.** The latch is a heuristic, in the way conntrack's
+`ASSURED` bit is. A sender that forges its source can send a second datagram
+after a guessed delay, and if the backend answered the first in between, that
+flow becomes a conversation: holding a slot now costs two timed datagrams per
+source and an answering backend, where one datagram was enough. A backend
+that never answers (a one-way protocol) makes no flow a conversation, so on
+such a listener the table simply turns over, oldest first. The per-source
+limits of step 5 remain the tool against one address or subnet taking the
+table, and `responses` / `requests` (§7) the tool that frees a slot as soon as
+an exchange is over.
+
+**Cost.** `UdpManager` keeps the count of live flows that are not a
+conversation (`displaceable`, exact by `check_invariants` (9)), so a table of
+conversations sheds a newcomer without looking at the slab, as a full table
+always did: what refusing a datagram costs does not grow with the table. When
+there is a flow to displace, choosing it is one pass over the slab
+(`UdpManager::displaceable_flow`), on top of the one `UdpManager::reschedule`
+makes for the admission, as it does for every forwarded datagram: a
+displacement costs two passes where a forward costs one. The displaced flow is
+removed without a pass of its own (`UdpManager::remove_flow`), since the
+admission reschedules over the table the shell will see.
+
+**What the operator sees.** `udp.flows.evicted.table_full` counts each
+displacement (also in `udp.flows.evicted`), `udp.flows.shed` each refusal, and
+the listener logs one `warn` line when the table first acts on a new flow,
+then at most one per `TABLE_FULL_REPORT_INTERVAL` (`udp.rs`) carrying both
+counts since the previous line (`TableFullReport::record`). The line is caused
+by client datagrams, so its rate is bounded by the listener and not by them.
 
 ---
 
@@ -158,6 +246,7 @@ and the `BackendResolved` reply all went with it.
 
 ```
    client datagram, key unknown, room under cap
+   (or, at the cap, a flow that is not a conversation to displace, §3.1)
                     │  select a backend from the BackendSource view;
                     │  none available → Drop(NoBackend), nothing allocated
                     │  admit: slab slot, flow born on the chosen backend
@@ -173,6 +262,7 @@ and the `BackendResolved` reply all went with it.
                     │   • responses cap reached    (DNS = 1)
                     │   • requests cap reached
                     │   • Drain / listener remove / soft-stop / abort
+                    │   • displaced from a full table, not yet a conversation (§3.1)
                     ▼
         ┌───────────────────────┐   FlowEvicted + CloseFlow  (UdpManager::close_flow, manager.rs)
         │       Closing           │   shell: close upstream socket, free slot,
@@ -277,6 +367,7 @@ A flow is reaped on the **first** of these (`CloseReason`, `flow.rs`):
 | **responses** | `responses` (`0` = unlimited) | close after N backend replies — **DNS uses 1** | `UdpFlow::responses_exhausted` (`flow.rs`) |
 | **requests** | `requests` (`0` = unlimited) | close after N client forwards | `UdpFlow::requests_exhausted` (`flow.rs`) |
 | drain / admin | — | listener drain, remove, soft/hard-stop, abort | `UdpManager::close_all` (`manager.rs`), `UdpManager::abort_flow` (`manager.rs`) |
+| full table | `max_flows` | a new flow arrives at the cap and this one is not yet a conversation (§3.1) | `UdpManager::displaceable_flow` (`manager.rs`) |
 
 `responses`/`requests` are checked synchronously at each forward/return via
 `UdpFlow::teardown_reason` (`flow.rs`), whose `debug_assert` proves the boundary
@@ -586,10 +677,14 @@ model.
 2. **Bounded flow table = bounded fds.** `max_flows` (`UdpManager::max_flows`, `manager.rs`;
    `effective_max_flows` `udp.rs`) defaults to ~70 % of the soft
    `RLIMIT_NOFILE`, **clamped against shared-slab headroom** so a UDP listener
-   cannot starve HTTP/TCP. Beyond the cap, new flows are **shed**
-   (`MetricEvent::FlowShed`, emitted by `UdpManager::on_client_datagram`);
-   existing flows are protected. This is the bounded
-   analog of kernel conntrack-table exhaustion. A per-source limit
+   cannot starve HTTP/TCP. At the cap, a new flow takes the slot of a flow
+   that is not yet a conversation (`MetricEvent::FlowDisplaced`), and is
+   **shed** only when every flow is one (`MetricEvent::FlowShed`, both emitted
+   by `UdpManager::on_client_datagram`); a conversation is protected, a
+   datagram that was never followed up is not (§3.1). This is the bounded
+   analog of kernel conntrack-table exhaustion, and the same answer to it:
+   conntrack drops an unassured entry to admit a new one before it drops the
+   packet. A per-source limit
    (`max_connections_per_ip` / `max_connections_per_subnet`, step 5 of §3)
    keeps one source address or subnet from taking every slot.
 3. **Bounded rx.** `max_rx_datagram_size` is clamped to `buffer_size`
@@ -622,7 +717,9 @@ model.
 7. **`EMFILE`/`ENFILE` → shed, never panic.** `udp_connect` errors bubble up
    (`socket.rs`); the shell aborts the just-admitted flow
    (`on_open_upstream` failure path, `udp.rs`) rather than panicking,
-   freeing the slab slot it would otherwise pin for the idle timeout.
+   freeing the slab slot it would otherwise pin for the idle timeout. A flow
+   displaced for that newcomer (§3.1) is not brought back: its descriptor was
+   closed first, which is also what makes the open unlikely to fail.
 8. **Debug invariants everywhere.** `UdpManager::check_invariants` (`manager.rs`) runs
    as a post-condition after every public mutating method (the
    `debug_assert_invariants` call that ends `UdpManager::handle_input`); the

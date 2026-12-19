@@ -137,6 +137,61 @@ const CLIENT_WRITE_QUEUE_CAP: usize = 256;
 /// run is bounded. A successful `recv` resets the count.
 const UPSTREAM_RECV_ERROR_BUDGET: u32 = 8;
 
+/// How often, at most, a listener says in its log that its flow table is
+/// full. Each line is caused by a client datagram, and a UDP source address
+/// can be forged, so whoever fills the table must not also choose how much is
+/// logged about it: the counters carry the volume, the log one line a minute.
+const TABLE_FULL_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What a full flow table did to new flows since the listener last reported
+/// it: how many took the slot of a flow that was not yet a conversation, and
+/// how many were dropped because every flow was one.
+#[derive(Debug, Default)]
+struct TableFullReport {
+    /// New flows admitted in place of a displaced one, since the last report.
+    displaced: u64,
+    /// New flows dropped at the cap, since the last report.
+    shed: u64,
+    /// When the last report was made. `None` until the first one.
+    reported_at: Option<Instant>,
+}
+
+impl TableFullReport {
+    /// Count `ev` when it is one of the two things a full table does, and
+    /// return `(displaced, shed)` when a report is due: on the first such
+    /// event, then once [`TABLE_FULL_REPORT_INTERVAL`] has passed since the
+    /// last report. The counts start again from zero after each report.
+    /// `MetricEvent::FlowShedSourceLimit` is not counted: a per-source limit
+    /// is a refusal the operator configured, not a full table.
+    fn record(&mut self, ev: MetricEvent, now: Instant) -> Option<(u64, u64)> {
+        match ev {
+            MetricEvent::FlowDisplaced => self.displaced = self.displaced.saturating_add(1),
+            MetricEvent::FlowShed => self.shed = self.shed.saturating_add(1),
+            _ => return None,
+        }
+        debug_assert!(
+            self.displaced > 0 || self.shed > 0,
+            "an event was just counted"
+        );
+        let due = self
+            .reported_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= TABLE_FULL_REPORT_INTERVAL);
+        if !due {
+            return None;
+        }
+        self.reported_at = Some(now);
+        let counts = (
+            std::mem::take(&mut self.displaced),
+            std::mem::take(&mut self.shed),
+        );
+        debug_assert!(
+            self.displaced == 0 && self.shed == 0,
+            "a report hands over every event counted so far"
+        );
+        Some(counts)
+    }
+}
+
 /// What `WriteQueue::drain` should do after a single send attempt: keep
 /// draining, stop because the socket went `WouldBlock` (rearm WRITABLE), or stop
 /// because the send hit a hard error (drop the datagram, keep draining the rest).
@@ -1474,6 +1529,9 @@ pub struct UdpListenerSession {
     /// established flow from the in-flight client source. Kept in lockstep with
     /// `OpenUpstream` / `CloseFlow`.
     client_key_to_flow: HashMap<SocketAddr, FlowId>,
+    /// What the full flow table did since this listener last logged it, and
+    /// when that was (`TableFullReport`).
+    table_full: TableFullReport,
     /// Reusable recv scratch buffer, sized to `max_rx_datagram_size`.
     recv_buf: Vec<u8>,
     /// The currently-armed `TIMER` handle, so a re-arm cancels the previous
@@ -1525,6 +1583,7 @@ impl UdpListenerSession {
             in_flight_client: None,
             in_flight_flow: None,
             client_key_to_flow: HashMap::new(),
+            table_full: TableFullReport::default(),
             // Size the recv scratch to `max_rx + 1`, NOT `max_rx`: a UDP
             // `recv_from` truncates the datagram to the buffer length and
             // silently discards the tail. If the buffer were exactly `max_rx`,
@@ -1674,7 +1733,10 @@ impl UdpListenerSession {
                 Output::SendToBackend(transmit) => self.on_send_to_backend(transmit),
                 Output::SendToClient(transmit) => self.on_send_to_client(transmit),
                 Output::ArmTimer(deadline) => self.arm_timer(deadline, now),
-                Output::Metric(ev) => Self::record_metric(ev),
+                Output::Metric(ev) => {
+                    self.report_table_full(ev, now);
+                    Self::record_metric(ev)
+                }
                 Output::CloseFlow(flow) => self.on_close_flow(flow),
                 // `UdpManager::drop_datagram` announces each drop twice, as
                 // `Output::Metric(MetricEvent::DatagramDropped)` and as this
@@ -1687,6 +1749,29 @@ impl UdpListenerSession {
                 Output::Drop(_) => {}
             }
         }
+    }
+
+    /// Say, at most once per [`TABLE_FULL_REPORT_INTERVAL`], that the flow
+    /// table is full and what that did to new flows. Before this line a full
+    /// table showed in the counters only, and new clients were dropped
+    /// without a word in the log.
+    fn report_table_full(&mut self, ev: MetricEvent, now: Instant) {
+        let Some((displaced, shed)) = self.table_full.record(ev, now) else {
+            return;
+        };
+        let (flows, max_flows) = {
+            let manager = self.manager.borrow();
+            (manager.flow_count(), manager.max_flows())
+        };
+        warn!(
+            "{} flow table full ({} flows, max_flows {}): since the last report, {} new flow(s) took the slot of a flow that was not yet a conversation and {} were dropped because every flow was one. Reported at most once every {} seconds; udp.flows.evicted.table_full and udp.flows.shed count each one",
+            log_context!(self),
+            flows,
+            max_flows,
+            displaced,
+            shed,
+            TABLE_FULL_REPORT_INTERVAL.as_secs(),
+        );
     }
 
     fn on_open_upstream(&mut self, flow: FlowId, backend: SocketAddr, now: Instant) {
@@ -2155,6 +2240,11 @@ impl UdpListenerSession {
             }
             MetricEvent::FlowShed => {
                 incr!(names::udp::FLOWS_SHED);
+            }
+            // The `FlowEvicted` of the same flow follows and moves
+            // `udp.flows.evicted` and the gauge: this counter only says why.
+            MetricEvent::FlowDisplaced => {
+                incr!(names::udp::FLOWS_EVICTED_TABLE_FULL);
             }
             MetricEvent::FlowShedSourceLimit => {
                 incr!(names::udp::FLOWS_SHED);
@@ -3172,6 +3262,443 @@ mod tests {
                 )
             }
             Err(error) => panic!("unexpected error reading the client socket: {error}"),
+        }
+    }
+
+    /// A full table is said once, then at most once per
+    /// `TABLE_FULL_REPORT_INTERVAL`, and the line that follows a silence
+    /// carries everything counted during it.
+    ///
+    /// Each event is caused by a client datagram whose source can be forged,
+    /// so the count of log lines must not follow the count of events.
+    ///
+    /// To SEE THIS RED: make `due` in `TableFullReport::record` always `true`
+    /// -- the second event is then reported too, and this test fails with
+    /// "an event inside the interval must wait".
+    #[test]
+    fn a_full_table_is_reported_at_once_then_at_most_once_per_interval() {
+        let start = Instant::now();
+        let mut report = TableFullReport::default();
+
+        assert_eq!(
+            report.record(MetricEvent::FlowCreated, start),
+            None,
+            "an admission under the cap is not a full table"
+        );
+        assert_eq!(
+            report.record(MetricEvent::FlowShedSourceLimit, start),
+            None,
+            "a per-source limit is a refusal the operator configured, not a full table"
+        );
+        assert_eq!(
+            report.record(MetricEvent::FlowDisplaced, start),
+            Some((1, 0)),
+            "the first event must be reported at once"
+        );
+
+        let inside = start + TABLE_FULL_REPORT_INTERVAL - Duration::from_millis(1);
+        assert_eq!(
+            report.record(MetricEvent::FlowDisplaced, start),
+            None,
+            "an event inside the interval must wait"
+        );
+        assert_eq!(
+            report.record(MetricEvent::FlowShed, inside),
+            None,
+            "an event inside the interval must wait, one millisecond before its end too"
+        );
+        assert_eq!(report.record(MetricEvent::FlowShed, inside), None);
+
+        let after = start + TABLE_FULL_REPORT_INTERVAL;
+        assert_eq!(
+            report.record(MetricEvent::FlowDisplaced, after),
+            Some((2, 2)),
+            "the report after a silence must carry every event counted during it"
+        );
+        assert_eq!(
+            report.record(MetricEvent::FlowShed, after),
+            None,
+            "the interval starts again at each report"
+        );
+        assert_eq!(
+            report.record(MetricEvent::FlowShed, after + TABLE_FULL_REPORT_INTERVAL),
+            Some((0, 2)),
+            "the counts start again from zero after each report"
+        );
+    }
+
+    /// Bind a loopback backend, make it the only backend of `cluster`, point
+    /// the listener at that cluster and cap its flow table at `max_flows`.
+    fn loopback_backend(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        cluster: &str,
+        max_flows: usize,
+    ) -> std::net::UdpSocket {
+        use crate::backends::Backend;
+
+        let backend =
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("could not bind the test backend");
+        backend
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("could not set the backend read timeout");
+        let backend_address = backend.local_addr().expect("the backend has an address");
+        let session = session.borrow();
+        session.backends.borrow_mut().add_backend(
+            cluster,
+            Backend::new("backend-1", backend_address, None, None, None),
+        );
+        let mut manager = session.manager.borrow_mut();
+        manager.handle_input(
+            ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig {
+                cluster: cluster.into(),
+                ..Default::default()
+            })),
+            Instant::now(),
+        );
+        manager.handle_input(
+            ManagerInput::Config(ConfigEvent::SetMaxFlows(max_flows)),
+            Instant::now(),
+        );
+        assert_eq!(
+            manager.max_flows(),
+            max_flows,
+            "precondition: the cap is set"
+        );
+        backend
+    }
+
+    /// A loopback client with a read deadline, so a datagram that never comes
+    /// fails the test instead of hanging it.
+    fn loopback_client() -> std::net::UdpSocket {
+        let client =
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("could not bind the test client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("could not set the client read timeout");
+        client
+    }
+
+    /// Send `payload` from `client` through the listener, as one readable
+    /// event on the listener socket, and return the address the backend saw
+    /// it come from: the flow's own upstream socket.
+    fn query_through(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        client: &std::net::UdpSocket,
+        backend: &std::net::UdpSocket,
+        payload: &[u8],
+    ) -> SocketAddr {
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        client
+            .send_to(payload, listener_address)
+            .expect("the client must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+        let mut buffer = [0u8; 64];
+        let (length, upstream_address) = backend
+            .recv_from(&mut buffer)
+            .expect("the backend must receive the datagram the listener forwarded");
+        assert_eq!(
+            &buffer[..length],
+            payload,
+            "the backend must receive the client's payload"
+        );
+        upstream_address
+    }
+
+    /// Answer `payload` from `backend` to the upstream socket at
+    /// `upstream_address`, deliver the one readable event of that socket, and
+    /// read the reply on `client`.
+    fn reply_through(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        backend: &std::net::UdpSocket,
+        upstream_address: SocketAddr,
+        client: &std::net::UdpSocket,
+        payload: &[u8],
+    ) {
+        backend
+            .send_to(payload, upstream_address)
+            .expect("the backend must answer");
+        let upstream_token = {
+            let session = session.borrow();
+            session
+                .upstream_sockets
+                .iter()
+                .find(|(_, socket)| socket.local_addr().ok() == Some(upstream_address))
+                .map(|(token, _)| *token)
+                .expect("the backend answers a flow that still has its upstream socket")
+        };
+        session
+            .borrow_mut()
+            .update_readiness(upstream_token, Ready::READABLE);
+        let mut buffer = [0u8; 64];
+        let (length, _) = client
+            .recv_from(&mut buffer)
+            .expect("the client must receive the backend's reply");
+        assert_eq!(
+            &buffer[..length],
+            payload,
+            "the client must receive the reply addressed to its flow"
+        );
+    }
+
+    /// With the table at its cap, a new client is served in the slot of a
+    /// flow that never became a conversation, through real sockets: the
+    /// newcomer's datagram reaches the backend, the reply comes back to the
+    /// newcomer and to nobody else, and the conversation that was there
+    /// before keeps its own upstream socket.
+    ///
+    /// Before this, the third client's datagram was dropped (`udp.flows.shed`)
+    /// for as long as the two flows lived, and one datagram from each of
+    /// `max_flows` forged sources was enough to keep it that way.
+    ///
+    /// The core reuses the displaced flow's id for the newcomer, so the shell
+    /// must have torn down everything it keyed on that id (upstream socket,
+    /// reverse maps, client key) before it opens the newcomer's socket: the
+    /// displaced client reading nothing afterwards is that check.
+    ///
+    /// To SEE THIS RED: in `UdpManager::on_client_datagram`, make the cap
+    /// branch shed the newcomer again (replace the `displaceable_flow` lookup
+    /// by `None`) -- the backend never receives `c1` and this test fails with
+    /// "the backend must receive the datagram the listener forwarded".
+    #[test]
+    fn a_new_client_is_served_in_the_slot_of_a_flow_that_never_became_a_conversation() {
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-table-full", 2);
+
+        let talker = loopback_client();
+        let silent = loopback_client();
+        let newcomer = loopback_client();
+
+        // `talker` holds a conversation: a query, a reply, a second query.
+        let talker_upstream = query_through(&session, &talker, &backend, b"a1");
+        reply_through(&session, &backend, talker_upstream, &talker, b"ra");
+        assert_eq!(
+            query_through(&session, &talker, &backend, b"a2"),
+            talker_upstream,
+            "precondition: the talker's datagrams share one flow"
+        );
+        // `silent` sent one datagram and nothing came back.
+        let silent_upstream = query_through(&session, &silent, &backend, b"b1");
+        assert_ne!(silent_upstream, talker_upstream);
+        assert_eq!(
+            session.borrow().manager.borrow().flow_count(),
+            2,
+            "precondition: the table is at its cap"
+        );
+
+        let displaced_before = proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL);
+        let evicted_before = proxy_count(names::udp::FLOWS_EVICTED);
+        let shed_before = proxy_count(names::udp::FLOWS_SHED);
+
+        // The third client arrives on a full table, and is served.
+        let newcomer_upstream = query_through(&session, &newcomer, &backend, b"c1");
+        assert_ne!(
+            newcomer_upstream, talker_upstream,
+            "the newcomer must not be sent through the conversation's socket"
+        );
+        reply_through(&session, &backend, newcomer_upstream, &newcomer, b"rc");
+
+        {
+            let session = session.borrow();
+            assert_eq!(
+                session.manager.borrow().flow_count(),
+                2,
+                "the table must stay at its cap: one flow out, one flow in"
+            );
+            assert_eq!(
+                session.upstream_sockets.len(),
+                2,
+                "the displaced flow's upstream socket must be closed"
+            );
+            assert_eq!(
+                session.flow_to_upstream.len(),
+                2,
+                "the displaced flow must leave nothing behind in the shell's maps"
+            );
+        }
+        assert_eq!(
+            proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL) - displaced_before,
+            1,
+            "one displacement must move udp.flows.evicted.table_full by one"
+        );
+        assert_eq!(
+            proxy_count(names::udp::FLOWS_EVICTED) - evicted_before,
+            1,
+            "a displaced flow is an evicted flow: udp.flows.evicted moves with it"
+        );
+        assert_eq!(
+            proxy_count(names::udp::FLOWS_SHED) - shed_before,
+            0,
+            "nobody was refused: udp.flows.shed must not move"
+        );
+
+        // The displaced client reads nothing: the newcomer's reply went to
+        // the newcomer alone, though both flows had the same id in turn.
+        silent
+            .set_nonblocking(true)
+            .expect("could not make the displaced client non-blocking");
+        let mut buffer = [0u8; 64];
+        match silent.recv_from(&mut buffer) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("the displaced client must receive nothing, got {other:?}"),
+        }
+
+        // The conversation was not touched: same flow, same upstream socket,
+        // and its replies still come back.
+        assert_eq!(
+            query_through(&session, &talker, &backend, b"a3"),
+            talker_upstream,
+            "the conversation must keep its flow across the displacement"
+        );
+        reply_through(&session, &backend, talker_upstream, &talker, b"ra2");
+    }
+
+    /// When every flow of a full table is a conversation, the new client is
+    /// still refused, as before: nobody loses an exchange in progress to a
+    /// datagram whose source may be forged.
+    ///
+    /// To SEE THIS RED: drop the `!flow.is_conversation()` filter in
+    /// `UdpManager::displaceable_flow` -- the newcomer then takes a
+    /// conversation's slot and this test fails with "a conversation must not
+    /// be displaced".
+    #[test]
+    fn a_new_client_is_refused_when_every_flow_is_a_conversation() {
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-table-full-kept", 2);
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+
+        let first = loopback_client();
+        let second = loopback_client();
+        let mut upstreams = Vec::new();
+        for client in [&first, &second] {
+            let upstream = query_through(&session, client, &backend, b"q1");
+            reply_through(&session, &backend, upstream, client, b"r1");
+            assert_eq!(query_through(&session, client, &backend, b"q2"), upstream);
+            upstreams.push(upstream);
+        }
+
+        let displaced_before = proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL);
+        let shed_before = proxy_count(names::udp::FLOWS_SHED);
+        let dropped_before = proxy_count(names::udp::DROPPED_SHED);
+
+        let newcomer = loopback_client();
+        newcomer
+            .send_to(b"c1", listener_address)
+            .expect("the newcomer must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+
+        assert_eq!(
+            proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL) - displaced_before,
+            0,
+            "a conversation must not be displaced"
+        );
+        assert_eq!(
+            proxy_count(names::udp::FLOWS_SHED) - shed_before,
+            1,
+            "the newcomer must be counted as shed"
+        );
+        assert_eq!(
+            proxy_count(names::udp::DROPPED_SHED) - dropped_before,
+            1,
+            "the newcomer's datagram must be counted as dropped, reason shed"
+        );
+        // Both conversations still go through their own upstream socket, and
+        // the datagram the backend reads next is theirs, not the newcomer's.
+        for (client, upstream) in [&first, &second].into_iter().zip(upstreams) {
+            assert_eq!(
+                query_through(&session, client, &backend, b"q3"),
+                upstream,
+                "a conversation must keep its flow when a newcomer is refused"
+            );
+        }
+    }
+
+    /// However many new flows a full table displaces, the listener says so in
+    /// one line, and the next line, an interval later, carries the count of
+    /// everything that happened in between.
+    ///
+    /// The clock is the test's own (`handle_input` and `drain_outputs` take
+    /// `now`), so the interval is crossed without waiting for it. The backend
+    /// address is a loopback port nothing listens on: the flows only need an
+    /// upstream socket to exist.
+    ///
+    /// To SEE THIS RED: make `due` in `TableFullReport::record` always `true`
+    /// -- this test then counts four lines and fails with "one line per
+    /// interval".
+    #[test]
+    fn a_full_table_logs_one_line_per_interval_however_many_flows_it_displaces() {
+        let logs = crate::capture_test_logs(|| {
+            let (_proxy, session) = loopback_listener_session();
+            let _backend = loopback_backend(&session, "udp-table-full-log", 2);
+            let start = Instant::now();
+
+            let datagram_from = |port: u16, now: Instant| {
+                {
+                    let session = session.borrow();
+                    let mut manager = session.manager.borrow_mut();
+                    let mut backends = session.backends.borrow_mut();
+                    manager.handle_input(
+                        ManagerInput::ClientDatagram {
+                            src: SocketAddr::from(([127, 0, 0, 1], port)),
+                            dst: SocketAddr::from(([127, 0, 0, 1], 5300)),
+                            payload: b"query",
+                            backends: &mut *backends,
+                        },
+                        now,
+                    );
+                }
+                session.borrow_mut().drain_outputs(now);
+            };
+
+            let displaced_before = proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL);
+            // Two sources fill the table, three more arrive in the same instant.
+            for port in 41_000..41_005 {
+                datagram_from(port, start);
+            }
+            // A sixth arrives once the interval has passed.
+            datagram_from(41_005, start + TABLE_FULL_REPORT_INTERVAL);
+
+            assert_eq!(
+                proxy_count(names::udp::FLOWS_EVICTED_TABLE_FULL) - displaced_before,
+                4,
+                "precondition: four new flows were admitted in place of another"
+            );
+            assert_eq!(session.borrow().manager.borrow().flow_count(), 2);
+        });
+
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("flow table full"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line per interval, whatever the number of displaced flows: {logs}"
+        );
+        assert!(
+            lines[0].contains("(2 flows, max_flows 2)") && lines[0].contains("1 new flow(s) took"),
+            "the first displacement must be reported at once, with the table's size: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("3 new flow(s) took") && lines[1].contains("and 0 were dropped"),
+            "the next line must carry everything counted since the first: {}",
+            lines[1]
+        );
+        for line in &lines {
+            assert!(
+                line.contains("WARN") && line.contains("UDP"),
+                "the report must be a warning under the UDP tag: {line}"
+            );
         }
     }
 
