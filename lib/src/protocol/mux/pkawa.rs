@@ -279,6 +279,11 @@ pub(super) enum RejectReason {
     /// Distinct from name-byte rejection because the byte is in the *value*,
     /// not the name.
     InvalidMethod,
+    /// `:method` is `CONNECT`. Sōzu sets up no tunnel and sends
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` as 0, so no CONNECT is served: one
+    /// that follows RFC 9113 §8.5 (no `:scheme`, no `:path`) and one that
+    /// carries them, which that section makes malformed, are refused alike.
+    ConnectMethod,
     /// `:scheme` value is not exactly `http` or `https` (RFC 9113 §8.3.1).
     InvalidScheme,
     /// `:path` value contains a `#` (fragment, RFC 9112 §3.2) or a space (SP, outside
@@ -336,6 +341,7 @@ macro_rules! reject_metric_key {
             RejectReason::NulInValue => concat!($prefix, ".nul_in_value"),
             RejectReason::OversizedPseudoValue => concat!($prefix, ".oversized_pseudo_value"),
             RejectReason::InvalidMethod => concat!($prefix, ".invalid_method"),
+            RejectReason::ConnectMethod => concat!($prefix, ".connect_method"),
             RejectReason::InvalidScheme => concat!($prefix, ".invalid_scheme"),
             RejectReason::InvalidPath => concat!($prefix, ".invalid_path"),
             RejectReason::InvalidStatus => concat!($prefix, ".invalid_status"),
@@ -572,6 +578,21 @@ fn store_pseudo_header(
     }))
 }
 
+/// Whether a `content-length` field is stored among the blocks of `kawa`.
+///
+/// Read by `write_regular_header` alone, and only for a `content-length` whose
+/// value is the body length already recorded: a linear scan paid by a message
+/// that repeats the field, never by one that carries it once.
+fn has_content_length(kawa: &GenericHttpStream) -> bool {
+    let buffer = kawa.storage.buffer();
+    kawa.blocks.iter().any(|block| {
+        matches!(
+            block,
+            Block::Header(pair) if compare_no_case(pair.key.data(buffer), b"content-length")
+        )
+    })
+}
+
 /// Write a regular (non-pseudo) header into kawa storage and push a `Block::Header`.
 ///
 /// The value is stored without its leading and trailing SP / HTAB
@@ -587,6 +608,9 @@ fn store_pseudo_header(
 ///
 /// Also handles `content-length` validation: if the header is `content-length`, its
 /// value is parsed and checked for consistency with any previously seen value.
+/// A `content-length` that repeats the length of the one already stored is
+/// accepted and not stored again (RFC 9110 §8.6), so a message never carries
+/// the field twice.
 ///
 /// Returns `Ok(())` on success, or `Err(RejectReason)` describing which validity
 /// rule failed (caller should set `invalid_headers = true` and emit the
@@ -600,6 +624,42 @@ fn write_regular_header(
     key: &[u8],
     value: &[u8],
 ) -> Result<(), RejectReason> {
+    let is_content_length = compare_no_case(key, b"content-length");
+    if is_content_length {
+        // RFC 9110 §8.6: Content-Length is 1*DIGIT. `usize::from_str` would
+        // accept leading whitespace, a leading `+`, or trailing garbage — all
+        // of which create a parser-divergence vector against backends. Require
+        // every byte to be an ASCII digit before parsing. The value is judged
+        // as it arrived, not trimmed: a padded Content-Length stays refused,
+        // stricter than HTTP/1.1 and never forwarded.
+        if value.is_empty() || !value.iter().all(|b| b.is_ascii_digit()) {
+            return Err(RejectReason::DuplicateCl);
+        }
+        let Some(length) = from_utf8(value).ok().and_then(|v| v.parse::<usize>().ok()) else {
+            return Err(RejectReason::DuplicateCl);
+        };
+        // RFC 9110 §8.6: a recipient may take a Content-Length repeated with
+        // one value as that value once. A repeat of the field already stored
+        // for this block is accepted and not stored again, so the message
+        // carries one `Content-Length`, as it does on the HTTP/1.1 path, where
+        // kawa elides the repeat. Stored twice, both lines reached an HTTP/1.1
+        // backend, which may refuse a repeated Content-Length or read the pair
+        // as a list. The stored field is looked up, not inferred from the body
+        // size: a length with no field behind it stores this one, as before.
+        if kawa.body_size == BodySize::Length(length) && has_content_length(kawa) {
+            return Ok(());
+        }
+        if !set_content_length(&mut kawa.body_size, length) {
+            return Err(RejectReason::ClTeConflict);
+        }
+        // Pair of the early return above: the field stored below is the one
+        // the body is framed by.
+        debug_assert_eq!(
+            kawa.body_size,
+            BodySize::Length(length),
+            "a content-length about to be stored must be the body length"
+        );
+    }
     let stored = trim_ows(value);
     // Pair assertion: the stored value is a sub-slice of what arrived, and it
     // keeps no leading or trailing whitespace a predicate could trip on.
@@ -629,24 +689,6 @@ fn write_regular_header(
         start,
         len: len_val,
     });
-    if compare_no_case(key, b"content-length") {
-        // RFC 9110 §8.6: Content-Length is 1*DIGIT. `usize::from_str` would
-        // accept leading whitespace, a leading `+`, or trailing garbage — all
-        // of which create a parser-divergence vector against backends. Require
-        // every byte to be an ASCII digit before parsing. The value is judged
-        // as it arrived, not trimmed: a padded Content-Length stays refused,
-        // stricter than HTTP/1.1 and never forwarded.
-        if value.is_empty() || !value.iter().all(|b| b.is_ascii_digit()) {
-            return Err(RejectReason::DuplicateCl);
-        }
-        if let Some(length) = from_utf8(value).ok().and_then(|v| v.parse::<usize>().ok()) {
-            if !set_content_length(&mut kawa.body_size, length) {
-                return Err(RejectReason::ClTeConflict);
-            }
-        } else {
-            return Err(RejectReason::DuplicateCl);
-        }
-    }
     let end_before_key = kawa.storage.end;
     if kawa.storage.write_all(key).is_err() {
         return Err(RejectReason::OversizedPseudoValue);
@@ -673,6 +715,25 @@ fn write_regular_header(
         "key+val slices must stay within the written storage region"
     );
     kawa.push_block(Block::Header(Pair { key, val }));
+    // Post-condition: however many times a block sends `content-length`, the
+    // message stores it once.
+    debug_assert!(
+        !is_content_length || {
+            let buffer = kawa.storage.buffer();
+            kawa.blocks
+                .iter()
+                .filter(|block| {
+                    matches!(
+                        block,
+                        Block::Header(pair)
+                            if compare_no_case(pair.key.data(buffer), b"content-length")
+                    )
+                })
+                .count()
+                == 1
+        },
+        "a stored content-length must be the only one"
+    );
     Ok(())
 }
 
@@ -1126,6 +1187,31 @@ where
                     Ok(invalid) => invalid,
                     Err(error) => break 'validate Some(error),
                 };
+                // RFC 9113 §8.5: a CONNECT request carries neither `:scheme`
+                // nor `:path`. One that did passed the presence gate below as
+                // an ordinary request and reached an HTTP/1.1 backend as
+                // `CONNECT / HTTP/1.1`, its answer relayed as an ordinary
+                // response. Sōzu sets up no tunnel, so every CONNECT is
+                // refused here, the well-formed one included: it used to be
+                // refused below for its missing pseudo-headers, without a
+                // counter of its own. Compared without case, as the H1 side
+                // does (`HttpContext::on_request_headers`,
+                // `lib/src/protocol/kawa_h1/editor.rs`). The refusal waits
+                // for the whole block, so that the access log of the request
+                // keeps the authority and the path it carried, and a block
+                // already refused for another field keeps that reason alone.
+                if !invalid_headers
+                    && method
+                        .data_opt(kawa.storage.buffer())
+                        .is_some_and(|method| compare_no_case(method, b"CONNECT"))
+                {
+                    metric_reject(RejectReason::ConnectMethod, &mut events);
+                    warn!(
+                        "{} rejecting request: the CONNECT method is not supported",
+                        log_module_context!()
+                    );
+                    break 'validate Some((H2Error::ProtocolError, false));
+                }
                 // Post-decode :path form validation (deferred because :method may
                 // arrive after :path in HPACK — RFC 9113 does not mandate ordering).
                 // RFC 9112 §3.2 / RFC 9113 §8.3.1: for http/https URIs we accept
@@ -1146,9 +1232,10 @@ where
                 // with an empty value yields Store::Slice { len: 0 } which is_empty() misses.
                 // HPACK never produces zero-length pseudo-header values for valid requests, so
                 // is_empty() is sufficient here; store_pseudo_header already rejects duplicates.
-                // Note: CONNECT requests (RFC 9113 §8.5) only need :method + :authority,
-                // but we don't advertise SETTINGS_ENABLE_CONNECT_PROTOCOL so CONNECT is
-                // intentionally unsupported for now.
+                // Note: a CONNECT request (RFC 9113 §8.5) carries only :method and
+                // :authority, but Sōzu sets up no tunnel and sends
+                // SETTINGS_ENABLE_CONNECT_PROTOCOL as 0: every CONNECT was refused
+                // above (`RejectReason::ConnectMethod`) and never reaches this gate.
                 if invalid_headers
                     || method.is_empty()
                     || authority.is_empty()
@@ -2894,6 +2981,27 @@ mod tests {
         kind: Kind,
         headers: &[(&[u8], &[u8])],
     ) -> StoredBlock {
+        let (_events, result, mut kawa) = decode_block(pool, kind, headers, true);
+        assert!(result.is_ok(), "handle_header failed: {:?}", result.err());
+        (stored_fields(&kawa), h1_head(&mut kawa))
+    }
+
+    /// What `handle_header` made of a field block: the metric events it
+    /// returned, its verdict, and the message it left in kawa.
+    type DecodedBlock = (
+        Vec<MetricEvent>,
+        Result<(), (H2Error, bool)>,
+        GenericHttpStream,
+    );
+
+    /// HPACK-encode `headers` and decode them as a `kind` field block through
+    /// `handle_header`, whether the block is accepted or refused.
+    fn decode_block(
+        pool: &mut crate::pool::Pool,
+        kind: Kind,
+        headers: &[(&[u8], &[u8])],
+        end_stream: bool,
+    ) -> DecodedBlock {
         let mut encoder = crate::protocol::mux::hpack::Encoder::new();
         let mut encoded = Vec::new();
         for &(name, value) in headers {
@@ -2904,22 +3012,25 @@ mod tests {
         impl kawa::h1::ParserCallbacks<crate::pool::Checkout> for NoOpCallbacks {
             fn on_headers(&mut self, _kawa: &mut GenericHttpStream) {}
         }
-        let (_events, result) = handle_header(
+        let (events, result) = handle_header(
             &mut crate::protocol::mux::hpack::Decoder::new(),
             &mut Prioriser::default(),
             1,
             &mut kawa,
             &encoded,
-            true,
+            end_stream,
             &mut NoOpCallbacks,
             crate::protocol::mux::h2::MAX_HEADER_LIST_SIZE as u32,
             u32::MAX,
             false,
         );
-        assert!(result.is_ok(), "handle_header failed: {:?}", result.err());
+        (events, result, kawa)
+    }
+
+    /// The `(name, value)` of every header `kawa` stores and has not elided.
+    fn stored_fields(kawa: &GenericHttpStream) -> Vec<(Vec<u8>, Vec<u8>)> {
         let buffer = kawa.storage.buffer();
-        let stored = kawa
-            .blocks
+        kawa.blocks
             .iter()
             .filter_map(|block| match block {
                 Block::Header(pair) if !pair.is_elided() => Some((
@@ -2928,7 +3039,11 @@ mod tests {
                 )),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    /// The HTTP/1.1 head kawa serializes from the blocks of `kawa`.
+    fn h1_head(kawa: &mut GenericHttpStream) -> String {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
         let head: Vec<u8> = kawa
@@ -2939,10 +3054,7 @@ mod tests {
                 kawa::OutBlock::Delimiter => Vec::new(),
             })
             .collect();
-        (
-            stored,
-            String::from_utf8(head).expect("the serialized head must be UTF-8"),
-        )
+        String::from_utf8(head).expect("the serialized head must be UTF-8")
     }
 
     /// The first stored value of `name`, as `FrontRequestHeaders::header`
@@ -3199,6 +3311,434 @@ mod tests {
             false,
         );
         assert!(ok.is_ok(), "valid content-length must be accepted: {ok:?}");
+    }
+
+    // ── CONNECT is refused ────────────────────────────────────────────────
+
+    /// The fields of a block, as `decode_block` takes them.
+    type Fields = [(&'static [u8], &'static [u8])];
+
+    /// The reason keys of the header rejections among `events`.
+    fn rejection_keys(events: &[MetricEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                MetricEvent::HeaderRejected { reason_key } => Some(*reason_key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sōzu sets up no tunnel. A CONNECT that carried `:scheme` and `:path`,
+    /// which RFC 9113 §8.5 forbids, passed the presence gate as an ordinary
+    /// request and reached an HTTP/1.1 backend as `CONNECT / HTTP/1.1`. Every
+    /// CONNECT is refused once its block is decoded, in any case of the
+    /// method, counted under its own reason, and what it carried is kept for
+    /// the access log: its method, its authority, and its path when it has
+    /// one.
+    ///
+    /// TO SEE THIS RED: delete the CONNECT clause of `handle_header`, the one
+    /// that counts `RejectReason::ConnectMethod`. The first row is then
+    /// accepted: `left: Ok(())`, `right: Err((ProtocolError, false))`.
+    #[test]
+    fn a_connect_request_is_refused_whatever_its_pseudo_headers() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        // (label, fields, path the access log keeps)
+        let cases: [(&str, &Fields, Option<&[u8]>); 5] = [
+            (
+                "four pseudo-headers",
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/"),
+                    (b":authority", b"example.com:443"),
+                ],
+                Some(b"/"),
+            ),
+            (
+                "RFC 9113 §8.5 form",
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":authority", b"example.com:443"),
+                ],
+                None,
+            ),
+            (
+                "lowercase",
+                &[
+                    (b":method", b"connect"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/"),
+                    (b":authority", b"example.com:443"),
+                ],
+                Some(b"/"),
+            ),
+            (
+                "method last",
+                &[
+                    (b":authority", b"example.com:443"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/chat"),
+                    (b":method", b"CONNECT"),
+                    (b"x-after", b"1"),
+                ],
+                Some(b"/chat"),
+            ),
+            (
+                "path that is not in origin form",
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":scheme", b"https"),
+                    (b":path", b"example.com:443"),
+                    (b":authority", b"example.com:443"),
+                ],
+                Some(b"example.com:443"),
+            ),
+        ];
+        for (label, headers, logged_path) in cases {
+            for end_stream in [false, true] {
+                let (events, result, kawa) =
+                    decode_block(&mut pool, Kind::Request, headers, end_stream);
+                assert_eq!(
+                    result,
+                    Err((H2Error::ProtocolError, false)),
+                    "{label}, END_STREAM {end_stream}: a CONNECT is a stream error"
+                );
+                assert_eq!(
+                    rejection_keys(&events),
+                    ["h2.headers.rejected.connect_method"],
+                    "{label}, END_STREAM {end_stream}"
+                );
+                let StatusLine::Request {
+                    method,
+                    authority,
+                    path,
+                    ..
+                } = &kawa.detached.status_line
+                else {
+                    panic!(
+                        "{label}: the refused request line is recorded, got {:?}",
+                        kawa.detached.status_line
+                    );
+                };
+                let buffer = kawa.storage.buffer();
+                assert!(
+                    method
+                        .data_opt(buffer)
+                        .is_some_and(|method| method.eq_ignore_ascii_case(b"CONNECT")),
+                    "{label}: the access log names the refused method"
+                );
+                assert_eq!(
+                    authority.data_opt(buffer),
+                    Some(&b"example.com:443"[..]),
+                    "{label}: the access log keeps the authority"
+                );
+                assert_eq!(
+                    path.data_opt(buffer),
+                    logged_path,
+                    "{label}: the access log keeps the path"
+                );
+                assert!(
+                    kawa.is_error() && kawa.blocks.is_empty(),
+                    "{label}: nothing of a refused CONNECT is left to forward"
+                );
+            }
+        }
+    }
+
+    /// Non-regression for the CONNECT clause: it judges the whole method, and
+    /// the method alone. A method that only starts with, or is a prefix of,
+    /// `CONNECT` is a token like any other, and `CONNECT` in a path or in a
+    /// field value is not a method.
+    #[test]
+    fn a_method_that_is_not_connect_is_still_accepted() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for method in [&b"GET"[..], b"CONNECTX", b"CONNEC", b"XCONNECT"] {
+            let (events, result, mut kawa) = decode_block(
+                &mut pool,
+                Kind::Request,
+                &[
+                    (b":method", method),
+                    (b":scheme", b"https"),
+                    (b":path", b"/CONNECT"),
+                    (b":authority", b"example.com"),
+                    (b"x-method", b"CONNECT"),
+                ],
+                true,
+            );
+            let method = String::from_utf8_lossy(method);
+            assert_eq!(result, Ok(()), "method {method}");
+            assert_eq!(rejection_keys(&events), [""; 0], "method {method}");
+            let head = h1_head(&mut kawa);
+            assert!(
+                head.starts_with(&format!("{method} /CONNECT HTTP/1.1\r\n")),
+                "method {method}: forwarded as sent, got {head:?}"
+            );
+        }
+    }
+
+    /// A block already refused for one of its fields keeps that reason
+    /// alone: it is not counted as a CONNECT on top of it. That holds for a
+    /// field read before `:method` and for one read after it, and for an
+    /// extended CONNECT (RFC 8441), whose `:protocol` Sōzu does not know.
+    ///
+    /// TO SEE THIS RED: drop `!invalid_headers &&` from the CONNECT clause of
+    /// `handle_header`. Every row then carries two reasons, its own and
+    /// `h2.headers.rejected.connect_method`.
+    #[test]
+    fn a_connect_refused_for_another_field_keeps_one_reason() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let cases: [(&str, &Fields, &str); 4] = [
+            (
+                "second :method",
+                &[(b":method", b"CONNECT"), (b":method", b"GET")],
+                "h2.headers.rejected.duplicate_pseudo",
+            ),
+            (
+                "pseudo-header after a regular field",
+                &[
+                    (b":method", b"CONNECT"),
+                    (b"x-first", b"1"),
+                    (b":authority", b"example.com:443"),
+                ],
+                "h2.headers.rejected.pseudo_after_regular",
+            ),
+            (
+                "scheme refused before the method is read",
+                &[(b":scheme", b"ftp"), (b":method", b"CONNECT")],
+                "h2.headers.rejected.invalid_scheme",
+            ),
+            (
+                "extended (RFC 8441)",
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":protocol", b"websocket"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/chat"),
+                    (b":authority", b"example.com"),
+                ],
+                "h2.headers.rejected.unknown_pseudo",
+            ),
+        ];
+        for (label, headers, reason) in cases {
+            let (events, result, _kawa) = decode_block(&mut pool, Kind::Request, headers, true);
+            assert_eq!(result, Err((H2Error::ProtocolError, false)), "{label}");
+            assert_eq!(rejection_keys(&events), [reason], "{label}");
+        }
+    }
+
+    // ── content-length repeated with one value ────────────────────────────
+
+    /// RFC 9110 §8.6: a recipient may take a Content-Length repeated with one
+    /// value as that value once. Each `content-length` field of a block was
+    /// stored, so `content-length: 5` sent twice reached an HTTP/1.1 backend
+    /// as two `content-length: 5` lines, which a backend may refuse or read
+    /// as the list `5, 5`. The repeat is accepted and not stored: one line
+    /// reaches the backend, as on the HTTP/1.1 path, where kawa elides it.
+    ///
+    /// TO SEE THIS RED: delete the `has_content_length` early return of
+    /// `write_regular_header`. The second field is then stored like the
+    /// first, and the function's own post-condition stops the test: `a
+    /// stored content-length must be the only one`.
+    #[test]
+    fn a_repeated_content_length_is_stored_once() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        const CL: &[u8] = b"content-length";
+        // (label, kind, END_STREAM, regular fields, value stored, length)
+        type Case = (
+            &'static str,
+            Kind,
+            bool,
+            &'static [(&'static [u8], &'static [u8])],
+            &'static str,
+            usize,
+        );
+        let cases: [Case; 7] = [
+            (
+                "twice",
+                Kind::Request,
+                false,
+                &[(CL, b"5"), (CL, b"5")],
+                "5",
+                5,
+            ),
+            (
+                "three times",
+                Kind::Request,
+                false,
+                &[(CL, b"5"), (CL, b"5"), (CL, b"5")],
+                "5",
+                5,
+            ),
+            (
+                "around another field",
+                Kind::Request,
+                false,
+                &[(CL, b"5"), (b"x-between", b"1"), (CL, b"5")],
+                "5",
+                5,
+            ),
+            (
+                "another spelling of the length",
+                Kind::Request,
+                false,
+                &[(CL, b"5"), (CL, b"05")],
+                "5",
+                5,
+            ),
+            (
+                "zero with END_STREAM",
+                Kind::Request,
+                true,
+                &[(CL, b"0"), (CL, b"0")],
+                "0",
+                0,
+            ),
+            (
+                "response",
+                Kind::Response,
+                false,
+                &[(CL, b"5"), (CL, b"5")],
+                "5",
+                5,
+            ),
+            ("once", Kind::Request, false, &[(CL, b"5")], "5", 5),
+        ];
+        for (label, kind, end_stream, fields, value, length) in cases {
+            let mut headers: Vec<(&[u8], &[u8])> = match kind {
+                Kind::Request => vec![
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/"),
+                    (b":authority", b"example.com"),
+                ],
+                Kind::Response => vec![(b":status", b"200")],
+            };
+            headers.extend_from_slice(fields);
+            let (events, result, mut kawa) = decode_block(&mut pool, kind, &headers, end_stream);
+            assert_eq!(result, Ok(()), "{label}");
+            assert_eq!(rejection_keys(&events), [""; 0], "{label}");
+            assert_eq!(kawa.body_size, BodySize::Length(length), "{label}");
+            let stored: Vec<_> = stored_fields(&kawa)
+                .into_iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(CL))
+                .collect();
+            assert_eq!(stored.len(), 1, "{label}: stored {stored:?}");
+            assert_eq!(stored[0].1, value.as_bytes(), "{label}");
+            let head = h1_head(&mut kawa).to_ascii_lowercase();
+            assert_eq!(
+                head.matches("content-length:").count(),
+                1,
+                "{label}: an HTTP/1.1 peer receives one Content-Length, got {head:?}"
+            );
+            assert!(
+                head.contains(&format!("\r\ncontent-length: {value}\r\n")),
+                "{label}: got {head:?}"
+            );
+        }
+    }
+
+    /// Non-regression: a Content-Length repeated with another value is still
+    /// refused, in either order and after an accepted repeat.
+    #[test]
+    fn a_content_length_repeated_with_another_value_is_still_refused() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        const CL: &[u8] = b"content-length";
+        let cases: [&[(&[u8], &[u8])]; 3] = [
+            &[(CL, b"5"), (CL, b"6")],
+            &[(CL, b"6"), (CL, b"5")],
+            &[(CL, b"5"), (CL, b"5"), (CL, b"6")],
+        ];
+        for fields in cases {
+            let mut headers: Vec<(&[u8], &[u8])> = vec![
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"example.com"),
+            ];
+            headers.extend_from_slice(fields);
+            let (events, result, _kawa) = decode_block(&mut pool, Kind::Request, &headers, false);
+            assert_eq!(
+                result,
+                Err((H2Error::ProtocolError, false)),
+                "fields {fields:?}"
+            );
+            assert_eq!(rejection_keys(&events).len(), 1, "fields {fields:?}");
+        }
+    }
+
+    /// Non-regression: a repeat is judged like a first field. One that is not
+    /// `1*DIGIT` is refused, even when it would read as the length already
+    /// stored once trimmed or stripped of a sign.
+    #[test]
+    fn a_repeated_content_length_that_is_not_digits_is_still_refused() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for repeat in [&b" 5"[..], b"5 ", b"5\t", b"+5", b""] {
+            let (events, result, _kawa) = decode_block(
+                &mut pool,
+                Kind::Request,
+                &[
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/"),
+                    (b":authority", b"example.com"),
+                    (b"content-length", b"5"),
+                    (b"content-length", repeat),
+                ],
+                false,
+            );
+            assert_eq!(
+                result,
+                Err((H2Error::ProtocolError, false)),
+                "repeat {repeat:?}"
+            );
+            assert_eq!(
+                rejection_keys(&events),
+                ["h2.headers.rejected.duplicate_cl"],
+                "repeat {repeat:?}"
+            );
+        }
+    }
+
+    /// The repeat is recognised by the field already stored, not by the body
+    /// length alone: a `content-length` equal to a length that no stored
+    /// field states is stored, so the message never loses the field that
+    /// frames it.
+    ///
+    /// TO SEE THIS RED: drop `&& has_content_length(kawa)` from
+    /// `write_regular_header`. The field is then taken for a repeat and
+    /// dropped: `left` holds `x-other` alone.
+    #[test]
+    fn a_content_length_matching_a_length_without_a_field_is_stored() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut kawa = make_generic_kawa(&mut pool, Kind::Request);
+        // Another field is stored: only a `content-length` makes a repeat.
+        assert_eq!(write_regular_header(&mut kawa, b"x-other", b"5"), Ok(()));
+        kawa.body_size = BodySize::Length(5);
+        assert!(
+            !has_content_length(&kawa),
+            "premise: no content-length is stored"
+        );
+
+        assert_eq!(
+            write_regular_header(&mut kawa, b"content-length", b"5"),
+            Ok(())
+        );
+        assert_eq!(
+            stored_fields(&kawa),
+            [
+                (b"x-other".to_vec(), b"5".to_vec()),
+                (b"content-length".to_vec(), b"5".to_vec())
+            ]
+        );
+        assert!(has_content_length(&kawa));
+
+        // And from there on it is a repeat.
+        assert_eq!(
+            write_regular_header(&mut kawa, b"Content-Length", b"5"),
+            Ok(())
+        );
+        assert_eq!(stored_fields(&kawa).len(), 2);
     }
 
     // ── handle_trailer: CTL rejection ─────────────────────────────────────
