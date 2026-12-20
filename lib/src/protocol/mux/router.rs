@@ -1330,12 +1330,17 @@ impl Router {
         let (host, uri, method) = match context.extract_route() {
             Ok(tuple) => tuple,
             Err(cluster_error) => {
-                // we are past kawa parsing if it succeeded this can't fail
-                // if the request was malformed it was caught by kawa and we sent a 400
-                error!(
-                    "{} Malformed request in connect (should be caught at parsing) {:?}: {}",
+                // The HPACK decoder accepts an HTTP/2 `:path` or `:authority`
+                // that is not UTF-8, and `HttpContext::on_request_headers`
+                // (`lib/src/protocol/kawa_h1/editor.rs`) leaves such a field
+                // unset. The client sent it, so the caller answers 400
+                // (`RetrieveClusterError::NoPath` and its siblings, in
+                // `lib/src/protocol/mux/mod.rs`) and this is logged at
+                // `debug` only: an `error` line per request would let any
+                // client fill the log.
+                debug!(
+                    "{} cannot route a request whose method, authority or path is unreadable: {}",
                     log_module_context!(context),
-                    context,
                     cluster_error
                 );
                 return Err(cluster_error);
