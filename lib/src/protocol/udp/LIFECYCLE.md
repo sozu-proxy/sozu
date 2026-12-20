@@ -389,6 +389,29 @@ a firing — this is the canonical sans-io busy-loop defence, upheld by deadline
 revalidation plus the consume-then-reschedule rule below.
 (`prop_deadline_revalidation_defeats_stale_close`, `manager.rs`, fuzzes this.)
 
+**The flows are also kept in deadline order.** `UdpManager::deadlines`
+(`manager.rs`) holds one entry per live flow, `(idle_deadline, FlowId)`,
+earliest first. `UdpManager::reschedule` reads the deadline to arm from its
+head, and `UdpManager::handle_timeout` reads the due flows from its head and
+stops at the first that is not due, so neither walks the slab: forwarding a
+datagram, closing a flow and delivering an expiry cost the same whatever the
+table holds (§13). The index is kept in step at the three places a deadline
+is born, moves or dies: admission (`UdpManager::on_client_datagram`), a
+forwarded datagram in either direction (`move_deadline`, which
+`UdpManager::forward_on_existing_flow` and `UdpManager::on_backend_datagram`
+call around `UdpFlow::touch`), and `UdpManager::close_flow`. A reply can move a
+deadline EARLIER, since `back_timeout` may be shorter than `front_timeout`,
+and the index follows it either way
+(`a_reply_that_shortens_a_deadline_moves_the_timer_with_it`). Two flows that
+share a deadline are two entries, the flow id being part of the key
+(`flows_that_share_a_deadline_are_two_entries_of_the_index`). An expiry closes
+its due flows in flow-id order, the order a pass over the slab gave, so the
+outputs of an expiry are what they were before the index existed
+(`an_expiry_closes_the_due_flows_and_no_other_in_flow_id_order`).
+`UdpManager::check_invariants` (6) holds the index equal to the slab after
+every input, and still recomputes the armed deadline from the slab, which
+makes that pass an independent check of what the index armed.
+
 **Consume-then-reschedule: an expiry that closes nothing is NOT a no-op.**
 `crate::timer` rounds a requested delay to the *nearest* tick
 (`duration_to_tick` in `timer.rs`), not up: with the 100 ms default tick an
@@ -754,6 +777,24 @@ stays: the short-read stop that removed it on stream sockets
 datagram smaller than the buffer says nothing about the next one. And a closing
 flow keeps its `EPOLL_CTL_DEL`: that argument was made for HTTP and HTTPS
 session sockets only, and it was not re-examined for the upstream sockets here.
+
+**None of these rows grows with the table.** In the core, a forwarded datagram
+or a reply is a table lookup, a refresh of the flow's deadline and its move in
+the deadline index (§7), which is logarithmic in the number of flows; a new
+flow adds an entry and a closed one removes its own. The index is a
+`BTreeSet`, so on top of the allocations above a datagram that moves a deadline
+pays for a tree node now and then, when a leaf splits or two merge, and not
+on every datagram. `UdpManager::reschedule` used to recompute the earliest
+deadline with a pass over the slab after every forwarded datagram and every
+close, which made each of them cost as much as the table was large, and a
+table that fell due in one tick of the wheel cost the square of its size.
+`lib/benches/udp_flow_table.rs` measures both: on the machine that ran it, a
+client datagram on a known flow took 0.2 µs, 0.4 µs and 1 µs on tables of
+500, 10 000 and 100 000 flows, where the pass took 1.7 µs, 37 µs and 0.8 ms;
+filling a table of 100 000 flows and expiring it took 0.12 s, where the fill
+alone took 41 s and the expiry 55 s.
+A debug build is another matter: `UdpManager::check_invariants` walks the
+table after every input, which is why no test can hold this.
 
 ---
 

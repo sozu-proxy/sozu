@@ -9,14 +9,16 @@
 //! the [`BackendSource`] view the embedder supplies), and the
 //! timer scheduling: a **single armed manager-wide deadline**, with each
 //! expiry **revalidating every flow's idle deadline** so a stale expiry can
-//! never close a refreshed flow.
+//! never close a refreshed flow. The flows are also kept ordered by that
+//! deadline (`UdpManager::deadlines`), so the next deadline and the flows an
+//! expiry finds due are read without a pass over the table.
 //!
 //! Pure: every entry point that depends on time takes `now: Instant`; the hash
 //! seed is injected at construction. The shell drives the manager with
 //! [`ManagerInput`] and drains [`Output`] via [`UdpManager::poll_output`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
     net::{IpAddr, SocketAddr},
     time::Instant,
@@ -80,6 +82,37 @@ fn source_decr(counts: &mut SourceCounts, cluster: &str, key: &IpAddr) {
     }
 }
 
+/// Every live flow keyed by its idle deadline, earliest first; the flow id
+/// breaks ties, so two flows that share a deadline are two entries.
+type DeadlineIndex = BTreeSet<(Instant, FlowId)>;
+
+/// Move `flow`'s entry of the deadline index from `before` to `after`, the
+/// flow's idle deadline on either side of a refresh. A refresh that leaves the
+/// deadline where it was (two datagrams in one clock reading) touches nothing.
+///
+/// A free function over the one field, like [`source_incr`], so a caller may
+/// hold the flow it borrowed from the slab across the call.
+fn move_deadline(deadlines: &mut DeadlineIndex, flow: FlowId, before: Instant, after: Instant) {
+    if before == after {
+        debug_assert!(
+            deadlines.contains(&(before, flow)),
+            "FlowId {flow} has no deadline entry at its unchanged deadline"
+        );
+        return;
+    }
+    let removed = deadlines.remove(&(before, flow));
+    let inserted = deadlines.insert((after, flow));
+    // Pair: the old entry was there, and the new one was not.
+    debug_assert!(
+        removed,
+        "FlowId {flow} had no deadline entry at the deadline it is refreshed from"
+    );
+    debug_assert!(
+        inserted,
+        "FlowId {flow} already had a deadline entry at the deadline it is refreshed to"
+    );
+}
+
 /// Extracts a [`FlowKey`] from an admitted client datagram. The default
 /// [`SourceTupleExtractor`] keys on the real client source address (source IP
 /// and port, whatever the cluster's affinity key). The trait is the
@@ -115,6 +148,15 @@ pub struct UdpManager<E: FlowKeyExtractor = SourceTupleExtractor> {
     table: HashMap<FlowKey, FlowId>,
     /// Slab of admitted flows; the slot index is the [`FlowId`].
     flows: Slab<UdpFlow>,
+    /// The flows of `flows` ordered by idle deadline: exactly one entry per
+    /// flow, `(flow.idle_deadline, id)` (`check_invariants` (6)). It is what
+    /// [`reschedule`](Self::reschedule) reads the next deadline from and what
+    /// [`handle_timeout`](Self::handle_timeout) reads the due flows from, so
+    /// neither walks the slab: a datagram costs the same whatever the table
+    /// holds. Kept in step at the three places a deadline is born, moves or
+    /// dies: admission, a forwarded datagram in either direction
+    /// ([`move_deadline`]), and [`close_flow`](Self::close_flow).
+    deadlines: DeadlineIndex,
     /// Flow-table cap. At the cap, a new flow takes the slot of a flow that
     /// is not yet a conversation (`displaceable_flow`), or is shed when
     /// there is none (drop + metric).
@@ -195,6 +237,7 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         UdpManager {
             table: HashMap::new(),
             flows: Slab::new(),
+            deadlines: DeadlineIndex::new(),
             max_flows,
             displaceable: 0,
             flows_per_ip: HashMap::new(),
@@ -477,10 +520,16 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         // backend was chosen a line ago — so there is no window in which it
         // exists without one, and no datagram to buffer against that window.
         let flow = UdpFlow::new(src, self.cluster.clone(), backend_id, backend_addr, now);
+        let born_deadline = flow.idle_deadline;
         let flow_id = self.flows.insert(flow);
         self.table.insert(key, flow_id);
         // A flow is born with no reply behind it: not a conversation.
         self.displaceable += 1;
+        let indexed = self.deadlines.insert((born_deadline, flow_id));
+        debug_assert!(
+            indexed,
+            "FlowId {flow_id} was admitted while a deadline entry of that id was left behind"
+        );
         let subnet = subnet_of(&self.cluster, src.ip());
         source_incr(&mut self.flows_per_ip, &self.cluster.cluster, src.ip());
         source_incr(&mut self.flows_per_subnet, &self.cluster.cluster, subnet);
@@ -539,7 +588,19 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             return;
         };
         let mut out = payload.to_vec();
+        // Today this refresh arms the deadline the admission armed a moment
+        // ago (`UdpFlow::new` and `UdpFlow::on_client_datagram` both count
+        // `front_timeout` from the same `now`), so the index has nothing to
+        // move. The call stays so the index follows whichever of the two
+        // changes first.
+        let deadline_before = flow.idle_deadline;
         flow.on_client_datagram(now);
+        move_deadline(
+            &mut self.deadlines,
+            flow_id,
+            deadline_before,
+            flow.idle_deadline,
+        );
         if flow.take_proxy_protocol() {
             prepend_dgram_header(&mut out, flow.client, dst);
         }
@@ -575,7 +636,14 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         match flow.phase {
             FlowPhase::Established => {
                 let was_conversation = flow.is_conversation();
+                let deadline_before = flow.idle_deadline;
                 flow.on_client_datagram(now);
+                move_deadline(
+                    &mut self.deadlines,
+                    flow_id,
+                    deadline_before,
+                    flow.idle_deadline,
+                );
                 // The one place a flow becomes a conversation, so the one
                 // place it leaves the count of flows a full table may take.
                 if !was_conversation && flow.is_conversation() {
@@ -626,7 +694,14 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             self.drop_datagram(DropReason::UnknownFlow);
             return;
         }
+        let deadline_before = flow.idle_deadline;
         flow.on_backend_datagram(now);
+        move_deadline(
+            &mut self.deadlines,
+            flow_id,
+            deadline_before,
+            flow.idle_deadline,
+        );
         let client = flow.client;
         let teardown = flow.teardown_reason();
         self.outputs
@@ -689,14 +764,20 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         // `ArmTimer` instead of being memoized away.
         self.armed_deadline = None;
 
-        // Collect due flow ids first to avoid borrowing the slab while mutating.
-        let due: Vec<FlowId> = self
-            .flows
+        // Collect due flow ids first to avoid borrowing the index while
+        // mutating. The index is ordered by deadline, so the due flows are its
+        // head and the walk stops at the first flow that is not due. They are
+        // then closed in flow-id order, the order a pass over the slab gave:
+        // the outputs of an expiry are the same as before the index existed,
+        // the intermediate `ArmTimer`s of `close_flow` included.
+        let mut due: Vec<(FlowId, Instant)> = self
+            .deadlines
             .iter()
-            .filter(|(_, flow)| flow.idle_deadline <= now)
-            .map(|(id, _)| id)
+            .take_while(|(deadline, _)| *deadline <= now)
+            .map(|&(deadline, id)| (id, deadline))
             .collect();
-        for flow_id in due {
+        due.sort_unstable();
+        for (flow_id, indexed) in due {
             // Re-check under current state (a flow may have been closed by an
             // earlier iteration's teardown, though here ids are disjoint).
             if let Some(flow) = self.flows.get(flow_id)
@@ -704,6 +785,17 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
                 && flow.phase != FlowPhase::Closing
             {
                 self.close_flow(flow_id, CloseReason::Idle);
+            } else {
+                // The index named a flow that is gone or is not due: it has
+                // left the slab behind, which `check_invariants` (6) forbids.
+                // Never panic on it in release, and never keep the entry: it
+                // would be the head of the index for ever, and `reschedule`
+                // would arm a deadline already past on every expiry.
+                debug_assert!(
+                    false,
+                    "deadline entry ({indexed:?}, FlowId {flow_id}) names no flow due at {now:?}"
+                );
+                self.deadlines.remove(&(indexed, flow_id));
             }
         }
         self.reschedule();
@@ -763,13 +855,13 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
     /// so an unchanged minimum is re-emitted there rather than swallowed. A
     /// memoization against the minimum alone would be a lost wakeup on every
     /// expiry the wheel delivered early.
+    ///
+    /// The earliest deadline is the head of the deadline index, so this reads
+    /// one entry however many flows the table holds. It runs after every
+    /// forwarded datagram and every close: a pass over the slab here made
+    /// each of them cost as much as the table was large.
     fn reschedule(&mut self) {
-        let next = self
-            .flows
-            .iter()
-            .filter(|(_, f)| f.phase != FlowPhase::Closing)
-            .map(|(_, f)| f.idle_deadline)
-            .min();
+        let next = self.deadlines.first().map(|&(deadline, _)| deadline);
         if next != self.armed_deadline {
             self.armed_deadline = next;
             if let Some(deadline) = next {
@@ -821,6 +913,11 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             );
             self.displaceable = self.displaceable.saturating_sub(1);
         }
+        let unindexed = self.deadlines.remove(&(flow.idle_deadline, flow_id));
+        debug_assert!(
+            unindexed,
+            "closing FlowId {flow_id} had no deadline entry at its idle deadline"
+        );
         source_decr(&mut self.flows_per_ip, &cluster, &ip);
         source_decr(&mut self.flows_per_subnet, &cluster, &subnet);
         self.flows.remove(flow_id);
@@ -1112,6 +1209,25 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
                 "timer coherence: armed deadline {armed:?} must equal the minimum live idle deadline {min_live_deadline:?}"
             );
         }
+
+        // (6, the index) The deadline index is the slab seen by deadline: one
+        // entry per live flow, at that flow's idle deadline, and nothing else.
+        // `reschedule` and `handle_timeout` read the index and never the slab,
+        // so the minimum recomputed from the slab just above is an independent
+        // check of the deadline they armed. Pair: every flow has its entry,
+        // and the two sizes agree, so no entry names anything else.
+        for (id, flow) in self.flows.iter() {
+            debug_assert!(
+                self.deadlines.contains(&(flow.idle_deadline, id)),
+                "FlowId {id} has no deadline entry at its idle deadline {:?}",
+                flow.idle_deadline,
+            );
+        }
+        debug_assert_eq!(
+            self.deadlines.len(),
+            self.flows.len(),
+            "the deadline index holds an entry that names no live flow"
+        );
     }
 
     /// Run the full [`check_invariants`](Self::check_invariants) sweep, but only
@@ -2328,6 +2444,149 @@ mod tests {
         // The real deadline at t=15 closes it.
         mgr.handle_timeout(now + Duration::from_secs(16));
         assert_eq!(mgr.flow_count(), 0);
+    }
+
+    /// The flows `outs` closes, in the order it closes them.
+    fn closed_flows(outs: &[Output]) -> Vec<FlowId> {
+        outs.iter()
+            .filter_map(|out| match out {
+                Output::CloseFlow(flow) => Some(*flow),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The deadlines `outs` asks the shell to arm, in order.
+    fn armed_deadlines(outs: &[Output]) -> Vec<Instant> {
+        outs.iter()
+            .filter_map(|out| match out {
+                Output::ArmTimer(deadline) => Some(*deadline),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A refresh can move a deadline EARLIER: a reply arms `back_timeout`,
+    /// which may be shorter than the `front_timeout` the client's datagram
+    /// armed. The timer must follow it down, to a flow that was not the next
+    /// to expire a moment before, and the expiry must then close that flow
+    /// and no other.
+    ///
+    /// To SEE THIS RED: in `UdpManager::on_backend_datagram`, drop the
+    /// `move_deadline` call. The index keeps the flow at the deadline its
+    /// admission armed, the timer stays where it was, and `check_invariants`
+    /// (6) names the flow whose entry is missing.
+    #[test]
+    fn a_reply_that_shortens_a_deadline_moves_the_timer_with_it() {
+        let mut cfg = cluster("dns");
+        cfg.front_timeout = Duration::from_secs(30);
+        cfg.back_timeout = Duration::from_secs(2);
+        let mut mgr = UdpManager::new(cfg, 16, 65535, 7);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let first = establish(&mut mgr, client(1, 1000), at(0));
+        let second = establish(&mut mgr, client(2, 1000), at(1));
+        assert_eq!(mgr.poll_timeout(), Some(at(30)), "armed for the first flow");
+
+        mgr.handle_input(
+            ManagerInput::BackendDatagram {
+                flow: second,
+                payload: b"r",
+            },
+            at(3),
+        );
+        let outs = drain(&mut mgr);
+        assert_eq!(
+            armed_deadlines(&outs),
+            vec![at(5)],
+            "the reply moved the second flow's deadline from t0+31 to t0+5: {outs:?}"
+        );
+        assert_eq!(mgr.poll_timeout(), Some(at(5)));
+
+        mgr.handle_timeout(at(5));
+        let outs = drain(&mut mgr);
+        assert_eq!(closed_flows(&outs), vec![second], "{outs:?}");
+        assert!(mgr.flow(first).is_some(), "the first flow is not due");
+        assert_eq!(mgr.poll_timeout(), Some(at(30)));
+    }
+
+    /// An expiry closes the flows that are due and no other, in flow-id
+    /// order, whatever order their deadlines come in. That is the order a
+    /// pass over the slab gave before the flows were indexed by deadline, so
+    /// the outputs of an expiry did not change with the index: the same
+    /// `CloseFlow`s, and between them the same intermediate `ArmTimer`s.
+    ///
+    /// Here the due flows by deadline are `c`, `d` (the same deadline), then
+    /// `b`; by id they are `b`, `c`, `d`.
+    ///
+    /// To SEE THIS RED: in `UdpManager::handle_timeout`, drop
+    /// `due.sort_unstable()` (closes `c`, `d`, `b`), or collect the due flows
+    /// with `<` instead of `<=` at a deadline that is exactly `now`.
+    #[test]
+    fn an_expiry_closes_the_due_flows_and_no_other_in_flow_id_order() {
+        let mut mgr = UdpManager::new(cluster("syslog"), 16, 65535, 7);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let a = establish(&mut mgr, client(1, 1000), at(0));
+        let b = establish(&mut mgr, client(2, 1000), at(0));
+        let c = establish(&mut mgr, client(3, 1000), at(0));
+        let d = establish(&mut mgr, client(4, 1000), at(0));
+        assert!(a < b && b < c && c < d, "ids in admission order");
+        // `b` speaks again at t0+2 and `a` at t0+5; `c` and `d` never do.
+        send_from(&mut mgr, client(2, 1000), at(2));
+        send_from(&mut mgr, client(1, 1000), at(5));
+        assert_eq!(mgr.poll_timeout(), Some(at(30)));
+
+        // b is due at t0+32 exactly: an expiry AT a deadline closes its flow.
+        mgr.handle_timeout(at(32));
+        let outs = drain(&mut mgr);
+        assert_eq!(closed_flows(&outs), vec![b, c, d], "{outs:?}");
+        assert_eq!(mgr.flow_count(), 1);
+        assert!(mgr.flow(a).is_some(), "a is due at t0+35, not before");
+        // The expiry consumed the shell's timer, so the first close re-arms
+        // the minimum that is left (c and d, still due at t0+30); closing c
+        // leaves it where it is, and closing d moves it to a.
+        assert_eq!(armed_deadlines(&outs), vec![at(30), at(35)], "{outs:?}");
+        assert_eq!(mgr.poll_timeout(), Some(at(35)));
+    }
+
+    /// Two flows admitted at one instant share a deadline and are two
+    /// entries of the deadline index: closing one leaves the other indexed,
+    /// armed and reaped at its time.
+    ///
+    /// To SEE THIS RED: in `UdpManager::close_flow`, remove the head of the
+    /// index (`self.deadlines.pop_first()`) instead of the closing flow's own
+    /// entry. The flow closed here is not the head, so the survivor loses its
+    /// entry and is never reaped.
+    #[test]
+    fn flows_that_share_a_deadline_are_two_entries_of_the_index() {
+        let mut mgr = UdpManager::new(cluster("dns"), 16, 65535, 7);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let survivor = establish(&mut mgr, client(1, 1000), at(0));
+        let aborted = establish(&mut mgr, client(2, 1000), at(0));
+        assert!(survivor < aborted);
+        assert_eq!(
+            mgr.flow(survivor).map(|flow| flow.idle_deadline),
+            mgr.flow(aborted).map(|flow| flow.idle_deadline),
+            "one admission instant, one deadline"
+        );
+
+        mgr.abort_flow(aborted, at(1), CloseReason::Aborted);
+        let outs = drain(&mut mgr);
+        assert_eq!(closed_flows(&outs), vec![aborted]);
+        assert_eq!(
+            armed_deadlines(&outs),
+            Vec::<Instant>::new(),
+            "the earliest deadline did not move: nothing to re-arm"
+        );
+        assert_eq!(mgr.poll_timeout(), Some(at(30)));
+
+        mgr.handle_timeout(at(30));
+        let outs = drain(&mut mgr);
+        assert_eq!(closed_flows(&outs), vec![survivor], "{outs:?}");
+        assert_eq!(mgr.flow_count(), 0);
+        assert!(mgr.poll_timeout().is_none());
     }
 
     #[test]
