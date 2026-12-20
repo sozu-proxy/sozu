@@ -238,22 +238,25 @@ pub struct ScmSocket {
 }
 
 impl ScmSocket {
-    /// Create a blocking SCM socket from a raw file descriptor (unsafe)
+    /// Create a blocking SCM socket from a raw file descriptor.
+    ///
+    /// `fd` is handed over. On success the `ScmSocket` carries it, and since an
+    /// `ScmSocket` closes nothing when it is dropped, whoever holds it closes the
+    /// descriptor. On failure `new` has closed `fd` before it returns: the caller has
+    /// nothing left to release, and must not close that number again.
     pub fn new(fd: RawFd) -> Result<Self, ScmSocketError> {
-        // SAFETY: `fd` is borrowed for the duration of this block. We wrap it
-        // in a `StdUnixStream` to call `set_nonblocking`, then immediately
-        // release ownership again with `into_raw_fd` so the descriptor is
-        // not closed by `Drop`. The caller retains ownership of `fd`.
-        unsafe {
-            let stream = StdUnixStream::from_raw_fd(fd);
-            stream
-                .set_nonblocking(false)
-                .map_err(|error| ScmSocketError::SetBlocking {
-                    blocking: false,
-                    error,
-                })?;
-            let _dropped_fd = stream.into_raw_fd();
-        }
+        // SAFETY: the caller hands `fd` over, so this stream is its owner until
+        // `into_raw_fd` releases it below.
+        let stream = unsafe { StdUnixStream::from_raw_fd(fd) };
+        // On an error, the early return drops `stream` and closes `fd`: the callers that
+        // pass `into_raw_fd()` rely on it, or the descriptor would leak.
+        stream
+            .set_nonblocking(false)
+            .map_err(|error| ScmSocketError::SetBlocking {
+                blocking: false,
+                error,
+            })?;
+        let _released_fd = stream.into_raw_fd();
 
         Ok(ScmSocket { fd, blocking: true })
     }
