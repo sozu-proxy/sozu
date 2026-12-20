@@ -95,6 +95,18 @@ fn setup_udp_test_with_idle_timeout(
     nb_backends: usize,
     idle_timeout: Option<u32>,
 ) -> (Worker, Vec<SocketAddr>, SocketAddr) {
+    setup_udp_test_with_listener_knobs(name, cluster, nb_backends, idle_timeout, None)
+}
+
+/// [`setup_udp_test_with_idle_timeout`] with the listener's `max_flows` (the
+/// size of its flow table) set too when given.
+fn setup_udp_test_with_listener_knobs(
+    name: &str,
+    cluster: Cluster,
+    nb_backends: usize,
+    idle_timeout: Option<u32>,
+    max_flows: Option<u32>,
+) -> (Worker, Vec<SocketAddr>, SocketAddr) {
     let front_address = create_local_address();
     // An empty config + empty listeners: no SCM descriptor is pre-attached, so
     // the UDP listener binds its own socket on activation. The `from_scm` field
@@ -104,10 +116,13 @@ fn setup_udp_test_with_idle_timeout(
     let (config, listeners, state) = Worker::empty_config();
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
 
+    let mut listener = ListenerBuilder::new_udp(front_address.into());
+    listener
+        .with_front_timeout(idle_timeout)
+        .with_back_timeout(idle_timeout);
+    listener.max_flows = max_flows;
     worker.send_proxy_request_type(RequestType::AddUdpListener(
-        ListenerBuilder::new_udp(front_address.into())
-            .with_front_timeout(idle_timeout)
-            .with_back_timeout(idle_timeout)
+        listener
             .to_udp(None)
             .expect("could not build udp listener config"),
     ));
@@ -1605,6 +1620,242 @@ fn test_udp_per_ip_flow_limit() {
             3,
             "UDP max_connections_per_ip: one address is capped, another is admitted, idle flows free slots",
             try_udp_per_ip_flow_limit,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// A full flow table still admits new clients
+//
+// `max_flows = 4`, one backend that answers every datagram once, and the
+// default 30 s idle timeout, so no flow leaves the table by itself during the
+// test. One client holds a conversation (query, reply, query again); three
+// sources send a single datagram each and never come back, which is all a
+// forged source address can cheaply do. The table is then full.
+//
+// A new client must be served, in the slot of one of the three; eight more
+// one-datagram sources must each reach the backend; the conversation must
+// keep its flow through all of it. Then, once every flow of the table is a
+// conversation, a new client is refused, as it always was.
+//
+// Before the displacement rule the fifth source was dropped
+// (`udp.flows.shed`) and so was every new client until a flow idled out:
+// `max_flows` datagrams per idle timeout held the listener shut.
+// =========================================================================
+
+/// Proxy-level UDP metrics by name, counters and gauges alike; an absent
+/// metric reads `0`.
+fn udp_proxy_metrics(worker: &mut Worker, names: &[&str]) -> HashMap<String, i64> {
+    worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
+        list: false,
+        cluster_ids: vec![],
+        backend_ids: vec![],
+        metric_names: names.iter().map(|name| (*name).to_owned()).collect(),
+        no_clusters: true,
+        workers: false,
+    }));
+    let response = worker
+        .read_proxy_response()
+        .expect("worker should respond to metrics query");
+    assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
+    let Some(ContentType::WorkerMetrics(metrics)) =
+        response.content.and_then(|content| content.content_type)
+    else {
+        panic!("metrics query returned no worker metrics");
+    };
+    names
+        .iter()
+        .map(|name| {
+            let value = match metrics.proxy.get(*name).and_then(|m| m.inner.clone()) {
+                Some(filtered_metrics::Inner::Count(value)) => value,
+                Some(filtered_metrics::Inner::Gauge(value)) => {
+                    i64::try_from(value).expect("a gauge of a test fits in an i64")
+                }
+                None => 0,
+                other => panic!("{name} should be a count or a gauge, got {other:?}"),
+            };
+            ((*name).to_owned(), value)
+        })
+        .collect()
+}
+
+fn try_udp_full_flow_table_admits_new_clients() -> State {
+    const MAX_FLOWS: u32 = 4;
+    const ONE_DATAGRAM_SOURCES: usize = 8;
+    const CREATED: &str = "udp.flows.created";
+    const ACTIVE: &str = "udp.active_flows";
+    const TABLE_FULL: &str = "udp.flows.evicted.table_full";
+    const SHED: &str = "udp.flows.shed";
+    const NAMES: [&str; 4] = [CREATED, ACTIVE, TABLE_FULL, SHED];
+
+    let (mut worker, backends, front) = setup_udp_test_with_listener_knobs(
+        "UDP-TABLE-FULL",
+        udp_cluster(CLUSTER, LoadBalancingAlgorithms::RoundRobin),
+        1,
+        None,
+        Some(MAX_FLOWS),
+    );
+    let backend = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: &str| {
+        if !ok {
+            failures.push(what.to_owned());
+        }
+    };
+
+    // One conversation: a query, its reply, and the client again.
+    let talker = UdpClient::new("TALKER", front);
+    check(
+        talker.round_trip(b"t1", RT).is_some(),
+        "talker: first reply",
+    );
+    check(
+        talker.round_trip(b"t2", RT).is_some(),
+        "talker: second reply",
+    );
+    // Three sources that send one datagram and never come back.
+    let mut silent = Vec::new();
+    for i in 0..3 {
+        let client = UdpClient::new(format!("SILENT-{i}"), front);
+        client.send(b"s");
+        silent.push(client);
+    }
+    check(
+        backend.wait_for_requests(5, RT),
+        "the backend receives the talker's two datagrams and the three single ones",
+    );
+    let full = udp_proxy_metrics(&mut worker, &NAMES);
+    check(
+        full[ACTIVE] == i64::from(MAX_FLOWS) && full[SHED] == 0 && full[TABLE_FULL] == 0,
+        "precondition: the table is full and nothing was displaced or shed yet",
+    );
+
+    // A new client on the full table is served.
+    let newcomer = UdpClient::new("NEWCOMER", front);
+    check(
+        newcomer.round_trip(b"n", RT).as_deref() == Some(b"BK0:n".as_slice()),
+        "a new client must be served by a full table that holds flows which are not conversations",
+    );
+    // So is every one of a run of sources that send one datagram each.
+    let mut sources = Vec::new();
+    for i in 0..ONE_DATAGRAM_SOURCES {
+        let client = UdpClient::new(format!("SOURCE-{i}"), front);
+        client.send(format!("o{i}").as_bytes());
+        // One at a time: each must find the previous one's flow in the table.
+        check(
+            backend.wait_for_requests(6 + i + 1, RT),
+            "each one-datagram source must reach the backend",
+        );
+        sources.push(client);
+    }
+    // The conversation kept its flow: it is still answered, and the backend
+    // saw every datagram of the talker come from one upstream socket.
+    check(
+        talker.round_trip(b"t3", RT).as_deref() == Some(b"BK0:t3".as_slice()),
+        "the conversation must still be served after the table turned over",
+    );
+    let talker_peers: std::collections::HashSet<SocketAddr> = backend
+        .observed()
+        .into_iter()
+        .filter(|datagram| matches!(datagram.payload.as_slice(), b"t1" | b"t2" | b"t3"))
+        .map(|datagram| datagram.peer)
+        .collect();
+    check(
+        talker_peers.len() == 1,
+        "the conversation must keep its upstream socket: it was never displaced",
+    );
+    let turned_over = udp_proxy_metrics(&mut worker, &NAMES);
+    let admitted = 1 + ONE_DATAGRAM_SOURCES as i64;
+    println!("table-full: full={full:?} turned_over={turned_over:?}");
+    check(
+        turned_over[TABLE_FULL] == admitted,
+        "every new flow admitted on the full table counts in udp.flows.evicted.table_full",
+    );
+    check(
+        turned_over[CREATED] == i64::from(MAX_FLOWS) + admitted,
+        "one flow per source, and none for the talker beyond its first",
+    );
+    check(
+        turned_over[SHED] == 0,
+        "nobody was refused while a flow that was not a conversation held a slot",
+    );
+    check(
+        turned_over[ACTIVE] == i64::from(MAX_FLOWS),
+        "the table stays at its cap: one flow out for one flow in",
+    );
+
+    // Three more clients each hold a conversation, in the three slots the
+    // talker does not hold: the table is now made of conversations only.
+    let mut talkers = Vec::new();
+    for i in 0..3 {
+        let client = UdpClient::new(format!("TALKER-{i}"), front);
+        check(
+            client.round_trip(b"c1", RT).is_some() && client.round_trip(b"c2", RT).is_some(),
+            "a new client must be able to start a conversation on the full table",
+        );
+        talkers.push(client);
+    }
+    let requests_before_stranger = backend.requests_received();
+    let stranger = UdpClient::new("STRANGER", front);
+    stranger.send(b"x");
+    // The refusal is read from the counter, not from a silence: poll until
+    // the worker has counted the shed, then check nothing was forwarded.
+    let deadline = std::time::Instant::now() + RT;
+    let mut all_conversations = udp_proxy_metrics(&mut worker, &NAMES);
+    while all_conversations[SHED] == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        all_conversations = udp_proxy_metrics(&mut worker, &NAMES);
+    }
+    println!("table-full: all_conversations={all_conversations:?}");
+    check(
+        all_conversations[SHED] == 1,
+        "a new client is refused when every flow of the full table is a conversation",
+    );
+    check(
+        all_conversations[TABLE_FULL] == admitted + 3,
+        "no conversation was displaced for the refused client",
+    );
+    check(
+        backend.requests_received() == requests_before_stranger,
+        "the refused client's datagram must not reach the backend",
+    );
+    // Every conversation is still served.
+    check(
+        talker.round_trip(b"t4", RT).is_some(),
+        "the first conversation must survive the refusal",
+    );
+    for client in &talkers {
+        check(
+            client.round_trip(b"c3", RT).is_some(),
+            "each conversation must survive the refusal",
+        );
+    }
+
+    backend.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    drop((silent, sources, newcomer, stranger));
+    if !failures.is_empty() {
+        println!("table-full: FAILED checks: {failures:#?}");
+    }
+    if failures.is_empty() && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+/// One run proves it: nothing here races. Which flow is displaced depends on
+/// the order the datagrams were sent in, and the test sends them one at a
+/// time and asserts counts, never which source lost its slot.
+#[test]
+fn test_udp_full_flow_table_admits_new_clients() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "UDP max_flows: a full table serves a new client in the slot of a flow that is not a conversation, and refuses it when every flow is one",
+            try_udp_full_flow_table_admits_new_clients,
         ),
         State::Success,
     );

@@ -32,6 +32,10 @@ pub enum CloseReason {
     /// Distinct from `Idle` so the access log shows the flow never established,
     /// rather than implying it timed out.
     Aborted,
+    /// The flow table was full and this flow, which was not yet a
+    /// conversation ([`UdpFlow::is_conversation`]), gave its slot to a new
+    /// flow (`UdpManager::displaceable_flow`, `lib/src/protocol/udp/manager.rs`).
+    Displaced,
 }
 
 /// The lifecycle of a flow w.r.t. its backend. A flow is admitted already
@@ -67,6 +71,14 @@ pub struct UdpFlow {
     pub requests_seen: u32,
     /// Backend replies returned so far (counts toward `responses`).
     pub responses_seen: u32,
+    /// Set once the client has sent a datagram AFTER a backend reply was
+    /// returned to it: request, reply, and the client came back. Never
+    /// cleared. Until then the flow is a datagram, or a datagram and its
+    /// answer, and a full flow table may give its slot to a new flow; after,
+    /// it is a conversation and keeps its slot. See
+    /// [`is_conversation`](Self::is_conversation) for what this does and does
+    /// not prove.
+    pub conversation: bool,
 
     /// Absolute idle deadline; reset on every datagram in either direction.
     pub idle_deadline: Instant,
@@ -105,6 +117,7 @@ impl UdpFlow {
             config,
             requests_seen: 0,
             responses_seen: 0,
+            conversation: false,
             idle_deadline,
             timer_gen: 0,
         }
@@ -156,6 +169,24 @@ impl UdpFlow {
         debug_assert!(
             self.requests_seen >= before,
             "requests_seen must be monotonic non-decreasing"
+        );
+        // The client speaks again after being answered: a conversation from
+        // now on. One-way latch, set here and nowhere else.
+        if self.responses_seen > 0 {
+            self.conversation = true;
+        }
+        // Pair: a conversation has a reply behind it and at least two client
+        // datagrams (the one that was answered and this one); a flow the
+        // backend never answered is not one, however much the client sent.
+        debug_assert!(
+            !self.conversation || (self.responses_seen >= 1 && self.requests_seen >= 2),
+            "a conversation needs a reply and a client datagram after it (req {}, resp {})",
+            self.requests_seen,
+            self.responses_seen,
+        );
+        debug_assert!(
+            self.responses_seen > 0 || !self.conversation,
+            "a flow the backend never answered cannot be a conversation"
         );
         self.touch(self.config.front_timeout, now)
     }
@@ -211,6 +242,25 @@ impl UdpFlow {
             );
         }
         self.phase = next;
+    }
+
+    /// Whether this flow has become a conversation: the backend answered and
+    /// the client then sent another datagram.
+    ///
+    /// This is what a full flow table reads to choose which flow may lose its
+    /// slot to a new one. A flow that is not a conversation is one of: a
+    /// datagram the backend has not answered (yet, or ever: a one-way protocol
+    /// such as syslog), a request and its answer with nothing after (a DNS
+    /// lookup), or a client that spoke once while the backend streams to it.
+    /// Losing the slot costs the first a retry and the second nothing.
+    ///
+    /// It is a heuristic and not a proof that the client is real: UDP has no
+    /// handshake, and a sender that forges its source address can send a
+    /// second datagram after a guessed delay. It makes holding a slot cost a
+    /// timed second datagram per source and an answering backend, where one
+    /// datagram used to be enough.
+    pub fn is_conversation(&self) -> bool {
+        self.conversation
     }
 
     /// Whether the `requests` knob has been exhausted (`0` = unlimited).
@@ -274,5 +324,68 @@ impl UdpFlow {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+
+    use super::*;
+
+    fn flow(now: Instant) -> UdpFlow {
+        let config = ClusterConfig {
+            cluster: "c".into(),
+            ..Default::default()
+        };
+        let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4000);
+        let backend = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 53);
+        UdpFlow::new(client, config, "b1".to_owned(), backend, now)
+    }
+
+    /// A flow becomes a conversation when the client sends a datagram after
+    /// a backend reply, and at no other moment: not while the backend has
+    /// not answered, however much the client sends, and not on replies
+    /// alone, however many the backend sends. Once set, it stays.
+    ///
+    /// To SEE THIS RED: in `UdpFlow::on_client_datagram`, set `conversation`
+    /// unconditionally, or set it in `on_backend_datagram`.
+    #[test]
+    fn a_flow_is_a_conversation_once_the_client_speaks_after_a_reply() {
+        let t0 = Instant::now();
+
+        let mut one_way = flow(t0);
+        for _ in 0..5 {
+            one_way.on_client_datagram(t0);
+        }
+        assert!(
+            !one_way.is_conversation(),
+            "client datagrams the backend never answered"
+        );
+
+        let mut streamed = flow(t0);
+        streamed.on_client_datagram(t0);
+        for _ in 0..5 {
+            streamed.on_backend_datagram(t0);
+        }
+        assert!(
+            !streamed.is_conversation(),
+            "replies alone: the client has not come back"
+        );
+
+        let mut exchange = flow(t0);
+        assert!(!exchange.is_conversation(), "a new flow");
+        exchange.on_client_datagram(t0);
+        assert!(!exchange.is_conversation(), "a request");
+        exchange.on_backend_datagram(t0);
+        assert!(!exchange.is_conversation(), "a request and its answer");
+        exchange.on_client_datagram(t0 + Duration::from_millis(20));
+        assert!(exchange.is_conversation(), "the client came back");
+        exchange.on_backend_datagram(t0);
+        exchange.on_client_datagram(t0);
+        assert!(exchange.is_conversation(), "and it stays one");
     }
 }
