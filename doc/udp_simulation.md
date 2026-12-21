@@ -171,6 +171,7 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000
 |-----------------------|-------------------------------------------------------|
 | `SOZU_UDP_SIM_SEED`   | run that ONE seed with verbose tracing (replay)       |
 | `SOZU_UDP_SIM_SEEDS`  | sweep `n` seeds instead of the default                |
+| `SOZU_SIM_SEED_BASE`  | start the sweep at that seed, rounded down to a multiple of four (default `0`; shared by every `sozu-sim` harness) |
 | `SOZU_UDP_SIM_STEPS`  | run `n` steps per seed instead of the default         |
 | `SOZU_SIM_SWARM`      | `0` pins every seed to the full grammar; default `1` draws per-seed swarm subsets (shared with the TCP preread sim) |
 

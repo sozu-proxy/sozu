@@ -46,6 +46,12 @@ on:
         description: 'Connections per seed (SOZU_TCP_PREREAD_SIM_STEPS)'
         required: false
         default: '256'
+      seed_base:
+        description: 'First seed of both sweeps (SOZU_SIM_SEED_BASE, rounded down to a multiple of four)'
+        required: false
+        # 0 keeps the scheduled runs on the historical 0..n campaign; a manual
+        # dispatch can point both sweeps at seeds no run has tried yet.
+        default: '0'
       fuzz_seconds:
         description: 'Seconds per fuzz target'
         required: false
@@ -79,6 +85,7 @@ jobs:
       RUSTFLAGS: '--cfg tokio_unstable'
       SOZU_UDP_SIM_SEEDS: ${{ github.event.inputs.seeds || '1024' }}
       SOZU_UDP_SIM_STEPS: ${{ github.event.inputs.steps || '3000' }}
+      SOZU_SIM_SEED_BASE: ${{ github.event.inputs.seed_base || '0' }}
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -122,6 +129,7 @@ jobs:
       RUSTFLAGS: '--cfg tokio_unstable'
       SOZU_TCP_PREREAD_SIM_SEEDS: ${{ github.event.inputs.tcp_preread_seeds || '4096' }}
       SOZU_TCP_PREREAD_SIM_STEPS: ${{ github.event.inputs.tcp_preread_steps || '256' }}
+      SOZU_SIM_SEED_BASE: ${{ github.event.inputs.seed_base || '0' }}
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'

@@ -368,13 +368,14 @@ its normal timeout, request/response cap, listener shutdown or explicit drain.
 
 ### Simulation sweep + single-seed replay
 
-The UDP simulator reads three env knobs (`sim/tests/udp_simulation.rs`,
+The UDP simulator reads four env knobs (`sim/tests/udp_simulation.rs`,
 `doc/udp_simulation.md`):
 
 | env var | effect |
 |---|---|
 | `SOZU_UDP_SIM_SEED` | run that ONE seed verbosely (decimal or `0x`-hex) — the replay path |
-| `SOZU_UDP_SIM_SEEDS` | sweep `0..n` seeds instead of the default `0..256` |
+| `SOZU_UDP_SIM_SEEDS` | sweep `n` seeds instead of the default 256 |
+| `SOZU_SIM_SEED_BASE` | start the sweep at that seed (decimal or `0x`-hex), rounded down to a multiple of four so the campaign keeps one inclusive seed per four; default `0`, the historical `0..n` range. Shared by every `sozu-sim` harness, sweep only (a replay names its seed) |
 | `SOZU_UDP_SIM_STEPS` | run `n` steps per seed instead of the default `3000` |
 | `SOZU_SIM_SWARM` | `0` pins every seed to the inclusive all-features configuration; default `1` draws a per-seed swarm subset. Shared by BOTH simulators — see §5 "Swarm configurations" |
 
@@ -386,7 +387,18 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=0xdeadbeef \
 # Widen / deepen the sweep (FoundationDB nightly seed-swarm analog):
 RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000 \
   cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
+
+# Hunt in seeds no sweep has run yet: every campaign, CI's included, starts at
+# seed 0 by default, so re-running one only re-proves seeds already proven.
+RUSTFLAGS="--cfg tokio_unstable" SOZU_SIM_SEED_BASE=0x5eed0000 SOZU_UDP_SIM_SEEDS=1024 \
+  cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
 ```
+
+Every sweep prints the range it ran (`== UDP sim sweep: 1024 seeds from 0x5eed0000 ==`),
+and a failing seed found from any base replays with the harness's own
+`SOZU_*_SIM_SEED`, like any other. `SOZU_SIM_SEED_BASE` matters most for the
+mutable-command simulator, whose campaign is capped at 16 seeds: it is the only
+way that harness reaches a seed past 15.
 
 The TCP SNI-preread simulator (`sim/tests/tcp_preread_sim.rs`) mirrors the
 same replay/sweep contract under its own env-var namespace

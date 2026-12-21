@@ -103,6 +103,8 @@
 //!
 //! - `SOZU_TCP_PREREAD_SIM_SEED=<u64|0xhex>` -- replay that ONE seed verbosely.
 //! - `SOZU_TCP_PREREAD_SIM_SEEDS=<n>` -- sweep `n` seeds (default 256).
+//! - `SOZU_SIM_SEED_BASE=<u64|0xhex>` -- start the sweep at that seed, rounded
+//!   down to a multiple of four (default `0`); shared by every harness here.
 //! - `SOZU_TCP_PREREAD_SIM_STEPS=<n>` -- connections simulated PER SEED
 //!   (default 48; kept modest because a connection's cost is dominated by its
 //!   fragmentation schedule, not by a fixed per-step cost like the UDP sim).
@@ -132,6 +134,7 @@ use sozu_lib::{
     },
     router::pattern_trie::TrieNode,
 };
+use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
 
 // --------------------------------------------------------------------------
 // Hand-rolled ClientHello / TLS-record wire encoder.
@@ -984,10 +987,6 @@ fn inclusive_seed(seed: u64) -> bool {
     seed.is_multiple_of(4)
 }
 
-fn campaign_seeds(count: usize) -> Vec<u64> {
-    (0..u64::try_from(count).expect("campaign seed count fits in u64")).collect()
-}
-
 impl SwarmConfig {
     /// The inclusive all-features configuration (`C_D` in the paper).
     fn full() -> Self {
@@ -1615,6 +1614,12 @@ fn env_usize(key: &str) -> Option<usize> {
     env_u64(key).map(|v| v as usize)
 }
 
+/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
+/// of four by [`align_seed_base`]; `0` when unset.
+fn seed_base() -> u64 {
+    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
+}
+
 /// A connection's cost is dominated by its fragmentation schedule (up to
 /// one `handle_input` call per byte for one-byte-drip), not a fixed
 /// per-step cost, so the budget scales with the connection count generously.
@@ -1685,6 +1690,8 @@ fn tcp_preread_simulation_seed_sweep() {
     }
 
     let seeds = env_usize("SOZU_TCP_PREREAD_SIM_SEEDS").unwrap_or(256);
+    let base = seed_base();
+    eprintln!("== TCP preread sim sweep: {seeds} seeds from {base:#x} ==");
     let coverage: CoverageSink = Arc::new(Mutex::new(CoverageTally::default()));
     let report = SimulationBuilder::new()
         .workload(TcpPrereadSimWorkload {
@@ -1695,7 +1702,7 @@ fn tcp_preread_simulation_seed_sweep() {
             swarm,
             config_sink: None,
         })
-        .set_debug_seeds(campaign_seeds(seeds))
+        .set_debug_seeds(campaign_seeds(base, seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(connections))
         .run()
@@ -1824,11 +1831,16 @@ fn tcp_swarm_config_is_stable_across_draws() {
 
 #[test]
 fn tcp_campaign_reserves_one_inclusive_seed_per_four() {
-    for count in [1usize, 3, 4, 5, 256] {
-        let seeds = campaign_seeds(count);
-        let inclusive = seeds.iter().filter(|seed| inclusive_seed(**seed)).count();
-        assert_eq!(inclusive, count.div_ceil(4), "count={count}");
-        assert_eq!(seeds.len() - inclusive, count - count.div_ceil(4));
+    // Wherever `SOZU_SIM_SEED_BASE` points, the aligned campaign keeps the
+    // reservation `inclusive_seed` and `align_seed_base` agree on.
+    for base in [0, 1, 7, 0xDEAD_BEEF, u64::MAX - 256].map(align_seed_base) {
+        assert!(inclusive_seed(base), "base={base:#x}");
+        for count in [1usize, 3, 4, 5, 256] {
+            let seeds = campaign_seeds(base, count);
+            let inclusive = seeds.iter().filter(|seed| inclusive_seed(**seed)).count();
+            assert_eq!(inclusive, count.div_ceil(4), "base={base:#x} count={count}");
+            assert_eq!(seeds.len() - inclusive, count - count.div_ceil(4));
+        }
     }
 }
 

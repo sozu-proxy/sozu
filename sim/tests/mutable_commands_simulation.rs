@@ -14,6 +14,10 @@
 //! worker, sockets, TLS providers, the operating system, or main-to-worker
 //! fan-out. Real worker effects, mixed acknowledgements, and unknown outcomes
 //! remain the responsibility of the process-level E2E suites.
+//!
+//! `SOZU_MUTABLE_COMMANDS_SIM_SEED` replays one seed, `_SEEDS` and `_STEPS`
+//! size a sweep, and `SOZU_SIM_SEED_BASE` (shared by every harness here) starts
+//! the sweep at that seed, rounded down to a multiple of four (default `0`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -43,6 +47,7 @@ use sozu_command_lib::{
     },
     state::ConfigState,
 };
+use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
 
 const DEFAULT_SEEDS: usize = 16;
 const DEFAULT_STEPS: usize = 100;
@@ -1032,6 +1037,12 @@ fn env_usize(key: &str) -> Option<usize> {
     env_u64(key).and_then(|value| usize::try_from(value).ok())
 }
 
+/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
+/// of four by [`align_seed_base`]; `0` when unset.
+fn seed_base() -> u64 {
+    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
+}
+
 fn assert_no_failures(report: &SimulationReport) {
     if report.failed_runs != 0 {
         let errors: Vec<_> = report
@@ -1544,13 +1555,15 @@ fn mutable_commands_simulation_seed_sweep() {
     let seeds = env_usize("SOZU_MUTABLE_COMMANDS_SIM_SEEDS")
         .unwrap_or(DEFAULT_SEEDS)
         .clamp(1, MAX_SEEDS);
+    let base = seed_base();
+    eprintln!("== mutable-commands sim sweep: {seeds} seeds from {base:#x} ==");
     let report = SimulationBuilder::new()
         .workload(MutableCommandsWorkload {
             steps,
             verbose: false,
             sink: None,
         })
-        .set_debug_seeds((0..seeds as u64).collect())
+        .set_debug_seeds(campaign_seeds(base, seeds))
         .set_iterations(seeds)
         .run_time_budget(RUN_BUDGET)
         .run()
