@@ -50,8 +50,14 @@ the runner-owned path inaccessible. The FD fixture spawns the main directly, so 
 process is the observer; the mutable-commands fixture also launches its mains through its own
 nested `unshare --user --map-current-user`, which is distinct from the outer mapping and
 unchanged. The CKE pods' current environment refuses user namespace creation;
-which component of its kernel policy does so is not established, so none is named here. Every
-other suite stays on these runners.
+which component of its kernel policy does so is not established, so none is named here.
+
+`os-build/systemd/test-hardening.sh` does not run here either. It installs the packaged
+`sozu.service` with the opt-in `hardening.conf` drop-in and drives it through `systemctl`, which
+needs `sudo` and systemd as PID 1. The `systemd-hardening` job of `.github/workflows/ci.yml` runs
+it on a GitHub-hosted `ubuntu-latest` VM, with a binary it compiles there.
+
+Every other suite stays on these runners.
 
 ## Image reference
 

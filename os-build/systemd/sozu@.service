@@ -30,6 +30,11 @@ LimitNOFILE=65536
 # root, so a listener `interface` (SO_BINDTODEVICE) binds on every kernel. A
 # drop-in that restricts capabilities on a kernel before 5.7 must keep
 # CAP_NET_RAW in both sets for such a listener; see doc/configure.md.
+#
+# `os-build/systemd/hardening.conf`, in the source repository, is such a
+# drop-in, and opt-in: it runs Sōzu as an unprivileged user inside a systemd
+# sandbox. See "Running Sōzu as an unprivileged user under systemd" in
+# doc/recipes.md.
 
 # Since systemd 229, should be in [Unit] but in order to support systemd <229,
 # it is also supported to have it here.

@@ -48,8 +48,9 @@ concurrency:
 # Where a job runs. Every job that needs neither Docker, `sudo`, a user
 # namespace nor a release secret runs on the self-hosted runners on Clever
 # Cloud (label `clever-sozu`): a fixed pool, one job per machine at a time, so
-# a job waits for a free machine instead of failing. `proc-observer-e2e` and
-# `dockerhub` stay on GitHub-hosted runners for those four reasons.
+# a job waits for a free machine instead of failing. `proc-observer-e2e`,
+# `systemd-hardening` and `dockerhub` stay on GitHub-hosted runners for those
+# four reasons.
 #   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
 #     machines are not recreated between two jobs.
 #   - A job there has no `sudo` and the image already carries the system
@@ -1501,6 +1502,52 @@ jobs:
       - name: Bench logs
         working-directory: .github/workflows
         run: python bench_logs.py
+
+  # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group D′ — the packaged unit, hardened, under a real systemd  │
+  # └──────────────────────────────────────────────────────────────┘
+  # `os-build/systemd/hardening.conf` runs Sōzu as an unprivileged user behind
+  # a system call filter. Whether Sōzu still works there depends on what the
+  # binary asks the kernel for, which moves with the code and its dependencies,
+  # so the drop-in is run on every change: `test-hardening.sh` installs the
+  # packaged unit on the VM and drives a start, traffic on ports below 1024, a
+  # reload, a worker upgrade, a main process upgrade and a stop, once with the
+  # filter as shipped and once with the kernel killing on a call outside it.
+  #
+  # GitHub-hosted on purpose: the script needs `sudo` and systemd as PID 1, and
+  # a self-hosted pod has neither. For the same reason the job compiles its own
+  # binary instead of downloading `sozu-crypto-aws-lc-rs` from `build-sozu`,
+  # which a non-fork pull request links on a pod, against another libc.
+  #
+  # Release profile and default features, as shipped, with link-time
+  # optimisation off to shorten the build: it changes no system call.
+  systemd-hardening:
+    name: systemd hardening drop-in
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - name: Install build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-all-crates: true
+          prefix-key: ci-systemd-hardening-${{ runner.environment }}
+
+      - name: Build sozu (release, default features)
+        run: cargo build --release -p sozu --locked
+
+      - name: Run the packaged unit with the hardening drop-in
+        run: sudo os-build/systemd/test-hardening.sh target/release/sozu
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group E — Docker validation and main publication              │
