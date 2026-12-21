@@ -3160,6 +3160,68 @@ protocol = "https"
 forwarded_headers = "rfc7239"   # both (default) | x_forwarded | rfc7239 | none
 ```
 
+#### Headers a client sends to pose as a proxy: `elide_client_forwarding_headers`
+
+By default Sōzu trusts the forwarding headers a request arrives with, which is
+right behind a load balancer that writes them: in `both` and `x_forwarded` a
+client `X-Forwarded-Proto` or `X-Forwarded-Port` is kept in place of Sōzu's own
+(the `http.trusting.*` counters above), `X-Forwarded-Host` passes through
+unless a `rewrite_host` replaces it, `X-Real-IP` passes through unless
+`elide_x_real_ip` is set, and a client correlation header (`Sozu-Id`, or the
+`sozu_id_header` name) reaches the backend ahead of Sōzu's own. On a listener
+that clients reach directly, any client therefore chooses the scheme, port,
+host, address and request id the backend reads, for example
+`X-Forwarded-Proto: https` on a plain HTTP request to an application that
+trusts it for its secure-cookie or redirect decisions.
+
+The listener-scoped `elide_client_forwarding_headers` key, off by default,
+removes them instead. With it, a client header named
+
+- `X-Forwarded-Proto`, `X-Forwarded-Port`, `X-Forwarded-Host`, `X-Real-IP`, or
+  the listener's correlation header, in any case and with `_` in place of any
+  `-` (`X_Forwarded_Proto`, `x-forwarded_port`, `Sozu_Id`), or
+- `X-Forwarded-For` written with a `_` (`X_Forwarded_For`)
+
+is removed before routing, on HTTP/1 and HTTP/2 frontends alike. The `_`
+spellings are removed because CGI and WSGI servers fold a header name into
+one `HTTP_*` variable (RFC 3875 §4.1.18), so `X_Forwarded_Proto` reaches such
+an application as the `X-Forwarded-Proto` Sōzu writes. Sōzu then adds its own
+values as usual: the `X-Forwarded-*` family under `both` and `x_forwarded`,
+`X-Real-IP` with `send_x_real_ip`, and its correlation header always. Under
+`rfc7239` and `none` no `X-Forwarded-Proto` or `-Port` is added, so the
+backend receives none.
+
+The `X-Forwarded-For` and `Forwarded` chains are still extended, never
+replaced: their last element is Sōzu's, and a backend reads the client
+address from that last element, not the first. `X-Request-Id`, which Sōzu
+keeps on purpose for end-to-end tracing, and other names such as
+`X-Forwarded-Prefix` pass through. A trailer section already loses
+`X-Forwarded-*`, `Forwarded`, `X-Real-IP` and `X-Request-Id` in every mode;
+a correlation header in a trailer is not removed.
+
+Each removed field increments the proxy counter
+`http.client_forwarding_header_elided` once. Behind a load balancer that does
+set these headers, that counter climbs on every request and the backend stops
+receiving the load balancer's values: leave the key off there.
+
+The key is runtime-patchable through the `elide_client_forwarding_headers`
+field of `UpdateHttpListenerConfig` / `UpdateHttpsListenerConfig`, which
+`sozu listener {http,https} update --elide-client-forwarding-headers` (or
+`--no-elide-client-forwarding-headers`) sends, and takes effect at the same
+boundary as `forwarded_headers`: the next HTTP/2 stream, and the next HTTP/1.1
+connection. `sozu listener {http,https} add` takes the same two flags; without
+either, the listener gets the default.
+`sozu listener list` shows it once it is written in the configuration or
+patched; an absent key is not shown and reads as `false`.
+
+```toml
+[[listeners]]
+address = "0.0.0.0:80"
+protocol = "http"
+
+elide_client_forwarding_headers = true   # clients reach this listener directly
+```
+
 #### TLS handshake log severity cheat-sheet
 
 Sōzu tiers the log severity of every rustls handshake error by root cause so
@@ -5369,6 +5431,7 @@ immediately after the patch is acknowledged.
 | `http_answers`                            | file paths      | session-at-accept    | built-in defaults       | Listener-default HTTP error bodies (301/401/404/408/413/421/502/503/504/507). Per-cluster `answer_503` overrides are preserved.                              |
 | `sozu_id_header`                          | `string`        | session-at-accept    | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
 | `forwarded_headers`                       | enum            | session-at-accept    | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
+| `elide_client_forwarding_headers`         | `bool`          | session-at-accept    | `false`                 | Remove the client's `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP` and correlation header, and their `_` spellings, instead of trusting them (see "Headers a client sends to pose as a proxy") |
 | `h2_max_rst_stream_per_window`            | `u32` (≥ 1)     | per-connection setup | `2000`                  | RST_STREAM flood cap — CVE-2023-44487, CVE-2019-9514                                                                                                         |
 | `h2_max_ping_per_window`                  | `u32` (≥ 1)     | per-connection setup | `2000`                  | PING flood cap — CVE-2019-9512                                                                                                                               |
 | `h2_max_settings_per_window`              | `u32` (≥ 1)     | per-connection setup | `1000`                  | SETTINGS flood cap — CVE-2019-9515                                                                                                                           |
@@ -6855,6 +6918,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |
+| `http.client_forwarding_header_elided` | counter | proxy     | Client forwarding header removed because the listener sets `elide_client_forwarding_headers`, once per field |
 | `http.trusting.x_proto`        | counter | proxy            | Request had an existing `X-Forwarded-Proto` header (trusted) |
 | `http.trusting.x_proto.diff`   | counter | proxy            | Trusted `X-Forwarded-Proto` differed from actual protocol    |
 | `http.trusting.x_port`         | counter | proxy            | Request had an existing `X-Forwarded-Port` header (trusted)  |

@@ -1001,6 +1001,24 @@ pub trait L7ListenerHandler {
         ForwardedHeaders::Both
     }
 
+    /// Whether to remove, rather than trust, the forwarding headers a client
+    /// sends: `X-Forwarded-Proto`, `X-Forwarded-Port`, `X-Forwarded-Host`,
+    /// `X-Real-IP`, the correlation header ([`Self::get_sozu_id_header`]),
+    /// and their spellings with `_` for `-`, as well as `X-Forwarded-For`
+    /// spelled that way.
+    ///
+    /// Defaults to `false` — the historical behaviour, right behind a load
+    /// balancer that sets these headers. Operators of a listener clients
+    /// reach directly opt in via
+    /// `HttpListenerConfig::elide_client_forwarding_headers = true` (and the
+    /// equivalent on HTTPS listeners). Sōzu's own values are still added as
+    /// [`Self::get_forwarded_headers`] and [`Self::get_send_x_real_ip`] say.
+    /// The removal lives in `HttpContext::on_request_headers`, so it covers
+    /// H1 and H2 alike.
+    fn get_elide_client_forwarding_headers(&self) -> bool {
+        false
+    }
+
     /// Per-stream idle timeout for H2 connections. An open stream that makes
     /// no forward progress for this duration is cancelled (RST_STREAM / CANCEL).
     /// Mitigates slow-multiplex Slowloris where a client keeps connection-level

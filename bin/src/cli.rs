@@ -1415,6 +1415,14 @@ pub enum HttpListenerCmd {
             help = "forwarding header family added to every forwarded request (default: both)"
         )]
         forwarded_headers: Option<ForwardedHeadersArg>,
+        #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "no_elide_client_forwarding_headers",
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly")]
+        elide_client_forwarding_headers: bool,
+        #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "elide_client_forwarding_headers",
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them")]
+        no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "h2c-prior-knowledge",
             help = "serve cleartext HTTP/2 to clients that open with the HTTP/2 connection preface (prior knowledge); others stay HTTP/1.x"
@@ -1637,6 +1645,14 @@ pub enum HttpListenerCmd {
             help = "forwarding header family added to every forwarded request (default: both)"
         )]
         forwarded_headers: Option<ForwardedHeadersArg>,
+        #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "no_elide_client_forwarding_headers",
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+        elide_client_forwarding_headers: bool,
+        #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "elide_client_forwarding_headers",
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+        no_elide_client_forwarding_headers: bool,
 
         // Listener-default HTTP answer bodies (file paths)
         #[clap(long, help = "path to file for the 301 answer body")]
@@ -1741,6 +1757,14 @@ pub enum HttpsListenerCmd {
             help = "forwarding header family added to every forwarded request (default: both)"
         )]
         forwarded_headers: Option<ForwardedHeadersArg>,
+        #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "no_elide_client_forwarding_headers",
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly")]
+        elide_client_forwarding_headers: bool,
+        #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "elide_client_forwarding_headers",
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them")]
+        no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "drain-timeout-seconds",
             help = "Seconds a soft stop (worker upgrade, shutdown, SIGTERM) lets an upgraded WebSocket session keep forwarding before closing it; 0 closes it at once (default)"
@@ -1976,6 +2000,14 @@ pub enum HttpsListenerCmd {
             help = "forwarding header family added to every forwarded request (default: both)"
         )]
         forwarded_headers: Option<ForwardedHeadersArg>,
+        #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "no_elide_client_forwarding_headers",
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+        elide_client_forwarding_headers: bool,
+        #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
+               overrides_with = "elide_client_forwarding_headers",
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+        no_elide_client_forwarding_headers: bool,
 
         // Listener-default HTTP answer bodies (file paths)
         #[clap(long, help = "path to file for the 301 answer body")]
@@ -2817,6 +2849,83 @@ mod tests {
                 .expect_err("a list and the flag that clears it are refused together");
             try_parse(&[protocol, "add", "-a", address, CLEAR])
                 .expect_err("`add` has nothing to clear");
+        }
+    }
+
+    /// `--elide-client-forwarding-headers` and
+    /// `--no-elide-client-forwarding-headers` are taken by `listener http`
+    /// and `listener https`, `add` and `update` alike; neither is set when
+    /// neither is given, and of the two the last one given wins.
+    ///
+    /// To SEE THIS RED: drop both `overrides_with` of one command's pair
+    /// (clap applies one of them both ways). Giving both flags then sets
+    /// both.
+    #[test]
+    fn listener_commands_parse_the_client_forwarding_header_flags() {
+        use super::*;
+
+        const ON: &str = "--elide-client-forwarding-headers";
+        const OFF: &str = "--no-elide-client-forwarding-headers";
+        // (on, off) as the command carries them.
+        let flags = |args: &[&str]| -> (bool, bool) {
+            let mut argv = vec!["sozu", "listener"];
+            argv.extend_from_slice(args);
+            let args = Args::try_parse_from(argv).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            match args.cmd {
+                SubCmd::Listener {
+                    cmd:
+                        ListenerCmd::Http {
+                            cmd:
+                                HttpListenerCmd::Add {
+                                    elide_client_forwarding_headers,
+                                    no_elide_client_forwarding_headers,
+                                    ..
+                                }
+                                | HttpListenerCmd::Update {
+                                    elide_client_forwarding_headers,
+                                    no_elide_client_forwarding_headers,
+                                    ..
+                                },
+                        }
+                        | ListenerCmd::Https {
+                            cmd:
+                                HttpsListenerCmd::Add {
+                                    elide_client_forwarding_headers,
+                                    no_elide_client_forwarding_headers,
+                                    ..
+                                }
+                                | HttpsListenerCmd::Update {
+                                    elide_client_forwarding_headers,
+                                    no_elide_client_forwarding_headers,
+                                    ..
+                                },
+                        },
+                } => (
+                    elide_client_forwarding_headers,
+                    no_elide_client_forwarding_headers,
+                ),
+                other => panic!("expected an HTTP or HTTPS listener command, got {other:?}"),
+            }
+        };
+
+        for (protocol, address) in [("http", "0.0.0.0:80"), ("https", "0.0.0.0:443")] {
+            for verb in ["add", "update"] {
+                let base = [protocol, verb, "-a", address];
+                let with = |extra: &[&str]| flags(&[&base[..], extra].concat());
+                assert_eq!(with(&[]), (false, false), "{protocol} {verb}");
+                assert_eq!(with(&[ON]), (true, false), "{protocol} {verb} {ON}");
+                assert_eq!(with(&[OFF]), (false, true), "{protocol} {verb} {OFF}");
+                assert_eq!(
+                    with(&[ON, OFF]),
+                    (false, true),
+                    "{protocol} {verb}: the last wins"
+                );
+                assert_eq!(
+                    with(&[OFF, ON]),
+                    (true, false),
+                    "{protocol} {verb}: the last wins"
+                );
+            }
         }
     }
 

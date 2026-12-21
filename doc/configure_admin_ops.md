@@ -58,7 +58,7 @@ field controls:
 
 - **From the next request.** The per-request knobs — `sticky_name`,
   `sozu_id_header`, `strict_sni_binding`, `elide_x_real_ip`, `send_x_real_ip`,
-  `forwarded_headers`, and the custom error pages of `--answer` / `http_answers` — are captured by
+  `forwarded_headers`, `elide_client_forwarding_headers`, and the custom error pages of `--answer` / `http_answers` — are captured by
   each request when it arrives and held until that request finishes. A request
   already in flight when you run the update completes under the configuration
   it started with, including any error page it ends up serving; the next
