@@ -131,14 +131,18 @@ systemd-analyze security sozu.service
   read-only file system, and one under `/home` or `/root` for lack of permission.
   A path under `/tmp` succeeds, in the unit's private `/tmp`: the file is not
   where the operator looks for it.
-- **A `file://` log target must exist before root touches it.** Every `sozu`
-  command opens the log targets of the configuration it is given, and creates a
-  missing file. Run as root before the service created the file, or after a
-  rotation removed it, a command leaves a file owned by root that the service
-  cannot open, and Sōzu does not start (`could not open log file`, `Permission
-  denied`). Create the file for `sozu` first
-  (`install -o sozu -g sozu -m 0640 /dev/null /var/log/sozu/access.log`), and
-  have log rotation recreate it with the same owner.
+- **A `file://` log target is the service's to create.** The `sozu` commands
+  root runs (`status`, `state save`, `upgrade`, …) never open the log targets of
+  the configuration they are given: they write their own lines to their standard
+  output, and `sozu config check` reads the targets without opening them. The
+  unit creates a missing file at its start, owned by `sozu` and readable by its
+  owner only under this drop-in's `UMask=0077`. A file owned by root in
+  `/var/log/sozu`, left by a release up to 2.3.8 whose commands did create it,
+  or by log rotation, stops Sōzu from starting (`could not open log file`,
+  `Permission denied`): give it to `sozu` (`chown sozu:sozu`), and have log
+  rotation recreate it with that owner. `sozu connector pulsar` and
+  `sozu exporter pulsar` are services and do open the targets: run them as
+  `sozu` too.
 - **A listener `interface` on a kernel before 5.7** needs `CAP_NET_RAW`: add it to
   `AmbientCapabilities=` and `CapabilityBoundingSet=` in the drop-in (see
   [configure.md](./configure.md)).
