@@ -5,6 +5,7 @@
   - [Capabilities](#capabilities)
   - [iptables](#iptables)
 - [Running Sōzu as an unprivileged user under systemd](#running-sōzu-as-an-unprivileged-user-under-systemd)
+- [Running several instances with `sozu@.service`](#running-several-instances-with-sozuservice)
 - [High availability architecture](#high-availability-architecture)
 
 # Using port 80 or 443 as non root user
@@ -143,11 +144,13 @@ systemd-analyze security sozu.service
   `AmbientCapabilities=` and `CapabilityBoundingSet=` in the drop-in (see
   [configure.md](./configure.md)).
 - **`sozu@.service`.** The same file works as
-  `/etc/systemd/system/sozu@.service.d/hardening.conf` once the PID file lives in
-  the instance's own runtime directory, the only one of the two it may write:
-  uncomment the `PIDFile=/run/sozu-%i/sozu.pid` line at the end of the drop-in and
-  set `pid_file_path = "/run/sozu-<instance>/sozu.pid"` in
-  `/etc/sozu/<instance>.toml`.
+  `/etc/systemd/system/sozu@.service.d/hardening.conf`. An instance may write
+  under `/run` in its own runtime directory only, `/run/sozu-<instance>/`, where
+  the unit's `PIDFile=` points: set
+  `pid_file_path = "/run/sozu-<instance>/sozu.pid"` in
+  `/etc/sozu/<instance>.toml`, and put `command_socket` there too. This holds
+  without the drop-in as well: see
+  [Running several instances with `sozu@.service`](#running-several-instances-with-sozuservice).
 
 If a legitimate use is refused, relax one directive in a second drop-in instead
 of removing this one. The drop-in itself lists three directives that were left
@@ -165,6 +168,32 @@ scenario a second time with the system call filter killing instead of returning
 `systemd-hardening` CI job runs it on every change, on GitHub's `ubuntu-latest`
 image (systemd 255 when this was written), with the default build (jemalloc and
 aws-lc-rs). Other feature sets and older systemd versions are not covered.
+A third pass starts an instance of `sozu@.service` under the same drop-in and
+upgrades its main process.
+
+# Running several instances with `sozu@.service`
+
+The packaged template unit `sozu@.service` runs one Sōzu per configuration
+file: `systemctl start sozu@edge` reads `/etc/sozu/edge.toml`. systemd creates
+`/run/sozu-edge/` for that instance, removes it when the instance stops, and
+expects the main process's PID file in it, at `/run/sozu-edge/sozu.pid`. Name
+it in the instance's configuration, beside the instance's own command socket
+and saved state:
+
+```toml
+command_socket = "/run/sozu-edge/sozu.sock"
+pid_file_path = "/run/sozu-edge/sozu.pid"
+saved_state = "/var/lib/sozu/edge.json"
+```
+
+The PID file is not optional under this unit. On `sozu upgrade` the main
+process that systemd started exits once its replacement runs, and systemd
+reads the PID file to learn the new main process: when the file is missing or
+elsewhere, systemd takes the instance for stopped and stops what is left of
+it, the new main process and its workers included.
+
+The `sozu` commands reach an instance through its configuration file:
+`sozu --config /etc/sozu/edge.toml status`.
 
 # High availability architecture
 

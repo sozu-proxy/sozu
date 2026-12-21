@@ -551,6 +551,16 @@
 - Behaviour change: a worker that is full now closes connections whose client has not sent anything, oldest first, to admit new ones, even with `evict_on_queue_full` at its default `false`. A client that opens a connection and waits before sending its first byte (a pre-opened connection pool) may see it closed under load; it was already closed after `request_timeout`. Sessions that have sent something are evicted only with `evict_on_queue_full`, as before. In `sozu-lib`, `ProxySession` gains a defaulted `silent_since` method, so existing implementations still compile.
 
 
+<!-- changelog-slot:templated-unit-pid-file -->
+
+### Fixed
+
+- `sozu upgrade` no longer stops an instance of the packaged `sozu@.service` template unit. The unit created `/run/sozu-<instance>/` (`RuntimeDirectory=sozu-%i`) but named its PID file `/run/sozu/sozu-<instance>.pid`, in a directory it does not create. When the main process systemd knows exits during an upgrade, systemd reads `PIDFile=` to find the new one; it could not (`Can't open PID file /run/sozu/sozu-<instance>.pid (yet?) after reload-notify`), took the instance for stopped, and stopped the new main process and its workers. Measured under systemd 255, with and without the hardening drop-in: an upgrade left the instance `inactive (dead)`. The only `pid_file_path` that matched the old `PIDFile=` made the instance fail to start, its directory being absent, unless `sozu.service` happened to run and own `/run/sozu`. `PIDFile=` is now `/run/sozu-%i/sozu.pid`, and the unit, `doc/recipes.md` (new section "Running several instances with `sozu@.service`") and the hardening drop-in say what the instance's configuration must name; the drop-in's commented `PIDFile=` override is gone. `os-build/systemd/test-hardening.sh` gains a third pass that starts an instance under the drop-in and upgrades its main process; it fails with the old `PIDFile=`.
+
+### Upgrade notes
+
+- An instance of `sozu@.service` must write its PID file at `/run/sozu-<instance>/sozu.pid`: set `pid_file_path = "/run/sozu-<instance>/sozu.pid"` in `/etc/sozu/<instance>.toml` before the package upgrade restarts it, and keep `command_socket` in that directory too. An instance whose PID file is elsewhere keeps running, but is stopped by its next `sozu upgrade`, as before. `sozu.service` is unchanged.
+
 <!-- changelog-slot:events-socket -->
 
 ### Added
