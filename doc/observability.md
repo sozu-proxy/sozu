@@ -516,9 +516,9 @@ build a `String` now writes into the formatter
 | user agent | `EscapedUserAgent`, which writes the spans between the replaced bytes | three chained `str::replace`, one `String` each |
 | HTTP status, colored or not | `write_status` | a `String` built by `display_status` |
 
-The output is unchanged byte for byte. The user agent still rewrites only a
-space to `_`, `[` to `{` and `]` to `}`; control bytes, quotes, other
-whitespace and non-ASCII pass through as before. Because `LogContext` renders
+That change left the output unchanged byte for byte. What a client's values
+may put in a line is a separate rule, [below](#what-a-client-can-write-in-a-line),
+and it allocates nothing either. Because `LogContext` renders
 through the same encoder, every main-log line that carries a
 `[session req cluster backend]` context saves its ULID allocations too.
 
@@ -544,6 +544,54 @@ two zero bytes. A `tcp://` target receives the frame through
 prefix, and a discarded count would truncate the record and shift every record
 after it ([#1830](https://github.com/sozu-proxy/sozu/issues/1830),
 `short_writes_keep_consecutive_protobuf_records_framed`).
+
+### What a client can write in a line
+
+Four values of an ASCII line are the client's: the authority, the method, the
+path, and the user agent. A line is read by people in a terminal and by
+programs that split it into lines and columns, and neither can tell a
+separator Sōzu wrote from one a client sent. So the formatter
+(`write_client_value`, `command/src/logging/display.rs`) copies only printable
+ASCII without the space, the bytes `0x21` to `0x7E`, and writes every other
+byte `%XX`, its value in two uppercase hexadecimal digits:
+
+| Sent | Written | Why it is not copied |
+|---|---|---|
+| a space, a tab | `%20`, `%09` | they separate columns |
+| the other C0 controls, DEL | `%00` to `%1F`, `%7F` | a terminal obeys them |
+| any byte of a non-ASCII character | `%80` to `%FF` | a reader that decodes UTF-8 may split a line on U+0085, U+2028 or U+2029 and a column on U+00A0 or U+3000; a terminal may obey a C1 control; a bidirectional control reorders what it shows |
+
+The rule is on bytes so that it needs no list of such characters. `%` itself is
+copied, so a value does not decode back: a path that held `%20` and a value
+that held a space read the same.
+
+The user agent, which holds spaces in almost every request, keeps its older
+replacements first: a space is `_`, `[` is `{` and `]` is `}`, so that it can
+neither add a column nor close the bracketed tag block. A user agent of
+printable ASCII and spaces renders as it always did.
+
+A missing authority, method or path is `-`, and so is an empty one: an empty
+column would shift every column after it for a reader that splits on
+whitespace. The endpoint is therefore always four columns,
+`authority method path status`.
+
+Most of these bytes never reach the formatter, because the parsers refuse the
+request first and the line logs `-`. Those that did: a `Host` line or an
+`:authority` that holds spaces (answered `400`, and logged whole), a tab in a
+user agent, and any non-ASCII character of an HTTP/2 `:path`, `:authority` or
+user agent. The formatter is the one place every value goes through, whichever
+parser accepted it.
+
+The protobuf format carries each value as its own field, as sent, and is not
+changed.
+
+Covered by the unit tests of `command/src/logging/display.rs`
+(`no_character_reaches_the_line_unless_it_is_printable_ascii`, which tries
+every Unicode scalar value, and
+`an_endpoint_is_four_columns_of_one_line_whatever_the_client_sent`), by
+`command/tests/access_log_allocations.rs`, whose record holds values that need
+escaping, and end to end by `test_access_log_client_values_stay_in_their_column`
+(`e2e/src/tests/access_log_tests.rs`).
 
 ### Where a frontend's `--tags` come from
 
@@ -627,9 +675,10 @@ The decode stops at the first refused field, so a pseudo-header sent after it
 is never stored and is logged `-`. `:authority` is logged only when it was
 validated: refused, repeated, or disputed by a `host` field, it is `-`, and a
 `host` field is never logged in its place, for the reason the HTTP/1.1 path
-never reads `Host`. No value can carry a control byte into the line, although
-the formatter escapes nothing: a pseudo value holding one (and a `:method` that
-is not a token) is refused before it is stored, so it is logged `-`.
+never reads `Host`. A pseudo value holding a C0 control or DEL (and a `:method`
+that is not a token) is refused before it is stored, so it is logged `-`. What
+is stored may still hold a space or a non-ASCII character, and the formatter
+escapes it: see [What a client can write in a line](#what-a-client-can-write-in-a-line).
 
 The values are the pseudo-header slices already written into the stream's
 front buffer, borrowed, so this adds no allocation either:
