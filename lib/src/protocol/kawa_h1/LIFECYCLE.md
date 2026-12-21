@@ -355,6 +355,21 @@ Notable security-relevant fields on `HttpContext`:
   unconditionally in `on_request_headers` so the access log always has a
   cross-component join key.
 
+What reaches the callbacks has already passed kawa's own grammar. Since kawa
+0.7.3 (CleverCloud/kawa#31) that grammar refuses an empty method, an empty
+request-target and a field line with an empty name (RFC 9110 §5.6.2
+`token = 1*tchar`, RFC 9112 §3.2), in a request, a response or a trailer
+section, and a request with more than one `Host` field line, whatever their
+values (RFC 9112 §3.2). The authority `on_request_headers` captures therefore
+comes from the request line or from the one `Host` line there is: kawa 0.7.2
+routed on the first line and dropped the others without a trace. A request
+kawa refuses is answered 400 and a response 502, before any callback runs.
+The HTTP/2 path refuses a repeated `host` field itself
+(`pkawa::handle_header`, `lib/src/protocol/mux/pkawa.rs`). Pinned by
+`test_h1_multiple_host_headers`, `test_h1_empty_request_line_tokens`,
+`test_h1_empty_field_name` and `test_h1_empty_field_name_in_response`
+(`e2e/src/tests/h1_security_tests.rs`), all four red against kawa 0.7.2.
+
 ### 2.1 CL.TE framing guard (`on_request_headers`)
 
 The very first thing `HttpContext::on_request_headers` does (`editor.rs`, before
