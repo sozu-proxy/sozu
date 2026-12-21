@@ -6435,13 +6435,13 @@ fn format_patch_diff_http(
         ));
     }
     diff_opt_copy!(h2c_prior_knowledge);
-    // An absent key is the default, `true`: shown as such, not as `?`,
+    // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
     if let Some(v) = p.elide_client_forwarding_headers {
         let old = current
             .map(|c| {
                 c.elide_client_forwarding_headers
-                    .unwrap_or(true)
+                    .unwrap_or(false)
                     .to_string()
             })
             .unwrap_or_else(|| "?".to_owned());
@@ -6584,13 +6584,13 @@ fn format_patch_diff_https(
             forwarded_headers_label(v)
         ));
     }
-    // An absent key is the default, `true`: shown as such, not as `?`,
+    // An absent key is the default, `false`: shown as such, not as `?`,
     // which stays for a listener the main process does not know.
     if let Some(v) = p.elide_client_forwarding_headers {
         let old = current
             .map(|c| {
                 c.elide_client_forwarding_headers
-                    .unwrap_or(true)
+                    .unwrap_or(false)
                     .to_string()
             })
             .unwrap_or_else(|| "?".to_owned());
@@ -7455,7 +7455,7 @@ mod listener_validation_tests {
 
     /// The audit trail of an HTTP or HTTPS listener patch records a change of
     /// `elide_client_forwarding_headers` with the value it replaces, an
-    /// absent key reading as its default `true`, and `?` only when the
+    /// absent key reading as its default `false`, and `?` only when the
     /// main process does not know the listener.
     ///
     /// To SEE THIS RED: drop the `elide_client_forwarding_headers` block of
@@ -7472,8 +7472,8 @@ mod listener_validation_tests {
         let http = ListenerBuilder::new_http(address)
             .to_http(None)
             .expect("default HTTP listener config");
-        let http_off = sozu_command_lib::proto::command::HttpListenerConfig {
-            elide_client_forwarding_headers: Some(false),
+        let http_on = sozu_command_lib::proto::command::HttpListenerConfig {
+            elide_client_forwarding_headers: Some(true),
             ..http.clone()
         };
         let http_patch = |v: bool| UpdateHttpListenerConfig {
@@ -7482,16 +7482,16 @@ mod listener_validation_tests {
             ..Default::default()
         };
         assert_eq!(
-            format_patch_diff_http(&http_patch(false), Some(&http)),
-            "elide_client_forwarding_headers=true→false"
-        );
-        assert_eq!(
-            format_patch_diff_http(&http_patch(true), Some(&http_off)),
+            format_patch_diff_http(&http_patch(true), Some(&http)),
             "elide_client_forwarding_headers=false→true"
         );
         assert_eq!(
-            format_patch_diff_http(&http_patch(false), None),
-            "elide_client_forwarding_headers=?→false"
+            format_patch_diff_http(&http_patch(false), Some(&http_on)),
+            "elide_client_forwarding_headers=true→false"
+        );
+        assert_eq!(
+            format_patch_diff_http(&http_patch(true), None),
+            "elide_client_forwarding_headers=?→true"
         );
 
         let https = https_config(address, true);
@@ -7501,8 +7501,8 @@ mod listener_validation_tests {
             ..Default::default()
         };
         assert_eq!(
-            format_patch_diff_https(&https_patch(false), Some(&https)),
-            "elide_client_forwarding_headers=true→false"
+            format_patch_diff_https(&https_patch(true), Some(&https)),
+            "elide_client_forwarding_headers=false→true"
         );
     }
 

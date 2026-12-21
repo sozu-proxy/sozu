@@ -1262,10 +1262,9 @@ pub struct ListenerBuilder {
     /// `X-Forwarded-Host`, `X-Real-IP`, the correlation header
     /// (`sozu_id_header`), and their spellings with `_` for `-`, as well as
     /// `X-Forwarded-For` spelled that way. Sōzu then adds its own values;
-    /// the `X-Forwarded-For` and `Forwarded` chains are still extended. On
-    /// by default, for a listener clients reach directly; set it to false
-    /// behind a load balancer that writes these headers. HTTP and HTTPS
-    /// listeners only. Absent, the worker reads it as true.
+    /// the `X-Forwarded-For` and `Forwarded` chains are still extended. For
+    /// a listener clients reach directly. HTTP and HTTPS listeners only.
+    /// Default: false.
     pub elide_client_forwarding_headers: Option<bool>,
     /// Per-status HTTP answer templates at listener scope — the **global
     /// default** that fires whenever no cluster-level override matches.
@@ -1533,7 +1532,7 @@ impl ListenerBuilder {
 
     /// When true, remove the forwarding headers a client sends instead of
     /// trusting them (see [`ListenerBuilder::elide_client_forwarding_headers`]).
-    /// Default: true.
+    /// Default: false.
     pub fn with_elide_client_forwarding_headers(&mut self, elide: bool) -> &mut Self {
         self.elide_client_forwarding_headers = Some(elide);
         self
@@ -11923,9 +11922,8 @@ mod tests {
 
     /// `elide_client_forwarding_headers` reaches the HTTP and HTTPS listener
     /// records as written, and stays absent when the key is not written, so a
-    /// configuration that never names it serializes the same listeners as
-    /// before the key existed; the worker reads the absent key as its
-    /// default, true.
+    /// configuration that never names it produces the same listeners as
+    /// before the key existed.
     ///
     /// TO SEE THIS RED: in `ListenerBuilder::to_http` or
     /// `ListenerBuilder::to_tls`, drop the `elide_client_forwarding_headers`

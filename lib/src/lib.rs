@@ -1007,16 +1007,16 @@ pub trait L7ListenerHandler {
     /// and their spellings with `_` for `-`, as well as `X-Forwarded-For`
     /// spelled that way.
     ///
-    /// Defaults to `true`, right for a listener clients reach directly.
-    /// Operators behind a load balancer that sets these headers opt out via
-    /// `HttpListenerConfig::elide_client_forwarding_headers = false` (and the
-    /// equivalent on HTTPS listeners), which restores the historical
-    /// behaviour. Sōzu's own values are still added as
+    /// Defaults to `false` — the historical behaviour, right behind a load
+    /// balancer that sets these headers. Operators of a listener clients
+    /// reach directly opt in via
+    /// `HttpListenerConfig::elide_client_forwarding_headers = true` (and the
+    /// equivalent on HTTPS listeners). Sōzu's own values are still added as
     /// [`Self::get_forwarded_headers`] and [`Self::get_send_x_real_ip`] say.
     /// The removal lives in `HttpContext::on_request_headers`, so it covers
     /// H1 and H2 alike.
     fn get_elide_client_forwarding_headers(&self) -> bool {
-        true
+        false
     }
 
     /// Per-stream idle timeout for H2 connections. An open stream that makes

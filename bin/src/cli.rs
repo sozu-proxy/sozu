@@ -1417,11 +1417,11 @@ pub enum HttpListenerCmd {
         forwarded_headers: Option<ForwardedHeadersArg>,
         #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "no_elide_client_forwarding_headers",
-               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own (the default)")]
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly")]
         elide_client_forwarding_headers: bool,
         #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "elide_client_forwarding_headers",
-               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, for a listener behind a load balancer that sets them")]
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them")]
         no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "h2c-prior-knowledge",
@@ -1647,11 +1647,11 @@ pub enum HttpListenerCmd {
         forwarded_headers: Option<ForwardedHeadersArg>,
         #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "no_elide_client_forwarding_headers",
-               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own (the default); reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
         elide_client_forwarding_headers: bool,
         #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "elide_client_forwarding_headers",
-               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
         no_elide_client_forwarding_headers: bool,
 
         // Listener-default HTTP answer bodies (file paths)
@@ -1759,11 +1759,11 @@ pub enum HttpsListenerCmd {
         forwarded_headers: Option<ForwardedHeadersArg>,
         #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "no_elide_client_forwarding_headers",
-               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own (the default)")]
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly")]
         elide_client_forwarding_headers: bool,
         #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "elide_client_forwarding_headers",
-               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, for a listener behind a load balancer that sets them")]
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them")]
         no_elide_client_forwarding_headers: bool,
         #[clap(
             long = "drain-timeout-seconds",
@@ -2002,11 +2002,11 @@ pub enum HttpsListenerCmd {
         forwarded_headers: Option<ForwardedHeadersArg>,
         #[clap(long = "elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "no_elide_client_forwarding_headers",
-               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own (the default); reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+               help = "Remove the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, and their spellings with `_`, before Sōzu adds its own, for a listener that clients reach directly; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
         elide_client_forwarding_headers: bool,
         #[clap(long = "no-elide-client-forwarding-headers", action = ArgAction::SetTrue,
                overrides_with = "elide_client_forwarding_headers",
-               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends, for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
+               help = "Forward the X-Forwarded-Proto, -Port, -Host, X-Real-IP and correlation header a client sends (the default), for a listener behind a load balancer that sets them; reaches the next HTTP/2 stream and the next HTTP/1.1 connection")]
         no_elide_client_forwarding_headers: bool,
 
         // Listener-default HTTP answer bodies (file paths)

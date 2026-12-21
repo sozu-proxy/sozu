@@ -924,7 +924,7 @@ impl CommandManager {
                     builder.with_forwarded_headers(mode.into());
                 }
                 // Only an explicit flag reaches the wire: an unset key stays
-                // absent and the worker reads it as its default, on.
+                // absent and the worker reads it as its default, off.
                 if let Some(elide) = flag_pair(
                     elide_client_forwarding_headers,
                     no_elide_client_forwarding_headers,
@@ -1108,7 +1108,7 @@ impl CommandManager {
                     builder.with_forwarded_headers(mode.into());
                 }
                 // Only an explicit flag reaches the wire: an unset key stays
-                // absent and the worker reads it as its default, on.
+                // absent and the worker reads it as its default, off.
                 if let Some(elide) = flag_pair(
                     elide_client_forwarding_headers,
                     no_elide_client_forwarding_headers,

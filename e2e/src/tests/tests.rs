@@ -5610,10 +5610,6 @@ fn setup_x_real_ip_test(
         builder.with_elide_x_real_ip(elide_x_real_ip);
         builder.with_send_x_real_ip(send_x_real_ip);
         builder.with_expect_proxy(expect_proxy);
-        // Off, so these tests read what the two `X-Real-IP` flags do: the
-        // default, on, removes a client `X-Real-IP` whatever they say
-        // (`client_forwarding_headers_tests`).
-        builder.with_elide_client_forwarding_headers(false);
         builder
             .to_http(None)
             .expect("could not build HTTP listener")
@@ -5644,9 +5640,8 @@ fn setup_x_real_ip_test(
     (worker, front_address, back_address)
 }
 
-/// Both flags off (their default): client-supplied `X-Real-IP` reaches the
-/// backend verbatim, no proxy-side injection occurs, on a listener with
-/// `elide_client_forwarding_headers = false`.
+/// Both flags off (default behaviour): client-supplied `X-Real-IP` reaches
+/// the backend verbatim, no proxy-side injection occurs.
 fn try_x_real_ip_neither() -> State {
     let (mut worker, front_address, back_address) =
         setup_x_real_ip_test("X-REAL-IP-NEITHER", false, false, false);
@@ -6058,10 +6053,6 @@ pub fn setup_forwarded_headers_test(
         let mut builder = ListenerBuilder::new_http(front_address.into());
         builder.with_forwarded_headers(mode);
         builder.with_send_x_real_ip(true);
-        // Off, so the mode alone decides what becomes of the client's
-        // headers; the default, on, has its own tests
-        // (`client_forwarding_headers_tests`).
-        builder.with_elide_client_forwarding_headers(false);
         builder
             .to_http(None)
             .expect("could not build HTTP listener")
