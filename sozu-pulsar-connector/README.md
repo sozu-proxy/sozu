@@ -18,6 +18,14 @@ the pulsar connector stores incoming requests in a temporary file, and sends a
 [`LoadState`](https://docs.rs/sozu-command-lib/latest/sozu_command_lib/proto/command/request/enum.RequestType.html#variant.LoadState)
 request to Sōzu with the path of this file.
 
+A batch is applied by Sōzu as a state file, and a state file carries
+configuration: listeners, clusters, frontends, backends, certificates and
+health checks. A message that is an order on running workers or a question to
+them (`SoftStop`, `HardStop`, `ReturnListenSockets`, `CloseSessions`,
+`Logging`, a connection limit, a metrics setting, `Status`, a query) is logged
+and left out of the batch. Sōzu refuses such a record in a state file too;
+releases up to 2.3.8 replayed it to every worker.
+
 They are several configurable caps that trigger the sending of a batch:
 
 - a maximum number of requests per file

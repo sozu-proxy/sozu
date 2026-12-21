@@ -39,7 +39,7 @@ use sozu_command_lib::{
         UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest, WorkerResponse,
         WorkerResponses, request::RequestType, response_content::ContentType,
     },
-    proto::display::forwarded_headers_label,
+    proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
     state::{ConfigState, rollback_request},
 };
@@ -3811,6 +3811,9 @@ fn salt_cluster_credentials(state: &ConfigState, request: &mut RequestType) -> R
 /// one event back. `load_state` therefore admits the entry and warns, loudly,
 /// with the key to fix.
 fn validate_request(request: &RequestType, origin: RequestOrigin) -> Result<(), String> {
+    if origin == RequestOrigin::Replayed {
+        validate_replayable(request)?;
+    }
     validate_cluster_request(request)?;
     validate_listener_request(request)?;
     validate_certificate_request(request)?;
@@ -3819,6 +3822,32 @@ fn validate_request(request: &RequestType, origin: RequestOrigin) -> Result<(), 
         validate_client_crls_current(request, unix_now())?;
     }
     validate_frontend_request(request)
+}
+
+/// Refuse, in a replay, an order on running workers.
+///
+/// A state file describes what to serve: listeners, clusters, frontends,
+/// backends, certificates, health checks. `SaveState` writes nothing else.
+/// `ConfigState::dispatch` (`command/src/state.rs`) also accepts the requests
+/// that act on running workers or question them
+/// (`RequestType::is_runtime_only`, `command/src/request.rs`), recording
+/// nothing, so that a client's order is fanned out like any other. Replayed,
+/// such a record was fanned out too: one `HARD_STOP` or `SOFT_STOP` record
+/// stopped every worker of the instance that loaded the file, at each boot
+/// when the file is its `saved_state`, and a `RETURN_LISTEN_SOCKETS` record
+/// left the workers running with no listener.
+///
+/// The verdict depends on [`RequestOrigin`] like [`validate_h2_knob_floors`],
+/// the other way round: these orders are what an operator sends, and what a
+/// replay must not hold. Every configuration request returns `Ok`.
+fn validate_replayable(request: &RequestType) -> Result<(), String> {
+    if request.is_runtime_only() {
+        return Err(format!(
+            "{} is an order on running workers, not configuration: a saved state cannot carry it",
+            format_request_type(request)
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a client authentication CRL already past its `nextUpdate` in a
@@ -8208,6 +8237,104 @@ mod frontend_validation_tests {
             .is_ok(),
             "validate_request must accept a well-formed frontend"
         );
+    }
+}
+
+/// One request of each kind `RequestType::is_runtime_only`
+/// (`command/src/request.rs`) names, for the tests of what a replay refuses.
+#[cfg(test)]
+pub(crate) fn runtime_orders() -> Vec<RequestType> {
+    use sozu_command_lib::proto::command::{
+        CountRequests, QueryClusterByDomain, QueryClustersHashes, QueryMaxConnectionsPerIp,
+        QueryMaxConnectionsPerSubnet, ReturnListenSockets,
+    };
+
+    vec![
+        RequestType::Logging(String::from("off")),
+        RequestType::CountRequests(CountRequests {}),
+        RequestType::Status(Status {}),
+        RequestType::SoftStop(SoftStop {}),
+        RequestType::HardStop(HardStop {}),
+        RequestType::ReturnListenSockets(ReturnListenSockets {}),
+        RequestType::CloseSessions(CloseSessions {
+            cluster_id: String::from("cluster_1"),
+            ..Default::default()
+        }),
+        RequestType::ConfigureMetrics(MetricsConfiguration::Disabled as i32),
+        RequestType::SetMetricDetail(SetMetricDetail::default()),
+        RequestType::SetMaxConnectionsPerIp(1),
+        RequestType::SetMaxConnectionsPerSubnet(1),
+        RequestType::SetMaxConnectionAttempts(1),
+        RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {}),
+        RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {}),
+        RequestType::QueryCertificatesFromWorkers(QueryCertificatesFilters::default()),
+        RequestType::QueryClusterById(String::from("cluster_1")),
+        RequestType::QueryClustersByDomain(QueryClusterByDomain::default()),
+        RequestType::QueryClustersHashes(QueryClustersHashes {}),
+        RequestType::QueryMetrics(QueryMetricsOptions::default()),
+    ]
+}
+
+#[cfg(test)]
+mod replayed_runtime_order_tests {
+    use sozu_command_lib::proto::{
+        command::{AddBackend, Cluster, SocketAddress, request::RequestType},
+        display::format_request_type,
+    };
+
+    use super::{RequestOrigin, runtime_orders, validate_request};
+
+    /// An order on running workers is what an operator sends and what a
+    /// replay must not hold: each is accepted when authored and refused when
+    /// replayed, by name. Configuration is accepted at both doors.
+    ///
+    /// To SEE THIS RED, drop the `validate_replayable` call from
+    /// `validate_request`: the first order is accepted when replayed,
+    /// `left: Ok(())`. Make the call for `RequestOrigin::Authored` instead,
+    /// and the first order is refused when authored.
+    #[test]
+    fn an_order_on_running_workers_is_authored_and_never_replayed() {
+        let orders = runtime_orders();
+        assert_eq!(orders.len(), 19);
+        for order in &orders {
+            assert!(order.is_runtime_only(), "{order:?}");
+            assert_eq!(
+                validate_request(order, RequestOrigin::Authored),
+                Ok(()),
+                "{order:?}"
+            );
+            assert_eq!(
+                validate_request(order, RequestOrigin::Replayed),
+                Err(format!(
+                    "{} is an order on running workers, not configuration: a saved state cannot \
+                     carry it",
+                    format_request_type(order)
+                )),
+            );
+        }
+
+        for configuration in [
+            RequestType::AddCluster(Cluster {
+                cluster_id: String::from("cluster_1"),
+                ..Default::default()
+            }),
+            RequestType::AddBackend(AddBackend {
+                cluster_id: String::from("cluster_1"),
+                backend_id: String::from("cluster_1-0"),
+                address: SocketAddress::new_v4(127, 0, 0, 1, 8081),
+                ..Default::default()
+            }),
+            RequestType::RemoveCluster(String::from("cluster_1")),
+        ] {
+            assert!(!configuration.is_runtime_only(), "{configuration:?}");
+            for origin in [RequestOrigin::Authored, RequestOrigin::Replayed] {
+                assert_eq!(
+                    validate_request(&configuration, origin),
+                    Ok(()),
+                    "{configuration:?} {origin:?}"
+                );
+            }
+        }
     }
 }
 

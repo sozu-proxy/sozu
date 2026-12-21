@@ -13870,4 +13870,89 @@ mod tests {
             "both removals were applied to the main process state"
         );
     }
+
+    /// A state file is configuration. One that also holds orders on running
+    /// workers, between two configuration records, is replayed without them:
+    /// no worker is sent any, the configuration around them is applied, and
+    /// the client is told how many records were left out. Before, each order
+    /// was fanned out like the records around it, and one `HARD_STOP` or
+    /// `SOFT_STOP` stopped every worker of the instance.
+    ///
+    /// TO SEE THIS RED: drop the `validate_replayable` call from
+    /// `validate_request` (`bin/src/command/requests.rs`): the worker is sent
+    /// the 21 records of the file, the 19 orders between the cluster and the
+    /// backend.
+    #[test]
+    fn a_state_file_cannot_give_orders_to_running_workers() {
+        use sozu_command_lib::proto::command::{AddBackend, Cluster};
+
+        let mut hub = create_test_hub();
+        hub.server.config.worker_timeout = 60;
+        let (client_token, mut client_peer) = register_observable_client(&mut hub);
+        let (mut worker_side, _scm) = register_ready_test_worker(&mut hub.server, 7, 4096, 65536);
+
+        let cluster = RequestType::AddCluster(Cluster {
+            cluster_id: String::from("cluster_1"),
+            ..Default::default()
+        });
+        let backend = RequestType::add_backend(AddBackend {
+            cluster_id: String::from("cluster_1"),
+            backend_id: String::from("cluster_1-0"),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8081),
+            ..Default::default()
+        });
+        let orders = crate::command::requests::runtime_orders();
+        let order_count = orders.len();
+
+        let dir = tempfile::tempdir().expect("could not create temp dir");
+        let state_path = dir.path().join("orders.state");
+        let mut records = Vec::new();
+        for (index, request) in std::iter::once(cluster.to_owned())
+            .chain(orders)
+            .chain(std::iter::once(backend.to_owned()))
+            .enumerate()
+        {
+            let message = WorkerRequest::new(format!("SAVE-{index}"), request.into());
+            records.extend(serde_json::to_vec(&message).expect("a serializable request"));
+            records.extend_from_slice(b"\n\0");
+        }
+        std::fs::write(&state_path, records).expect("writing the state file");
+
+        crate::command::requests::load_state(
+            &mut hub.server,
+            hub.clients.get_mut(&client_token),
+            state_path.to_str().expect("a UTF-8 temp path"),
+        );
+
+        let sent_to_worker: Vec<_> = drain_worker_requests(&mut hub.server, &mut worker_side)
+            .into_iter()
+            .map(|order| order.content.request_type)
+            .collect();
+        assert_eq!(
+            sent_to_worker,
+            vec![Some(cluster), Some(backend)],
+            "only the configuration of the file reaches a worker"
+        );
+        assert!(
+            hub.server.state.clusters.contains_key("cluster_1")
+                && hub
+                    .server
+                    .state
+                    .backends
+                    .get("cluster_1")
+                    .is_some_and(|backends| backends.len() == 1),
+            "the configuration around the orders is applied"
+        );
+
+        let client = hub.clients.get_mut(&client_token).expect("the client");
+        client.update_readiness(Ready::WRITABLE);
+        let _ = client.ready();
+        client_peer.handle_events(Ready::READABLE);
+        let answers: Vec<Response> = crate::command::sessions::extract_messages(&mut client_peer);
+        let tally = format!("load_state: skipped {order_count} invalid entries");
+        assert!(
+            answers.iter().any(|answer| answer.message.contains(&tally)),
+            "the client is told {order_count} records were left out, got {answers:?}"
+        );
+    }
 }
