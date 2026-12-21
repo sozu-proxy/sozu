@@ -73,9 +73,9 @@ cp os-build/systemd/%{name}@.service %{buildroot}%{_unitdir}/%{name}@.service
 mkdir -p %{buildroot}%{_bindir}/
 cp -p target/release/%{name} %{buildroot}%{_bindir}/
 
-# server assets
-mkdir -p %{buildroot}%{_datadir}/sozu/{pki,html}
-cp -p lib/assets/{certificate.pem,key.pem,certificate_chain.pem} %{buildroot}%{_datadir}/%{name}/pki
+# server assets. No certificate and no key: those of the source tree are test
+# fixtures, and their private keys are public.
+mkdir -p %{buildroot}%{_datadir}/%{name}/html
 cp -p command/assets/custom_404.html %{buildroot}%{_datadir}/%{name}/html/404.html
 cp -p command/assets/custom_503.html %{buildroot}%{_datadir}/%{name}/html/503.html
 
