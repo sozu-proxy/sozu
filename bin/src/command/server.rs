@@ -2371,6 +2371,7 @@ impl CommandHub {
             // request is owed.
             self.flush_pending_audit_events();
             self.announce_cold_ready();
+            self.server.rebalance_worker_affinity();
 
             // Confirm exit of stopped workers via child wait status or a
             // transferred pidfd. The collector also waits for tasks and
@@ -3103,6 +3104,11 @@ pub struct Server {
     /// [`Self::worker_upgrade_in_flight`], which adds the tasks queued since.
     /// Never part of a snapshot.
     upgrading_workers: HashSet<WorkerId>,
+    /// `handle_process_affinity`: the live workers, `(id, pid)` sorted by id,
+    /// that [`Self::rebalance_worker_affinity`] last pinned. Never part of a
+    /// snapshot: a main started by an upgrade pins its workers on its first
+    /// pass.
+    affinity_pinned_for: Vec<(WorkerId, pid_t)>,
     /// Derived from active tasks by `CommandHub::finish_ready_tasks`.
     /// Queued tasks and unresolved rollback are checked at admission.
     active_listener_handoff: bool,
@@ -3335,6 +3341,7 @@ impl Server {
             rollbacks: RollbackLedger::default(),
             startup_workers: HashSet::new(),
             upgrading_workers: HashSet::new(),
+            affinity_pinned_for: Vec::new(),
             active_listener_handoff: false,
             listener_handoff_replacements: HashMap::new(),
             bootstrapping_workers: HashSet::new(),
@@ -3503,6 +3510,61 @@ impl Server {
 
         self.start_worker_initialization(token, forwarding, make_task(worker_id))?;
         Ok((worker_id, token))
+    }
+
+    /// `handle_process_affinity`: pin every live worker to one of the CPUs
+    /// the main process may run on, shared out by `worker_affinity_plan`
+    /// (`bin/src/util.rs`), whenever the set of live workers differs from the
+    /// one the last pinning was made for. The event loop calls it on every
+    /// pass, so a worker started by a restart or an upgrade is pinned before
+    /// it serves, and the CPU a stopped worker leaves is handed out again.
+    /// Best effort: a worker the kernel refuses to pin keeps running where it
+    /// can, with a warning.
+    pub(crate) fn rebalance_worker_affinity(&mut self) {
+        if !self.config.handle_process_affinity {
+            return;
+        }
+        let mut live: Vec<(WorkerId, pid_t)> = self
+            .workers
+            .values()
+            .filter(|worker| worker.pid > 0 && worker.is_active())
+            .map(|worker| (worker.id, worker.pid))
+            .collect();
+        live.sort_unstable();
+        if live == self.affinity_pinned_for {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let allowed = match crate::util::allowed_cpus() {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    warn!(
+                        "handle_process_affinity: could not read the CPUs the main process may use: {}",
+                        error
+                    );
+                    self.affinity_pinned_for = live;
+                    return;
+                }
+            };
+            if live.len() > allowed.len() {
+                warn!(
+                    "handle_process_affinity: {} workers for {} CPUs, some CPUs run more than one worker",
+                    live.len(),
+                    allowed.len()
+                );
+            }
+            for (pid, cpu) in crate::util::worker_affinity_plan(&live, &allowed) {
+                match crate::util::set_process_affinity(pid, cpu) {
+                    Ok(()) => debug!("worker process {} pinned to CPU {}", pid, cpu),
+                    Err(error) => warn!(
+                        "handle_process_affinity: could not pin worker process {} to CPU {}: {}",
+                        pid, cpu, error
+                    ),
+                }
+            }
+        }
+        self.affinity_pinned_for = live;
     }
 
     fn start_worker_initialization(
