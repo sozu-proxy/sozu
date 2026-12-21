@@ -236,6 +236,18 @@ impl ops::DerefMut for Checkout {
 
 impl Drop for Checkout {
     fn drop(&mut self) {
+        // The next session to check this buffer out must not find the bytes
+        // of this one in it. `position` and `end` only bound what *this*
+        // wrapper wrote: kawa writes anywhere in the buffer through the
+        // `kawa::AsBuffer` impl for `Checkout`
+        // (`lib/src/protocol/kawa_h1/mod.rs`), with positions of its own
+        // that this wrapper never sees, so the whole buffer is
+        // cleared rather than a high-water mark. It runs before the `inner`
+        // field drops, which is what hands the entry back to the pool. The
+        // memory stays reachable from the pool afterwards, so the store
+        // cannot be elided as dead.
+        self.inner.extra_mut().fill(0);
+
         let old_buffer_count = BUFFER_COUNT.fetch_sub(1, Ordering::SeqCst);
         // Gauge-underflow guard: every live `Checkout` was paired with a
         // `fetch_add(1)` at checkout time, so the global in-use counter must
@@ -657,6 +669,75 @@ mod tests {
         let _b1 = pool.checkout().expect("first checkout");
         let _b2 = pool.checkout().expect("second checkout triggers growth");
         let _b3 = pool.checkout().expect("third checkout");
+    }
+
+    /// Checks a buffer out of a one-buffer pool, so that the same memory comes
+    /// back every time, and hands back the buffer with the address of its
+    /// memory.
+    fn checkout_only_buffer(pool: &mut Pool) -> (Checkout, *const u8) {
+        let buf = pool.checkout().expect("the only buffer must be free");
+        let address = buf.inner.extra().as_ptr();
+        (buf, address)
+    }
+
+    #[test]
+    fn a_returned_buffer_keeps_none_of_the_bytes_written_through_it() {
+        let mut pool = create_test_pool(1024, 1);
+        let (mut buf, address) = checkout_only_buffer(&mut pool);
+        let capacity = buf.capacity();
+
+        // Bytes that are still readable when the buffer is returned, bytes
+        // already consumed, and bytes left behind by a shift.
+        let secret = vec![b's'; capacity];
+        assert_eq!(buf.write(&secret).unwrap(), capacity);
+        buf.consume(capacity / 2 + 1);
+        assert_eq!(buf.write(b"tail").unwrap(), 4);
+        assert!(
+            buf.inner.extra().iter().all(|byte| *byte != 0),
+            "every byte of the buffer must have been written before it is returned"
+        );
+        drop(buf);
+
+        let (buf, again) = checkout_only_buffer(&mut pool);
+        assert_eq!(
+            again, address,
+            "a one-buffer pool hands back the same memory"
+        );
+        assert!(
+            buf.inner.extra().iter().all(|byte| *byte == 0),
+            "a buffer must come back from the pool cleared"
+        );
+    }
+
+    #[test]
+    fn a_returned_buffer_keeps_none_of_the_bytes_kawa_wrote_into_it() {
+        let mut pool = create_test_pool(1024, 1);
+        let (buf, address) = checkout_only_buffer(&mut pool);
+
+        // kawa reaches the memory through `AsBuffer`, with positions of its
+        // own: the wrapper's window stays empty while kawa fills the buffer
+        // to its last byte.
+        let mut storage = kawa::Buffer::new(buf);
+        let capacity = storage.capacity();
+        storage.space().fill(b'k');
+        assert_eq!(storage.fill(capacity), capacity);
+        assert_eq!(storage.available_data(), capacity);
+        assert_eq!(
+            storage.buffer.available_data(),
+            0,
+            "the wrapper does not see what kawa writes"
+        );
+        drop(storage);
+
+        let (buf, again) = checkout_only_buffer(&mut pool);
+        assert_eq!(
+            again, address,
+            "a one-buffer pool hands back the same memory"
+        );
+        assert!(
+            buf.inner.extra().iter().all(|byte| *byte == 0),
+            "a buffer kawa wrote into must come back from the pool cleared"
+        );
     }
 
     // -----------------------------------------------------------------------
