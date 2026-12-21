@@ -8320,8 +8320,21 @@ mod tests {
             if rejected {
                 hub.handle_worker_response(8, status_answer(&activate.id, ResponseStatus::Failure));
                 hub.finish_ready_tasks(Instant::now());
-                assert!(hub.server.workers[&replacement.token].kill_requested);
-                assert!(hub.server.workers[&replacement.token].stop_is_unconfirmed());
+                // The rejection kills the replacement. Once the SIGKILL has
+                // landed, a later `Server::try_reap_worker` of the same pass
+                // may already reap it, so the kill is either still pending or
+                // already proven (13 runs in 1000 in a 4-core container).
+                let worker = &hub.server.workers[&replacement.token];
+                assert!(
+                    (worker.kill_requested && worker.stop_is_unconfirmed())
+                        || (worker.exit_is_confirmed() && worker.exit_was_killed),
+                    "the rejected replacement must be killed: kill_requested={}, \
+                     process_stop_proven={}, exit_was_killed={}, run_state={:?}",
+                    worker.kill_requested,
+                    worker.process_stop_proven,
+                    worker.exit_was_killed,
+                    worker.run_state,
+                );
             } else {
                 // Give the supervisor a channel close with a live, waitable
                 // replacement. Only the test terminates it.

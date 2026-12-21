@@ -2917,13 +2917,40 @@ pub(crate) mod tests {
         TcpListener::bind(added_addr).expect("the newly active address can bind normally");
     }
 
+    /// A TCP listener and a UDP socket bound to the same loopback address, so
+    /// that a descriptor's address alone cannot tell them apart. The kernel
+    /// picks the TCP port without looking at UDP, and another test running
+    /// in parallel may hold that port in UDP: `UdpSocket::bind` then fails
+    /// with `AddrInUse` (seen in CI, fips cell). Such a port is skipped for a
+    /// fresh one rather than failing the test.
+    fn tcp_and_udp_on_one_loopback_port() -> (std::net::TcpListener, std::net::UdpSocket) {
+        use std::{
+            io::ErrorKind,
+            net::{TcpListener, UdpSocket},
+        };
+
+        const ATTEMPTS: usize = 64;
+        for _ in 0..ATTEMPTS {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = tcp.local_addr().unwrap();
+            match UdpSocket::bind(address) {
+                Ok(udp) => {
+                    assert_eq!(udp.local_addr().unwrap(), address);
+                    return (tcp, udp);
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("binding UDP on {address}: {error}"),
+            }
+        }
+        panic!("no loopback port was free in both TCP and UDP in {ATTEMPTS} attempts");
+    }
+
     #[test]
     fn legacy_reconciliation_rejects_unproven_or_mislabeled_descriptors() {
-        use std::net::{TcpListener, UdpSocket};
+        use std::net::TcpListener;
 
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tcp, udp) = tcp_and_udp_on_one_loopback_port();
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind(tcp.local_addr().unwrap()).unwrap();
         let key = super::ListenerKey::from(tcp.local_addr().unwrap());
         let requested = [vec![key], vec![], vec![], vec![]];
         for (fd, original) in [
