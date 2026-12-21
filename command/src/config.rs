@@ -393,6 +393,13 @@ pub const HEALTH_CHECK_VALUE_FILE_UNSUPPORTED: &str = "health check header value
 /// does not have, so the probe endpoint would be ambiguous.
 pub const HEALTH_CHECK_PORT_UNIX_REFUSED: &str = "health_check.port targets a backend IP address and cannot be combined with a unix_path backend; unset the probe port or the unix_path";
 
+/// Why an `EQUALS_PATH` frontend may not hold a `?` in its `path`: the kind
+/// compares its value with the request path up to its first `?`
+/// (`PathRule::is_matchable_equals_path`, `command/src/response.rs`).
+pub const EQUALS_PATH_HOLDS_A_QUERY: &str = "path_type EQUALS_PATH compares the path without its \
+     query string, so a path holding `?` can never match; remove the query from the path, or use \
+     EQUALS to compare the path together with its query";
+
 /// Why a TCP cluster may not read `load_metric = "REQUESTS"` (#1983): a TCP
 /// session counts no request, so every backend's request count stays `0`,
 /// `LEAST_LOADED` sends every connection to the first backend and
@@ -778,6 +785,13 @@ pub enum ConfigError {
     /// reason is the one [`validate_answer_policy`] gives.
     #[error("invalid answer policy on {frontend}: {reason}")]
     InvalidAnswerPolicy {
+        frontend: String,
+        reason: &'static str,
+    },
+    /// A frontend's `path` cannot be the value of its `path_type`: an
+    /// `EQUALS_PATH` value that holds a `?` ([`EQUALS_PATH_HOLDS_A_QUERY`]).
+    #[error("invalid path on {frontend}: {reason}")]
+    InvalidPathRule {
         frontend: String,
         reason: &'static str,
     },
@@ -2508,6 +2522,9 @@ pub enum PathRuleType {
     /// `REGEX_PATH`: a regex matched against the path up to its first `?`
     /// only, never the query string (sozu-proxy/sozu#1909).
     RegexPath,
+    /// `EQUALS_PATH`: a value compared with the path up to its first `?`
+    /// only, so `/admin` matches `/admin?x` too, which `EQUALS` does not.
+    EqualsPath,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2879,6 +2896,20 @@ impl FileClusterFrontendConfig {
             (Some(s), Some(PathRuleType::Regex)) => PathRule::regex(s.to_string()),
             (Some(s), Some(PathRuleType::Equals)) => PathRule::equals(s.to_string()),
             (Some(s), Some(PathRuleType::RegexPath)) => PathRule::regex_path(s.to_string()),
+            (Some(s), Some(PathRuleType::EqualsPath)) => {
+                // Refused here so the file names the frontend and Sōzu does
+                // not start without it. The main process and the workers
+                // refuse the same value, but at boot the main process skips
+                // an entry it refuses and starts all the same, which would
+                // leave open the path this frontend was written to guard.
+                if !PathRule::is_matchable_equals_path(s) {
+                    return Err(ConfigError::InvalidPathRule {
+                        frontend: format!("frontend {_cluster_id}/{hostname}"),
+                        reason: EQUALS_PATH_HOLDS_A_QUERY,
+                    });
+                }
+                PathRule::equals_path(s.to_string())
+            }
             (Some(s), None) => PathRule::prefix(s.clone()),
         };
 
@@ -8117,6 +8148,104 @@ mod tests {
             parse("PATH_REGEX").is_err(),
             "an unknown path_type is refused"
         );
+    }
+
+    /// `path_type = "EQUALS_PATH"` parses to the path-only equals kind,
+    /// distinct from `"EQUALS"`, which still parses to its own.
+    ///
+    /// To SEE THIS RED: map `PathRuleType::EqualsPath` to `PathRule::equals`
+    /// in `FileClusterFrontendConfig::to_http_front`.
+    #[test]
+    fn path_type_equals_path_parses_to_the_path_only_equals_kind() {
+        let parse = |path_type: &str| {
+            toml::from_str::<FileClusterFrontendConfig>(&format!(
+                "address = \"127.0.0.1:8080\"\n\
+                 hostname = \"example.com\"\n\
+                 path = \"/admin\"\n\
+                 path_type = \"{path_type}\"\n"
+            ))
+        };
+        let frontend = parse("EQUALS_PATH").expect("EQUALS_PATH must parse");
+        assert_eq!(frontend.path_type, Some(PathRuleType::EqualsPath));
+        let http = frontend
+            .to_http_front("admin")
+            .expect("an EQUALS_PATH frontend must convert");
+        assert_eq!(http.path, PathRule::equals_path("/admin"));
+        assert_eq!(
+            crate::proto::command::PathRuleKind::try_from(http.path.kind),
+            Ok(crate::proto::command::PathRuleKind::EqualsPath)
+        );
+        assert_ne!(
+            http.path,
+            PathRule::equals("/admin"),
+            "EQUALS_PATH must not collapse into EQUALS"
+        );
+
+        let equals = parse("EQUALS").expect("EQUALS must still parse");
+        assert_eq!(equals.path_type, Some(PathRuleType::Equals));
+        assert_eq!(
+            equals
+                .to_http_front("admin")
+                .expect("an EQUALS frontend must convert")
+                .path,
+            PathRule::equals("/admin")
+        );
+        assert!(
+            parse("PATH_EQUALS").is_err(),
+            "an unknown path_type is refused"
+        );
+    }
+
+    /// An `EQUALS_PATH` frontend whose `path` holds a `?` refuses the
+    /// configuration: it could never match, and at boot the main process
+    /// skips a frontend it refuses and starts without it, so the path the
+    /// frontend was written to guard would be served. `EQUALS`, which
+    /// compares the query too, keeps such a value.
+    ///
+    /// To SEE THIS RED: drop the `is_matchable_equals_path` test from the
+    /// `PathRuleType::EqualsPath` arm of
+    /// `FileClusterFrontendConfig::to_http_front`.
+    #[test]
+    fn path_type_equals_path_with_a_query_refuses_the_frontend() {
+        let frontend = |path: &str, path_type: &str| {
+            toml::from_str::<FileClusterFrontendConfig>(&format!(
+                "address = \"127.0.0.1:8080\"\n\
+                 hostname = \"example.com\"\n\
+                 path = \"{path}\"\n\
+                 path_type = \"{path_type}\"\n\
+                 redirect = \"unauthorized\"\n"
+            ))
+            .expect("the frontend must parse")
+            .to_http_front("guard")
+        };
+
+        for path in ["/admin?x=1", "/admin?", "?"] {
+            match frontend(path, "EQUALS_PATH") {
+                Err(ConfigError::InvalidPathRule {
+                    frontend: named,
+                    reason,
+                }) => {
+                    assert_eq!(reason, EQUALS_PATH_HOLDS_A_QUERY, "{path}");
+                    assert_eq!(named, "frontend guard/example.com", "{path}");
+                }
+                other => panic!("{path}: expected InvalidPathRule, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            frontend("/admin", "EQUALS_PATH")
+                .expect("a path without a query must convert")
+                .path,
+            PathRule::equals_path("/admin")
+        );
+        assert_eq!(
+            frontend("/admin?x=1", "EQUALS")
+                .expect("an EQUALS value may hold its query")
+                .path,
+            PathRule::equals("/admin?x=1")
+        );
+        assert!(PathRule::is_matchable_equals_path("/admin"));
+        assert!(!PathRule::is_matchable_equals_path("/admin?"));
     }
 
     #[test]

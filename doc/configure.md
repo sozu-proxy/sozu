@@ -3353,7 +3353,8 @@ one.
 Throughout this section, **request path** means the request-target as it arrives
 on the wire, *including any query string*: a `GET /abc?x=1` is matched against
 `/abc?x=1`, not `/abc`. That bites `EQUALS` first — a `path_type = "EQUALS"`
-rule for `/abc` does **not** match a request carrying a query string — and now
+rule for `/abc` does **not** match a request carrying a query string, which is
+what `EQUALS_PATH` (below) is for — and now
 it bites `REGEX` the same way, because the pattern is anchored: a `REGEX` of
 `/abc` does not match `GET /abc?x=1` either. Append `.*` when the rule has to
 survive a query string — on the side the pattern is open on, per the table
@@ -3419,6 +3420,79 @@ string, and the rewritten path holds whatever the template took from them.
 The CLI spelling is `--path-regex-path <pattern>`. `--path-prefix`,
 `--path-regex` and `--path-equals` take precedence over it when several are
 given.
+
+#### Matching the path alone: `EQUALS_PATH`
+
+`path_type = "EQUALS_PATH"` is an `EQUALS` compared with the path **without**
+its query string: the request-target up to its first `?`. Everything else is
+`EQUALS`'s: the comparison is byte for byte, on the whole path, and the rule
+takes the same place in the precedence above, so an `EQUALS_PATH` and an
+`EQUALS` rule rank exactly as two `EQUALS` rules would. `EQUALS` itself is
+unchanged and keeps comparing the path together with its query.
+
+| value     | request path  | `EQUALS` | `EQUALS_PATH` |
+|-----------|---------------|----------|---------------|
+| `/admin`  | `/admin`      | match    | match         |
+| `/admin`  | `/admin?x=1`  | no match | match         |
+| `/admin`  | `/admin?`     | no match | match         |
+| `/admin`  | `/admin/`     | no match | no match: another path |
+| `/admin`  | `/admins?x=1` | no match | no match      |
+| `/a?x=1`  | `/a?x=1`      | match    | refused when the frontend is added |
+
+**Use it, not `EQUALS`, on a frontend that guards one exact path.** Every HTTP
+server reads `GET /admin?x=1` as a request for the path `/admin`. Beside a
+broader frontend such as `path = "/"`, an `EQUALS` frontend for `/admin` that
+denies, answers or asks for credentials (`required_auth`, `redirect =
+"unauthorized"`, `"silent_close"` or `"answer"`, or no `cluster_id` and no
+redirect) is therefore
+stepped around by adding `?x` to the request: the `EQUALS` rule does not match,
+the broader frontend takes the request, and the backend serves `/admin`:
+
+```toml
+[[clusters.app.frontends]]
+address  = "0.0.0.0:80"
+hostname = "example.com"
+path     = "/"
+
+# Every request this frontend matches is answered 401.
+[[clusters.app.frontends]]
+address   = "0.0.0.0:80"
+hostname  = "example.com"
+path      = "/metrics"
+path_type = "EQUALS_PATH"
+redirect  = "unauthorized"
+# GET /metrics and GET /metrics?x=1 are both refused. With "EQUALS",
+# GET /metrics?x=1 would reach the backends of `app`.
+```
+
+Sōzu logs a `warn` line when such an `EQUALS` frontend is added, in the main
+process and in each worker: ``Frontend[path_kind=equals, path_bytes=…]: this
+frontend refuses the requests it matches or asks them for credentials, and an
+EQUALS rule compares the path together with its query string […] Use path_type
+EQUALS_PATH to match the path alone``. The frontend is installed all the same,
+and behaves as it always did. An `EQUALS` value that holds a `?` was written
+with its query in mind and is not reported; neither is an `EQUALS` frontend
+that forwards or redirects without restricting anything, where a miss changes
+which backend answers and not whether one may.
+
+An `EQUALS_PATH` value is a path: one that holds a `?` could never match and
+is refused when the frontend is added, like a `REGEX` that does not compile. In
+a configuration file it is an error, and Sōzu does not start: at boot a
+frontend the main process refuses is otherwise skipped with a `warn` line, and
+a guard that is skipped leaves its path open.
+What the path-only kind does **not** change is which path it compares: `/admin/`,
+`/admin;x`, `/admin%20` and `/Admin` are other paths, matched by neither kind,
+although some backends serve some of them as `/admin` (see "Non-canonical
+request paths" below for what Sōzu refuses and what it cannot know). A
+`PREFIX` frontend covers the path and everything under it, and remains the
+right choice to guard a whole subtree.
+
+With `rewrite_path`, an `EQUALS_PATH` frontend follows `REGEX_PATH`: `$PATH[0]`
+is the path without its query, and the request's original query string is
+appended to the rewritten path unless that path carries a `?` of its own.
+
+The CLI spelling is `--path-equals-path <value>`; the four older path options
+take precedence over it when several are given.
 
 `method` is optional on a frontend, so tier 2 is the default shape unless you
 set one; declaration order is load-bearing in more cases than it looks. See
@@ -3706,9 +3780,10 @@ backend as well**, or configure the backend to refuse those spellings, when it
 may read a path differently from these rules.
 
 `REGEX` and `REGEX_PATH` rules take part in the check as written: their pattern
-is matched against each reading of the path. A `PREFIX` or `EQUALS` value is
-read the way the path is, and keeps matching the bytes received and its value in
-the state and on removal. An `EQUALS` value is a whole path. A `PREFIX` value is
+is matched against each reading of the path. A `PREFIX`, `EQUALS` or
+`EQUALS_PATH` value is read the way the path is, and keeps matching the bytes
+received and its value in the state and on removal. An `EQUALS` or
+`EQUALS_PATH` value is a whole path. A `PREFIX` value is
 a byte prefix whose last segment may be cut short, so only its complete
 segments, up to and including the last `/` of the value once decoded, are read
 as segments, and its last segment is only decoded: `path = "/."` (every
@@ -4993,7 +5068,8 @@ rewrite_path = "/"
 The second frontend is a `REGEX_PATH` rather than an `EQUALS` one because an
 `EQUALS` rule compares the whole request target, query included, and would
 miss `/api?x=1`; the anchored `REGEX_PATH` matches `/api` alone, and its query
-is appended to the rewritten `/`.
+is appended to the rewritten `/`. `path_type = "EQUALS_PATH"` does the same
+without a regex.
 
 The host `rewrite_host` produces is the authority sent to the backend — the
 `Host` of an HTTP/1.1 backend, the `:authority` of an HTTP/2 one — and the

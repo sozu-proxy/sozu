@@ -288,36 +288,77 @@ impl PathRule {
         rule
     }
 
+    /// An `EQUALS_PATH` rule: `value` is compared, byte for byte, with the
+    /// request path up to its first `?`, so a query string neither takes part
+    /// in the match nor defeats it.
+    pub fn equals_path<S>(value: S) -> Self
+    where
+        S: ToString,
+    {
+        let rule = Self {
+            kind: PathRuleKind::EqualsPath.into(),
+            value: value.to_string(),
+        };
+        debug_assert_eq!(
+            PathRuleKind::try_from(rule.kind),
+            Ok(PathRuleKind::EqualsPath),
+            "equals_path() must encode an EqualsPath-kind rule"
+        );
+        rule
+    }
+
+    /// Whether `value` can be the value of an `EQUALS_PATH` rule. Such a rule
+    /// is compared with the request path up to its first `?`, which holds no
+    /// `?`: a value that holds one would be installed and match nothing, so
+    /// a frontend written to guard a path would guard none. The
+    /// configuration loader and the router both ask here, and refuse.
+    pub fn is_matchable_equals_path(value: &str) -> bool {
+        !value.contains('?')
+    }
+
     pub fn from_cli_options(
         path_prefix: Option<String>,
         path_regex: Option<String>,
         path_equals: Option<String>,
         path_regex_path: Option<String>,
+        path_equals_path: Option<String>,
     ) -> Self {
         // PRE: prefix takes precedence over regex, which takes precedence over
-        // equals, which takes precedence over the path-only regex. Capture
-        // which arms are populated so the post-condition can assert the
-        // precedence actually fired.
+        // equals, which takes precedence over the path-only regex, which
+        // takes precedence over the path-only equals. Capture which arms are
+        // populated so the post-condition can assert the precedence actually
+        // fired.
         let had_prefix = path_prefix.is_some();
         let had_regex = path_regex.is_some();
         let had_equals = path_equals.is_some();
         let had_regex_path = path_regex_path.is_some();
-        let rule = match (path_prefix, path_regex, path_equals, path_regex_path) {
-            (Some(prefix), _, _, _) => PathRule {
+        let had_equals_path = path_equals_path.is_some();
+        let rule = match (
+            path_prefix,
+            path_regex,
+            path_equals,
+            path_regex_path,
+            path_equals_path,
+        ) {
+            (Some(prefix), _, _, _, _) => PathRule {
                 kind: PathRuleKind::Prefix as i32,
                 value: prefix,
             },
-            (None, Some(regex), _, _) => PathRule {
+            (None, Some(regex), _, _, _) => PathRule {
                 kind: PathRuleKind::Regex as i32,
                 value: regex,
             },
-            (None, None, Some(equals), _) => PathRule {
+            (None, None, Some(equals), _, _) => PathRule {
                 kind: PathRuleKind::Equals as i32,
                 value: equals,
             },
-            (None, None, None, Some(regex_path)) => PathRule {
+            (None, None, None, Some(regex_path), _) => PathRule {
                 kind: PathRuleKind::RegexPath as i32,
                 value: regex_path,
+            },
+            (None, None, None, None, Some(equals_path)) => PathRule {
+                kind: PathRuleKind::EqualsPath as i32,
+                value: equals_path,
             },
             _ => PathRule::default(),
         };
@@ -345,6 +386,19 @@ impl PathRule {
             had_regex_path || rule.kind != PathRuleKind::RegexPath as i32,
             "a RegexPath rule can only come from a path-only regex flag"
         );
+        debug_assert!(
+            had_prefix
+                || had_regex
+                || had_equals
+                || had_regex_path
+                || !had_equals_path
+                || rule.kind == PathRuleKind::EqualsPath as i32,
+            "alone, a path-only equals must produce an EqualsPath rule"
+        );
+        debug_assert!(
+            had_equals_path || rule.kind != PathRuleKind::EqualsPath as i32,
+            "an EqualsPath rule can only come from a path-only equals flag"
+        );
         rule
     }
 }
@@ -360,6 +414,7 @@ impl fmt::Display for PathRule {
             Ok(PathRuleKind::Regex) => write!(f, "regexp '{}'", self.value),
             Ok(PathRuleKind::Equals) => write!(f, "equals '{}'", self.value),
             Ok(PathRuleKind::RegexPath) => write!(f, "path-only regexp '{}'", self.value),
+            Ok(PathRuleKind::EqualsPath) => write!(f, "path-only equals '{}'", self.value),
             Err(_) => write!(f, ""),
         }
     }
@@ -679,19 +734,19 @@ mod tests {
     fn the_path_only_regex_cli_flag_builds_a_regex_path_rule_and_ranks_last() {
         let some = |v: &str| Some(v.to_owned());
         assert_eq!(
-            PathRule::from_cli_options(None, None, None, some("^/a$")),
+            PathRule::from_cli_options(None, None, None, some("^/a$"), None),
             PathRule::regex_path("^/a$"),
         );
         assert_eq!(
-            PathRule::from_cli_options(None, None, some("/e"), some("^/a$")),
+            PathRule::from_cli_options(None, None, some("/e"), some("^/a$"), None),
             PathRule::equals("/e"),
         );
         assert_eq!(
-            PathRule::from_cli_options(None, some("/r"), None, some("^/a$")),
+            PathRule::from_cli_options(None, some("/r"), None, some("^/a$"), None),
             PathRule::regex("/r"),
         );
         assert_eq!(
-            PathRule::from_cli_options(some("/p"), None, None, some("^/a$")),
+            PathRule::from_cli_options(some("/p"), None, None, some("^/a$"), None),
             PathRule::prefix("/p"),
         );
         assert_eq!(
@@ -702,6 +757,52 @@ mod tests {
         assert_eq!(
             PathRuleKind::try_from(PathRule::regex_path("/x").kind),
             Ok(PathRuleKind::RegexPath)
+        );
+    }
+
+    /// `--path-equals-path` builds an `EQUALS_PATH` rule when it is the only
+    /// path flag, and ranks below the four older flags.
+    ///
+    /// To SEE THIS RED: swap the last two arms of the `match` in
+    /// `PathRule::from_cli_options`, or build `PathRuleKind::Equals` in the
+    /// `path_equals_path` arm.
+    #[test]
+    fn the_path_only_equals_cli_flag_builds_an_equals_path_rule_and_ranks_last() {
+        let some = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            PathRule::from_cli_options(None, None, None, None, some("/a")),
+            PathRule::equals_path("/a"),
+        );
+        assert_eq!(
+            PathRule::from_cli_options(None, None, None, some("^/q$"), some("/a")),
+            PathRule::regex_path("^/q$"),
+        );
+        assert_eq!(
+            PathRule::from_cli_options(None, None, some("/e"), None, some("/a")),
+            PathRule::equals("/e"),
+        );
+        assert_eq!(
+            PathRule::from_cli_options(None, some("/r"), None, None, some("/a")),
+            PathRule::regex("/r"),
+        );
+        assert_eq!(
+            PathRule::from_cli_options(some("/p"), None, None, None, some("/a")),
+            PathRule::prefix("/p"),
+        );
+        assert_eq!(
+            PathRule::from_cli_options(None, None, None, None, None),
+            PathRule::default(),
+            "no flag still builds the default rule",
+        );
+        assert_eq!(
+            PathRule::equals_path("/x").to_string(),
+            "path-only equals '/x'",
+            "the frontend listing names the kind",
+        );
+        assert_ne!(PathRule::equals_path("/x"), PathRule::equals("/x"));
+        assert_eq!(
+            PathRuleKind::try_from(PathRule::equals_path("/x").kind),
+            Ok(PathRuleKind::EqualsPath)
         );
     }
 
