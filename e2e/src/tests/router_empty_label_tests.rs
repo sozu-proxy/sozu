@@ -27,7 +27,6 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -249,7 +248,7 @@ fn plain_h1(proxy: &Proxy, host: &str, authorization: Option<&str>) -> Answer {
 }
 
 fn tls_h1(proxy: &Proxy, host: &str, authorization: Option<&str>) -> Answer {
-    let mut config = ClientConfig::builder()
+    let mut config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

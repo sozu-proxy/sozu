@@ -5711,7 +5711,7 @@ fn try_tls_h1_stalled_reader_does_not_exhaust_loop_budget() -> State {
         handler,
     );
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();
@@ -8064,7 +8064,7 @@ fn try_h2_with_proxy_protocol_v2() -> State {
     tcp.flush().expect("could not flush PP header");
 
     // Now establish TLS over this TCP connection
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();
@@ -11302,7 +11302,7 @@ fn try_tls_h2_stalled_reader_does_not_exhaust_loop_budget() -> State {
         handler,
     );
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();

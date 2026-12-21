@@ -403,7 +403,7 @@ fn exchange_https1(
     host: &str,
     credentials: bool,
 ) -> (Option<u16>, String) {
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();

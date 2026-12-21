@@ -509,7 +509,7 @@ fn start_https_worker(name: &str) -> (Worker, SocketAddr, SyncBackend) {
 fn tls_client(
     front: SocketAddr,
 ) -> Option<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

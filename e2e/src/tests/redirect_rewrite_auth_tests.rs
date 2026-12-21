@@ -2104,7 +2104,7 @@ pub fn try_silent_close_https_h1_keep_alive_writes_nothing() -> State {
     );
     worker.read_to_last();
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();

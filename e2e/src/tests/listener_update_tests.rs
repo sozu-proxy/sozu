@@ -29,7 +29,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::{ForwardedHeadersMode, ListenerBuilder},
     proto::command::{
@@ -87,7 +86,7 @@ fn wait_tcp_reachable(addr: SocketAddr, timeout: Duration) -> bool {
 fn raw_h1_tls_connection(
     addr: SocketAddr,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    let config = ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();
@@ -106,7 +105,7 @@ fn raw_h1_tls_connection(
 fn raw_h2_only_tls_connection(
     addr: SocketAddr,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    let config = ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();
@@ -691,7 +690,7 @@ fn try_disable_http11_toggle() -> State {
         Ok(tcp) => {
             tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
-            let mut tls_config = ClientConfig::builder()
+            let mut tls_config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();
@@ -834,7 +833,7 @@ fn try_alpn_protocols_rebuild() -> State {
         Ok(tcp) => {
             tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
-            let mut cfg = ClientConfig::builder()
+            let mut cfg = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();
@@ -859,7 +858,7 @@ fn try_alpn_protocols_rebuild() -> State {
         Ok(tcp) => {
             tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
-            let mut cfg = ClientConfig::builder()
+            let mut cfg = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();
@@ -1498,7 +1497,7 @@ fn try_disable_http11_inflight_keepalive() -> State {
             Ok(tcp) => {
                 tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
                 tcp.set_write_timeout(Some(Duration::from_secs(3))).ok();
-                let mut cfg = ClientConfig::builder()
+                let mut cfg = crate::crypto::client_config_builder()
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(Verifier))
                     .with_no_client_auth();

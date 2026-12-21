@@ -204,7 +204,7 @@ fn add_clusters(worker: &mut Worker, front: SocketAddr, clusters: &[Cluster], ht
 /// A client connection to `front` over TLS, offering HTTP/1.1 alone and
 /// accepting the test certificate.
 fn tls_client(front: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

@@ -582,10 +582,11 @@ cipher_list = [
 ]
 
 # TLS key exchange groups: the set of groups the listener accepts. The order is
-# not a preference: the listener takes the first group of the client's
-# supported_groups that this list also holds, and when the client sent no key
-# share for it, asks for one with a HelloRetryRequest (TLS 1.3, one more round
-# trip).
+# not a preference, and neither is the client's: among the client's
+# supported_groups that this list also holds, the listener takes the one rustls
+# ranks highest (post-quantum hybrids, then P-384, then x25519 and P-256, the
+# client's order breaking ties), and when the client sent no key share for it,
+# asks for one with a HelloRetryRequest (TLS 1.3, one more round trip).
 # Supported group names, matched exactly as written:
 #   - "x25519" / "X25519"       — Curve25519 ECDHE (fast, widely supported)
 #                                 Not available with fips.
@@ -629,11 +630,16 @@ cipher_list = [
 # they need log_level = "warn" or more verbose ("info", "debug", "trace").
 #
 # Defaults to ["X25519MLKEM768", "x25519", "P-256", "P-384"]: a client that
-# ranks X25519MLKEM768 first negotiates it when the provider supports it, and
-# any other client negotiates the first group of its own list that the
-# listener accepts.
+# offers X25519MLKEM768 negotiates it when the provider supports it, whatever
+# its order; any other client negotiates P-384 if it offers it, else the first
+# of x25519 and P-256 in its own order.
 #
 # groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
+#
+# Without P-384, a client that offers it but sends an x25519 key share only
+# (OpenSSL before 3.5, Go before 1.24, Java) keeps x25519 instead of negotiating
+# P-384 after a HelloRetryRequest, one more round trip:
+# groups_list = ["X25519MLKEM768", "x25519", "P-256"]
 #
 # To also accept the P-256 hybrid (crypto-aws-lc-rs or fips):
 # groups_list = ["X25519MLKEM768", "SecP256r1MLKEM768", "x25519", "P-256", "P-384"]

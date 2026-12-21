@@ -913,13 +913,23 @@ used. Clients that do not send an ALPN extension default to HTTP/1.1.
 ##### Key exchange groups
 
 The `groups_list` option is the set of key exchange groups the listener
-accepts during the TLS handshake. Its order is not a preference: the client's
-order decides. The listener takes the first group of the client's
-`supported_groups` that `groups_list` also holds. When the client sent no key
-share for that group, a TLS 1.3 listener asks for one with a
-HelloRetryRequest, which costs the client one more round trip. So a client
-that ranks `x25519` above `X25519MLKEM768` negotiates X25519 even when
-`X25519MLKEM768` is listed first.
+accepts during the TLS handshake. Its order is not a preference, and neither
+is the client's: among the groups of the client's `supported_groups` that
+`groups_list` also holds, the listener takes the one rustls ranks highest.
+Post-quantum hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`) come first, then
+`P-384`, then `x25519` and `P-256`; the client's order only breaks a tie
+between two groups of the same rank, such as `x25519` and `P-256`. When the
+client sent no key share for the chosen group, a TLS 1.3 listener asks for one
+with a HelloRetryRequest, which costs the client one more round trip. So a
+client that ranks `x25519` above `X25519MLKEM768` still negotiates
+`X25519MLKEM768`, and a client that offers `P-384` but sends a key share for
+`x25519` only, as OpenSSL before 3.5 does by default, negotiates `P-384` after
+a HelloRetryRequest whenever `groups_list` holds `P-384`, as the default does.
+Go before 1.24 and Java offer the same. A `groups_list` without `P-384` keeps
+those clients on `x25519` in one round trip; `P-256` is mandatory to implement
+in TLS 1.3, so every conforming client still shares a group with it. The
+ranking is the one rustls applies since 0.23.49 (`NamedGroup::rank`); earlier
+releases took the first group of the client's list.
 
 The only way to require post-quantum key exchange is to list only hybrid
 groups. A client that supports none of them is then refused, and so is every
@@ -1019,10 +1029,15 @@ more verbose (`info`, `debug`, `trace`) for them to appear.
 **Examples:**
 
 ```toml
-# Post-quantum enabled (default). A client that ranks X25519MLKEM768 above its
-# classical groups negotiates it; any other client negotiates the first group
-# of its own list that this one holds.
+# Post-quantum enabled (default). A client that offers X25519MLKEM768
+# negotiates it, whatever its order; any other client negotiates P-384 if it
+# offers it, else the first of x25519 and P-256 in its own order.
 groups_list = ["X25519MLKEM768", "x25519", "P-256", "P-384"]
+
+# Post-quantum enabled, without P-384: a client that offers P-384 but sends an
+# x25519 key share only (OpenSSL before 3.5, Go before 1.24, Java) keeps x25519
+# instead of negotiating P-384 after a HelloRetryRequest.
+groups_list = ["X25519MLKEM768", "x25519", "P-256"]
 
 # Also accept the P-256 hybrid (crypto-aws-lc-rs or fips), for clients that
 # offer SecP256r1MLKEM768 rather than X25519MLKEM768.

@@ -66,7 +66,7 @@ impl ServerCertVerifier for Verifier {
 pub type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, String>;
 
 fn insecure_tls_config() -> ClientConfig {
-    ClientConfig::builder()
+    crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth()

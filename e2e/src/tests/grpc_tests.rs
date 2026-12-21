@@ -21,7 +21,6 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, connect::dns::GaiResolver},
     rt::TokioIo,
 };
-use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 use sozu_command_lib::{
     config::ListenerBuilder,
@@ -322,7 +321,7 @@ fn tls_connector(
     connects: Arc<AtomicUsize>,
     negotiated_alpn: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
 ) -> CountingTlsConnector {
-    let config = ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

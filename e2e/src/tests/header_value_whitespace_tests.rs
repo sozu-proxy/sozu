@@ -101,7 +101,7 @@ fn h2_get_headers(path: &str, header: Option<(&str, &[u8])>) -> Vec<u8> {
 /// The status of one HTTP/1.1 request over TLS (ALPN `http/1.1`), sent as
 /// raw bytes on a fresh connection so the header line is exactly `name: value`.
 fn h1_status(front_address: SocketAddr, path: &str, header: Option<(&str, &[u8])>) -> Option<u16> {
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();

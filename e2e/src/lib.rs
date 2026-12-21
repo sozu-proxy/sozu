@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 #![allow(unexpected_cfgs)]
 
+mod crypto;
 mod http_utils;
 mod mock;
 mod port_registry;

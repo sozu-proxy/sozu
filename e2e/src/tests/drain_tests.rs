@@ -24,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -818,7 +817,7 @@ fn try_wss_drain_until_the_client_closes() -> State {
     backend.connect();
 
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();

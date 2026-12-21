@@ -482,7 +482,7 @@ fn test_ppv2_http_expect_keeps_the_request_behind_the_header() {
 /// Run one TLS session whose ClientHello follows `header`, either in the same
 /// `write` or after a pause, then send the request and return the answer.
 fn https_exchange(front_address: SocketAddr, header: &[u8], coalesced: bool) -> Vec<u8> {
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

@@ -4674,7 +4674,9 @@ mod tests {
 
     /// Run a handshake, in memory, between a listener configured with
     /// `groups_list` and a client offering `client_groups` in that order,
-    /// with a key share for its first group only, over `client_versions`.
+    /// with a key share for its first post-quantum group and its first
+    /// classical one (rustls's `PostQuantumAndClassical`, the client default
+    /// since 0.23.49), over `client_versions`.
     /// Returns the group both sides negotiated and how the listener got
     /// there, or the error that ended the handshake on the listener's side.
     #[cfg(any(
@@ -4785,21 +4787,25 @@ mod tests {
     }
 
     /// What `doc/configure.md` says about `groups_list`: it is the set of
-    /// groups the listener accepts, and the client's order decides. A group
-    /// the client sent no key share for costs a HelloRetryRequest. Listing
-    /// only hybrids requires one, and refuses a client without one and every
-    /// TLS 1.2 client.
+    /// groups the listener accepts, and neither its order nor the client's
+    /// decides. rustls (0.23.49 and later) takes the common group it ranks
+    /// highest: a post-quantum hybrid, then P-384, then P-256 and X25519. A
+    /// group the client sent no key share for costs a HelloRetryRequest. The
+    /// test client sends a share for its first post-quantum group and its
+    /// first classical one. Listing only hybrids requires one, and refuses a
+    /// client without one and every TLS 1.2 client.
     #[cfg(any(
         feature = "fips",
         all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring"))
     ))]
     #[test]
-    fn the_client_order_decides_the_negotiated_key_exchange_group() {
+    fn the_listener_takes_the_common_key_exchange_group_rustls_ranks_highest() {
         use rustls::{
             HandshakeKind, NamedGroup, PeerIncompatible,
-            crypto::aws_lc_rs::kx_group::{SECP256R1, SECP256R1MLKEM768},
+            crypto::aws_lc_rs::kx_group::{SECP256R1, SECP256R1MLKEM768, SECP384R1},
             version::{TLS12, TLS13},
         };
+        use sozu_command_lib::config::DEFAULT_GROUPS_LIST;
 
         assert_eq!(
             negotiated_kx_group(
@@ -4816,20 +4822,25 @@ mod tests {
                 &[&TLS13],
                 &[SECP256R1, SECP256R1MLKEM768]
             ),
-            Ok((NamedGroup::secp256r1, HandshakeKind::Full)),
-            "the listener lists the hybrid first, the client ranks P-256 first"
+            Ok((NamedGroup::secp256r1MLKEM768, HandshakeKind::Full)),
+            "the client ranks P-256 first, the listener still takes the hybrid"
+        );
+        assert_eq!(
+            negotiated_kx_group(&DEFAULT_GROUPS_LIST, &[&TLS13], &[SECP256R1, SECP384R1]),
+            Ok((
+                NamedGroup::secp384r1,
+                HandshakeKind::FullWithHelloRetryRequest
+            )),
+            "the default list holds P-384, which the client offered without a key share"
         );
         assert_eq!(
             negotiated_kx_group(
-                &["SecP256r1MLKEM768"],
+                &["X25519MLKEM768", "x25519", "P-256"],
                 &[&TLS13],
-                &[SECP256R1, SECP256R1MLKEM768]
+                &[SECP256R1, SECP384R1]
             ),
-            Ok((
-                NamedGroup::secp256r1MLKEM768,
-                HandshakeKind::FullWithHelloRetryRequest
-            )),
-            "the client's first acceptable group had no key share"
+            Ok((NamedGroup::secp256r1, HandshakeKind::Full)),
+            "the upgrade note's workaround: without P-384, the client's share is taken as sent"
         );
         assert_eq!(
             negotiated_kx_group(&["SecP256r1MLKEM768"], &[&TLS13], &[SECP256R1]),
