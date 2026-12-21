@@ -38,7 +38,7 @@ async-trait = "^0.1.92"
 # key it then signs with: `generate_p256_pkcs8` (`lib/src/crypto.rs`). Each of
 # these three is already in the tree of the provider feature that enables it
 # (through `rustls` or `rustls-openssl`), at the same version.
-aws-lc-rs = { version = "^1.19.0", default-features = false }
+aws-lc-rs = { version = "^1.20.0", default-features = false }
 axum = "^0.8.9"
 base64 = "^0.23.1"
 bb8 = "^0.9.1"
@@ -73,7 +73,7 @@ moonpool-sim = "^0.9.0"
 mysql_async = { version = "^0.37.1", default-features = false }
 nix = "^0.32.0"
 nom = "^8.0.0"
-openssl = { version = "^0.10.82", default-features = false }
+openssl = { version = "^0.10.83", default-features = false }
 paw = "^1.0.0"
 pool = "^0.1.4"
 poule = { version = "^2.3.8", path = "poule" }
