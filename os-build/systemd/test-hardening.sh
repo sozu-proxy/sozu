@@ -32,7 +32,8 @@
 #     under /var/lib/sozu and is refused, read-only, under /etc/sozu;
 #   - `systemctl reload` succeeds;
 #   - a worker upgrade and a main process upgrade succeed, and the processes
-#     they start hold exactly the same credentials;
+#     they start hold exactly the same credentials; after the main upgrade
+#     the unit is `active` again, not left `reloading`;
 #   - a listener added at run time binds port 82;
 #   - systemd never restarted the unit, and its journal has no trace of a
 #     killed or panicked process;
@@ -271,11 +272,13 @@ scenario() {
   sozu_cli upgrade >/dev/null || fail "'sozu upgrade' of the main process failed"
   main_changed() { [ "$(main_pid)" != "$before" ] && [ "$(main_pid)" = "$(cat /run/sozu/sozu.pid 2>/dev/null)" ]; }
   wait_until "systemd to follow the new main process" 20 main_changed
-  # `reloading` is accepted beside `active`: whether systemd takes the new
-  # main process's READY=1 depends on when it sees the old one exit, with or
-  # without this drop-in.
-  state="$(systemctl is-active "$UNIT" || true)"
-  [ "$state" = active ] || [ "$state" = reloading ] || fail "the unit is '$state' after the main upgrade"
+  # The old main hands the main PID over to the new one before it commits, so
+  # systemd takes the new main's READY=1 and ends the reload window the old
+  # main opened. A unit still `reloading` here waits for systemd's reload
+  # timeout (90 s) and ends with `ReloadResult=timeout`.
+  unit_is_active() { [ "$(systemctl is-active "$UNIT" || true)" = active ]; }
+  wait_until "the unit to be active again after the main upgrade" 10 unit_is_active
+  state=active
   check_processes "after the main upgrade"
   check_traffic "after the main upgrade"
   say "   main upgrade: pid $before replaced by $(main_pid), same credentials, unit $state"

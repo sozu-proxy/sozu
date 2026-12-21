@@ -988,13 +988,15 @@ fn prepare_and_activate_main(
         );
     }
 
-    // #228: tell systemd that the new master pid takes over from the
-    // pre-exec one (`Type=notify` + `NotifyAccess=main` are required
-    // in the unit file for this to be honoured), then signal READY=1
-    // for the post-exec master. The old master sent `RELOADING=1`
-    // before forking, so systemd is in `reloading` state and will
-    // honour MAINPID= even before READY=1 swaps the unit back to
-    // active. No-op when `$NOTIFY_SOCKET` is unset.
+    // #228: the old main told systemd that this process is the main process
+    // (`hand_main_pid_to_replacement`, `bin/src/command/upgrade.rs`) before
+    // it sent the COMMIT read above. Under `NotifyAccess=main` systemd takes
+    // notifications from the main PID only, so it takes this `READY=1`, which
+    // ends the reload window the old main opened with `RELOADING=1` before
+    // forking. `MAINPID=` is repeated here for an old main that predates the
+    // hand-over: systemd then refuses both, keeps the unit `reloading`, and
+    // learns the new main PID from `PIDFile=` once the old main exits. No-op
+    // when `$NOTIFY_SOCKET` is unset.
     let new_pid = std::process::id();
     if let Err(e) = sd_notify::main_pid(new_pid) {
         warn!("could not notify systemd MAINPID={}: {}", new_pid, e);
