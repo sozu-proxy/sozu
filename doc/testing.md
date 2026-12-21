@@ -89,11 +89,11 @@ catching.
 | **Real gRPC e2e** | `e2e/src/tests/grpc_tests.rs` + `e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target on every push/PR); `#[ignore]`-style runtime skip when prereqs absent | yes (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
 | **Deterministic simulation** | `sim/tests/h2_simulation.rs` (`sozu-sim`, moonpool-sim) — the byte-in / byte-out H2 core (`ConnectionH2`) driven over two in-memory byte queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) C4 | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, modest sweep); widened via `SOZU_H2_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `sim/tests/udp_simulation.rs` (`sozu-sim`, moonpool-sim) | `RUSTFLAGS="--cfg tokio_unstable"` (scoped to the sim — cfg-gated, off by default) | per-PR `udp-simulation` job (modest sweep) + nightly deep swarm; widened via env knobs | yes |
-| **Deterministic simulation** | `sim/tests/backend_selection_sim.rs` (`sozu-sim`, moonpool-sim) — HTTP backend selection through `Router::backend_from_request` and a selector the harness owns over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, 64 seeds); widened via `SOZU_BACKEND_SELECTION_SIM_*` env knobs | yes |
+| **Deterministic simulation** | `sim/tests/udp_simulation.rs` (`sozu-sim`, moonpool-sim) | `RUSTFLAGS="--cfg tokio_unstable"` (scoped to the sim — cfg-gated, off by default) | per-PR `udp-simulation` job (modest sweep, seeds `0..n`) + nightly deep swarm from a fresh seed base each run; widened via env knobs | yes |
+| **Deterministic simulation** | `sim/tests/backend_selection_sim.rs` (`sozu-sim`, moonpool-sim) — HTTP backend selection through `Router::backend_from_request` and a selector the harness owns over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, 64 seeds) + nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (8192 seeds); widened via `SOZU_BACKEND_SELECTION_SIM_*` env knobs | yes |
 | **Deterministic simulation** | `sim/tests/tcp_preread_sim.rs` (`sozu-sim`, moonpool-sim) — TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, added step, modest sweep) + nightly `tcp-preread-simulation-sweep` job in `simulation-sweep.yml` (deep swarm); widened via `SOZU_TCP_PREREAD_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `sim/tests/metrics_lease_sim.rs` (`sozu-sim`, moonpool-sim) — metrics cardinality-lease core (`Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) | same `--cfg tokio_unstable` gating as above | no CI job yet — run manually with the command below; widened via `SOZU_METRICS_LEASE_SIM_*` env knobs | no (not yet wired into CI — see this section's closing note) |
-| **Deterministic simulation** | `sim/tests/mutable_commands_simulation.rs` (`sozu-sim`, moonpool-sim) — all 30 persisted `ConfigState` mutation verbs, refusal atomicity, direct map invariants, and diff replay | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, dedicated bounded 16 × 100 step); replay via `SOZU_MUTABLE_COMMANDS_SIM_*` | yes |
+| **Deterministic simulation** | `sim/tests/metrics_lease_sim.rs` (`sozu-sim`, moonpool-sim) — metrics cardinality-lease core (`Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) | same `--cfg tokio_unstable` gating as above | nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (4096 seeds); no per-PR job; widened via `SOZU_METRICS_LEASE_SIM_*` env knobs | nightly only (see this section's closing note) |
+| **Deterministic simulation** | `sim/tests/mutable_commands_simulation.rs` (`sozu-sim`, moonpool-sim) — all 30 persisted `ConfigState` mutation verbs, refusal atomicity, direct map invariants, and diff replay | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, dedicated bounded 16 × 100 step) + nightly `simulation-sweeps` matrix (64 consecutive 16-seed campaigns); replay via `SOZU_MUTABLE_COMMANDS_SIM_*` | yes |
 | **Regression guards** | `lib/tests/log_layout.rs` | nothing | runs in `cargo test -p sozu-lib`; build-time `cargo:warning=` echo from `lib/build.rs` | yes |
 
 Notes:
@@ -117,16 +117,21 @@ Notes:
   `handle_input`, and one unit test per reachable `RejectReason` variant. See
   `lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
 - `sim/tests/h2_simulation.rs` runs per-PR as a step of the `udp-simulation`
-  job, beside the UDP and TCP-preread sweeps. No deep nightly job exists for it
-  yet: an `h2-simulation-sweep` job in `simulation-sweep.yml` analogous to
-  `tcp-preread-simulation-sweep` is proposed but intentionally not added by the
-  change that introduced this simulator.
-- `sim/tests/metrics_lease_sim.rs` has no CI job. A `metrics-lease-simulation`
-  job analogous to `udp-simulation` (a modest per-PR sweep) plus a
-  `metrics-lease-simulation-sweep` job in `simulation-sweep.yml` (deep nightly
-  swarm) is proposed but intentionally not added by the change that introduced
-  this simulator — wiring CI is a separate decision. Run it manually with the
-  command in "Targeted runs" until that decision is made.
+  job, beside the UDP and TCP-preread sweeps, and nightly in the
+  `simulation-sweeps` matrix of `simulation-sweep.yml` (8192 seeds), with the
+  metrics-lease, backend-selection and mutable-command sweeps.
+- `sim/tests/metrics_lease_sim.rs` runs nightly only, in that matrix. A
+  per-PR `metrics-lease-simulation` step beside the others in `udp-simulation`
+  is still proposed, not added: run it by hand with the command in "Targeted
+  runs" when a change touches `sozu_lib::metrics::Aggregator`.
+- **Per-PR sweeps are fixed, nightly sweeps explore.** Every per-PR sweep runs
+  seeds `0..n`, so a PR's verdict depends on its code alone and a red seed
+  there is one the PR moved into that range. The nightly workflow's
+  `seed-base` job draws a fresh random base each run, prints it in the run
+  summary, and every nightly sweep starts there (`SOZU_SIM_SEED_BASE`), so each
+  night runs seeds no earlier run has tried. A failing seed from either
+  replays with its harness's `SOZU_*_SIM_SEED`; a dispatch with `seed_base`
+  set reruns a past night's whole campaign.
 - **TCP frontend diff equality.** Equality is semantic set equality of
   complete `TcpFrontend` records (cluster, address, tags, SNI and ALPN), so a
   pure permutation of one cluster's frontends emits no orders from
@@ -388,8 +393,9 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=0xdeadbeef \
 RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000 \
   cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
 
-# Hunt in seeds no sweep has run yet: every campaign, CI's included, starts at
-# seed 0 by default, so re-running one only re-proves seeds already proven.
+# Hunt in seeds no sweep has run yet: a local campaign, like the per-PR one,
+# starts at seed 0 by default, so re-running it only re-proves seeds already
+# proven (the nightly sweep draws its own base each run).
 RUSTFLAGS="--cfg tokio_unstable" SOZU_SIM_SEED_BASE=0x5eed0000 SOZU_UDP_SIM_SEEDS=1024 \
   cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
 ```
@@ -688,8 +694,10 @@ bug):
 | TCP preread | none — `SniPrereadCore` is fresh per connection, and the harness machinery (replay checks, coverage tally) is observation, not a feature | none — no state survives a connection, so nothing can suppress across connections; the swarm benefit here is pure passive competition | all 25 generators, plus the fragmentation axis |
 | Metrics lease | `LeaseApply` — the sole lease creator; `RemoveCluster` — the sole tombstone armer; `EmitClusterMetric` — the sole resurrection prober; omitting any of the three makes an entire assertion class vacuously green | `LeaseClear`, `LeaseTick`, `AddCluster` — each shrinks the lease table or clears a tombstone, repairing the very full-table / still-tombstoned state a capacity or resurrection bug needs | `EmitBackendMetric`, `RemoveBackend`, `SetDetail`, `TableCapacityStress`, `BoundaryExpiry`, `RenewalAuthGate` |
 
-**Per-seed draw and campaign composition.** Campaigns run the explicit seed
-range `0..n`, and seeds divisible by four keep the inclusive all-features
+**Per-seed draw and campaign composition.** Campaigns run an explicit range of
+`n` consecutive seeds, `0..n` unless `SOZU_SIM_SEED_BASE` moves its start (the
+nightly sweep draws a fresh base each run; a base is rounded down to a multiple
+of four), and seeds divisible by four keep the inclusive all-features
 configuration `C_D` (the paper is explicit that swarm
 subsets complement, never replace, it: a bug needing `k` specific features
 together appears in a coin-toss subset with probability `1/2^k`). The other

@@ -145,9 +145,11 @@ for want of a full table.
 
 ## Running, sweeping, replaying
 
-The per-PR `udp-simulation` CI job runs a modest seeded sweep; the nightly
-`simulation-sweep` workflow goes deep. Locally the `--cfg tokio_unstable` flag is
-**required** — without it the `sozu-sim` crate compiles to an empty 0-test binary:
+The per-PR `udp-simulation` CI job runs a modest seeded sweep of seeds `0..n`;
+the nightly `simulation-sweep` workflow goes deep, from a fresh seed base each
+run (printed in the run summary), so it explores seeds no earlier run tried.
+Locally the `--cfg tokio_unstable` flag is **required** — without it the
+`sozu-sim` crate compiles to an empty 0-test binary:
 
 ```bash
 RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test udp_simulation
