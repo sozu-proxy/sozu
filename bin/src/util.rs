@@ -460,66 +460,82 @@ pub unsafe fn get_executable_path() -> Result<String, UtilError> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// Set workers process affinity, see man sched_setaffinity
-/// Bind each worker (including the main) process to a CPU core.
-/// Can bind multiple processes to a CPU core if there are more processes
-/// than CPU cores. Only works on Linux.
-#[cfg(target_os = "linux")]
-pub fn set_workers_affinity(workers: &Vec<command::sessions::WorkerSession>) {
-    let mut cpu_count = 0;
-    let max_cpu = num_cpus::get();
-
-    // +1 for the main process that will also be bound to its CPU core
-    if (workers.len() + 1) > max_cpu {
-        warn!(
-            "There are more workers than available CPU cores, \
-          multiple workers will be bound to the same CPU core. \
-          This may impact performances"
-        );
+/// The CPU each worker is pinned to when `handle_process_affinity` is on.
+///
+/// `workers` are `(worker id, pid)` pairs. They take the `allowed` CPUs in
+/// the order of their ids, one each, and start over from the first CPU when
+/// there are more workers than CPUs. `allowed` is the set the main process
+/// may run on ([`allowed_cpus`]), never `0..nproc`: under a cpuset or
+/// `taskset` the CPUs a process may use need not start at zero nor be
+/// contiguous, and `sched_setaffinity(2)` refuses a CPU outside the set.
+///
+/// The main process is not pinned. It forks every worker, which starts with
+/// its mask, and a main started by `sozu upgrade` inherits the old one's: a
+/// pinned main would leave a new worker on its single CPU until pinned, and
+/// leave a new main with one CPU to share out.
+pub fn worker_affinity_plan(
+    workers: &[(command::server::WorkerId, libc::pid_t)],
+    allowed: &[usize],
+) -> Vec<(libc::pid_t, usize)> {
+    if allowed.is_empty() {
+        return Vec::new();
     }
-
-    // SAFETY: `libc::getpid` takes no input pointers, never fails, and
-    // returns a value type. No invariant beyond "FFI signature matches libc".
-    let main_pid = unsafe { libc::getpid() };
-    set_process_affinity(main_pid, cpu_count);
-    cpu_count += 1;
-
-    for worker in workers {
-        if cpu_count >= max_cpu {
-            cpu_count = 0;
-        }
-
-        set_process_affinity(worker.pid, cpu_count);
-
-        cpu_count += 1;
-    }
+    let mut workers = workers.to_vec();
+    workers.sort_unstable_by_key(|(id, _)| *id);
+    let plan: Vec<(libc::pid_t, usize)> = workers
+        .iter()
+        .zip(allowed.iter().cycle())
+        .map(|((_, pid), cpu)| (*pid, *cpu))
+        .collect();
+    debug_assert_eq!(plan.len(), workers.len(), "every worker gets a CPU");
+    debug_assert!(
+        plan.iter().all(|(_, cpu)| allowed.contains(cpu)),
+        "no worker is given a CPU outside the allowed set"
+    );
+    plan
 }
 
-/// Set workers process affinity, see man sched_setaffinity
-/// Bind each worker (including the main) process to a CPU core.
-/// Can bind multiple processes to a CPU core if there are more processes
-/// than CPU cores. Only works on Linux.
-#[cfg(not(target_os = "linux"))]
-pub fn set_workers_affinity(_: &Vec<command::sessions::WorkerSession>) {}
-
-/// Set a specific process to run onto a specific CPU core
+/// The CPUs this process may run on, as `sched_getaffinity(2)` reports them,
+/// in ascending order.
 #[cfg(target_os = "linux")]
-use std::mem;
-#[cfg(target_os = "linux")]
-pub fn set_process_affinity(pid: pid_t, cpu: usize) {
-    // SAFETY: `cpu_set_t` is a C POD; zero-init is a valid bit pattern that
-    // produces an empty CPU mask. `CPU_SET` mutates `cpu_set` in place with
-    // a valid (compile-time-checked) layout. `sched_setaffinity` reads only
-    // the declared `size_cpu_set` bytes; the kernel returns an error code
-    // on validation failure (we ignore it here — affinity is best-effort).
-    unsafe {
-        let mut cpu_set: cpu_set_t = mem::zeroed();
-        let size_cpu_set = mem::size_of::<cpu_set_t>();
-        libc::CPU_SET(cpu, &mut cpu_set);
-        libc::sched_setaffinity(pid, size_cpu_set, &cpu_set);
+pub fn allowed_cpus() -> Result<Vec<usize>, IoError> {
+    // SAFETY: `cpu_set_t` is a C POD whose all-zero pattern is the empty set.
+    let mut cpu_set: cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes at most `size_of::<cpu_set_t>()` bytes into
+    // `cpu_set`, which is that large; pid 0 names the calling thread.
+    let result =
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<cpu_set_t>(), &mut cpu_set) };
+    if result != 0 {
+        return Err(IoError::last_os_error());
+    }
+    let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+        // SAFETY: `cpu` is below `CPU_SETSIZE`, the number of bits of `cpu_set`.
+        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &cpu_set) })
+        .collect();
+    debug_assert!(!cpus.is_empty(), "a running thread has a CPU to run on");
+    Ok(cpus)
+}
 
-        debug!("Worker {} bound to CPU core {}", pid, cpu);
-    };
+/// Pin the process `pid` to the CPU `cpu`.
+#[cfg(target_os = "linux")]
+pub fn set_process_affinity(pid: pid_t, cpu: usize) -> Result<(), IoError> {
+    debug_assert!(pid > 0, "only a real process is pinned");
+    debug_assert!(
+        cpu < libc::CPU_SETSIZE as usize,
+        "CPU_SET writes no bit past the set"
+    );
+    // SAFETY: `cpu_set_t` is a C POD whose all-zero pattern is the empty set,
+    // and `CPU_SET` sets one bit of it, `cpu` being below `CPU_SETSIZE`.
+    let mut cpu_set: cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_SET(cpu, &mut cpu_set) };
+    // SAFETY: the kernel reads exactly `size_of::<cpu_set_t>()` bytes of
+    // `cpu_set` and validates both the pid and the mask.
+    let result =
+        unsafe { libc::sched_setaffinity(pid, std::mem::size_of::<cpu_set_t>(), &cpu_set) };
+    if result != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
 }
 
 /// Kernel clocksources that can set a `vdso_clock_mode` other than
@@ -580,6 +596,89 @@ pub fn warn_on_slow_clocksource() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `handle_process_affinity` shares the CPUs the main process may use
+    /// among the workers, in the order of their ids, one each, starting over
+    /// when there are more workers than CPUs.
+    #[test]
+    fn worker_affinity_plan_shares_the_allowed_cpus_in_worker_id_order() {
+        // Fewer workers than CPUs, listed out of id order: the order of the
+        // ids decides, not the order of the map they come from.
+        assert_eq!(
+            worker_affinity_plan(&[(2, 102), (0, 100), (1, 101)], &[0, 1, 2, 3]),
+            vec![(100, 0), (101, 1), (102, 2)]
+        );
+        // More workers than CPUs: the plan starts over from the first CPU.
+        assert_eq!(
+            worker_affinity_plan(&[(0, 100), (1, 101), (2, 102)], &[0, 1]),
+            vec![(100, 0), (101, 1), (102, 0)]
+        );
+        // A cpuset that neither starts at zero nor is contiguous: only its
+        // CPUs are handed out.
+        assert_eq!(
+            worker_affinity_plan(&[(4, 104), (7, 107), (9, 109), (12, 112)], &[2, 5, 7]),
+            vec![(104, 2), (107, 5), (109, 7), (112, 2)]
+        );
+        // Nothing to share, or no one to share it with.
+        assert_eq!(worker_affinity_plan(&[(0, 100)], &[]), vec![]);
+        assert_eq!(worker_affinity_plan(&[], &[0, 1]), vec![]);
+    }
+
+    /// `allowed_cpus` reads the mask of the calling thread, which holds the
+    /// CPU it runs on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allowed_cpus_holds_the_cpu_this_thread_runs_on() {
+        let allowed = allowed_cpus().expect("sched_getaffinity");
+        // SAFETY: `sched_getcpu` takes no argument and returns a CPU number
+        // or -1.
+        let current = unsafe { libc::sched_getcpu() };
+        assert!(current >= 0, "sched_getcpu");
+        assert!(
+            allowed.contains(&(current as usize)),
+            "this thread runs on CPU {current}, outside {allowed:?}"
+        );
+        assert!(
+            allowed.is_sorted(),
+            "the CPUs are listed in ascending order"
+        );
+    }
+
+    /// `set_process_affinity` pins another process to one CPU, and says so
+    /// when the kernel refuses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_process_affinity_pins_a_child_to_one_cpu() {
+        let allowed = allowed_cpus().expect("sched_getaffinity");
+        let cpu = *allowed.last().expect("at least one CPU");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as pid_t;
+
+        let pinned = set_process_affinity(pid, cpu);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        pinned.expect("sched_setaffinity");
+        let status = status.expect("read the child's status");
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("Cpus_allowed_list:"))
+            .expect("Cpus_allowed_list");
+        assert_eq!(
+            line.split_whitespace().nth(1),
+            Some(cpu.to_string().as_str())
+        );
+
+        // A process that does not exist is refused, not ignored.
+        assert!(
+            set_process_affinity(pid_t::MAX, cpu).is_err(),
+            "no such pid"
+        );
+    }
 
     /// Closes [#515]: `get_executable_exec_path` returns a path string that
     /// resolves to the running binary even when the on-disk file at

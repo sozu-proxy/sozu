@@ -74,7 +74,6 @@ mysql_async = { version = "^0.37.1", default-features = false }
 nix = "^0.32.0"
 nom = "^8.0.0"
 openssl = { version = "^0.10.82", default-features = false }
-num_cpus = "^1.17.0"
 paw = "^1.0.0"
 pool = "^0.1.4"
 poule = { version = "^2.3.8", path = "poule" }

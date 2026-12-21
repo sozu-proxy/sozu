@@ -533,6 +533,12 @@
 
 - A configuration file with `load_metric = "REQUESTS"` on a `protocol = "tcp"` cluster no longer loads: Sōzu does not start with it, `sozu reload --file <path>` rejects it, and every `sozu` command that reads the file, `sozu config check` and `sozu upgrade` included, reports the error. Set `load_metric = "CONNECTIONS"` (what such a cluster should have used) or `"CONNECTION_TIME"` on the cluster before upgrading. A running Sōzu that already serves the pair keeps it across `sozu upgrade` and `sozu state load` rather than lose a serving frontend: its TCP sessions are balanced on connections from the upgrade on, and the next `sozu reload --file <path>` of the corrected file replaces the metric.
 
+<!-- changelog-slot:worker-process-affinity -->
+
+### Fixed
+
+- `handle_process_affinity = true` pins the workers to CPUs again. The key was parsed and documented, but the function that pinned the workers had no caller, so every worker ran on every CPU the main process could use. On Linux, the main process now pins each worker to one of the CPUs it may run on itself, as `sched_getaffinity(2)` reports them, so a cpuset, `taskset` or systemd's `CPUAffinity=` is respected, where the old code handed out CPUs from 0 up to the number the machine has and so named CPUs outside such a set, which the kernel refuses. Workers take those CPUs in the order of their ids, one each, starting over from the first when there are more workers than CPUs. A worker started later, by an automatic restart or `sozu upgrade --worker`, is pinned too: the CPUs are shared out again over the running workers whenever that set changes, which can move a worker that was already running to another CPU. The main process is no longer pinned to the first CPU: it forks every worker, which starts with its mask, and a main started by `sozu upgrade` inherits it. A worker the kernel refuses to pin keeps running on the main's CPUs, with a `warn` log. The key still has no effect on other systems. The `num_cpus` dependency of the `sozu` crate goes away. Covered by `bin/tests/process_affinity_e2e.rs`, which restricts the main process to two CPUs and checks the workers at start and after a worker upgrade, and by the unit tests of `worker_affinity_plan`, `allowed_cpus` and `set_process_affinity` (`bin/src/util.rs`).
+
 <!-- changelog-slot:cluster-fail-open -->
 
 ### Added
