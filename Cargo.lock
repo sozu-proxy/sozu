@@ -2653,9 +2653,9 @@ dependencies = [
 
 [[package]]
 name = "kawa"
-version = "0.7.2"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "463d53a0318e3755434e474b99a48a0cbc0dbcf4fb924ae8a6ce67efec382e30"
+checksum = "532ebe8dd06b250d178230fc9c657cde4a0616199833853b97ebcb591a0491d4"
 dependencies = [
  "log",
  "nom 8.0.0",

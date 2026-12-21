@@ -1491,6 +1491,188 @@ mod tests {
         assert!(!kawa.blocks.is_empty());
     }
 
+    // ── A body held back by the window, across a buffer shift ───────────
+
+    /// A body that spells its own offsets: bytes `4k` to `4k + 3` are `k`,
+    /// big-endian. A run read from the wrong place differs from what belongs
+    /// there and tells where it was read from.
+    fn self_describing_body(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i / 4) as u32).to_be_bytes()[i % 4])
+            .collect()
+    }
+
+    /// Copy as much of `message[*fed..]` as `limit` and the buffer allow into
+    /// `kawa`, and parse it as a backend response.
+    fn feed_response(
+        kawa: &mut Kawa<SliceBuffer<'_>>,
+        message: &[u8],
+        fed: &mut usize,
+        limit: usize,
+    ) {
+        let size = limit
+            .min(message.len() - *fed)
+            .min(kawa.storage.available_space());
+        kawa.storage.space()[..size].copy_from_slice(&message[*fed..*fed + size]);
+        kawa.storage.fill(size);
+        *fed += size;
+        kawa::h1::parse(kawa, &mut kawa::h1::NoCallbacks);
+        assert!(!kawa.is_error(), "the response parses");
+    }
+
+    /// One `prepare` of `kawa` through a converter that may write `window`
+    /// bytes of body, built and reclaimed the way `ConnectionH2::write_streams`
+    /// does it for every stream it serves.
+    fn prepare_with_window(
+        kawa: &mut Kawa<SliceBuffer<'_>>,
+        pass: &mut H2ConverterPass,
+        encoder: &mut crate::protocol::mux::hpack::Encoder,
+        window: i32,
+    ) {
+        let mut converter = pass.converter(encoder, 1, window, false, 0);
+        kawa.prepare(&mut converter);
+        pass.reclaim(converter, &mut Vec::new());
+    }
+
+    /// Hand the socket the stream's queued output through the write path's
+    /// own pair, `gather` then `confirm` (`lib/src/protocol/mux/h2_transmit.rs`),
+    /// with a socket that accepts at most `limit` bytes. Returns what it took.
+    fn write_at_most(kawa: &mut Kawa<SliceBuffer<'_>>, limit: usize) -> Vec<u8> {
+        let mut io_slices: Vec<std::io::IoSlice<'static>> = Vec::new();
+        // SAFETY: the descriptors are read here, and `confirm` clears them
+        // before it consumes; nothing touches `kawa` in between.
+        let offered = unsafe { crate::protocol::mux::h2_transmit::gather(kawa, &mut io_slices) };
+        let accepted = offered.min(limit);
+        let mut taken = Vec::with_capacity(accepted);
+        for slice in &io_slices {
+            if taken.len() == accepted {
+                break;
+            }
+            let size = (accepted - taken.len()).min(slice.len());
+            taken.extend_from_slice(&slice[..size]);
+        }
+        crate::protocol::mux::h2_transmit::confirm(kawa, &mut io_slices, accepted);
+        taken
+    }
+
+    /// The DATA payloads of `wire`, in order, and whether a DATA frame
+    /// carried END_STREAM.
+    fn data_payloads(wire: &[u8]) -> (Vec<u8>, bool) {
+        let mut body = Vec::new();
+        let mut end_stream = false;
+        let mut rest = wire;
+        while !rest.is_empty() {
+            assert!(
+                rest.len() >= parser::FRAME_HEADER_SIZE,
+                "the output ends inside a frame header"
+            );
+            let len =
+                (usize::from(rest[0]) << 16) | (usize::from(rest[1]) << 8) | usize::from(rest[2]);
+            let (kind, flags) = (rest[3], rest[4]);
+            let frame_end = parser::FRAME_HEADER_SIZE + len;
+            assert!(rest.len() >= frame_end, "the output ends inside a frame");
+            if kind == 0 {
+                body.extend_from_slice(&rest[parser::FRAME_HEADER_SIZE..frame_end]);
+                end_stream |= flags & parser::FLAG_END_STREAM != 0;
+            }
+            rest = &rest[frame_end..];
+        }
+        (body, end_stream)
+    }
+
+    /// A backend response relayed to an HTTP/2 client whose flow-control
+    /// window closes in the middle of the body. The converter writes what
+    /// the window allows and leaves the rest of the chunk in `kawa.blocks`;
+    /// the socket then takes most of what was written, which releases more
+    /// than half of the buffer, and `Kawa::consume` shifts it. The chunk the
+    /// window held back must still read the bytes it was parsed from once
+    /// the window reopens.
+    ///
+    /// kawa 0.7.3 (CleverCloud/kawa#30, #32) rebases the blocks a converter
+    /// left, not only `kawa.out`. Before it, the held-back chunk pointed as
+    /// many bytes too far as the buffer had moved: the client received a
+    /// body of the right length in which a run of bytes had been replaced by
+    /// later bytes of the same response.
+    ///
+    /// TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise
+    /// 0.7.2` after loosening the requirement in the root `Cargo.toml`). The
+    /// body then differs from offset 9 000 on.
+    #[test]
+    fn a_body_held_back_by_the_window_follows_a_buffer_shift() {
+        const BODY: usize = 30_000;
+        const WINDOW: usize = 9_000;
+        const UNSENT: usize = 500;
+        let expected = self_describing_body(BODY);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+        let mut message = head.as_bytes().to_vec();
+        message.extend_from_slice(&expected);
+
+        // The smallest buffer an HTTP/2 listener accepts.
+        let mut backing = vec![0u8; 16_393];
+        let mut kawa = make_kawa(&mut backing, Kind::Response);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut pass = H2ConverterPass::new(
+            16_384,
+            b"https",
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let mut fed = 0;
+        feed_response(&mut kawa, &message, &mut fed, head.len() + 12_000);
+
+        // The window takes the head and 9 000 bytes of body; the other
+        // 3 000 bytes of the chunk go back to the blocks.
+        prepare_with_window(&mut kawa, &mut pass, &mut encoder, WINDOW as i32);
+        assert!(
+            matches!(kawa.blocks.front(), Some(Block::Chunk(Chunk { data })) if data.len() == 3_000),
+            "the window holds the rest of the chunk back"
+        );
+
+        // The socket takes all but the last 500 bytes of what was written:
+        // past half the buffer, so it shifts under the held-back chunk.
+        let offered: usize = kawa
+            .out
+            .iter()
+            .map(|block| match block {
+                kawa::OutBlock::Store(store) => store.len(),
+                kawa::OutBlock::Delimiter => 0,
+            })
+            .sum();
+        let end_before = kawa.storage.end;
+        let mut wire = write_at_most(&mut kawa, offered - UNSENT);
+        assert_eq!(
+            end_before - kawa.storage.end,
+            head.len() + WINDOW - UNSENT,
+            "the buffer shifted by what the socket took of it"
+        );
+        wire.extend_from_slice(&write_at_most(&mut kawa, usize::MAX));
+
+        // More of the response arrives, in the room the shift made, and the
+        // window reopens.
+        let mut rounds = 0;
+        while fed < message.len() || !kawa.is_terminated() || !kawa.is_completed() {
+            rounds += 1;
+            assert!(rounds < 100, "the response makes no progress");
+            feed_response(&mut kawa, &message, &mut fed, usize::MAX);
+            prepare_with_window(&mut kawa, &mut pass, &mut encoder, i32::MAX);
+            wire.extend_from_slice(&write_at_most(&mut kawa, usize::MAX));
+        }
+
+        let (body, end_stream) = data_payloads(&wire);
+        assert!(end_stream, "the stream was ended");
+        assert_eq!(body.len(), BODY, "the body has its length");
+        assert_eq!(
+            body.iter()
+                .zip(&expected)
+                .position(|(sent, wanted)| sent != wanted),
+            None,
+            "the body differs from the backend's from this offset on"
+        );
+    }
+
     // ── END_STREAM flag management ──────────────────────────────────────
 
     #[test]

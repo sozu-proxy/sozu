@@ -669,22 +669,174 @@ fn test_h1_oversized_headers() {
 // =========================================================================
 // Test 5: Multiple Host headers
 //
-// RFC 7230 §5.4: A server MUST respond with 400 to any HTTP/1.1
-// request that contains more than one Host header field.
+// RFC 9112 §3.2: a server MUST respond with 400 to any request message that
+// contains more than one Host header field line. The count is of lines,
+// whatever their values, and whether or not the request line carries the
+// authority itself.
 //
 // CVE family: host header injection (e.g. CVE-2016-10033, various
 // cache poisoning and SSRF attacks via ambiguous Host resolution)
 //
 // Attack: different components may pick different Host values, enabling
-// cache poisoning, routing confusion, or virtual-host bypass.
+// cache poisoning, routing confusion, or virtual-host bypass. Sōzu routed on
+// the first line and dropped the second one without a trace.
+//
+// kawa >= 0.7.3 refuses such a request while parsing it
+// (CleverCloud/kawa#31), before any callback of Sōzu's runs, so the request
+// is answered 400 and never reaches a backend.
+//
+// TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise 0.7.2`
+// after loosening the requirement in the root `Cargo.toml`). Every request
+// below then reaches the backend.
 // =========================================================================
 
+/// Send each of `requests` on a connection of its own and require, for each,
+/// that the backend never sees it and that the client is answered 400; then
+/// that Sōzu still serves an ordinary request.
+fn try_h1_requests_refused_with_400(label: &str, requests: &[&[u8]]) -> State {
+    let front_address = create_local_address();
+
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test(label, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let mut refused = true;
+    for (index, request) in requests.iter().enumerate() {
+        let mut stream = raw_connect(front_address);
+        stream.write_all(request).expect("write the request");
+
+        let not_forwarded =
+            assert_attack_not_forwarded(label, &mut backend, Duration::from_millis(300));
+        let response = raw_read(&mut stream);
+        drop(stream);
+        let answered_400 = matches!(&response, Some(r) if r.starts_with("HTTP/1.1 400"));
+        if !(not_forwarded && answered_400) {
+            println!(
+                "{label}: request {index} {:?}: forwarded: {}, client received {response:?}",
+                String::from_utf8_lossy(request),
+                !not_forwarded
+            );
+            refused = false;
+            // The backend now holds a connection from this request: the
+            // health check below cannot tell it from its own.
+            break;
+        }
+        println!("{label}: request {index} answered 400 and not forwarded");
+    }
+
+    let healthy = refused && verify_sozu_healthy(front_address, &mut backend, false);
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    if refused && healthy {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
 fn try_h1_multiple_host_headers() -> State {
+    try_h1_requests_refused_with_400(
+        "MULTI-HOST",
+        &[
+            // Two values: the first one routed, the second one was dropped.
+            b"GET /api HTTP/1.1\r\nHost: localhost\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+            // One value, twice: still two lines.
+            b"GET /api HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            // The request line names the authority, and two lines follow.
+            b"GET http://localhost/api HTTP/1.1\r\nHost: localhost\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+            // Lines apart, and in another case.
+            b"GET /api HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\nhOST: evil.example.com\r\nConnection: close\r\n\r\n",
+        ],
+    )
+}
+
+#[test]
+fn test_h1_multiple_host_headers() {
+    assert_eq!(
+        repeat_until_error_or(
+            5,
+            "H1 security: a request with more than one Host line is answered 400 and never reaches the backend",
+            try_h1_multiple_host_headers,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// Test 5b: Empty tokens in a request head
+//
+// A method and a field name are tokens, at least one character long (RFC
+// 9110 §5.6.2 `token = 1*tchar`, §9.1, §5.1), and none of the four forms of
+// a request-target is empty (RFC 9112 §3.2). kawa >= 0.7.3 refuses each of
+// them while parsing (CleverCloud/kawa#31); before it, such a request was
+// routed and forwarded with the empty token in it.
+//
+// TO SEE THIS RED: pin kawa 0.7.2, as for Test 5. Every request below then
+// reaches the backend.
+// =========================================================================
+
+fn try_h1_empty_request_line_tokens() -> State {
+    try_h1_requests_refused_with_400(
+        "EMPTY-REQUEST-LINE-TOKEN",
+        &[
+            // No method.
+            b" /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            // No request-target.
+            b"GET  HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ],
+    )
+}
+
+#[test]
+fn test_h1_empty_request_line_tokens() {
+    assert_eq!(
+        repeat_until_error_or(
+            5,
+            "H1 security: an empty method or request-target is answered 400 and never reaches the backend",
+            try_h1_empty_request_line_tokens,
+        ),
+        State::Success,
+    );
+}
+
+fn try_h1_empty_field_name() -> State {
+    try_h1_requests_refused_with_400(
+        "EMPTY-FIELD-NAME",
+        &[
+            b"GET /api HTTP/1.1\r\nHost: localhost\r\n: value\r\nConnection: close\r\n\r\n",
+            // An empty name before the `Host` line.
+            b"GET /api HTTP/1.1\r\n:localhost\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ],
+    )
+}
+
+#[test]
+fn test_h1_empty_field_name() {
+    assert_eq!(
+        repeat_until_error_or(
+            5,
+            "H1 security: a request field line with an empty name is answered 400 and never reaches the backend",
+            try_h1_empty_field_name,
+        ),
+        State::Success,
+    );
+}
+
+/// A backend response with a field line whose name is empty fails its parse
+/// like any other malformed response: the client is answered 502 and sees
+/// nothing of what the backend sent. Before kawa 0.7.3 the line was relayed.
+///
+/// TO SEE THIS RED: pin kawa 0.7.2, as for Test 5. The client then receives
+/// the backend's 200 with its `: value` line.
+fn try_h1_empty_field_name_in_response() -> State {
     let front_address = create_local_address();
 
     let (config, listeners, state) = Worker::empty_config();
     let (mut worker, mut backends) = setup_sync_test(
-        "MULTI-HOST",
+        "EMPTY-FIELD-NAME-RESPONSE",
         config,
         listeners,
         state,
@@ -693,64 +845,57 @@ fn try_h1_multiple_host_headers() -> State {
         false,
     );
     let mut backend = backends.pop().unwrap();
+    backend.set_response("HTTP/1.1 200 OK\r\n: from-backend\r\nContent-Length: 5\r\n\r\nhello");
     backend.connect();
 
-    // Two Host headers with different values.
-    let multi_host_request = concat!(
-        "GET /api HTTP/1.1\r\n",
-        "Host: localhost\r\n",
-        "Host: evil.example.com\r\n",
-        "Connection: close\r\n",
-        "\r\n",
-    );
+    // POST, so the failed response is never replayed on a fresh backend.
+    const REQUEST: &[u8] =
+        b"POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHello";
 
     let mut stream = raw_connect(front_address);
-    stream
-        .write_all(multi_host_request.as_bytes())
-        .expect("write multiple Host header request");
+    stream.write_all(REQUEST).expect("write request");
 
-    thread::sleep(Duration::from_millis(200));
-
-    let forwarded = backend.accept(0);
-    if forwarded {
-        backend.receive(0);
-        backend.send(0);
-        println!("MULTI-HOST: request was forwarded to backend (less ideal, but may be OK)");
-    }
-
-    let response = raw_read(&mut stream);
-    match &response {
-        Some(r) if r.contains("400") => {
-            println!("MULTI-HOST: correctly rejected with 400");
-        }
-        Some(r) => {
-            println!("MULTI-HOST: got response: {}", &r[..r.len().min(80)]);
-        }
-        None => {
-            println!("MULTI-HOST: connection closed (acceptable)");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut accepted = false;
+    while Instant::now() < deadline {
+        if backend.accept(0) {
+            accepted = true;
+            break;
         }
     }
-    drop(stream);
-    thread::sleep(Duration::from_millis(200));
-
-    if !verify_sozu_healthy(front_address, &mut backend, forwarded) {
+    if !accepted {
+        println!("EMPTY-FIELD-NAME-RESPONSE: FAIL — a valid request never reached the backend");
         worker.soft_stop();
         worker.wait_for_server_stop();
         return State::Fail;
     }
+    backend_drain(&mut backend, 0, Duration::from_millis(200));
+    backend.send(0);
+
+    let response = raw_read_all(&mut stream);
+    println!("EMPTY-FIELD-NAME-RESPONSE: client received {response:?}");
+    drop(stream);
 
     worker.soft_stop();
     worker.wait_for_server_stop();
-    State::Success
+
+    if response.starts_with("HTTP/1.1 502")
+        && !response.contains("from-backend")
+        && !response.contains("hello")
+    {
+        State::Success
+    } else {
+        State::Fail
+    }
 }
 
 #[test]
-fn test_h1_multiple_host_headers() {
+fn test_h1_empty_field_name_in_response() {
     assert_eq!(
         repeat_until_error_or(
             5,
-            "H1 security: multiple Host headers rejected per RFC 7230 §5.4",
-            try_h1_multiple_host_headers,
+            "H1 security: a backend response field line with an empty name is answered 502",
+            try_h1_empty_field_name_in_response,
         ),
         State::Success,
     );

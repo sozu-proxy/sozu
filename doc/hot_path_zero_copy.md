@@ -606,6 +606,21 @@ answers are unchanged (400 on a request, 502 on a response).
 [`kawa_h1/LIFECYCLE.md`](../lib/src/protocol/kawa_h1/LIFECYCLE.md) §2.1–§2.2
 describe both layers and how to reproduce the regression each guard covers.
 
+kawa 0.7.3 fixed three more defects in kawa, only the last of them in the
+request grammar; each has a red test in Sōzu as well as in kawa. `Kawa::consume` released the buffer up to the first
+store of `kawa.out` rather than the lowest one, and that queue is not in buffer
+order when a request carries two `Cookie` fields or a `Host` field after other
+fields: a partial write to the backend that stopped inside such a run
+panicked the worker (CleverCloud/kawa#29,
+`lib/tests/kawa_out_of_order_consume.rs`). A buffer shift rebased `kawa.out`
+but not the blocks a converter had left behind, so a body held back by an
+HTTP/2 flow-control window was read from the wrong offset once the window
+reopened (CleverCloud/kawa#30, #32,
+`a_body_held_back_by_the_window_follows_a_buffer_shift` in
+`lib/src/protocol/mux/converter.rs`). And the request grammar now refuses empty
+tokens and a second `Host` line (CleverCloud/kawa#31, `kawa_h1/LIFECYCLE.md`
+§2).
+
 ### 4.2 HTTP/2 framing and HPACK
 
 - **Half-written frames.** A stream reaped in the middle of a DATA payload
