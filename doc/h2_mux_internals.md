@@ -743,7 +743,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust lib/src/protocol/mux/h2.rs:5152-5165
+```rust lib/src/protocol/mux/h2.rs:5207-5220
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -769,7 +769,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust lib/src/protocol/mux/h2.rs:5203-5209
+```rust lib/src/protocol/mux/h2.rs:5258-5264
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -809,7 +809,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust lib/src/protocol/mux/h2.rs:3832-3833
+```rust lib/src/protocol/mux/h2.rs:3894-3895
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1162,7 +1162,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust lib/src/protocol/mux/h2.rs:9825-9829
+```rust lib/src/protocol/mux/h2.rs:9889-9893
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1351,7 +1351,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust lib/src/protocol/mux/h2.rs:10007-10011
+```rust lib/src/protocol/mux/h2.rs:10071-10075
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1444,7 +1444,10 @@ application frames, in order:
    / decoder desync); before #1604 split the output out, the stage had to
    guard its clear on `!header_block_reassembly_in_progress()` instead
 2. **SETTINGS ACK timeout check**: If peer hasn't ACK'd within 5 seconds,
-   sends GOAWAY(SETTINGS_TIMEOUT)
+   sends GOAWAY(SETTINGS_TIMEOUT). On a frontend the deadline is also on the
+   connection's timer (`ConnectionH2::poll_timeout`), so a client that stays
+   silent gets the same GOAWAY from `Mux::timeout_inner` through
+   `ConnectionH2::expire_settings_ack`.
 3. **WINDOW_UPDATE frames**: `H2FlowControl::drain_window_updates_into`
    (`h2_flow_control.rs`) serializes every queued entry into room reserved at
    the end of the output queue and removes what it wrote — coalescing already
@@ -1847,7 +1850,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust lib/src/protocol/mux/h2.rs:9326
+```rust lib/src/protocol/mux/h2.rs:9381
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2093,7 +2096,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust lib/src/protocol/mux/h2.rs:7766-7768
+```rust lib/src/protocol/mux/h2.rs:7821-7823
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2101,7 +2104,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust lib/src/protocol/mux/h2.rs:7780-7786
+```rust lib/src/protocol/mux/h2.rs:7835-7841
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
