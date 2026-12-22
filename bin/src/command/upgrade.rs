@@ -2361,14 +2361,19 @@ fn validate_prepared(
 /// of COMMIT, then wait for the replacement's post-activation acknowledgement.
 /// Every error from this function is fail-stop: callers must never resume the
 /// old Hub after entry.
+///
+/// Past the fence, and before COMMIT, this process tells systemd that
+/// `new_main_pid` is the main process now ([`hand_main_pid_to_replacement`]).
 fn commit_and_wait_for_activation(
     hub: &mut CommandHub,
     channel: &mut sozu_command_lib::channel::Channel<UpgradeHandshake, UpgradeHandshake>,
     timeout: Duration,
     protocol: u16,
+    new_main_pid: pid_t,
 ) -> Result<(), String> {
     hub.server.run_state = ServerState::Stopping;
     hub.server.upgrading = true;
+    hand_main_pid_to_replacement(new_main_pid);
     channel
         .write_message(&UpgradeHandshake::new(UpgradeStage::Commit, protocol))
         .map_err(|error| format!("failed to send irreversible main-upgrade commit: {error}"))?;
@@ -2382,6 +2387,42 @@ fn commit_and_wait_for_activation(
         ));
     }
     Ok(())
+}
+
+/// Tell systemd that the replacement main process is the service's main
+/// process: `MAINPID=<new_main_pid>`, sent by this process.
+///
+/// Under `Type=notify` with `NotifyAccess=main`, as in the packaged units,
+/// systemd takes a notification only from the main PID it knows, which is this
+/// process until it hears otherwise. The `MAINPID=` and `READY=1` that the
+/// replacement sends itself once it runs (`begin_new_main_process`,
+/// `bin/src/upgrade.rs`) used to be its first word to systemd, and were
+/// refused: the unit stayed `reloading` after the `RELOADING=1` this process
+/// sent, until systemd's reload timeout. Sent from here, the hand-over is
+/// accepted, and it is queued on systemd's socket before the replacement's
+/// `READY=1`, which the replacement sends only after reading the COMMIT that
+/// follows.
+///
+/// Only called past the fence of [`commit_and_wait_for_activation`]: this
+/// process stops whatever happens next, so it must no longer be the main PID.
+/// A no-op when `$NOTIFY_SOCKET` is unset.
+fn hand_main_pid_to_replacement(new_main_pid: pid_t) {
+    debug_assert!(new_main_pid > 0, "the replacement is a real process");
+    let Ok(pid) = u32::try_from(new_main_pid) else {
+        warn!(
+            "not handing the main pid over to replacement main {}: not a process id",
+            new_main_pid
+        );
+        return;
+    };
+    match sd_notify::main_pid(pid) {
+        Ok(true) => debug!("notified systemd MAINPID={} before COMMIT", pid),
+        Ok(false) => {}
+        Err(error) => warn!(
+            "could not notify systemd MAINPID={} for the replacement main: {}",
+            pid, error
+        ),
+    }
 }
 
 /// Close and reap the candidate, restore the old Hub's descriptors and answer
@@ -2594,6 +2635,7 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
         &mut fork_confirmation_channel,
         wait,
         UPGRADE_PROTOCOL_V3,
+        new_main_pid,
     ) {
         Ok(()) => info!(
             "replacement main {} activated; old main will exit without touching transferred descriptors",
@@ -3031,6 +3073,7 @@ pub(crate) mod tests {
             &mut parent,
             std::time::Duration::from_millis(10),
             UPGRADE_PROTOCOL_V2,
+            4242,
         );
 
         assert!(result.is_err(), "closed peer must reject COMMIT");
@@ -3058,6 +3101,7 @@ pub(crate) mod tests {
             &mut parent,
             std::time::Duration::from_secs(1),
             UPGRADE_PROTOCOL_V2,
+            4242,
         );
         child.join().expect("child handshake witness");
 
@@ -3088,6 +3132,7 @@ pub(crate) mod tests {
             &mut parent,
             std::time::Duration::from_millis(20),
             UPGRADE_PROTOCOL_V2,
+            4242,
         );
         commit_seen_rx
             .recv()
