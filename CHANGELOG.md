@@ -548,6 +548,12 @@
 ### Fixed
 
 - A UDP cluster's `[clusters.<id>.udp.health] fail_open = false` was parsed and ignored: `UdpHealthSettings::from_proto` dropped it and UDP selection always failed open ([#1986](https://github.com/sozu-proxy/sozu/issues/1986)). It now applies while the cluster has no `fail_open` key of its own, which is preferred and wins when both are set; the UDP key is kept for compatibility. A UDP configuration that sets `fail_open = false` there now drops new flows when every backend is marked down, as documented. Covered by `a_udp_cluster_falls_back_on_the_legacy_udp_health_fail_open` and `test_udp_legacy_fail_open_false_drops_new_flows_until_a_backend_recovers`.
+<!-- changelog-slot:worker-close-log -->
+
+### Fixed
+
+- The main process logs `closing session of worker N` once per worker instead of once per poll wake-up. A worker that ends its event loop closes its command channel, and the main process's poll keeps reporting that channel, readable and hung up, until the worker has exited; each report ran the close again and logged the line at `info` again, so one `sozu upgrade --worker` wrote between 17 and 44 identical lines in a row, and up to 2 090 were seen under systemd. The close still runs on every report, since a later one can be the one that observes the worker's exit, but the repeats are logged at `trace`. Covered by `bin/tests/worker_close_log_e2e.rs`, which upgrades two workers in turn and counts the line in the log file.
+
 <!-- changelog-slot:tcp-websocket-drain -->
 
 ### Added
