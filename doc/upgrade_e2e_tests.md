@@ -453,6 +453,18 @@ roll back the same way. Create failures that cannot be detected without
 creating a file (`ENOSPC`, quota, a security-module denial) still surface only
 after `COMMIT`, where they are logged and the new main keeps running.
 
+`a_main_upgrade_hands_the_main_pid_over_and_ends_ready`
+(`main_upgrade_notify_e2e`) plays systemd's side of a `Type=notify`,
+`NotifyAccess=main` unit: it passes a datagram socket as `NOTIFY_SOCKET`, reads
+each sender from `SCM_CREDENTIALS`, and drops what does not come from the main
+PID it knows, as systemd does. After `sozu upgrade` the main PID must be the
+one in the new pid file, handed over by the old main's `MAINPID=` before
+`COMMIT`, and the reload window the old main opened with `RELOADING=1` must be
+closed by the new main's `READY=1`. Without the hand-over both of the new
+main's notifications are dropped, and a real unit stays `reloading` until
+systemd's reload timeout; `os-build/systemd/test-hardening.sh` checks the same
+under a real systemd.
+
 ```bash
 cargo test -p sozu --test upgrade_keeps_draining_worker_e2e --locked \
   upgrade_main_preserves_in_flight_worker_command_and_original_client_response \
@@ -471,6 +483,8 @@ cargo test -p sozu --test main_upgrade_transfer_rejection_e2e --locked \
 
 cargo test -p sozu --test upgrade_pid_file_failure_e2e --locked \
   -- --ignored --nocapture --test-threads=1
+
+cargo test -p sozu --test main_upgrade_notify_e2e --locked -- --ignored
 
 SOZU_MATRIX_PREVIOUS=/path/to/verified-sozu-2.3.6 \
 SOZU_MATRIX_LEGACY=/path/to/legacy-sozu \
