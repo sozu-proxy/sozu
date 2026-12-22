@@ -4468,13 +4468,27 @@ impl Server {
 
     /// A closed command channel normally fences its worker. A retained
     /// replacement that may be serving sees EOF and stays tracked until exit.
+    ///
+    /// Called again each time the poll reports the closed channel, which it
+    /// does until the worker has exited: every call runs in full, since a
+    /// later one can be the one that observes the exit, but only the first is
+    /// logged at `info` (`WorkerSession::channel_close_handled`,
+    /// `bin/src/command/sessions.rs`).
     pub fn handle_worker_close(&mut self, token: &Token) {
-        let Some(worker) = self.workers.get(token) else {
+        let Some(worker) = self.workers.get_mut(token) else {
             error!("No worker exists with token {:?}", token);
             return;
         };
         let worker_id = worker.id;
-        info!("closing session of worker {}", worker_id);
+        if worker.channel_close_handled {
+            trace!(
+                "command channel of worker {} reported closed again",
+                worker_id
+            );
+        } else {
+            info!("closing session of worker {}", worker_id);
+            worker.channel_close_handled = true;
+        }
         trace!("closing worker session {:?}", worker);
 
         if self.replacement_needs_exit_on_channel_close(worker_id) {
