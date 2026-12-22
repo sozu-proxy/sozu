@@ -1548,7 +1548,7 @@ jobs:
       - name: Build sozu (release, default features)
         run: cargo build --release -p sozu --locked
 
-      - name: Run the packaged unit with the hardening drop-in
+      - name: Run the packaged units with the hardening drop-in
         run: sudo os-build/systemd/test-hardening.sh target/release/sozu
 
   # ┌──────────────────────────────────────────────────────────────┐

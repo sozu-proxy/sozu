@@ -16,6 +16,10 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 
+# PIDFile= must name the `pid_file_path` of /etc/sozu/config.toml, which the
+# packaged configuration sets to this path. On `sozu upgrade` the main process
+# that systemd knows exits, and systemd reads this file to find the new one;
+# when it cannot read it, it stops the whole service.
 RuntimeDirectory=sozu
 PIDFile=/run/sozu/sozu.pid
 
