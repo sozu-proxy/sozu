@@ -7768,10 +7768,20 @@ mod tests {
                 got_settings.is_empty(),
                 "{label}: HTTP2-Settings is never forwarded, got {wire:?}"
             );
+            // An h2c protocol is a whole token of a field value, `h2c` or
+            // `h2c/<version>`. Matched as text over the whole head, the check
+            // also caught the request id Sōzu adds (`X-Request-Id`,
+            // `Sozu-Id`), a random ULID that ends in `H2C` once in 32 768
+            // requests.
+            let h2c_tokens: Vec<String> = head_lines(&wire)
+                .iter()
+                .filter_map(|line| line.split_once(':'))
+                .flat_map(|(_, value)| value.split(',').map(|token| token.trim().to_owned()))
+                .filter(|token| token == "h2c" || token.starts_with("h2c/"))
+                .collect();
             assert!(
-                !wire.to_ascii_lowercase().contains("h2c\r\n")
-                    && !wire.to_ascii_lowercase().contains("h2c/"),
-                "{label}: no h2c protocol is forwarded, got {wire:?}"
+                h2c_tokens.is_empty(),
+                "{label}: no h2c protocol is forwarded, got {h2c_tokens:?} in {wire:?}"
             );
             assert_eq!(
                 ctx.upgrade_requested, asks,
