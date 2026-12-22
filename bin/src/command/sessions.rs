@@ -789,6 +789,13 @@ pub struct WorkerSession {
     /// A prior upgrade can leave data on this endpoint or owe this source a
     /// resume. Reconcile it before another handoff or a main upgrade.
     pub(crate) listener_handoff_recovery: Option<ListenerHandoffRecovery>,
+    /// The main has handled the close of this worker's command channel at
+    /// least once (`Server::handle_worker_close`, `bin/src/command/server.rs`).
+    /// The poll keeps reporting a closed channel, readable and hung up, until
+    /// the worker has exited, and each report runs the close again: only the
+    /// first one is logged at `info`. Never part of a snapshot: a main started
+    /// by an upgrade logs the first close it sees itself.
+    pub(super) channel_close_handled: bool,
     pub token: Token,
 }
 
@@ -959,6 +966,7 @@ impl PausedWorkerSession {
             exit_handle: self.exit_handle,
             scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
+            channel_close_handled: false,
             token: self.token,
         })
     }
@@ -1057,6 +1065,7 @@ impl WorkerSession {
             exit_handle: None,
             scm_socket: Some(scm_socket),
             listener_handoff_recovery: None,
+            channel_close_handled: false,
             token,
         }
     }
