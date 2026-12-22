@@ -94,6 +94,10 @@ name = "router_lookup"
 harness = false
 
 [[bench]]
+name = "pool_checkin"
+harness = false
+
+[[bench]]
 name = "udp_flow_table"
 harness = false
 
