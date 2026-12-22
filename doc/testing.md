@@ -1110,6 +1110,8 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   than the plumbing. Note also that a deadline evaluated only inside
   `readable()` / `writable()` needs an event to be observed: poke the
   connection past the budget, or a quiet socket reads as a missing deadline.
+  A deadline the core publishes through `poll_timeout` reaches a quiet
+  connection through the timer, as the SETTINGS-ACK watchdog does.
   The mechanism and the mutation table live in
   `e2e/COVERAGE.md > Clock-driven behaviour: what the wire can falsify`.
 - **One e2e test exercises external conformance:** `test_h2spec_conformance`
