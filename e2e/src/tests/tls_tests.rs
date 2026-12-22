@@ -19,10 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::{
-    ClientConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -924,7 +921,7 @@ fn try_tls_connection_close_header() -> State {
 
     // Establish a TLS connection with HTTP/1.1 ALPN
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -1104,7 +1101,7 @@ fn try_tls_connection_close_large_response() -> State {
     let mut backend = BlockingHttpBackend::start(back_address, payload.clone());
 
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -1367,7 +1364,7 @@ fn half_close_client(transport: Transport, front: SocketAddr) -> (Box<dyn ReadWr
     let stream: Box<dyn ReadWrite> = match transport {
         Transport::Plain => Box::new(tcp),
         Transport::Tls => {
-            let mut tls_config = ClientConfig::builder()
+            let mut tls_config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();
@@ -1609,7 +1606,7 @@ fn try_h2_window_stalled_client_after_backend_close() -> State {
     let mut backend =
         BlockingHttpBackend::start_with_connection(back_address, "w".repeat(body_size), "close");
 
-    let mut tls_config = ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();
@@ -2411,7 +2408,7 @@ fn try_wss_server_speaks_first_after_upgrade() -> State {
     backend.connect();
 
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -2545,7 +2542,7 @@ fn try_wss_client_frame_after_upgrade_receives_pusher_pong() -> State {
     backend.connect();
 
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -2716,7 +2713,7 @@ fn try_wss_backend_close_sends_tls_close_notify() -> State {
     backend.connect();
 
     let tls_config = {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -2890,7 +2887,7 @@ fn try_h2_listener_rejects_alpn_absent() -> State {
     // must complete (otherwise we cannot distinguish the reject from a raw
     // TLS failure), so we retain the custom `Verifier`.
     let tls_config = {
-        let mut cfg = ClientConfig::builder()
+        let mut cfg = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();
@@ -3183,7 +3180,7 @@ fn mtls_request(front_port: u16, identity: ClientIdentity) -> Option<Vec<u8>> {
     // The server certificate is the test one, so keep the permissive
     // `Verifier` on the client side: this test is about CLIENT auth.
     let tls_config = match identity {
-        ClientIdentity::None => ClientConfig::builder()
+        ClientIdentity::None => crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth(),
@@ -3191,7 +3188,7 @@ fn mtls_request(front_port: u16, identity: ClientIdentity) -> Option<Vec<u8>> {
             let cert =
                 CertificateDer::from_pem_slice(MTLS_CLIENT_CERT).expect("parse client cert PEM");
             let key = PrivateKeyDer::from_pem_slice(MTLS_CLIENT_KEY).expect("parse client key PEM");
-            ClientConfig::builder()
+            crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_client_auth_cert(vec![cert], key)
@@ -3503,13 +3500,17 @@ fn test_mtls_policy_patch_applies_to_new_handshakes() {
 }
 
 /// Key exchange group negotiation on a listener built on the default
-/// provider, `crypto-aws-lc-rs`. A rustls server takes the first group of
-/// the client's `supported_groups` that it also supports
-/// (`ExpectClientHello::choose_suite_and_kx_group` in rustls 0.23.48,
-/// `src/server/hs.rs`), so the client's order decides and the listener's
-/// `groups_list` only filters. Gated on aws-lc-rs being the provider the
-/// precedence chain in `default_provider` (`lib/src/crypto.rs`) selects:
-/// with `crypto-ring` also on, ring wins and offers no ML-KEM group.
+/// provider, `crypto-aws-lc-rs`. Since rustls 0.23.49 a server takes, among
+/// the groups of the client's `supported_groups` that it also supports, the
+/// one its own ranking prefers (`NamedGroup::rank`: post-quantum hybrids,
+/// then P-384, P-521 and X448, then X25519, P-256 and the finite-field
+/// groups), the client's order breaking ties only
+/// (`ExpectClientHello::choose_suite_and_kx_group`, `src/server/hs.rs`).
+/// The listener's `groups_list` only filters, and a preferred group the
+/// client sent no key share for costs a HelloRetryRequest. Gated on
+/// aws-lc-rs being the provider the precedence chain in `default_provider`
+/// (`lib/src/crypto.rs`) selects: with `crypto-ring` also on, ring wins and
+/// offers no ML-KEM group.
 #[cfg(all(
     feature = "crypto-aws-lc-rs",
     not(feature = "crypto-ring"),
@@ -3523,7 +3524,7 @@ mod kx_group_negotiation {
     };
 
     use rustls::{
-        ClientConfig, ClientConnection, NamedGroup, ProtocolVersion,
+        ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion,
         crypto::{
             CryptoProvider, SupportedKxGroup,
             aws_lc_rs::{self, kx_group},
@@ -3547,12 +3548,16 @@ mod kx_group_negotiation {
     /// Starts a worker with one HTTPS listener whose `groups_list` is
     /// `listener_groups` (`None` keeps `DEFAULT_GROUPS_LIST`), completes one
     /// TLS 1.3 handshake from a client offering `client_groups` in that
-    /// order, and checks the group the client saw negotiated.
+    /// order, and checks the group the client saw negotiated and whether the
+    /// listener had to ask for another key share (`expected_kind`). The
+    /// client sends a key share for its first post-quantum group and its
+    /// first classical one (rustls's `PostQuantumAndClassical`).
     fn try_negotiated_group(
         name: &str,
         listener_groups: Option<&[&str]>,
         client_groups: Vec<&'static dyn SupportedKxGroup>,
         expected: NamedGroup,
+        expected_kind: HandshakeKind,
     ) -> State {
         let front_port = provide_port();
         let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
@@ -3628,6 +3633,7 @@ mod kx_group_negotiation {
                         connection
                             .negotiated_key_exchange_group()
                             .map(|group| group.name()),
+                        connection.handshake_kind(),
                     )
                 })
             }
@@ -3637,9 +3643,13 @@ mod kx_group_negotiation {
         worker.soft_stop();
         let stopped = worker.wait_for_server_stop();
 
-        println!("{name}: negotiated={negotiated:?}, expected={expected:?}, stopped={stopped}");
+        println!(
+            "{name}: negotiated={negotiated:?}, expected={expected:?} {expected_kind:?}, stopped={stopped}"
+        );
         match negotiated {
-            Ok((Some(ProtocolVersion::TLSv1_3), Some(group))) if group == expected && stopped => {
+            Ok((Some(ProtocolVersion::TLSv1_3), Some(group), Some(kind)))
+                if group == expected && kind == expected_kind && stopped =>
+            {
                 State::Success
             }
             _ => State::Fail,
@@ -3657,6 +3667,7 @@ mod kx_group_negotiation {
                     None,
                     vec![kx_group::X25519MLKEM768, kx_group::X25519],
                     NamedGroup::X25519MLKEM768,
+                    HandshakeKind::Full,
                 ),
             ),
             State::Success
@@ -3674,23 +3685,70 @@ mod kx_group_negotiation {
                     Some(&["x25519", "P-256", "P-384"]),
                     vec![kx_group::X25519MLKEM768, kx_group::X25519],
                     NamedGroup::X25519,
+                    HandshakeKind::Full,
                 ),
             ),
             State::Success
         );
     }
 
+    /// A client offering what OpenSSL before 3.5 offers by default, minus
+    /// the groups Sōzu does not implement: X25519, P-256 and P-384, with an
+    /// X25519 key share only. The default listener holds P-384, which rustls
+    /// ranks above X25519, so it asks for a P-384 share: one more round trip.
     #[test]
-    fn test_tls_negotiates_x25519_when_the_client_ranks_it_before_the_hybrid() {
+    fn test_tls_default_listener_takes_p384_after_a_retry_from_a_classical_client() {
         assert_eq!(
             repeat_until_error_or(
                 3,
-                "TLS: the default listener follows a client that ranks X25519 before X25519MLKEM768",
+                "TLS: the default listener negotiates P-384 after a HelloRetryRequest with a classical client",
+                || try_negotiated_group(
+                    "TLS-KX-CLASSICAL-CLIENT",
+                    None,
+                    vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+                    NamedGroup::secp384r1,
+                    HandshakeKind::FullWithHelloRetryRequest,
+                ),
+            ),
+            State::Success
+        );
+    }
+
+    /// The same client on a listener that drops P-384 from the default, the
+    /// workaround the upgrade notes give: X25519 in one ClientHello.
+    #[test]
+    fn test_tls_listener_without_p384_keeps_a_classical_client_on_x25519() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: a listener without P-384 negotiates X25519 in one ClientHello with a classical client",
+                || try_negotiated_group(
+                    "TLS-KX-NO-P384-LISTENER",
+                    Some(&["X25519MLKEM768", "x25519", "P-256"]),
+                    vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+                    NamedGroup::X25519,
+                    HandshakeKind::Full,
+                ),
+            ),
+            State::Success
+        );
+    }
+
+    /// The client ranks X25519 first, which a rustls server up to 0.23.48
+    /// followed. From 0.23.49 the listener prefers the hybrid; the client sent
+    /// a share for it, so no retry is needed.
+    #[test]
+    fn test_tls_negotiates_x25519mlkem768_even_when_the_client_ranks_x25519_first() {
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "TLS: the default listener prefers X25519MLKEM768 over a client's first-ranked X25519",
                 || try_negotiated_group(
                     "TLS-KX-CLIENT-ORDER",
                     None,
                     vec![kx_group::X25519, kx_group::X25519MLKEM768],
-                    NamedGroup::X25519,
+                    NamedGroup::X25519MLKEM768,
+                    HandshakeKind::Full,
                 ),
             ),
             State::Success

@@ -34,7 +34,6 @@ use std::{
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    server::WebPkiClientVerifier,
 };
 
 use crate::port_registry::bind_std_listener;
@@ -65,7 +64,7 @@ pub struct TlsBackendCapture {
 pub fn server_config_single_cert(cert_pem: &[u8], key_pem: &[u8]) -> Arc<ServerConfig> {
     let cert = CertificateDer::from_pem_slice(cert_pem).expect("parse TLS backend certificate PEM");
     let key = PrivateKeyDer::from_pem_slice(key_pem).expect("parse TLS backend key PEM");
-    let config = ServerConfig::builder()
+    let config = crate::crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .expect("build single-cert rustls ServerConfig");
@@ -89,11 +88,11 @@ pub fn server_config_requiring_client_cert(
 
     let mut roots = RootCertStore::empty();
     roots.add(ca).expect("add throwaway test CA to root store");
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+    let verifier = crate::crypto::client_cert_verifier_builder(Arc::new(roots))
         .build()
         .expect("build WebPkiClientVerifier requiring a client cert");
 
-    let config = ServerConfig::builder()
+    let config = crate::crypto::server_config_builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![cert], key)
         .expect("build client-auth rustls ServerConfig");

@@ -121,8 +121,8 @@ refused the builder's configuration before any seed ran, so every call site `exp
 stall, a cut sleep, a panicking process or a failing `Workload::check()`, each counted in `failed_runs`, which every
 harness's `assert_no_failures` reads. The random stream changed as well, so a seed no longer replays its 0.8 schedule;
 no test records a seed's outcome, and the per-PR CI sweeps and every pinned-seed test passed on 0.9.0. `Cargo.lock`
-still lists `moonpool-core` 0.8.0: it is held by magnetar-driver's optional `magnetar-runtime-moonpool`, which no
-workspace feature enables, so it is never built. Nothing here uses a 0.9 addition yet: `moonpool-walk`, a seeded,
+lists `moonpool-core` 0.9.0 only: magnetar-driver's optional `magnetar-runtime-moonpool` held a second, 0.8.0, copy
+until magnetar 2.4.0 moved it to 0.9 (no workspace feature enables it, so it is never built). Nothing here uses a 0.9 addition yet: `moonpool-walk`, a seeded,
 coverage-driven random walk over sans-I/O state machines with replayable timelines, is the first crate to evaluate
 for a new sans-io simulator, beside new storage, network and clock fault families. Read the per-crate changelogs
 ([`moonpool-sim`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/CHANGELOG.md),

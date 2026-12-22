@@ -3069,7 +3069,17 @@ pub(crate) mod rustls_read_tests {
     /// [`TEST_SNI`], and a client that accepts it and offers `alpn`, neither
     /// started.
     pub(crate) fn fresh_pair(alpn: Vec<Vec<u8>>) -> (ServerConnection, rustls::ClientConnection) {
-        let provider = Arc::new(crate::crypto::default_provider());
+        // One key exchange group on both sides, the provider's first, so the
+        // handshake takes one round trip on every provider. Since rustls
+        // 0.23.49 a server takes the common group it ranks highest, not the
+        // client's first: on a provider with no post-quantum group
+        // (`crypto-openssl` before OpenSSL 3.5) the client sends an X25519
+        // share and the server asks for a P-384 one with a HelloRetryRequest,
+        // a flight these read-counting tests do not expect.
+        let mut provider = crate::crypto::default_provider();
+        provider.kx_groups.truncate(1);
+        debug_assert_eq!(provider.kx_groups.len(), 1, "the provider offers a group");
+        let provider = Arc::new(provider);
         let resolver = test_certificate_resolver();
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])

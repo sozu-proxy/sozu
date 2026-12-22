@@ -116,7 +116,9 @@ pub const DEFAULT_SIGNATURE_ALGORITHMS: [&str; 9] = [
 ];
 
 /// Key exchange groups an HTTPS listener accepts when `groups_list` is unset. This is a
-/// set, not a preference: the client's order decides which one is negotiated.
+/// set, not a preference: rustls negotiates the common group it ranks highest
+/// (post-quantum hybrids, then P-384, then X25519 and P-256), the client's order
+/// breaking ties only.
 /// `SecP256r1MLKEM768` is left out: only the aws-lc-rs and `fips` providers implement
 /// it, so `crypto-ring` and `crypto-openssl` builds would skip it with a warning.
 pub const DEFAULT_GROUPS_LIST: [&str; 4] = ["X25519MLKEM768", "x25519", "P-256", "P-384"];

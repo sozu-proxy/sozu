@@ -34,7 +34,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -289,7 +288,7 @@ fn download(name: &str, scenario: Scenario) -> Outcome {
     let mut stream: Box<dyn ReadWrite> = match scenario.listener {
         Listener::Plain => Box::new(tcp),
         Listener::TlsH2Alpn | Listener::TlsH1Alpn => {
-            let mut tls_config = ClientConfig::builder()
+            let mut tls_config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();
@@ -556,7 +555,7 @@ fn try_large_upload(name: &'static str, listener: Listener) -> State {
     let mut stream: Box<dyn ReadWrite> = match listener {
         Listener::Plain => Box::new(tcp),
         Listener::TlsH2Alpn | Listener::TlsH1Alpn => {
-            let mut tls_config = ClientConfig::builder()
+            let mut tls_config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();

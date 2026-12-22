@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
+use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use sozu_command_lib::{
     config::{FileConfig, ListenerBuilder},
     proto::command::{
@@ -2136,7 +2136,7 @@ impl TlsClient {
     /// Connect and finish the handshake here, so that a later read timeout is
     /// a data timeout and never a handshake still in flight.
     fn connect(address: SocketAddr) -> Option<Self> {
-        let mut config = ClientConfig::builder()
+        let mut config = crate::crypto::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verifier))
             .with_no_client_auth();

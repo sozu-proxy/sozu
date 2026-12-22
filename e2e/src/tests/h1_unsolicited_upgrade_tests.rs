@@ -35,7 +35,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -208,7 +207,7 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
         Front::Https => {
             tcp.set_read_timeout(Some(ARRIVAL))
                 .expect("set read timeout");
-            let mut config = ClientConfig::builder()
+            let mut config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
                 .with_no_client_auth();

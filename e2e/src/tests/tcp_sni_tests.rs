@@ -237,7 +237,7 @@ fn setup_single_sni_route_worker(
 /// are about (routing/passthrough is) -- reuses the SAME insecure
 /// `Verifier` `tls_tests.rs` already relies on.
 fn insecure_client_config(alpn: &[&[u8]]) -> ClientConfig {
-    let mut config = ClientConfig::builder()
+    let mut config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();
@@ -254,7 +254,7 @@ fn insecure_client_config_with_identity(
 ) -> ClientConfig {
     let cert = CertificateDer::from_pem_slice(cert_pem).expect("parse client cert PEM");
     let key = PrivateKeyDer::from_pem_slice(key_pem).expect("parse client key PEM");
-    let mut config = ClientConfig::builder()
+    let mut config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_client_auth_cert(vec![cert], key)

@@ -4086,7 +4086,7 @@ fn try_h1_unframed_request_has_no_body(front: UnframedFront, target: UnframedTar
                 unframed_request_case(&label, method, target, &mut tcp, &mut backends)
             }
             UnframedFront::Tls => {
-                let mut tls_config = rustls::ClientConfig::builder()
+                let mut tls_config = crate::crypto::client_config_builder()
                     .dangerous()
                     .with_custom_certificate_verifier(std::sync::Arc::new(Verifier))
                     .with_no_client_auth();

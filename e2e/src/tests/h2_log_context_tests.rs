@@ -251,7 +251,7 @@ fn try_h2_proxy_protocol_peer_is_the_advertised_client() -> State {
     .expect("could not send the PROXY v2 header");
     tcp.flush().expect("could not flush the PROXY v2 header");
 
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

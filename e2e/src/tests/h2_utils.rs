@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use rustls::ClientConfig;
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -533,7 +532,7 @@ pub(crate) fn raw_h2_connection_with_sni(
     addr: SocketAddr,
     sni: &str,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    let config = ClientConfig::builder()
+    let config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier))
         .with_no_client_auth();

@@ -272,7 +272,7 @@ fn try_header_predicate_silent_close_h1_and_h2() -> State {
     worker.read_to_last();
 
     // H1 over TLS, matching header: the connection ends with zero bytes.
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::crypto::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::mock::https_client::Verifier))
         .with_no_client_auth();
