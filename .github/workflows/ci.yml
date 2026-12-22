@@ -387,6 +387,7 @@ jobs:
           cargo test -p sozu --locked ${{ matrix.flags }} --test listener_validate_before_commit_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test sigterm_soft_stop_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test upgrade_keeps_draining_worker_e2e -- --ignored
+          cargo test -p sozu --locked ${{ matrix.flags }} --test worker_close_log_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test main_upgrade_transfer_rejection_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test soft_stop_waits_for_drain_e2e -- --ignored
           cargo test -p sozu --locked ${{ matrix.flags }} --test upgrade_pid_file_failure_e2e -- --ignored
