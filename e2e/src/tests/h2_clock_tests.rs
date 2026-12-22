@@ -28,6 +28,10 @@
 //!    the same watchdog but asserts only that the worker survives, so it stays
 //!    green with the deadline deleted; this one asserts the GOAWAY and its
 //!    error code.
+//! 3. [`test_h2_settings_ack_timeout_goaways_a_silent_frontend`] — the same
+//!    client, silent once its half handshake is sent, gets the same GOAWAY
+//!    from the frontend's timer, five seconds after Sōzu's SETTINGS rather
+//!    than at the next frame it would have sent, or at `front_timeout`.
 //!
 //! The graceful-shutdown forced-close deadline — the third clock-driven
 //! behaviour the rework touches — is already covered end-to-end by
@@ -279,15 +283,14 @@ const POKE_INTERVAL: Duration = Duration::from_millis(500);
 /// To SEE THIS RED, two independent mutations in `lib/src/protocol/mux/h2.rs`:
 ///
 /// * the GOAWAY half — change `SETTINGS_ACK_TIMEOUT` from `from_secs(5)` to
-///   `from_secs(3600)`. The watchdog in `readable()` and
-///   `flush_pending_control_frames()` never fires, no GOAWAY ever reaches the
-///   client, and `goaway_error` stays `None`. Deleting both
-///   `return self.goaway(H2Error::SettingsTimeout)` statements reddens it the
-///   same way.
-/// * the not-too-early half — flip either `>=` in those two
-///   `self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT`
-///   guards to `<`. The GOAWAY is then emitted on the first pass after the
-///   handshake and `early_goaway` is true.
+///   `from_secs(3600)`. The watchdog never fires, no GOAWAY ever reaches the
+///   client, and `goaway_error` stays `None`. Making
+///   `ConnectionH2::settings_ack_timeout` return `MuxResult::Continue`
+///   without calling `self.goaway` reddens it the same way.
+/// * the not-too-early half — flip the `>=` of
+///   `self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT` in
+///   `ConnectionH2::settings_ack_overdue` to `<`. The GOAWAY is then emitted
+///   on the first pass after the handshake and `early_goaway` is true.
 ///
 /// What this does NOT guard: which clock the deadline is measured against.
 /// Restoring `sent_at.elapsed()` in place of
@@ -375,11 +378,11 @@ fn try_h2_settings_ack_timeout_goaways_the_frontend() -> State {
         log_frames("H2 SETTINGS-ACK deadline - early probe", &early_frames);
     }
 
-    // Past the budget, poll for the GOAWAY. The deadline is only evaluated
-    // inside `readable()` / `flush_pending_control_frames()`, so a silent
-    // connection is never re-examined: each PING is what gives the event loop
-    // something to wake on. Thirty-odd PINGs over the whole window stay far
-    // below the 100/window flood threshold.
+    // Past the budget, poll for the GOAWAY while sending PINGs, so the read
+    // and write passes see the deadline as well as the frontend's timer
+    // (`test_h2_settings_ack_timeout_goaways_a_silent_frontend` leaves only
+    // the timer). Thirty-odd PINGs over the whole window stay far below the
+    // 100/window flood threshold.
     let mut goaway_error = None;
     while handshake_started.elapsed() < GOAWAY_DEADLINE {
         let frames = pump_frames(&mut tls, &mut carry, POKE_INTERVAL, contains_goaway);
@@ -446,6 +449,122 @@ fn test_h2_settings_ack_timeout_goaways_the_frontend() {
             "H2 SETTINGS-ACK deadline: a frontend that never ACKs is met with \
              GOAWAY(SETTINGS_TIMEOUT), and not before the budget",
             try_h2_settings_ack_timeout_goaways_the_frontend,
+        ),
+        State::Success,
+    );
+}
+
+// ============================================================================
+// Test 3: the SETTINGS-ACK deadline reaches a silent frontend
+// ============================================================================
+
+/// How long the silent client waits for a GOAWAY: past the frontend's first
+/// idle deadline (`request_timeout`, 10 s by default), so that a run where
+/// only that timer reaches the connection shows what it sends.
+const SILENT_GOAWAY_DEADLINE: Duration = Duration::from_secs(12);
+/// The latest the GOAWAY may arrive: the 5 s budget plus room for the timer
+/// wheel's 100 ms ticks and a busy host, and still well before the idle
+/// deadline, whose own pass also answers an overdue acknowledgement.
+const SILENT_GOAWAY_LATEST: Duration = Duration::from_secs(8);
+
+/// A client that sends the preface and its SETTINGS, never acknowledges
+/// Sōzu's, and then sends nothing at all. Neither the read pass nor the write
+/// pass runs on such a connection, so only the frontend's timer can reach the
+/// deadline: `ConnectionH2::poll_timeout` publishes it and
+/// `Mux::timeout_inner` answers it with `GOAWAY(SETTINGS_TIMEOUT)`.
+///
+/// To SEE THIS RED: make `ConnectionH2::poll_timeout`
+/// (`lib/src/protocol/mux/h2.rs`) answer `self.timeout_deadline` alone. The
+/// timer then first fires at the idle deadline, 10 s in, whose pass sends the
+/// GOAWAY late, and `in_time` is false. Without the `Mux::timeout_inner`
+/// branch as well, as on the tree before this test, no GOAWAY carries
+/// `SETTINGS_TIMEOUT` at all.
+fn try_h2_settings_ack_timeout_goaways_a_silent_frontend() -> State {
+    let (mut worker, front_port, _front_address) = setup_h2_listener_only("H2-SETTINGS-ACK-SILENT");
+    worker.read_to_last();
+
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    // The TLS handshake first, under the connection's own timeout, for the
+    // reason given in `try_h2_settings_ack_timeout_goaways_the_frontend`.
+    while tls.conn.is_handshaking() {
+        if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
+            println!("H2 SETTINGS-ACK silent - TLS handshake failed: {error}");
+            let _ = verify_sozu_alive(front_port);
+            worker.soft_stop();
+            let _ = worker.wait_for_server_stop();
+            return State::Fail;
+        }
+    }
+    tls.sock.set_read_timeout(Some(POLL_READ_TIMEOUT)).ok();
+
+    // Half a handshake, then silence: no ACK, no PING, nothing.
+    let handshake_started = Instant::now();
+    let sent = tls
+        .write_all(H2_CLIENT_PREFACE)
+        .and_then(|_| tls.write_all(&H2Frame::settings(&[]).encode()))
+        .and_then(|_| tls.flush())
+        .is_ok();
+    if !sent {
+        println!("H2 SETTINGS-ACK silent - could not send the client preface");
+        let _ = verify_sozu_alive(front_port);
+        worker.soft_stop();
+        let _ = worker.wait_for_server_stop();
+        return State::Fail;
+    }
+
+    let mut carry = Vec::new();
+    let frames = pump_frames(
+        &mut tls,
+        &mut carry,
+        SILENT_GOAWAY_DEADLINE,
+        contains_goaway,
+    );
+    let elapsed = handshake_started.elapsed();
+    log_frames("H2 SETTINGS-ACK silent", &frames);
+    // Without Sōzu's own SETTINGS no deadline was armed.
+    let watchdog_armed = frames.iter().any(|(frame_type, flags, _, _)| {
+        *frame_type == H2_FRAME_SETTINGS && (*flags & H2_FLAG_ACK) == 0
+    });
+    let goaway_error = goaway_error_code(&frames);
+    // Sōzu armed its deadline after our SETTINGS reached it, so the GOAWAY
+    // cannot come before the budget has elapsed on our clock either.
+    let in_time = elapsed >= SETTINGS_ACK_BUDGET && elapsed <= SILENT_GOAWAY_LATEST;
+    println!(
+        "H2 SETTINGS-ACK silent - watchdog_armed={watchdog_armed} \
+         goaway_error={goaway_error:?} elapsed={elapsed:?} budget={SETTINGS_ACK_BUDGET:?}"
+    );
+
+    drop(tls);
+    thread::sleep(Duration::from_millis(200));
+    let still_alive = verify_sozu_alive(front_port);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    if watchdog_armed
+        && goaway_error == Some(H2_ERROR_SETTINGS_TIMEOUT)
+        && in_time
+        && still_alive
+        && stopped
+    {
+        State::Success
+    } else {
+        println!(
+            "FAIL: watchdog_armed={watchdog_armed} goaway_error={goaway_error:?} \
+             in_time={in_time} still_alive={still_alive} stopped={stopped}"
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_settings_ack_timeout_goaways_a_silent_frontend() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2 SETTINGS-ACK deadline: a frontend that never ACKs and then stays \
+             silent is met with GOAWAY(SETTINGS_TIMEOUT) by the timer",
+            try_h2_settings_ack_timeout_goaways_a_silent_frontend,
         ),
         State::Success,
     );

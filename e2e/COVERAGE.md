@@ -342,7 +342,8 @@ production mutation that reddens the test:
 | --- | --- | --- |
 | A rate window really decays | `h2_clock_tests.rs::test_h2_flood_window_decays_between_bursts` | `FLOOD_WINDOW_DURATION` → one hour: 120 sub-threshold PINGs accumulate and the 101st draws `GOAWAY(ENHANCE_YOUR_CALM)` |
 | A deadline fires at all | `h2_clock_tests.rs::test_h2_settings_ack_timeout_goaways_the_frontend` | `SETTINGS_ACK_TIMEOUT` → one hour: no GOAWAY in 25 s |
-| It does not fire early | same test's early probe | flipping either `>= SETTINGS_ACK_TIMEOUT` guard to `<`: GOAWAY at 2.5 s |
+| It does not fire early | same test's early probe | flipping the `>= SETTINGS_ACK_TIMEOUT` of `ConnectionH2::settings_ack_overdue` to `<`: GOAWAY at 2.5 s |
+| It fires on a silent connection | `h2_clock_tests.rs::test_h2_settings_ack_timeout_goaways_a_silent_frontend` | `ConnectionH2::poll_timeout` answering the idle deadline alone: the GOAWAY waits for that deadline, 10 s in |
 | It carries the right error code | same test | any GOAWAY reason other than `SETTINGS_TIMEOUT` (0x4) |
 
 The flood tests in `h2_tests.rs` (CVE-2019-9512 PING, CVE-2019-9515
@@ -377,13 +378,17 @@ exchange counters that iteration printed and never checked, so an
 iteration where the client never got its response can no longer be timed
 as if it had.
 
-**A deadline needs an event to be observed.** The SETTINGS-ACK watchdog
-is evaluated inside `readable()` and `flush_pending_control_frames()`
-only, so a silent connection is never re-examined and the GOAWAY does not
-arrive on its own. The test pokes with a PING every 500 ms past the
-budget; a test that merely waits on a quiet socket would time out and
-read as a missing deadline. Check where a deadline is evaluated before
-concluding it did not fire.
+**A deadline needs an event to be observed.** A deadline evaluated inside
+`readable()` and `writable()` only is never re-examined on a silent
+connection, so its effect does not arrive on its own: a test that merely
+waits on a quiet socket times out and reads as a missing deadline. The
+SETTINGS-ACK watchdog was such a deadline until the frontend's timer
+carried it (`ConnectionH2::poll_timeout`, answered by `Mux::timeout_inner`):
+`test_h2_settings_ack_timeout_goaways_the_frontend` still pokes with a PING
+every 500 ms past the budget, which exercises the read and write passes'
+half, and `test_h2_settings_ack_timeout_goaways_a_silent_frontend` sends
+nothing, which leaves the timer's. Check where a deadline is evaluated
+before concluding it did not fire.
 
 ## Status assertions: what a HEADERS block can falsify
 

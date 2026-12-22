@@ -4566,7 +4566,27 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         }
         let mut should_close = true;
         let mut should_write = false;
-        if self.frontend_token == token {
+        // RFC 9113 §6.5: the frontend's timer also carries the deadline of
+        // the SETTINGS acknowledgement (`ConnectionH2::poll_timeout`), which
+        // the read and write passes only check when the client sends or
+        // reads something. A client that never acknowledges and stays silent
+        // is answered GOAWAY(SETTINGS_TIMEOUT) here, by the flush below,
+        // instead of the idle-timeout handling of its streams: the GOAWAY
+        // ends the connection and every stream on it.
+        let settings_ack_expired = if self.frontend_token == token
+            && let Connection::H2(h2) = &mut self.frontend
+        {
+            h2.expire_settings_ack(self.context.now)
+        } else {
+            None
+        };
+        if let Some(result) = settings_ack_expired {
+            // A GOAWAY that could not be serialised force-disconnects.
+            if matches!(result, MuxResult::CloseSession) {
+                return StateResult::CloseSession;
+            }
+            should_write = true;
+        } else if self.frontend_token == token {
             trace!(
                 "{} MuxState::timeout_frontend({:#?})",
                 log_context!(self),

@@ -1920,8 +1920,77 @@ impl ConnectionH2 {
     /// The next instant this connection wants its embedder to call `timeout()`
     /// at, or `None` for "no timer". The adapter reflects this onto the real
     /// wheel; nothing in this module touches `crate::timer`.
+    ///
+    /// The earlier of the idle deadline and, on a frontend, the SETTINGS ACK
+    /// deadline (`Self::settings_ack_deadline`): a client that never
+    /// acknowledges our SETTINGS and then stays silent gives the read and
+    /// write passes nothing to wake on, so only the timer can reach that
+    /// deadline. `Mux::timeout_inner` (`lib/src/protocol/mux/mod.rs`) tells
+    /// the two apart through [`Self::expire_settings_ack`].
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.timeout_deadline
+        match (self.timeout_deadline, self.settings_ack_deadline()) {
+            (Some(timeout), Some(settings_ack)) => Some(timeout.min(settings_ack)),
+            (timeout, settings_ack) => timeout.or(settings_ack),
+        }
+    }
+
+    /// RFC 9113 §6.5: the instant the SETTINGS this frontend sent has waited
+    /// [`SETTINGS_ACK_TIMEOUT`] for its acknowledgement, counted from the
+    /// moment the frame was queued, or `None` when nothing waits for one.
+    ///
+    /// A backend connection publishes none: its own timer is the backend
+    /// inactivity timeout, which `Mux::timeout_inner` answers stream by
+    /// stream, and the deadline is still checked on its read and write
+    /// passes.
+    fn settings_ack_deadline(&self) -> Option<Instant> {
+        if !self.position.is_server() {
+            return None;
+        }
+        self.settings_sent_at
+            .and_then(|sent_at| sent_at.checked_add(SETTINGS_ACK_TIMEOUT))
+    }
+
+    /// Whether the SETTINGS this connection sent has waited
+    /// [`SETTINGS_ACK_TIMEOUT`] for its acknowledgement at the connection's
+    /// clock snapshot (`Self::now`).
+    fn settings_ack_overdue(&self) -> bool {
+        self.settings_sent_at.is_some_and(|sent_at| {
+            self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT
+        })
+    }
+
+    /// Give up on the acknowledgement: GOAWAY(SETTINGS_TIMEOUT), RFC 9113
+    /// §6.5.3. `Self::goaway` disarms the deadline.
+    fn settings_ack_timeout(&mut self) -> MuxResult {
+        debug_assert!(
+            self.settings_ack_overdue(),
+            "only an overdue SETTINGS acknowledgement times out"
+        );
+        warn!(
+            "{} SETTINGS ACK timeout: no SETTINGS ACK observed within {:?}",
+            log_context!(self),
+            SETTINGS_ACK_TIMEOUT
+        );
+        let result = self.goaway(H2Error::SettingsTimeout);
+        debug_assert!(
+            self.settings_sent_at.is_none(),
+            "the GOAWAY must disarm the SETTINGS ACK deadline, or it fires again"
+        );
+        result
+    }
+
+    /// The timer's half of the SETTINGS ACK deadline: called by
+    /// `Mux::timeout_inner` (`lib/src/protocol/mux/mod.rs`) when the
+    /// frontend's timer fires, with that pass's clock snapshot. Answers the
+    /// GOAWAY's result when the deadline has passed, and `None`, changing
+    /// nothing but the clock, when the timer fired for the idle deadline.
+    pub fn expire_settings_ack(&mut self, now: Instant) -> Option<MuxResult> {
+        // Entry point: `Mux::timeout` reaches this outside `readable` and
+        // `writable`, so adopt its snapshot here, as
+        // `Self::cancel_timed_out_streams` does.
+        self.now = now;
+        self.settings_ack_overdue()
+            .then(|| self.settings_ack_timeout())
     }
 
     /// Push the deadline one full [`Self::timeout_duration`] out from the
@@ -2756,15 +2825,8 @@ impl ConnectionH2 {
         self.cancel_timed_out_streams(context, endpoint);
 
         // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK
-        if let Some(sent_at) = self.settings_sent_at
-            && self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT
-        {
-            warn!(
-                "{} SETTINGS ACK timeout: no SETTINGS ACK observed within {:?}",
-                log_context!(self),
-                SETTINGS_ACK_TIMEOUT
-            );
-            return H2ReadTarget::Done(self.goaway(H2Error::SettingsTimeout));
+        if self.settings_ack_overdue() {
+            return H2ReadTarget::Done(self.settings_ack_timeout());
         }
 
         // Don't reset the timeout unconditionally here. Only application data
@@ -4710,15 +4772,8 @@ impl ConnectionH2 {
         }
 
         // RFC 9113 §6.5: check if peer has timed out on SETTINGS ACK
-        if let Some(sent_at) = self.settings_sent_at
-            && self.now.saturating_duration_since(sent_at) >= SETTINGS_ACK_TIMEOUT
-        {
-            warn!(
-                "{} SETTINGS ACK timeout: no SETTINGS ACK observed within {:?}",
-                log_context!(self),
-                SETTINGS_ACK_TIMEOUT
-            );
-            return H2ControlFlushTarget::Done(self.goaway(H2Error::SettingsTimeout));
+        if self.settings_ack_overdue() {
+            return H2ControlFlushTarget::Done(self.settings_ack_timeout());
         }
 
         // Stage — queue pending WINDOW_UPDATE frames.
@@ -9671,6 +9726,15 @@ impl<Front: SocketHandler> H2Shell<Front> {
     {
         let result = self.core.goaway_before_forced_close(context);
         self.settled(result)
+    }
+
+    /// [`ConnectionH2::expire_settings_ack`], settled.
+    ///
+    /// Reaches `ConnectionH2::force_disconnect` through the
+    /// serialisation-failure arm of the GOAWAY.
+    pub fn expire_settings_ack(&mut self, now: Instant) -> Option<MuxResult> {
+        let result = self.core.expire_settings_ack(now)?;
+        Some(self.settled(result))
     }
 
     /// [`ConnectionH2::start_stream`], settled.
@@ -16341,10 +16405,12 @@ pub(super) mod tests {
 
     /// The RFC 9113 §6.5 SETTINGS-ACK deadline is evaluated against
     /// `ConnectionH2::now`. `flush_pending_control_frames` is the `writable`
-    /// half of the pair; the `poll_read_target` half at `h2.rs` shares the predicate.
+    /// half of the pair; the `poll_read_target` half and the timer's
+    /// (`ConnectionH2::expire_settings_ack`) share the predicate,
+    /// `ConnectionH2::settings_ack_overdue`.
     ///
     /// To SEE THIS RED: restore `sent_at.elapsed() >= SETTINGS_ACK_TIMEOUT` in
-    /// `flush_pending_control_frames`. No real time passes in this test, so the
+    /// `ConnectionH2::settings_ack_overdue`. No real time passes in this test, so the
     /// deadline never fires however far the connection's clock is advanced, and
     /// the third assertion fails with `advancing only the connection snapshot
     /// to the deadline must emit GOAWAY`.
@@ -16385,6 +16451,104 @@ pub(super) mod tests {
             connection.core.settings_sent_at, None,
             "goaway must disarm the ACK timer so the timeout cannot re-fire"
         );
+    }
+
+    /// A frontend publishes the SETTINGS ACK deadline through `poll_timeout`,
+    /// so the timer reaches a client that never acknowledges and then sends
+    /// nothing, which gives the read and write passes nothing to wake on;
+    /// `expire_settings_ack` answers the firing with GOAWAY(SETTINGS_TIMEOUT)
+    /// and leaves the idle deadline alone.
+    ///
+    /// To SEE THIS RED: make `ConnectionH2::poll_timeout` answer
+    /// `self.timeout_deadline` alone. The first assertion fails with `the
+    /// timer must fire at the SETTINGS ACK deadline when it comes first`.
+    #[test]
+    fn a_frontend_publishes_its_settings_ack_deadline_to_the_timer() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let (mut connection, _peer) = test_h2_connection(&pool, None);
+
+        let sent_at = connection.core.now;
+        let ack_deadline = sent_at + SETTINGS_ACK_TIMEOUT;
+        let idle_deadline = sent_at + Duration::from_secs(60);
+        connection.core.settings_sent_at = Some(sent_at);
+        connection.core.timeout_deadline = Some(idle_deadline);
+        assert_eq!(
+            connection.core.poll_timeout(),
+            Some(ack_deadline),
+            "the timer must fire at the SETTINGS ACK deadline when it comes first"
+        );
+
+        connection.core.timeout_deadline = Some(sent_at + Duration::from_secs(1));
+        assert_eq!(
+            connection.core.poll_timeout(),
+            Some(sent_at + Duration::from_secs(1)),
+            "an earlier idle deadline still comes first"
+        );
+        connection.core.timeout_deadline = None;
+        assert_eq!(
+            connection.core.poll_timeout(),
+            Some(ack_deadline),
+            "the SETTINGS ACK deadline is armed even without an idle deadline"
+        );
+
+        // The timer fired for the idle deadline: nothing changes.
+        connection.core.timeout_deadline = Some(idle_deadline);
+        assert!(
+            connection
+                .expire_settings_ack(ack_deadline - Duration::from_millis(1))
+                .is_none(),
+            "the SETTINGS ACK deadline must not expire before SETTINGS_ACK_TIMEOUT"
+        );
+        assert_eq!(connection.core.settings_sent_at, Some(sent_at));
+        assert!(!matches!(
+            connection.core.state,
+            H2State::GoAway | H2State::Error
+        ));
+
+        // The timer fired for the SETTINGS ACK deadline.
+        assert!(
+            matches!(
+                connection.expire_settings_ack(ack_deadline),
+                Some(MuxResult::Continue)
+            ),
+            "an expired SETTINGS ACK deadline must queue the GOAWAY"
+        );
+        assert!(matches!(connection.core.state, H2State::GoAway));
+        assert_eq!(
+            connection.core.settings_sent_at, None,
+            "the GOAWAY must disarm the SETTINGS ACK deadline"
+        );
+        assert_eq!(
+            connection.core.poll_timeout(),
+            Some(idle_deadline),
+            "once the SETTINGS ACK deadline is gone, the timer follows the idle deadline again"
+        );
+    }
+
+    /// A backend connection keeps the SETTINGS ACK deadline off its timer:
+    /// the backend timer is its inactivity timeout, answered stream by
+    /// stream, and the read and write passes still check the deadline.
+    #[test]
+    fn a_backend_connection_keeps_its_settings_ack_deadline_off_the_timer() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let (mut connection, _peer) = test_h2_connection(&pool, None);
+        connection.core.position = Position::Client(
+            "test-cluster".into(),
+            crate::protocol::mux::BackendId::new(
+                0,
+                "test-backend".into(),
+                "127.0.0.1:2".parse().expect("a literal address parses"),
+            ),
+            crate::protocol::mux::BackendStatus::Connected,
+        );
+
+        let sent_at = connection.core.now;
+        let idle_deadline = sent_at + Duration::from_secs(60);
+        connection.core.settings_sent_at = Some(sent_at);
+        connection.core.timeout_deadline = Some(idle_deadline);
+        assert_eq!(connection.core.poll_timeout(), Some(idle_deadline));
+        connection.core.timeout_deadline = None;
+        assert_eq!(connection.core.poll_timeout(), None);
     }
 
     /// The per-stream liveness guard reaps against `ConnectionH2::now`, and
