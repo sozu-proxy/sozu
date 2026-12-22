@@ -16,8 +16,13 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 
+# The instance writes under /run in its own runtime directory only: set
+# `pid_file_path = "/run/sozu-<instance>/sozu.pid"` in /etc/sozu/<instance>.toml,
+# and put `command_socket` there too. On `sozu upgrade` the main process that
+# systemd knows exits, and systemd reads PIDFile= to find the new one; when it
+# cannot read it, it stops the whole instance.
 RuntimeDirectory=sozu-%i
-PIDFile=/run/sozu/sozu-%i.pid
+PIDFile=/run/sozu-%i/sozu.pid
 
 ExecStartPre=/usr/bin/sozu config check --config /etc/sozu/%i.toml
 ExecStart=/usr/bin/sozu start --config /etc/sozu/%i.toml

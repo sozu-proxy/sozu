@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Runs the packaged sozu.service with the opt-in hardening drop-in
 # (hardening.conf, beside this file) under a real systemd, and checks what the
-# drop-in claims.
+# drop-in claims; then one instance of the packaged sozu@.service template
+# under the same drop-in, through a main process upgrade.
 #
 #   sudo os-build/systemd/test-hardening.sh target/release/sozu
 #
 # THROWAWAY MACHINES ONLY, such as a CI VM. The script installs Sōzu
-# system-wide: the binary, /etc/sozu, the unit, the drop-in and the `sozu`
-# account. It refuses to start when one of them is already there, and removes
+# system-wide: the binary, /etc/sozu, the two units, the drop-in and the
+# `sozu` account. It refuses to start when one of them is already there, and removes
 # all of them when it exits. Sōzu listens on loopback addresses only.
 #
 # The scenario runs twice: with the drop-in as shipped, then with
@@ -39,6 +40,14 @@
 #     killed or panicked process;
 #   - `systemctl restart` and `systemctl stop` succeed, and /run/sozu is gone.
 #
+# A third pass starts the instance `alt` of sozu@.service, with the drop-in as
+# shipped and its PID file at the unit's `PIDFile=`, in the instance's own
+# runtime directory, and checks that it answers on port 83, that a main
+# process upgrade leaves it running under the new main process, and that
+# `systemctl stop` removes /run/sozu-alt. On a main upgrade the main process
+# systemd knows exits, and systemd reads `PIDFile=` to find the new one: when
+# it cannot, it stops the whole instance.
+#
 # TO SEE THIS RED, delete one line of hardening.conf and run again:
 #   User=                   Uid 0 in the credentials check
 #   AmbientCapabilities=    empty capability sets in the same check
@@ -53,7 +62,9 @@
 #                           the unit does not start
 # or misspell a directive (systemd names the line), or add
 # `SystemCallFilter=~statx` below the filter: the first pass still succeeds,
-# the failure being tolerated, and the second one fails.
+# the failure being tolerated, and the second one fails. Point `PIDFile=` of
+# sozu@.service outside /run/sozu-%i (`/run/sozu/sozu-%i.pid`, as it was):
+# the third pass fails.
 #
 # The remaining directives take away what Sōzu never asks for (ProtectHome=,
 # PrivateDevices=, ProtectKernel*=, ProtectControlGroups=, ProtectClock=,
@@ -63,12 +74,16 @@
 
 set -euo pipefail
 
-readonly HTTP_PORT=81 HTTPS_PORT=444 RUNTIME_PORT=82 BACKEND_PORT=18080
+readonly HTTP_PORT=81 HTTPS_PORT=444 RUNTIME_PORT=82 INSTANCE_PORT=83 BACKEND_PORT=18080
 readonly HOSTNAME_UNDER_TEST=lolcatho.st
 readonly UNIT=sozu.service
 readonly BACKEND_UNIT=sozu-hardening-test-backend.service
 readonly DROP_IN_DIR=/etc/systemd/system/sozu.service.d
 readonly CONFIG=/etc/sozu/config.toml
+readonly INSTANCE=alt
+readonly INSTANCE_UNIT="sozu@$INSTANCE.service"
+readonly TEMPLATE_DROP_IN_DIR=/etc/systemd/system/sozu@.service.d
+readonly INSTANCE_CONFIG="/etc/sozu/$INSTANCE.toml"
 # CAP_NET_BIND_SERVICE is capability number 10: bit 10, and no other.
 readonly ONLY_NET_BIND_SERVICE=0000000000000400
 
@@ -92,13 +107,14 @@ cleanup() {
   set +e
   if [ "$installed" = yes ]; then
     if [ "$status" -ne 0 ]; then
-      say "---- last journal lines of $UNIT ----" >&2
-      journalctl -u "$UNIT" --no-pager -n 60 >&2
+      say "---- last journal lines of $UNIT and $INSTANCE_UNIT ----" >&2
+      journalctl -u "$UNIT" -u "$INSTANCE_UNIT" --no-pager -n 60 >&2
     fi
-    systemctl stop "$UNIT" "$BACKEND_UNIT" 2>/dev/null
-    systemctl reset-failed "$UNIT" "$BACKEND_UNIT" 2>/dev/null
-    rm -rf "/etc/systemd/system/$UNIT" "$DROP_IN_DIR" /etc/sozu /usr/bin/sozu \
-      /var/lib/sozu /var/log/sozu /usr/lib/sysusers.d/sozu.conf
+    systemctl stop "$UNIT" "$INSTANCE_UNIT" "$BACKEND_UNIT" 2>/dev/null
+    systemctl reset-failed "$UNIT" "$INSTANCE_UNIT" "$BACKEND_UNIT" 2>/dev/null
+    rm -rf "/etc/systemd/system/$UNIT" "$DROP_IN_DIR" /etc/systemd/system/sozu@.service \
+      "$TEMPLATE_DROP_IN_DIR" /etc/sozu /usr/bin/sozu /var/lib/sozu /var/log/sozu \
+      /usr/lib/sysusers.d/sozu.conf
     [ "$created_user" = yes ] && userdel sozu
     systemctl daemon-reload
   fi
@@ -135,7 +151,7 @@ check_traffic() {
   [ "$got" = "200 2" ] || fail "$when: HTTPS over HTTP/2 on port $HTTPS_PORT answered '$got', expected '200 2'"
 }
 
-main_pid() { systemctl show --property MainPID --value "$UNIT"; }
+main_pid() { systemctl show --property MainPID --value "${1:-$UNIT}"; }
 
 # Every process of the unit, from its control group: the main process and its
 # workers, whoever their parent is.
@@ -303,6 +319,50 @@ scenario() {
   say "   restart and stop: clean"
 }
 
+# One instance of the template, under the drop-in as shipped. Its PID file is
+# the unit's `PIDFile=`, in the instance's runtime directory, the one
+# directory of /run it may write.
+instance_scenario() {
+  local before state pid_file
+  pass=template
+  say "== pass '$pass' ($INSTANCE_UNIT)"
+
+  install -m 0644 "$here/sozu@.service" /etc/systemd/system/sozu@.service
+  mkdir -p "$TEMPLATE_DROP_IN_DIR"
+  install -m 0644 "$here/hardening.conf" "$TEMPLATE_DROP_IN_DIR/hardening.conf"
+  systemctl daemon-reload
+  pid_file="$(systemctl show --property PIDFile --value "$INSTANCE_UNIT")"
+  [ "$pid_file" = "/run/sozu-$INSTANCE/sozu.pid" ] ||
+    fail "the PIDFile= of $INSTANCE_UNIT is '$pid_file', not in /run/sozu-$INSTANCE where the instance writes it"
+
+  systemctl start "$INSTANCE_UNIT" || fail "systemctl start $INSTANCE_UNIT failed"
+  [ "$(systemctl is-active "$INSTANCE_UNIT")" = active ] || fail "$INSTANCE_UNIT is not active after start"
+  wait_until "HTTP 200 on port $INSTANCE_PORT" 10 http_answers "$INSTANCE_PORT"
+  expect_owner_and_mode "/run/sozu-$INSTANCE" "sozu:sozu 750"
+  expect_owner_and_mode "$pid_file" "sozu:sozu 600"
+  say "   started: port $INSTANCE_PORT answers, PID file $pid_file"
+
+  before="$(main_pid "$INSTANCE_UNIT")"
+  /usr/bin/sozu --config "$INSTANCE_CONFIG" upgrade >/dev/null || fail "'sozu upgrade' of the instance's main process failed"
+  instance_main_changed() {
+    local now
+    now="$(main_pid "$INSTANCE_UNIT")"
+    [ "$now" != 0 ] && [ "$now" != "$before" ] && [ "$now" = "$(cat "$pid_file" 2>/dev/null)" ]
+  }
+  wait_until "systemd to follow the instance's new main process" 20 instance_main_changed
+  # `reloading` is accepted beside `active`, as for sozu.service above.
+  state="$(systemctl is-active "$INSTANCE_UNIT" || true)"
+  [ "$state" = active ] || [ "$state" = reloading ] || fail "$INSTANCE_UNIT is '$state' after the main upgrade"
+  wait_until "HTTP 200 on port $INSTANCE_PORT after the main upgrade" 10 http_answers "$INSTANCE_PORT"
+  [ "$(systemctl show --property NRestarts --value "$INSTANCE_UNIT")" = 0 ] || fail "systemd restarted $INSTANCE_UNIT"
+  say "   main upgrade: pid $before replaced by $(main_pid "$INSTANCE_UNIT"), unit $state"
+
+  systemctl stop "$INSTANCE_UNIT" || fail "systemctl stop $INSTANCE_UNIT failed"
+  [ "$(systemctl show --property Result --value "$INSTANCE_UNIT")" = success ] || fail "$INSTANCE_UNIT did not stop cleanly"
+  [ ! -e "/run/sozu-$INSTANCE" ] || fail "/run/sozu-$INSTANCE is still there after stop"
+  say "   stop: clean"
+}
+
 # ---------------------------------------------------------------- pre-flight
 
 [ "$#" -eq 1 ] || { say "usage: $0 PATH_TO_SOZU_BINARY" >&2; exit 2; }
@@ -314,14 +374,16 @@ for tool in systemctl systemd-analyze systemd-sysusers systemd-run journalctl cu
   command -v "$tool" >/dev/null || fail "$tool is missing"
 done
 for path in "/etc/systemd/system/$UNIT" "/usr/lib/systemd/system/$UNIT" "/lib/systemd/system/$UNIT" \
-  "$DROP_IN_DIR" /etc/sozu /usr/bin/sozu /var/lib/sozu /var/log/sozu /run/sozu /usr/lib/sysusers.d/sozu.conf; do
+  /etc/systemd/system/sozu@.service /usr/lib/systemd/system/sozu@.service /lib/systemd/system/sozu@.service \
+  "$DROP_IN_DIR" "$TEMPLATE_DROP_IN_DIR" /etc/sozu /usr/bin/sozu /var/lib/sozu /var/log/sozu /run/sozu \
+  "/run/sozu-$INSTANCE" /usr/lib/sysusers.d/sozu.conf; do
   [ ! -e "$path" ] || fail "$path exists: Sōzu is installed here, and this script would remove it"
 done
 # With this sysctl at or below a port, binding it proves nothing about the
 # capability. Docker sets it to 0 inside a container.
 unprivileged_from="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
-[ "$unprivileged_from" -gt "$HTTPS_PORT" ] || fail "net.ipv4.ip_unprivileged_port_start is $unprivileged_from: ports $HTTP_PORT, $RUNTIME_PORT and $HTTPS_PORT are not privileged here"
-for port in "$HTTP_PORT" "$HTTPS_PORT" "$RUNTIME_PORT" "$BACKEND_PORT"; do
+[ "$unprivileged_from" -gt "$HTTPS_PORT" ] || fail "net.ipv4.ip_unprivileged_port_start is $unprivileged_from: ports $HTTP_PORT, $RUNTIME_PORT, $INSTANCE_PORT and $HTTPS_PORT are not privileged here"
+for port in "$HTTP_PORT" "$HTTPS_PORT" "$RUNTIME_PORT" "$INSTANCE_PORT" "$BACKEND_PORT"; do
   ! port_is_open "$port" || fail "port $port is already in use on 127.0.0.1"
 done
 
@@ -381,6 +443,40 @@ EOF
 chown root:sozu "$CONFIG"
 chmod 0640 "$CONFIG"
 
+# The instance `alt` of sozu@.service: what it writes under /run lives in
+# /run/sozu-alt, the runtime directory of that instance.
+cat >"$INSTANCE_CONFIG" <<EOF
+saved_state = "/var/lib/sozu/$INSTANCE.json"
+log_level = "info"
+log_target = "stdout"
+command_socket = "/run/sozu-$INSTANCE/sozu.sock"
+command_buffer_size = 163_840
+max_command_buffer_size = 1_638_400
+pid_file_path = "/run/sozu-$INSTANCE/sozu.pid"
+worker_count = 2
+worker_automatic_restart = false
+handle_process_affinity = false
+max_connections = 500
+buffer_size = 16_393
+activate_listeners = true
+
+[[listeners]]
+protocol = "http"
+address = "127.0.0.1:$INSTANCE_PORT"
+
+[clusters.app]
+protocol = "http"
+load_balancing = "ROUND_ROBIN"
+frontends = [
+    { address = "127.0.0.1:$INSTANCE_PORT", hostname = "$HOSTNAME_UNDER_TEST" },
+]
+backends = [
+    { address = "127.0.0.1:$BACKEND_PORT", backend_id = "backend-0" },
+]
+EOF
+chown root:sozu "$INSTANCE_CONFIG"
+chmod 0640 "$INSTANCE_CONFIG"
+
 workdir="$(mktemp -d)"
 mkdir "$workdir/www"
 say "hello from the backend" >"$workdir/www/index.html"
@@ -391,6 +487,7 @@ wait_until "the backend on port $BACKEND_PORT" 10 port_is_open "$BACKEND_PORT"
 
 scenario errno
 scenario kill
+instance_scenario
 
 pass=""
-say "PASS: $UNIT runs unprivileged under hardening.conf, in both system call filter modes"
+say "PASS: $UNIT runs unprivileged under hardening.conf, in both system call filter modes, and $INSTANCE_UNIT survives a main upgrade"
