@@ -145,9 +145,11 @@ for want of a full table.
 
 ## Running, sweeping, replaying
 
-The per-PR `udp-simulation` CI job runs a modest seeded sweep; the nightly
-`simulation-sweep` workflow goes deep. Locally the `--cfg tokio_unstable` flag is
-**required** — without it the `sozu-sim` crate compiles to an empty 0-test binary:
+The per-PR `udp-simulation` CI job runs a modest seeded sweep of seeds `0..n`;
+the nightly `simulation-sweep` workflow goes deep, from a fresh seed base each
+run (printed in the run summary), so it explores seeds no earlier run tried.
+Locally the `--cfg tokio_unstable` flag is **required** — without it the
+`sozu-sim` crate compiles to an empty 0-test binary:
 
 ```bash
 RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test udp_simulation
@@ -171,6 +173,7 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000
 |-----------------------|-------------------------------------------------------|
 | `SOZU_UDP_SIM_SEED`   | run that ONE seed with verbose tracing (replay)       |
 | `SOZU_UDP_SIM_SEEDS`  | sweep `n` seeds instead of the default                |
+| `SOZU_SIM_SEED_BASE`  | start the sweep at that seed, rounded down to a multiple of four (default `0`; shared by every `sozu-sim` harness) |
 | `SOZU_UDP_SIM_STEPS`  | run `n` steps per seed instead of the default         |
 | `SOZU_SIM_SWARM`      | `0` pins every seed to the full grammar; default `1` draws per-seed swarm subsets (shared with the TCP preread sim) |
 

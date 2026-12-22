@@ -110,7 +110,7 @@ CI skips them via `--skip tests::fuzz_tests::`); `h2_utils.rs`/`udp_utils` share
 clock + adversarial workload + buggify fault injection in `sim/tests/udp_simulation.rs` (the `sozu-sim` crate) via the
 moonpool-sim engine. It needs `--cfg tokio_unstable` (moonpool's tokio `RngSeed`), scoped to the `sozu-sim` build only
 (cfg-gated dev-deps + `#![cfg(tokio_unstable)]` test), so a plain `cargo test --workspace` builds it as an empty 0-test
-binary; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim` (`SOZU_UDP_SIM_SEED`/`SOZU_UDP_SIM_SEEDS`/`SOZU_UDP_SIM_STEPS`
+binary; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim` (`SOZU_UDP_SIM_SEED`/`SOZU_UDP_SIM_SEEDS`/`SOZU_UDP_SIM_STEPS`, plus `SOZU_SIM_SEED_BASE` to start any harness's sweep past seed 0,
 for replay/sweep). New sans-io state machines (the H2 mux is the next candidate) should get a simulator on the same
 pattern — see `doc/udp_simulation.md`.
 

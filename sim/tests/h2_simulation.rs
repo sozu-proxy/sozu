@@ -203,6 +203,8 @@
 //!
 //! - `SOZU_H2_SIM_SEED=<u64|0xhex>` — replay that ONE seed verbosely.
 //! - `SOZU_H2_SIM_SEEDS=<n>` — sweep `n` iterations (default 256).
+//! - `SOZU_SIM_SEED_BASE=<u64|0xhex>` — start the sweep at that seed, rounded
+//!   down to a multiple of four (default `0`); shared by every harness here.
 //! - `SOZU_H2_SIM_STEPS=<n>` — client actions per seed (default 400).
 //! - `SOZU_SIM_SWARM=0|1` — draw per-seed swarm configurations (default `1`).
 //!
@@ -263,6 +265,7 @@ use sozu_lib::{
     socket::SocketResult,
     testing::Token,
 };
+use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
 
 // --------------------------------------------------------------------------
 // RFC 9113 wire vocabulary, written from the RFC rather than imported.
@@ -2051,16 +2054,18 @@ fn env_usize(key: &str) -> Option<usize> {
     env_u64(key).map(|v| v as usize)
 }
 
+/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
+/// of four by [`align_seed_base`]; `0` when unset.
+fn seed_base() -> u64 {
+    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
+}
+
 fn swarm_enabled() -> bool {
     !matches!(std::env::var("SOZU_SIM_SWARM"), Ok(v) if v.trim() == "0")
 }
 
 fn inclusive_seed(seed: u64) -> bool {
     seed.is_multiple_of(4)
-}
-
-fn campaign_seeds(count: usize) -> Vec<u64> {
-    (0..u64::try_from(count).expect("campaign seed count fits in u64")).collect()
 }
 
 /// moonpool aborts a seed whose simulated time exceeds its run-time budget.
@@ -2130,9 +2135,11 @@ fn h2_simulation_seed_sweep() {
     }
 
     let seeds = env_usize("SOZU_H2_SIM_SEEDS").unwrap_or(256);
+    let base = seed_base();
+    eprintln!("== H2 sim sweep: {seeds} seeds from {base:#x} ==");
     let report = SimulationBuilder::new()
         .workload(workload(steps, false, swarm))
-        .set_debug_seeds(campaign_seeds(seeds))
+        .set_debug_seeds(campaign_seeds(base, seeds))
         .set_iterations(seeds)
         .run_time_budget(run_budget(steps))
         .run()
@@ -2757,11 +2764,16 @@ fn h2_swarm_config_is_stable_across_draws() {
 
 #[test]
 fn h2_campaign_reserves_one_inclusive_seed_per_four() {
-    for count in [1usize, 3, 4, 5, 256] {
-        let seeds = campaign_seeds(count);
-        let inclusive = seeds.iter().filter(|seed| inclusive_seed(**seed)).count();
-        assert_eq!(inclusive, count.div_ceil(4), "count={count}");
-        assert_eq!(seeds.len() - inclusive, count - count.div_ceil(4));
+    // Wherever `SOZU_SIM_SEED_BASE` points, the aligned campaign keeps the
+    // reservation `inclusive_seed` and `align_seed_base` agree on.
+    for base in [0, 1, 7, 0xDEAD_BEEF, u64::MAX - 256].map(align_seed_base) {
+        assert!(inclusive_seed(base), "base={base:#x}");
+        for count in [1usize, 3, 4, 5, 256] {
+            let seeds = campaign_seeds(base, count);
+            let inclusive = seeds.iter().filter(|seed| inclusive_seed(**seed)).count();
+            assert_eq!(inclusive, count.div_ceil(4), "base={base:#x} count={count}");
+            assert_eq!(seeds.len() - inclusive, count - count.div_ceil(4));
+        }
     }
 }
 

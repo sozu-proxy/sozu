@@ -71,6 +71,8 @@
 //! - `SOZU_BACKEND_SELECTION_SIM_SEED=<u64|0xhex>` — replay ONE seed and print
 //!   its trace to stderr.
 //! - `SOZU_BACKEND_SELECTION_SIM_SEEDS=<n>` — sweep `n` seeds (default 64).
+//! - `SOZU_SIM_SEED_BASE=<u64|0xhex>` — start the sweep at that seed, rounded
+//!   down to a multiple of four (default `0`); shared by every harness here.
 //! - `SOZU_BACKEND_SELECTION_SIM_STEPS=<n>` — steps per seed (default 400).
 
 use std::{
@@ -102,6 +104,7 @@ use sozu_lib::{
     },
     retry::{RetryAction, RetryPolicy},
 };
+use sozu_sim::{SEED_BASE_ENV, align_seed_base, campaign_seeds};
 
 const CLUSTERS: [&str; 2] = ["cluster-a", "cluster-b"];
 const BACKENDS_PER_CLUSTER: u16 = 4;
@@ -929,6 +932,12 @@ fn env_usize(key: &str) -> Option<usize> {
     env_u64(key).map(|v| v as usize)
 }
 
+/// First seed of a sweep: `SOZU_SIM_SEED_BASE`, rounded down to a multiple
+/// of four by [`align_seed_base`]; `0` when unset.
+fn seed_base() -> u64 {
+    env_u64(SEED_BASE_ENV).map_or(0, align_seed_base)
+}
+
 fn assert_no_failures(report: &SimulationReport) {
     if report.failed_runs != 0 {
         let errs: Vec<String> = report
@@ -974,13 +983,15 @@ fn backend_selection_simulation_seed_sweep() {
     let seeds = env_usize("SOZU_BACKEND_SELECTION_SIM_SEEDS")
         .unwrap_or(64)
         .max(64);
+    let base = seed_base();
+    eprintln!("== backend-selection sim sweep: {seeds} seeds from {base:#x} ==");
     let report = SimulationBuilder::new()
         .workload(BackendSelectionWorkload {
             steps,
             verbose: false,
             sink: None,
         })
-        .set_debug_seeds((0..seeds as u64).collect())
+        .set_debug_seeds(campaign_seeds(base, seeds))
         .set_iterations(seeds)
         .run_time_budget(RUN_BUDGET)
         .run()
