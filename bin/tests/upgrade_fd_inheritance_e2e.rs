@@ -51,10 +51,14 @@ use std::{
     net::{TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
+        unix::{net::UnixStream, process::CommandExt},
     },
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -155,40 +159,86 @@ fn wait_for_workers(config_path: &Path, before: &[u32]) -> Vec<u32> {
     }
 }
 
+/// How long `descriptors` keeps scanning a process whose descriptors close
+/// under each pass before it gives up.
+const SCAN_SETTLE: Duration = Duration::from_secs(5);
+
 /// Every socket inode and deleted file each process holds beyond its standard
 /// streams, as `(process label, fd, target)`. Every process listed here was
 /// settled before this call, so a descriptor that cannot be observed (the
 /// directory, an entry or a link) fails the test with its context instead of
 /// being skipped: an unobserved process proves nothing about leaks.
+///
+/// A settled process still closes descriptors in its own time. The main closes
+/// its end of the `sozu --json status` connection that `wait_for_workers` has
+/// just made only once it reads the client's EOF, after the CLI has exited, so
+/// a pass can list that descriptor and find it gone at `read_link` (ENOENT).
+/// Such a pass observed a close, not a leak, but it did not observe every
+/// descriptor either: the whole process is scanned again, until one pass reads
+/// every link it lists, and the result only ever comes from that complete pass.
+/// A leaked descriptor stays open, so it cannot hide behind a rescan.
 fn descriptors(step: &str, processes: &[(String, u32)]) -> Vec<(String, String, String)> {
     let mut found = Vec::new();
     for (label, pid) in processes {
-        let fd_dir = format!("/proc/{pid}/fd");
-        let entries = std::fs::read_dir(&fd_dir).unwrap_or_else(|error| {
-            panic!("{step}: {label} (pid {pid}): read_dir {fd_dir}: {error}")
-        });
-        for entry in entries {
-            let entry = entry.unwrap_or_else(|error| {
-                panic!("{step}: {label} (pid {pid}): read entry of {fd_dir}: {error}")
-            });
-            let fd = entry.file_name().to_string_lossy().into_owned();
-            // Standard input, output and error are inherited by design.
-            if matches!(fd.as_str(), "0" | "1" | "2") {
-                continue;
-            }
-            let target = std::fs::read_link(entry.path()).unwrap_or_else(|error| {
-                panic!(
-                    "{step}: {label} (pid {pid}): read_link {} (fd {fd}): {error}",
-                    entry.path().display()
-                )
-            });
-            let target = target.to_string_lossy().into_owned();
-            if target.starts_with("socket:[") || target.ends_with(" (deleted)") {
-                found.push((label.to_owned(), fd, target));
+        let deadline = Instant::now() + SCAN_SETTLE;
+        loop {
+            match scan_process(step, label, *pid) {
+                Ok(descriptors) => {
+                    found.extend(descriptors);
+                    break;
+                }
+                Err(closed) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{closed}, and no pass in {SCAN_SETTLE:?} read every descriptor it listed"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
     found
+}
+
+/// One pass of `descriptors` over `/proc/<pid>/fd`. `Err` names a descriptor
+/// the directory listed and `read_link` no longer found: the process closed it
+/// during the pass. Every other failure panics with its context.
+fn scan_process(
+    step: &str,
+    label: &str,
+    pid: u32,
+) -> Result<Vec<(String, String, String)>, String> {
+    let fd_dir = format!("/proc/{pid}/fd");
+    let entries = std::fs::read_dir(&fd_dir)
+        .unwrap_or_else(|error| panic!("{step}: {label} (pid {pid}): read_dir {fd_dir}: {error}"));
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| {
+            panic!("{step}: {label} (pid {pid}): read entry of {fd_dir}: {error}")
+        });
+        let fd = entry.file_name().to_string_lossy().into_owned();
+        // Standard input, output and error are inherited by design.
+        if matches!(fd.as_str(), "0" | "1" | "2") {
+            continue;
+        }
+        let target = match std::fs::read_link(entry.path()) {
+            Ok(target) => target,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(format!(
+                    "{step}: {label} (pid {pid}): fd {fd} closed while {fd_dir} was being read"
+                ));
+            }
+            Err(error) => panic!(
+                "{step}: {label} (pid {pid}): read_link {} (fd {fd}): {error}",
+                entry.path().display()
+            ),
+        };
+        let target = target.to_string_lossy().into_owned();
+        if target.starts_with("socket:[") || target.ends_with(" (deleted)") {
+            found.push((label.to_owned(), fd, target));
+        }
+    }
+    Ok(found)
 }
 
 /// Wait until the worker that accepted `probe` has closed its end of it.
@@ -198,10 +248,10 @@ fn descriptors(step: &str, processes: &[(String, u32)]) -> Vec<(String, String, 
 /// time. A probe dropped as soon as it connects therefore leaves the accepted
 /// socket in flight in a worker, and a scan that runs meanwhile can list its
 /// descriptor in `/proc/<pid>/fd` and see it gone at `read_link` (ENOENT): a
-/// closed descriptor, not a leak, yet `descriptors` rightly refuses to skip
-/// what it cannot observe. The worker's FIN, or its RST, reaches the probe
-/// only after that close, so reading the probe to its end orders every close
-/// before the scan.
+/// closed descriptor, not a leak, which `descriptors` answers with another
+/// pass rather than skip what it cannot observe. The worker's FIN, or its RST,
+/// reaches the probe only after that close, so reading the probe to its end
+/// orders every close before the scan, and the probes never cost a rescan.
 fn wait_for_worker_close(mut probe: TcpStream, address: std::net::SocketAddr) {
     probe
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -677,4 +727,36 @@ fn process_guard_kills_owned_group_descendant_when_the_test_panics() {
         !survived,
         "the guard left a descendant of its process group alive"
     );
+}
+
+#[test]
+fn a_descriptor_closed_during_the_scan_is_scanned_again() {
+    // A thread opens and closes socket pairs while this process scans its own
+    // `/proc/<pid>/fd`, so some scans list a descriptor that is gone by the
+    // time `read_link` reaches it, as the main's end of a finished `sozu
+    // status` connection can be.
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut pairs = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                drop(UnixStream::pair().expect("socket pair"));
+                pairs += 1;
+            }
+            pairs
+        })
+    };
+    let this_process = [("this test".to_owned(), std::process::id())];
+    let scanned = std::panic::catch_unwind(|| {
+        for _ in 0..500 {
+            descriptors("self scan", &this_process);
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+    let pairs = churn.join().expect("the churn thread");
+    assert!(pairs > 0, "the churn thread never opened a socket pair");
+    if let Err(panic) = scanned {
+        std::panic::resume_unwind(panic);
+    }
 }
