@@ -43,7 +43,7 @@
 # A third pass starts the instance `alt` of sozu@.service, with the drop-in as
 # shipped and its PID file at the unit's `PIDFile=`, in the instance's own
 # runtime directory, and checks that it answers on port 83, that a main
-# process upgrade leaves it running under the new main process, and that
+# process upgrade leaves it `active` under the new main process, and that
 # `systemctl stop` removes /run/sozu-alt. On a main upgrade the main process
 # systemd knows exits, and systemd reads `PIDFile=` to find the new one: when
 # it cannot, it stops the whole instance.
@@ -350,9 +350,12 @@ instance_scenario() {
     [ "$now" != 0 ] && [ "$now" != "$before" ] && [ "$now" = "$(cat "$pid_file" 2>/dev/null)" ]
   }
   wait_until "systemd to follow the instance's new main process" 20 instance_main_changed
-  # `reloading` is accepted beside `active`, as for sozu.service above.
-  state="$(systemctl is-active "$INSTANCE_UNIT" || true)"
-  [ "$state" = active ] || [ "$state" = reloading ] || fail "$INSTANCE_UNIT is '$state' after the main upgrade"
+  # As for sozu.service above, the old main hands the main PID over before it
+  # commits, so the instance is `active` again, not left `reloading` until
+  # systemd's reload timeout.
+  instance_is_active() { [ "$(systemctl is-active "$INSTANCE_UNIT" || true)" = active ]; }
+  wait_until "$INSTANCE_UNIT to be active again after the main upgrade" 10 instance_is_active
+  state=active
   wait_until "HTTP 200 on port $INSTANCE_PORT after the main upgrade" 10 http_answers "$INSTANCE_PORT"
   [ "$(systemctl show --property NRestarts --value "$INSTANCE_UNIT")" = 0 ] || fail "systemd restarted $INSTANCE_UNIT"
   say "   main upgrade: pid $before replaced by $(main_pid "$INSTANCE_UNIT"), unit $state"
