@@ -1,0 +1,161 @@
+[package]
+name = "sozu-lib"
+description = "sozu library to build hot reconfigurable HTTP reverse proxies"
+repository = "https://github.com/sozu-proxy/sozu"
+documentation = "https://docs.rs/sozu-lib"
+homepage = "https://sozu.io"
+version = "2.3.8"
+license = "AGPL-3.0"
+authors = [
+  "Clément Delafargue <clement@delafargue.name>",
+  "Geoffroy Couprie <geo.couprie@gmail.com>",
+  "Eloi Demolis <eloi.demolis@clever-cloud.com>",
+  "Emmanuel Bosquet <emmanuel.bosquet@clever-cloud.com>",
+  "Florentin Dubois <florentin.dubois@clever-cloud.com>",
+]
+categories = ["network-programming"]
+edition = "2024"
+rust-version = "1.98.0"
+include = [
+  "./README.md",
+  "Cargo.toml",
+  "build.rs",
+  "log_scanner.rs",
+  "src/**/*",
+  "/examples/*",
+  "benches/**/*",
+  "assets/certificate.pem",
+  "assets/certificate_chain.pem",
+  "assets/key.pem",
+  "assets/mtls/*.pem",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+aws-lc-rs = { workspace = true, optional = true }
+base64 = { workspace = true }
+cookie-factory = { workspace = true }
+hdrhistogram = { workspace = true }
+hex = { workspace = true }
+idna = { workspace = true }
+itoa = { workspace = true }
+kawa = { workspace = true, features = ["rc-alloc"] }
+libc = { workspace = true }
+memchr = { workspace = true }
+mio = { workspace = true, features = ["os-poll", "os-ext", "net"] }
+nom = { workspace = true, features = ["std"] }
+openssl = { workspace = true, optional = true }
+poule = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+regex = { workspace = true }
+ring = { workspace = true, optional = true }
+rustls = { workspace = true }
+rustls-openssl = { workspace = true, optional = true }
+rustls-webpki = { workspace = true }
+rusty_ulid = { workspace = true }
+sha2 = { workspace = true }
+slab = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+
+sozu-command-lib = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+quickcheck = { workspace = true }
+rand = { workspace = true }
+serial_test = { workspace = true }
+tiny_http = { workspace = true }
+
+[[bench]]
+name = "header_formatting"
+harness = false
+
+[[bench]]
+name = "h2_scheduling"
+harness = false
+
+[[bench]]
+name = "crypto_provider"
+harness = false
+
+[[bench]]
+name = "h2_stream_table"
+harness = false
+
+[[bench]]
+name = "local_drain"
+harness = false
+
+[[bench]]
+name = "router_lookup"
+harness = false
+
+[[bench]]
+name = "pool_checkin"
+harness = false
+
+[[bench]]
+name = "udp_flow_table"
+harness = false
+
+[features]
+# `crypto-aws-lc-rs` is enabled by default so `cargo {build,test} -p
+# sozu-lib` (no explicit features) compiles out of the box, with the same
+# provider as the `sozu` binary's own `default = ["jemallocator",
+# "crypto-aws-lc-rs"]` in `crates/bin/Cargo.toml`. The two defaults must agree:
+# a workspace-wide `cargo build` or `cargo test --workspace` unifies this
+# crate's features across every member, and a ring default here would
+# join the binary's aws-lc-rs and win the chain below. CI matrix jobs pass
+# `--no-default-features --features <provider>` to pick a specific
+# provider. When several provider features are enabled at once (e.g.
+# `cargo doc --all-features`, or `cargo build --features crypto-ring`
+# layered on top of the default `crypto-aws-lc-rs`), the precedence chain
+# in `crates/lib/src/crypto.rs` (`fips > ring > aws-lc-rs > openssl`) selects
+# deterministically. `fips` always wins so a `--features fips` binary
+# genuinely runs aws-lc-rs in FIPS mode rather than silently falling back
+# to ring.
+default = ["crypto-aws-lc-rs"]
+# Exposes `#[cfg(any(test, feature = "e2e-hooks"))]` test-injection APIs in
+# the mux layer (`Connection::new_h2_client` pool-failure injection,
+# `ConnectionH2::__test_set_last_stream_id`). Consumed by the `sozu-e2e`
+# crate so integration tests can drive FIX-18 / FIX-22 recipes without
+# starving the buffer pool or issuing 2³¹ real requests. Must NOT be
+# enabled in production builds.
+e2e-hooks = []
+# Compile-time crypto provider selection. At least one of crypto-ring /
+# crypto-aws-lc-rs / crypto-openssl must be enabled; crates/lib/src/crypto.rs
+# emits compile_error! when none are. When several are enabled at once
+# (notably under `cargo build --all-features` or when `--features
+# crypto-ring` is layered on top of the default `crypto-aws-lc-rs`), the
+# precedence chain in crypto.rs (`fips > ring > aws-lc-rs > openssl`)
+# selects deterministically. `fips` implies crypto-aws-lc-rs and enables
+# rustls's FIPS profile via aws-lc-rs's FIPS build (see rustls-0.23.38
+# Cargo.toml: fips = [aws_lc_rs, aws-lc-rs?/fips]); because `fips` wins
+# the chain, a `--features fips` binary always runs aws-lc-rs in FIPS
+# mode regardless of which other provider features are simultaneously
+# enabled.
+#
+# Each provider feature also enables the crate that generates the key of the
+# certificate served to a name no certificate covers
+# (`crypto::generate_p256_pkcs8`): the provider's own library, already in its
+# tree, so a build links no second crypto library for it.
+crypto-ring = ["rustls/ring", "dep:ring"]
+crypto-aws-lc-rs = ["rustls/aws-lc-rs", "dep:aws-lc-rs"]
+crypto-openssl = ["dep:rustls-openssl", "dep:openssl"]
+fips = ["crypto-aws-lc-rs", "rustls/fips"]
+# `debug!`/`trace!` are `macro_rules!` exported by `sozu-command-lib`; their
+# `cfg(feature = ...)` is evaluated in the crate that expands them. Forward both
+# so `sozu-command-lib`'s own call sites (channel, SCM socket, config) compile
+# in alongside this crate's, as `bin` and `e2e` already do.
+logs-debug = ["sozu-command-lib/logs-debug"]
+logs-trace = ["sozu-command-lib/logs-trace"]
+opentelemetry = []
+simd = ["kawa/simd"]
+splice = []
+tolerant-http1-parser = ["kawa/tolerant-parsing"]
+
+[badges]
+travis-ci = { repository = "sozu-proxy/sozu" }

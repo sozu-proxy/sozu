@@ -66,12 +66,12 @@ jobs:
           # The repo has no `[workspace.package]` table; each crate pins
           # its own `[package].version`. Validate every crate that tracks the
           # release version — the ten workspace members plus the
-          # out-of-workspace `fuzz/` crate — so a partial bump cannot ship.
-          # `sim/` and `fuzz/` went unchecked until 2.2.0, which is how 2.1.1
-          # shipped and then needed a follow-up commit to align `fuzz/`.
+          # out-of-workspace `crates/testing/fuzz/` crate — so a partial bump cannot ship.
+          # `crates/testing/sim/` and `crates/testing/fuzz/` went unchecked until 2.2.0, which is how 2.1.1
+          # shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
           set -euo pipefail
           fail=0
-          for manifest in bin/Cargo.toml lib/Cargo.toml command/Cargo.toml e2e/Cargo.toml sim/Cargo.toml poule/Cargo.toml sozu-client/Cargo.toml sozu-prometheus-connector/Cargo.toml sozu-pulsar-connector/Cargo.toml sozu-pki-connector/Cargo.toml fuzz/Cargo.toml; do
+          for manifest in crates/bin/Cargo.toml crates/lib/Cargo.toml crates/command/Cargo.toml crates/testing/e2e/Cargo.toml crates/testing/sim/Cargo.toml crates/poule/Cargo.toml crates/client/Cargo.toml crates/connectors/prometheus/Cargo.toml crates/connectors/pulsar/Cargo.toml crates/connectors/pki/Cargo.toml crates/testing/fuzz/Cargo.toml; do
             v=$(grep -m1 -oP '^[[:space:]]*version[[:space:]]*=[[:space:]]*"\K[^"]+' "${manifest}" || true)
             echo "${manifest}: ${v}"
             if [ "${v}" != "${EXPECTED}" ]; then
@@ -220,10 +220,10 @@ jobs:
           mkdir -p "${STAGE}"
           cp "target/${TARGET}/release/sozu" "${STAGE}/sozu"
           cp LICENSE "${STAGE}/LICENSE-AGPL3"
-          cp command/LICENSE-LGPL3 "${STAGE}/LICENSE-LGPL3"
+          cp crates/command/LICENSE-LGPL3 "${STAGE}/LICENSE-LGPL3"
           cp README.md "${STAGE}/README.md"
           cp CHANGELOG.md "${STAGE}/CHANGELOG.md"
-          # Use the packaging variant — `bin/config.toml` is the developer
+          # Use the packaging variant — `crates/bin/config.toml` is the developer
           # testing config and references `../lib/assets/*` paths absent
           # from the tarball; `os-build/config.toml` is the production-shaped
           # default already used by the Dockerfile.
@@ -240,8 +240,8 @@ jobs:
             https://github.com/sozu-proxy/sozu (commit tagged ${VERSION})
 
           The 'sozu' binary contains:
-            - sozu-lib (lib/) and sozu (bin/) — AGPL-3.0-or-later
-            - sozu-command-lib (command/) — LGPL-3.0-or-later
+            - sozu-lib (crates/lib/) and sozu (crates/bin/) — AGPL-3.0-or-later
+            - sozu-command-lib (crates/command/) — LGPL-3.0-or-later
 
           The full AGPL-3.0 license text is in this archive as LICENSE-AGPL3.
           The full LGPL-3.0 license text is in this archive as LICENSE-LGPL3.

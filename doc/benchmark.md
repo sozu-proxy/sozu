@@ -6,7 +6,7 @@ For debugging and optimization purposes.
 
 ### Create a config with an HTTP and an HTTPS listener
 
-Most defaults of `bin/config.toml` are sensible, copy them into `bin/my-config.toml`.
+Most defaults of `crates/bin/config.toml` are sensible, copy them into `crates/bin/my-config.toml`.
 An important value to tweak is `worker_count`. Testing the performance of one
 worker only seems ideal:
 
@@ -47,7 +47,7 @@ frontends = [
 ```
 
 or use the certificate and key and certificate chain of `config.toml`,
-present in `/lib/assets/`.
+present in `crates/lib/assets/`.
 But then you have to use `lolcatho.st` as a local domain,
 and be sure to have this lines in your `/etc/hosts`:
 
@@ -93,7 +93,7 @@ mv target/release/sozu $HOME/.cargo/bin/sozu-0.15.14
 Now you can run Sōzu in release mode:
 
 ```bash
-cd bin
+cd crates/bin
 sozu-0.15.14 --config my-config.toml start
 ```
 
@@ -291,10 +291,10 @@ connect(12, {sa_family=AF_INET, sin_port=htons(1052), sin_addr=inet_addr("127.0.
 > state machine became unreachable once `HttpStateMachine` gained its `Mux`
 > variant, and it was removed on 2026-09-20 (sozu#1346). On a current build the
 > same `connect` syscall is reached through `Mux::dial_backend`
-> (`lib/src/protocol/mux/mod.rs`), which calls `Router::backend_from_request`
-> (`lib/src/protocol/mux/router.rs`) — its only call site — lending it the
+> (`crates/lib/src/protocol/mux/mod.rs`), which calls `Router::backend_from_request`
+> (`crates/lib/src/protocol/mux/router.rs`) — its only call site — lending it the
 > `BackendSelector` whose `select` reserves a backend, then issues the
 > connect itself (sozu#1684), all under the mux `ready` pass. Routing itself decides one
 > step earlier, in `Router::plan_connect`
-> (`lib/src/protocol/mux/router.rs`), which performs no syscall at all. The
+> (`crates/lib/src/protocol/mux/router.rs`), which performs no syscall at all. The
 > technique this section teaches is unchanged.

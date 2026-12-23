@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:crates-directory -->
+
+### Changed
+
+- Every crate of the repository lives under `crates/`: `bin/`, `lib/`, `command/`, `poule/` and `sozu-client/` are now `crates/bin/`, `crates/lib/`, `crates/command/`, `crates/poule/` and `crates/client/`; the three connectors are `crates/connectors/{pki,prometheus,pulsar}/`; and `e2e/`, `sim/` and `fuzz/` are `crates/testing/{e2e,sim,fuzz}/`. Crate names, published packages, features and `target/release/sozu` do not change, and a Cargo `git` dependency finds its crate by name as before. The Dockerfile, RPM spec, PKGBUILD and release workflow of this repository follow the move; a build script of your own that reads a file by its path in the source tree (`bin/config.toml`, `lib/assets/…`, `command/assets/…`, `command/src/command.proto`) needs the new prefix. `cargo fuzz` now needs `--fuzz-dir crates/testing/fuzz`. Paths in the entries below are those of the time they were written.
+
 <!-- changelog-slot:vendored-crates-ci -->
 
 ### Changed

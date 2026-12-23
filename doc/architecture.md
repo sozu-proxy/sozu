@@ -16,7 +16,7 @@ All of the listening TCP sockets are opened with the [SO_REUSEPORT](https://lwn.
 External tools interact with the main process through a unix socket, and configuration change messages will be dispatched to the workers by the main.
 The configuration messages are "diffs", like "add a backend server", or "remove a HTTP frontend", instead of changing the whole configuration at once. This allows sōzu to be smarter about handling the configuration changes while under traffic.
 
-The configuration messages are transmitted in protobuf binary format, and they are defined in the [command library](https://github.com/sozu-proxy/sozu/tree/main/command). There are three possible message answers: processing (meaning the message has been received but the change is not active yet), failure or ok.
+The configuration messages are transmitted in protobuf binary format, and they are defined in the [command library](https://github.com/sozu-proxy/sozu/tree/main/crates/command). There are three possible message answers: processing (meaning the message has been received but the change is not active yet), failure or ok.
 
 The main exposes a unix socket for configuration instead of a HTTP server on localhost because unix socket access can be secured through file system permissions.
 
@@ -30,7 +30,7 @@ Mio provides a cross platform abstraction allowing callers to receive events, li
 
 Sōzu asks mio to send all the events of a socket in [edge triggered mode](http://man7.org/linux/man-pages/man7/epoll.7.html).
 That way, it only receives an event once, and stores it in a
-[`Readiness` struct](https://github.com/sozu-proxy/sozu/blob/main/lib/src/lib.rs).
+[`Readiness` struct](https://github.com/sozu-proxy/sozu/blob/main/crates/lib/src/lib.rs).
 It will then use that information and the "interest" (indicating if the current protocol state machine wants to read or write on the socket).
 
 Each socket event is returned with a `Token` indicating its index in a `Slab` data structure. A client session can have multiple sockets (typically, a front socket and a back socket).
@@ -43,15 +43,15 @@ Each proxy implementation (HTTP, HTTPS and TCP) will use in each client session 
 - once the handshake is done, upgrade to the HTTP protocol over the recently negotiated TLS stream
 - upgrade to websockets
 
-Each protocol will work with the `Readiness` structure to indicate if it wants to read or write on each socket. As an example, the [rustls based handshake](https://github.com/sozu-proxy/sozu/blob/main/lib/src/protocol/rustls.rs) is only interested in the frontend socket.
+Each protocol will work with the `Readiness` structure to indicate if it wants to read or write on each socket. As an example, the [rustls based handshake](https://github.com/sozu-proxy/sozu/blob/main/crates/lib/src/protocol/rustls.rs) is only interested in the frontend socket.
 
-A fourth proxy implementation, **UDP**, load-balances datagram traffic (DNS, syslog, NTP, generic UDP). It is connectionless, so it deliberately sits outside the per-session `accept()`/state-machine model above: a single listener socket serves many virtual 4-tuple *flows*, each with its own connected upstream socket for symmetric NAT return. The flow lifecycle, the userland-conntrack flow table, teardown, and the hardening rules are walked end-to-end (with symbol citations) in [`lib/src/protocol/udp/LIFECYCLE.md`](https://github.com/sozu-proxy/sozu/tree/main/lib/src/protocol/udp/LIFECYCLE.md). See also [`lib/src/protocol/udp`](https://github.com/sozu-proxy/sozu/tree/main/lib/src/protocol/udp) and the UDP sections of [`doc/configure.md`](configure.md).
+A fourth proxy implementation, **UDP**, load-balances datagram traffic (DNS, syslog, NTP, generic UDP). It is connectionless, so it deliberately sits outside the per-session `accept()`/state-machine model above: a single listener socket serves many virtual 4-tuple *flows*, each with its own connected upstream socket for symmetric NAT return. The flow lifecycle, the userland-conntrack flow table, teardown, and the hardening rules are walked end-to-end (with symbol citations) in [`crates/lib/src/protocol/udp/LIFECYCLE.md`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/udp/LIFECYCLE.md). See also [`crates/lib/src/protocol/udp`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/udp) and the UDP sections of [`doc/configure.md`](configure.md).
 
-They are all defined in [`lib/src/protocol`](https://github.com/sozu-proxy/sozu/tree/main/lib/src/protocol).
+They are all defined in [`crates/lib/src/protocol`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol).
 
 ### HTTP/2 and the Mux layer
 
-HTTP/2 support is implemented via a unified multiplexer (`Mux`) in `lib/src/protocol/mux/`.
+HTTP/2 support is implemented via a unified multiplexer (`Mux`) in `crates/lib/src/protocol/mux/`.
 The Mux layer handles both HTTP/1.1 and HTTP/2 connections through a `Connection` enum with
 `H1` and `H2` variants, enabling any combination of frontend and backend protocols.
 
@@ -314,7 +314,7 @@ stream there, and moved only by the backend connection. `Stream::split` and
 #### Module layout
 
 ```
-lib/src/protocol/mux/
+crates/lib/src/protocol/mux/
 ├── mod.rs                   Mux session state (SessionState impl), shared Context,
 │                            ready() loop, backend dial and registration
 ├── h1.rs                    ConnectionH1: the one active H1 stream, wired into Context
@@ -370,14 +370,14 @@ The rows above carry no line count on purpose. A size written here is a second
 copy of a number the tree already holds, nothing compares the two, and the copy
 this block used to carry had drifted on twelve of its thirteen rows
 ([#1520](https://github.com/sozu-proxy/sozu/issues/1520)). Run
-`wc -l lib/src/protocol/mux/*.rs` for the sizes at any HEAD. What that command
+`wc -l crates/lib/src/protocol/mux/*.rs` for the sizes at any HEAD. What that command
 cannot give you is the column to its right, so adding a module to this directory
 means adding its row here — an obligation no gate enforces either.
 
 #### Key design decisions
 
 The actively maintained on-branch reference for the mux is
-`lib/src/protocol/mux/LIFECYCLE.md`, which walks every state transition
+`crates/lib/src/protocol/mux/LIFECYCLE.md`, which walks every state transition
 with symbol citations (`Type::method` plus its file). What each step of a request still costs in
 system calls and allocations is in `doc/lifetime_of_a_session.md`, and how those costs were cut in
 `doc/hot_path_zero_copy.md`.
@@ -399,7 +399,7 @@ system calls and allocations is in `doc/lifetime_of_a_session.md`, and how those
   H2 readable and writable passes outside the normal epoll loop so it can observe
   final peer EOF / END_STREAM events, flush GOAWAY and TLS records, and prune
   stale stream mappings created by incomplete HEADERS blocks.
-- **H2 backend (h2c)**: Controlled by `cluster.http2` in `command/src/command.proto`.
+- **H2 backend (h2c)**: Controlled by `cluster.http2` in `crates/command/src/command.proto`.
   Sōzu speaks cleartext H2 to backends. The `:scheme` pseudo-header is derived from
   the frontend listener protocol (HTTP or HTTPS), not the backend connection.
   `cluster.http2` is a backend-capability hint only — it does NOT gate frontend H2.
@@ -429,13 +429,13 @@ system calls and allocations is in `doc/lifetime_of_a_session.md`, and how those
 
 ## Logging
 
-The [logger](https://github.com/sozu-proxy/sozu/tree/main/command/src/logging) is designed to reduce allocations and string interpolations, using Rust's formatting system. It can send logs on various backends: stdout, file, TCP, UDP, Unix sockets.
+The [logger](https://github.com/sozu-proxy/sozu/tree/main/crates/command/src/logging) is designed to reduce allocations and string interpolations, using Rust's formatting system. It can send logs on various backends: stdout, file, TCP, UDP, Unix sockets.
 
 The logger can be invoked through a thread local storage variable accessible from anywhere with logging macros.
 
 ## Metrics
 
-[Metrics](https://github.com/sozu-proxy/sozu/tree/main/lib/src/metrics) work like the logger, accessible from anywhere with macros and TLS. We support two "drains": one that sends the metrics on the networks with a statsd compatible protocol, and one aggregating metrics locally, to be queried through the configuration socket.
+[Metrics](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/metrics) work like the logger, accessible from anywhere with macros and TLS. We support two "drains": one that sends the metrics on the networks with a statsd compatible protocol, and one aggregating metrics locally, to be queried through the configuration socket.
 
 ## Events
 
@@ -449,7 +449,7 @@ different processes:
   a worker killed. Raised in the **main process**, where the configuration
   changes.
 
-Both travel as the same `Event` message (`command/src/command.proto`), and both
+Both travel as the same `Event` message (`crates/command/src/command.proto`), and both
 reach `SubscribeEvents` subscribers. Only the first kind reaches the dedicated
 events socket, and it does so as a richer `BackendEvent`.
 
@@ -460,9 +460,9 @@ already emits the matching metric:
 
 | Source | Symbol | Emits |
 |---|---|---|
-| Passive detection — connect and response failures seen on the data path | `publish_passive_outcome` (`lib/src/backends.rs`) | `BACKEND_DOWN`, `BACKEND_UP` |
-| Active health checks — the probe scheduler | `HealthChecker::record_check_result` (`lib/src/health_check.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
-| Cluster availability rollup | `BackendMap::record_cluster_availability` (`lib/src/backends.rs`) | `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED` |
+| Passive detection — connect and response failures seen on the data path | `publish_passive_outcome` (`crates/lib/src/backends.rs`) | `BACKEND_DOWN`, `BACKEND_UP` |
+| Active health checks — the probe scheduler | `HealthChecker::record_check_result` (`crates/lib/src/health_check.rs`) | `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY` |
+| Cluster availability rollup | `BackendMap::record_cluster_availability` (`crates/lib/src/backends.rs`) | `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED` |
 
 Detection is **per worker**: each worker runs its own health checker and its own
 passive accounting over its own connections. A cluster-scoped transition is
@@ -476,7 +476,7 @@ apart, or fold them itself.
 WORKER (one per process, single-threaded mio loop)
 │
 ├── publish_passive_outcome ─┐
-├── record_check_result ─────┼──▶ push_event (lib/src/server.rs)
+├── record_check_result ─────┼──▶ push_event (crates/lib/src/server.rs)
 └── record_cluster_availability ┘        │
                                          ▼
                                 QUEUE (thread-local VecDeque)
@@ -490,7 +490,7 @@ WORKER (one per process, single-threaded mio loop)
                                          │
 MAIN PROCESS                             ▼
                         CommandHub::handle_worker_response
-                        (bin/src/command/server.rs)
+                        (crates/bin/src/command/server.rs)
                         matches ContentType::Event before task correlation —
                         the id "EVENT" is deliberately unparseable by
                         parse_scatter_request_id, which is what marks it

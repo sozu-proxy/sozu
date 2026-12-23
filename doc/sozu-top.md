@@ -178,7 +178,7 @@ even after a hard crash.
   no keyboard input, and a fixed 80x24 frame instead of the terminal's
   size. It therefore runs without a controlling terminal (CI, a pipe,
   `ssh -T`); stdout receives the frames' ANSI escape sequences.
-- The `insta` snapshot tests under `bin/src/ctl/top/snapshots/`
+- The `insta` snapshot tests under `crates/bin/src/ctl/top/snapshots/`
   exercise every pane at 80x24 and 120x40; run with `cargo test
   -p sozu --features tui snapshot_tests`. Accept changes with
   `cargo insta review`.

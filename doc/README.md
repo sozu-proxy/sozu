@@ -80,10 +80,10 @@ choice between them is not stylistic. They govern prose inside Rust source too, 
 
 * **The prose names an item** — a function, method, struct, enum, field, constant or macro — so cite
   the *symbol*, qualified as `Type::method` so it stays greppable, with the file path and no line
-  number: `TcpSession::effective_session_address` (`lib/src/tcp.rs`). A symbol survives every
+  number: `TcpSession::effective_session_address` (`crates/lib/src/tcp.rs`). A symbol survives every
   edit above it.
 * **The prose means a specific statement or branch inside an item** — one `match` arm, one guard, one
-  log line — so cite a line or a range: `lib/src/tcp.rs:NNN-MMM, NNN-MMM`. Keep the path
+  log line — so cite a line or a range: `crates/lib/src/tcp.rs:NNN-MMM, NNN-MMM`. Keep the path
   repo-root-relative; a bare `manager.rs` is ambiguous in this tree. A second site in the same file
   may continue from the first without repeating the path — see
   [Continuing a citation without repeating the path](#continuing-a-citation-without-repeating-the-path).
@@ -136,7 +136,7 @@ So what shipped is the cheaper and stricter rule: **forbid the form**, do not re
 population had already been converted whole, so the rule started green and stays green by conversion
 rather than by renumbering. It scans every `*.rs` in the tree, and a cited path binds to the citing
 file's own directory first — which is how it reaches a bare `h1.rs:NNN` written from `mux/h2.rs`,
-the shape a grep keyed on a `lib/src/`-style prefix walks straight past. A citation naming no file
+the shape a grep keyed on a `crates/lib/src/`-style prefix walks straight past. A citation naming no file
 in this repository is left alone: the two `kawa` ones are a pinned dependency this tree does not
 edit, so nothing here can move them. The symbol form costs a reader one `git grep` and cannot drift
 at all.
@@ -151,7 +151,7 @@ An entry without a reason is an unreviewed silencing of the rule, exactly as for
 ### Continuing a citation without repeating the path
 
 Prose that names two sibling sites in one file reads badly if it spells the path twice, so the
-second may be written as a bare span — `` `lib/src/tcp.rs:NNN` and `:MMM` ``. The checker resolves
+second may be written as a bare span — `` `crates/lib/src/tcp.rs:NNN` and `:MMM` ``. The checker resolves
 the bare half by inheriting the path from the citation **earlier on the same source line**, and
 then subjects it to every rule the written-out half gets — with one exception, at the end of this
 section.
@@ -441,7 +441,7 @@ The same command carries a second, independent rule, for the citation form that 
 prose naming a **test** as its evidence — "`<name>` pinned the defect", "see `<name>` for the exact
 semantics". That form rots the same way a line number does, and more quietly: in
 [sozu-proxy/sozu#1380][test-cit] three test names were cited as evidence in six places — in
-`CHANGELOG.md`, in `lib/src/router/mod.rs`, in `lib/src/tcp.rs` and in an e2e module preamble — and
+`CHANGELOG.md`, in `crates/lib/src/router/mod.rs`, in `crates/lib/src/tcp.rs` and in an e2e module preamble — and
 none of the three had a definition anywhere in the repository.
 
 The rule is: a backticked identifier that looks like a test name, in prose that is talking about
@@ -478,7 +478,7 @@ as authoritative — a reader who copies it assumes the compile error is theirs.
 A fenced block closes that by naming the lines it quotes, in the info string, after the language:
 
 ````markdown
-```rust lib/src/protocol/mux/hpack_state.rs:138-148
+```rust crates/lib/src/protocol/mux/hpack_state.rs:138-148
 pub(super) fn shrink_converter_buffers(&mut self) {
     if self.converter_buf.capacity() > 16_384 {
         self.converter_buf.shrink_to(4096);
@@ -491,7 +491,7 @@ pub(super) fn shrink_converter_buffers(&mut self) {
 The checker reads those lines and compares them to the block, line by line. Comparison is on the
 **stripped** line, matching the drift rule, so the indentation a quote loses when it leaves an `impl`
 block is not a mismatch — every other character is. A citation may carry several spans
-(`lib/src/protocol/mux/hpack_state.rs:138-148, 157`), and the block must then be their concatenation
+(`crates/lib/src/protocol/mux/hpack_state.rs:138-148, 157`), and the block must then be their concatenation
 in order. There is no elision
 syntax, on purpose.
 
@@ -583,14 +583,14 @@ One surface gap is known and left open on purpose. The line-citation rules RESOL
 `CHANGELOG.md`. Aligning the resolver with them was measured on `265d895d`: it adds 195 citations
 across 190 files and **50** pre-existing failures, 27 of them in `CHANGELOG.md`, which is an
 append-only record of the tree as it stood at each release and must not be renumbered to satisfy a
-guard. That repair is its own changeset, and it would not reach `e2e/COVERAGE.md` either — no rule
+guard. That repair is its own changeset, and it would not reach `crates/testing/e2e/COVERAGE.md` either — no rule
 reads that file today.
 
 The comment rule does not close that gap and does not try to. It reads every `*.rs` and **forbids**
 rather than resolves, so it imports none of those 50: it asks for no number to be correct, only for
 no number to be there. `CHANGELOG.md` stays outside it for the reason above — a quoted tool
 transcript in a release entry is a record of what a command printed on the day it ran, and a rule
-that made it fail would be asking for the record to be rewritten. `e2e/COVERAGE.md` stays outside
+that made it fail would be asking for the record to be rewritten. `crates/testing/e2e/COVERAGE.md` stays outside
 every rule here, unchanged.
 
 [cmt]: https://github.com/sozu-proxy/sozu/issues/1473
@@ -628,8 +628,8 @@ every rule here, unchanged.
 [ws]: ./why_you_should_use.md
 [r]: ./recipes.md
 [h2]: ./h2_mux_internals.md
-[h2lc]: ../lib/src/protocol/mux/LIFECYCLE.md
-[udplc]: ../lib/src/protocol/udp/LIFECYCLE.md
+[h2lc]: ../crates/lib/src/protocol/mux/LIFECYCLE.md
+[udplc]: ../crates/lib/src/protocol/udp/LIFECYCLE.md
 [hc]: ./health_checks.md
 [li]: ./lifetime_of_a_session.md
 [hp]: ./hot_path_zero_copy.md

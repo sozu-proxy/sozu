@@ -20,11 +20,11 @@ Three public bodies of work shape the doctrine and are cited throughout:
   of a failing seed. <https://apple.github.io/foundationdb/testing.html>
 - **`moonpool-sim`** — a deterministic-simulation engine that brings the
   FoundationDB approach (seeded RNG, virtual clock, in-process network) to Rust.
-  Sōzu uses it for the UDP core simulation, hosted in the **`sim/` (`sozu-sim`)**
-  crate (`sim/tests/udp_simulation.rs`): the workload runs as an `async` moonpool
+  Sōzu uses it for the UDP core simulation, hosted in the **`crates/testing/sim/` (`sozu-sim`)**
+  crate (`crates/testing/sim/tests/udp_simulation.rs`): the workload runs as an `async` moonpool
   task that draws from moonpool's RNG, advances its virtual clock, and steps the
-  **synchronous** sans-io `UdpManager` between awaits, so `lib/` stays async-free
-  (moonpool/tokio are `sim/` dev-dependencies only). The engine requires
+  **synchronous** sans-io `UdpManager` between awaits, so `crates/lib/` stays async-free
+  (moonpool/tokio are `crates/testing/sim/` dev-dependencies only). The engine requires
   `--cfg tokio_unstable` (it seeds tokio's runtime RNG via `RngSeed` for scheduler
   determinism), but **scoped to the sim build only**: the moonpool dev-deps sit
   under `[target.'cfg(tokio_unstable)'.dev-dependencies]` and the test is
@@ -32,7 +32,7 @@ Three public bodies of work shape the doctrine and are cited throughout:
   `sozu-sim` as an empty 0-test binary and the flag never touches the rest of the
   workspace; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
   This **replaced** the earlier handmade direct-seeded loop (formerly
-  `lib/tests/udp_simulation.rs`); the in-source `check_invariants()` sweep
+  `crates/lib/tests/udp_simulation.rs`); the in-source `check_invariants()` sweep
   (`manager.rs`/`flow.rs`) and the `fuzz_udp_flow` target remain the
   harness-independent safety net and are exercised on every debug build.
   <https://crates.io/crates/moonpool-sim>
@@ -54,7 +54,7 @@ forbids.
 state machine with no socket, no `Instant::now()` on the datapath, and no `rand`
 — time is an injected `now: Instant` and any hashing seed is injected at
 construction. The UDP load-balancing core
-(`lib/src/protocol/udp/{manager,flow}.rs`) is built exactly this way. Purity is
+(`crates/lib/src/protocol/udp/{manager,flow}.rs`) is built exactly this way. Purity is
 what makes *bit-for-bit deterministic replay* possible: the same seed always
 produces the same run, so any failure reproduces exactly.
 
@@ -82,45 +82,45 @@ catching.
 
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
-| **Unit** | `#[cfg(test)] mod tests` beside each module in `lib/src/**`, `command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `sozu-client/src/**` and the three connectors' `src/**`, plus `poule/test/{test,buffer}.rs` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors and `poule`, in a default cell and an `--all-features` one. `default-members` leaves four of the five out of a bare `cargo test`, so reach them with `-p` locally | yes |
-| **Unit (connector)** | `#[cfg(test)] mod tests` in `sozu-prometheus-connector/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
-| **Integration / e2e** | `e2e/src/tests/*` (registered in `e2e/src/tests/mod.rs`), mocks in `e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
-| **Real gRPC e2e** | `e2e/src/tests/grpc_tests.rs` + `e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
-| **Fuzz** | `fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target on every push/PR); `#[ignore]`-style runtime skip when prereqs absent | yes (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
-| **Deterministic simulation** | `sim/tests/h2_simulation.rs` (`sozu-sim`, moonpool-sim) — the byte-in / byte-out H2 core (`ConnectionH2`) driven over two in-memory byte queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) C4 | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, modest sweep); widened via `SOZU_H2_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `sim/tests/udp_simulation.rs` (`sozu-sim`, moonpool-sim) | `RUSTFLAGS="--cfg tokio_unstable"` (scoped to the sim — cfg-gated, off by default) | per-PR `udp-simulation` job (modest sweep, seeds `0..n`) + nightly deep swarm from a fresh seed base each run; widened via env knobs | yes |
-| **Deterministic simulation** | `sim/tests/backend_selection_sim.rs` (`sozu-sim`, moonpool-sim) — HTTP backend selection through `Router::backend_from_request` and a selector the harness owns over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, 64 seeds) + nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (8192 seeds); widened via `SOZU_BACKEND_SELECTION_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `sim/tests/tcp_preread_sim.rs` (`sozu-sim`, moonpool-sim) — TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, added step, modest sweep) + nightly `tcp-preread-simulation-sweep` job in `simulation-sweep.yml` (deep swarm); widened via `SOZU_TCP_PREREAD_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `sim/tests/metrics_lease_sim.rs` (`sozu-sim`, moonpool-sim) — metrics cardinality-lease core (`Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) | same `--cfg tokio_unstable` gating as above | nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (4096 seeds); no per-PR job; widened via `SOZU_METRICS_LEASE_SIM_*` env knobs | nightly only (see this section's closing note) |
-| **Deterministic simulation** | `sim/tests/mutable_commands_simulation.rs` (`sozu-sim`, moonpool-sim) — all 30 persisted `ConfigState` mutation verbs, refusal atomicity, direct map invariants, and diff replay | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, dedicated bounded 16 × 100 step) + nightly `simulation-sweeps` matrix (64 consecutive 16-seed campaigns); replay via `SOZU_MUTABLE_COMMANDS_SIM_*` | yes |
-| **Regression guards** | `lib/tests/log_layout.rs` | nothing | runs in `cargo test -p sozu-lib`; build-time `cargo:warning=` echo from `lib/build.rs` | yes |
+| **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, plus `crates/poule/test/{test,buffer}.rs` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors and `poule`, in a default cell and an `--all-features` one. `default-members` leaves four of the five out of a bare `cargo test`, so reach them with `-p` locally | yes |
+| **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
+| **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
+| **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
+| **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target on every push/PR); `#[ignore]`-style runtime skip when prereqs absent | yes (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
+| **Deterministic simulation** | `crates/testing/sim/tests/h2_simulation.rs` (`sozu-sim`, moonpool-sim) — the byte-in / byte-out H2 core (`ConnectionH2`) driven over two in-memory byte queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) C4 | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, modest sweep); widened via `SOZU_H2_SIM_*` env knobs | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/udp_simulation.rs` (`sozu-sim`, moonpool-sim) | `RUSTFLAGS="--cfg tokio_unstable"` (scoped to the sim — cfg-gated, off by default) | per-PR `udp-simulation` job (modest sweep, seeds `0..n`) + nightly deep swarm from a fresh seed base each run; widened via env knobs | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/backend_selection_sim.rs` (`sozu-sim`, moonpool-sim) — HTTP backend selection through `Router::backend_from_request` and a selector the harness owns over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, 64 seeds) + nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (8192 seeds); widened via `SOZU_BACKEND_SELECTION_SIM_*` env knobs | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/tcp_preread_sim.rs` (`sozu-sim`, moonpool-sim) — TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, added step, modest sweep) + nightly `tcp-preread-simulation-sweep` job in `simulation-sweep.yml` (deep swarm); widened via `SOZU_TCP_PREREAD_SIM_*` env knobs | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/metrics_lease_sim.rs` (`sozu-sim`, moonpool-sim) — metrics cardinality-lease core (`Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) | same `--cfg tokio_unstable` gating as above | nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (4096 seeds); no per-PR job; widened via `SOZU_METRICS_LEASE_SIM_*` env knobs | nightly only (see this section's closing note) |
+| **Deterministic simulation** | `crates/testing/sim/tests/mutable_commands_simulation.rs` (`sozu-sim`, moonpool-sim) — all 30 persisted `ConfigState` mutation verbs, refusal atomicity, direct map invariants, and diff replay | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, dedicated bounded 16 × 100 step) + nightly `simulation-sweeps` matrix (64 consecutive 16-seed campaigns); replay via `SOZU_MUTABLE_COMMANDS_SIM_*` | yes |
+| **Regression guards** | `crates/lib/tests/log_layout.rs` | nothing | runs in `cargo test -p sozu-lib`; build-time `cargo:warning=` echo from `crates/lib/build.rs` | yes |
 
 Notes:
 
 - An integration-test file gated as a whole on a Cargo feature declares the
   same condition with `required-features` on its `[[test]]` target, so Cargo
   omits it from builds without the feature instead of emitting an empty 0-test
-  executable. `bin/tests/sozu_top_e2e.rs` is `#![cfg(feature = "tui")]` and its
-  target in `bin/Cargo.toml` requires `tui`. A gate on a non-feature `cfg`
-  (`target_os = "linux"` in `bin/tests/*`, `tokio_unstable` in `sim/tests/*`)
+  executable. `crates/bin/tests/sozu_top_e2e.rs` is `#![cfg(feature = "tui")]` and its
+  target in `crates/bin/Cargo.toml` requires `tui`. A gate on a non-feature `cfg`
+  (`target_os = "linux"` in `crates/bin/tests/*`, `tokio_unstable` in `crates/testing/sim/tests/*`)
   has no manifest equivalent and still builds an empty executable where it is
   off.
 - The e2e suite includes H1/H2/TLS/TCP/UDP coverage plus targeted security and
-  feature suites; see `e2e/src/tests/mod.rs` for the full module list
+  feature suites; see `crates/testing/e2e/src/tests/mod.rs` for the full module list
   (`h2_tests`, `h2_security_*`, `mux_tests`, `tls_tests`, `tcp_tests`,
   `tcp_sni_tests` (SNI+ALPN passthrough routing, #1279), `udp_tests`,
   `command_channel_security_tests`, `listener_update_tests`, …).
-- The TCP SNI-preread sans-io core (`lib/src/protocol/tcp_preread/{mod,shell}.rs`)
+- The TCP SNI-preread sans-io core (`crates/lib/src/protocol/tcp_preread/{mod,shell}.rs`)
   follows the same unit-test + assertion-density pattern as the UDP core (§4):
   a `decided`/`deadline` latch, a `check_invariants()` sweep run at both ends of
   `handle_input`, and one unit test per reachable `RejectReason` variant. See
-  `lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
-- `sim/tests/h2_simulation.rs` runs per-PR as a step of the `udp-simulation`
+  `crates/lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
+- `crates/testing/sim/tests/h2_simulation.rs` runs per-PR as a step of the `udp-simulation`
   job, beside the UDP and TCP-preread sweeps, and nightly in the
   `simulation-sweeps` matrix of `simulation-sweep.yml` (8192 seeds), with the
   metrics-lease, backend-selection and mutable-command sweeps.
-- `sim/tests/metrics_lease_sim.rs` runs nightly only, in that matrix. A
+- `crates/testing/sim/tests/metrics_lease_sim.rs` runs nightly only, in that matrix. A
   per-PR `metrics-lease-simulation` step beside the others in `udp-simulation`
   is still proposed, not added: run it by hand with the command in "Targeted
   runs" when a change touches `sozu_lib::metrics::Aggregator`.
@@ -140,41 +140,41 @@ Notes:
   exists only in the debug replay postcondition of `diff`; it does not reorder
   storage or request emission.
 - **Allocation budgets.** `sozu-lib`'s unit-test binary has exactly one
-  counting global allocator, `test_allocations` in `lib/src/lib.rs`, and every
+  counting global allocator, `test_allocations` in `crates/lib/src/lib.rs`, and every
   unit test that pins a heap-allocation count uses it: take
   `crate::test_allocations::allocations()` before and after the code under
   test and assert on the difference. The counter is thread-local, so the
   harness's other test threads cannot pollute a measurement. Never add a
-  second `#[global_allocator]` under `#[cfg(test)]` anywhere in `lib/src`: a
+  second `#[global_allocator]` under `#[cfg(test)]` anywhere in `crates/lib/src`: a
   binary accepts one, and the test build fails with "cannot define multiple
   global allocators" even when both changes merge without a textual conflict.
   Current users: `a_redial_of_an_interned_backend_allocates_nothing`
-  (`lib/src/protocol/mux/mod.rs`, [#1564](https://github.com/sozu-proxy/sozu/issues/1564)),
+  (`crates/lib/src/protocol/mux/mod.rs`, [#1564](https://github.com/sozu-proxy/sozu/issues/1564)),
   `a_request_on_a_reused_backend_connection_allocates_nothing` and
-  `stamping_a_dialled_backend_allocates_nothing` (`lib/src/protocol/mux/router.rs`,
+  `stamping_a_dialled_backend_allocates_nothing` (`crates/lib/src/protocol/mux/router.rs`,
   [#1579](https://github.com/sozu-proxy/sozu/issues/1579)),
-  `a_sharded_selection_allocates_nothing` (`lib/src/backends.rs`,
+  `a_sharded_selection_allocates_nothing` (`crates/lib/src/backends.rs`,
   [#524](https://github.com/sozu-proxy/sozu/issues/524)),
-  `deriving_an_affinity_key_allocates_nothing` (`lib/src/protocol/mux/router.rs`,
+  `deriving_an_affinity_key_allocates_nothing` (`crates/lib/src/protocol/mux/router.rs`,
   [#524](https://github.com/sozu-proxy/sozu/issues/524)),
-  `creating_a_debug_history_allocates_nothing` (`lib/src/protocol/mux/debug.rs`,
+  `creating_a_debug_history_allocates_nothing` (`crates/lib/src/protocol/mux/debug.rs`,
   [#1585](https://github.com/sozu-proxy/sozu/issues/1585)), and
-  `steady_state_emission_does_not_allocate` (`lib/src/metrics/local_drain.rs`),
+  `steady_state_emission_does_not_allocate` (`crates/lib/src/metrics/local_drain.rs`),
   all held at zero. When the code under test triggers bookkeeping that
   allocates for reasons of its own, measure that bookkeeping alone as a
   control and assert on the difference, as the reused-connection test does.
   `a_routed_request_on_a_reused_backend_connection_copies_no_cluster_id`
-  (`lib/src/protocol/mux/router.rs`) and
+  (`crates/lib/src/protocol/mux/router.rs`) and
   `a_tree_lookup_allocates_nothing_past_its_route_result`
-  (`lib/src/router/mod.rs`, [#1589](https://github.com/sozu-proxy/sozu/issues/1589))
+  (`crates/lib/src/router/mod.rs`, [#1589](https://github.com/sozu-proxy/sozu/issues/1589))
   are of that kind: the first controls only for the debug build's
   `DebugEvent::Str` history push, so any allocation in routing or in the
   per-(cluster, source-IP) gate fails it; the second only for building the
   `RouteResult`, whose cluster id is a shared handle rather than a copy. A budget measured through the public API lives in its own
-  `lib/tests/` binary with its own allocator instead, as
-  `lib/tests/backend_selection.rs` does.
+  `crates/lib/tests/` binary with its own allocator instead, as
+  `crates/lib/tests/backend_selection.rs` does.
 - **Router hostname resolution is unit-tested with `quickcheck`**
-  (`lib/src/router/mod.rs`,
+  (`crates/lib/src/router/mod.rs`,
   `qc_router_hostname_resolution_matches_the_documented_semantics`), on top of
   the example-based regression tests pinning individual fixed bugs. The
   property is checked against an ORACLE independent of `pattern_trie` —
@@ -196,11 +196,11 @@ Notes:
   `doc/configure.md`'s own prose because that prose was itself added by the
   sozu#1356 fix, so that half is a shared convention rather than an
   independent spec — the case-folding half is genuinely RFC 9110 §4.2.3
-  derived. `lib/src/router/pattern_trie.rs`'s `qc_insert` is the same
+  derived. `crates/lib/src/router/pattern_trie.rs`'s `qc_insert` is the same
   technique applied to raw trie insert/lookup, independent of routing
   semantics.
 - **H2 HEADERS+CONTINUATION reassembly is unit-tested with `quickcheck`**
-  (`lib/src/protocol/mux/h2.rs`,
+  (`crates/lib/src/protocol/mux/h2.rs`,
   `reassembly_property::qc_h2_header_reassembly_survives_interleaved_control_frame_flushes`),
   on top of three example-based pinning tests for the individual fixed bugs
   (`a_legitimate_continuation_survives_an_unrelated_window_update_flush` #1397,
@@ -231,7 +231,7 @@ Notes:
   `a_refused_stream_keeps_the_hpack_decoder_in_sync` and
   `a_refused_padded_prioritized_stream_keeps_the_hpack_decoder_in_sync`.
 - **The H2 write pass's HPACK encoder is unit-tested with `quickcheck`**
-  (`lib/src/protocol/mux/h2.rs`,
+  (`crates/lib/src/protocol/mux/h2.rs`,
   `write_pass_property::qc_one_write_pass_prefixes_its_first_header_block_only`),
   on top of the example-based
   `one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder`.
@@ -253,7 +253,7 @@ Notes:
   second, which a generated table size small enough to evict the dynamic table
   would make untrue.
 - **RFC 9218 §4 incremental scheduler fairness is unit-tested with `quickcheck`**
-  (`lib/src/protocol/mux/h2_scheduler.rs`,
+  (`crates/lib/src/protocol/mux/h2_scheduler.rs`,
   `fairness_property::qc_incremental_leadership_visits_every_peer_once_per_cycle`),
   on top of the example-based
   `incremental_leadership_rotates_one_position_per_pass` and
@@ -285,7 +285,7 @@ Notes:
   `h2_correctness_tests.rs`'s `test_h2_per_bucket_incremental_rotation`. See
   LIFECYCLE.md invariant 26. Each test carries a `TO SEE THIS RED` recipe
   naming the statement to mutate and the panic it produces.
-- `e2e/src/tests/fuzz_tests.rs` is a thin integration wrapper that shells out to
+- `crates/testing/e2e/src/tests/fuzz_tests.rs` is a thin integration wrapper that shells out to
   the four fuzz targets for 10 s each. It *skips gracefully* (prints a notice,
   returns clean) when the nightly toolchain or `cargo-fuzz` is missing, so the
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
@@ -373,7 +373,7 @@ its normal timeout, request/response cap, listener shutdown or explicit drain.
 
 ### Simulation sweep + single-seed replay
 
-The UDP simulator reads four env knobs (`sim/tests/udp_simulation.rs`,
+The UDP simulator reads four env knobs (`crates/testing/sim/tests/udp_simulation.rs`,
 `doc/udp_simulation.md`):
 
 | env var | effect |
@@ -406,7 +406,7 @@ and a failing seed found from any base replays with the harness's own
 mutable-command simulator, whose campaign is capped at 16 seeds: it is the only
 way that harness reaches a seed past 15.
 
-The TCP SNI-preread simulator (`sim/tests/tcp_preread_sim.rs`) mirrors the
+The TCP SNI-preread simulator (`crates/testing/sim/tests/tcp_preread_sim.rs`) mirrors the
 same replay/sweep contract under its own env-var namespace
 (`SOZU_TCP_PREREAD_SIM_SEED` / `_SEEDS` / `_STEPS`, default 256 seeds × 48
 connections per seed):
@@ -416,7 +416,7 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_TCP_PREREAD_SIM_SEED=0xdeadbeef \
   cargo test -p sozu-sim --test tcp_preread_sim
 ```
 
-The metrics cardinality-lease simulator (`sim/tests/metrics_lease_sim.rs`,
+The metrics cardinality-lease simulator (`crates/testing/sim/tests/metrics_lease_sim.rs`,
 `sozu_lib::metrics::Aggregator`'s `lease_apply`/`lease_clear`/`lease_tick`
 plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) mirrors
 the same contract under `SOZU_METRICS_LEASE_SIM_SEED` / `_SEEDS` / `_STEPS`
@@ -428,7 +428,7 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_METRICS_LEASE_SIM_SEED=0xdeadbeef \
 ```
 
 The persisted mutable-command simulator
-(`sim/tests/mutable_commands_simulation.rs`) starts every run with fixed
+(`crates/testing/sim/tests/mutable_commands_simulation.rs`) starts every run with fixed
 accepted cases for all 30 `ConfigState` mutation verbs, including the two
 client-auth HTTPS compatibility verbs. It independently checks stored cluster,
 backend, listener, frontend, certificate and health-check content; rejected
@@ -449,7 +449,7 @@ RUSTFLAGS="--cfg tokio_unstable" SOZU_MUTABLE_COMMANDS_SIM_SEED=0xdeadbeef \
   cargo test -p sozu-sim --test mutable_commands_simulation -- --nocapture
 ```
 
-The H2-core simulator (`sim/tests/h2_simulation.rs`, `ConnectionH2` driven
+The H2-core simulator (`crates/testing/sim/tests/h2_simulation.rs`, `ConnectionH2` driven
 byte-in / byte-out over two in-memory queues) mirrors the same contract under `SOZU_H2_SIM_SEED` / `_SEEDS` / `_STEPS` (default 256 seeds ×
 400 client actions):
 
@@ -463,7 +463,7 @@ state: byte-identical replay of one seed plus divergence across seeds; the
 request ULID the core mints being a pure function of the seed; the
 stream-idle deadline holding through every millisecond of `crate::timer`'s
 documented `(delay_ms + tick_ms/2) mod tick_ms` earliness window (see
-`duration_to_tick` in `lib/src/timer.rs`) and retiring the stream only strictly
+`duration_to_tick` in `crates/lib/src/timer.rs`) and retiring the stream only strictly
 past it; the concurrent-stream ceiling under one-octet reads and one-octet
 writes; and per-stream inbound flow-control credit matching, exactly, the octets
 the peer spent on that stream while frame headers straddle reads.
@@ -492,7 +492,7 @@ connection-level flow-control property asserting what the code does today.** The
 original goes back in, in its original form, once enforcement lands: #1488's
 decision was to document the gap rather than close it, and the full statement of
 what the advertised value does and does not mean lives in
-`lib/src/protocol/mux/h2_flow_control.rs`'s module doc and in
+`crates/lib/src/protocol/mux/h2_flow_control.rs`'s module doc and in
 `doc/h2_mux_internals.md`.
 
 The request-id property is deliberately a SECOND test rather than a widening of
@@ -500,7 +500,7 @@ the replay one, and the split is the lesson worth carrying to a fifth simulator.
 The replay trace excludes `Ulid`-shaped values by contract, so it stayed green
 while `ConnectionH2::create_stream` still called `Ulid::generate()` — a wall-clock
 read and a random draw that `rusty_ulid` performs inside its own crate, invisible
-to every `Instant::now` / `SystemTime::now` / `rand` sweep of `lib/src/protocol/mux/`.
+to every `Instant::now` / `SystemTime::now` / `rand` sweep of `crates/lib/src/protocol/mux/`.
 A trace that omits a value cannot testify about it. When a core's observable
 surface is split into more than one digest, each one needs its own guard, and a
 digest's exclusions are part of its contract rather than an implementation detail
@@ -516,16 +516,16 @@ before extending the file.
 ### Fuzzing
 
 ```bash
-# From inside fuzz/ (requires cargo-fuzz + nightly):
-cargo +nightly fuzz run fuzz_frame_parser
-cargo +nightly fuzz run fuzz_hpack_decoder
-cargo +nightly fuzz run fuzz_hpack_roundtrip
-cargo +nightly fuzz run fuzz_udp_flow
-cargo +nightly fuzz run fuzz_tcp_clienthello
-cargo +nightly fuzz run fuzz_command_channel
+# From the repository root (requires cargo-fuzz + nightly):
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_roundtrip
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
 
 # Bounded run (what the e2e wrapper and CI do):
-cargo +nightly fuzz run fuzz_frame_parser -- -max_total_time=300
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -max_total_time=300
 ```
 
 ---
@@ -542,12 +542,12 @@ a state machine, the mux, or the command channel:
 - **Pair assertions (positive + negative space).** Assert what you expect *and*
   what you forbid. A teardown reason is returned **iff** a cap is truly
   exhausted; a flow within both caps must **not** report a cap-driven teardown.
-  See `UdpFlow::teardown_reason` (`lib/src/protocol/udp/flow.rs`), which asserts
+  See `UdpFlow::teardown_reason` (`crates/lib/src/protocol/udp/flow.rs`), which asserts
   both directions of the boundary.
 - **A `check_invariants()` full-sweep post-condition** at the end of every public
   state-machine entry point. `UdpManager` runs `check_invariants()` (via the
   `debug_assert_invariants()` wrapper) at the tail of `handle_input` and
-  `handle_timeout` (`lib/src/protocol/udp/manager.rs`), so the *entire* data
+  `handle_timeout` (`crates/lib/src/protocol/udp/manager.rs`), so the *entire* data
   structure is revalidated after every mutation, not just the field that changed.
 - **`debug_assert!`, not `assert!`, on the datapath.** `debug_assert!` is
   compiled out in release, so it lives in every test/e2e/fuzz/dev build and
@@ -566,10 +566,10 @@ introduce and expensive to debug from a symptom.
 
 ### Worked example: the UDP core
 
-`lib/src/protocol/udp/{manager,flow}.rs` is the reference. `flow.rs` carries 12
+`crates/lib/src/protocol/udp/{manager,flow}.rs` is the reference. `flow.rs` carries 12
 `debug_assert`s and `manager.rs` carries 45, including the full
 `check_invariants()` sweep. The invariants `UdpManager::check_invariants`
-enforces (`lib/src/protocol/udp/manager.rs`):
+enforces (`crates/lib/src/protocol/udp/manager.rs`):
 
 1. **Table → slab consistency** — every `FlowId` in the routing table points at a
    live slab slot (no dangling keys).
@@ -611,7 +611,7 @@ stale expiry is defeated by deadline revalidation in
 
 ## 5. Deterministic simulation
 
-`sim/tests/udp_simulation.rs` (the `sozu-sim` crate) is a VOPR/FoundationDB-style
+`crates/testing/sim/tests/udp_simulation.rs` (the `sozu-sim` crate) is a VOPR/FoundationDB-style
 deterministic simulation of the sans-io UDP core, driven by the
 [`moonpool-sim`](https://crates.io/crates/moonpool-sim) engine. The full design is
 in `doc/udp_simulation.md`; the essentials:
@@ -739,7 +739,7 @@ The pattern generalizes to any pure state machine. To add one:
    at construction; remove `Instant::now()` and `rand` from the datapath.
 2. **Pack it with assertions** plus a `check_invariants()` full sweep at the end
    of every public mutating entry point (§4).
-3. **Write a moonpool `Workload`** in the `sozu-sim` crate (`sim/tests/`): take the
+3. **Write a moonpool `Workload`** in the `sozu-sim` crate (`crates/testing/sim/tests/`): take the
    clock + RNG from `SimContext` (`ctx.time()` / `ctx.random()`), step the
    synchronous core between awaits, bias a weighted action grammar toward the
    adversarial transitions (reconfig, cap changes, teardown), and fold observable
@@ -751,7 +751,7 @@ The pattern generalizes to any pure state machine. To add one:
    `[target.'cfg(tokio_unstable)'.dev-dependencies]` so the flag stays scoped to
    the sim crate.
 
-`sim/tests/metrics_lease_sim.rs` (the metrics cardinality-lease core,
+`crates/testing/sim/tests/metrics_lease_sim.rs` (the metrics cardinality-lease core,
 `Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the cluster/backend
 removal tombstone) is a worked example of this recipe end to end: step 1
 required parameterising `lease_apply`'s clock (it previously read
@@ -763,8 +763,8 @@ that silently keeps drawing fresh ones, a shadow model that never inspects
 the core's actual output, and chaos that is on by default but rarely fires —
 read it before adding a fifth simulator.
 
-The H2 mux (`lib/src/protocol/mux/`) is no longer a stated direction:
-`sim/tests/h2_simulation.rs` drives `ConnectionH2` under the same recipe, and it
+The H2 mux (`crates/lib/src/protocol/mux/`) is no longer a stated direction:
+`crates/testing/sim/tests/h2_simulation.rs` drives `ConnectionH2` under the same recipe, and it
 is now byte-in / byte-out like every other simulator here. It got there the hard
 way, and the transition is the recipe's own promise collected: the harness used
 to supply an in-memory `SocketHandler` carrying a connected loopback
@@ -795,14 +795,14 @@ selects at `Instant::now()` and draws its backoff jitter from `rand::rng()`.
 The mux's own seam into selection is `router::BackendSelector`, which
 `Router::backend_from_request` borrows for one call. A selector answers a
 `BackendId` and never a socket (#1684): the embedder dials, so a simulator can
-implement one without an OS socket type, and `sim/Cargo.toml` still carries
+implement one without an OS socket type, and `crates/testing/sim/Cargo.toml` still carries
 no `mio`. Such a selector numbers its backends itself and mints their ids with
 `BackendId::new(slot, backend_id, address)`; the worker's mux mints through
 the session's `BackendRegistry` instead. Whatever implements it must keep the
 reservation rule of `mux/LIFECYCLE.md` §9 invariant 14: selecting counts the
 connection, and a dial that fails releases it.
 
-`sim/tests/backend_selection_sim.rs` is the worked example, and the recipe for
+`crates/testing/sim/tests/backend_selection_sim.rs` is the worked example, and the recipe for
 driving selection from a simulator:
 
 1. **Build the backend set from the seed.** `BackendMap::with_seed` with a value
@@ -838,8 +838,8 @@ Replay one seed and print its trace with
 
 ## 6. Fuzzing
 
-The out-of-workspace `sozu-fuzz` crate (`fuzz/`) has five cargo-fuzz targets
-(`fuzz/fuzz_targets/`), each defending a network-facing parser or state machine:
+The out-of-workspace `sozu-fuzz` crate (`crates/testing/fuzz/`) has five cargo-fuzz targets
+(`crates/testing/fuzz/fuzz_targets/`), each defending a network-facing parser or state machine:
 
 | Target | Surface | Defends against |
 |---|---|---|
@@ -848,34 +848,34 @@ The out-of-workspace `sozu-fuzz` crate (`fuzz/`) has five cargo-fuzz targets
 | `fuzz_hpack_roundtrip` | HPACK encoder → decoder over a script of fields, representations, Huffman flags and size updates | encoder/decoder dynamic-table drift; Huffman encode/decode asymmetry |
 | `fuzz_udp_flow` | the sans-io UDP core + flow-key extraction + PPv2 DGRAM framing | flow-count overrun, gauge underflow, fd/slab leak; reuses the same invariants the simulator asserts |
 | `fuzz_tcp_clienthello` | the sans-io TCP SNI-preread core (`protocol::tcp_preread`, [#1279](https://github.com/sozu-proxy/sozu/issues/1279)) — TLS record/ClientHello parsing, PROXY-v2 stripping, SNI/ALPN routing | the core mutating the fed byte window, a latched terminal verdict (`Routed`/`Reject`) changing on a later call, `NeedMore` reappearing after a terminal, `content_offset` exceeding the fed window, a `NeedMore` deadline regressing across calls |
-| `fuzz_command_channel` | the command channel's length-delimited IPC framing (`sozu_command_lib::channel::Channel`, `command/src/channel.rs`) — `try_read_delimited_message` (reached via the public, purely in-memory `read_message()`) and `write_delimited_message`, against truncated frames, an under-delimiter/zero/oversize/split-across-boundary declared length, and valid frames followed by garbage | a `read_message()` call increasing pending data; a successful decode not consuming exactly the declared frame length; `MessageLengthUnderDelimiter` not dropping exactly the delimiter to resync; `MessageTooLarge` consuming bytes or growing the buffer before rejecting; byte-conservation drift between fed and consumed bytes; a write/read round trip losing the encoded `id` |
+| `fuzz_command_channel` | the command channel's length-delimited IPC framing (`sozu_command_lib::channel::Channel`, `crates/command/src/channel.rs`) — `try_read_delimited_message` (reached via the public, purely in-memory `read_message()`) and `write_delimited_message`, against truncated frames, an under-delimiter/zero/oversize/split-across-boundary declared length, and valid frames followed by garbage | a `read_message()` call increasing pending data; a successful decode not consuming exactly the declared frame length; `MessageLengthUnderDelimiter` not dropping exactly the delimiter to resync; `MessageTooLarge` consuming bytes or growing the buffer before rejecting; byte-conservation drift between fed and consumed bytes; a write/read round trip losing the encoded `id` |
 
-Run a target locally (from inside `fuzz/`, nightly + `cargo-fuzz` required):
+Run a target locally (from the repository root, nightly + `cargo-fuzz` required):
 
 ```bash
-cargo +nightly fuzz run fuzz_udp_flow
-cargo +nightly fuzz run fuzz_tcp_clienthello
-cargo +nightly fuzz run fuzz_command_channel
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello
+cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
 ```
 
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
 toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs all four
 *originally-wired* targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
 `fuzz_udp_flow`, and `fuzz_tcp_clienthello` — for 300 s each on every push/PR,
-uploading any crash artefacts from `fuzz/artifacts/`. The per-cell pipeline
+uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. The per-cell pipeline
 skips the e2e `fuzz_tests` wrapper to avoid rebuilding the fuzz crate under
 every crypto-provider cache; the wrapper's 10 s smoke runs (§2),
 `fuzz_tcp_clienthello` included, still cover local `cargo test -p sozu-e2e`
 invocations. The daily-scheduled `simulation-sweep.yml` widens all four
 targets to `fuzz_seconds` (default 900 s) via its `extended-fuzz` job matrix.
 `fuzz_command_channel` is **not yet wired** into either the `fuzz` CI job, the
-`extended-fuzz` sweep, or the `e2e/src/tests/fuzz_tests.rs` wrapper — adding a
+`extended-fuzz` sweep, or the `crates/testing/e2e/src/tests/fuzz_tests.rs` wrapper — adding a
 `fuzz_command_channel` step to all three, mirroring `fuzz_tcp_clienthello`'s,
 is proposed but intentionally left for a separate CI-wiring decision. Until
 then run it manually with the commands above when touching
-`command/src/channel.rs`. `fuzz_hpack_roundtrip` is in the same position, by
+`crates/command/src/channel.rs`. `fuzz_hpack_roundtrip` is in the same position, by
 the same decision: run it with `fuzz_hpack_decoder` when touching
-`lib/src/protocol/mux/hpack/`.
+`crates/lib/src/protocol/mux/hpack/`.
 
 **When to run fuzzers.** Any H2 parser, HPACK, UDP-core, TCP SNI-preread, or
 command-channel-framing change must run the focused unit/e2e tests *and* the
@@ -885,16 +885,16 @@ relevant cargo-fuzz target before pushing (`CLAUDE.md > Testing`).
 
 ## 7. E2E conventions
 
-The e2e harness (`e2e/src/`) spawns real Sōzu workers and drives them with mock
+The e2e harness (`crates/testing/e2e/src/`) spawns real Sōzu workers and drives them with mock
 clients and backends. The rules below are non-negotiable — each exists because
 skipping it produced a real flaky-test or papered-over-bug commit.
 
 - **Never hardcode ports.** Allocate through the port registry
-  (`e2e/src/port_registry.rs`). Use `tests::create_local_address()`
-  (`e2e/src/tests/tests.rs`), which draws a free localhost port from the
+  (`crates/testing/e2e/src/port_registry.rs`). Use `tests::create_local_address()`
+  (`crates/testing/e2e/src/tests/tests.rs`), which draws a free localhost port from the
   registry. Hardcoded ports collide under parallel test execution, and so
   do counters that restart at the same value in every process. Unit tests in
-  `lib/` use `sozu_lib::testing::provide_port()`, which hands out ports from
+  `crates/lib/` use `sozu_lib::testing::provide_port()`, which hands out ports from
   12000–19999. Both allocators pass every port through
   `sozu_lib::testing::reserve_port()`, which keeps it reserved while the
   process reserves its next 255 ports (a bound kept on the descriptors it
@@ -919,7 +919,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   inherit a candidate's writable descriptor before the writing test closes
   it, even with `FD_CLOEXEC`, causing `ETXTBSY` in another test's probe.
   `probe_candidate` therefore links each temporary `candidate-<protocol>.sh`
-  to the tracked executable `bin/src/test-fixtures/upgrade-probe.sh`; it
+  to the tracked executable `crates/bin/src/test-fixtures/upgrade-probe.sh`; it
   never writes or copies the executable during the test. The fixture derives
   its accepted protocol and temporary log path from its invocation path.
   Keep its Git executable bit and the protocol-2/3 assertions intact so the
@@ -927,11 +927,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
 - **Always drain with a `loop_read_*` helper when asserting on TCP responses.** A
   single `read()` sees one TCP segment under load — your assertion races the
   network. Use the looping readers (`Client::receive_until_eof`,
-  `e2e/src/mock/client.rs`, and the UDP analogue in `e2e/src/mock/udp_client.rs`)
+  `crates/testing/e2e/src/mock/client.rs`, and the UDP analogue in `crates/testing/e2e/src/mock/udp_client.rs`)
   that drain until EOF or a deadline. Commits exist *only* to paper over this
   rule being skipped — do not add to them.
 - **Prefer deadlines / repeat-until-error over `sleep`.** Use
-  `repeat_until_error_or` (`e2e/src/tests/mod.rs`) or an explicit deadline for
+  `repeat_until_error_or` (`crates/testing/e2e/src/tests/mod.rs`) or an explicit deadline for
   timing-sensitive assertions. A fixed `sleep` is both slow and flaky.
   `repeat_until_error_or(n, ..)` is a **stability check, not a retry**: it
   loops while the inner test keeps succeeding and returns `Fail` on the
@@ -955,7 +955,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   the production decision and confirm the test turns red. sozu#1453 is the
   first half of the worked example —
   `test_h2_continuation_survives_a_graceful_drain_mid_reassembly`
-  (`e2e/src/tests/h2_tests.rs`) sent its whole CONTINUATION in one TLS write,
+  (`crates/testing/e2e/src/tests/h2_tests.rs`) sent its whole CONTINUATION in one TLS write,
   so the drain's then-live `GracefulDrainDecision::DeferInitial` could be
   forced to `SendInitial` without the test noticing; splitting that frame
   across two TLS writes with the drain triggered between them is what put the
@@ -963,7 +963,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   a **partial** read moves: a per-frame counter such as
   `h2.frames.rx.headers` ticks only on a frame completed and cannot witness
   one still arriving, whereas `bytes_in` (`ConnectionH2::handle_read`,
-  `lib/src/protocol/mux/h2.rs`) advances on every socket read, and
+  `crates/lib/src/protocol/mux/h2.rs`) advances on every socket read, and
   `read_space` caps each read at exactly the bytes the current frame stage
   expects, so the total is exact rather than approximate. Gate on that total
   — and fail the run on an overshoot, which would mean something else feeds
@@ -971,7 +971,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   a `sleep`: a second write that lands "usually after" is the same defect in
   a new costume. The second half is sozu#1637: once #1625 (sozu#1604)
   queued every control frame in the separate output queue
-  (`ConnectionH2::output`, `lib/src/protocol/mux/h2.rs`), the
+  (`ConnectionH2::output`, `crates/lib/src/protocol/mux/h2.rs`), the
   GOAWAY could no longer clobber the half-read frame, the same mutation left
   the split test green again, and only unit tests reading the internal flag
   still failed. The re-run mutation was the evidence that the guard protected
@@ -979,7 +979,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   let a drain close a session whose only stream was mid-block without any
   GOAWAY (RFC 9113 §6.8). The guard was removed, and
   `test_h2_graceful_drain_mid_header_block_sends_goaway_before_closing`
-  (`e2e/src/tests/h2_tests.rs`) pins the wire behaviour instead. Re-run a
+  (`crates/testing/e2e/src/tests/h2_tests.rs`) pins the wire behaviour instead. Re-run a
   guard's mutation after a refactor that moves the state it protects; a
   test that asserts an internal flag keeps passing for a guard that no
   longer guards anything.
@@ -987,7 +987,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   digits.** An HPACK block is not text. `payload.windows(3).any(|w| w == b"421")`
   matches any three adjacent bytes, and every Sōzu response carries a `Sozu-Id`
   correlation header (`HttpContext::on_response_headers`,
-  `lib/src/protocol/kawa_h1/editor.rs`) whose value is
+  `crates/lib/src/protocol/kawa_h1/editor.rs`) whose value is
   the session's 26-character Crockford base-32 ULID — an alphabet holding every
   decimal digit, emitted with the Huffman bit clear, so it lands in the block as
   plain ASCII. A 3-digit needle therefore matches an ordinary 200 about once in
@@ -1000,9 +1000,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   issue #1353 — a test that never read the status at all, presenting as a
   load-dependent flake. Decode the `:status` field RFC 9113 §8.3.2 puts first in
   the block: `decode_status` and `headers_status_matches`
-  (`e2e/src/tests/h2_utils.rs`), guarded by
+  (`crates/testing/e2e/src/tests/h2_utils.rs`), guarded by
   `h2_status_checks_decode_the_status_field_not_any_matching_bytes`
-  (`e2e/src/tests/h2_security_sni.rs`). All three former copies of the scan now
+  (`crates/testing/e2e/src/tests/h2_security_sni.rs`). All three former copies of the scan now
   route through it — `h2_security_sni.rs`, `h2_tests.rs`, and
   `listener_update_tests.rs`. Do not read an OR with an answer-body match as
   mitigation — it *widens* the false-positive surface rather than narrowing it.
@@ -1011,14 +1011,14 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `test_h2_default_answer_terminates_stream` passes on the decoded `:status`
   alone. The H1 form of the rule is a
   status-line prefix check rather than `response.contains("302")`
-  (`e2e/src/tests/redirect_rewrite_auth_tests.rs:267-268`). Nineteen indexed-status
+  (`crates/testing/e2e/src/tests/redirect_rewrite_auth_tests.rs:267-268`). Nineteen indexed-status
   byte probes survive in `h2_security_tests.rs` and
   `h2_security_header_injection.rs`, inventoried in
-  `e2e/COVERAGE.md > Status assertions`, together with the `0x8D` / `:status 404`
+  `crates/testing/e2e/COVERAGE.md > Status assertions`, together with the `0x8D` / `:status 404`
   mislabel that has to be settled before converting them.
 - **A false positive in a rejection assertion is worse than one in a liveness
   assertion.** #1353 turned a test red. The same scan in
-  `try_strict_sni_binding_toggle` (`e2e/src/tests/listener_update_tests.rs`) fed
+  `try_strict_sni_binding_toggle` (`crates/testing/e2e/src/tests/listener_update_tests.rs`) fed
   `got_rejection_or_421`, which gates the `strict_sni_binding=true` *rejection*
   check, so a ULID false positive there would have turned a security test
   silently **green** — a listener that had stopped rejecting would still pass.
@@ -1026,14 +1026,14 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   points before pricing the fix. Both sites are decoded now.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
-  (`lib/src/protocol/mux/converter.rs:123`, armed in
-  `ConnectionH2::handle_settings_frame`, `lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
+  (`crates/lib/src/protocol/mux/converter.rs:123`, armed in
+  `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2447` (value 0) and
   `h2_handshake_chromium_146` (`h2_utils.rs:720`, value 65 536) from
   `try_h2_large_gzipped_chunked_drains_fully` and
   `try_h2_large_chunked_7mb_drains_fully`
-  (`e2e/src/tests/h2_correctness_tests.rs`). No test that decodes a `:status`
+  (`crates/testing/e2e/src/tests/h2_correctness_tests.rs`). No test that decodes a `:status`
   sends one, and the three that send one decode no status, so nothing meets the
   update today — `h2_handshake` sends empty SETTINGS. When that changes, `None`
   reads as "no status": fail-closed for a `got_X` asserted positively,
@@ -1045,20 +1045,20 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   strict improvement: the scan had no false negative for a Sōzu 200, the decode
   has one. Whether that is safe depends on whether the flag is asserted or
   negated at its call site, which is recorded in the comment above `got_200`
-  (`e2e/src/tests/listener_update_tests.rs`).
+  (`crates/testing/e2e/src/tests/listener_update_tests.rs`).
 - **A test that only reddens under CI load is not automatically a flake — find
   the production site first.** Before retrying or quarantining, ask whether the
   symptom is reachable at all. #1353's 421 has exactly one emission site
-  (`Mux::ready_inner`, `lib/src/protocol/mux/mod.rs`), reachable only through
+  (`Mux::ready_inner`, `crates/lib/src/protocol/mux/mod.rs`), reachable only through
   `RetrieveClusterError::SniAuthorityMismatch`, which is constructed at exactly
-  one site (`Router::route_from_request`, `lib/src/protocol/mux/router.rs`) immediately after
+  one site (`Router::route_from_request`, `crates/lib/src/protocol/mux/router.rs`) immediately after
   `incr!(names::http::SNI_AUTHORITY_MISMATCH)` — and the failing run reported
   that counter unmoved, alongside a correct backend request count. The proxy was
   innocent by construction, and sixteen serial local reproductions were never
   going to show otherwise. Reading the emission path cost less than the first
   reproduction attempt.
 - **Worker-upgrade workflow.** Hot worker upgrades (SCM_RIGHTS fd handoff +
-  graceful drain) are covered by `test_upgrade*` in `e2e/src/tests/tests.rs`.
+  graceful drain) are covered by `test_upgrade*` in `crates/testing/e2e/src/tests/tests.rs`.
   Read `doc/upgrade_e2e_tests.md` before touching upgrade code and run:
 
   ```bash
@@ -1066,16 +1066,16 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   cargo test -p sozu-e2e test_upgrade_multiple_in_flight -- --nocapture
   ```
 
-- **Mock backends/clients** live in `e2e/src/mock/`: `sync_backend.rs`,
+- **Mock backends/clients** live in `crates/testing/e2e/src/mock/`: `sync_backend.rs`,
   `async_backend.rs`, `h2_backend.rs`, `raw_h2_response_backend.rs`,
   `udp_backend.rs`, `client.rs`, `udp_client.rs`, `https_client.rs`,
   `aggregator.rs`. Setup helpers (`setup_sync_test`, `setup_async_test`,
-  `create_local_address`, `repeat_until_error_or`) are in `e2e/src/tests/mod.rs`
-  and `e2e/src/tests/tests.rs`.
+  `create_local_address`, `repeat_until_error_or`) are in `crates/testing/e2e/src/tests/mod.rs`
+  and `crates/testing/e2e/src/tests/tests.rs`.
 - **A latency budget times the scheduler too.** A wall-clock budget on a round
   trip also counts the time each thread on its path spent runnable but waiting
   for a CPU, which on a loaded CI runner can exceed the budget alone. Compare
-  the round trip less that wait instead: `run_queue_delay` (`e2e/src/sched.rs`)
+  the round trip less that wait instead: `run_queue_delay` (`crates/testing/e2e/src/sched.rs`)
   sums it per thread from `/proc/self/task/<tid>/schedstat`, and
   `Worker::server_tid`, `BackendHandle::tid` and `current_tid` name the threads.
   `try_backend_stop` (`test_issue_806`) is the worked example. A blocked wait (a
@@ -1086,19 +1086,19 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   quiet path, confirm a session actually gets there — planting a temporary
   unconditional `panic!` in the target function and running the suite settles
   it in one run. The worked example is `protocol::kawa_h1::Http`: neither
-  `HttpStateMachine` (`Expect | Mux | WebSocket`, `lib/src/http.rs`) nor
+  `HttpStateMachine` (`Expect | Mux | WebSocket`, `crates/lib/src/http.rs`) nor
   `HttpsStateMachine` (`Expect | Handshake | Mux | WebSocket`,
-  `lib/src/https.rs`) had a variant holding it and `Http::new` had no code
+  `crates/lib/src/https.rs`) had a variant holding it and `Http::new` had no code
   caller under either module spelling, so H1 runs through `protocol/mux` and
   the whole session — including `kawa_h1::save_http_status_metric` — was dead
   in every binary. It was deleted on 2026-09-20 (sozu#1346); the unit test
   that guarded it was ported onto the live `mux::stream` path instead of being
   deleted with it. New findings of this kind belong in
-  `e2e/COVERAGE.md > Out of e2e reach by construction`, with the mechanism, not
+  `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`, with the mechanism, not
   just the conclusion.
 - **A worker's own log output IS readable — name the level.** It was not until
   `Worker::start_new_worker_with_logging` / `start_new_worker_owned_with_logging`
-  (`e2e/src/sozu/worker.rs`) and `WorkerLogCapture` (`e2e/src/sozu/log_capture.rs`):
+  (`crates/testing/e2e/src/sozu/worker.rs`) and `WorkerLogCapture` (`crates/testing/e2e/src/sozu/log_capture.rs`):
   pass a `file://` target under `tempfile` plus a `parse_logging_spec` level, and
   read the lines back after `wait_for_server_stop` (that join is what flushes the
   backend). The plain `start_new_worker*` entry points are untouched and still log
@@ -1106,16 +1106,16 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `error` — every `log_context!` expansion on a clean path is a `trace!` — so
   raise the level, scoped (`"error,sozu_lib::protocol::mux=trace"`), or provoke an
   error path on purpose. And do NOT reuse the UDP drain from
-  `capture_test_logs_at_level` (`lib/src/lib.rs`): it reads only after the run and
+  `capture_test_logs_at_level` (`crates/lib/src/lib.rs`): it reads only after the run and
   silently drops datagrams at H2 volume, which is a load-sensitive flake, whereas
   a file has no loss mode. Worked example for raising the level:
   `tests::h2_log_context_tests::test_h2_proxy_protocol_peer_is_the_advertised_client`.
   Worked example for provoking instead, which is the only option when EVERY
   expansion of a macro is an `error!` — `log_socket_context!` in
-  `lib/src/socket.rs` is:
+  `crates/lib/src/socket.rs` is:
   `tests::socket_log_context_tests::test_tls_socket_log_peer_is_the_advertised_client`.
   Full cost and residue in
-  `e2e/COVERAGE.md > Out of e2e reach by construction`.
+  `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`.
 - **A clock refactor is not wire-falsifiable; the behaviour it drives is.**
   Changing *which* clock a deadline reads — e.g. the H2 core sampling
   `Context::now` once per `Mux::ready` pass instead of calling `Instant::now()`
@@ -1124,7 +1124,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   guards the refactor; inject an instant in a unit test instead. What a wire
   test *can* falsify is the behaviour: that a rate window decays, that a
   deadline fires, that it does not fire early, and that it carries the right
-  error code. `e2e/src/tests/h2_clock_tests.rs` covers those four for the H2
+  error code. `crates/testing/e2e/src/tests/h2_clock_tests.rs` covers those four for the H2
   flood window and the RFC 9113 §6.5 SETTINGS-ACK watchdog, and each
   `To SEE THIS RED:` there names a mutation that breaks the behaviour rather
   than the plumbing. Note also that a deadline evaluated only inside
@@ -1133,9 +1133,9 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   A deadline the core publishes through `poll_timeout` reaches a quiet
   connection through the timer, as the SETTINGS-ACK watchdog does.
   The mechanism and the mutation table live in
-  `e2e/COVERAGE.md > Clock-driven behaviour: what the wire can falsify`.
+  `crates/testing/e2e/COVERAGE.md > Clock-driven behaviour: what the wire can falsify`.
 - **One e2e test exercises external conformance:** `test_h2spec_conformance`
-  (`e2e/src/tests/tests.rs`) runs ~145 RFC 9113 scenarios via the `h2spec`
+  (`crates/testing/e2e/src/tests/tests.rs`) runs ~145 RFC 9113 scenarios via the `h2spec`
   binary; CI installs it. It skips cleanly when `h2spec` is absent from `PATH`.
 
 ---
@@ -1213,25 +1213,25 @@ expected to move, and nothing else.
 ## 8. Regression guards
 
 A regression guard is a test that *mechanically enforces a convention* so it
-cannot rot. The model is `lib/tests/log_layout.rs`:
+cannot rot. The model is `crates/lib/tests/log_layout.rs`:
 
-- It walks every `lib/src/**/*.rs` and asserts that every `error!`/`warn!`/
+- It walks every `crates/lib/src/**/*.rs` and asserts that every `error!`/`warn!`/
   `info!`/`debug!`/`trace!` call site carries the canonical log-context envelope
   (a `log_context*!()` macro or `.log_context()` call) within a bidirectional
   window — enforcing the "every protocol log line carries a load-bearing tag"
   rule from `CLAUDE.md > Logging`.
-- The scan logic is shared with `lib/build.rs` via `include!`, so the test gate
+- The scan logic is shared with `crates/lib/build.rs` via `include!`, so the test gate
   and a build-time `cargo:warning=` emitter cannot diverge: drift is *both* a
   failing test and a visible warning on every `cargo build`.
 - It ships a `KNOWN_PREEXISTING_VIOLATIONS` allowlist as a pressure-release valve
   for incremental cleanup. The list is currently empty; new sites must use the
   canonical envelope rather than join the allowlist.
 
-`bin/tests/package_recipes.rs` is a second one, on the packaging: it reads the
+`crates/bin/tests/package_recipes.rs` is a second one, on the packaging: it reads the
 recipes (`os-build/linux-rpm/sozu.spec`, `os-build/archlinux/PKGBUILD`,
 `Dockerfile`, `.github/workflows/release.yml`) and fails when one installs a
-private key of the fixture directories (`lib/assets/`, `command/assets/`,
-`e2e/assets/`), whether it names the file, globs it or takes its directory.
+private key of the fixture directories (`crates/lib/assets/`, `crates/command/assets/`,
+`crates/testing/e2e/assets/`), whether it names the file, globs it or takes its directory.
 Every one of those keys is public.
 
 When you find yourself writing a comment that says "always do X here", consider
@@ -1258,7 +1258,7 @@ Rules:
   rationale in the commit. Suppressing a red test silently is the one thing this
   policy exists to prevent.
 - **Prefer graceful runtime skips over `#[ignore]` when the prerequisite is
-  detectable at runtime.** `e2e/src/tests/fuzz_tests.rs` probes for the nightly
+  detectable at runtime.** `crates/testing/e2e/src/tests/fuzz_tests.rs` probes for the nightly
   toolchain + `cargo-fuzz` and returns clean with a notice when they are absent,
   so the test stays a real `#[test]` that runs the moment the prereqs exist.
 

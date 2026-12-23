@@ -8,15 +8,15 @@ Source files covered by this document:
 
 | File | Role |
 |------|------|
-| `lib/src/protocol/mux/h2.rs` | `ConnectionH2` struct, state machine, flow-control orchestration |
-| `lib/src/protocol/mux/h2_flow_control.rs` | `H2FlowControl` — connection-level send window, receive-side byte accounting + pending WINDOW_UPDATE queue (RFC 9113 §6.9), closed API. There is no receive *window*: the advertised one is not enforced — see below |
-| `lib/src/protocol/mux/h2_flood_detector.rs` | `H2FloodConfig`, `H2FloodViolation`, `H2FloodDetector` — CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 flood/abuse detection, closed API |
-| `lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
-| `lib/src/protocol/mux/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
-| `lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
-| `lib/src/protocol/mux/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`) |
-| `lib/src/protocol/mux/parser.rs` | H2 binary frame parser (nom) |
-| `lib/src/protocol/mux/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
+| `crates/lib/src/protocol/mux/h2.rs` | `ConnectionH2` struct, state machine, flow-control orchestration |
+| `crates/lib/src/protocol/mux/h2_flow_control.rs` | `H2FlowControl` — connection-level send window, receive-side byte accounting + pending WINDOW_UPDATE queue (RFC 9113 §6.9), closed API. There is no receive *window*: the advertised one is not enforced — see below |
+| `crates/lib/src/protocol/mux/h2_flood_detector.rs` | `H2FloodConfig`, `H2FloodViolation`, `H2FloodDetector` — CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 flood/abuse detection, closed API |
+| `crates/lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
+| `crates/lib/src/protocol/mux/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
+| `crates/lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
+| `crates/lib/src/protocol/mux/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`) |
+| `crates/lib/src/protocol/mux/parser.rs` | H2 binary frame parser (nom) |
+| `crates/lib/src/protocol/mux/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
 
 ---
 
@@ -162,7 +162,7 @@ fence's info string, so `check_doc_citations.py` compares the two — see
 
 ### H2Scheduler and Prioriser
 
-Both live in `lib/src/protocol/mux/h2_scheduler.rs`, behind the closed-API shape
+Both live in `crates/lib/src/protocol/mux/h2_scheduler.rs`, behind the closed-API shape
 `hpack_state.rs`, `h2_flow_control.rs`, `h2_stream_table.rs` and
 `h2_flood_detector.rs` use. `ConnectionH2` holds one private `scheduler` field
 and reaches everything below through the methods listed here.
@@ -207,7 +207,7 @@ connection, and only the bucket that supplied it ever rotates
 
 Located in `pkawa.rs`, this function parses the `priority` HTTP header value:
 
-```rust lib/src/protocol/mux/pkawa.rs:765
+```rust crates/lib/src/protocol/mux/pkawa.rs:765
 pub(super) fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
 ```
 
@@ -263,7 +263,7 @@ Priority entries are removed at 4 lifecycle sites to prevent HashMap growth:
 ## Flood Detection
 
 `H2FloodConfig`, `H2FloodViolation` and `H2FloodDetector` live in
-`lib/src/protocol/mux/h2_flood_detector.rs`, behind the same closed-API shape
+`crates/lib/src/protocol/mux/h2_flood_detector.rs`, behind the same closed-API shape
 `hpack_state.rs`, `h2_flow_control.rs` and `h2_stream_table.rs` use:
 `H2FloodDetector`'s fields are private to that module, reached only through
 its `record_*`/`check_flood`/`config`/accessor methods — `ConnectionH2` (in
@@ -361,19 +361,19 @@ a violation, since `check_flood` compares `count > threshold`. For
 decode budget — that is every request: a stream reset for a header block that
 fits one HEADERS frame, and a connection `GOAWAY(ENHANCE_YOUR_CALM)` for one
 that spans CONTINUATION frames.
-`get_h2_flood_config` in `lib/src/http.rs` and `lib/src/https.rs` calls
+`get_h2_flood_config` in `crates/lib/src/http.rs` and `crates/lib/src/https.rs` calls
 `from_optional`, which resolves each unset listener knob to its default above.
 
 Every door that *states* a listener configuration refuses an out-of-range knob
 before the clamp can be reached: the configuration file and
 `sozu ctl add listener` via `ConfigError::H2ThresholdBelowMinimum`
-(`command/src/config.rs`), `UpdateHttp(s)Listener` via
-`validate_h2_flood_knobs_http`/`_https` (`command/src/state.rs`), and a raw
+(`crates/command/src/config.rs`), `UpdateHttp(s)Listener` via
+`validate_h2_flood_knobs_http`/`_https` (`crates/command/src/state.rs`), and a raw
 protobuf `Add{Http,Https}Listener` sent straight to the command socket via
 `validate_h2_flood_knobs_http(s)_listener`, which
-`bin/src/command/requests.rs::validate_h2_knob_floors` runs from the main
+`crates/bin/src/command/requests.rs::validate_h2_knob_floors` runs from the main
 process before `ConfigState::dispatch`. All five validators expand the single
-`for_each_h2_knob_floor!` list in `command/src/lib.rs`, so the knob set cannot
+`for_each_h2_knob_floor!` list in `crates/command/src/lib.rs`, so the knob set cannot
 drift between them.
 
 Replay is deliberately not one of those doors. `LoadState` skips an entry its
@@ -486,7 +486,7 @@ Thresholds are configurable via protobuf listener config. `HttpListenerConfig`
 and `HttpsListenerConfig` expose the same optional field *names*, and so do the
 matching `UpdateHttpListenerConfig` / `UpdateHttpsListenerConfig` messages —
 but each message numbers them independently, so read the field numbers from
-`command/src/command.proto` rather than from here:
+`crates/command/src/command.proto` rather than from here:
 
 ```protobuf
 // In HttpListenerConfig (HttpsListenerConfig carries the same names
@@ -556,7 +556,7 @@ accepted**, with no GOAWAY and no `FLOW_CONTROL_ERROR`.
 
 **What the real boundary is.** Memory, bounded by the buffer pool. Every buffer
 a stream needs comes from the caller-supplied `BufferSource`
-(`lib/src/protocol/mux/buffer_source.rs`), which may refuse; a refusal degrades
+(`crates/lib/src/protocol/mux/buffer_source.rs`), which may refuse; a refusal degrades
 one stream with `RST_STREAM(REFUSED_STREAM)` and never the connection. That
 module's doc is the contract — read it there rather than a restatement. The pool
 bounds the memory flow control exists to protect, and does so without
@@ -573,7 +573,7 @@ changes observable behaviour and belongs to its own changeset. Until then, do
 not describe this window as enforced, and do not write an assertion that the
 connection window is never overcommitted: `doc/testing.md` records why the H2
 simulator deliberately carries no such property.
-`lib/src/protocol/mux/h2_flow_control.rs`'s module doc carries the same
+`crates/lib/src/protocol/mux/h2_flow_control.rs`'s module doc carries the same
 statement beside the code.
 
 ### One stream send window per connection
@@ -666,7 +666,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust lib/src/protocol/mux/h2.rs:474-482
+```rust crates/lib/src/protocol/mux/h2.rs:474-482
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -706,7 +706,7 @@ last stream drains them to zero.
 
 ### compute_stream_byte_totals()
 
-`ConnectionH2::compute_stream_byte_totals` (`lib/src/protocol/mux/h2.rs`) — cited
+`ConnectionH2::compute_stream_byte_totals` (`crates/lib/src/protocol/mux/h2.rs`) — cited
 as a symbol, not a line: the block below is its signature, so a line number would
 only record where the function currently sits.
 
@@ -743,7 +743,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust lib/src/protocol/mux/h2.rs:5207-5220
+```rust crates/lib/src/protocol/mux/h2.rs:5207-5220
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -769,7 +769,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust lib/src/protocol/mux/h2.rs:5258-5264
+```rust crates/lib/src/protocol/mux/h2.rs:5258-5264
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -782,13 +782,13 @@ let events = stream.generate_access_log(
 The other three sites take the `&mut self` wrapper
 `ConnectionH2::distribute_overhead` instead, and each emits its own log:
 
-- `cancel_timed_out_streams` (`lib/src/protocol/mux/h2.rs`) passes a
+- `cancel_timed_out_streams` (`crates/lib/src/protocol/mux/h2.rs`) passes a
   `reason` variable, one of `H2::WindowStall` or `H2::IdleTimeout`, and counts
   the reap under a different metric for each so a DoS-mitigation reap stays
   distinguishable from an ordinary idle one.
-- `ConnectionH2::handle_rst_stream_frame` (`lib/src/protocol/mux/h2.rs`) uses
+- `ConnectionH2::handle_rst_stream_frame` (`crates/lib/src/protocol/mux/h2.rs`) uses
   `H2::ResetFrame`.
-- `ConnectionH2::reset_stream` (`lib/src/protocol/mux/h2.rs`) uses
+- `ConnectionH2::reset_stream` (`crates/lib/src/protocol/mux/h2.rs`) uses
   `H2::Reset`, from `ConnectionH2::tear_down_reset_stream`, on a frontend
   connection only. It logs every reset whose request no log has reached yet
   (`SessionMetrics::start` still `Some`), whatever the slot's state, then
@@ -797,7 +797,7 @@ The other three sites take the `&mut self` wrapper
   request reset at its HEADERS (`Idle`, a malformed `:path`) or after a
   default answer (`Unlinked`) was logged `session close` when its connection
   closed, and its slot held two pool buffers until then
-  (`lib/src/protocol/mux/LIFECYCLE.md` §3.2).
+  (`crates/lib/src/protocol/mux/LIFECYCLE.md` §3.2).
 
 Only the last two are reset paths; the first is the idle/stall sweep.
 
@@ -806,10 +806,10 @@ for one `kawa.prepare` call rather than held across the per-stream write loop,
 so no borrow of `self.hpack` is outstanding at this call site. The call below
 sits inside the `let stream = &mut context.streams[global_stream_id];` borrow
 taken at the top of `H2WritePhase::Flush`'s post-flush tail
-(`ConnectionH2::poll_write_target`, `lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
+(`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust lib/src/protocol/mux/h2.rs:3894-3895
+```rust crates/lib/src/protocol/mux/h2.rs:3894-3895
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1032,7 +1032,7 @@ counted wrapper over `stats::socket_rtt` in `protocol/mux/mod.rs`) in
 `ConnectionH1::writable` still reach `socket_ref`; those read a round-trip
 time rather than an address, and they stay. Pinned by
 `debug_renders_the_proxy_advertised_peer_not_the_transport_socket`
-(`lib/src/protocol/mux/h1.rs`).
+(`crates/lib/src/protocol/mux/h1.rs`).
 
 ### What the RTT read cost to remove
 
@@ -1131,7 +1131,7 @@ request: `Mux::expire_client_rtt` forgot the H2 frontend sample at every pass,
 and the H1 sites and `Endpoint::peer_rtt` read their socket at every access
 log. On an H1 keep-alive connection that was two `getsockopt(TCP_INFO)` per
 request, about 17 % of the worker's syscalls. Each connection now reads its
-socket once: `memoized_rtt` (`lib/src/protocol/mux/mod.rs`) stores the first
+socket once: `memoized_rtt` (`crates/lib/src/protocol/mux/mod.rs`) stores the first
 sample in the connection (`ConnectionH1::rtt`, `H2Shell::local_rtt`) and
 `Connection::rtt` answers every later ask from it, frontend and backend alike,
 including a backend connection reused from the keep-alive pool.
@@ -1162,7 +1162,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust lib/src/protocol/mux/h2.rs:9889-9893
+```rust crates/lib/src/protocol/mux/h2.rs:9889-9893
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1204,7 +1204,7 @@ frame carrying no payload (an empty SETTINGS, an empty DATA, a SETTINGS ACK)
 would stop being parsed at all.
 
 On a TLS frontend the read lands in `FrontRustls::socket_read`
-(`lib/src/socket.rs`), whose body is the private `rustls_socket_read`. One
+(`crates/lib/src/socket.rs`), whose body is the private `rustls_socket_read`. One
 TLS record usually carries several frames, so after the first header most
 of these one-frame reads can be served from plaintext rustls has already
 decrypted. The pass therefore drains that plaintext **before** it calls
@@ -1220,7 +1220,7 @@ call the same way, once what it brought is processed and drained, because the
 receive queue is empty and another `recv` could only answer EAGAIN
 ([#1602](https://github.com/sozu-proxy/sozu/issues/1602)). A call whose buffer
 that plaintext fills still answers `Continue`, and the proof outlives it:
-`FrontRustls::recv_memory` (`RecvMemory`, `lib/src/socket.rs`) records that a
+`FrontRustls::recv_memory` (`RecvMemory`, `crates/lib/src/socket.rs`) records that a
 `recv` answered short or EAGAIN, so the later call that finds the plaintext
 empty answers `WouldBlock` without a `recv` — once per request on a
 multiplexed connection before
@@ -1239,9 +1239,9 @@ makes every later call answer `(0, Error)` without serving plaintext decrypted
 from the records before the bad one.
 
 This is not `AsyncRead::poll_read`: nothing here is a future, `context` is the
-mux's own `Context` and not a `task::Context`, and `lib/` holds no
+mux's own `Context` and not a `task::Context`, and `crates/lib/` holds no
 asynchronous function. The names follow the sibling UDP core's `UdpManager::poll_output`
-and `UdpManager::handle_input` (`lib/src/protocol/udp/manager.rs`). That
+and `UdpManager::handle_input` (`crates/lib/src/protocol/udp/manager.rs`). That
 core's `Transmit` carries an owned `Vec<u8>`, which is the opposite of what
 this path wants: H2 reads straight into `kawa.storage`, so the core offers a
 borrowed view of live storage and is told the byte count afterwards.
@@ -1351,7 +1351,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust lib/src/protocol/mux/h2.rs:10071-10075
+```rust crates/lib/src/protocol/mux/h2.rs:10071-10075
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1426,7 +1426,7 @@ application frames, in order:
    output queue, the pending WINDOW_UPDATE queue and `pending_rst_streams` —
    the peer is gone, so nothing queued for it will ever reach it. `Ready::HUP`
    alone is not a hang-up: it is `is_read_closed() || is_write_closed()`
-   (`command/src/ready.rs`), so a TCP half-close (the client's FIN) raises it
+   (`crates/command/src/ready.rs`), so a TCP half-close (the client's FIN) raises it
    while `WRITE_CLOSED` (`EPOLLHUP` or `EPOLLERR`, which a half-close never
    raises) stays clear, and that client still reads. Taking the half-close
    for a hang-up dropped the tail of a frame a short write had cut, the park,
@@ -1497,7 +1497,7 @@ The last one that did — a deferred initial GOAWAY, kept as a drain policy afte
 #1604 — was removed in #1637: `ConnectionH2::graceful_goaway` queues the
 advisory GOAWAY in the drain pass itself, because deferring it let a drain
 close a session whose only stream was mid-block without any GOAWAY (see the
-module doc of `lib/src/protocol/mux/h2_drain.rs`).
+module doc of `crates/lib/src/protocol/mux/h2_drain.rs`).
 
 Answers `H2ControlFlushTarget`: `Done(MuxResult)` when a GOAWAY already ended
 the pass, `Proceed` when `writable()` should carry on into its state dispatch,
@@ -1850,7 +1850,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust lib/src/protocol/mux/h2.rs:9381
+```rust crates/lib/src/protocol/mux/h2.rs:9381
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2003,7 +2003,7 @@ When disabled, the `otel` field in access log records is `None`.
 ### How it works in the Mux layer
 
 OpenTelemetry context propagation is handled by `HttpContext` (defined in
-`lib/src/protocol/kawa_h1/editor.rs`), whose `HttpContext::otel` field is:
+`crates/lib/src/protocol/kawa_h1/editor.rs`), whose `HttpContext::otel` field is:
 
 ```rust
 #[cfg(feature = "opentelemetry")]
@@ -2022,9 +2022,9 @@ and `tracestate` headers are extracted from inbound requests:
 ### SpanContext propagation into access logs
 
 At access log emission time (`Stream::generate_access_log`, in
-`lib/src/protocol/mux/stream.rs`):
+`crates/lib/src/protocol/mux/stream.rs`):
 
-```rust lib/src/protocol/mux/stream.rs:928-931
+```rust crates/lib/src/protocol/mux/stream.rs:928-931
 #[cfg(feature = "opentelemetry")]
 otel: context.otel.as_ref(),
 #[cfg(not(feature = "opentelemetry"))]
@@ -2052,7 +2052,7 @@ All HPACK decode callbacks in `pkawa.rs` use fallible writes to kawa storage.
 The helper that stores one regular header returns a typed rejection instead of
 writing past the buffer:
 
-```rust lib/src/protocol/mux/pkawa.rs:679-681
+```rust crates/lib/src/protocol/mux/pkawa.rs:679-681
 if kawa.storage.write_all(stored).is_err() {
     return Err(RejectReason::OversizedPseudoValue);
 }
@@ -2096,7 +2096,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust lib/src/protocol/mux/h2.rs:7821-7823
+```rust crates/lib/src/protocol/mux/h2.rs:7821-7823
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2104,7 +2104,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust lib/src/protocol/mux/h2.rs:7835-7841
+```rust crates/lib/src/protocol/mux/h2.rs:7835-7841
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
@@ -2278,7 +2278,7 @@ per-`prepare` `H2BlockConverter` — a `Vec` move, never a copy of the bytes.
 The pass gives them back at the end, and `HpackState::shrink_converter_buffers`
 then caps each one:
 
-```rust lib/src/protocol/mux/hpack_state.rs:138-148
+```rust crates/lib/src/protocol/mux/hpack_state.rs:138-148
 pub(super) fn shrink_converter_buffers(&mut self) {
     if self.converter_buf.capacity() > 16_384 {
         self.converter_buf.shrink_to(4096);
@@ -2306,7 +2306,7 @@ shrinking only those that individually exceed it.
 ### The sans-io codec (`hpack/`)
 
 The codec both coders of `HpackState` are built from lives in
-`lib/src/protocol/mux/hpack/`, written from RFC 7541. It replaced the
+`crates/lib/src/protocol/mux/hpack/`, written from RFC 7541. It replaced the
 `loona-hpack` crate (sozu-proxy/sozu#1616), whose decoder built a 257-entry
 `HashMap` for every Huffman-coded string and kept every dynamic-table entry as
 two owned `Vec<u8>`.
@@ -2377,8 +2377,8 @@ decoder meets.
 |---|---|---|
 | Unit | `hpack/tests.rs` | Appendix C.1 to C.6 in decoding and encoding; one test per malformed input and its error; blocks split at every boundary; size changes between blocks; quickcheck round trips; the two allocation criteria; a seeded simulation of one encoder and one decoder whose tables are compared after every block (`SOZU_HPACK_SIM_SEED` replays a seed) |
 | Fuzz | `fuzz_hpack_decoder`, `fuzz_hpack_roundtrip` | Arbitrary blocks; scripted encoder → decoder round trips |
-| Simulation | `sim/tests/h2_simulation.rs`, `h2_hpack_dynamic_table_stays_in_step_under_fragmentation` | The H2 core decodes dynamic-table references and size updates across fragmented reads and CONTINUATION splits, against a table model written from the RFC |
-| E2E | `e2e/src/tests/h2_hpack_tests.rs` | A running Sōzu: indexed fields, table reuse across requests, `SETTINGS_HEADER_TABLE_SIZE` changes, Huffman and raw strings, a list past the limit, invalid blocks answered with GOAWAY(COMPRESSION_ERROR) |
+| Simulation | `crates/testing/sim/tests/h2_simulation.rs`, `h2_hpack_dynamic_table_stays_in_step_under_fragmentation` | The H2 core decodes dynamic-table references and size updates across fragmented reads and CONTINUATION splits, against a table model written from the RFC |
+| E2E | `crates/testing/e2e/src/tests/h2_hpack_tests.rs` | A running Sōzu: indexed fields, table reuse across requests, `SETTINGS_HEADER_TABLE_SIZE` changes, Huffman and raw strings, a list past the limit, invalid blocks answered with GOAWAY(COMPRESSION_ERROR) |
 
 ---
 
@@ -2386,36 +2386,36 @@ decoder meets.
 
 ### Test inventory
 
-The e2e suite lives in `e2e/src/tests/`, registered in that directory's
+The e2e suite lives in `crates/testing/e2e/src/tests/`, registered in that directory's
 `mod.rs`. A per-file count is not reproduced here: it rots between releases and
 nothing checks it. Count the current one with
 
 ```bash
-grep -rc '^\s*#\[test\]' e2e/src/tests/
+grep -rc '^\s*#\[test\]' crates/testing/e2e/src/tests/
 ```
 
 The files that carry H2 coverage, and what each is for:
 
 | File | Focus |
 |------|-------|
-| `e2e/src/tests/tests.rs` | General HTTP proxying, keep-alive, routing, worker lifecycle |
-| `e2e/src/tests/mod.rs` | Module registry plus the shared harness every suite imports: `setup_sync_test`, `setup_async_test`, `provide_port` (backed by `e2e/src/port_registry.rs`) |
-| `e2e/src/tests/h2_tests.rs` | Protocol correctness: HEADERS, DATA, flow control, GOAWAY, stream lifecycle, priority, HPACK, concurrent streams, window updates, graceful shutdown, H2 backend behavior |
-| `e2e/src/tests/h2_correctness_tests.rs` | Large-asset and wake-gap regressions — see the section below |
-| `e2e/src/tests/h2_security_tests.rs` | Flood detection thresholds, rapid reset, CONTINUATION bombs, settings flood, empty DATA flood, glitch counting, malformed frame handling |
-| `e2e/src/tests/h2_security_parser.rs` | Frame-parser and HPACK adversarial input |
-| `e2e/src/tests/h2_hpack_tests.rs` | HPACK through a running Sōzu: indexed fields, dynamic-table reuse over fragmented blocks, table-size changes, Huffman, size limit, COMPRESSION_ERROR |
-| `e2e/src/tests/h2_security_header_injection.rs` | Pseudo-header ordering, CRLF/NUL injection, smuggling vectors |
-| `e2e/src/tests/h2_security_session.rs` | Session-level abuse: idle timeouts, concurrency caps, back-pressure |
-| `e2e/src/tests/h2_security_sni.rs` | SNI binding and certificate selection under H2 |
-| `e2e/src/tests/h2_priority_rearm_tests.rs` | RFC 9218 urgency, the incremental round-robin, and readiness re-arm |
-| `e2e/src/tests/h2_clock_tests.rs` | Clock-snapshot discipline (`ConnectionH2::now`) |
-| `e2e/src/tests/h2_log_context_tests.rs` | `[session req cluster backend]` prefix on the H2 paths |
-| `e2e/src/tests/mux_tests.rs` | Cross-protocol scenarios: H1-to-H2 backend, H2-to-H1 backend, end-to-end H2, mixed protocol combinations |
-| `e2e/src/tests/h2_utils.rs` | Shared H2 client helpers (no tests of its own) |
-| `e2e/src/tests/h1_security_tests.rs` | H1-specific security (request smuggling, header injection) |
-| `e2e/src/tests/tls_tests.rs` | TLS handshake, ALPN negotiation, certificate handling, close semantics |
-| `e2e/src/tests/tcp_tests.rs` | Raw TCP proxying |
+| `crates/testing/e2e/src/tests/tests.rs` | General HTTP proxying, keep-alive, routing, worker lifecycle |
+| `crates/testing/e2e/src/tests/mod.rs` | Module registry plus the shared harness every suite imports: `setup_sync_test`, `setup_async_test`, `provide_port` (backed by `crates/testing/e2e/src/port_registry.rs`) |
+| `crates/testing/e2e/src/tests/h2_tests.rs` | Protocol correctness: HEADERS, DATA, flow control, GOAWAY, stream lifecycle, priority, HPACK, concurrent streams, window updates, graceful shutdown, H2 backend behavior |
+| `crates/testing/e2e/src/tests/h2_correctness_tests.rs` | Large-asset and wake-gap regressions — see the section below |
+| `crates/testing/e2e/src/tests/h2_security_tests.rs` | Flood detection thresholds, rapid reset, CONTINUATION bombs, settings flood, empty DATA flood, glitch counting, malformed frame handling |
+| `crates/testing/e2e/src/tests/h2_security_parser.rs` | Frame-parser and HPACK adversarial input |
+| `crates/testing/e2e/src/tests/h2_hpack_tests.rs` | HPACK through a running Sōzu: indexed fields, dynamic-table reuse over fragmented blocks, table-size changes, Huffman, size limit, COMPRESSION_ERROR |
+| `crates/testing/e2e/src/tests/h2_security_header_injection.rs` | Pseudo-header ordering, CRLF/NUL injection, smuggling vectors |
+| `crates/testing/e2e/src/tests/h2_security_session.rs` | Session-level abuse: idle timeouts, concurrency caps, back-pressure |
+| `crates/testing/e2e/src/tests/h2_security_sni.rs` | SNI binding and certificate selection under H2 |
+| `crates/testing/e2e/src/tests/h2_priority_rearm_tests.rs` | RFC 9218 urgency, the incremental round-robin, and readiness re-arm |
+| `crates/testing/e2e/src/tests/h2_clock_tests.rs` | Clock-snapshot discipline (`ConnectionH2::now`) |
+| `crates/testing/e2e/src/tests/h2_log_context_tests.rs` | `[session req cluster backend]` prefix on the H2 paths |
+| `crates/testing/e2e/src/tests/mux_tests.rs` | Cross-protocol scenarios: H1-to-H2 backend, H2-to-H1 backend, end-to-end H2, mixed protocol combinations |
+| `crates/testing/e2e/src/tests/h2_utils.rs` | Shared H2 client helpers (no tests of its own) |
+| `crates/testing/e2e/src/tests/h1_security_tests.rs` | H1-specific security (request smuggling, header injection) |
+| `crates/testing/e2e/src/tests/tls_tests.rs` | TLS handshake, ALPN negotiation, certificate handling, close semantics |
+| `crates/testing/e2e/src/tests/tcp_tests.rs` | Raw TCP proxying |
 
 ### Test infrastructure
 
@@ -2448,13 +2448,13 @@ for active requests instead of tearing sessions down early.
 
 Multi-MB chunked responses flowing from an H1 backend into an H2 frontend were
 historically the hottest source of wake-gap / edge-triggered-readiness bugs on
-this branch. The large-asset suite in `e2e/src/tests/h2_correctness_tests.rs`
+this branch. The large-asset suite in `crates/testing/e2e/src/tests/h2_correctness_tests.rs`
 locks those fixes in:
 
 - `test_h2_php_apache_chunked_flush_drains_fully` — 312 KiB chunked body with
   per-chunk flush cadence exercising the peer-readiness re-arm in
   `ConnectionH1::readable` — its three `peer.arm_writable()` sites, cited by
-  symbol because no single range covers them (`lib/src/protocol/mux/h1.rs`)
+  symbol because no single range covers them (`crates/lib/src/protocol/mux/h1.rs`)
   (C1).
 - `test_h2_slow_backend_idle_timeout_cancels` — 64 KiB chunked body streamed
   over 4 s, exercising the outbound refresh of `stream_last_activity_at` (C2).
@@ -2481,7 +2481,7 @@ locks those fixes in:
 `H2FloodDetector` caps unsolicited stream-0 `WINDOW_UPDATE` frames at
 `DEFAULT_MAX_WINDOW_UPDATE_STREAM0_PER_WINDOW = 2000` per sliding window, two
 per DATA frame sent being credited
-(`lib/src/protocol/mux/h2_flood_detector.rs`, enforced by
+(`crates/lib/src/protocol/mux/h2_flood_detector.rs`, enforced by
 `H2FloodDetector::check_flood`). The
 drain helper refreshes per-stream windows only; the one-shot conn-level bump
 during `h2_handshake_chromium_146` is the single stream-0 `WINDOW_UPDATE`
@@ -2495,7 +2495,7 @@ return errors that are converted to GOAWAY or RST_STREAM rather than panicking.
 The compile-time assertion at the top of `h2.rs` guards against silent pointer
 truncation on sub-32-bit platforms:
 
-```rust lib/src/protocol/mux/h2.rs:24-27
+```rust crates/lib/src/protocol/mux/h2.rs:24-27
 const _: () = assert!(
     std::mem::size_of::<usize>() >= 4,
     "sozu requires at least 32-bit pointers"

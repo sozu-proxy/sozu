@@ -275,7 +275,7 @@ Sōzu can use a JSON file to load an initial configuration state for its routing
 
 To change the path of the saved state file, modify the `saved_state` option in the configuration file (default value is `/var/lib/sozu/state.json`).
 
-[cfg]: ../bin/config.toml
+[cfg]: ../crates/bin/config.toml
 [df]: ../Dockerfile
 
 ## Systemd integration

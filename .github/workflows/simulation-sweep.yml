@@ -314,15 +314,14 @@ jobs:
         run: cargo +nightly install cargo-fuzz --locked
 
       - name: Fuzz ${{ matrix.target }}
-        working-directory: fuzz
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo +nightly fuzz run "$TARGET" -- -max_total_time="$FUZZ_SECONDS"
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$TARGET" -- -max_total_time="$FUZZ_SECONDS"
 
       - name: Upload fuzz crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: fuzz-crashes-${{ matrix.target }}
-          path: fuzz/artifacts
+          path: crates/testing/fuzz/artifacts
           retention-days: 14

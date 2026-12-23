@@ -81,24 +81,27 @@ Once the prerequisites (`protoc`, Rust 1.98.0 via the pinned `rust-toolchain`) a
 
 ```sh
 cargo build -p sozu --release --locked
-target/release/sozu start -c bin/config.toml
+target/release/sozu start -c crates/bin/config.toml
 ```
 
-`bin/config.toml` is the in-tree sample config — copy it next to your TLS certs and edit listener/cluster blocks before going to production. The live operator dashboard is available with `cargo build -p sozu --release --locked --features tui` then `target/release/sozu top`. Configuration reference: [`doc/configure.md`](./doc/configure.md).
+`crates/bin/config.toml` is the in-tree sample config — copy it next to your TLS certs and edit listener/cluster blocks before going to production. The live operator dashboard is available with `cargo build -p sozu --release --locked --features tui` then `target/release/sozu top`. Configuration reference: [`doc/configure.md`](./doc/configure.md).
 
 ## Exploring the source
 
-The Cargo workspace ships five crates (Rust 2024 edition, MSRV 1.98.0):
+The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1.98.0):
 
-- `lib/`: the `sozu-lib` reverse proxy library hosts the single-threaded mio event loop, the HTTP/1.1 (Kawa) and HTTP/2 multiplexer, TCP, UDP, and TLS protocols, routing, per-IP rate limiting, sockets, metrics, and the buffer pool.
-- `bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
-- `command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
-- `e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
-- `sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the moonpool-sim-driven deterministic simulation of the sans-io UDP core; moonpool and tokio are dev-dependencies, so `lib` and `bin` stay async-free.
+- `crates/lib/`: the `sozu-lib` reverse proxy library hosts the single-threaded mio event loop, the HTTP/1.1 (Kawa) and HTTP/2 multiplexer, TCP, UDP, and TLS protocols, routing, per-IP rate limiting, sockets, metrics, and the buffer pool.
+- `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
+- `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
+- `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
+- `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload.
+- `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
+- `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
+- `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the moonpool-sim-driven deterministic simulation of the sans-io UDP core; moonpool and tokio are dev-dependencies, so `lib` and `bin` stay async-free.
 
-The `fuzz/` crate (`fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built with `cargo +nightly fuzz` from inside `fuzz/`.
+The `crates/testing/fuzz/` crate (`fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 
-HTTP/2 support (frontend and backend) is driven through the multiplexer in `lib/src/protocol/mux/` and TLS ALPN negotiation in `lib/src/protocol/rustls.rs`; the multiplexer includes flood mitigations for CVE-2023-44487 (Rapid Reset), CVE-2024-27316 (CONTINUATION flood), and CVE-2025-8671 (MadeYouReset), plus PING/SETTINGS/priority floods.
+HTTP/2 support (frontend and backend) is driven through the multiplexer in `crates/lib/src/protocol/mux/` and TLS ALPN negotiation in `crates/lib/src/protocol/rustls.rs`; the multiplexer includes flood mitigations for CVE-2023-44487 (Rapid Reset), CVE-2024-27316 (CONTINUATION flood), and CVE-2025-8671 (MadeYouReset), plus PING/SETTINGS/priority floods.
 
 ## License
 

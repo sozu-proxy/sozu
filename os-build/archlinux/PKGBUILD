@@ -54,7 +54,7 @@ package() {
   install -Dm644 "$srcdir/config.toml" "$pkgdir/etc/sozu/config.toml"
 
   for file in 404.html 503.html; do
-    install -Dm644 "lib/assets/$file" "$pkgdir/etc/sozu/html/$file"
+    install -Dm644 "crates/lib/assets/$file" "$pkgdir/etc/sozu/html/$file"
   done
 
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/${pkgname}/README.md"

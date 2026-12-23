@@ -23,7 +23,7 @@ They will be built and available in the `~/.cargo/bin` folder.
 
 Build the sozu executable and command line:
 
-`cd bin && cargo build --release --locked`
+`cd crates/bin && cargo build --release --locked`
 
 > The `--release` parameter informs cargo to compile sozu with optimizations turned on.
 > Only use `--release` to make a production version.
@@ -68,7 +68,7 @@ TLS crypto provider. Crypto-provider selection is documented in detail under
 [Choosing a crypto provider](#choosing-a-crypto-provider) below; the four
 providers (`crypto-ring`, `crypto-aws-lc-rs`, `crypto-openssl`, `fips`) are
 mutually exclusive at runtime via the precedence chain in
-`lib/src/crypto.rs::default_provider()`.
+`crates/lib/src/crypto.rs::default_provider()`.
 
 | Feature | Crate(s) | Effect |
 |---------|----------|--------|
@@ -81,7 +81,7 @@ mutually exclusive at runtime via the precedence chain in
 | `e2e-hooks` | `lib` | Test-injection APIs — never enable in production builds. |
 
 The authoritative list per crate lives in the per-crate `Cargo.toml`
-(`lib/Cargo.toml`, `bin/Cargo.toml`, `command/Cargo.toml`); `cargo build
+(`crates/lib/Cargo.toml`, `crates/bin/Cargo.toml`, `crates/command/Cargo.toml`); `cargo build
 --all-features --locked` succeeds across the workspace today.
 
 ## HTTP/2 support
@@ -143,16 +143,16 @@ Sōzu uses [Rustls](https://github.com/rustls/rustls) for TLS and supports multi
 
 ```bash
 # Default build (AWS-LC, post-quantum hybrid key exchange)
-cd bin && cargo build --release --locked
+cd crates/bin && cargo build --release --locked
 
 # ring instead of AWS-LC: replace the default provider, keep the allocator
-cd bin && cargo build --release --locked --no-default-features --features jemallocator,crypto-ring
+cd crates/bin && cargo build --release --locked --no-default-features --features jemallocator,crypto-ring
 
 # OpenSSL backend
-cd bin && cargo build --release --locked --no-default-features --features crypto-openssl
+cd crates/bin && cargo build --release --locked --no-default-features --features crypto-openssl
 
 # FIPS 140-3 compliance (aws-lc-rs in FIPS mode)
-cd bin && cargo build --release --locked --no-default-features --features fips
+cd crates/bin && cargo build --release --locked --no-default-features --features fips
 ```
 
 > When using `--no-default-features`, the `jemallocator` allocator is also disabled.

@@ -9,11 +9,11 @@ schema using any language with a `prost`-compatible code generator.
 It addresses [#1155](https://github.com/sozu-proxy/sozu/issues/1155).
 
 > **Status**: structural reference. The protobuf schema in
-> `command/src/command.proto` is the source of truth; this document
+> `crates/command/src/command.proto` is the source of truth; this document
 > covers the framing, lifecycle, and authentication discipline that are
 > not directly captured by the schema. Wire-level field numbers and
 > message shapes are best read straight from
-> [`command/src/command.proto`](../command/src/command.proto).
+> [`crates/command/src/command.proto`](../crates/command/src/command.proto).
 
 ## At a glance
 
@@ -26,16 +26,16 @@ It addresses [#1155](https://github.com/sozu-proxy/sozu/issues/1155).
 - **Framing**: 8-byte little-endian length-prefix followed by a protobuf
   message. The length value includes the prefix itself.
 - **Message types**: `Request` (client → master) and `Response` (master
-  → client), both `oneof`-typed in [`command/src/command.proto`](../command/src/command.proto).
+  → client), both `oneof`-typed in [`crates/command/src/command.proto`](../crates/command/src/command.proto).
 - **File-descriptor passing**: a separate side-band channel uses
-  `SCM_RIGHTS` (see `command/src/scm_socket.rs`) to hand off listener
+  `SCM_RIGHTS` (see `crates/command/src/scm_socket.rs`) to hand off listener
   fds during hot upgrades. Regular CLI traffic does not use SCM.
   Received descriptors are close-on-exec (`MSG_CMSG_CLOEXEC`): the main
   process forks and execs the new worker while it holds the listeners it
   received from the retiring one, and they reach that worker over SCM only.
   A descriptor that must cross `exec` (channels, state and upgrade files, the
   command socket) has `FD_CLOEXEC` cleared explicitly by
-  `util::disable_close_on_exec` in `bin/`, for that one hand-off only: the
+  `util::disable_close_on_exec` in `crates/bin/`, for that one hand-off only: the
   main end of a worker's SCM socket and channel lose the flag in
   `CommandHub::disable_cloexec_before_upgrade`, for every worker session the
   next main adopts (a `Stopping` one is still draining and needs its command
@@ -44,7 +44,7 @@ It addresses [#1155](https://github.com/sozu-proxy/sozu/issues/1155).
   `CommandHub::enable_cloexec_after_upgrade` in the old main when the upgrade
   failed. The new main closes its upgrade file and confirmation channel once
   used, and a worker its state file once read.
-  `bin/tests/upgrade_fd_inheritance_e2e.rs` fails when two sozu processes
+  `crates/bin/tests/upgrade_fd_inheritance_e2e.rs` fails when two sozu processes
   share a socket after worker and main upgrades.
 
 ### Worker exit handles in main-upgrade protocol v3
@@ -96,7 +96,7 @@ Each frame on the wire is:
   sozu-proxy/sozu#1428.
 
 The reference Rust implementation lives at
-[`command/src/channel.rs`](../command/src/channel.rs); the helpers
+[`crates/command/src/channel.rs`](../crates/command/src/channel.rs); the helpers
 `Channel::write_message`, `Channel::read_message`, and the
 `delimiter_size()` constant are the entry points.
 
@@ -120,7 +120,7 @@ message Request {
     SubscribeEvents           subscribe_events           = 41;
     SetMaxConnectionsPerIp    set_max_connections_per_ip = 50;
     SetHealthCheck            set_health_check           = 52;
-    // … see command/src/command.proto for the full set
+    // … see crates/command/src/command.proto for the full set
   }
   string id = 99;  // request correlation id (echoed in Response)
 }
@@ -197,11 +197,11 @@ fan-out is not cancellable mid-flight) but the response is dropped.
 ## Auto-generated reference (planned)
 
 A follow-up commit can run `protoc-gen-doc` against
-`command/src/command.proto` so the auto-generated
+`crates/command/src/command.proto` so the auto-generated
 Rust types in Cargo's `OUT_DIR`, exposed by `proto::command`, are paired with a fresh wire-level
 reference document.
 
-Until then, the canonical wire reference is `command/src/command.proto`
+Until then, the canonical wire reference is `crates/command/src/command.proto`
 itself; this document covers the framing, lifecycle, and auth that are
 not visible in the schema.
 
@@ -275,10 +275,10 @@ the prost-generated `Request` / `Response` types.
 
 ## Related
 
-- [`command/src/command.proto`](../command/src/command.proto) — schema source of truth
-- [`command/src/channel.rs`](../command/src/channel.rs) — Rust framing implementation
-- [`command/src/scm_socket.rs`](../command/src/scm_socket.rs) — SCM_RIGHTS fd-passing for hot upgrades
-- [`bin/src/command/server.rs`](../bin/src/command/server.rs) — master-side command server
-- [`bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md) — supervisor lifecycle, audit-log envelope
+- [`crates/command/src/command.proto`](../crates/command/src/command.proto) — schema source of truth
+- [`crates/command/src/channel.rs`](../crates/command/src/channel.rs) — Rust framing implementation
+- [`crates/command/src/scm_socket.rs`](../crates/command/src/scm_socket.rs) — SCM_RIGHTS fd-passing for hot upgrades
+- [`crates/bin/src/command/server.rs`](../crates/bin/src/command/server.rs) — master-side command server
+- [`crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md) — supervisor lifecycle, audit-log envelope
 - [`doc/observability.md`](observability.md) — audit log schema + retention
 - [`doc/upgrade/1.x-to-2.0.md`](upgrade/1.x-to-2.0.md) — v1.1.x → v2.0.0 migration guide

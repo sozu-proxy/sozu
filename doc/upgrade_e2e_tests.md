@@ -8,7 +8,7 @@ transferring listen sockets via SCM_RIGHTS and draining the old worker
 gracefully.
 
 Until now, this mechanism had **zero test coverage**. An upgrade test existed in
-`e2e/src/tests/tests.rs` since September 2022 but was marked "not working" and
+`crates/testing/e2e/src/tests/tests.rs` since September 2022 but was marked "not working" and
 never promoted to a `#[test]`. The root cause was twofold:
 
 1. `Worker::send_proxy_request()` never tracked configuration state — a
@@ -49,7 +49,7 @@ may have activated is excluded from command fan-out and has no confirmed exit.
 The upgrade reports whether the old worker confirmed it was listening again.
 
 `reversible_listener_handoff_preserves_queued_ingress` in
-`lib/src/server.rs` uses real TCP and UDP sockets and SCM batches. It runs the
+`crates/lib/src/server.rs` uses real TCP and UDP sockets and SCM batches. It runs the
 source commit, closes the staged copies, delivers readiness while ingress is
 paused, and checks both original queues after a correlated resume.
 `replacement_listener_handoff_waits_to_read_its_inherited_queues` drives
@@ -136,7 +136,7 @@ ID, and ownership through both soft and hard stop after a stop reply and EOF.
 The e2e framework runs workers as **threads** (not processes), communicating
 over `UnixStream` pairs for commands and `ScmSocket` for file descriptor
 passing. The harness has its own sequence in `Worker::upgrade()`
-(`e2e/src/sozu/worker.rs`).
+(`crates/testing/e2e/src/sozu/worker.rs`).
 
 ```
 1. Send ReturnListenSockets to old worker
@@ -167,7 +167,7 @@ the first bad trial, so it requires ten *consecutive* clean runs. `n = 10`
 therefore does not account for timing sensitivity — it multiplies the exposure
 to it by ten. The value is left as it stands because changing it changes what
 these tests assert; read `repeat_until_error_or`'s doc comment in
-`e2e/src/tests/mod.rs` and issue #1410 before copying it into a new test.
+`crates/testing/e2e/src/tests/mod.rs` and issue #1410 before copying it into a new test.
 
 ### 1. `try_upgrade` — Original test (preserved)
 
@@ -579,11 +579,11 @@ cargo test -p sozu-e2e
 
 | File | Role |
 |------|------|
-| `e2e/src/sozu/worker.rs` | `Worker::upgrade()` — e2e upgrade orchestration |
-| `e2e/src/tests/tests.rs` | All `try_upgrade_*` test functions and `#[test]` wrappers |
-| `e2e/src/tests/mod.rs` | `setup_sync_test`, `setup_async_test`, `repeat_until_error_or` |
-| `e2e/src/mock/sync_backend.rs` | Manually-stepped backend for precise ordering |
-| `e2e/src/mock/async_backend.rs` | Auto-responding backend for throughput tests |
-| `e2e/src/mock/chunked_flush_h1_backend.rs` | Keep-alive H1 backend with TCP_NODELAY + per-chunk `flush()` + sleep for the H2 large-asset repro suite (C1/C2/C3) |
-| `lib/src/server.rs` | `Server::notify_activate_listener` — SCM FD activation |
-| `command/src/state.rs` | `ConfigState::generate_requests` — state replay including listeners |
+| `crates/testing/e2e/src/sozu/worker.rs` | `Worker::upgrade()` — e2e upgrade orchestration |
+| `crates/testing/e2e/src/tests/tests.rs` | All `try_upgrade_*` test functions and `#[test]` wrappers |
+| `crates/testing/e2e/src/tests/mod.rs` | `setup_sync_test`, `setup_async_test`, `repeat_until_error_or` |
+| `crates/testing/e2e/src/mock/sync_backend.rs` | Manually-stepped backend for precise ordering |
+| `crates/testing/e2e/src/mock/async_backend.rs` | Auto-responding backend for throughput tests |
+| `crates/testing/e2e/src/mock/chunked_flush_h1_backend.rs` | Keep-alive H1 backend with TCP_NODELAY + per-chunk `flush()` + sleep for the H2 large-asset repro suite (C1/C2/C3) |
+| `crates/lib/src/server.rs` | `Server::notify_activate_listener` — SCM FD activation |
+| `crates/command/src/state.rs` | `ConfigState::generate_requests` — state replay including listeners |

@@ -152,7 +152,7 @@
 # measurement says it would not even buy the disk.
 #
 # hostAliases (root-caused 2026-09-22): sozu's e2e suite resolves three fixed test hostnames
-# (cluster-a.localhost, cluster-b.localhost, other.localhost — grepped from e2e/src/, no dynamic
+# (cluster-a.localhost, cluster-b.localhost, other.localhost — grepped from crates/testing/e2e/src/, no dynamic
 # variants exist) via real getaddrinfo() calls (hyper's default HttpConnector, not a hardcoded
 # 127.0.0.1). On this CKE cluster, any name requiring an actual DNS round-trip to CoreDNS
 # (172.24.0.10) shows a persistent ~25-35% failure rate ("failed to lookup address information")

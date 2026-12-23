@@ -40,7 +40,7 @@ removed. Three constraints came with it:
   `protocol_version = "HTTP/1.1"`.
 - `curl` as the client, `N = 20` requests: one per connection, all on one
   keep-alive connection, or 20 H2 streams multiplexed on one connection. H2 runs
-  over an HTTPS listener with `command/assets/{certificate,key}.pem`, since the
+  over an HTTPS listener with `crates/command/assets/{certificate,key}.pem`, since the
   cleartext listener did not serve h2c when these were measured (the opt-in
   `h2c_prior_knowledge` came later, sozu-proxy/sozu#1911).
 - Only the worker is traced — the main process serves no traffic — and only
@@ -65,7 +65,7 @@ removed. Three constraints came with it:
   bytes requested) on a non-jemalloc build, read before and after the load.
 - **In-process allocation counts** in unit tests: `sozu-lib`'s unit-test binary
   has one counting global allocator, `crate::test_allocations`
-  (`lib/src/lib.rs`), thread-local so the other test threads cannot pollute a
+  (`crates/lib/src/lib.rs`), thread-local so the other test threads cannot pollute a
   measurement ([`testing.md`](./testing.md) §2, "Allocation budgets").
 
 ### 2.3 Where the campaign ends
@@ -162,8 +162,8 @@ for framing, and `stdout` one per record too, more for a long line (a
 ([#1592](https://github.com/sozu-proxy/sozu/pull/1592)).** Rendering one ASCII
 access-log line allocated ten times although every field of the record is a
 borrow. Each allocating field now writes straight into the formatter: the socket
-addresses through `LogAddress` (`command/src/logging/access_logs.rs`), and, in
-`command/src/logging/display.rs`, the session and request ULIDs through
+addresses through `LogAddress` (`crates/command/src/logging/access_logs.rs`), and, in
+`crates/command/src/logging/display.rs`, the session and request ULIDs through
 `write_ulid` (a Crockford encoder on a 26-byte stack array), the user agent
 through `EscapedUserAgent` (which writes the spans between the escaped bytes),
 the status through `write_status`. The output was byte-for-byte unchanged by
@@ -226,7 +226,7 @@ The access log's `client_rtt` and `server_rtt` are the only consumers of
   H2 5.60 → 1.80.
 - **Once per connection ([#1634](https://github.com/sozu-proxy/sozu/pull/1634)).**
   The operator accepted sampling the RTT once per connection and side.
-  `memoized_rtt` (`lib/src/protocol/mux/mod.rs`) keeps the connection's first
+  `memoized_rtt` (`crates/lib/src/protocol/mux/mod.rs`) keeps the connection's first
   sample, taken at its first logged request, and every later line repeats it; a
   backend connection keeps its sample across keep-alive reuse. The value no
   longer follows the kernel's smoothed RTT during the connection. Measured on H1
@@ -251,7 +251,7 @@ backend's stream table).
 `Arc` rather than `Rc`, by decision: a worker is single-threaded, but
 `ConfigState` and the response types are public API that embedders keep behind
 `tokio` locks across threads (proxy-manager does), and an `Rc<str>` revision of
-the change broke that build. A compile-time assertion in `command/src/state.rs`
+the change broke that build. A compile-time assertion in `crates/command/src/state.rs`
 now holds `ClusterId`, `ConfigState`, `StateError` and the response frontends and
 backends to `Send + Sync`. An `Arc` clone is one uncontended atomic increment.
 The protobuf messages keep `String`; the id is converted once when a request
@@ -299,7 +299,7 @@ enters `ConfigState` or a proxy.
 ### 3.6 The H1 header editor
 
 `HttpContext::on_request_headers` and `on_response_headers`
-(`lib/src/protocol/kawa_h1/editor.rs`) edit every request and response, H1 and
+(`crates/lib/src/protocol/kawa_h1/editor.rs`) edit every request and response, H1 and
 H2 alike.
 
 - **One scratch, exact-size copies
@@ -361,7 +361,7 @@ response). Both write paths built that vector per pass.
   ([#1620](https://github.com/sozu-proxy/sozu/pull/1620)).** `loona-hpack`
   rebuilt a `HashMap`-based Huffman decoder for every string, returned owned
   vectors and stored each dynamic-table entry in two allocations.
-  `lib/src/protocol/mux/hpack/` is written from RFC 7541: the decoder calls back
+  `crates/lib/src/protocol/mux/hpack/` is written from RFC 7541: the decoder calls back
   per field with borrowed slices, Huffman decoding runs through a 256-state
   nibble machine a `const fn` derives from Appendix B, and the dynamic table is
   one byte buffer plus a ring of offsets. The wire is unchanged (a differential
@@ -373,7 +373,7 @@ response). Both write paths built that vector per pass.
   ([#1625](https://github.com/sozu-proxy/sozu/pull/1625)).** `zero` used to be
   both the frame-header input buffer and the control-frame output buffer, with
   stream frames written from each stream's buffer and serialised against it
-  only by `expect_write`. `H2Output` (`lib/src/protocol/mux/h2_output.rs`) is now
+  only by `expect_write`. `H2Output` (`crates/lib/src/protocol/mux/h2_output.rs`) is now
   the one ordered queue for control frames and for the unsent rest of the one
   stream frame a partial write cut; stream frames stay zero-copy, gathered after
   the queue in the same `writev`. The queue holds 128 bytes inline (the whole
@@ -553,7 +553,7 @@ that they compare with each other.
   SAN snapshot for about 5 to 8 (`CertificateResolver::names_for_sni` and
   the `tls_cert_names` snapshot in `HttpsSession::upgrade_handshake`); both
   were left.
-- **The TCP relay** (`lib/src/tcp.rs`) still shuts down both sockets with
+- **The TCP relay** (`crates/lib/src/tcp.rs`) still shuts down both sockets with
   `Shutdown::Both` before closing them
   ([`lifetime_of_a_session.md`](./lifetime_of_a_session.md) §9). Its deregister
   and its `getpeername(2)` went in #1657 (§3.10), and the splice pipes it
@@ -564,7 +564,7 @@ that they compare with each other.
 - **UDP** was traced only for the event-loop fix of §3.10 and for a new flow's
   upstream socket, which `udp_connect` now opens in three system calls instead
   of eight (release, Linux). Its per-datagram costs are read from the code in
-  [`udp/LIFECYCLE.md`](../lib/src/protocol/udp/LIFECYCLE.md) §13.
+  [`udp/LIFECYCLE.md`](../crates/lib/src/protocol/udp/LIFECYCLE.md) §13.
 
 ## 4. Correctness and safety fixes found along the way
 
@@ -603,7 +603,7 @@ under 0.7.2 neither fires on traffic kawa accepts, so their counters
 stay at zero unless kawa regresses, and a non-`1*DIGIT` value is counted in
 `http.frontend_parse_errors` / `http.backend_parse_errors` instead. The
 answers are unchanged (400 on a request, 502 on a response).
-[`kawa_h1/LIFECYCLE.md`](../lib/src/protocol/kawa_h1/LIFECYCLE.md) §2.1–§2.2
+[`kawa_h1/LIFECYCLE.md`](../crates/lib/src/protocol/kawa_h1/LIFECYCLE.md) §2.1–§2.2
 describe both layers and how to reproduce the regression each guard covers.
 
 kawa 0.7.3 fixed three more defects in kawa, only the last of them in the
@@ -612,12 +612,12 @@ store of `kawa.out` rather than the lowest one, and that queue is not in buffer
 order when a request carries two `Cookie` fields or a `Host` field after other
 fields: a partial write to the backend that stopped inside such a run
 panicked the worker (CleverCloud/kawa#29,
-`lib/tests/kawa_out_of_order_consume.rs`). A buffer shift rebased `kawa.out`
+`crates/lib/tests/kawa_out_of_order_consume.rs`). A buffer shift rebased `kawa.out`
 but not the blocks a converter had left behind, so a body held back by an
 HTTP/2 flow-control window was read from the wrong offset once the window
 reopened (CleverCloud/kawa#30, #32,
 `a_body_held_back_by_the_window_follows_a_buffer_shift` in
-`lib/src/protocol/mux/converter.rs`). And the request grammar now refuses empty
+`crates/lib/src/protocol/mux/converter.rs`). And the request grammar now refuses empty
 tokens and a second `Host` line (CleverCloud/kawa#31, `kawa_h1/LIFECYCLE.md`
 §2).
 
@@ -732,11 +732,11 @@ compiled into that binary) and `cargo test -p sozu-command-lib`.
 
 | Property | Held by |
 |---|---|
-| A steady-state backend selection allocates nothing | `backend_selection_allocates_nothing_in_steady_state` (`lib/tests/backend_selection.rs`) |
+| A steady-state backend selection allocates nothing | `backend_selection_allocates_nothing_in_steady_state` (`crates/lib/tests/backend_selection.rs`) |
 | A redial, a reuse, a routed request and a dial copy no backend id or cluster id | `a_redial_of_an_interned_backend_allocates_nothing`, `a_request_on_a_reused_backend_connection_allocates_nothing`, `stamping_a_dialled_backend_allocates_nothing`, `a_routed_request_on_a_reused_backend_connection_copies_no_cluster_id`, `a_dial_moves_the_planned_cluster_id_into_the_backend_connection` |
 | A route lookup allocates nothing past its result | `a_tree_lookup_allocates_nothing_past_its_route_result` |
 | The local metrics drain allocates nothing per request | `steady_state_emission_does_not_allocate` |
-| An access-log line allocates nothing, and a `tcp://` record is one write | `a_file_access_log_line_does_not_allocate`, `a_udp_access_log_line_does_not_allocate` (`command/tests/access_log_allocations.rs`), `a_fragmented_record_reaches_the_sink_in_exactly_one_call` |
+| An access-log line allocates nothing, and a `tcp://` record is one write | `a_file_access_log_line_does_not_allocate`, `a_udp_access_log_line_does_not_allocate` (`crates/command/tests/access_log_allocations.rs`), `a_fragmented_record_reaches_the_sink_in_exactly_one_call` |
 | The header editor's per-request budget | `a_bare_request_costs_one_scratch_and_one_copy_per_forwarding_header`, `a_response_shares_the_request_id_rendering`, `keep_alive_requests_reuse_the_connection_forwarding_hop`, `a_response_reason_is_borrowed_when_standard_and_copied_otherwise` |
 | A warm write pass allocates nothing | `a_warm_write_pass_allocates_nothing` (H2), `a_warm_h1_response_write_pass_allocates_nothing`, `a_warm_h1_request_write_pass_allocates_nothing` |
 | Session setup: no debug ring, first backend and timer handles inline | `creating_a_debug_history_allocates_nothing`, `the_first_backend_connection_of_a_session_allocates_nothing`, `a_session_holds_its_frontend_and_first_backend_wheel_handles_without_allocating` |

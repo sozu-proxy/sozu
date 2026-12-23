@@ -32,7 +32,7 @@ by the main process and workers (like the log level):
 | `access_logs_colored`         | emit ANSI colour codes on access logs. Only honoured when the access-log target is `stdout`. If unset, inherits `log_colored`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `true`, `false`                           |
 | `command_socket`              | path to the unix socket command                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
 | `command_socket_mode`         | permission bits of the command socket, as an octal string: `"0660"` or `"660"`, at most `"0777"`. Setuid, setgid and sticky bits, non-octal digits, and a mode without owner read and write (such as `"0066"`, which would lock out the proxy's own user) are rejected at config load (`ConfigError::InvalidCommandSocketMode`); a TOML integer fails earlier, as a TOML type error (`ConfigError::DeserializeToml`). Defaults to `"0600"`, the proxy's own user only. Connecting requires write permission, so a group needs `rw` (`0660`). A client that can connect to the command socket can drive the proxy (listeners, routes, certificates, backends, shutdown, upgrade) and thereby use what Sōzu's processes may do, as root in the default deployment: bind any port, serve under any certificate it supplies, and reach as a backend any address or Unix socket the workers can connect to. Admit only accounts trusted with that: `0660` with a dedicated group limits it to chosen users, `0666` opens it to every local account. What such an account does not get is a file of its choice opened with the rights of the main process: unless the client is root or the user Sōzu runs as, `state save`, `state load` and `reload --file` are confined, see [who may name a file](configure_cli.md#who-may-name-a-file). Sōzu sets the mode only; give the socket its group outside Sōzu, with a setgid parent directory or `chgrp` after each start. When `command_allowed_uids` is set, it must also list the added users. The added user also needs search (`x`) permission on every parent directory of the socket. Its `sozu` client loads the whole `-c` configuration, including every TLS certificate and key path, and fails on an unreadable one before touching the socket: give that user a minimal configuration holding only `command_socket` (plus `command_buffer_size` / `max_command_buffer_size` when not default) pointing at the same socket. Applied once, when `sozu start` binds the socket: a main upgrade and a configuration reload keep the socket and its mode, so a change takes effect at the next restart. | `"0660"` |
-| `events_socket`               | path of a dedicated, **read-only** unix socket on which the main process publishes one message per backend state change (`BACKEND_DOWN`, `BACKEND_UP`, `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY`, `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED`). Absent disables the feature entirely, and is the default; every other `events_socket_*` key is then refused at config load, so a typo in this path cannot leave the feature silently off while its tuning is accepted. The message is `BackendEvent` in `command/src/command.proto`, wrapped in the same `Response` envelope and the same length-prefixed framing the command socket uses, so `sozu-client` reads it unchanged. It carries the cluster, the backend, the reporting worker id, a strictly increasing `sequence`, a timestamp, and **the cluster's tags folded from its frontends** (the view `sozu cluster tags` prints: a key keeps every distinct value it takes, since two frontends of one cluster may disagree). `SubscribeEvents` on the command socket keeps working unchanged and still carries the plain, tagless `Event`. Nothing on this socket can change the proxy: a consumer that only wants backend health no longer needs a command-socket connection, which can also mutate the configuration. Resolved relative to the configuration file's directory, exactly like `command_socket`, and it may not resolve to the same path (both are unlinked before `bind(2)`, so one would destroy the other). Note the whole path must stay under `SUN_LEN` (~108 bytes) or `sozu start` refuses. **Delivery is at-most-once per reader**: see `events_socket_queue_size`. | `"/run/sozu/events.sock"` |
+| `events_socket`               | path of a dedicated, **read-only** unix socket on which the main process publishes one message per backend state change (`BACKEND_DOWN`, `BACKEND_UP`, `HEALTH_CHECK_HEALTHY`, `HEALTH_CHECK_UNHEALTHY`, `NO_AVAILABLE_BACKENDS`, `CLUSTER_RECOVERED`). Absent disables the feature entirely, and is the default; every other `events_socket_*` key is then refused at config load, so a typo in this path cannot leave the feature silently off while its tuning is accepted. The message is `BackendEvent` in `crates/command/src/command.proto`, wrapped in the same `Response` envelope and the same length-prefixed framing the command socket uses, so `sozu-client` reads it unchanged. It carries the cluster, the backend, the reporting worker id, a strictly increasing `sequence`, a timestamp, and **the cluster's tags folded from its frontends** (the view `sozu cluster tags` prints: a key keeps every distinct value it takes, since two frontends of one cluster may disagree). `SubscribeEvents` on the command socket keeps working unchanged and still carries the plain, tagless `Event`. Nothing on this socket can change the proxy: a consumer that only wants backend health no longer needs a command-socket connection, which can also mutate the configuration. Resolved relative to the configuration file's directory, exactly like `command_socket`, and it may not resolve to the same path (both are unlinked before `bind(2)`, so one would destroy the other). Note the whole path must stay under `SUN_LEN` (~108 bytes) or `sozu start` refuses. **Delivery is at-most-once per reader**: see `events_socket_queue_size`. | `"/run/sozu/events.sock"` |
 | `events_socket_mode`          | permission bits of the events socket, as an octal string, same spelling rules as `command_socket_mode`. Defaults to `"0600"`. **Stricter than `command_socket_mode` on purpose: any "other" bit is refused**, so `"0644"` is valid for the command socket and invalid here. This socket publishes cluster ids and access-log tags, which Sōzu otherwise redacts from its own error text (it logs only tag counts and lengths), so a world-readable socket of exactly that material should not be expressible by accident; widen access with a group bit (`"0640"`, `"0660"`) and give the socket its group outside Sōzu, as for the command socket. Applied once, when the socket is bound. | `"0640"` |
 | `events_socket_queue_size`    | events held for one reader that has stopped draining, before the publisher starts dropping. A stuck reader must never hold up the main process, so beyond this bound new events are **dropped and counted** (`events_socket.dropped`, plus one log line per episode) and the reader stays connected and resumes when it drains. Alert on that counter: it is how loss becomes visible. Size it with **workers** in mind rather than events — `NO_AVAILABLE_BACKENDS` and `CLUSTER_RECOVERED` are worker-local transitions, so a flapping cluster emits them once per worker, and a cluster losing N backends emits N `BACKEND_DOWN` plus N `HEALTH_CHECK_UNHEALTHY` per worker. At 16 workers the default buys roughly 32 flaps of headroom. In `1..=1000000`, default `1024`. | `4096` |
 | `events_socket_max_readers`   | readers admitted on the events socket at once; beyond it a connection is accepted and immediately closed, so the peer sees EOF rather than a silent backlog. In `1..=256`, default `8`. Each reader owns a channel whose buffer may grow to `max_command_buffer_size`, with its queue behind that, so the two add up per reader: Sōzu warns at startup when `events_socket_max_readers * (max_command_buffer_size + queue budget)` becomes large. | `4` |
@@ -63,7 +63,7 @@ by the main process and workers (like the log level):
 | `zombie_check_interval`       | duration between checks for zombie sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |                                           |
 | `evict_on_queue_full`         | evict the least-recently-active sessions when the worker is full (`max_connections` reached, slab at capacity, or the buffer pool unable to back one more session), making room for new accepts. Sessions whose client has not sent a single byte yet are always evicted first, oldest first, and are evicted **even with this knob at `false`**: they have asked for nothing, so closing one loses no request, and leaving them alone is what let a source holding silent connections lock a worker out (sozu-proxy/sozu#1960). A session accepted during the current event-loop turn is never evicted, since it has not yet had a poll to show its first bytes; a plain TCP session never counts as silent, since its backend may speak first. This knob governs only the sessions that have sent something, and takes them only once no silent session is left, not even one accepted during the current turn: the new connection then waits for the next turn, which the worker runs at once. Defaults to `false`: during a DDoS the existing connections are more likely to be legitimate clients than the queued ones, so refusing new accepts is the safer mitigation. Enable when overload is dominated by normal traffic spikes. Each eviction round closes 1% of what the worker can hold (the lower of `max_connections` and `max_buffers / 2`), at least one session. Triggers a config-load `warn!` when that capacity is below 100, because the batch then clamps to 1 (so the per-round share grows). | `true`, `false` (default: `false`)        |
 | `activate_listeners`          | automatically start listeners                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |                                           |
-| `max_connections_per_ip`      | global default per-(cluster, source-IP) connection limit. `0` disables the feature (default). The source IP is taken from the parsed PROXY-protocol header when present, else `peer_addr`. A PROXY-v2 header carrying the `LOCAL` command (ver/cmd `0x20`) describes a connection the upstream proxy originated itself, so its address block is discarded per the HAProxy PROXY protocol specification §2.2 — a `LOCAL` header may legally carry a populated address block, and honouring it would let any peer choose the counter it is charged against. A TCP listener then charges the connection to `peer_addr`; an HTTP or HTTPS listener with `expect_proxy = true` closes the session at the expect upgrade instead (`HttpSession::upgrade_expect` in `lib/src/http.rs`, `HttpsSession::upgrade_expect` in `lib/src/https.rs`), so it never reaches a counter at all — which was already the outcome for the `AF_UNSPEC` block HAProxy actually emits, so only a forged populated block changes behaviour. HTTP/HTTPS clients hitting the limit receive `429 Too Many Requests`; TCP clients see a graceful FIN. Each cluster may override via its own `max_connections_per_ip` field (`None` inherits, `Some(0)` is explicit unlimited, `Some(n > 0)` overrides). Counters are kept per `(cluster_id, source_ip)`, so two clusters never share a counter. This global default does not apply to UDP listeners; only a cluster's own `max_connections_per_ip` limits UDP flows (see "UDP clusters").                                                                                                                                                                                                 | integer (0 = unlimited)                   |
+| `max_connections_per_ip`      | global default per-(cluster, source-IP) connection limit. `0` disables the feature (default). The source IP is taken from the parsed PROXY-protocol header when present, else `peer_addr`. A PROXY-v2 header carrying the `LOCAL` command (ver/cmd `0x20`) describes a connection the upstream proxy originated itself, so its address block is discarded per the HAProxy PROXY protocol specification §2.2 — a `LOCAL` header may legally carry a populated address block, and honouring it would let any peer choose the counter it is charged against. A TCP listener then charges the connection to `peer_addr`; an HTTP or HTTPS listener with `expect_proxy = true` closes the session at the expect upgrade instead (`HttpSession::upgrade_expect` in `crates/lib/src/http.rs`, `HttpsSession::upgrade_expect` in `crates/lib/src/https.rs`), so it never reaches a counter at all — which was already the outcome for the `AF_UNSPEC` block HAProxy actually emits, so only a forged populated block changes behaviour. HTTP/HTTPS clients hitting the limit receive `429 Too Many Requests`; TCP clients see a graceful FIN. Each cluster may override via its own `max_connections_per_ip` field (`None` inherits, `Some(0)` is explicit unlimited, `Some(n > 0)` overrides). Counters are kept per `(cluster_id, source_ip)`, so two clusters never share a counter. This global default does not apply to UDP listeners; only a cluster's own `max_connections_per_ip` limits UDP flows (see "UDP clusters").                                                                                                                                                                                                 | integer (0 = unlimited)                   |
 | `retry_after`                 | global default `Retry-After` header value (seconds) for HTTP 429 responses. `0` omits the header — `Retry-After: 0` invites an immediate retry that defeats the limit. Each cluster may override. TCP listeners ignore this value (no HTTP envelope).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | integer (0 = omit)                        |
 | `max_connections_per_subnet`  | global default per-(cluster, source-SUBNET) connection limit. `0` disables the feature (default), which leaves the per-IP behaviour above strictly unchanged. This is a **second, independent** counter standing beside `max_connections_per_ip`, not a replacement for it: the per-IP cap serves the API-gateway case (one abusive client on one address), the per-subnet cap serves the denial-of-service case, where an attacker holding a routed prefix — an ordinary residential IPv6 `/64` — defeats a per-address counter outright by taking a fresh address for every connection ([#1270](https://github.com/sozu-proxy/sozu/issues/1270)). Both gates are consulted and **both must admit**, so `max_connections_per_ip = 10` together with `max_connections_per_subnet = 100` expresses "10 per IP **and** 100 per subnet". Source IP selection, cluster overrides, and reject behaviour (429 for HTTP/HTTPS, graceful FIN for TCP) are identical to the per-IP cap. Counters are kept per `(cluster_id, masked_source_ip)`, so two clusters never share a counter. As for the per-IP cap, this global default does not apply to UDP listeners. | integer (0 = unlimited)                   |
 | `subnet_ipv4_prefix`          | IPv4 prefix length, in bits, that defines a "subnet" for `max_connections_per_subnet`. Valid range `0`-`32`; a value outside it is **rejected at config-load time**, never silently clamped. Defaults to `32`, which masks nothing — so enabling only `max_connections_per_subnet` yields a per-address counter rather than a surprising aggregation. **`24` is the recommended starting point** for a public-facing listener. Boot-time only: changing a mask would re-key every live counter, so it takes a restart and there is no runtime setter for it. | integer (0-32, default 32)                |
@@ -407,7 +407,7 @@ template declares, and as HTML when it declares none: see
 body that is not HTML.
 
 To create your own custom HTTP answers, we highly suggest you first copy the
-default answers present in `lib/src/protocol/kawa_h1/answers.rs`, and then
+default answers present in `crates/lib/src/protocol/kawa_h1/answers.rs`, and then
 change them to your liking. Feel free to remove the `\r` newlines of the default
 strings for clarity. Sōzu will parse your file and replace whatever newline
 symbol(s) you use.
@@ -473,7 +473,7 @@ h2c_prior_knowledge = true
 ```
 
 - **Detection** peeks at the first bytes of the connection without consuming
-  them (`H2cPrefaceSniff`, `lib/src/protocol/h2c.rs`). The preface makes the
+  them (`H2cPrefaceSniff`, `crates/lib/src/protocol/h2c.rs`). The preface makes the
   connection HTTP/2; the first byte that differs from it makes the connection
   HTTP/1.x; a strict prefix of it waits for more bytes, bounded by
   `request_timeout`. A connection that sends nothing, or only a strict prefix
@@ -1297,7 +1297,7 @@ starts, serve two different certificates. Its validity, from 1970-01-01 to
 9999-12-31T23:59:59Z, and its serial number, derived from its public key, tell
 a client nothing about when the process started.
 
-Earlier versions served `lib/assets/certificate.pem` (`CN=lolcatho.st`, a
+Earlier versions served `crates/lib/assets/certificate.pem` (`CN=lolcatho.st`, a
 certificate authority) instead, compiled into the binary together with its
 private key, which is public in the repository. Anyone could present that
 certificate, or sign another one for any name with its key, so a client that
@@ -1372,8 +1372,8 @@ rejection — see that section's note.
 > and the pattern-SHAPE checks (`InvalidSniPattern` / `NonAsciiSniPattern` —
 > is `hostname` an exact host or one leading `*.` label, every label
 > non-empty, and pure ASCII) — are all enforced BOTH at TOML config-load
-> (`command/src/config.rs`) AND on the worker's hot path
-> (`TcpListener::validate_new_tcp_front` in `lib/src/tcp.rs`, which calls
+> (`crates/command/src/config.rs`) AND on the worker's hot path
+> (`TcpListener::validate_new_tcp_front` in `crates/lib/src/tcp.rs`, which calls
 > the identical shared pattern validator config-load uses), so an
 > `AddTcpFrontend` sent directly over the command socket, a hot-added
 > `sozu frontend tcp add --sni`, or a replay from a hand-edited/stale
@@ -1850,7 +1850,7 @@ sibling serves instead. `MAGLEV` builds its table over the full configured set,
 health aside, so an address claims the slots of one backend weighted by the
 heaviest of all its ids, healthy or not. This is the rule `HRW` has always
 applied, since it scores an address, not an id; the other policies follow it
-since 2026-10-04 (`outranks_at_address` in `lib/src/load_balancing.rs`), and
+since 2026-10-04 (`outranks_at_address` in `crates/lib/src/load_balancing.rs`), and
 placement still keys on the address, so renaming an id without moving it
 leaves `HRW`, `MAGLEV` and shard placement unchanged.
 
@@ -2286,7 +2286,7 @@ upgrading changes nothing by itself. Before setting it:
 **The "load reads" column is not the per-request cost of the policy.** Every
 selection, under every policy, first builds the candidate set: Sōzu walks the
 cluster's backend list and records each healthy backend's position in a reused
-buffer (`BackendList::next_available_backend_with_key`, `lib/src/backends.rs`)
+buffer (`BackendList::next_available_backend_with_key`, `crates/lib/src/backends.rs`)
 without allocating, before the policy runs. All six policies are thus `O(n)` per
 request, and none of them removes that walk. What `POWER_OF_TWO` removes is
 the load reads layered on top of it — two instead of `n`. That saving is
@@ -2510,7 +2510,7 @@ servers).
 > cleartext (h2c) by prior knowledge"); either way it is independent of
 > per-cluster configuration. A cluster with `http2 = false` (or omitted) can still receive
 > H2 requests from clients; Sōzu will translate them to H1 before forwarding to
-> the backend. See `FileClusterConfig::http2` (`command/src/config.rs`) for
+> the backend. See `FileClusterConfig::http2` (`crates/command/src/config.rs`) for
 > the field definition.
 
 You can also toggle HTTP/2 at runtime on an existing cluster via the CLI:
@@ -3030,9 +3030,9 @@ originated itself, its address block is discarded per the HAProxy PROXY protocol
 specification §2.2, and no address pair survives for the session to adopt. An
 HTTP or HTTPS listener does **not** fall back to the connection peer: the
 expect upgrade needs both endpoints (`HttpSession::upgrade_expect` in
-`lib/src/http.rs`, `HttpsSession::upgrade_expect` in `lib/src/https.rs`), gets
+`crates/lib/src/http.rs`, `HttpsSession::upgrade_expect` in `crates/lib/src/https.rs`), gets
 neither, and the session is closed (`HttpSession::upgrade`,
-`lib/src/http.rs`). No `X-Real-IP` is injected because no request is ever read.
+`crates/lib/src/http.rs`). No `X-Real-IP` is injected because no request is ever read.
 Only raw TCP listeners fall back to `peer_addr`, and they inject no HTTP
 header. HAProxy pairs `LOCAL` with `AF_UNSPEC`, which already closed such a
 session, so the only behaviour that changes is a forged `LOCAL` carrying a
@@ -3046,8 +3046,8 @@ attribution from a request's trailer section, unconditionally and whatever these
 flags say (RFC 9110 §6.5.1): `X-Real-IP`, `X-Forwarded-For`, `Forwarded`,
 `X-Request-Id`, `X-Forwarded-Proto`, `X-Forwarded-Port` and `X-Forwarded-Host`,
 the single list `TRAILER_SPOOF_VECTOR_HEADERS`
-(`lib/src/protocol/kawa_h1/editor.rs`). H2 trailer HEADERS frames are filtered by
-`pkawa::handle_trailer` (`lib/src/protocol/mux/pkawa.rs`) and H1 chunked trailer
+(`crates/lib/src/protocol/kawa_h1/editor.rs`). H2 trailer HEADERS frames are filtered by
+`pkawa::handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`) and H1 chunked trailer
 sections by `HttpContext::filter_request_trailers` (`editor.rs`), so a client
 cannot spoof its address as a trailer to bypass the anti-spoof (#1689).
 
@@ -3059,13 +3059,13 @@ section because its evaluation is needed before the content: framing
 `Cookie`), content processing (`Content-Encoding`, `Content-Type`,
 `Content-Range`, `Trailer`) and the connection-specific `Connection`,
 `Keep-Alive`, `Proxy-Connection` and `Upgrade` (RFC 9110 §7.6.1), the list
-`TRAILER_FORBIDDEN_FIELDS` (`lib/src/protocol/kawa_h1/editor.rs`). RFC 7230
+`TRAILER_FORBIDDEN_FIELDS` (`crates/lib/src/protocol/kawa_h1/editor.rs`). RFC 7230
 §4.1.2 has a recipient ignore such a field "since processing them as if they
 were present in the header section might bypass external security filters",
 and RFC 9112 §7.1.2 lets it discard any trailer field, so the request is still
 forwarded without them rather than refused (#1701 for H1). An H2 trailer block
 is filtered against the same list by `pkawa::handle_trailer`
-(`lib/src/protocol/mux/pkawa.rs`) before a backend is chosen, so the set of
+(`crates/lib/src/protocol/mux/pkawa.rs`) before a backend is chosen, so the set of
 trailer fields left for an H1 or an H2 backend is the same (#1714); this says
 nothing about how each backend protocol frames them. The connection-specific names of
 the list never reach that filter on H2, because RFC 9113 §8.2.2 makes a field
@@ -3087,7 +3087,7 @@ not a new defect.
 
 The main process records both patched values in its `ConfigState`
 (`ConfigState::update_http_listener` / `ConfigState::update_https_listener`,
-`command/src/state.rs`), so `sozu listener list`, `SaveState` and the state
+`crates/command/src/state.rs`), so `sozu listener list`, `SaveState` and the state
 replayed to a new worker on upgrade or restart carry the hot value rather than
 the one the listener was created with.
 
@@ -3105,7 +3105,7 @@ send_x_real_ip  = true   # inject a proxy-generated X-Real-IP carrying the peer 
 The listener-scoped `forwarded_headers` key chooses which forwarding header
 family Sōzu adds to every request it forwards. It applies to HTTP and HTTPS
 listeners alike, and to HTTP/1 and HTTP/2 frontends alike, since both go through
-`HttpContext::on_request_headers` (`lib/src/protocol/kawa_h1/editor.rs`).
+`HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`).
 
 | Value         | Sōzu adds                                                                                                     | A client-supplied header                                                                                                                               |
 | ------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -3132,9 +3132,9 @@ remove forwarding fields, so the backend is left with one family whose last
 element is Sōzu's. Other `X-Forwarded-*` names (for example
 `X-Forwarded-Prefix`) are not forwarding attestations Sōzu manages and pass
 through in every mode. A trailer cannot smuggle a forwarding header past the
-mode: `pkawa::handle_trailer` (`lib/src/protocol/mux/pkawa.rs`) for an H2
+mode: `pkawa::handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`) for an H2
 trailer block, and `HttpContext::filter_request_trailers`
-(`lib/src/protocol/kawa_h1/editor.rs`) for an H1 chunked trailer section, drop
+(`crates/lib/src/protocol/kawa_h1/editor.rs`) for an H1 chunked trailer section, drop
 `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Port` and
 `X-Forwarded-Host` from trailers in every mode.
 
@@ -3696,7 +3696,7 @@ outside every frontend of its host, costs its lookup alone, however long and
 irregular it is: an HTTP/2 client can resend a long `:path` for a few bytes
 through its HPACK table, and without this each such request would cost up to
 the 34 lookups below for a 404. A path that selects a frontend pays the
-check whoever sends it. The cost, measured in `lib/benches/router_lookup.rs`,
+check whoever sends it. The cost, measured in `crates/lib/benches/router_lookup.rs`,
 whose lookup and allocation counts the unit test
 `a_lookup_allocates_what_the_raw_lookup_did` holds: on a listener where no `PREFIX` or `EQUALS` value is rewritten by a
 reading (see below), a path every reading leaves unchanged — the common case, a
@@ -4294,7 +4294,7 @@ the worker, and that is not always the order of the configuration file:
   worker, as many again once a removal has counted the rules crossing its
   segments, and 2,822,821 bytes in the `sozu upgrade` payload
   (`the_regex_segments_of_the_longest_hostname_hold_a_quadratic_number_of_bytes`,
-  `command/src/state.rs`). `sozu state save` writes the frontends in that
+  `crates/command/src/state.rs`). `sozu state save` writes the frontends in that
   order. `sozu state load` is not a replay of the
   main process's state: it applies the requests of the file in the order the
   file lists them, to the main process and to every worker, as if they were
@@ -4418,7 +4418,7 @@ Consequences worth knowing:
   `｡` (U+FF61), which IDNA maps to a dot, is the absolute form too, at every
   `position`
   (`a_trailing_unicode_full_stop_is_the_absolute_form_at_every_position` in
-  `lib/src/router/mod.rs`). Two dots (`case.example.com..`, or a Unicode full
+  `crates/lib/src/router/mod.rs`). Two dots (`case.example.com..`, or a Unicode full
   stop followed by a dot) and an empty inner label (`case..example.com`) are
   not the absolute form: they still match no frontend of that name and reach
   only a catch-all. A hostname regex still
@@ -4427,12 +4427,12 @@ Consequences worth knowing:
   a dot, such as `/.+\./`, no longer matches any request. The `Host` forwarded
   to the backend keeps the client's dot, and so does a redirect `Location`
   built from the request's authority (`build_redirect_location` in
-  `lib/src/protocol/mux/router.rs`); a `rewrite_host` built from `$HOST[n]`
+  `crates/lib/src/protocol/mux/router.rs`); a `rewrite_host` built from `$HOST[n]`
   does not carry it, because a capture, like the case, comes from the routing
   key. The TLS side already
-  treated both spellings as one host (`lib/src/https.rs`'s post-handshake SNI,
-  `authority_matched_cert_name` in `lib/src/protocol/mux/router.rs` and
-  `lib/src/protocol/tcp_preread/mod.rs`'s `normalize_sni`). Up to and
+  treated both spellings as one host (`crates/lib/src/https.rs`'s post-handshake SNI,
+  `authority_matched_cert_name` in `crates/lib/src/protocol/mux/router.rs` and
+  `crates/lib/src/protocol/tcp_preread/mod.rs`'s `normalize_sni`). Up to and
   including 2.3.8 routing did not: the dotted host missed the frontend and
   fell through to a `POST` catch-all or a hostname regex admitting the dot,
   which skipped the frontend's auth and deny policy. The path divergence
@@ -4441,7 +4441,7 @@ Consequences worth knowing:
   beside an open `/` and a protected `/admin` on `admin.example.com`, is
   compared against those two frontends and refused
   (`an_absolute_form_host_is_checked_against_its_own_frontends` in
-  `lib/src/router/canonical_path.rs`).
+  `crates/lib/src/router/canonical_path.rs`).
 - **A frontend declared in both spellings still loads.** Two frontends
   `x.example.net` and `x.example.net.`, as earlier documentation advised, are
   both accepted and stay two entries in the saved state; the router holds them
@@ -4468,13 +4468,13 @@ Consequences worth knowing:
   `twins_that_differ_by_method_resolve_to_the_relative_spelling_in_either_order`,
   `twins_that_differ_by_header_predicates_resolve_to_the_relative_spelling_in_either_order`
   and `wildcard_twins_resolve_to_the_relative_spelling_in_either_order` in
-  `lib/src/router/mod.rs`,
+  `crates/lib/src/router/mod.rs`,
   `a_host_declared_in_both_spellings_is_two_state_entries_and_either_serves_both`
   and `the_relative_twin_answers_both_spellings_whichever_twin_is_protected`
-  in `lib/src/http.rs`, `removing_one_twin_drops_its_tags_for_both_spellings`
-  in `lib/src/protocol/mux/router.rs` and
+  in `crates/lib/src/http.rs`, `removing_one_twin_drops_its_tags_for_both_spellings`
+  in `crates/lib/src/protocol/mux/router.rs` and
   `removing_one_twin_drops_its_tags_and_keeps_routing_both_spellings` in
-  `lib/src/https.rs` pin this behaviour.
+  `crates/lib/src/https.rs` pin this behaviour.
 - **Twins in different positions follow the position order.** The dot does
   not move a rule out of the position it was declared in, and `PRE`, the trie
   and `POST` are consulted in that order for the one host. A `PRE` rule on
@@ -4514,7 +4514,7 @@ Consequences worth knowing:
   ```
 
   `a_dotted_frontend_answers_the_undotted_spelling_ahead_of_the_rules_that_did`
-  in `lib/src/router/mod.rs` pins the table.
+  in `crates/lib/src/router/mod.rs` pins the table.
 
 Certificate names follow the same rule on the TLS side: the worker
 ASCII-lowercases every SAN / `names` entry before it enters the SNI lookup
@@ -5928,7 +5928,7 @@ distinct names; with `backend`-level, also by per-cluster backend count.
 Plan capacity accordingly.
 
 Filtering happens centrally in `Aggregator::receive_metric`
-(`lib/src/metrics/mod.rs`) via the pure helper `filter_labels_for_detail`,
+(`crates/lib/src/metrics/mod.rs`) via the pure helper `filter_labels_for_detail`,
 unit-tested exhaustively across all four levels. Workers receive the level over
 the SCM socket as a proto enum (`MetricDetail`); old binaries on either side
 fall back to `cluster` so a mixed-version rollout keeps emitting the historical
@@ -5969,7 +5969,7 @@ tag `30`) on the text and JSON sinks, with `lease_id=` and
 `metric_detail_reason=` as dedicated columns so operator-supplied strings
 cannot smuggle a forged adjacent column.
 
-Server-side caps and defaults (all defined in `lib/src/metrics/mod.rs`):
+Server-side caps and defaults (all defined in `crates/lib/src/metrics/mod.rs`):
 
 | Knob                          | Default | Cap      | Notes                                                                                                                                                                                                                                                                                                                              |
 | ----------------------------- | ------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -6087,7 +6087,7 @@ registered.
 | `cluster.total_backends`        | gauge   | cluster | Backends configured for the cluster, regardless of state. Pairs with `cluster.available_backends` so dashboards can compute health ratios per cluster                                                                                                                                         |
 | `cluster.no_available_backends` | counter | cluster | Incremented exactly once per `Available → AllDown` transition. Pairs with the existing `EventKind::NoAvailableBackends` event and the `error!` log line `cluster X: all N backends are down`                                                                                                  |
 | `cluster.available_recovered`   | counter | cluster | Incremented exactly once per `AllDown → Available` transition. Pairs with `EventKind::ClusterRecovered` (proto tag 29) and the `info!` log line `cluster X: backends recovered (i/N available)`                                                                                               |
-| `backend.available`             | gauge   | backend | `1` when the backend passes `is_available()` (health + retry policy + status), `0` after a transition to unavailable. Emitted at the up/down transition sites in `health_check.rs`, `mux`, and `tcp`, and re-emitted as `1` by `BackendMap::set_health_check_config` (`lib/src/backends.rs`) for a backend a probe had marked DOWN once removing the health check makes it routable again — not per-request, so the cardinality cost is bounded by transition frequency |
+| `backend.available`             | gauge   | backend | `1` when the backend passes `is_available()` (health + retry policy + status), `0` after a transition to unavailable. Emitted at the up/down transition sites in `health_check.rs`, `mux`, and `tcp`, and re-emitted as `1` by `BackendMap::set_health_check_config` (`crates/lib/src/backends.rs`) for a backend a probe had marked DOWN once removing the health check makes it routable again — not per-request, so the cardinality cost is bounded by transition frequency |
 
 The `health_check.healthy_backends` gauge is now labelled with `cluster_id`;
 prior emissions overwrote each other across clusters because the unlabelled key
@@ -6101,8 +6101,8 @@ health-check tick. Clusters that have **not** configured a
 `backend.available` surface — transitions are detected through the per-backend
 retry policy as TCP connect attempts succeed or fail.
 
-- Every TCP connect failure on the data path (`lib/src/tcp.rs`,
-  `lib/src/protocol/mux/mod.rs`) calls `Backend::retry_policy.fail()`, arming an
+- Every TCP connect failure on the data path (`crates/lib/src/tcp.rs`,
+  `crates/lib/src/protocol/mux/mod.rs`) calls `Backend::retry_policy.fail()`, arming an
   exponential-backoff window. After `max_tries` consecutive failures (default
   `6`) the policy reports `is_down() == true`. When every backend in the cluster
   reaches that state, the next routing call observes
@@ -6312,10 +6312,10 @@ re-issuing is unobservable — and only when all of the following hold:
   own, so re-issuing them would not be the no-op RFC 9110 §9.2.2 promises;
 - the serialized request fits in one front buffer. The bound the code applies
   is the front kawa's `storage.capacity()` (`ConnectionH1::writable`,
-  `lib/src/protocol/mux/h1.rs`), not the configured `buffer_size` itself: a
+  `crates/lib/src/protocol/mux/h1.rs`), not the configured `buffer_size` itself: a
   checked-out buffer holds *at least* `buffer_size` (default 16393 bytes), and
   the pool rounds the per-entry extra up to `align_of::<Entry>`, so that
-  default yields 16400 bytes of usable capacity (`lib/src/pool.rs`). A request
+  default yields 16400 bytes of usable capacity (`crates/lib/src/pool.rs`). A request
   larger than that is not re-issued.
 
 The re-issued request is byte-identical to the first attempt, `Sozu-Id`
@@ -6368,7 +6368,7 @@ needs `max_buffers` raised to about 20000. That relationship is also stated on
 the `max_buffers` row of the configuration table above, because it is where an
 operator sizing that value will be looking.
 
-**The ceiling.** `MAX_ARMED_REPLAY_CAPTURES` (`lib/src/protocol/mux/stream.rs`)
+**The ceiling.** `MAX_ARMED_REPLAY_CAPTURES` (`crates/lib/src/protocol/mux/stream.rs`)
 caps the captures one worker holds armed at once at **512**. It is a constant,
 not a configuration key: the value it wants is "high enough not to bite at the
 stock defaults", the ceiling is a memory-safety bound rather than a tuning
@@ -6431,7 +6431,7 @@ pool footprint is `N * max_buffers * buffer_size`.
 
 H2 mux reuses backend connections via
 `Router::backends: BackendConnections`
-(`lib/src/protocol/mux/router.rs`). There is no separate pool abstraction: the
+(`crates/lib/src/protocol/mux/router.rs`). There is no separate pool abstraction: the
 map is the pool. It keeps the lowest-token connection inline and the others in
 a `BTreeMap<Token, Connection>`, so the one backend connection a session
 usually holds costs no heap allocation (a `BTreeMap` leaf would have been
@@ -6543,7 +6543,7 @@ Negotiated cipher suite (rustls):
 
 #### TLS handshake telemetry
 
-Emitted by the rustls handshake driver at `lib/src/protocol/rustls.rs`. Failure
+Emitted by the rustls handshake driver at `crates/lib/src/protocol/rustls.rs`. Failure
 counters sit next to the tiered log emission in `log_handshake_error` so every
 `warn!`/`error!`/`debug!` about a broken handshake also bumps the matching
 counter. The histogram is recorded at the moment the handshake transitions out
@@ -6569,7 +6569,7 @@ of `is_handshaking()` (both through the `readable` and `writable` exit paths).
 
 | Metric                            | Type  | Scope | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | --------------------------------- | ----- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tls.cert.min_expires_at_seconds` | gauge | proxy | Unix-seconds timestamp of the soonest-expiring certificate currently loaded in the `CertificateResolver`. Recomputed after a successful certificate-set or effective-material mutation at `lib/src/tls.rs`; a strict duplicate add, missing removal or identical replace retry leaves the gauge untouched. Aggregate only — per-SNI granularity is intentionally omitted because statsd has no label support and the resolver can hold tens of thousands of names; operators query per-cert detail through the command API. Already-expired certificates clamp to `0`, which dashboards should interpret as the "rotate now" alert condition. |
+| `tls.cert.min_expires_at_seconds` | gauge | proxy | Unix-seconds timestamp of the soonest-expiring certificate currently loaded in the `CertificateResolver`. Recomputed after a successful certificate-set or effective-material mutation at `crates/lib/src/tls.rs`; a strict duplicate add, missing removal or identical replace retry leaves the gauge untouched. Aggregate only — per-SNI granularity is intentionally omitted because statsd has no label support and the resolver can hold tens of thousands of names; operators query per-cert detail through the command API. Already-expired certificates clamp to `0`, which dashboards should interpret as the "rotate now" alert condition. |
 
 #### HTTP/2 specific
 
@@ -6619,8 +6619,8 @@ emitted when the response has zero bytes after headers |
 
 | Metric                        | Type    | Scope | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ----------------------------- | ------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `http.sni_authority_mismatch` | counter | proxy | Request rejected because its `:authority` (HTTP/2) or `Host` header (HTTP/1.1) was not covered by any SAN dNSName of the certificate served on this TLS session (RFC 6125 §6.4.4, with RFC 6125 §6.4.3 wildcard handling). Default-cert handshakes fall back to legacy SNI exact-match. Defence against cross-tenant frontend confusion (CWE-346). Increment site: `lib/src/protocol/mux/router.rs`. The historical `sni_*` prefix is preserved so existing operator dashboards keep working. |
-| `h2.coalescing.accepted`      | counter | proxy | HTTP/2 stream accepted via RFC 7540 §9.1.1 / RFC 9113 §9.1.1 connection coalescing — `:authority` differed from the TLS SNI negotiated at handshake but matched a SAN dNSName of the served certificate (with RFC 6125 §6.4.3 wildcards). ALPN-gated to `h2` so HTTP/1.1 cross-`Host` keep-alive does not double-count. Multi-tenant observability for Firefox / Chrome coalescing on shared wildcard certs. Increment site: `lib/src/protocol/mux/router.rs`.                                |
+| `http.sni_authority_mismatch` | counter | proxy | Request rejected because its `:authority` (HTTP/2) or `Host` header (HTTP/1.1) was not covered by any SAN dNSName of the certificate served on this TLS session (RFC 6125 §6.4.4, with RFC 6125 §6.4.3 wildcard handling). Default-cert handshakes fall back to legacy SNI exact-match. Defence against cross-tenant frontend confusion (CWE-346). Increment site: `crates/lib/src/protocol/mux/router.rs`. The historical `sni_*` prefix is preserved so existing operator dashboards keep working. |
+| `h2.coalescing.accepted`      | counter | proxy | HTTP/2 stream accepted via RFC 7540 §9.1.1 / RFC 9113 §9.1.1 connection coalescing — `:authority` differed from the TLS SNI negotiated at handshake but matched a SAN dNSName of the served certificate (with RFC 6125 §6.4.3 wildcards). ALPN-gated to `h2` so HTTP/1.1 cross-`Host` keep-alive does not double-count. Multi-tenant observability for Firefox / Chrome coalescing on shared wildcard certs. Increment site: `crates/lib/src/protocol/mux/router.rs`.                                |
 
 #### HTTP/2 frame counters
 
@@ -6671,11 +6671,11 @@ a hot loop regression.
 | `h2.signal.writable.rearmed.peer_headers`                | counter | proxy | Fired in `mux/h2.rs::handle_headers_frame` when an H2 HEADERS frame wakes the linked peer. Non-zero only on clusters that use H2 to the origin.                                                                                                                                                                              |
 | `h2.signal.writable.rearmed.control_queue`               | counter | proxy | Fired in `mux/h2.rs::flush_pending_control_frames` when a queued WINDOW_UPDATE or RST_STREAM forces an extra writable pass. Pairs with `h2.frames.tx.window_update` / `h2.frames.tx.rst_stream`. Persistent non-zero rate without matching tx growth points to a control-frame queue that fills faster than it drains.       |
 | `h2.streams.ready_incremental.by_urgency`                | gauge   | proxy | Sum across live connections of each connection's last post-scheduling-pass count of ready incremental streams, itself summed over that connection's urgency buckets (RFC 9218 §4). Emitted as a signed lifecycle delta with `impl Drop for H2Shell` teardown, so a connection's contribution leaves the aggregate when it closes. Debug hint for scheduler fairness — a consistently non-zero value under load means the round-robin is active.  |
-| `h2.trailers_dropped_content_length`                     | counter | proxy | Fired in `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) when an H2 trailer block of a message framed by `Content-Length` (`BodySize::Length`) is about to be written to an H1 peer, a backend or a client: HTTP/1.1 carries trailers only with chunked coding (RFC 9112 §7.1), so the block is dropped (RFC 9110 §6.5.1) and nothing follows the body. An H2 peer receives these trailers. A `content-length` trailer field is still elided and counted in `h2.trailer.forbidden_field_elided`. Omit `Content-Length` to have trailers forwarded to an H1 peer. |
-| `h2.trailers_dropped_no_body`                            | counter | proxy | Fired in `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) when an H2 trailer block of a response to HEAD, a 204 or a 304 is about to be written to an H1 client: such a response ends with its header section on HTTP/1.1 (RFC 9112 §6.3), so the block and the last chunk are dropped (RFC 9110 §6.5.1) and, for a stream ended by that trailer HEADERS frame, nothing follows the head. A `Content-Length`-framed block is counted in `h2.trailers_dropped_content_length` instead. |
-| `h2.bodiless_response_data_reset`                        | counter | proxy | Fired in `ConnectionH2::handle_data_frame` (`lib/src/protocol/mux/h2.rs`) when an H2 backend sends DATA carrying a payload on a 204 or a 304 response, which cannot carry content (RFC 9110 §15.3.5, §15.4.5; RFC 9113 §8.1.1): the backend stream is reset with PROTOCOL_ERROR and the payload never reaches the client. The payload of a response to HEAD is discarded without a reset and not counted. |
-| `h2.trailer.forbidden_field_elided`                      | counter | proxy | Request trailer fields elided by `pkawa::handle_trailer` (`lib/src/protocol/mux/pkawa.rs`) because their name is one of `TRAILER_FORBIDDEN_FIELDS`, the list the H1 frontend counts in `http.trailer.forbidden_field_elided` (RFC 9110 §6.5.1; #1714). One increment per field; the request is still forwarded. The connection-specific names of that list are refused earlier as a malformed field block (RFC 9113 §8.2.2) and are not counted here, except `te: trailers`: RFC 9113 §8.2.2 allows that value, so it passes that check and is then elided and counted here like any other forbidden name |
-| `h1.backend_eof_before_message_complete`                 | counter | proxy | Fired in `ConnectionH1::terminate_close_delimited` (`lib/src/protocol/mux/h1.rs`) when a `Connection: close` H1 backend closes the socket before the response body is fully delivered (a chunked body without its terminating zero chunk, or a `Content-Length` body short of its length), and in the close-delimited arm of `ConnectionH2::end_stream` (`lib/src/protocol/mux/h2.rs`) when such a backend goes away without that EOF being read (socket error, backend timeout), and in that of `ConnectionH1::end_stream` (`lib/src/protocol/mux/h1.rs`, through `ConnectionH1::terminate_close_delimited`) when it goes away after a socket error. Only a body with neither framing ends cleanly at the close. The H2 frontend surfaces it as `RST_STREAM(InternalError)`; the H1 frontend closes the client connection without completing the response. Non-zero rate maps to backend application crashes or restarts mid-response. |
+| `h2.trailers_dropped_content_length`                     | counter | proxy | Fired in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) when an H2 trailer block of a message framed by `Content-Length` (`BodySize::Length`) is about to be written to an H1 peer, a backend or a client: HTTP/1.1 carries trailers only with chunked coding (RFC 9112 §7.1), so the block is dropped (RFC 9110 §6.5.1) and nothing follows the body. An H2 peer receives these trailers. A `content-length` trailer field is still elided and counted in `h2.trailer.forbidden_field_elided`. Omit `Content-Length` to have trailers forwarded to an H1 peer. |
+| `h2.trailers_dropped_no_body`                            | counter | proxy | Fired in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) when an H2 trailer block of a response to HEAD, a 204 or a 304 is about to be written to an H1 client: such a response ends with its header section on HTTP/1.1 (RFC 9112 §6.3), so the block and the last chunk are dropped (RFC 9110 §6.5.1) and, for a stream ended by that trailer HEADERS frame, nothing follows the head. A `Content-Length`-framed block is counted in `h2.trailers_dropped_content_length` instead. |
+| `h2.bodiless_response_data_reset`                        | counter | proxy | Fired in `ConnectionH2::handle_data_frame` (`crates/lib/src/protocol/mux/h2.rs`) when an H2 backend sends DATA carrying a payload on a 204 or a 304 response, which cannot carry content (RFC 9110 §15.3.5, §15.4.5; RFC 9113 §8.1.1): the backend stream is reset with PROTOCOL_ERROR and the payload never reaches the client. The payload of a response to HEAD is discarded without a reset and not counted. |
+| `h2.trailer.forbidden_field_elided`                      | counter | proxy | Request trailer fields elided by `pkawa::handle_trailer` (`crates/lib/src/protocol/mux/pkawa.rs`) because their name is one of `TRAILER_FORBIDDEN_FIELDS`, the list the H1 frontend counts in `http.trailer.forbidden_field_elided` (RFC 9110 §6.5.1; #1714). One increment per field; the request is still forwarded. The connection-specific names of that list are refused earlier as a malformed field block (RFC 9113 §8.2.2) and are not counted here, except `te: trailers`: RFC 9113 §8.2.2 allows that value, so it passes that check and is then elided and counted here like any other forbidden name |
+| `h1.backend_eof_before_message_complete`                 | counter | proxy | Fired in `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`) when a `Connection: close` H1 backend closes the socket before the response body is fully delivered (a chunked body without its terminating zero chunk, or a `Content-Length` body short of its length), and in the close-delimited arm of `ConnectionH2::end_stream` (`crates/lib/src/protocol/mux/h2.rs`) when such a backend goes away without that EOF being read (socket error, backend timeout), and in that of `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`, through `ConnectionH1::terminate_close_delimited`) when it goes away after a socket error. Only a body with neither framing ends cleanly at the close. The H2 frontend surfaces it as `RST_STREAM(InternalError)`; the H1 frontend closes the client connection without completing the response. Non-zero rate maps to backend application crashes or restarts mid-response. |
 
 #### HTTP/2 GOAWAY and RST_STREAM by error code
 
@@ -6765,7 +6765,7 @@ paths, plus the WSS post-upgrade pipe. Pure plaintext paths (HTTP, WS, TCP) emit
 
 | Field         | Wire tag                            | Source                                                                  | Notes                                                                                                                                                                                                                               |
 | ------------- | ----------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tls_version` | `ProtobufAccessLog.tls_version` #25 | `rustls_version_label(handshake.session.protocol_version())`            | Short form (e.g. `TLSv1.3`). Captured once at handshake completion in `lib/src/https.rs::upgrade_handshake`. `None` when rustls reports an unknown variant.                                                                         |
+| `tls_version` | `ProtobufAccessLog.tls_version` #25 | `rustls_version_label(handshake.session.protocol_version())`            | Short form (e.g. `TLSv1.3`). Captured once at handshake completion in `crates/lib/src/https.rs::upgrade_handshake`. `None` when rustls reports an unknown variant.                                                                         |
 | `tls_cipher`  | `ProtobufAccessLog.tls_cipher` #26  | `rustls_ciphersuite_label(handshake.session.negotiated_cipher_suite())` | Short form (e.g. `TLS_AES_128_GCM_SHA256`). `None` when rustls reports an unsupported cipher.                                                                                                                                       |
 | `tls_sni`     | `ProtobufAccessLog.tls_sni` #27     | `handshake.session.server_name()`                                       | Pre-lowercased, no port. Same value the routing layer uses to enforce the SNI ↔ `:authority` binding. `None` when the client omitted SNI.                                                                                           |
 | `tls_alpn`    | `ProtobufAccessLog.tls_alpn` #28    | ALPN negotiation in `upgrade_handshake`                                 | `h2`, `http/1.1`, or `None` when no ALPN was negotiated.                                                                                                                                                                            |
@@ -6782,7 +6782,7 @@ tables — no per-request allocation.
 `client_rtt` and `server_rtt` carry the kernel-measured TCP round-trip time on
 each side of the proxy. Source: `getsockopt(TCP_INFO)` (Linux `SOL_TCP`, BSD
 `IPPROTO_TCP`, Darwin `IPPROTO_TCP` opt `0x106`) wrapped in
-`lib/src/socket.rs::stats::socket_rtt`. Unit on the wire: microseconds
+`crates/lib/src/socket.rs::stats::socket_rtt`. Unit on the wire: microseconds
 (`uint64`); on Darwin the kernel reports `tcpi_srtt` in milliseconds and the
 helper multiplies by 1000 before exposing the same `Duration`.
 
@@ -6918,7 +6918,7 @@ teardown). A bare TCP health check (connect then close, zero bytes sent) is
 | `tcp.sni_preread.rejected.proxy_header_invalid`    | counter | proxy | The inbound PROXY-v2 header (on an `expect_proxy` listener) failed to parse            |
 | `tcp.sni_preread.rejected.front_closed`            | counter | proxy | The frontend closed before a decision was reached (bytes were seen; a bare zero-byte health check is silent, not counted here) |
 
-See `lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full state lifecycle,
+See `crates/lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full state lifecycle,
 the four `proxy_protocol` handoff paths out of preread, and the reasoning
 behind each reject reason.
 
@@ -6992,7 +6992,7 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 | `http.infinite_loop.error`     | counter | proxy            | HTTP event loop safety breaker triggered                     |
 | `http.mux.loop_budget_yield`   | counter | proxy            | HTTP session paused at its loop iteration budget while forwarding bytes; the event loop resumes it after the next poll (not an error) |
 | `http.failed_backend_matching` | counter | proxy            | Frontend matched but no backend could be selected            |
-| `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `lib/src/protocol/mux/router.rs` |
+| `http.path_divergence`         | counter | proxy            | Request answered 400 because a reading of its path (a canonical form or a partial normalization, after one of the decodings of its escapes, of the path as sent or as a WHATWG URL parser leaves it) selects another frontend than the path as received, which selected one (a path that selects no frontend is answered 404 and not checked), or because its path does not start with `/` (other than an empty path, a bare query and `OPTIONS *`) (see "Non-canonical request paths"); not counted in `http.failed_backend_matching`. Increment site: `crates/lib/src/protocol/mux/router.rs` |
 | `http.early_response_close`    | counter | proxy            | Client closed before response was fully sent                 |
 | `http.close.request_incomplete` | counter | proxy          | H1 client connection closed because the response completed before the request was received whole (the rest of the body is never read as a request; it is drained and dropped for up to `request_timeout` and 4 MiB before the close) |
 | `http.forwarded_malformed_elided` | counter | proxy          | Client `Forwarded` line removed as not RFC 7239 §4, once per line (`both` and `rfc7239` only) |
@@ -7040,8 +7040,8 @@ sozu-lib = { path = "lib", features = ["opentelemetry"] }
 
 When the `opentelemetry` feature is enabled, Sōzu acts as a **trace context
 propagator** for both HTTP/1.1 and HTTP/2 frontends. The kawa H1 editor
-(`lib/src/protocol/kawa_h1/editor.rs`) runs on every request, including those
-decoded from HPACK on the H2 mux path (`lib/src/protocol/mux/pkawa.rs` calls
+(`crates/lib/src/protocol/kawa_h1/editor.rs`) runs on every request, including those
+decoded from HPACK on the H2 mux path (`crates/lib/src/protocol/mux/pkawa.rs` calls
 back into the same editor). On the wire the H2 backend leg re-encodes the
 rewritten `traceparent` via `H2BlockConverter`.
 
@@ -7077,7 +7077,7 @@ When OpenTelemetry is enabled, access logs include:
 The `opentelemetry` feature is intentionally narrow. It does NOT:
 
 - Pull `opentelemetry`, `opentelemetry-sdk`, `opentelemetry-otlp`, or
-  `tracing-opentelemetry` as dependencies. The feature gate (`lib/Cargo.toml`)
+  `tracing-opentelemetry` as dependencies. The feature gate (`crates/lib/Cargo.toml`)
   wires no extra crates.
 - Emit spans. There is no `Span::start`/`Span::end`, no in-process exporter, no
   OTLP/gRPC client. Use your access log pipeline to feed Jaeger, Tempo,
