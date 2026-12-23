@@ -1277,6 +1277,90 @@ jobs:
         run: cargo test -p sozu-prometheus-connector --locked --verbose
 
   # ┌──────────────────────────────────────────────────────────────┐
+  # │ Group C⁗ — parity with the initial state                      │
+  # │   Two long works move most of the code around: putting every  │
+  # │   crate under simulation, and moving the HTTP code of         │
+  # │   `sozu-lib` into `kawa`. Neither may lose a feature, so each │
+  # │   pull request is compared with the state `main` had before   │
+  # │   the first one, frozen in `ci/parity/baseline.txt`, and      │
+  # │   never with the pull request before it. A change that is     │
+  # │   meant is declared in `ci/parity/declared/`: see             │
+  # │   doc/testing.md#parity-with-the-initial-state.               │
+  # │                                                               │
+  # │   `parity-source` reads the tree: the assertions of the       │
+  # │   tests, and every name an operator can use. `parity-tests`   │
+  # │   reads the logs of the jobs above it: every test that passed │
+  # │   then must have run and passed now, in the same jobs. It     │
+  # │   compiles nothing and changes no other job. `grpc-e2e.yml`   │
+  # │   and `protocol-services.yml` each end with the same job, for │
+  # │   the tests that only they run.                               │
+  # └──────────────────────────────────────────────────────────────┘
+  parity-source:
+    name: Parity (source)
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The assertions are compared with those of the commit the initial
+          # state was recorded at, which a shallow checkout leaves out.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # Every kind of loss is planted in a throwaway repository, through the
+      # command line, so a check that stopped failing fails here.
+      - name: Self-test the check against planted losses
+        run: python3 .github/scripts/check_parity.py --self-test
+
+      - name: Compare the assertions, the public names and the matrix
+        # The base commit only serves to refuse an edit of the frozen files. A
+        # push has none, and what it brings was checked in its pull request.
+        env:
+          PARITY_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -z "$PARITY_BASE" ]; then
+            echo "::error::this pull request carries no base sha, so an edit of the initial state would go unseen"
+            exit 1
+          fi
+          if [ -n "$PARITY_BASE" ]; then
+            python3 .github/scripts/check_parity.py source --base "$PARITY_BASE"
+          else
+            python3 .github/scripts/check_parity.py source
+          fi
+
+  parity-tests:
+    name: Parity (tests)
+    needs: [pipeline, proc-observer-e2e, vendored-crates, udp-simulation, connectors]
+    # Also after a failure: the report then says which behaviours are unproven.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compare the tests of this run with the initial state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/scripts/check_parity.py tests
+          --repo "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW"
+          --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+
+  # ┌──────────────────────────────────────────────────────────────┐
   # │ Group D — Bombardier load benches (folded from benchmark.yml) │
   # └──────────────────────────────────────────────────────────────┘
   build-bombardier:
