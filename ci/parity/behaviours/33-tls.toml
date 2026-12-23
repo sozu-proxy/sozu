@@ -1,0 +1,83 @@
+family = "TLS"
+note = "Certificates, handshake, client authentication, key exchange, and the end of a TLS connection."
+
+[[behaviour]]
+name = "A handshake gets the certificate of its name, else a default that tells nothing"
+tests = [
+  "sozu_lib::tls::tests::*",
+  "sozu_lib::https::tests::wildcard_*",
+  "sozu_lib::https::tests::*certificate*",
+  "sozu_lib::https::tests::*resolver*",
+  "sozu_e2e::tests::tls_tests::test_tls_sni_routing",
+  "sozu_e2e::tests::tls_tests::test_tls_invalid_hostname",
+  "sozu_e2e::tests::tests::test_tls_*",
+  "sozu_e2e::tests::tests::test_wildcard",
+]
+
+[[behaviour]]
+name = "Adding, replacing or removing a certificate takes effect without a gap"
+tests = [
+  "sozu_lib::tls::tests::replace_*",
+  "sozu_lib::tls::tests::lifecycle",
+  "sozu_lib::tls::tests::removal_*",
+  "sozu_lib::tls::tests::add_*",
+]
+
+[[behaviour]]
+name = "A client certificate is required, optional or ignored, and a revoked one is refused"
+tests = [
+  "sozu_lib::https::listener_sibling_tests::client_*",
+  "sozu_lib::https::listener_sibling_tests::a_client_auth_policy_*",
+  "sozu_e2e::tests::tls_tests::test_mtls_*",
+]
+
+[[behaviour]]
+name = "The key exchange groups follow the listener and the provider, post-quantum included"
+tests = [
+  "sozu_lib::crypto::tests::*",
+  "sozu_lib::https::tests::*key_exchange*",
+  "sozu_lib::https::tests::*ml_kem*",
+  "sozu_lib::https::tests::*mlkem*",
+  "sozu_lib::https::tests::*fips*",
+  "sozu_lib::https::tests::the_skip_warning_*",
+  "sozu_e2e::tests::tls_tests::kx_group_negotiation::*",
+  "sozu_e2e::crypto::tests::*",
+]
+
+[[behaviour]]
+name = "ALPN picks HTTP/1.1 or HTTP/2 as the listener allows, and a mismatch does not hurt the next client"
+tests = [
+  "sozu_e2e::tests::tests::test_alpn_*",
+  "sozu_e2e::tests::tests::test_h2_alpn_negotiation",
+  "sozu_e2e::tests::tls_tests::*alpn*",
+]
+
+[[behaviour]]
+name = "A handshake cut, slow, refused or interrupted ends once, without spinning"
+tests = [
+  "sozu_lib::protocol::rustls::tests::*",
+  "sozu_lib::https::tests::*handshake*",
+  "sozu_e2e::tests::tls_tests::test_tls_handshake_timeout",
+]
+
+[[behaviour]]
+name = "The authority must be covered by the certificate of the connection"
+tests = ["sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::*"]
+
+[[behaviour]]
+name = "Reads and writes over rustls lose no byte and see each close, reset and error once"
+tests = ["sozu_lib::socket::rustls_read_tests::*"]
+
+[[behaviour]]
+name = "A connection that closes delivers the whole response first, then its close_notify"
+tests = [
+  "sozu_lib::https::tests::https_close_*",
+  "sozu_e2e::tests::tls_tests::*",
+]
+
+[[behaviour]]
+name = "The session keeps the peer address it accepted, whatever the socket says later"
+tests = [
+  "sozu_lib::https::tests::front_rustls_peer_*",
+  "sozu_e2e::tests::socket_log_context_tests::*",
+]

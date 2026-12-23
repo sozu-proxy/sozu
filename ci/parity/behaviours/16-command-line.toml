@@ -1,0 +1,57 @@
+family = "Command line"
+note = "The arguments of `sozu`, and the requests they build. Every argument is also followed by name: see *surfaces* in `testing.md`."
+
+[[behaviour]]
+name = "Cluster and backend commands parse caps, `fail_open`, tags and health checks"
+tests = [
+  "sozu::cli::tests::backend_and_cluster_*",
+  "sozu::cli::tests::cluster_*",
+  "sozu::cli::tests::parse_tags_from_string",
+]
+
+[[behaviour]]
+name = "Listener commands parse forwarding headers, drain timeout, interface, trusted sources and HSTS"
+tests = [
+  "sozu::cli::tests::listener_*",
+  "sozu::ctl::request_builder::hsts_cli_tests::*",
+  "sozu::ctl::request_builder::trusted_sources_cli_tests::*",
+  "sozu::ctl::request_builder::flag_pair_tests::*",
+]
+
+[[behaviour]]
+name = "The help names every accepted value and no refused one"
+tests = [
+  "sozu::cli::tests::load_balancing_policy_help_*",
+  "sozu_top_e2e::sozu_top_help_lists_every_flag",
+]
+
+[[behaviour]]
+name = "Frontend commands build answer frontends, header predicates and path rules"
+tests = ["sozu::ctl::request_builder::match_header_cli_tests::*"]
+
+[[behaviour]]
+name = "A health check is changed from the configuration the main process holds"
+tests = [
+  "sozu::ctl::request_builder::tests::*cluster*",
+  "sozu::ctl::request_builder::tests::*worker*",
+]
+
+[[behaviour]]
+name = "Basic-auth entries are hashed by `sozu` and refused when malformed"
+tests = [
+  "sozu::ctl::request_builder::tests::accepts_*",
+  "sozu::ctl::request_builder::tests::rejects_*",
+  "sozu::ctl::tests::hash_password_*",
+]
+
+[[behaviour]]
+name = "`--timeout` bounds the wait for an answer, and zero disables it"
+tests = ["sozu::ctl::tests::*timeout*"]
+
+[[behaviour]]
+name = "A header value file is opened only after every worker confirmed the feature, and never printed"
+tests = ["health_check_header_cli_e2e::*"]
+
+[[behaviour]]
+name = "The main process accepts the arguments an older or newer one starts it with"
+tests = ["sozu::cli::tests::main_upgrade_accepts_*"]

@@ -1,0 +1,60 @@
+family = "Buffer pool"
+note = "`poule`, and the buffers `sozu-lib` checks out of it."
+
+[[behaviour]]
+name = "A buffer is checked out, given back on drop, and the pool says when it is empty"
+tests = [
+  "test::test_checkout_checkin",
+  "test::test_depleting_pool",
+  "test::test_multiple_checkouts",
+  "sozu_lib::pool::tests::test_pool_check*",
+  "doc:poule::*",
+]
+
+[[behaviour]]
+name = "The pool grows up to its maximum, and a value is reset or dropped as its type asks"
+tests = [
+  "test::test_growing",
+  "test::test_resetting_pool",
+  "test::test_works_with_drop_types",
+  "test::test_safe_when_init_panics",
+  "sozu_lib::pool::tests::test_pool_auto_grow",
+  "buffer::*",
+]
+
+[[behaviour]]
+name = "A write past the arena hits a guard page"
+tests = ["poule::mmap::tests::guard_page"]
+
+[[behaviour]]
+name = "A buffer given back keeps none of the bytes of its last session"
+tests = ["sozu_lib::pool::tests::a_returned_buffer_*"]
+
+[[behaviour]]
+name = "Bytes are read, written, consumed and shifted without losing one"
+tests = [
+  "sozu_lib::pool::tests::test_checkout_read_trait",
+  "sozu_lib::pool::tests::test_checkout_write_*",
+  "sozu_lib::pool::tests::test_consume_*",
+  "sozu_lib::pool::tests::test_empty",
+  "sozu_lib::pool::tests::test_reset",
+  "sozu_lib::pool::tests::test_shift_*",
+  "sozu_lib::pool::tests::test_sync",
+  "sozu_lib::pool::tests::test_write_*",
+  "sozu_command_lib::buffer::fixed::tests::*",
+]
+
+[[behaviour]]
+name = "A slice is replaced, inserted or deleted in place, or refused when it does not fit"
+tests = [
+  "sozu_lib::pool::tests::test_delete_*",
+  "sozu_lib::pool::tests::test_insert_*",
+  "sozu_lib::pool::tests::test_multiple_replace_operations",
+  "sozu_lib::pool::tests::test_replace_*",
+  "sozu_lib::pool::tests::test_slice_*",
+]
+
+[[behaviour]]
+name = "Growing to a size smaller than the current one changes nothing"
+tests = []
+gap = "No test makes this call, and neither does Sōzu. The simulation of `poule` is to cover it."

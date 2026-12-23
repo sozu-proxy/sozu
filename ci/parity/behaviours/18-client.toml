@@ -1,0 +1,37 @@
+family = "`sozu-client`"
+note = "The asynchronous client of the command socket, used by the three connectors."
+
+[[behaviour]]
+name = "Every wait is bounded by the deadline of its request: connection, pool, write, answer"
+tests = [
+  "transport_deadline::test_*deadline*",
+  "transport_deadline::test_waiting_for_sozu_does_not_block_the_tokio_executor",
+]
+
+[[behaviour]]
+name = "A connection whose answer may still come is thrown away, never reused"
+tests = [
+  "transport_deadline::test_cancelled_request_*",
+  "transport_deadline::test_timed_out_connection_*",
+  "transport_deadline::test_unpooled_timeout_*",
+]
+
+[[behaviour]]
+name = "A connection in step is reused, and a burst of answers is read whole"
+tests = [
+  "transport_deadline::test_successful_requests_*",
+  "transport_deadline::test_response_burst_*",
+]
+
+[[behaviour]]
+name = "A refusal reaches the caller with the answer of Sōzu"
+tests = ["failure_response::*"]
+
+[[behaviour]]
+name = "A 2.3 configuration goes through the client unchanged"
+tests = ["config_2_3::*"]
+
+[[behaviour]]
+name = "A `command_socket` written relative to the configuration file is found"
+tests = []
+gap = "`canonicalize_command_socket` resolves it against the file itself, not its directory, so the connection is refused. Known since December 2026, not fixed."

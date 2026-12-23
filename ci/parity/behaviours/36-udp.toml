@@ -1,0 +1,64 @@
+family = "UDP"
+note = "Flows between clients and backends: admission, affinity, expiry, limits, and the handoff at an upgrade."
+
+[[behaviour]]
+name = "A datagram opens or finds its flow, and a reply returns to its client only"
+tests = [
+  "sozu_lib::protocol::udp::*",
+  "sozu_e2e::tests::udp_tests::*",
+]
+fuzz = ["fuzz_udp_flow"]
+
+[[behaviour]]
+name = "A flow ends when idle, or at its count of requests or replies, and at no other moment"
+tests = [
+  "sozu_lib::protocol::udp::manager::tests::*idle*",
+  "sozu_lib::protocol::udp::manager::tests::*expir*",
+  "sozu_lib::protocol::udp::manager::tests::*cap_closes_flow",
+  "sozu_lib::protocol::udp::manager::tests::responses_*",
+  "sozu_lib::udp::tests::an_early_wheel_fire_*",
+]
+
+[[behaviour]]
+name = "A full table keeps the conversations and still admits new clients"
+tests = [
+  "sozu_lib::protocol::udp::flow::tests::*",
+  "sozu_lib::protocol::udp::manager::tests::*displac*",
+  "sozu_lib::protocol::udp::manager::tests::*full_table*",
+  "sozu_lib::udp::tests::*full_table*",
+  "sozu_lib::udp::tests::a_new_client_*",
+  "sozu_lib::udp::tests::effective_max_flows_*",
+  "sozu_e2e::tests::udp_tests::test_udp_full_flow_table_*",
+]
+
+[[behaviour]]
+name = "A source or a subnet cannot take more flows than its limit"
+tests = [
+  "sozu_lib::protocol::udp::manager::tests::per_*",
+  "sozu_e2e::tests::udp_tests::test_udp_per_ip_flow_limit",
+]
+
+[[behaviour]]
+name = "The PROXY header comes with the first datagram only, with the right addresses"
+tests = [
+  "sozu_lib::protocol::udp::proxy_protocol::tests::*",
+  "sozu_lib::protocol::udp::manager::tests::proxy_protocol_*",
+]
+
+[[behaviour]]
+name = "Every datagram dropped on the way is counted once, and an error hides no other datagram"
+tests = ["sozu_lib::udp::tests::*"]
+
+[[behaviour]]
+name = "A listener is activated, handed over or given up without losing a queued datagram"
+tests = [
+  "sozu_lib::udp::activation_abandon_tests::*",
+  "sozu_lib::udp::listener_sibling_tests::*",
+  "sozu_lib::server::listener_lifecycle_tests::*udp*",
+  "sozu_e2e::tests::udp_tests::test_udp_upgrade_fd_handoff",
+  "sozu_e2e::tests::udp_tests::test_udp_hot_add_remove_listener",
+]
+
+[[behaviour]]
+name = "The flow table keeps its invariants under random traffic and clocks (simulation)"
+tests = ["udp_simulation::*"]

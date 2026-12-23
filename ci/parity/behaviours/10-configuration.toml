@@ -1,0 +1,171 @@
+family = "Configuration file"
+note = "The TOML file `sozu start` reads: what each key accepts, what is refused before a worker sees it, and the requests it becomes."
+
+[[behaviour]]
+name = "The file parses, serializes, and the shipped and documented files load"
+tests = [
+  "sozu_command_lib::config::tests::parse",
+  "sozu_command_lib::config::tests::serialize",
+  "sozu_command_lib::config::tests::the_shipped_configuration_files_*",
+  "sozu_command_lib::config::tests::the_documented_*",
+  "sozu_command_lib::config::tests::documented_*",
+  "sozu_command_lib::config::tests::a_config_without_the_events_keys_deserializes",
+  "doc:sozu_command_lib::crates/command/src/lib.rs - config*",
+]
+
+[[behaviour]]
+name = "Clusters and frontends become requests in a stable order, listener by listener"
+tests = [
+  "sozu_command_lib::config::tests::clusters_are_generated_in_cluster_id_order*",
+  "sozu_command_lib::config::tests::multiple_listeners_*",
+  "sozu_command_lib::config::tests::duplicate_listener_address_rejected",
+]
+
+[[behaviour]]
+name = "`buffer_size` and the command buffers respect the floors HTTP/2 and the channel need"
+tests = [
+  "sozu_command_lib::config::tests::buffer_size_*",
+  "sozu_command_lib::config::tests::command_buffer_size_*",
+]
+
+[[behaviour]]
+name = "`command_socket_mode` is an octal string, `0600` by default"
+tests = [
+  "sozu_command_lib::config::tests::command_socket_mode_*",
+  "sozu_command_lib::config::tests::config_without_command_socket_mode_*",
+  "command_socket_mode_e2e::*",
+]
+
+[[behaviour]]
+name = "The events socket is off without its key, bounded, and never shares the command socket's path"
+tests = [
+  "sozu_command_lib::config::tests::*events_socket*",
+  "sozu_command_lib::config::tests::a_tuning_key_without_the_socket_is_refused",
+  "sozu_command_lib::config::tests::the_two_sockets_may_not_share_a_path",
+]
+
+[[behaviour]]
+name = "A backend host name is resolved once at load; a shorthand address never reaches the resolver"
+tests = [
+  "sozu_command_lib::config::tests::a_backend_hostname_resolves_when_the_file_is_loaded",
+  "sozu_command_lib::config::tests::a_control_load_does_not_resolve_backend_names",
+  "sozu_command_lib::config::tests::a_literal_*",
+  "sozu_command_lib::config::tests::a_name_with_several_addresses_*",
+  "sozu_command_lib::config::tests::an_unresolvable_backend_address_is_a_config_error",
+  "sozu_command_lib::config::tests::benign_backend_hostnames_*",
+  "sozu_command_lib::config::tests::numeric_shorthand_*",
+  "sozu_command_lib::config::tests::unbracketed_ipv6_*",
+  "sozu_command_lib::config::tests::every_expanded_backend_*",
+]
+
+[[behaviour]]
+name = "A backend may be a Unix socket, by path or abstract name"
+tests = [
+  "sozu_command_lib::config::tests::a_unix_path_backend_*",
+  "sozu_command_lib::config::tests::parse_backend_unix_path_*",
+  "sozu_command_lib::config::tests::a_health_check_port_and_a_unix_path_*",
+]
+
+[[behaviour]]
+name = "ALPN lists are ordered, deduplicated, defaulted, and refused outside HTTPS"
+tests = ["sozu_command_lib::config::tests::alpn_*"]
+
+[[behaviour]]
+name = "HTTP/2 thresholds below their floor are refused; `h2c_prior_knowledge` is opt-in"
+tests = [
+  "sozu_command_lib::config::tests::h2_*",
+  "sozu_command_lib::config::tests::h2c_*",
+]
+
+[[behaviour]]
+name = "HSTS is declared once, on HTTPS only, with a default `max-age` and a kill switch"
+tests = [
+  "sozu_command_lib::config::tests::hsts_*",
+  "sozu_command_lib::config::tests::a_root_hsts_*",
+  "sozu_command_lib::config::tests::listener_hsts_*",
+]
+
+[[behaviour]]
+name = "Client certificates: a mode, a CA and a CRL are read, and inconsistent sets refused"
+tests = [
+  "sozu_command_lib::config::tests::client_auth_*",
+  "sozu_command_lib::config::tests::none_mode_ignores_stale_ca_paths",
+  "sozu_command_lib::config::tests::old_state_file_without_client_auth_fields_deserializes",
+]
+
+[[behaviour]]
+name = "Frontend rules: position, path type, header predicates and header edits are checked"
+tests = [
+  "sozu_command_lib::config::tests::a_catch_all_post_frontend_*",
+  "sozu_command_lib::config::tests::a_frontend_without_position_*",
+  "sozu_command_lib::config::tests::a_missing_position_*",
+  "sozu_command_lib::config::tests::path_type_*",
+  "sozu_command_lib::config::tests::header_predicates_*",
+  "sozu_command_lib::config::tests::unusable_header_predicates_*",
+  "sozu_command_lib::config::tests::parse_header_edit_*",
+  "sozu_command_lib::config::tests::silent_close_redirect_policy_*",
+]
+
+[[behaviour]]
+name = "Default answers come from a literal or a file, and an answer policy must be consistent"
+tests = [
+  "sozu_command_lib::config::tests::resolve_answer_source_*",
+  "sozu_command_lib::config::tests::an_answer_frontend_*",
+  "sozu_command_lib::config::tests::an_inconsistent_answer_policy_*",
+  "sozu_command_lib::config::tests::validate_answer_policy_*",
+]
+
+[[behaviour]]
+name = "TCP frontends route on SNI and ALPN without overlap, within bounded preread limits"
+tests = [
+  "sozu_command_lib::config::tests::sni_preread_*",
+  "sozu_command_lib::config::tests::tcp_frontend_*",
+  "sozu_command_lib::config::tests::tcp_listener_mixes_*",
+  "sozu_command_lib::config::tests::legacy_tcp_frontend_*",
+  "sozu_command_lib::config::tests::udp_routed_tcp_frontends_*",
+]
+
+[[behaviour]]
+name = "Forwarded headers, trusted PROXY sources, listener interface and drain timeout reach the listener"
+tests = [
+  "sozu_command_lib::config::tests::forwarded_headers_*",
+  "sozu_command_lib::config::tests::elide_client_forwarding_headers_*",
+  "sozu_command_lib::config::tests::proxy_protocol_trusted_sources_*",
+  "sozu_command_lib::config::tests::an_empty_allow_list_is_refused",
+  "sozu_command_lib::config::tests::*listener_interface_*",
+  "sozu_command_lib::config::tests::drain_timeout_seconds_*",
+]
+
+[[behaviour]]
+name = "Connection caps, subnet limits, connection attempts and `fail_open` are parsed and bounded"
+tests = [
+  "sozu_command_lib::config::tests::connection_caps_*",
+  "sozu_command_lib::config::tests::*subnet*",
+  "sozu_command_lib::config::tests::*max_connection_attempts*",
+  "sozu_command_lib::config::tests::fail_open_*",
+]
+
+[[behaviour]]
+name = "Affinity keys, shuffle sharding and passive detection are validated and reach the cluster"
+tests = [
+  "sozu_command_lib::config::tests::*affinity*",
+  "sozu_command_lib::config::tests::shuffle_sharding_*",
+  "sozu_command_lib::config::tests::*passive_detection_*",
+  "sozu_command_lib::config::tests::a_tcp_cluster_refuses_*",
+]
+
+[[behaviour]]
+name = "Health checks: mode, URI, statuses, port and header references are validated, secrets never echoed"
+tests = [
+  "sozu_command_lib::config::tests::health_check_*",
+  "sozu_command_lib::config::tests::http_status_range_*",
+  "health_check_header_toml_diagnostics_e2e::*",
+]
+
+[[behaviour]]
+name = "Debug output of a configuration hides certificates and keys"
+tests = ["sozu_command_lib::config::tests::http_frontend_debug_redacts_pem_material"]
+
+[[behaviour]]
+name = "`sozu config check` and client commands follow the log targets of the file without creating them"
+tests = ["client_log_targets::*", "sozu_command_lib::logging::logs::log_file_tests::a_check_*"]

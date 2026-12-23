@@ -1,0 +1,110 @@
+family = "Configuration state"
+note = "`ConfigState`: the state the main process validates, saves, replays to a new worker and diffs on a reload."
+
+[[behaviour]]
+name = "Clusters, backends, frontends and listeners are added, removed, counted and listed"
+tests = [
+  "sozu_command_lib::state::tests::add_*",
+  "sozu_command_lib::state::tests::remove_*",
+  "sozu_command_lib::state::tests::count_*",
+  "sozu_command_lib::state::tests::list_frontends_*",
+  "sozu_command_lib::state::tests::duplicate_backends",
+  "sozu_command_lib::state::tests::cluster_ids_by_domain",
+  "sozu_command_lib::state::tests::a_frontend_removal_takes_the_position_*",
+  "sozu_command_lib::state::tests::a_stale_frontend_removal_*",
+  "sozu_command_lib::state::tests::a_unix_path_backend_*",
+  "sozu_command_lib::state::tests::an_invalid_unix_path_is_refused",
+  "sozu_command_lib::state::tests::a_refused_udp_frontend_*",
+  "sozu_command_lib::state::tests::listeners_on_one_address_*",
+]
+
+[[behaviour]]
+name = "A request the state cannot honour is refused and changes nothing"
+tests = [
+  "sozu_command_lib::state::tests::*_rejected*",
+  "sozu_command_lib::state::tests::*_refused*",
+  "sozu_command_lib::state::tests::*_rejects_*",
+  "sozu_command_lib::state::tests::*_never_share_a_cluster",
+  "sozu_command_lib::state::tests::a_tcp_frontend_and_the_requests_metric_*",
+  "sozu_command_lib::state::tests::a_trusted_sources_list_*",
+  "sozu_command_lib::state::tests::update_*_not_found",
+  "frontend_validate_before_commit_e2e::*",
+  "listener_validate_before_commit_e2e::*",
+]
+
+[[behaviour]]
+name = "A listener patch changes the fields it names and preserves the others"
+tests = ["sozu_command_lib::state::tests::update_*"]
+
+[[behaviour]]
+name = "A saved state replays to the same state"
+tests = [
+  "sozu_command_lib::state::tests::serialize",
+  "sozu_command_lib::state::tests::*survive*",
+  "sozu_command_lib::state::tests::*round*trip*",
+  "sozu_command_lib::state::tests::a_saved_state_*",
+  "sozu_command_lib::state::tests::a_removed_cluster_leaves_nothing_*",
+  "sozu_command_lib::state::tests::generate_requests_replay_*",
+  "sozu_command_lib::state::tests::a_mark_down_cluster_keeps_its_health_check",
+  "sozu_command_lib::state::tests::a_configuration_file_adds_*",
+  "sozu_command_lib::state::tests::an_answer_frontend_is_validated_replayed_*",
+  "sozu_command_lib::state::tests::https_listener_requests_carry_client_auth_*",
+  "mutable_commands_simulation::*",
+]
+
+[[behaviour]]
+name = "Rules are replayed in the order they were added, regex host names included"
+tests = [
+  "sozu_command_lib::state::tests::*regex*",
+  "sozu_command_lib::state::tests::*_replayed_*order*",
+  "sozu_command_lib::state::tests::a_removal_leaves_no_arrival_number_behind",
+  "sozu_command_lib::state::tests::a_state_without_its_counter_*",
+  "sozu_command_lib::state::tests::between_hostnames_*",
+  "sozu_command_lib::state::tests::removing_a_cluster_forgets_*",
+  "sozu_command_lib::state::tests::the_arrival_numbers_*",
+  "sozu_e2e::tests::state_replay_*",
+]
+
+[[behaviour]]
+name = "The diff between two states is the smallest set of orders that leads from one to the other"
+tests = [
+  "sozu_command_lib::state::tests::diff*",
+  "sozu_command_lib::state::tests::listener_diff*",
+  "sozu_command_lib::state::tests::header_predicates_are_part_*",
+  "sozu_command_lib::state::tests::reload_adding_an_interface_*",
+  "sozu_command_lib::state::tests::a_reload_refreshes_*",
+  "sozu_command_lib::state::tests::rollback_keys_*",
+  "sozu_command_lib::state::tests::activation_rollback_*",
+]
+
+[[behaviour]]
+name = "Certificates keep their order, expiration and names through replacement, diff and replay"
+tests = [
+  "sozu_command_lib::state::tests::*certificate*",
+  "sozu_command_lib::state::tests::*legacy*metadata*",
+  "sozu_command_lib::state::tests::replacing_with_an_existing_*",
+]
+
+[[behaviour]]
+name = "A runtime order is accepted and never saved nor replayed"
+tests = [
+  "sozu_command_lib::state::tests::a_runtime_order_*",
+  "sozu_command_lib::state::tests::close_sessions_*",
+  "sozu_command_lib::state::tests::dispatch_passes_through_*",
+  "sozu_command_lib::state::tests::request_census_*",
+]
+
+[[behaviour]]
+name = "State files of older versions still load, with defaults for what they do not know"
+tests = ["state_compat_v1_1_1::*"]
+
+[[behaviour]]
+name = "Loading a state keeps the entries that apply and reports the ones that do not"
+tests = ["load_state_rollback_e2e::*", "sozu::command::requests::load_state_rollback_tests::*"]
+
+[[behaviour]]
+name = "State errors and debug output name objects without their secret or client-controlled parts"
+tests = [
+  "sozu_command_lib::state::tests::*redact*",
+  "sozu_command_lib::state::tests::*error*",
+]

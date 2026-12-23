@@ -1,0 +1,137 @@
+family = "Request routing"
+note = "From a host, a path, a method and headers to a cluster, an answer or a refusal."
+
+[[behaviour]]
+name = "A host name matches exactly, then by regex, then by wildcard, whatever the declaration order"
+tests = [
+  "sozu_lib::router::pattern_trie::tests::*",
+  "sozu_lib::router::tests::hostname_*",
+  "sozu_lib::router::tests::qc_router_*",
+  "sozu_lib::router::tests::a_hostname_*",
+  "sozu_lib::router::tests::multiple_children_*",
+  "sozu_lib::router::tests::router_*lookup*",
+  "sozu_lib::router::tests::router_insert_*",
+  "sozu_lib::router::tests::the_first_declared_regex_hostname_*",
+  "sozu_lib::router::tests::an_unsatisfied_predicated_hostname_*",
+  "sozu_lib::router::tests::an_exact_host_*",
+  "sozu_lib::router::tests::match_domain_rule*",
+  "sozu_lib::router::tests::parse_domain_rule",
+  "sozu_lib::router::tests::match_router",
+  "sozu_e2e::tests::router_hostname_tests::*",
+]
+
+[[behaviour]]
+name = "Host names compare without case, and in both relative and absolute (dotted) spelling"
+tests = [
+  "sozu_lib::router::tests::*uppercase*",
+  "sozu_lib::router::tests::*absolute_form*",
+  "sozu_lib::router::tests::*both_spellings*",
+  "sozu_lib::router::tests::*spelling*",
+  "sozu_lib::router::tests::case_normalisation_*",
+  "sozu_lib::router::tests::normalize_hostname_*",
+  "sozu_lib::router::tests::a_dotted_frontend_*",
+  "sozu_lib::router::tests::a_trailing_unicode_full_stop_*",
+  "sozu_lib::router::tests::a_unicode_*",
+  "sozu_lib::router::tests::a_listed_regex_that_requires_the_dot_*",
+  "sozu_lib::router::tests::twin*",
+  "sozu_lib::router::tests::has_hostname_*",
+  "sozu_lib::http::absolute_form_twin_tests::*",
+  "sozu_lib::https::absolute_form_twin_tests::*",
+  "sozu_e2e::tests::router_absolute_form_host_tests::*",
+]
+
+[[behaviour]]
+name = "A host with an empty first label reaches no wildcard and no regex"
+tests = [
+  "sozu_lib::router::tests::a_host_with_an_empty_leftmost_label_*",
+  "sozu_e2e::tests::router_empty_label_tests::*",
+]
+
+[[behaviour]]
+name = "A regex is anchored on the whole label or path, in every branch of an alternation"
+tests = [
+  "sozu_lib::router::tests::*anchor*",
+  "sozu_lib::router::tests::*regex*",
+  "sozu_lib::router::tests::grouping_*",
+  "sozu_lib::router::tests::a_su*_shaped_path_regex_*",
+  "sozu_lib::router::tests::widening_*",
+  "sozu_lib::router::tests::a_literal_hostname_label_*",
+  "sozu_lib::router::tests::convert_regex",
+]
+
+[[behaviour]]
+name = "`PRE`, tree and `POST` rules apply in that order, and each keeps its own reading of `*`"
+tests = [
+  "sozu_lib::router::tests::a_bare_star_hostname_*",
+  "sozu_lib::router::tests::a_star_*",
+  "sozu_lib::router::tests::a_wildcard_in_a_hostname_segment_*",
+  "sozu_lib::router::tests::*pre_and_post*",
+  "sozu_lib::router::tests::*pre_or_post*",
+  "sozu_e2e::tests::frontend_position_tests::*",
+]
+
+[[behaviour]]
+name = "Paths match by prefix, equality or regex, with or without the query string, longest first"
+tests = [
+  "sozu_lib::router::tests::*path*",
+  "sozu_lib::router::tests::*prefix*",
+  "sozu_lib::router::tests::*equals*",
+  "sozu_e2e::tests::router_path_rule_tests::*",
+]
+
+[[behaviour]]
+name = "A method, then header predicates, narrow a rule and outrank the rule without them"
+tests = [
+  "sozu_lib::router::tests::*method*",
+  "sozu_lib::router::tests::*predicate*",
+  "sozu_e2e::tests::header_routing_tests::*",
+]
+
+[[behaviour]]
+name = "A path that another decoding would send to a protected rule is refused, never misrouted"
+tests = [
+  "sozu_lib::router::canonical_path::tests::*",
+  "sozu_e2e::tests::path_canonicalization_tests::*",
+]
+
+[[behaviour]]
+name = "Rewrites reuse the captured host and path, and never build an invalid target"
+tests = [
+  "sozu_lib::router::tests::*capture*",
+  "sozu_lib::router::tests::*rewrit*",
+  "sozu_e2e::tests::rewrite_*",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*",
+]
+
+[[behaviour]]
+name = "Adding or removing a rule touches that rule only, and a refused rule is never stored"
+tests = [
+  "sozu_lib::router::tests::add_*",
+  "sozu_lib::router::tests::*remov*",
+  "sozu_lib::router::tests::frontends_that_differ_*",
+  "sozu_lib::router::tests::domain_rule_rejects_*",
+  "sozu_e2e::tests::frontend_removal_tests::*",
+  "sozu_e2e::tests::remove_cluster_tests::*",
+]
+
+[[behaviour]]
+name = "A tree lookup allocates nothing but its result"
+tests = [
+  "sozu_lib::router::tests::a_tree_lookup_allocates_nothing_*",
+  "sozu_lib::router::canonical_path::tests::a_lookup_allocates_*",
+]
+
+[[behaviour]]
+name = "HSTS follows the frontend, else the listener, and a patch reaches the routes that inherit it"
+tests = [
+  "sozu_lib::router::tests::*hsts*",
+  "sozu_lib::https::listener_sibling_tests::*hsts*",
+  "sozu_e2e::tests::hsts_tests::*",
+]
+
+[[behaviour]]
+name = "Routing errors and warnings never repeat what an operator or a client wrote"
+tests = [
+  "sozu_lib::router::tests::*redact*",
+  "sozu_lib::router::tests::route_miss_error_*",
+]

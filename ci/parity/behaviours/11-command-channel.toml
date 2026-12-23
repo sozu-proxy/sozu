@@ -1,0 +1,96 @@
+family = "Command protocol"
+note = "What travels on the command socket and between the main process and its workers."
+
+[[behaviour]]
+name = "Messages are length-prefixed, written and read whole, blocking or not"
+tests = [
+  "sozu_command_lib::channel::tests::write_and_read_message_blocking",
+  "sozu_command_lib::channel::tests::exhaustive_use_of_nonblocking_channels",
+  "sozu_command_lib::channel::tests::generate_blocking_and_nonblocking_channels",
+  "sozu_command_lib::channel::tests::unblock_a_channel",
+  "sozu_command_lib::parser::test::*",
+]
+fuzz = ["fuzz_command_channel"]
+
+[[behaviour]]
+name = "A length outside the accepted range closes the channel; a payload that does not decode is skipped"
+tests = [
+  "sozu_command_lib::channel::tests::rejects_declared_length_below_delimiter",
+  "sozu_command_lib::channel::tests::oversized_declared_length_*",
+  "sozu_command_lib::channel::tests::malformed_payload_*",
+  "sozu_command_lib::channel::tests::a_frame_*",
+  "sozu_e2e::tests::command_channel_security_tests::*",
+]
+fuzz = ["fuzz_command_channel"]
+
+[[behaviour]]
+name = "Channel buffers grow by doubling up to their ceiling and shrink once drained"
+tests = [
+  "sozu_command_lib::channel::tests::back_buffer_*",
+  "sozu_command_lib::channel::tests::buffer_*",
+  "sozu_command_lib::channel::tests::channel_new_clamps_*",
+  "sozu_command_lib::buffer::growable::tests::*",
+]
+
+[[behaviour]]
+name = "A blocking read keeps its deadline under signals; a closed peer or a socket error is reported"
+tests = [
+  "sozu_command_lib::channel::tests::read_message_blocking_with_timeout_*",
+  "sozu_command_lib::channel::tests::a_blocking_write_to_a_closed_peer_is_an_error",
+  "sozu_command_lib::channel::tests::a_*_error_keeps_the_channel_marked_for_closing",
+  "sozu_command_lib::channel::tests::a_refused_*",
+  "sozu_command_lib::ready::tests::*",
+]
+
+[[behaviour]]
+name = "A channel is frozen and restored with its pending bytes, and an invalid snapshot is refused"
+tests = ["sozu_command_lib::channel::tests::channel_snapshot_*"]
+
+[[behaviour]]
+name = "Listeners cross processes as descriptors, in bounded batches, and close on error"
+tests = ["sozu_command_lib::scm_socket::tests::*"]
+
+[[behaviour]]
+name = "Each verb keeps its wire tag, and an older worker refuses what it cannot honour"
+tests = ["sozu_command_lib::request::tests::*"]
+
+[[behaviour]]
+name = "Listener keys carry an optional interface and keep the bare address form"
+tests = [
+  "sozu_command_lib::listener_key::tests::*",
+  "crates/command/src/listener_key.rs::listener_interface_is_refused_off_linux",
+]
+
+[[behaviour]]
+name = "Certificates are named from their SAN, or from the CN without one"
+tests = ["sozu_command_lib::certificate::tests::*"]
+
+[[behaviour]]
+name = "Basic-auth entries parse in both forms and are salted once"
+tests = ["sozu_command_lib::basic_auth::tests::*"]
+
+[[behaviour]]
+name = "Trusted networks and frontend tags are read, folded and refused as written"
+tests = [
+  "sozu_command_lib::trusted_sources::tests::*",
+  "sozu_command_lib::tags::tests::*",
+]
+
+[[behaviour]]
+name = "Answers render as tables: metrics, listeners, sparklines"
+tests = [
+  "sozu_command_lib::proto::display::tests::*",
+  "sozu_command_lib::response::tests::*",
+]
+
+[[behaviour]]
+name = "Metrics of several workers merge: counts, gauges, percentiles, histograms"
+tests = ["sozu_command_lib::proto::tests::merge_*"]
+
+[[behaviour]]
+name = "Debug output of a request or a response never shows user-controlled or secret material"
+tests = ["sozu_command_lib::proto::tests::*debug*"]
+
+[[behaviour]]
+name = "systemd is told the state through `NOTIFY_SOCKET`, by path or abstract name"
+tests = ["sozu_command_lib::sd_notify::tests::*"]

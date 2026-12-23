@@ -1,0 +1,42 @@
+family = "Metrics"
+note = "What is counted, under which labels, for how long, and how it leaves the process."
+
+[[behaviour]]
+name = "A counter, a gauge and a histogram keep their value, never go below zero, and do not allocate"
+tests = ["sozu_lib::metrics::local_drain::tests::*"]
+
+[[behaviour]]
+name = "Rows disappear with their cluster or backend, and a late event does not bring them back"
+tests = [
+  "sozu_lib::metrics::local_drain::tests::*remove*",
+  "sozu_lib::metrics::local_drain::tests::*tombstone*",
+  "sozu_lib::metrics::network_drain::tests::*",
+  "sozu_e2e::tests::metrics_lifecycle_tests::*",
+]
+
+[[behaviour]]
+name = "A session of a removed cluster never counts for the cluster that took its name"
+tests = [
+  "sozu_lib::metrics::tests::*incarnation*",
+  "sozu_lib::metrics::tests::*implicit*",
+  "sozu_lib::metrics::tests::*capture*",
+  "sozu_e2e::tests::metrics_lifecycle_tests::*old_*",
+  "external_session_metrics_literal::*",
+]
+
+[[behaviour]]
+name = "The level of detail follows the configuration, raised for a while by a lease"
+tests = ["sozu_lib::metrics::tests::*"]
+
+[[behaviour]]
+name = "Leases keep their invariants under random clients and clocks (simulation)"
+tests = ["crates/testing/sim/tests/metrics_lease_sim.rs::*"]
+gap = "No pull request runs `metrics_lease_sim`: only the nightly sweep does."
+
+[[behaviour]]
+name = "The collector receives whole lines, after an outage too"
+tests = ["sozu_lib::metrics::writer::tests::*"]
+
+[[behaviour]]
+name = "Every key the code emits is one of the declared names"
+tests = ["metric_names::*"]
