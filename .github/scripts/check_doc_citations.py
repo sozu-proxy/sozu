@@ -519,10 +519,10 @@
 #
 #   SCOPE, stated rather than implied, because a rule narrowed until it matches
 #   nothing reads exactly like a rule that passes:
-#     * EVERY `*.rs` IN THE TREE, not `lib|command|bin|e2e/src` alone. The
+#     * EVERY `*.rs` IN THE TREE, not `crates/{lib,command,bin}/src` alone. The
 #       defect is a property of the form, not of the directory the comment sits
-#       in, and a directory list would leave `sim/`, `fuzz/`, `lib/benches`,
-#       `lib/examples`, the integration tests and every `build.rs` free to
+#       in, and a directory list would leave `crates/testing/`, `crates/lib/benches`,
+#       `crates/lib/examples`, the integration tests and every `build.rs` free to
 #       reintroduce it while the rule still read as covering Rust comments.
 #     * RESOLVED SIBLING-FIRST, through rule 1's own `resolve_path`, so this
 #       rule and the resolver can never disagree about which file a citation
@@ -843,8 +843,8 @@ def resolve_path(cited, by_suffix, root, doc_dir):
     """Map a cited path to exactly one file, or explain why it cannot.
 
     Order matters. A module `LIFECYCLE.md` cites its own siblings by bare name
-    — `h2.rs:NNN` inside `lib/src/protocol/mux/` means that directory's
-    `h2.rs`, not `bin/src/ctl/top/panes/h2.rs` — so the document's own
+    — `h2.rs:NNN` inside `crates/lib/src/protocol/mux/` means that directory's
+    `h2.rs`, not `crates/bin/src/ctl/top/panes/h2.rs` — so the document's own
     directory is tried first. Repo-root-relative is next, and a unique
     tree-wide suffix match last; anything still matching several files is
     reported as ambiguous rather than guessed at.
@@ -1940,7 +1940,7 @@ RUST_COMMENT_LINE = "//"
 # convert. A live pointer into a file this repository still edits has a symbol
 # to name, and naming it is the whole remedy this rule exists to force.
 HISTORICAL_CITATIONS = {
-    ("lib/src/protocol/mux/h2_flood_detector.rs", "h2.rs:6946"):
+    ("crates/lib/src/protocol/mux/h2_flood_detector.rs", "h2.rs:6946"):
         "a position AT THE PRE-EXTRACTION REVISION, which the citing sentence "
         "says out loud. It records where `H2FloodDetector::default()`'s test "
         "call sites were before this module took them — not where anything is "
@@ -1952,10 +1952,10 @@ HISTORICAL_CITATIONS = {
 def rust_files(root):
     """Every `*.rs` in the tree, repo-root-relative, `SKIP_DIRS` excluded.
 
-    THE WHOLE TREE, not `lib|command|bin|e2e/src` alone. The defect is a
+    THE WHOLE TREE, not `crates/{lib,command,bin}/src` alone. The defect is a
     property of the form, not of the directory the comment happens to sit in,
-    and scoping by the citing path would leave `sim/`, `fuzz/`, `lib/benches`,
-    `lib/examples`, the integration tests and every `build.rs` free to
+    and scoping by the citing path would leave `crates/testing/`, `crates/lib/benches`,
+    `crates/lib/examples`, the integration tests and every `build.rs` free to
     reintroduce it — while reading as a rule that covers Rust comments.
     """
     found = []
@@ -3714,7 +3714,7 @@ def main():
             "OK: no `file.rs:NNN` citation in a Rust comment names a line in this tree "
             "(%d seen; %d name no file here, %d exempt as historical)." % (seen, external, exempt)
         )
-        print("Every `*.rs` in the tree is scanned, not `lib|command|bin|e2e/src` alone, and a cited")
+        print("Every `*.rs` in the tree is scanned, not `crates/{lib,command,bin}/src` alone, and a cited")
         print("path binds to the citing file's own directory first — so a bare `h1.rs:NNN` written")
         print("from `mux/h2.rs` is inside this rule, although a prefix-keyed grep walks past it.")
         print("What it declines to look at is counted beside what it checked, never silent: a")

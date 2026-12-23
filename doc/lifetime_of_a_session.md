@@ -13,12 +13,12 @@ gone.
 
 For deep per-protocol detail, follow the `LIFECYCLE.md` siblings:
 
-- HTTP/1.1 and HTTP/2 mux: [`lib/src/protocol/mux/LIFECYCLE.md`](../lib/src/protocol/mux/LIFECYCLE.md)
-- H1 vocabulary shared with the mux (`HttpContext`, header editing, default answers): [`lib/src/protocol/kawa_h1/LIFECYCLE.md`](../lib/src/protocol/kawa_h1/LIFECYCLE.md)
-- PROXY-protocol pre-flight: [`lib/src/protocol/proxy_protocol/LIFECYCLE.md`](../lib/src/protocol/proxy_protocol/LIFECYCLE.md)
-- TCP SNI/ALPN preread: [`lib/src/protocol/tcp_preread/LIFECYCLE.md`](../lib/src/protocol/tcp_preread/LIFECYCLE.md)
-- UDP datagram flows: [`lib/src/protocol/udp/LIFECYCLE.md`](../lib/src/protocol/udp/LIFECYCLE.md)
-- Master/worker supervisor: [`bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md)
+- HTTP/1.1 and HTTP/2 mux: [`crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md)
+- H1 vocabulary shared with the mux (`HttpContext`, header editing, default answers): [`crates/lib/src/protocol/kawa_h1/LIFECYCLE.md`](../crates/lib/src/protocol/kawa_h1/LIFECYCLE.md)
+- PROXY-protocol pre-flight: [`crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md`](../crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md)
+- TCP SNI/ALPN preread: [`crates/lib/src/protocol/tcp_preread/LIFECYCLE.md`](../crates/lib/src/protocol/tcp_preread/LIFECYCLE.md)
+- UDP datagram flows: [`crates/lib/src/protocol/udp/LIFECYCLE.md`](../crates/lib/src/protocol/udp/LIFECYCLE.md)
+- Master/worker supervisor: [`crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md)
 
 This file stays narrative. Paths are repo-relative. Every anchor is a symbol —
 a function, a method, a type or a field, plus its file — never a line number,
@@ -30,7 +30,7 @@ one branch inside a function, it names the branch in words.
 ### 2.1 The mio event loop
 
 A Sōzu worker is a single OS thread that owns one `mio::Poll` (`Server::poll`
-in `lib/src/server.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
+in `crates/lib/src/server.rs`). On Linux this is `epoll(7)`; on the BSDs and macOS it
 is `kqueue(2)`. The worker registers every socket — listeners, frontend and
 backend sockets, the metrics socket, the command channel — with that one
 poller, then loops in `Server::run`:
@@ -53,28 +53,28 @@ which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed
 ([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). Loop time is observable
 through the `epoll_time` and `event_loop_time` metrics
-(`names::event_loop`, `lib/src/metrics/names.rs`). Clocks are read through the
+(`names::event_loop`, `crates/lib/src/metrics/names.rs`). Clocks are read through the
 vDSO and cost no system call: the mux samples `Instant::now()` once per pass
-(`lib/src/protocol/mux/LIFECYCLE.md` §7.5).
+(`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.5).
 
 ### 2.2 Edge-triggered readiness and short reads
 
 mio registers every socket edge-triggered (`EPOLLET`): the kernel notifies the
 worker once per change, and a socket that is not drained on that wake-up gets
 no further event until the next edge. Each session keeps the edge it received
-in a `Readiness` (`lib/src/lib.rs`: `event` is what the kernel said, `interest`
+in a `Readiness` (`crates/lib/src/lib.rs`: `event` is what the kernel said, `interest`
 is what the state machine wants).
 
 "Drained" is detected without a wasted `recv(2)`
 ([#1602](https://github.com/sozu-proxy/sozu/issues/1602)). A read that returns
 fewer bytes than it was offered has emptied a stream socket's receive queue
 (`man 7 epoll`), so `plain_socket_read` and `rustls_socket_read`
-(`lib/src/socket.rs`) stop there and answer `WouldBlock` with the bytes instead
+(`crates/lib/src/socket.rs`) stop there and answer `WouldBlock` with the bytes instead
 of reading on to an `EAGAIN`; any byte that arrives later raises a new edge. A
 read that fills its buffer is not a short read and answers `Continue`. The one
 exception is a FIN that arrived with the data: its edge is the HUP already
 folded into the readiness, and nothing will announce the EOF again, so
-`update_readiness_after_read` (`lib/src/protocol/mux/mod.rs`) keeps READABLE
+`update_readiness_after_read` (`crates/lib/src/protocol/mux/mod.rs`) keeps READABLE
 after a short read once HUP was seen, and the next pass reads the EOF. The pipe
 and the pre-mux states act on HUP directly (`Pipe::frontend_hup`,
 `Pipe::backend_hup`) and need no EOF read.
@@ -85,10 +85,10 @@ for a 9-byte frame header, then its payload, so the frames of one record are
 served by several calls from rustls's plaintext buffer; `rustls_socket_read`
 serves that plaintext before it calls `read_tls` at all
 ([#1588](https://github.com/sozu-proxy/sozu/issues/1588)), and
-`FrontRustls::recv_memory` (`RecvMemory`, `lib/src/socket.rs`) remembers that a
+`FrontRustls::recv_memory` (`RecvMemory`, `crates/lib/src/socket.rs`) remembers that a
 `recv` answered short or `EAGAIN`, so the call that empties the plaintext does
 not `recv` again for an `EAGAIN`. `HttpsSession::update_readiness`
-(`lib/src/https.rs`) clears the memory on every event delivered for the
+(`crates/lib/src/https.rs`) clears the memory on every event delivered for the
 frontend token, in every session state: a byte that arrived after the proof
 raised an edge that is either pending in epoll, and re-arms READABLE when the
 next `epoll_wait` delivers it, or already delivered, which cleared the memory.
@@ -116,7 +116,7 @@ read out-of-band data before this change either.
 Output produced from a read path has no epoll edge of its own: the writable
 edge may have been consumed long ago. Every protocol module therefore routes
 its readiness through the `Readiness` tracker (reached in the mux through
-`Connection::readiness_mut`, `lib/src/protocol/mux/connection.rs`) and uses two
+`Connection::readiness_mut`, `crates/lib/src/protocol/mux/connection.rs`) and uses two
 helpers:
 
 - `signal_pending_write` — set by code that has produced bytes that must go
@@ -127,15 +127,15 @@ helpers:
 Forgetting either stalls the session: the bytes sit in a buffer and no event
 ever arrives. The `mux::answers` module documents this as the "invariant-15
 pair" (`set_default_answer_arms_writable_and_signals`,
-`lib/src/protocol/mux/answers.rs`). The module doc of
-`lib/src/protocol/mux/connection.rs` names the canonical home of the invariant:
-the edge-trigger discipline of `H2Shell::writable` (`lib/src/protocol/mux/h2.rs`),
+`crates/lib/src/protocol/mux/answers.rs`). The module doc of
+`crates/lib/src/protocol/mux/connection.rs` names the canonical home of the invariant:
+the edge-trigger discipline of `H2Shell::writable` (`crates/lib/src/protocol/mux/h2.rs`),
 to which the `Connection` abstractions delegate through the protocol-specific
 writers.
 
 The converse also holds: a write that answered `WouldBlock` is waiting for the
 kernel's next writable edge, and a synthetic one would only repeat it.
-`ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) therefore signals a
+`ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) therefore signals a
 pending write while rustls still holds records only when its write answered
 `SocketResult::Continue`; signalling after a blocked one ran `Mux::ready_inner`
 to `MAX_LOOP_ITERATIONS` whenever a TLS client stopped reading a large response
@@ -144,7 +144,7 @@ applies the same rule through `ensure_tls_flushed`
 ([#1788](https://github.com/sozu-proxy/sozu/issues/1788)). A TLS write that
 answers `SocketResult::Error` — a socket error other than `WouldBlock`, a
 rustls writer failure, or the write loop's budget — marks the transport dead
-(`FrontRustls::peer_reset`, `lib/src/socket.rs`), so the records it still
+(`FrontRustls::peer_reset`, `crates/lib/src/socket.rs`), so the records it still
 holds no longer count as pending and the session closes on the hang-up that
 follows. An interrupted call (`EINTR`) is not an error on any socket path:
 `flush_tls` retries an interrupted TLS write, `rustls_socket_read` an
@@ -155,7 +155,7 @@ interrupted `read_tls`, and `plain_socket_read`, `plain_socket_write` and
 ### 2.4 Tokens, the SessionManager, and the slab
 
 Every mio registration carries a `Token` (a `usize`). The `SessionManager`
-(`lib/src/server.rs`) owns a `Slab<Rc<RefCell<dyn ProxySession>>>`
+(`crates/lib/src/server.rs`) owns a `Slab<Rc<RefCell<dyn ProxySession>>>`
 (`SessionManager::slab`) that maps each token back to the session that owns
 the registration. This slab is also the unit of bookkeeping that enforces
 `max_connections` (`SessionManager::check_limits` /
@@ -169,7 +169,7 @@ Listeners live in the same slab, on a different clock. A listener is given
 one slab slot by `add-listener` and keeps that exact slot — and therefore that
 exact token — until `remove-listener`. A listener accepts connections and is
 not one, so its slot is counted apart (`SessionManager::add_listener_slot` and
-`SessionManager::remove_listener_slot`, `lib/src/server.rs`, reported as
+`SessionManager::remove_listener_slot`, `crates/lib/src/server.rs`, reported as
 `slab.listener_entries`): it is charged neither to the accept gate of
 `check_limits` nor to the capacity sized for connections, which the slab
 extends by one slot per listener. A load balancer that routes every add-on as
@@ -180,12 +180,12 @@ the proxies keep the token inside the listener and hand the very same one back
 out of a later `activate-listener`. A slot released on deactivation would leave
 the reactivated socket registered under a token the slab no longer knows, and
 `Server::ready` silently drops an event whose token has no slab entry.
-`Server::reserve_listen_token` (`lib/src/server.rs`) holds this invariant.
+`Server::reserve_listen_token` (`crates/lib/src/server.rs`) holds this invariant.
 
-In `Server::notify_activate_listener` (`lib/src/server.rs`), a repeated activation
+In `Server::notify_activate_listener` (`crates/lib/src/server.rs`), a repeated activation
 of a live HTTP, HTTPS, or TCP listener acknowledges the request and leaves the
 socket's backlog to normal readiness handling. A newly activated stream
-listener runs through `Server::ready` (`lib/src/server.rs`) immediately to drain
+listener runs through `Server::ready` (`crates/lib/src/server.rs`) immediately to drain
 any backlog when capacity is available. While accepts are paused, that path
 parks the listener token so the event loop can drain the backlog when accepts
 resume.
@@ -198,7 +198,7 @@ every replay. That activation is all or nothing: the socket is bound and
 registered before the session is built, and when the build fails
 (`Registry::try_clone` answers `EMFILE` once the worker is out of descriptors)
 the arm answers a failure and takes the activation back
-(`UdpProxy::abandon_activation`, `lib/src/udp.rs`), so no registered socket is
+(`UdpProxy::abandon_activation`, `crates/lib/src/udp.rs`), so no registered socket is
 left with no session to read it. The socket the listener bound is closed; an
 inherited one is deregistered and parked on the listener for a retry, and stays
 bound, queueing datagrams, until then or until `remove-listener`.
@@ -214,7 +214,7 @@ session can delay indefinitely. After a re-add on the same address the orphan
 would also stay in the `SO_REUSEPORT` group of the new socket and could take a
 share of its connections. Each proxy's `remove_listener` therefore takes the
 socket out of the listener and deregisters it first (`HttpListener::close_sockets`
-in `lib/src/http.rs`, and its twins `HttpsListener::close_sockets` and
+in `crates/lib/src/http.rs`, and its twins `HttpsListener::close_sockets` and
 `TcpListener::close_sockets`), the same way `deactivate-listener` and the soft
 stop do. The sessions in flight keep running on their own sockets; only the
 listening socket goes. The UDP proxy already closes its flows on removal.
@@ -242,10 +242,10 @@ several keys.
 
 A worker hosts one proxy per listener protocol:
 
-- `HttpProxy` (`lib/src/http.rs`) and `HttpsProxy` (`lib/src/https.rs`), whose
+- `HttpProxy` (`crates/lib/src/http.rs`) and `HttpsProxy` (`crates/lib/src/https.rs`), whose
   sessions run the mux (§6, §7, §8);
-- `TcpProxy` (`lib/src/tcp.rs`), whose sessions run a byte pipe (§9);
-- `UdpProxy` (`lib/src/udp.rs`), connectionless, one session per listener (§10).
+- `TcpProxy` (`crates/lib/src/tcp.rs`), whose sessions run a byte pipe (§9);
+- `UdpProxy` (`crates/lib/src/udp.rs`), connectionless, one session per listener (§10).
 
 Each proxy owns its listeners, its frontends and clusters, the per-protocol
 configuration (TLS material, ALPN list, H2 knobs, …) and the upgrade paths that
@@ -256,7 +256,7 @@ promote a session from one protocol layer to the next.
 ### 3.1 Listeners, `SO_REUSEPORT` and `TCP_NODELAY`
 
 Listen sockets are created with `SO_REUSEPORT` (`server_bind`,
-`lib/src/socket.rs`); several workers share each listener address and the
+`crates/lib/src/socket.rs`); several workers share each listener address and the
 kernel spreads accepts across them. Hot reconfiguration adds and removes
 listeners at runtime through the command channel (`Server::notify_proxys`).
 
@@ -286,7 +286,7 @@ client address comes from the PROXY header when the session upgrades. That
 network peer is what `proxy_protocol_trusted_sources` is matched against: a
 listener that names its sources closes a connection from any other peer inside
 its own `accept` (`ProxySourceGate::refuse`,
-`lib/src/protocol/proxy_protocol/source.rs`), for one `close(2)`, and takes the
+`crates/lib/src/protocol/proxy_protocol/source.rs`), for one `close(2)`, and takes the
 next one, so such a connection never reaches the queue. For an admitted
 connection the check reads no socket and makes no system call.
 
@@ -322,15 +322,15 @@ handed back for an upgrade) is not retried: its token leaves `accept_ready`.
 
 Before it creates a session for a queued connection,
 `Server::create_sessions` asks `Server::make_room_for_a_session`
-(`lib/src/server.rs`) whether the worker can take one more. Three caps answer
+(`crates/lib/src/server.rs`) whether the worker can take one more. Three caps answer
 (`Server::has_room_for_a_session`, a probe that neither logs nor touches the
 accept gate): `max_connections` and the slab (`SessionManager::check_limits`),
 and the buffer pool, which must have `BUFFERS_PER_SESSION` (two) buffers free.
 The pool is a cap of its own and,
 at the default ratio, the lower one: a plain HTTP or TCP session takes its two
 buffers when it is accepted, before its client has sent anything
-(`HttpSession::new` in `lib/src/http.rs` builds the first stream, whose
-`Stream::new` checks out two; `TcpProxy::create_session` in `lib/src/tcp.rs`
+(`HttpSession::new` in `crates/lib/src/http.rs` builds the first stream, whose
+`Stream::new` checks out two; `TcpProxy::create_session` in `crates/lib/src/tcp.rs`
 checks out two itself), so 1000 buffers back 500 sessions against a
 `max_connections` of 10000. An HTTPS
 session takes its buffers when its handshake ends; refusing it at accept when
@@ -371,7 +371,7 @@ dry buffer pool applies while sessions hold the buffers is unchanged.
 Room also comes back while every counted session stays. An HTTP/2 connection
 holds two pool buffers per stream slot and hands them back without closing,
 when the pass that ended its streams is over (`Context::release_idle_slots`,
-`lib/src/protocol/mux/mod.rs`; see `lib/src/protocol/mux/LIFECYCLE.md` §6.4).
+`crates/lib/src/protocol/mux/mod.rs`; see `crates/lib/src/protocol/mux/LIFECYCLE.md` §6.4).
 A handful of connections with all their streams open can take the whole pool
 and a new connection then closes the gate; when the streams end, no `decr`
 runs and a session is still counted. The same turn therefore calls
@@ -387,7 +387,7 @@ first evicts, in rounds of 1% of what the worker can hold (the lower of
 `Server::eviction_batch`). Sessions whose client has not sent a byte go
 first, oldest first, whatever `evict_on_queue_full` says
 (`ProxySession::silent_since`, fed by `FrontendSilence::observe` in each
-session's `update_readiness`, `lib/src/lib.rs`): they have asked for nothing,
+session's `update_readiness`, `crates/lib/src/lib.rs`): they have asked for nothing,
 so closing one loses no request, and leaving them alone is what let a source
 that holds silent connections, reopening each one as `request_timeout` closes
 it, lock a worker out
@@ -427,18 +427,18 @@ It is a safety net, not a lifecycle mechanism.
 For `HttpsProxy` sessions the first layer above TCP is TLS. Sōzu uses
 [rustls](https://docs.rs/rustls) and instantiates one
 `rustls::ServerConnection` per session (`TlsHandshake::session`,
-`lib/src/protocol/rustls.rs`); the listener-level configuration (certificate
-stores, ALPN list, SNI binding policy) lives in `lib/src/https.rs` and
-`lib/src/tls.rs`.
+`crates/lib/src/protocol/rustls.rs`); the listener-level configuration (certificate
+stores, ALPN list, SNI binding policy) lives in `crates/lib/src/https.rs` and
+`crates/lib/src/tls.rs`.
 
 The handshake reads the way the established session does (§2.2):
-`handshake_read` (`lib/src/protocol/rustls.rs`) stops on a `recv` that answers
+`handshake_read` (`crates/lib/src/protocol/rustls.rs`) stops on a `recv` that answers
 fewer bytes than rustls offered, as on `EAGAIN`, and drops READABLE; the next
 segment of a ClientHello split across several raises the next edge. A `recv`
 or a write the kernel interrupted (`EINTR`) is retried at once by
 `handshake_read` and `handshake_write`, as `flush_tls` does after the
 handshake, instead of closing the session. When the handshake completes,
-`upgraded_frontend_events` (`lib/src/https.rs`) arms the
+`upgraded_frontend_events` (`crates/lib/src/https.rs`) arms the
 mux frontend for WRITABLE, and for READABLE only when the handshake still held
 a READABLE edge or rustls already holds plaintext (an HTTP/2 preface sharing a
 segment with the client `Finished`) or a `close_notify`
@@ -464,7 +464,7 @@ from 2.3.8 (CHANGELOG: default crypto provider), draws from a thread-local DRBG 
 ### 4.1 SNI / `:authority` binding
 
 If `strict_sni_binding` is enabled on a listener
-(`ListenerBuilder::strict_sni_binding`, `command/src/config.rs`), Sōzu rejects
+(`ListenerBuilder::strict_sni_binding`, `crates/command/src/config.rs`), Sōzu rejects
 any HTTP request whose `:authority` (H2) or `Host` (H1) is not covered by a SAN
 of the certificate served on this TLS session, with RFC 6125 §6.4.3 wildcard
 handling. This matches browser connection coalescing (RFC 9113 §9.1.1): a
@@ -480,14 +480,14 @@ bypass the check.
 
 ### 4.2 ALPN and `disable_http11`
 
-After the handshake, `HttpsSession::upgrade_handshake` (`lib/src/https.rs`)
+After the handshake, `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`)
 reads the negotiated ALPN protocol and picks the mux flavour:
 
 - ALPN `h2` → HTTP/2 frontend;
 - ALPN `http/1.1`, or no ALPN → HTTP/1.1 frontend.
 
 Listener-level `disable_http11` (`ListenerBuilder::disable_http11`,
-`command/src/config.rs`) forces H2-only per listener. ALPN refusals are counted
+`crates/command/src/config.rs`) forces H2-only per listener. ALPN refusals are counted
 under two keys so dashboards can split them by cause: `https.alpn.rejected.unsupported`
 (the peer offered an ALPN Sōzu does not implement, e.g. `h3`) and
 `https.alpn.rejected.http11_disabled` (the peer wanted `http/1.1` on a
@@ -495,7 +495,7 @@ under two keys so dashboards can split them by cause: `https.alpn.rejected.unsup
 The configuration validator refuses `disable_http11 = true` beside an
 `alpn_protocols` list that still contains `"http/1.1"`
 (`ConfigError::DisableHttp11WithHttp11Alpn`, returned by `ListenerBuilder::to_tls`,
-`command/src/config.rs`).
+`crates/command/src/config.rs`).
 
 ### 4.3 Handshake telemetry
 
@@ -504,14 +504,14 @@ Successful handshakes report `tls.handshake_ms` as a histogram
 constant key per rustls error variant (`tls.handshake.failed.alert_received`,
 `tls.handshake.failed.no_alpn`, …) so the metric cardinality stays bounded
 under a misbehaving client (`handshake_failure_reason`,
-`lib/src/protocol/rustls.rs`).
+`crates/lib/src/protocol/rustls.rs`).
 
 ## 5. PROXY-protocol pre-flight
 
 When a frontend expects a HAProxy PROXY-protocol header (Sōzu behind a layer-4
 load balancer), the session starts in `ExpectProxyProtocol`
-(`HttpSession::new`, `lib/src/http.rs`; `ExpectProxyProtocol::readable`,
-`lib/src/protocol/proxy_protocol/expect.rs`). That state reads the v1 / v2
+(`HttpSession::new`, `crates/lib/src/http.rs`; `ExpectProxyProtocol::readable`,
+`crates/lib/src/protocol/proxy_protocol/expect.rs`). That state reads the v1 / v2
 header off the front socket, extracts the real client address, and transitions
 the session into the downstream protocol (HTTP/1.1, HTTP/2 or raw TCP). A v2
 header carrying the `LOCAL` command describes a connection the upstream proxy
@@ -523,21 +523,21 @@ an HTTP or HTTPS listener refuses the upgrade (`HttpSession::upgrade_expect` /
 `HttpsSession::upgrade_expect` need both a source and a destination), so the
 session closes before any request is read. The full lifecycle of the three
 sub-state machines is in
-[`lib/src/protocol/proxy_protocol/LIFECYCLE.md`](../lib/src/protocol/proxy_protocol/LIFECYCLE.md).
+[`crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md`](../crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md).
 
 ## 6. HTTP/1.1 request lifecycle
 
 H1 runs on the mux: `HttpStateMachine` and `HttpsStateMachine` carry a `Mux`
-variant, whose frontend is a `ConnectionH1` (`lib/src/protocol/mux/h1.rs`)
+variant, whose frontend is a `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`)
 driving a [kawa](https://github.com/CleverCloud/kawa) parser over a pooled
 buffer. The per-request state is an `HttpContext`
-(`lib/src/protocol/kawa_h1/editor.rs`) inside a `Stream`
-(`lib/src/protocol/mux/stream.rs`). The standalone `kawa_h1::Http` session that
+(`crates/lib/src/protocol/kawa_h1/editor.rs`) inside a `Stream`
+(`crates/lib/src/protocol/mux/stream.rs`). The standalone `kawa_h1::Http` session that
 used to own this path was removed on 2026-09-20 (sozu#1346).
 
 ### 6.1 Read and parse
 
-`Mux::ready` (`lib/src/protocol/mux/mod.rs`) hands a frontend READABLE edge to
+`Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`) hands a frontend READABLE edge to
 `ConnectionH1::readable`, which reads into the stream's front buffer with one
 `recv(2)` (a short read ends the read, §2.2) and runs `kawa::h1::parse` with
 the `HttpContext` callbacks. kawa (0.7.2 and later) refuses a `Content-Length`
@@ -565,17 +565,17 @@ malformed request never reaches a backend.
 
 ### 6.2 Route and gate
 
-`Router::plan_connect` (`lib/src/protocol/mux/router.rs`) routes the request
+`Router::plan_connect` (`crates/lib/src/protocol/mux/router.rs`) routes the request
 through `Router::route_from_request`: the frontend lookup walks the pattern trie
 without allocating (`InlineTrieMatches` keeps up to 16 matched segments on the
-stack, `lib/src/router/pattern_trie.rs`), the authority is not copied unless a
+stack, `crates/lib/src/router/pattern_trie.rs`), the authority is not copied unless a
 host rewrite needs it, and the matched cluster id is a `ClusterId = Arc<str>`
 shared with the route table
 ([#1594](https://github.com/sozu-proxy/sozu/pull/1594),
 [#1629](https://github.com/sozu-proxy/sozu/pull/1629)). The per-frontend
-Basic-auth check (`check_basic`, `lib/src/protocol/mux/auth.rs`) runs here. The
+Basic-auth check (`check_basic`, `crates/lib/src/protocol/mux/auth.rs`) runs here. The
 per-(cluster, source-IP) admission gate, `consult_ip_gate`
-(`lib/src/protocol/mux/mod.rs`), tracks the session under that same shared id.
+(`crates/lib/src/protocol/mux/mod.rs`), tracks the session under that same shared id.
 Then `Router::decide_after_gate` either reuses a backend connection the session
 already holds or asks for a dial.
 
@@ -652,10 +652,10 @@ the client connection is closed (`ConnectionH1::terminate_close_delimited`,
 ### 6.5 Access log
 
 When the response completes, `Stream::generate_access_log`
-(`lib/src/protocol/mux/stream.rs`) records the metrics and emits one access-log
+(`crates/lib/src/protocol/mux/stream.rs`) records the metrics and emits one access-log
 record. The line is rendered into the logger's reused buffer with no
-allocation (`LogAddress` in `command/src/logging/access_logs.rs`; `write_ulid`,
-`EscapedUserAgent` and `write_status` in `command/src/logging/display.rs`;
+allocation (`LogAddress` in `crates/command/src/logging/access_logs.rs`; `write_ulid`,
+`EscapedUserAgent` and `write_status` in `crates/command/src/logging/display.rs`;
 [#1592](https://github.com/sozu-proxy/sozu/pull/1592)), and leaves in one system
 call per record on `tcp://`, `udp://`, `unix://` and `stdout` targets, or batched
 in whole records by a `MultiLineWriter` on `file://` (one `write(2)` per 4 KiB,
@@ -663,7 +663,7 @@ about 0.1 per request; [#1552](https://github.com/sozu-proxy/sozu/pull/1552)).
 Its `client_rtt` and `server_rtt` cells are read with
 `getsockopt(TCP_INFO)` once per connection, at that connection's first logged
 request, and repeated on every later line of the connection (`memoized_rtt`,
-`lib/src/protocol/mux/mod.rs`,
+`crates/lib/src/protocol/mux/mod.rs`,
 [#1634](https://github.com/sozu-proxy/sozu/pull/1634)).
 
 ### 6.6 Keep-alive or close
@@ -703,17 +703,17 @@ frontend and no read that ends in `EAGAIN`.
 ## 7. HTTP/2 request lifecycle
 
 An `h2` ALPN makes the mux frontend a `ConnectionH2`, wrapped in an `H2Shell`
-that owns the socket (`lib/src/protocol/mux/h2.rs`). On an HTTP listener with
+that owns the socket (`crates/lib/src/protocol/mux/h2.rs`). On an HTTP listener with
 `h2c_prior_knowledge`, the session first peeks at the connection's first bytes
-(`H2cPrefaceSniff`, `lib/src/protocol/h2c.rs`) — a `recvfrom(MSG_PEEK)` per
+(`H2cPrefaceSniff`, `crates/lib/src/protocol/h2c.rs`) — a `recvfrom(MSG_PEEK)` per
 readable event until it decides, consuming nothing — and the HTTP/2 preface
 builds the same `ConnectionH2` over the cleartext socket
-(`HttpSession::upgrade_sniff`, `lib/src/http.rs`); a byte that diverges from
+(`HttpSession::upgrade_sniff`, `crates/lib/src/http.rs`); a byte that diverges from
 the preface builds the HTTP/1.1 frontend of §6. The shell holds the only
 OS handles; the connection core holds the wire state: HPACK encoder and decoder
-(the in-tree sans-io codec, `lib/src/protocol/mux/hpack/`), flow-control
+(the in-tree sans-io codec, `crates/lib/src/protocol/mux/hpack/`), flow-control
 windows, the GOAWAY/drain state and the flood detector. A `Context`
-(`lib/src/protocol/mux/mod.rs`) owns the `Vec<Stream>` whose buffers carry each
+(`crates/lib/src/protocol/mux/mod.rs`) owns the `Vec<Stream>` whose buffers carry each
 request and response; the two are linked by `GlobalStreamId = usize`.
 
 ### 7.1 Preface and settings
@@ -722,7 +722,7 @@ The server preface — SETTINGS, the stream-0 WINDOW_UPDATE that enlarges the
 connection window, and the ACK of the client's SETTINGS — leaves in one
 `writev(2)` ([#1558](https://github.com/sozu-proxy/sozu/pull/1558)). Every
 control frame goes through the connection's ordered output queue, `H2Output`
-(`lib/src/protocol/mux/h2_output.rs`), which holds 128 bytes inline and spills
+(`crates/lib/src/protocol/mux/h2_output.rs`), which holds 128 bytes inline and spills
 to the heap only under backpressure
 ([#1625](https://github.com/sozu-proxy/sozu/pull/1625)).
 
@@ -801,7 +801,7 @@ handle is a named field of `MuxTimeouts` and the backends' live in an
 `InlineTokenMap`, as does the reverse index `Context::backend_streams`
 (`LinkedStreams` holds the first stream inline,
 [#1614](https://github.com/sozu-proxy/sozu/pull/1614)); the 48 KiB debug-event
-ring (`DebugHistory`, `lib/src/protocol/mux/debug.rs`) is reserved on the first
+ring (`DebugHistory`, `crates/lib/src/protocol/mux/debug.rs`) is reserved on the first
 push, which only a `debug_assertions` build makes
 ([#1591](https://github.com/sozu-proxy/sozu/pull/1591)). What remains per
 connection is the session object itself, the stream slot, the registry entry
@@ -855,11 +855,11 @@ not wait for a flush that cannot happen
 
 ## 9. TCP (pipe) session lifecycle
 
-`TcpProxy` sessions run `TcpSession` (`lib/src/tcp.rs`), a small state machine:
+`TcpProxy` sessions run `TcpSession` (`crates/lib/src/tcp.rs`), a small state machine:
 an optional `SniPreread` on an SNI-routed listener
-([`tcp_preread/LIFECYCLE.md`](../lib/src/protocol/tcp_preread/LIFECYCLE.md)),
+([`tcp_preread/LIFECYCLE.md`](../crates/lib/src/protocol/tcp_preread/LIFECYCLE.md)),
 an optional PROXY-protocol stage (expect, send or relay), then a `Pipe`
-(`lib/src/protocol/pipe.rs`) that copies bytes both ways without parsing them.
+(`crates/lib/src/protocol/pipe.rs`) that copies bytes both ways without parsing them.
 A WebSocket upgrade on an H1 connection ends in the same `Pipe`.
 
 A TCP session has exactly one frontend deadline, a `TimeoutContainer` owned by
@@ -926,9 +926,9 @@ and an ERROR still closes at once.
    has parsed that header, in the pass that reads it, and a session that
    expects one (`ExpectProxyProtocol`) is dialed from the `Pipe` it upgrades
    to: neither is ever charged to the address of the load balancer that sent
-   the header (`lib/src/protocol/proxy_protocol/LIFECYCLE.md` §2.2).
+   the header (`crates/lib/src/protocol/proxy_protocol/LIFECYCLE.md` §2.2).
 3. **Relay.** On Linux with the `splice` feature, a `Protocol::TCP` pipe
-   takes a `SplicePipe` (`lib/src/splice.rs`) when it is created: an idle pair
+   takes a `SplicePipe` (`crates/lib/src/splice.rs`) when it is created: an idle pair
    from the worker's pool when there is one, at no system call, otherwise a new
    one, two `pipe2(2)` and four `fcntl(2)` (`F_SETPIPE_SZ` and `F_GETPIPE_SZ`
    on each pipe). The payload then moves socket → pipe → socket with `splice(2)` and
@@ -979,7 +979,7 @@ flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE
 edge instead of closing over those records. `Pipe::close` then queues the TLS
 `close_notify` and flushes it, and whatever rustls still held, with
-`drain_tls_close_notify` (`lib/src/protocol/mux/shared.rs`, bounded to 16 empty
+`drain_tls_close_notify` (`crates/lib/src/protocol/mux/shared.rs`, bounded to 16 empty
 writes), before `HttpsSession::close` shuts the write side down: a client sees
 `Ok(0)` and not an `UnexpectedEof`. A plaintext frontend has neither a
 `close_notify` nor records to flush, so `ws://` and TCP are unchanged.
@@ -1012,12 +1012,12 @@ worker holds one idle pair, four pipe descriptors.
 ## 10. UDP flow lifecycle
 
 UDP has no connection and no accept. One `UdpListenerSession` per listener
-(`lib/src/udp.rs`) serves every client; the pure core `UdpManager`
-(`lib/src/protocol/udp/manager.rs`) keeps a flow table keyed on the client's
+(`crates/lib/src/udp.rs`) serves every client; the pure core `UdpManager`
+(`crates/lib/src/protocol/udp/manager.rs`) keeps a flow table keyed on the client's
 source address. The full workflow — admission, selection inside the core,
 symmetric NAT return through one connected upstream socket per flow, teardown
 on idle or request/response caps — is in
-[`udp/LIFECYCLE.md`](../lib/src/protocol/udp/LIFECYCLE.md). Its costs, read from
+[`udp/LIFECYCLE.md`](../crates/lib/src/protocol/udp/LIFECYCLE.md). Its costs, read from
 the code (only the new-flow cost was traced):
 
 - **per client datagram:** one `recvfrom(2)`, one owned copy of the payload
@@ -1028,7 +1028,7 @@ the code (only the new-flow cost was traced):
   listener socket; a pending ICMP error costs one more `recv`, which returns it
   (`ECONNREFUSED`) ahead of the replies already queued, and the drain goes on
   past it to `EAGAIN` (§6 of the UDP `LIFECYCLE.md`);
-- **per new flow:** `udp_connect` (`lib/src/socket.rs`) issues `socket(2)`,
+- **per new flow:** `udp_connect` (`crates/lib/src/socket.rs`) issues `socket(2)`,
   born non-blocking and close-on-exec (`SOCK_NONBLOCK | SOCK_CLOEXEC`),
   `bind(2)` and `connect(2)`; the shell then registers the socket
   (`epoll_ctl(EPOLL_CTL_ADD)`) and takes the flow's slab slot. That is four
@@ -1048,15 +1048,15 @@ A session ends when:
 - the zombie checker decides it is wedged.
 
 On a TLS frontend the close path shuts down the **write side only**
-(`mux::shutdown_write` in `HttpsSession::close`, `lib/src/https.rs`, mirrored in
-`HttpSession::close`, `lib/src/http.rs`). `Shutdown::Both` is forbidden there: it
+(`mux::shutdown_write` in `HttpsSession::close`, `crates/lib/src/https.rs`, mirrored in
+`HttpSession::close`, `crates/lib/src/http.rs`). `Shutdown::Both` is forbidden there: it
 includes `SHUT_RD`, which discards unread data in the receive buffer (the
 client's GOAWAY, ACKs, trailing TLS records), and on Linux the `close()` that
 follows then sends a TCP RST instead of a FIN, destroying the TLS records the
 drain loop just flushed. The plaintext TCP relay keeps `Shutdown::Both`
 (`TcpSession::close`, `TcpSession::close_backend`, §9).
 
-`shutdown_write` (`lib/src/protocol/mux/mod.rs`) also skips the `shutdown(2)`
+`shutdown_write` (`crates/lib/src/protocol/mux/mod.rs`) also skips the `shutdown(2)`
 once the peer has closed its side, on the front socket and on every backend
 socket of `Mux::close` and of the dead-backend sweep
 ([#1603](https://github.com/sozu-proxy/sozu/issues/1603)). The peer has closed
@@ -1088,7 +1088,7 @@ The sockets of an HTTP or HTTPS session are **not** deregistered from epoll
 its owner drops: a dead backend connection at the end of the dead-backend
 sweep of `Mux::ready_inner`, and the front socket plus every remaining backend
 when the session itself drops, which `shut_down_sessions_by_frontend_tokens`
-(`lib/src/server.rs`) does before the loop's next `epoll_wait`. Linux removes a
+(`crates/lib/src/server.rs`) does before the loop's next `epoll_wait`. Linux removes a
 file from every epoll set on its last close, so an `EPOLL_CTL_DEL` just before
 that close costs a system call and removes nothing. The argument needs the
 close to be the *last* one: a duplicated descriptor would keep the file, and
@@ -1105,12 +1105,12 @@ sessions, not sockets: a session that closes one of its own backends and dials
 a new one in the same result, on another descriptor's event, gets the freed
 key back under the same session, and a queued event of the old socket still
 reaches it. Nothing duplicates a session socket: there is no `dup` or `try_clone`
-of one, a worker never forks, and SCM_RIGHTS (`command/src/scm_socket.rs`)
+of one, a worker never forks, and SCM_RIGHTS (`crates/command/src/scm_socket.rs`)
 carries only listeners. mio keeps no per-source state on epoll or kqueue that a
 deregister would release, and BSD also drops a descriptor's kevents on close.
-`closed_sessions_leave_their_sockets_to_close` (`lib/src/http.rs`) and
+`closed_sessions_leave_their_sockets_to_close` (`crates/lib/src/http.rs`) and
 `close_leaves_backend_sockets_to_their_last_close`
-(`lib/src/protocol/mux/mod.rs`) pin it by reading the kernel's epoll table from
+(`crates/lib/src/protocol/mux/mod.rs`) pin it by reading the kernel's epoll table from
 `/proc/self/fdinfo`.
 
 The raw TCP proxy closes the same way since
@@ -1125,7 +1125,7 @@ runs when a backend connect fails and is retried (`TcpSession::ready_inner`):
 the old one in the same pass, or fails, and every failure closes the session
 (`handle_connection_result`), so the old socket's last close still comes before
 the next `epoll_wait`. `closed_tcp_sessions_leave_their_sockets_to_close`
-(`lib/src/tcp.rs`) pins it the same way.
+(`crates/lib/src/tcp.rs`) pins it the same way.
 
 ## 12. Soft stop, hard stop and GOAWAY
 
@@ -1185,7 +1185,7 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   ([#1982](https://github.com/sozu-proxy/sozu/issues/1982)),
   `TcpSession::soft_stop_drain`, and `HttpSession::soft_stop_drain` or
   `HttpsSession::soft_stop_drain` for a WebSocket, answer through
-  `SoftStopDrain::for_pipe` (`lib/src/lib.rs`): `Draining` until
+  `SoftStopDrain::for_pipe` (`crates/lib/src/lib.rs`): `Draining` until
   `drain_timeout_seconds` after the `SoftStop` reached the worker
   (`Server::soft_stop_at`), then `Expired`, which closes the session. Until
   then the pipe forwards both ways as usual and ends when a peer closes it
@@ -1234,7 +1234,7 @@ read. The refusal rolls the worker's own `ConfigState` back, so the listener sta
 inactive there, and the listener the worker added holds the slab slot
 `base_sessions_count` already counts, so the drain still ends. The main process
 counts the refusal as a failed worker of the order (`WorkerTask::on_finish`,
-`bin/src/command/requests.rs`), as it counted the `NoListenerFound` a draining
+`crates/bin/src/command/requests.rs`), as it counted the `NoListenerFound` a draining
 worker used to answer to the activation of a listener that existed before the
 stop, which this refusal replaces: the order answers a failure that lists each
 worker's answer, the draining one's included, and the address stays served by the
@@ -1252,11 +1252,11 @@ process validates each request, and changes fan out to the workers. Hot
 reconfiguration (add a frontend, remove a backend, swap a certificate) flows
 through this channel without touching live sessions. The hot
 **upgrade** re-execs the main process with the listener descriptors handed over
-across `execve` (`bin/src/upgrade.rs`), so a new binary takes over the same
+across `execve` (`crates/bin/src/upgrade.rs`), so a new binary takes over the same
 listening sockets without dropping accepted connections. The master/worker
 lifecycle, the `HardStop` / `SoftStop` arms of
 `Server::read_channel_messages_and_notify` and the audit log are in
-[`bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md). Data-plane
+[`crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md). Data-plane
 sessions never emit audit-log lines; to answer "where did this 502 come from",
 read the per-cluster metrics and the protocol logs.
 
@@ -1280,26 +1280,26 @@ have arrived while their readable edge was suppressed.
 
 | Concern | Files |
 |---|---|
-| mio loop, slab, accept queue, `max_connections`, soft/hard stop | `lib/src/server.rs` |
-| `SO_REUSEPORT`, socket reads (short-read stop, TLS plaintext first), `udp_connect` | `lib/src/socket.rs` |
-| `HttpProxy`, H1 listener, upgrade transitions | `lib/src/http.rs` |
-| `HttpsProxy`, TLS listener, ALPN dispatch, write-only shutdown | `lib/src/https.rs`, `lib/src/tls.rs` |
-| TLS handshake (rustls glue), handshake metrics | `lib/src/protocol/rustls.rs` |
-| H1 vocabulary (`HttpContext` editor, answer templates, `Method`) | `lib/src/protocol/kawa_h1/` |
-| HTTP/1.1 and HTTP/2 mux (connections, frames, HPACK, output queue, scheduler, flood detector, router, backend dial, keep-alive) | `lib/src/protocol/mux/` |
-| TCP sessions and the pipe (splice, WebSocket) | `lib/src/tcp.rs`, `lib/src/protocol/pipe.rs`, `lib/src/splice.rs` |
-| TCP SNI/ALPN preread | `lib/src/protocol/tcp_preread/` |
-| PROXY-protocol pre-flight (expect / relay / send) | `lib/src/protocol/proxy_protocol/` |
-| UDP shell and sans-io core | `lib/src/udp.rs`, `lib/src/protocol/udp/` |
-| Routing and load balancing | `lib/src/router/`, `lib/src/load_balancing.rs`, `lib/src/backends.rs` |
-| Access-log rendering and log backends | `command/src/logging/` |
-| Metrics emission and the local drain | `lib/src/metrics/` |
-| Master/worker supervisor, command socket, hot upgrade | `bin/src/command/`, `bin/src/upgrade.rs` |
-| Configuration knobs | `command/src/config.rs`, [`configure.md`](./configure.md) |
+| mio loop, slab, accept queue, `max_connections`, soft/hard stop | `crates/lib/src/server.rs` |
+| `SO_REUSEPORT`, socket reads (short-read stop, TLS plaintext first), `udp_connect` | `crates/lib/src/socket.rs` |
+| `HttpProxy`, H1 listener, upgrade transitions | `crates/lib/src/http.rs` |
+| `HttpsProxy`, TLS listener, ALPN dispatch, write-only shutdown | `crates/lib/src/https.rs`, `crates/lib/src/tls.rs` |
+| TLS handshake (rustls glue), handshake metrics | `crates/lib/src/protocol/rustls.rs` |
+| H1 vocabulary (`HttpContext` editor, answer templates, `Method`) | `crates/lib/src/protocol/kawa_h1/` |
+| HTTP/1.1 and HTTP/2 mux (connections, frames, HPACK, output queue, scheduler, flood detector, router, backend dial, keep-alive) | `crates/lib/src/protocol/mux/` |
+| TCP sessions and the pipe (splice, WebSocket) | `crates/lib/src/tcp.rs`, `crates/lib/src/protocol/pipe.rs`, `crates/lib/src/splice.rs` |
+| TCP SNI/ALPN preread | `crates/lib/src/protocol/tcp_preread/` |
+| PROXY-protocol pre-flight (expect / relay / send) | `crates/lib/src/protocol/proxy_protocol/` |
+| UDP shell and sans-io core | `crates/lib/src/udp.rs`, `crates/lib/src/protocol/udp/` |
+| Routing and load balancing | `crates/lib/src/router/`, `crates/lib/src/load_balancing.rs`, `crates/lib/src/backends.rs` |
+| Access-log rendering and log backends | `crates/command/src/logging/` |
+| Metrics emission and the local drain | `crates/lib/src/metrics/` |
+| Master/worker supervisor, command socket, hot upgrade | `crates/bin/src/command/`, `crates/bin/src/upgrade.rs` |
+| Configuration knobs | `crates/command/src/config.rs`, [`configure.md`](./configure.md) |
 
 ### 14.1 Where metrics fire along the path
 
-Full taxonomy: [`configure.md`](./configure.md) and `lib/src/metrics/`. The
+Full taxonomy: [`configure.md`](./configure.md) and `crates/lib/src/metrics/`. The
 minimum set to read a session's life from a dashboard:
 
 - `tls.handshake_ms`, `tls.handshake.failed.<reason>` — handshake latency and
@@ -1324,10 +1324,10 @@ minimum set to read a session's life from a dashboard:
   session still pools when it upgrades).
 - `requests`, `bytes_in`, `bytes_out`, `backend_response_time`,
   `backend_header_time` — per-cluster and per-backend counters and timings
-  (`names::backend`, `lib/src/metrics/names.rs`).
+  (`names::backend`, `crates/lib/src/metrics/names.rs`).
 - `h2.flood.violation.<kind>` — flood-detector trips
   (`ConnectionH2::handle_flood_violation`).
 - `h2.{goaway,rst_stream}.{sent,received}.<code>` — H2 error attribution (the
-  `metric_for_goaway_sent` family, `lib/src/protocol/mux/h2.rs`).
+  `metric_for_goaway_sent` family, `crates/lib/src/protocol/mux/h2.rs`).
 - `epoll_time`, `event_loop_time` — the loop's wall-clock split
   (`names::event_loop`).

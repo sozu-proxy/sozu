@@ -8,9 +8,9 @@ shape an operator runs them, including the per-field "preserved on omit"
 semantics introduced with the `Update*Listener` verbs.
 
 For data-plane internals see
-[`../lib/src/protocol/mux/LIFECYCLE.md`](../lib/src/protocol/mux/LIFECYCLE.md);
+[`../crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md);
 for the supervisor side see
-[`../bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md).
+[`../crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md).
 
 ---
 
@@ -22,7 +22,7 @@ Every `sozu listener {http,https,tcp} update` invocation produces an
 `UpdateTcpListenerConfig` — the payloads of
 `RequestType::UpdateHttpListener`, `RequestType::UpdateHttpsListener` and
 `RequestType::UpdateTcpListener`, dispatched in
-`bin/src/command/requests.rs`). The semantic is
+`crates/bin/src/command/requests.rs`). The semantic is
 **preserve on omit**: every CLI flag you do not pass keeps its current
 value on the worker side, so an update is a true patch rather than a full
 replacement.
@@ -48,7 +48,7 @@ reference, including defaults, mutability class, and metric impact:
 | `proxy_protocol_trusted_sources`       | http, https, tcp | yes             | Who may send the PROXY-v2 header; new connections only. `--clear-proxy-protocol-trusted-sources` lets any peer in again |
 
 CLI-level flag-to-field mapping lives in
-`bin/src/cli.rs` and `bin/src/ctl/request_builder.rs`.
+`crates/bin/src/cli.rs` and `crates/bin/src/ctl/request_builder.rs`.
 
 ### 1.1 When a patch takes effect on traffic already in flight
 
@@ -77,7 +77,7 @@ field controls:
   rather than against a per-request capture.
 
 The data-plane statement of the same boundary, with the code that enforces it,
-is `lib/src/protocol/mux/LIFECYCLE.md` §2.5.
+is `crates/lib/src/protocol/mux/LIFECYCLE.md` §2.5.
 
 ---
 
@@ -158,7 +158,7 @@ sozu cluster h2 disable --id my-cluster
 
 Behaviourally this is a **query-then-resubmit** dance, not a partial
 patch. See `CommandManager::cluster_h2_command`
-(`bin/src/ctl/request_builder.rs`):
+(`crates/bin/src/ctl/request_builder.rs`):
 
 1. The CLI emits a `QueryClusterById(my-cluster)` request and waits
    synchronously for the master's response.
@@ -214,7 +214,7 @@ concurrency, and re-sample after one second.
 
 ### 5.2 Channel `message_len` upper bound
 
-Commit: `18c251f1`. Reference: `command/src/channel.rs`.
+Commit: `18c251f1`. Reference: `crates/command/src/channel.rs`.
 
 The supervisor↔worker `Channel` framing carries a `usize`-prefixed
 message length. The upper bound rejects any peer-sent length that
@@ -226,14 +226,14 @@ supervisor into allocating a multi-gigabyte read buffer.
 and `Channel::write_delimited_message` (reached from `write_message`)
 bounds an outgoing frame against that same field. Every *production*
 construction site populates it from `max_command_buffer_size`:
-`bin/src/command/server.rs`, `bin/src/worker.rs`, `bin/src/ctl/mod.rs`
-and `bin/src/upgrade.rs`. No other construction site says anything
-about the shipped bound: the unit tests in `command/src/channel.rs`,
-`lib/src/http.rs`, `lib/src/server.rs` and `lib/src/tcp.rs`, and all
-three example programs under `lib/examples/` — `http.rs`, `https.rs`
+`crates/bin/src/command/server.rs`, `crates/bin/src/worker.rs`, `crates/bin/src/ctl/mod.rs`
+and `crates/bin/src/upgrade.rs`. No other construction site says anything
+about the shipped bound: the unit tests in `crates/command/src/channel.rs`,
+`crates/lib/src/http.rs`, `crates/lib/src/server.rs` and `crates/lib/src/tcp.rs`, and all
+three example programs under `crates/lib/examples/` — `http.rs`, `https.rs`
 and `tcp.rs` — pass literal sizes, while the end-to-end harness
 (`Worker::create_server` and `Worker::spawn_worker` in
-`e2e/src/sozu/worker.rs`) does build its channels from
+`crates/testing/e2e/src/sozu/worker.rs`) does build its channels from
 `command_buffer_size` and `max_command_buffer_size`, but from a
 configuration the test run assembles rather than a deployed one.
 
@@ -242,7 +242,7 @@ interchangeable:
 
 | key | role | default |
 | --- | --- | --- |
-| `command_buffer_size` | initial capacity a channel buffer is allocated at, and the capacity it shrinks back to once drained — on the supervisor↔worker channels (`bin/src/worker.rs`, `bin/src/upgrade.rs`, `CommandHub::prepare_from_upgrade_data`) and on the CLI's own channel (`bin/src/ctl/mod.rs`). It does **not** size the command-socket client channel: `CommandHub::register_client` allocates that one at `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes, which `Channel::new` clamps down to `max_command_buffer_size` should that be set lower — sozu-proxy/sozu#1416) and only its ceiling comes from configuration. That constant is where the argument for the exception is written out, with the address-space and resident measurements behind it | `DEFAULT_COMMAND_BUFFER_SIZE`, `1_000_000` bytes |
+| `command_buffer_size` | initial capacity a channel buffer is allocated at, and the capacity it shrinks back to once drained — on the supervisor↔worker channels (`crates/bin/src/worker.rs`, `crates/bin/src/upgrade.rs`, `CommandHub::prepare_from_upgrade_data`) and on the CLI's own channel (`crates/bin/src/ctl/mod.rs`). It does **not** size the command-socket client channel: `CommandHub::register_client` allocates that one at `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes, which `Channel::new` clamps down to `max_command_buffer_size` should that be set lower — sozu-proxy/sozu#1416) and only its ceiling comes from configuration. That constant is where the argument for the exception is written out, with the address-space and resident measurements behind it | `DEFAULT_COMMAND_BUFFER_SIZE`, `1_000_000` bytes |
 | `max_command_buffer_size` | ceiling the buffers may grow to by doubling, **and** the bound a peer-declared `message_len` is rejected against | `DEFAULT_MAX_COMMAND_BUFFER_SIZE`, `2_000_000` bytes |
 
 `command_buffer_size` must never exceed `max_command_buffer_size`: the
@@ -259,8 +259,8 @@ So raise `max_command_buffer_size` (in tandem on both ends) if you
 introduce a verb whose payload genuinely exceeds the cap. Lowering
 `command_buffer_size` tightens nothing — it only makes the channel
 start smaller and grow more often. Note also that all four
-configuration files shipped in this repository — `bin/config.toml`,
-`os-build/config.toml`, `command/assets/config.toml` and
+configuration files shipped in this repository — `crates/bin/config.toml`,
+`os-build/config.toml`, `crates/command/assets/config.toml` and
 `.github/workflows/bench.toml` — set both keys explicitly and below
 these defaults, so read the values actually in force rather than
 assuming the built-in ones.
@@ -278,7 +278,7 @@ peer built with a larger `max_command_buffer_size` emits frames this end
 refuses while conforming perfectly, and the two `max_command_buffer_size`
 values must therefore be raised in tandem on both ends. The two
 configurations shipped in this repository already disagree tenfold —
-`bin/config.toml` sets `163_840`, `os-build/config.toml` `1_638_400` — so a
+`crates/bin/config.toml` sets `163_840`, `os-build/config.toml` `1_638_400` — so a
 `sozu ctl --config` pointed at one while the supervisor was started from the
 other overruns it on a large `LoadState`. Two binaries built with different
 `SOZU_CONFIG` defaults diverge the same way: without `--config`, `sozu ctl`
@@ -357,7 +357,7 @@ the bound down with it. A response whose frame is larger than
 drained: `Channel::write_delimited_message` refuses it with `MessageTooLarge`
 before buffering a byte, and the refusal is final. An unfiltered
 `QueryMetrics` on a worker with many clusters and backends is the realistic
-way to produce one. `Server::send_queue` (`lib/src/server.rs`) logs the
+way to produce one. `Server::send_queue` (`crates/lib/src/server.rs`) logs the
 refusal and drops that response. If it was a terminal answer (`Ok` or
 `Failure`), the worker answers the same request id with a short `Failure`
 whose message gives the size of the frame and names `max_command_buffer_size`;
@@ -375,7 +375,7 @@ request from this worker. Either way the fix is the one above: raise
 ### 5.3 Drop-on-register-fail for the unix command socket
 
 Commit: `b8c8fc61`. Reference:
-[`../bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md) §2.5.
+[`../crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md) §2.5.
 
 If `mio::Registry::register` fails for a freshly accepted command-socket
 client (slab exhaustion, FD invalid), the supervisor now treats the
@@ -408,7 +408,7 @@ ratebar matches the sum of the labelled buckets.
 
 ### 5.5 `https.alpn.rejected.unsupported` counter
 
-Source: `HttpsSession::upgrade_handshake` (`lib/src/https.rs`), its branch for an
+Source: `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`), its branch for an
 ALPN value other than `h2` and `http/1.1`.
 Documented in `doc/configure.md`, in the `https.alpn.rejected.unsupported` row of the ALPN metrics table.
 
@@ -421,7 +421,7 @@ the same alerting bucket as `https.alpn.rejected.http11_disabled`.
 
 ### 5.6 `ensure_frame_size!` macro
 
-Source: `lib/src/protocol/mux/parser.rs`.
+Source: `crates/lib/src/protocol/mux/parser.rs`.
 
 Internal hardening note: the H2 frame parser previously open-coded the
 "is this fixed-size frame the right length?" check at every fixed-size
@@ -429,7 +429,7 @@ frame site. The macro consolidates the check so a future fixed-size
 frame addition cannot regress against the length-confusion family of
 CVEs that motivated the consolidation. Operators see no behavioural
 change; the practical effect is that
-[`fuzz_frame_parser`](../fuzz/README.md#21-fuzz_frame_parser) has a
+[`fuzz_frame_parser`](../crates/testing/fuzz/README.md#21-fuzz_frame_parser) has a
 single chokepoint to assert against.
 
 ---
@@ -438,11 +438,11 @@ single chokepoint to assert against.
 
 - [`configure.md`](configure.md) — per-field reference for every
   configurable knob (defaults, mutability, validators, metric impact).
-- [`../lib/src/protocol/mux/LIFECYCLE.md`](../lib/src/protocol/mux/LIFECYCLE.md)
+- [`../crates/lib/src/protocol/mux/LIFECYCLE.md`](../crates/lib/src/protocol/mux/LIFECYCLE.md)
   — H2 session and stream lifecycle internals.
-- [`../bin/src/command/LIFECYCLE.md`](../bin/src/command/LIFECYCLE.md)
+- [`../crates/bin/src/command/LIFECYCLE.md`](../crates/bin/src/command/LIFECYCLE.md)
   — supervisor / command-socket lifecycle.
 - [`observability.md`](observability.md) — log envelopes, audit log
   fields, metric reference.
-- [`../fuzz/README.md`](../fuzz/README.md) — H2 framing + HPACK
+- [`../crates/testing/fuzz/README.md`](../crates/testing/fuzz/README.md) — H2 framing + HPACK
   fuzzing harnesses.

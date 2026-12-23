@@ -319,7 +319,7 @@ syscall, and a profile of a loaded proxy then shows a large share of its CPU tim
 its equivalent ([#500](https://github.com/sozu-proxy/sozu/issues/500)).
 
 The main process checks the clocksource once at startup (`warn_on_slow_clocksource` in
-`bin/src/util.rs`) and logs a warning when it is not one of those. To check and change it:
+`crates/bin/src/util.rs`) and logs a warning when it is not one of those. To check and change it:
 
 ```bash
 cat /sys/devices/system/clocksource/clocksource0/current_clocksource

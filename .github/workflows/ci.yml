@@ -282,8 +282,8 @@ jobs:
       # `debug!`/`trace!` call, which release builds compile out, is dead or
       # redundant in release and nothing reported it: on 2026-09-28
       # `cargo clippy --all-targets --release -- -D warnings` failed on five
-      # such items in `lib/src/protocol/mux/` and one `if_same_then_else` in
-      # `bin/src/command/server.rs`. `debug_assertions` is orthogonal to the
+      # such items in `crates/lib/src/protocol/mux/` and one `if_same_then_else` in
+      # `crates/bin/src/command/server.rs`. `debug_assertions` is orthogonal to the
       # crypto provider, so one cell is enough.
       #
       # The step deletes `target/release` as soon as the lint passes. Its
@@ -306,7 +306,7 @@ jobs:
 
       # `sozu-command-lib` was named in no workflow at all until this step:
       # CI tested `sozu-lib`, `sozu`, `sozu-e2e` and `sozu-sim`, and there is
-      # no `cargo test --workspace` anywhere, so `command/`'s 170 `#[test]`
+      # no `cargo test --workspace` anywhere, so `crates/command/`'s 170 `#[test]`
       # functions across 13 files never ran (sozu#1539). They pass — this was
       # never a quarantine anyone chose, the package was simply never added,
       # and nothing reported its absence. The same gap was closed twice before,
@@ -326,7 +326,7 @@ jobs:
       # `${{ matrix.flags }}`. Both follow from the same measurement:
       # its only features (`unstable`, `logs-debug`, `logs-trace`) declare no
       # dependency, the log ones only compile in the `debug!`/`trace!` arms of
-      # `command/src/logging/logs.rs` (which this debug-profile step already has
+      # `crates/command/src/logging/logs.rs` (which this debug-profile step already has
       # through `debug_assertions`), and it has no crypto-provider feature at
       # all, so nothing in it varies by matrix cell and four cells would re-run
       # one identical result four times. The flags
@@ -346,12 +346,12 @@ jobs:
       # tests (command/requests.rs, command/server.rs): the rollback, response
       # accounting and channel backpressure guarantees of sozu#1301/#1313/#1314
       # live there and were never exercised by CI. The `#[ignore]`d
-      # `bin/tests/*_e2e.rs` process-level tests still stay out (they spawn a
+      # `crates/bin/tests/*_e2e.rs` process-level tests still stay out (they spawn a
       # real master); run them manually with `-- --ignored`.
       - name: Test sozu
         run: cargo test -p sozu --locked ${{ matrix.flags }} --verbose
 
-      # The `sozu top` unit tests — `bin/src/ctl/top/`, including the insta
+      # The `sozu top` unit tests — `crates/bin/src/ctl/top/`, including the insta
       # snapshots of every pane — are `#[cfg(feature = "tui")]`, and no matrix
       # cell's flags enable that feature, so the step above compiles them out.
       # A pane snapshot went stale unnoticed that way (sozu#1576). They run
@@ -363,13 +363,13 @@ jobs:
         if: matrix.cell == 'msrv-full'
         run: cargo test -p sozu --locked ${{ matrix.flags }} --features tui --lib --verbose
 
-      # The `bin/tests/*_e2e.rs` process-level tests spawn a real master (and
+      # The `crates/bin/tests/*_e2e.rs` process-level tests spawn a real master (and
       # for the replay suite a real worker) over a unix socket in a temp dir,
       # and bind ephemeral loopback ports. No root, no fixed port, no TTY. They
       # stay `#[ignore]`d so a contributor's `cargo test` stays fast, and this
       # step is what runs them; before it existed they never ran anywhere.
       # `sozu_top_e2e` is absent here: it is `#![cfg(feature = "tui")]`,
-      # `bin/Cargo.toml` declares it with `required-features = ["tui"]`, and no
+      # `crates/bin/Cargo.toml` declares it with `required-features = ["tui"]`, and no
       # matrix cell's flags enable that feature, so Cargo leaves the target out.
       # The next step runs it.
       #
@@ -408,7 +408,7 @@ jobs:
 
       # `tests::fuzz_tests::*` is `#[ignore]`d here and exercised in
       # the dedicated `fuzz` job below. Skipping it keeps the e2e
-      # step from rebuilding the fuzz/ crate under aws-lc-rs / fips
+      # step from rebuilding the crates/testing/fuzz/ crate under aws-lc-rs / fips
       # caches (cache key mismatch caused 30+ minute compile loops).
       #
       # The suite waits far more than it computes: its tests sleep, hold
@@ -427,7 +427,7 @@ jobs:
       #
       # `test_issue_810_timeout` is the exception: it times one soft stop
       # against a 300 ms budget, a hundred times in a row, without taking
-      # the run-queue delay out (`e2e/src/sched.rs`), and at 16 threads on
+      # the run-queue delay out (`crates/testing/e2e/src/sched.rs`), and at 16 threads on
       # four CPUs one stop took 355 ms. It runs alone afterwards, at the
       # default thread count it has always passed at.
       - name: Test sozu-e2e
@@ -439,7 +439,7 @@ jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B'' — Criterion benches, one job per crypto provider    │
   # └──────────────────────────────────────────────────────────────┘
-  # Criterion benches walk every `[[bench]]` in `lib/benches/`:
+  # Criterion benches walk every `[[bench]]` in `crates/lib/benches/`:
   # `crypto_provider`, `h2_scheduling`, `h2_stream_table`,
   # `header_formatting` and `local_drain`. The full set runs per provider so
   # handshake / pseudo-header / cert-load regressions show up in any
@@ -558,7 +558,7 @@ jobs:
     steps:
       # The prerequisites the `pipeline` cells find baked into the runner image
       # (ci/runners/Dockerfile) and that a hosted VM may lack: `protoc` for
-      # `command/build.rs`, `cmake` for aws-lc, OpenSSL headers for
+      # `crates/command/build.rs`, `cmake` for aws-lc, OpenSSL headers for
       # `crypto-openssl`. No target needs h2spec.
       - name: Install build prerequisites
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake libssl-dev pkg-config
@@ -792,7 +792,7 @@ jobs:
   # steps of `pipeline` never compiled them; and its test steps name only
   # `-p sozu-command-lib`, `-p sozu-lib`, `-p sozu` and `-p sozu-e2e`, with
   # no `cargo test --workspace` anywhere, so `poule`'s own tests
-  # (`poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
+  # (`crates/poule/test/{test,buffer}.rs`) never ran either. A `sozu-command-lib`
   # change or a dependency bump could therefore break a connector with every
   # job green — the same shape of gap that was closed for `sozu-command-lib`
   # itself (sozu#1539, see `Test sozu-command-lib` above) and, before that,
@@ -879,7 +879,7 @@ jobs:
         run: cargo test --locked ${{ env.PACKAGES }} --verbose
 
       # `sozu-client`'s `unpooled` feature gates a whole `pub mod unpooled`
-      # (`sozu-client/src/lib.rs`) and the three tests in it, which a
+      # (`crates/client/src/lib.rs`) and the three tests in it, which a
       # default-features build does not compile:
       # `test_unpooled_client_failure_preserves_response`,
       # `test_unpooled_connect_retry_uses_its_deadline` and
@@ -932,29 +932,25 @@ jobs:
       # cargo-fuzz install above — observed ~30 min total on a cold-ish
       # cache (run 29088526469 was cancelled at 30:16 mid-last-target),
       # hence the 45-min job timeout. cargo-fuzz writes crash artefacts
-      # to `fuzz/artifacts/<target>/`, picked up by the upload step.
+      # to `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
       - name: Fuzz fuzz_frame_parser (300s)
-        working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_frame_parser -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -max_total_time=300
 
       - name: Fuzz fuzz_hpack_decoder (300s)
-        working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_hpack_decoder -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder -- -max_total_time=300
 
       - name: Fuzz fuzz_udp_flow (300s)
-        working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_udp_flow -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow -- -max_total_time=300
 
       - name: Fuzz fuzz_tcp_clienthello (300s)
-        working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_tcp_clienthello -- -max_total_time=300
+        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello -- -max_total_time=300
 
       - name: Upload fuzz crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: fuzz-crashes
-          path: fuzz/artifacts
+          path: crates/testing/fuzz/artifacts
           retention-days: 14
 
   # ┌──────────────────────────────────────────────────────────────┐
@@ -1007,11 +1003,11 @@ jobs:
 
       - name: Run cargo audit (fuzz crate)
         run: |
-          # `fuzz/` is not a workspace member and keeps its own lockfile,
+          # `crates/testing/fuzz/` is not a workspace member and keeps its own lockfile,
           # which the two runs above never read: it went on pinning
           # serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) after the
           # workspace lockfile had moved to the fixed 1.0.157.
-          cargo audit --deny warnings --file fuzz/Cargo.lock
+          cargo audit --deny warnings --file crates/testing/fuzz/Cargo.lock
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C″ — test hygiene: reject a bare `#[ignore]` (one with  │
@@ -1476,7 +1472,7 @@ jobs:
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-bench-logger]
     # No Rust toolchain, no cargo cache and no `sozu` build in this job, deliberately.
-    # `bench_logs.py` runs `./bench_logger` and nothing else, and `command/examples/bench_logger.rs`
+    # `bench_logs.py` runs `./bench_logger` and nothing else, and `crates/command/examples/bench_logger.rs`
     # only calls `sozu_command_lib::logging::setup_logging` — it never spawns, execs or connects to
     # a proxy. The release `sozu` this job used to build and stage was therefore never executed by
     # the benchmark: 402 s of compiling plus 79 s of cache upload for a 5 s benchmark (measured on

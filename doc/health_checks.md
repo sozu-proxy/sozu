@@ -657,7 +657,7 @@ transaction and it does not make Sōzu commands in general transactional.
 Applications that talk to the command socket through `sozu-command-lib` instead
 of the CLI must run the same capability query before they read or send a value:
 the library types do not add that orchestration automatically (see
-[command/README.md](../command/README.md#protected-health-check-headers)).
+[crates/command/README.md](../crates/command/README.md#protected-health-check-headers)).
 
 A plain `set` never carries a value. To change or renew protected headers, run
 `set` again with the complete `--header-file` list.
@@ -837,7 +837,7 @@ no tags and no worker identity.
 
 Setting [`events_socket`](configure.md) makes the main process publish the six
 backend-health transitions above — and only those — on a dedicated read-only
-socket, as a richer `BackendEvent` (`command/src/command.proto`) carrying:
+socket, as a richer `BackendEvent` (`crates/command/src/command.proto`) carrying:
 
 - the cluster, the backend and its address, as `Event` does;
 - **the cluster's tags, folded from its frontends** — the same view
@@ -889,7 +889,7 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
   every backend in a cluster, primary and backup, has been marked DOWN by the
   threshold state machine, Sōzu falls back to routing across the `Normal`
   backends whose retry policy allows a try instead of returning 503 — see
-  `BackendList::select_tiers` in `lib/src/backends.rs`. The Amazon health-check
+  `BackendList::select_tiers` in `crates/lib/src/backends.rs`. The Amazon health-check
   paper's reasoning (returning 503 is rarely the right answer when health-check
   signal itself may be wrong) drives this. A `warn!("fail-open: ...")` is logged
   once when fail-open kicks in, each such decision counts `backends.fail_open`,

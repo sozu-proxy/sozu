@@ -404,7 +404,7 @@ install -m 0644 "$here/sozu.service" "/etc/systemd/system/$UNIT"
 
 # What Sōzu reads belongs to root: the service may read it, never change it.
 install -d -m 0750 -o root -g sozu /etc/sozu /etc/sozu/pki
-install -m 0640 -o root -g sozu "$repo/lib/assets/certificate.pem" "$repo/lib/assets/certificate_chain.pem" "$repo/lib/assets/key.pem" /etc/sozu/pki/
+install -m 0640 -o root -g sozu "$repo/crates/lib/assets/certificate.pem" "$repo/crates/lib/assets/certificate_chain.pem" "$repo/crates/lib/assets/key.pem" /etc/sozu/pki/
 # `worker_automatic_restart = false`: a worker the kernel kills must stay dead
 # and fail the process count, not be replaced behind the test's back.
 cat >"$CONFIG" <<EOF

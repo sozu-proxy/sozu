@@ -17,14 +17,15 @@ so please check the list there.
 The proxy is designed to have a minimal core that you drive through external tooling.
 The Cargo workspace ships four crates:
 
-- `lib` is the event loop handling network communication and parsing. Workers are small wrappers around this.
-- `bin` is the main executable, providing a master/workers multiprocess architecture and exposing a unix socket to receive configuration changes. It also contains the command-line interface.
-- `command` is a library wrapping the communication protocol of the unix socket. You'd typically use it to make tools to drive the proxy.
-- `e2e` is the integration test harness that spawns real workers plus mock clients and backends.
+- `crates/lib` is the event loop handling network communication and parsing. Workers are small wrappers around this.
+- `crates/bin` is the main executable, providing a master/workers multiprocess architecture and exposing a unix socket to receive configuration changes. It also contains the command-line interface.
+- `crates/command` is a library wrapping the communication protocol of the unix socket. You'd typically use it to make tools to drive the proxy.
+- `crates/testing/e2e` is the integration test harness that spawns real workers plus mock clients and backends.
+- `crates/client` is an async client for that unix socket, and `crates/connectors/{pki,prometheus,pulsar}` are the applications built on it.
 
-The `fuzz/` crate (cargo-fuzz targets `fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built with `cargo +nightly fuzz` from inside `fuzz/`.
+The `crates/testing/fuzz/` crate (cargo-fuzz targets `fuzz_frame_parser`, `fuzz_hpack_decoder`) lives outside the Cargo workspace and is built from the repository root with `cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz <target>`.
 
-The easiest way to contribute would be to work on the command-line interface (`bin/src/ctl/`) or on external tools
+The easiest way to contribute would be to work on the command-line interface (`crates/bin/src/ctl/`) or on external tools
 using the `command` library. `lib` can be complex since you need familiarity with
 the event loop handling, but the parsers and protocols are well separated. `bin` is
 mostly plumbing to handle command-line options, supervise workers, and dispatch
@@ -33,7 +34,7 @@ orders from the socket.
 ## Debugging
 
 If the bug or feature you are exploring is linked to the HTTP or TLS implementation,
-you can reuse directly the code of one of the [examples](https://github.com/sozu-proxy/sozu/tree/main/lib/examples),
+you can reuse directly the code of one of the [examples](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/examples),
 they allow you to use the proxy without the overhead of the worker system.
 
 Otherwise, the proxy uses the `log` crate and follows the `RUST_LOG` environment
@@ -61,12 +62,12 @@ Rules every change is expected to follow:
   unit + property/simulation + fuzz + e2e coverage in the same pull request — not as a follow-up.
 - **Assertion density for state machines.** New sans-io cores, parsers, and state machines carry dense
   `debug_assert!` pre/post-conditions and pair assertions (assert what you expect *and* what you don't), and —
-  where applicable — a deterministic simulation harness on the pattern of `sim/tests/udp_simulation.rs`
+  where applicable — a deterministic simulation harness on the pattern of `crates/testing/sim/tests/udp_simulation.rs`
   (the `sozu-sim` crate, driven by the `moonpool-sim` engine).
 - **Never panic on network-controlled input** on the release path: turn invalid traffic into a drop + metric +
   contextual log (or the protocol's error response), never an `unwrap`/`panic!`. `debug_assert!` is for
   invariant violations only and compiles out in release.
-- **No hardcoded ports in e2e** (allocate via `e2e/src/port_registry.rs`); drain responses with the
+- **No hardcoded ports in e2e** (allocate via `crates/testing/e2e/src/port_registry.rs`); drain responses with the
   `loop_read_*` / `receive_until_eof` helpers; prefer deadlines / `repeat_until_error_or` over `sleep`; and
   assert *provable* invariants rather than statistical fractions when an input varies between runs.
   `repeat_until_error_or(n, ..)` is a stability check, not a retry — it requires `n` *consecutive*

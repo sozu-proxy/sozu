@@ -46,7 +46,7 @@ jobs:
             # The MongoDB driver's `rustls-tls` enables rustls's `ring`; next
             # to the default `crypto-aws-lc-rs` the test process would link
             # both rustls providers, and a provider-less
-            # `ClientConfig::builder()` panics there (see `e2e/Cargo.toml`).
+            # `ClientConfig::builder()` panics there (see `crates/testing/e2e/Cargo.toml`).
             # Pinning ring keeps this cell on one provider, as it was when
             # ring was the default.
             crypto: --no-default-features --features crypto-ring
@@ -98,7 +98,7 @@ jobs:
       # ring (see its matrix entry). Pulsar links both rustls providers
       # whichever one Sōzu uses, because Magnetar's runtime crate enables
       # `crypto-aws-lc-rs` by default beside the `crypto-ring` requested in
-      # `e2e/Cargo.toml`, so a pin would not bring it down to one provider.
+      # `crates/testing/e2e/Cargo.toml`, so a pin would not bring it down to one provider.
       # The crypto-provider cells live in `ci.yml`.
       - name: Exercise real service through Sōzu
         env:

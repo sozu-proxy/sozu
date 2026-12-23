@@ -31,7 +31,7 @@ tuning, addresses #1057's noisy-neighbour pattern).
 - No cross-worker / cross-process state. Each worker enforces its own counter independently. A 4-worker deployment with cap=`100` effectively allows 400 concurrent connections per (cluster, IP). Documented trade-off; cross-worker sync is deferred (§6).
 - Not a request-rate limit. The cap counts **concurrent connections**, not requests-per-second. Token-bucket request-rate limiting is a separate feature (§6).
 - Not a path/method-scoped limit. Path/method limits belong in router middleware, not the listener.
-- Does not touch the H2 flood detector (`H2FloodDetector` in `lib/src/protocol/mux/h2_flood_detector.rs`). Protocol-layer abuse stays separate.
+- Does not touch the H2 flood detector (`H2FloodDetector` in `crates/lib/src/protocol/mux/h2_flood_detector.rs`). Protocol-layer abuse stays separate.
 
 ## 3. Mechanism — per-(cluster, source-IP) concurrent connection cap
 
@@ -40,7 +40,7 @@ tuning, addresses #1057's noisy-neighbour pattern).
 Two configuration knobs, additive across global → per-cluster:
 
 ```protobuf
-// command/src/command.proto
+// crates/command/src/command.proto
 message Config {
   // Global default. 0 = disabled (no cap).
   optional uint64 max_connections_per_ip = 23 [default = 0];
@@ -101,7 +101,7 @@ itself can be patched at runtime.
 `[::]` listener reports an IPv4 client as `::ffff:a.b.c.d`. Masking
 that with an IPv6 prefix would collapse the entire IPv4 internet into
 the single `::/56` bucket, so `SessionManager::subnet_key`
-(`lib/src/server.rs`) converts the mapped form to IPv4 and charges it
+(`crates/lib/src/server.rs`) converts the mapped form to IPv4 and charges it
 to `subnet_ipv4_prefix` instead. The per-IP counter is deliberately
 **not** canonicalised — it keeps charging the address exactly as it
 arrived, which is part of what leaves its behaviour untouched.
@@ -113,7 +113,7 @@ global default on others.
 
 ### 3.2 Counter discipline
 
-`SessionManager` (in `lib/src/`) keeps a per-token set of `(cluster_id,
+`SessionManager` (in `crates/lib/src/`) keeps a per-token set of `(cluster_id,
 source_ip)` pairs. On session accept + cluster resolution:
 
 1. Resolve the source IP: PROXY-protocol header IP if present
@@ -157,7 +157,7 @@ give the slot back. That is deliberate, not a missing pairing — see
 
 #### 3.2.1 A failed backend dial keeps the slot
 
-`Router::plan_connect` (`lib/src/protocol/mux/router.rs`) increments
+`Router::plan_connect` (`crates/lib/src/protocol/mux/router.rs`) increments
 after the gate check and before it decides anything about a backend.
 Six failures can follow that increment, and every one of them returns a
 `BackendConnectionError` without decrementing. Since
@@ -168,7 +168,7 @@ path they live in two functions:
   reused connection that vanished from the router's backend map, and a
   reused backend that refuses one more stream.
 - **`Mux::dial_backend`** and the **`Mux::attach_dialed`** it calls
-  (`lib/src/protocol/mux/mod.rs`) own the four
+  (`crates/lib/src/protocol/mux/mod.rs`) own the four
   on the fresh-dial path — backend selection with nothing available, a
   buffer pool with nothing left, the freshly-built connection refusing
   the stream, and a `L7Proxy::register_socket` that fails. The last one
@@ -186,10 +186,10 @@ frontend connection**, so the slot comes back with it:
 - That error arm, in `Mux::ready_inner`'s pending-link loop, answers the
   stream from the template registry rather than retrying, and no arm of
   it returns a session close of its own. Every built-in template in
-  `lib/src/protocol/kawa_h1/answers.rs` carries `Connection: close`,
+  `crates/lib/src/protocol/kawa_h1/answers.rs` carries `Connection: close`,
   which clears `HttpContext::keep_alive_frontend`.
 - **HTTP/1.1** — once the answer flushes, the response-complete branch
-  of `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`) closes the
+  of `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) closes the
   session instead of taking the keep-alive reset. One flush.
 - **HTTP/2** — the answer ends its own stream only: `Connection` is an
   HTTP/1.1 option (RFC 9113 §8.2.2), so the connection stays open and
@@ -197,12 +197,12 @@ frontend connection**, so the slot comes back with it:
   until the client closes the connection or it times out, as with a
   custom template that omits `Connection: close` (below).
 - **Raw TCP** — never reaches an answer. Any error out of
-  `TcpSession::connect_to_backend` (`lib/src/tcp.rs`) becomes a session
+  `TcpSession::connect_to_backend` (`crates/lib/src/tcp.rs`) becomes a session
   close in the same event-loop pass.
 
 A registered, healthy-status backend that is down may not fail on the
-dial at all. The dial — `Mux::dial_backend` (`lib/src/protocol/mux/mod.rs`)
-for HTTP, `Backend::try_connect` (`lib/src/backends.rs`) for TCP — is
+dial at all. The dial — `Mux::dial_backend` (`crates/lib/src/protocol/mux/mod.rs`)
+for HTTP, `Backend::try_connect` (`crates/lib/src/backends.rs`) for TCP — is
 non-blocking: a refusal the kernel reports synchronously surfaces as
 `BackendError::ConnectionFailures`, which the mux re-queues for another
 backend, while an `EINPROGRESS` connect returns `Ok` and its refusal
@@ -234,14 +234,14 @@ this is its own decision, not part of a refactor
 Both caps are checked **after cluster resolution and before backend
 connect**, so a 401 / 421 / redirect / answer-template frontend is
 never gated. The conjunction lives in exactly one place —
-`SessionManager::cluster_connection_at_limit` (`lib/src/server.rs`) —
+`SessionManager::cluster_connection_at_limit` (`crates/lib/src/server.rs`) —
 so the two enforcement points below cannot drift on what "admitted"
 means. Two enforcement points:
 
-- **Unified H1+H2 mux** (`lib/src/protocol/mux/router.rs`) — HTTP and
+- **Unified H1+H2 mux** (`crates/lib/src/protocol/mux/router.rs`) — HTTP and
   HTTPS clients hitting the cap receive `429 Too Many Requests` with
   an optional `Retry-After` header.
-- **Raw TCP** (`lib/src/tcp.rs`) — TCP clients see a graceful FIN
+- **Raw TCP** (`crates/lib/src/tcp.rs`) — TCP clients see a graceful FIN
   before any backend connect — no SO_LINGER trick, no RST.
 
 UDP has its own enforcement point, described in §3.5.1, because a UDP
@@ -283,7 +283,7 @@ idle timeout.
   same IPv4-mapped canonicalisation as above (`subnet_key`).
 - **Limits**: the cluster's own `max_connections_per_ip` /
   `max_connections_per_subnet` only, resolved by the UDP shell
-  (`UdpProxy::cluster_config_for`, `lib/src/udp.rs`) into the flow
+  (`UdpProxy::cluster_config_for`, `crates/lib/src/udp.rs`) into the flow
   manager's `ClusterConfig`; an absent value is unlimited. The global
   defaults (and `SetMaxConnectionsPerIp` / `SetMaxConnectionsPerSubnet`)
   are deliberately **not** inherited: a global cap tuned for HTTP/TCP
@@ -291,7 +291,7 @@ idle timeout.
   DNS resolver on one address sends from many ports. The subnet
   prefixes are the worker's boot-time ones.
 - **Enforcement**: `UdpManager::on_client_datagram`
-  (`lib/src/protocol/udp/manager.rs`), for a datagram that would open a
+  (`crates/lib/src/protocol/udp/manager.rs`), for a datagram that would open a
   new flow, after the drain check and before the `max_flows` check.
   Datagrams of an existing flow are never refused.
 - **Source address**: the datagram source. Inbound PROXY protocol is
@@ -334,7 +334,7 @@ that differently, which is why the table needs two `LOCAL` rows. The four TCP
 consumers all fall back to `peer_addr`, so the connection is still counted, just
 against the socket peer:
 
-- `TcpSession::effective_session_address` (`lib/src/tcp.rs`) — **this is the
+- `TcpSession::effective_session_address` (`crates/lib/src/tcp.rs`) — **this is the
   function that resolves step 1 above for raw TCP**. It reads
   `ExpectProxyProtocol::addresses` / `RelayProxyProtocol::addresses` and the
   preread outcome directly, folds the raw socket peer over them with
@@ -348,21 +348,21 @@ against the socket peer:
   peer is for a `LOCAL` header, never for a header not read yet, or every
   client relayed by one load balancer would share that load balancer's slot.
 - `ExpectProxyProtocol::into_pipe`
-  (`lib/src/protocol/proxy_protocol/expect.rs`) and
+  (`crates/lib/src/protocol/proxy_protocol/expect.rs`) and
   `RelayProxyProtocol::into_pipe`
-  (`lib/src/protocol/proxy_protocol/relay.rs`) — they set
+  (`crates/lib/src/protocol/proxy_protocol/relay.rs`) — they set
   `Pipe::session_address`, which `effective_session_address` then returns for
   the post-upgrade `Pipe` state.
-- the SNI preread's `proxy_source` (`lib/src/protocol/tcp_preread/mod.rs:284`,
+- the SNI preread's `proxy_source` (`crates/lib/src/protocol/tcp_preread/mod.rs:284`,
   resolved against the socket in `TcpSession::build_pipe_from_preread`).
 
 The two HTTP consumers do not:
-`HttpSession::upgrade_expect` (`lib/src/http.rs`) and
-`HttpsSession::upgrade_expect` (`lib/src/https.rs`) need both a source and a
+`HttpSession::upgrade_expect` (`crates/lib/src/http.rs`) and
+`HttpsSession::upgrade_expect` (`crates/lib/src/https.rs`) need both a source and a
 destination, `ProxyAddr::AfUnspec` yields neither (`ProxyAddr::source` /
-`ProxyAddr::destination` in `lib/src/protocol/proxy_protocol/header.rs`), so
+`ProxyAddr::destination` in `crates/lib/src/protocol/proxy_protocol/header.rs`), so
 each returns `None` and `HttpSession::upgrade` reports `SessionIsToBeClosed`
-(`lib/src/http.rs`). An HTTP or HTTPS session that presents a `LOCAL` header is
+(`crates/lib/src/http.rs`). An HTTP or HTTPS session that presents a `LOCAL` header is
 therefore closed at the expect stage and never reaches §3.2's counter at all.
 
 That close is not a regression for legitimate traffic: HAProxy pairs `LOCAL`
@@ -456,7 +456,7 @@ attribution should pair it with the existing
 
 ## 5. Test coverage
 
-End-to-end tests in `e2e/src/tests/cluster_ip_limit_tests.rs`:
+End-to-end tests in `crates/testing/e2e/src/tests/cluster_ip_limit_tests.rs`:
 
 - **HTTP/1.1 global limit emits 429**: a global
   `max_connections_per_ip = 1` rejects the second concurrent
@@ -475,17 +475,17 @@ End-to-end tests in `e2e/src/tests/cluster_ip_limit_tests.rs`:
   RST) without dialling the backend.
 
 UDP flows (§3.5.1): `test_udp_per_ip_flow_limit` in
-`e2e/src/tests/udp_tests.rs` (a third socket of one address is
+`crates/testing/e2e/src/tests/udp_tests.rs` (a third socket of one address is
 dropped, another address is admitted, an idle-closed flow frees its
 slot); the per-IP, per-subnet, runtime-limit and slot-release unit
-tests in `lib/src/protocol/udp/manager.rs`; and
+tests in `crates/lib/src/protocol/udp/manager.rs`; and
 `udp_flow_limits_come_from_the_cluster_not_the_global_defaults` in
-`lib/src/server.rs` (a global limit does not shed UDP, a cluster one
+`crates/lib/src/server.rs` (a global limit does not shed UDP, a cluster one
 does).
 
 H2 frontend cells are not in this test file — they are tracked under
-`e2e/src/tests/protocol_pair_matrix.rs` as a deferred matrix backfill
-(see `e2e/COVERAGE.md`). The connection-pinning helpers needed to
+`crates/testing/e2e/src/tests/protocol_pair_matrix.rs` as a deferred matrix backfill
+(see `crates/testing/e2e/COVERAGE.md`). The connection-pinning helpers needed to
 sustain a TLS + HTTP/2 connection while a second connection races
 aren't present in the current Hyper client pool.
 
@@ -654,6 +654,6 @@ per-real-client.
 - [`CHANGELOG.md`](../CHANGELOG.md) — the
   `Per-(cluster, source-IP) connection limit (#1193)` entry under
   `🌟 Added`.
-- `lib/src/protocol/mux/router.rs::route_from_request` — H1+H2 enforcement point.
-- `lib/src/tcp.rs` — TCP enforcement point.
-- `e2e/src/tests/cluster_ip_limit_tests.rs` — end-to-end coverage.
+- `crates/lib/src/protocol/mux/router.rs::route_from_request` — H1+H2 enforcement point.
+- `crates/lib/src/tcp.rs` — TCP enforcement point.
+- `crates/testing/e2e/src/tests/cluster_ip_limit_tests.rs` — end-to-end coverage.

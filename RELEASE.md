@@ -8,9 +8,9 @@ Sozu has a lot of moving pieces and some dependent projects, so coordinate relea
 
 In cases of changes to:
 
-- the configuration file format: update `bin/config.toml`, `doc/configure.md`, and `doc/how_to_use.md`
-- the configuration state: update `lib/src/lib.rs` documentation, and examples in `lib/examples`
-- the command messages: update `command/README.md` and `lib/src/lib.rs`
+- the configuration file format: update `crates/bin/config.toml`, `doc/configure.md`, and `doc/how_to_use.md`
+- the configuration state: update `crates/lib/src/lib.rs` documentation, and examples in `crates/lib/examples`
+- the command messages: update `crates/command/README.md` and `crates/lib/src/lib.rs`
 - the user-visible behaviour: add an entry under `## [Unreleased]` in `CHANGELOG.md`. `.gitattributes` merges that file with Git's `union` driver, so a local merge or rebase keeps both sides' entries without a conflict (GitHub's mergeability check ignores it); write each entry as one self-contained bullet block, and check the blank line between adjacent entries after such a merge; because GitHub ignores the union driver, `<!-- changelog-slot:<topic> -->` comments under `## [Unreleased]` separate independent insertions, so when a matching topic anchor is present, place that topic's entry immediately after the matching comment, and preserve the comments, every other entry, each self-contained bullet block and the blank line between them
 
 ### Testing
@@ -54,13 +54,13 @@ Move the contents of `## [Unreleased]` into a new `## X.Y.Z - DATE` release sect
 
 ## Publish the new version
 
-Update `version` in each per-crate `[package]` table, keeping all eleven in lockstep — the ten workspace members plus the out-of-workspace `fuzz/` crate:
+Update `version` in each per-crate `[package]` table, keeping all eleven in lockstep — the ten workspace members plus the out-of-workspace `crates/testing/fuzz/` crate:
 
-- `bin/Cargo.toml`, `lib/Cargo.toml`, `command/Cargo.toml`, `e2e/Cargo.toml`
-- `sim/Cargo.toml` (workspace member) and `fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
-- the vendored crates, whose own version histories were abandoned when they moved into this workspace: `poule/Cargo.toml` (MIT, was 0.3.2), `sozu-client/Cargo.toml` (was 0.7.2), and the three connectors `sozu-prometheus-connector/Cargo.toml` (was 0.5.4), `sozu-pulsar-connector/Cargo.toml` (was 0.3.0), `sozu-pki-connector/Cargo.toml` (was 0.3.0)
+- `crates/bin/Cargo.toml`, `crates/lib/Cargo.toml`, `crates/command/Cargo.toml`, `crates/testing/e2e/Cargo.toml`
+- `crates/testing/sim/Cargo.toml` (workspace member) and `crates/testing/fuzz/Cargo.toml` (excluded from the workspace by its own `[workspace]` table, but version-locked to the release)
+- the vendored crates, whose own version histories were abandoned when they moved into this workspace: `crates/poule/Cargo.toml` (MIT, was 0.3.2), `crates/client/Cargo.toml` (was 0.7.2), and the three connectors `crates/connectors/prometheus/Cargo.toml` (was 0.5.4), `crates/connectors/pulsar/Cargo.toml` (was 0.3.0), `crates/connectors/pki/Cargo.toml` (was 0.3.0)
 
-The release workflow's preflight job (`.github/workflows/release.yml`) validates that all eleven match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `fuzz/`.
+The release workflow's preflight job (`.github/workflows/release.yml`) validates that all eleven match the pushed tag and aborts the release if any drift remains. It covered only the first four until 2.2.0, which is why 2.1.1 shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
 
 Also bump `Version:` in `os-build/linux-rpm/sozu.spec` — its `Source0` resolves `…/archive/%{version}.tar.gz`, so a stale value fetches the wrong source tarball. (`os-build/archlinux/PKGBUILD` needs no bump: `pkgname` is `sozu-git` and its `pkgver()` derives the real version from `git describe --tags`.)
 
@@ -68,14 +68,14 @@ Bump the two `[workspace.dependencies]` requirements in the root `Cargo.toml` as
 
 The crates published from this repository, in mandatory dependency order, are:
 
-1. `poule/` (`poule`) — MIT, vendored third party. **New since the crates moved in-tree.** `sozu-command-lib` and `sozu-lib` now depend on it by path *and* by `^<version>` req, so the version aligned to this release train must exist on crates.io before step 2 resolves. Publishing `poule` at a sozu version number is a deliberate consequence of that alignment: the crate's own 0.3.x line is abandoned.
-2. `command/` (`sozu-command-lib`)
-3. `sozu-client/` (`sozu-client`) — likewise abandoned its 0.7.x line; must precede the connectors, which carry a `^<version>` req on it.
-4. `lib/` (`sozu-lib`)
-5. `bin/` (`sozu`)
-6. the connectors, in any order among themselves: `sozu-prometheus-connector/`, `sozu-pulsar-connector/`, `sozu-pki-connector/`
+1. `crates/poule/` (`poule`) — MIT, vendored third party. **New since the crates moved in-tree.** `sozu-command-lib` and `sozu-lib` now depend on it by path *and* by `^<version>` req, so the version aligned to this release train must exist on crates.io before step 2 resolves. Publishing `poule` at a sozu version number is a deliberate consequence of that alignment: the crate's own 0.3.x line is abandoned.
+2. `crates/command/` (`sozu-command-lib`)
+3. `crates/client/` (`sozu-client`) — likewise abandoned its 0.7.x line; must precede the connectors, which carry a `^<version>` req on it.
+4. `crates/lib/` (`sozu-lib`)
+5. `crates/bin/` (`sozu`)
+6. the connectors, in any order among themselves: `crates/connectors/prometheus/`, `crates/connectors/pulsar/`, `crates/connectors/pki/`
 
-`e2e/` (`sozu-e2e`), `sim/` (`sozu-sim`) and `fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
+`crates/testing/e2e/` (`sozu-e2e`), `crates/testing/sim/` (`sozu-sim`) and `crates/testing/fuzz/` (`sozu-fuzz`) all carry `publish = false` and are never published.
 
 > **Decide before the next release:** the three connectors are applications, not libraries. If they are not meant to go to crates.io from this repo, give each `publish = false` and drop step 6 — but leave them in the preflight version check, since their `sozu-client`/`sozu-command-lib` reqs still have to resolve for a workspace build.
 
@@ -83,7 +83,7 @@ Refresh both lockfiles through Cargo after the version changes:
 
 ```sh
 cargo update --workspace
-cargo update --manifest-path fuzz/Cargo.toml --workspace
+cargo update --manifest-path crates/testing/fuzz/Cargo.toml --workspace
 cargo build --locked
 ```
 
@@ -97,7 +97,7 @@ After the tag triggers `.github/workflows/release.yml`, ten `sozu-${VERSION}-${T
 
 Every artefact built from this tree defaults to `crypto-aws-lc-rs`, and each keeps a ring opt-out: a source build (`cargo build -p sozu`; ring with `--no-default-features --features jemallocator,crypto-ring`), the tarballs (the `-crypto-ring` tarballs stay in the matrix), the Docker image (`ARG CRYPTO_PROVIDER=crypto-aws-lc-rs`; ring with `--build-arg CRYPTO_PROVIDER=crypto-ring`), the RPM (`%bcond crypto_aws_lc_rs 1`; ring with `rpmbuild --without crypto_aws_lc_rs --with crypto_ring`) and the Arch package (`_crypto_provider='crypto-aws-lc-rs'` in the PKGBUILD). The release `build` step, the Dockerfile, the RPM spec and the PKGBUILD set `AWS_LC_SYS_USE_SYSTEM=0` and `AWS_LC_FIPS_SYS_USE_SYSTEM=0`: without them `aws-lc-sys` and `aws-lc-fips-sys` link a system AWS-LC that `OPENSSL_DIR` or pkg-config exposes and that passes their probe, instead of the AWS-LC of the locked crate version.
 
-For stable tags (`X.Y.Z`), the workflow also pushes `clevercloud/sozu:${VERSION}` and `clevercloud/sozu:latest` to Docker Hub. RC tags (`X.Y.Z-rc.N`) are marked as GitHub prereleases and skip the `:latest` move; they also do not push a tagged Docker image. `workflow_dispatch` rebuilds of an existing stable tag publish only `clevercloud/sozu:${VERSION}` and do **not** move `clevercloud/sozu:latest`. To deliberately move `:latest` you must push the corresponding git tag (force-push of an immutable tag is blocked by repo policy — bump the patch version instead).
+For stable tags (`X.Y.Z`), the workflow also pushes `clevercloud/sozu:${VERSION}` and `clevercloud/sozu:latest` to Docker Hub. RC tags (`X.Y.Z-rc.N`) are marked as GitHub prereleases and skip the `:latest` move; they also do not push a tagged Docker image. `workflow_dispatch` rebuilds of an existing stable tag publish only `clevercloud/sozu:${VERSION}` and do **not** move `clevercloud/sozu:latest`. A tag up to 2.3.8 predates the move of the crates under `crates/`: dispatch its rebuild from the tag itself (`gh workflow run release.yml --ref <tag> -f tag=<tag>`), so that the workflow and the tree agree on the paths. To deliberately move `:latest` you must push the corresponding git tag (force-push of an immutable tag is blocked by repo policy — bump the patch version instead).
 
 The pre-existing `dockerhub` job in `.github/workflows/ci.yml` is gated off on tag pushes — version-pinned and `:latest` images come exclusively from the release workflow. Branch and PR pushes still produce `clevercloud/sozu:${SHA}` aliases as before.
 

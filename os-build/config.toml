@@ -34,11 +34,11 @@ log_target = "stdout"
 # access_logs_target = "file:///var/log/sozu-access.log"
 
 # optional dedicated file path for the control-plane audit log. See
-# `bin/config.toml` for rationale. Accepts a plain filesystem path.
+# `crates/bin/config.toml` for rationale. Accepts a plain filesystem path.
 # audit_logs_target = "/var/log/sozu/audit.log"
 
 # optional JSON mirror of the audit log — one JSON object per line. See
-# `bin/config.toml` for the full schema rationale.
+# `crates/bin/config.toml` for the full schema rationale.
 # audit_logs_json_target = "/var/log/sozu/audit.jsonl"
 
 # path to the unix socket file used to send commands to sozu
@@ -192,7 +192,7 @@ address = "0.0.0.0:80"
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
-# and for defaults, check out `/lib/src/protocol/kawa_h1/answers.rs`
+# and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
 # a 401 response is sent when a frontend has a Deny rule
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path
@@ -233,7 +233,7 @@ address = "0.0.0.0:443"
 # public_address = "1.2.3.4:80"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
-# and for defaults, check out `/lib/src/protocol/kawa_h1/answers.rs`
+# and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
 # a 401 response is sent when a frontend has a Deny rule
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path

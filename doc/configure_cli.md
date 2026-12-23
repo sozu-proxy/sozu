@@ -354,7 +354,7 @@ answers a query for `foo.example.com`. Consequences of that reading:
   `--domain` wins and `--fingerprint` is ignored. The one exception is
   `--fingerprint <hex> --domain <host> --workers`, where the worker answers
   the fingerprint query by **exact SAN equality** on the domain instead
-  (`lib/src/server.rs` intercepts any filter carrying a fingerprint). Query
+  (`crates/lib/src/server.rs` intercepts any filter carrying a fingerprint). Query
   one filter at a time.
 
 To ask the other question — "which certificates carry this exact SAN?" —

@@ -1,1 +1,1 @@
-ignore = ["command/src/proto/command.rs"]
+ignore = ["crates/command/src/proto/command.rs"]
