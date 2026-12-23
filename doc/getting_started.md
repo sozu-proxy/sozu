@@ -73,7 +73,7 @@ mutually exclusive at runtime via the precedence chain in
 | Feature | Crate(s) | Effect |
 |---------|----------|--------|
 | `tolerant-http1-parser` | `lib`, `bin` | Relaxes H1 parsing via `kawa/tolerant-parsing`. |
-| `simd` | `lib`, `bin` | Enables `kawa/simd` SIMD acceleration. |
+| `simd` | `lib`, `bin` | Enables `kawa/simd` SIMD acceleration of the H1 parser. It only takes effect on an `x86_64` target compiled with SSE4.2: build with `RUSTFLAGS="-C target-feature=+sse4.2"`, or the scalar parser is used. |
 | `splice` | `lib`, `bin` | Linux-only zero-copy TCP forwarding via `splice(2)`. Default 64 KiB kernel-pipe per session per direction; tunable via `splice_pipe_capacity_bytes` (clamped at `/proc/sys/fs/pipe-max-size`). Applies to `Protocol::TCP` listeners only. |
 | `opentelemetry` | `lib`, `bin` | Compiles in OpenTelemetry export. |
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |

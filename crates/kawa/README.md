@@ -3,10 +3,30 @@
 Agnostic representation of HTTP/1.1 and HTTP/2.0 for parsing, generating and translating HTTP
 messages, with zero-copy, made for Sōzu.
 
-## SIMD support
+Kawa ships the parser and the converter of HTTP/1.1. Those of HTTP/2 are part of Sōzu, in
+[`crates/lib/src/protocol/mux`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/mux).
 
-The default `simd` feature uses the optimized parser on `x86_64` targets compiled with SSE4.2.
-Other architectures and x86_64 targets without SSE4.2 automatically use the scalar parser.
+## Example
+
+[`examples/forward_request.rs`](examples/forward_request.rs) reads a request from a socket, looks at
+its method and path, adds a header, and forwards it with a body larger than the buffer:
+
+```txt
+cargo run -p kawa --example forward_request
+```
+
+Kawa is a building block for proxies, which forward a message as they receive it. To write a client
+or a server, a crate like `hyper` is a better fit.
+
+## Features
+
+Every feature is on by default. To choose, depend on kawa with `default-features = false`.
+
+| Feature | Effect | Turn it off to |
+|---------|--------|----------------|
+| `simd` | Scans the head of a message 16 bytes at a time with SSE4.2, which takes about 30% less time on the request of `bench_long` (`tests/bench.rs`). It only applies to an `x86_64` target compiled with SSE4.2, for instance with `RUSTFLAGS="-C target-feature=+sse4.2"`. Any other build uses the scalar parser, which accepts the same messages. | Use the scalar parser everywhere |
+| `tolerant-parsing` | Accepts the bytes `0xA0` to `0xFF` in methods, URIs, header names and values, cookies and reason phrases. Without it, a message with such a byte is an error. With it, a parsed value is not always valid UTF-8, so check it with `str::from_utf8`. | Refuse these bytes, as Sōzu does by default |
+| `rc-alloc` | Adds `Store::Shared`, an `Rc<[u8]>` that puts the same allocated value in several messages without copying it. | Get a `Kawa` that is `Send`, for instance to hold it across an `.await` in a task of a multi-threaded runtime |
 
 # Principles
 

@@ -1,6 +1,9 @@
 use std::io::Write;
 
-use kawa::{debug_kawa, h1, h2, AsBuffer, BlockConverter, Buffer, Kawa, Kind, SliceBuffer};
+use kawa::{debug_kawa, h1, AsBuffer, BlockConverter, Buffer, Kawa, Kind, SliceBuffer};
+
+mod text_converter;
+use text_converter::TextConverter;
 
 fn test_with_converter<T: AsBuffer, C: BlockConverter<T>>(
     kind: Kind,
@@ -38,7 +41,7 @@ fn test<T: AsBuffer>(kind: Kind, storage: T, fragment: &[u8]) -> T {
     let buffer = Buffer::new(storage);
     let storage = test_with_converter(kind, buffer, fragment, &mut h1::BlockConverter);
     let buffer = Buffer::new(storage);
-    test_with_converter(kind, buffer, fragment, &mut h2::BlockConverter)
+    test_with_converter(kind, buffer, fragment, &mut TextConverter)
 }
 
 fn test_partial_with_converter<T: AsBuffer, C: BlockConverter<T>>(
@@ -83,12 +86,7 @@ fn test_partial<T: AsBuffer>(kind: Kind, storage: T, fragments: Vec<&[u8]>) -> T
         fragments.clone(),
         &mut h1::BlockConverter,
     );
-    test_partial_with_converter(
-        kind,
-        Buffer::new(storage),
-        fragments,
-        &mut h2::BlockConverter,
-    )
+    test_partial_with_converter(kind, Buffer::new(storage), fragments, &mut TextConverter)
 }
 
 #[test]

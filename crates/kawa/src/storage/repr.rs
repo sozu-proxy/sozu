@@ -1,14 +1,10 @@
-use std::io::IoSlice;
 #[cfg(feature = "rc-alloc")]
 use std::rc::Rc;
+use std::{collections::VecDeque, io::IoSlice};
+
+use log::warn;
 
 use crate::storage::{AsBuffer, BlockConverter, Buffer};
-
-#[cfg(feature = "custom-vecdeque")]
-use crate::storage::VecDeque;
-use log::warn;
-#[cfg(not(feature = "custom-vecdeque"))]
-use std::collections::VecDeque;
 
 /// Intermediate representation for both H1 and H2 protocols
 ///

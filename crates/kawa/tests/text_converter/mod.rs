@@ -1,13 +1,13 @@
-use crate::{
-    protocol::utils::compare_no_case,
-    storage::{
-        AsBuffer, Block, BlockConverter, Chunk, Flags, Kawa, OutBlock, Pair, StatusLine, Store,
-    },
+use kawa::{
+    AsBuffer, Block, BlockConverter, Chunk, Flags, Kawa, OutBlock, Pair, StatusLine, Store,
 };
 
-pub struct H2BlockConverter;
+/// Writes a message as text, split by delimiters where an HTTP/2 converter would split it in
+/// frames. Its output is not HTTP/2: it is a second converter, unlike the H1 one, to run the
+/// tests with.
+pub struct TextConverter;
 
-impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter {
+impl<T: AsBuffer> BlockConverter<T> for TextConverter {
     fn call(&mut self, block: Block, kawa: &mut Kawa<T>) -> bool {
         match block {
             Block::StatusLine => match kawa.detached.status_line.pop() {
@@ -62,15 +62,15 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter {
                 {
                     let key = key.data(kawa.storage.buffer());
                     let val = val.data(kawa.storage.buffer());
-                    if compare_no_case(key, b"connection")
-                        || compare_no_case(key, b"host")
-                        || compare_no_case(key, b"http2-settings")
-                        || compare_no_case(key, b"keep-alive")
-                        || compare_no_case(key, b"proxy-connection")
-                        || compare_no_case(key, b"te") && !compare_no_case(val, b"trailers")
-                        || compare_no_case(key, b"trailer")
-                        || compare_no_case(key, b"transfer-encoding")
-                        || compare_no_case(key, b"upgrade")
+                    if key.eq_ignore_ascii_case(b"connection")
+                        || key.eq_ignore_ascii_case(b"host")
+                        || key.eq_ignore_ascii_case(b"http2-settings")
+                        || key.eq_ignore_ascii_case(b"keep-alive")
+                        || key.eq_ignore_ascii_case(b"proxy-connection")
+                        || key.eq_ignore_ascii_case(b"te") && !val.eq_ignore_ascii_case(b"trailers")
+                        || key.eq_ignore_ascii_case(b"trailer")
+                        || key.eq_ignore_ascii_case(b"transfer-encoding")
+                        || key.eq_ignore_ascii_case(b"upgrade")
                     {
                         return true;
                     }
