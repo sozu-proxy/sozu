@@ -268,6 +268,43 @@ pub(crate) fn drain_tls_close_notify<S: SocketHandler>(
     (socket.socket_wants_write(), drain_rounds)
 }
 
+/// Run the response header edits routing stashed for this request on the
+/// response head waiting in `kawa`, if there is one.
+///
+/// They are drained by the head of the response, so it carries them exactly
+/// once. A backend may send any number of interim (1xx) heads first (RFC
+/// 9110 §15.2), and each goes through the same write path. An interim head
+/// is stripped of the headers the edits remove or replace, since a header
+/// the operator hides stays hidden, but takes none of the ones they add, and
+/// leaves the edits in place: spent on a 103, they decorated the 103 and the
+/// response went out without them. A 101 is final, since the connection
+/// switches protocol behind it.
+///
+/// Without a head in `blocks` there is nothing to edit yet: the edits are
+/// there as soon as the request is routed, and the write path may run before
+/// the backend has answered.
+pub(super) fn edit_response_head<T: AsBuffer>(
+    kawa: &mut kawa::Kawa<T>,
+    edits: &mut Vec<HeaderEditSnapshot>,
+) {
+    if edits.is_empty() || end_of_headers_index(kawa).is_none() {
+        return;
+    }
+    if matches!(
+        kawa.detached.status_line,
+        kawa::StatusLine::Response {
+            code: 100 | 102..=199,
+            ..
+        }
+    ) {
+        drop_edited_headers(kawa, edits);
+        debug_assert!(!edits.is_empty(), "an interim head must leave the edits");
+    } else {
+        apply_response_header_edits(kawa, &std::mem::take(edits));
+        debug_assert!(edits.is_empty(), "the final head must drain the edits");
+    }
+}
+
 /// Apply per-frontend response-side header edits to a response kawa
 /// just before [`kawa::Kawa::prepare`] runs. Mirrors the request-side
 /// pass that `Router::route_from_request` runs against the front kawa
@@ -337,44 +374,7 @@ pub(super) fn apply_response_header_edits<T: AsBuffer>(
         Vec::new()
     };
 
-    let keys_to_drop: Vec<Vec<u8>> = edits
-        .iter()
-        .filter(|e| {
-            // Explicit `Set` (delete-then-insert in one entry) OR legacy
-            // empty-`val` Append (delete encoding preserved for callers
-            // still using the implicit shape).
-            matches!(e.mode, HeaderEditMode::Set)
-                || (matches!(e.mode, HeaderEditMode::Append) && e.val.is_empty())
-        })
-        .map(|e| e.key.iter().map(u8::to_ascii_lowercase).collect())
-        .collect();
-    if !keys_to_drop.is_empty() {
-        let buf = kawa.storage.buffer();
-        kawa.blocks.retain(|block| {
-            if let Block::Header(Pair { key, val: _ }) = block {
-                // Skip elided headers — kawa's earlier passes (HPACK
-                // decoder, H1 header parser) rewrite headers they want to
-                // suppress to `Pair { key: Store::Empty, val: Store::Empty }`
-                // rather than removing them in-place. Calling `.data()` on
-                // `Store::Empty` panics in `kawa-0.6.8/src/storage/repr.rs`
-                // (the impl unwraps a `None` slice). Pinning this guard
-                // explicitly until kawa changes its policy.
-                if matches!(key, Store::Empty) {
-                    return true;
-                }
-                // Both `keys_to_drop` and `key_lower` are already
-                // ASCII-lowercased, so a byte-equality compare is enough;
-                // a second `compare_no_case` pass would just refold
-                // bytes that are already canonical.
-                let key_lower: Vec<u8> = key.data(buf).iter().map(u8::to_ascii_lowercase).collect();
-                !keys_to_drop
-                    .iter()
-                    .any(|k| k.as_slice() == key_lower.as_slice())
-            } else {
-                true
-            }
-        });
-    }
+    drop_edited_headers(kawa, edits);
 
     let end_header_idx = end_of_headers_index(kawa);
 
@@ -423,6 +423,51 @@ pub(super) fn apply_response_header_edits<T: AsBuffer>(
     }
 }
 
+/// Remove from `kawa` every header the edits delete, or replace with a value
+/// of their own.
+fn drop_edited_headers<T: AsBuffer>(kawa: &mut kawa::Kawa<T>, edits: &[HeaderEditSnapshot]) {
+    use kawa::{Block, Pair, Store};
+
+    let keys_to_drop: Vec<Vec<u8>> = edits
+        .iter()
+        .filter(|e| {
+            // Explicit `Set` (delete-then-insert in one entry) OR legacy
+            // empty-`val` Append (delete encoding preserved for callers
+            // still using the implicit shape).
+            matches!(e.mode, HeaderEditMode::Set)
+                || (matches!(e.mode, HeaderEditMode::Append) && e.val.is_empty())
+        })
+        .map(|e| e.key.iter().map(u8::to_ascii_lowercase).collect())
+        .collect();
+    if !keys_to_drop.is_empty() {
+        let buf = kawa.storage.buffer();
+        kawa.blocks.retain(|block| {
+            if let Block::Header(Pair { key, val: _ }) = block {
+                // Skip elided headers — kawa's earlier passes (HPACK
+                // decoder, H1 header parser) rewrite headers they want to
+                // suppress to `Pair { key: Store::Empty, val: Store::Empty }`
+                // rather than removing them in-place. Calling `.data()` on
+                // `Store::Empty` panics in `kawa-0.6.8/src/storage/repr.rs`
+                // (the impl unwraps a `None` slice). Pinning this guard
+                // explicitly until kawa changes its policy.
+                if matches!(key, Store::Empty) {
+                    return true;
+                }
+                // Both `keys_to_drop` and `key_lower` are already
+                // ASCII-lowercased, so a byte-equality compare is enough;
+                // a second `compare_no_case` pass would just refold
+                // bytes that are already canonical.
+                let key_lower: Vec<u8> = key.data(buf).iter().map(u8::to_ascii_lowercase).collect();
+                !keys_to_drop
+                    .iter()
+                    .any(|k| k.as_slice() == key_lower.as_slice())
+            } else {
+                true
+            }
+        });
+    }
+}
+
 /// Locate the `Block::Flags { end_header: true }` block in `kawa.blocks`.
 ///
 /// Both the request-side rewrite helper (`mux::router`) and the
@@ -445,7 +490,7 @@ pub(super) fn end_of_headers_index<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::apply_response_header_edits;
+    use super::{apply_response_header_edits, edit_response_head};
     use crate::protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot};
     use kawa::{
         AsBuffer, Block, Buffer, Flags, Kawa, Kind, Pair, SliceBuffer, StatusLine, Store, Version,
@@ -471,6 +516,88 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn edit(key: &str, val: &str, mode: HeaderEditMode) -> HeaderEditSnapshot {
+        HeaderEditSnapshot {
+            key: key.as_bytes().to_vec(),
+            val: val.as_bytes().to_vec(),
+            mode,
+        }
+    }
+
+    /// The headers of `head` once `edits` have run on it, as the client reads
+    /// them.
+    fn edited(head: &str, edits: &mut Vec<HeaderEditSnapshot>) -> Vec<String> {
+        let mut buf = [0; 512];
+        let mut kawa = make_kawa(&mut buf);
+        kawa.storage.space()[..head.len()].copy_from_slice(head.as_bytes());
+        kawa.storage.fill(head.len());
+        kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+        edit_response_head(&mut kawa, edits);
+        pretty_blocks(&kawa)
+            .into_iter()
+            .map(|(key, val)| {
+                format!(
+                    "{}: {}",
+                    String::from_utf8_lossy(&key),
+                    String::from_utf8_lossy(&val)
+                )
+            })
+            .collect()
+    }
+
+    /// The edits that add a header wait for the response, whatever the number
+    /// of interim heads before it, and run on it once. Those that remove or
+    /// replace one run on every head.
+    #[test]
+    fn response_edits_wait_for_the_final_head_but_hide_headers_on_every_one() {
+        let edits = [
+            edit(
+                "strict-transport-security",
+                "max-age=1",
+                HeaderEditMode::SetIfAbsent,
+            ),
+            edit("x-added", "yes", HeaderEditMode::Append),
+            edit("x-hidden", "", HeaderEditMode::Append),
+            edit("x-replaced", "ours", HeaderEditMode::Set),
+        ];
+        let backend = "X-Hidden: secret\r\nX-Replaced: theirs\r\nX-Kept: a\r\n\r\n";
+        for status in [101, 200, 204, 304, 503] {
+            let mut stash = edits.to_vec();
+            for interim in [100, 102, 103, 199] {
+                assert_eq!(
+                    edited(&format!("HTTP/1.1 {interim} Wait\r\n{backend}"), &mut stash),
+                    ["X-Kept: a"],
+                    "{interim}"
+                );
+                assert_eq!(stash.len(), edits.len(), "{interim} spent the edits");
+            }
+            assert_eq!(
+                edited(&format!("HTTP/1.1 {status} Done\r\n{backend}"), &mut stash),
+                [
+                    "X-Kept: a",
+                    "strict-transport-security: max-age=1",
+                    "x-added: yes",
+                    "x-replaced: ours",
+                ],
+                "{status}"
+            );
+            assert!(stash.is_empty(), "{status} left edits for a second pass");
+        }
+    }
+
+    /// The write path can run between the routing of a request, which stashes
+    /// the edits, and the first byte of its response. Edits run then would
+    /// leave alone, ahead of any status line.
+    #[test]
+    fn response_edits_wait_for_a_whole_head() {
+        for received in ["", "HTTP/1.1 200 OK\r\nX-Kept: a\r\n"] {
+            let mut stash = vec![edit("x-added", "yes", HeaderEditMode::Append)];
+            let headers = edited(received, &mut stash);
+            assert!(!headers.iter().any(|header| header.starts_with("x-added")));
+            assert_eq!(stash.len(), 1, "{received:?} spent the edits");
+        }
     }
 
     /// Insertion offset arithmetic: when the response already carries

@@ -1262,17 +1262,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // (writing the request to the backend) has already had its
         // edits applied in `Router::route_from_request`.
         //
-        // Drained via `mem::take` so the injection runs exactly once
-        // per response. H1 keep-alive can re-enter this writable path
-        // for the same stream when the backend response spans more
-        // than one TCP read; without the take, the second pass would
-        // re-insert the same headers (typically as duplicate STS lines
-        // on the wire — RFC 6797 §6.1 expects a single header). On H2
-        // the same multi-prepare-cycle pattern surfaces as a
+        // The head of the response drains them (`edit_response_head`), so the
+        // injection runs exactly once per response. H1 keep-alive can
+        // re-enter this writable path for the same stream when the backend
+        // response spans more than one TCP read; without the drain, the
+        // second pass would re-insert the same headers (typically as
+        // duplicate STS lines on the wire — RFC 6797 §6.1 expects a single
+        // header). On H2 the same multi-prepare-cycle pattern surfaces as a
         // `H2BlockConverter::finalize` "out buffer not empty" leak.
-        if matches!(self.position, Position::Server) && !parts.context.headers_response.is_empty() {
-            let edits = std::mem::take(&mut parts.context.headers_response);
-            super::shared::apply_response_header_edits(kawa, &edits);
+        if matches!(self.position, Position::Server) {
+            super::shared::edit_response_head(kawa, &mut parts.context.headers_response);
         }
         Self::drop_length_framed_trailers(kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
