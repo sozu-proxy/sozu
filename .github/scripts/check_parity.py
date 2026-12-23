@@ -112,6 +112,7 @@
 import argparse
 import collections
 import concurrent.futures
+import functools
 import hashlib
 import json
 import os
@@ -307,10 +308,21 @@ def test_id(target, name, seen):
     return f"{target}::{name}"
 
 
+@functools.cache
+def gh_api_command():
+    # Nearly every log holds colours. A recent `gh` refuses to print an answer
+    # with terminal escape sequences unless it is told to, and an older one
+    # rejects the flag that tells it, so ask the one installed.
+    flag = "--allow-escape-sequences"
+    usage = subprocess.run(["gh", "api", "--help"], capture_output=True, check=False)
+    return ["gh", "api", *([flag] if flag.encode() in usage.stdout else [])]
+
+
 def gh_api(path):
+    command = [*gh_api_command(), path]
     # The log of a job that has just ended can take a moment to be served.
     for delay in (2, 5, 15, None):
-        result = subprocess.run(["gh", "api", path], capture_output=True, check=False)
+        result = subprocess.run(command, capture_output=True, check=False)
         if result.returncode == 0:
             return result.stdout
         if delay is None:
@@ -2156,16 +2168,23 @@ def self_test_commands():
         write("stub/run", json.dumps({"head_sha": commit}))
         write("stub/jobs", json.dumps(jobs))
         write("stub/log", fixture_log())
-        write(
-            "stub/gh",
-            "#!/bin/sh\n"
-            'case "$2" in\n'
-            f'*/logs) cat "{root}/stub/log" ;;\n'
-            f'*/jobs*) cat "{root}/stub/jobs" ;;\n'
-            f'*) cat "{root}/stub/run" ;;\n'
-            "esac\n",
-        )
-        (root / "stub/gh").chmod(0o755)
+
+        def stub_gh(flag):
+            """A `gh` that prints a log when given `flag`, or that knows no flag at all."""
+            write(
+                "stub/gh",
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                f'"api --help") echo "{flag}" ;;\n'
+                f'"api {flag + " " if flag else ""}repos/"*/logs) cat "{root}/stub/log" ;;\n'
+                f'"api "*"repos/"*/logs) echo "refused: $*" >&2; exit 1 ;;\n'
+                f'"api "*"repos/"*/jobs*) cat "{root}/stub/jobs" ;;\n'
+                f'*) cat "{root}/stub/run" ;;\n'
+                "esac\n",
+            )
+            (root / "stub/gh").chmod(0o755)
+
+        stub_gh("--allow-escape-sequences")
         write(".gitignore", "stub/\n")
         write("doc/parity-matrix.md", "")
         write(
@@ -2188,6 +2207,8 @@ def self_test_commands():
         base = git("rev-parse", "HEAD")
         run("an unchanged tree passes", 0, "keeps every verdict", "source", "--base", base)
         run("an unchanged run passes", 0, "8 tests pass", *tests)
+        stub_gh("")
+        run("an older gh is not given a flag it rejects", 0, "8 tests pass", *tests)
         write("stub/log", fixture_log().replace("test a::kept ... ok", "test a::gone ... ok"))
         run("a lost test fails", 1, "unit::a::kept: does not run in CI/cell", *tests)
         write(source, FIXTURE_RUST.replace("Kind::Data", "Kind::Headers"))

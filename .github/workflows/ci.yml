@@ -1277,7 +1277,7 @@ jobs:
         run: cargo test -p sozu-prometheus-connector --locked --verbose
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Group C⁗ — parity with the initial state                      │
+  # │ Group C⁵ — parity with the initial state                      │
   # │   Two long works move most of the code around: putting every  │
   # │   crate under simulation, and moving the HTTP code of         │
   # │   `sozu-lib` into `kawa`. Neither may lose a feature, so each │
