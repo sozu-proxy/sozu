@@ -261,7 +261,7 @@ introduce a verb whose payload genuinely exceeds the cap. Lowering
 start smaller and grow more often. Note also that all four
 configuration files shipped in this repository — `crates/bin/config.toml`,
 `os-build/config.toml`, `crates/command/assets/config.toml` and
-`.github/workflows/bench.toml` — set both keys explicitly and below
+`ci/bench/bench.toml` — set both keys explicitly and below
 these defaults, so read the values actually in force rather than
 assuming the built-in ones.
 
