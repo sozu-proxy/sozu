@@ -519,9 +519,9 @@ tests and the e2e tests pin the end-to-end outcome — kawa's refusal and the
 clause together — so deleting the clause alone leaves them green. The only
 test that still goes red on the clause by itself is
 `the_content_length_helper_judges_every_non_digit_value`, which calls the
-helper directly. To see the parse-driven tests red on the clause, pin
-kawa 0.7.1 (`kawa = { version = "=0.7.1", … }` in the root `Cargo.toml`, then
-`cargo update -p kawa --precise 0.7.1`) and delete the clause: the `+5`
+helper directly. To see the parse-driven tests red on the clause, build
+against kawa 0.7.1 from crates.io (`kawa = { version = "=0.7.1", … }` in the
+root `Cargo.toml`, in place of the path dependency) and delete the clause: the `+5`
 rows then parse clean.
 
 The resulting `ParsingPhase::Error` is observed by the mux H1 connection in
@@ -676,8 +676,8 @@ an unframed `GET`, `HEAD`, `DELETE` or `POST` in one write, to the same
 cluster, another cluster and a Basic-auth-gated cluster, over clear and TLS
 listeners. Under kawa >= 0.7.2 these tests pin kawa's rule 7 and the Sōzu
 branch together, so deleting the branch alone leaves them green; to see
-them red on the branch, pin kawa 0.7.1 (`kawa = { version = "=0.7.1", … }` in
-the root `Cargo.toml`, then `cargo update -p kawa --precise 0.7.1`) and
+them red on the branch, build against kawa 0.7.1 from crates.io (`kawa = { version
+= "=0.7.1", … }` in the root `Cargo.toml`, in place of the path dependency) and
 delete it.
 
 ### 2.3 Request trailers never carry client attribution or header-only fields

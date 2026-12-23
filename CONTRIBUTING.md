@@ -15,11 +15,12 @@ so please check the list there.
 ## Navigating the source
 
 The proxy is designed to have a minimal core that you drive through external tooling.
-The Cargo workspace ships four crates:
+The crates of the Cargo workspace live under `crates/`:
 
 - `crates/lib` is the event loop handling network communication and parsing. Workers are small wrappers around this.
 - `crates/bin` is the main executable, providing a master/workers multiprocess architecture and exposing a unix socket to receive configuration changes. It also contains the command-line interface.
 - `crates/command` is a library wrapping the communication protocol of the unix socket. You'd typically use it to make tools to drive the proxy.
+- `crates/kawa` is the HTTP representation and HTTP/1.1 parser `lib` is built on, and `crates/poule` its buffer pool.
 - `crates/testing/e2e` is the integration test harness that spawns real workers plus mock clients and backends.
 - `crates/client` is an async client for that unix socket, and `crates/connectors/{pki,prometheus,pulsar}` are the applications built on it.
 
@@ -53,7 +54,7 @@ Before opening a pull request, the local validation chain must be green:
 cargo build --all-features --locked
 cargo clippy --all-targets --all-features -- -D warnings
 cargo +nightly fmt --all -- --check
-cargo test --workspace --locked
+cargo test --workspace --exclude kawa --locked
 ```
 
 Rules every change is expected to follow:

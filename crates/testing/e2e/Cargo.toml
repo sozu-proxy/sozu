@@ -44,6 +44,9 @@ sozu-lib = { workspace = true, features = ["e2e-hooks"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+# `tests/h1_security_tests.rs` asks the linked parser whether it is the
+# tolerant one, which this crate's own features do not tell.
+kawa = { workspace = true }
 # Serialise tests that share global state (e.g. the e2e-hooks
 # `FORCE_NEW_H2_CLIENT_FAILURE` `AtomicBool` consumed by both
 # `e2e_session_router_connect_failure_no_leak` and

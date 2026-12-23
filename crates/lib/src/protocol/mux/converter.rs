@@ -1594,9 +1594,9 @@ mod tests {
     /// body of the right length in which a run of bytes had been replaced by
     /// later bytes of the same response.
     ///
-    /// TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise
-    /// 0.7.2` after loosening the requirement in the root `Cargo.toml`). The
-    /// body then differs from offset 9 000 on.
+    /// TO SEE THIS RED: build against kawa 0.7.2 from crates.io (`kawa = {
+    /// version = "=0.7.2", default-features = false }` in the root
+    /// `Cargo.toml`, in place of the path dependency). The body then differs from offset 9 000 on.
     #[test]
     fn a_body_held_back_by_the_window_follows_a_buffer_shift() {
         const BODY: usize = 30_000;

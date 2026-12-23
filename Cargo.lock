@@ -2648,9 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "kawa"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "532ebe8dd06b250d178230fc9c657cde4a0616199833853b97ebcb591a0491d4"
+version = "2.3.8"
 dependencies = [
  "log",
  "nom 8.0.0",
@@ -5606,6 +5604,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "kafka-protocol",
+ "kawa",
  "lapin",
  "libc",
  "magnetar-driver",

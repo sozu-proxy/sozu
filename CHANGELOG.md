@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:kawa-in-tree -->
+
+### Changed
+
+- `kawa`, the HTTP message representation and HTTP/1.1 parser of `sozu-lib`, lives in this repository, in `crates/kawa/`. It moved in from `CleverCloud/kawa` at 0.7.3 unchanged: same code, features, edition, minimum Rust version and Apache-2.0 license. Only its version changes, to follow that of Sōzu from the next release on.
+
 <!-- changelog-slot:crates-directory -->
 
 ### Changed

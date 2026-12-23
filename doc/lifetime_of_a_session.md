@@ -529,7 +529,7 @@ sub-state machines is in
 
 H1 runs on the mux: `HttpStateMachine` and `HttpsStateMachine` carry a `Mux`
 variant, whose frontend is a `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`)
-driving a [kawa](https://github.com/CleverCloud/kawa) parser over a pooled
+driving a [kawa](../crates/kawa/README.md) parser over a pooled
 buffer. The per-request state is an `HttpContext`
 (`crates/lib/src/protocol/kawa_h1/editor.rs`) inside a `Stream`
 (`crates/lib/src/protocol/mux/stream.rs`). The standalone `kawa_h1::Http` session that

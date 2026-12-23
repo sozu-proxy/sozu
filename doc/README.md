@@ -126,8 +126,8 @@ again, and the symbols it should have named did not.
 Extending the *resolver* over `**/*.rs` was the alternative, and it was measured rather than
 argued. Switched on at that revision it would have had to reject those 68 drifted citations, plus
 14 naming a basename that is ambiguous in this tree — four files here are called `h2.rs` and
-nineteen `mod.rs` — plus two pointing into the `kawa` dependency, which is not in this repository
-at all. A gate that fails on most of the population it guards is a gate that gets bypassed rather
+nineteen `mod.rs` — plus two pointing into the `kawa` dependency, which was not in this
+repository at all then. A gate that fails on most of the population it guards is a gate that gets bypassed rather
 than satisfied, which is the argument `check_doc_citations.py`'s own header makes about
 `--all-features`. It would also have widened the drift rule across a codebase where line shifts are
 constant and legitimate, making a correct edit report a failure.
@@ -137,8 +137,9 @@ population had already been converted whole, so the rule started green and stays
 rather than by renumbering. It scans every `*.rs` in the tree, and a cited path binds to the citing
 file's own directory first — which is how it reaches a bare `h1.rs:NNN` written from `mux/h2.rs`,
 the shape a grep keyed on a `crates/lib/src/`-style prefix walks straight past. A citation naming no file
-in this repository is left alone: the two `kawa` ones are a pinned dependency this tree does not
-edit, so nothing here can move them. The symbol form costs a reader one `git grep` and cannot drift
+in this repository is left alone: it points into a pinned dependency this tree does not edit, so
+nothing here can move it. The two `kawa` ones were of that kind until `crates/kawa/` moved in, and
+the rule caught both that day. The symbol form costs a reader one `git grep` and cannot drift
 at all.
 
 One escape hatch exists, and it is not for a citation that is merely awkward to convert. A comment

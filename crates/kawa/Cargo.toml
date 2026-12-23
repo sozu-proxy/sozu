@@ -1,0 +1,27 @@
+[package]
+description = "Agnostic representation of HTTP/1.1 and HTTP/2.0 for parsing, generating and translating HTTP messages, with zero-copy, made for Sōzu."
+edition = "2021"
+keywords = ["http", "h1", "h2", "clevercloud"]
+license-file = "LICENSE"
+name = "kawa"
+readme = "README.md"
+repository = "https://github.com/sozu-proxy/sozu"
+rust-version = "1.80.0"
+version = "2.3.8"
+exclude = ["clippy.toml"]
+authors = [
+    "Eloi Démolis <eloi.demolis@clever-cloud.com>",
+    "Emmanuel Bosquet <emmanuel.bosquest@clever-cloud.com>",
+    "Florentin Dubois <florentin.dubois@clever-cloud.com>"
+]
+
+[dependencies]
+nom = "^8.0.0"
+log = "^0.4.33"
+
+[features]
+default = ["simd", "tolerant-parsing", "rc-alloc"]
+rc-alloc = []
+custom-vecdeque = []
+simd = []
+tolerant-parsing = []

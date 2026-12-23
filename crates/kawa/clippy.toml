@@ -1,0 +1,2 @@
+# Clippy reads this file for kawa instead of the `clippy.toml` at the root,
+# which bans `kawa::debug_kawa` from the crates that use kawa.

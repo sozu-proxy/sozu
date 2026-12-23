@@ -431,6 +431,10 @@ jobs:
       # four CPUs one stop took 355 ms. It runs alone afterwards, at the
       # default thread count it has always passed at.
       - name: Test sozu-e2e
+        env:
+          # These builds must link the strict H1 parser, the one Sōzu ships
+          # (`kawa_parser_is_tolerant` in `h1_security_tests.rs`).
+          SOZU_E2E_REQUIRE_STRICT_H1_PARSER: "1"
         run: |
           cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests:: --skip tests::tests::test_issue_810_timeout --test-threads=16
           cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --exact tests::tests::test_issue_810_timeout
@@ -783,8 +787,8 @@ jobs:
         run: sudo --preserve-env=SOZU_CERTIFICATE_METADATA_LEGACY setpriv --reuid "$SOZU_PROC_OBSERVER_OWNER_UID" --regid "$SOZU_PROC_OBSERVER_OWNER_GID" --clear-groups --inh-caps +sys_admin --ambient-caps +sys_admin unshare --user --map-root-user -- "$PROTECTED_HEALTH_CHECK_REFUSAL_E2E_EXE" published_2_3_1_main_refuses_header_file_set_before_any_file_io_and_keeps_no_trace --ignored --exact --nocapture --test-threads=1
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Group B‴ — the crates #1987 vendored: sozu-client, the three  │
-  # │   companion connectors and poule                              │
+  # │ Group B‴ — the crates that had their own repository:          │
+  # │   sozu-client, the three companion connectors, poule and kawa │
   # └──────────────────────────────────────────────────────────────┘
   # None of these five packages was named by any job until this one
   # (sozu#2003). `default-members` leaves out `sozu-client` and the three
@@ -804,8 +808,12 @@ jobs:
   # `sozu-prometheus-connector`), and three `sozu-client` tests that no build
   # in this repository had ever run (see the `--all-features` step).
   #
+  # `kawa` joined them when its repository moved to `crates/kawa/`. It has its
+  # own steps, at the end of the job, which run what the CI of its repository
+  # ran, plus clippy and the two feature sets its default one leaves out.
+  #
   # It is its own job rather than a `pipeline` step because nothing in these
-  # five crates varies by crypto provider or by the cells' feature flags, so
+  # six crates varies by crypto provider or by the cells' feature flags, so
   # nine cells would re-run one identical result nine times. The flags are
   # not merely redundant but rejected: `cargo clippy -p sozu-pki-connector
   # --no-default-features --features crypto-ring,opentelemetry,splice,simd`
@@ -825,7 +833,7 @@ jobs:
   # under the 8Gi ephemeral-storage limit described at the top of this file,
   # so this job needs none of the target-pruning the cells do.
   vendored-crates:
-    name: Vendored crates (client, connectors, poule)
+    name: In-tree crates (client, connectors, poule, kawa)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 20
     env:
@@ -892,6 +900,43 @@ jobs:
         run: |
           cargo clippy --locked --all-targets --all-features ${{ env.PACKAGES }} -- -D warnings
           cargo test --locked --all-features ${{ env.PACKAGES }} --verbose
+
+      - name: Lint kawa
+        run: |
+          for features in "" --no-default-features --all-features; do
+            cargo clippy --locked -p kawa --all-targets $features -- -D warnings
+          done
+
+      # In release because `bench_long` and `bench_short` parse ten million
+      # requests each, and with SSE4.2 because the `simd` parser, on by default,
+      # is only compiled for a target that has it.
+      - name: Test kawa
+        env:
+          RUSTFLAGS: -C target-feature=+sse4.2
+        run: cargo test --locked -p kawa --release --verbose
+
+      - name: Test kawa (--no-default-features, --all-features)
+        run: |
+          for features in --no-default-features --all-features; do
+            cargo test --locked -p kawa $features --verbose -- --skip bench_
+          done
+
+      # kawa keeps the MSRV it is published with, lower than the workspace's.
+      # It is built from a copy, because Cargo 1.80.0 cannot read a workspace
+      # with edition 2024 members, and with dependencies that still support
+      # 1.80.0, or a release of `log` could turn this job red.
+      - name: Build kawa on its MSRV (1.80.0)
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          rustup toolchain install 1.80.0 --profile minimal
+          rm -rf "$RUNNER_TEMP/kawa"
+          cp -r crates/kawa "$RUNNER_TEMP/kawa"
+          cd "$RUNNER_TEMP/kawa"
+          cargo +1.98.0 generate-lockfile
+          for features in --no-default-features --all-features; do
+            cargo +1.80.0 build --locked $features
+          done
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│

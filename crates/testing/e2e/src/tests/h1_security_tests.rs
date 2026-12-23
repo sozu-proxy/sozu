@@ -18,6 +18,7 @@ use std::{
 };
 
 use base64::Engine;
+use kawa::{Buffer, Kawa, Kind, SliceBuffer};
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -685,9 +686,9 @@ fn test_h1_oversized_headers() {
 // (CleverCloud/kawa#31), before any callback of Sōzu's runs, so the request
 // is answered 400 and never reaches a backend.
 //
-// TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise 0.7.2`
-// after loosening the requirement in the root `Cargo.toml`). Every request
-// below then reaches the backend.
+// TO SEE THIS RED: build against kawa 0.7.2 from crates.io (`kawa = {
+// version = "=0.7.2", default-features = false }` in the root `Cargo.toml`, in
+// place of the path dependency). Every request below then reaches the backend.
 // =========================================================================
 
 /// Send each of `requests` on a connection of its own and require, for each,
@@ -965,17 +966,51 @@ fn test_h1_host_port_zero_not_routed() {
 //
 // kawa rejects non-token method bytes at request-line parsing under the
 // strict default, so `\xFFBAD` must be answered 400 before any backend
-// sees it. That rejection is the strict parser's contract only: under
-// `--features tolerant-http1-parser` kawa accepts bytes `0xA0..=0xFF` as
-// method-token characters and the request is legitimately forwarded, so
-// this oracle does not apply there and the test is compiled out (#1869).
+// sees it. That rejection is the strict parser's contract only: the tolerant
+// one accepts bytes `0xA0..=0xFF` as method-token characters and the request
+// is legitimately forwarded, so this oracle does not apply there (#1869).
 // The tolerant path is covered by `test_h1_tolerant_high_byte_method_no_ub`
 // below, which sends the same `0xFF` byte (and `0xA5`) and proves that the
 // defence at `Method::new` keeps malformed network bytes away from
-// `from_utf8_unchecked` and the worker healthy.
+// `from_utf8_unchecked` and the worker healthy. `kawa_parser_is_tolerant`
+// says which of the two applies, so exactly one of them runs its oracle.
 // =========================================================================
 
-#[cfg(not(feature = "tolerant-http1-parser"))]
+/// Whether the kawa linked in this binary has its `tolerant-parsing` feature.
+///
+/// `cfg!(feature = "tolerant-http1-parser")` does not answer that. Cargo
+/// unifies the features of kawa over the packages one command selects, and
+/// kawa turns `tolerant-parsing` on by default: `cargo test --workspace` links
+/// the tolerant parser with this crate's feature off. So ask the parser.
+///
+/// A strict parser that started to accept these bytes would answer the same,
+/// and hide from the strict test. CI therefore sets
+/// `SOZU_E2E_REQUIRE_STRICT_H1_PARSER`, which refuses a tolerant parser that
+/// no feature of this crate asked for.
+fn kawa_parser_is_tolerant() -> bool {
+    const REQUEST: &[u8] = b"\xFFBAD / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut storage = [0; 128];
+    let mut request = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut storage)));
+    request.storage.space()[..REQUEST.len()].copy_from_slice(REQUEST);
+    request.storage.fill(REQUEST.len());
+    kawa::h1::parse(&mut request, &mut kawa::h1::NoCallbacks);
+    let tolerant = !request.is_error();
+
+    if cfg!(feature = "tolerant-http1-parser") {
+        assert!(
+            tolerant,
+            "`tolerant-http1-parser` must reach kawa's `tolerant-parsing`"
+        );
+    } else {
+        assert!(
+            !tolerant || std::env::var_os("SOZU_E2E_REQUIRE_STRICT_H1_PARSER").is_none(),
+            "this build must link the strict H1 parser: either kawa was selected \
+             together with the proxy, or its strict parser now accepts 0xFF in a method"
+        );
+    }
+    tolerant
+}
+
 fn try_h1_invalid_utf8_method_no_crash() -> State {
     try_h1_bad_authority_rejected(
         "BAD-METHOD-UTF8",
@@ -984,9 +1019,12 @@ fn try_h1_invalid_utf8_method_no_crash() -> State {
     )
 }
 
-#[cfg(not(feature = "tolerant-http1-parser"))]
 #[test]
 fn test_h1_invalid_utf8_method_no_crash() {
+    if kawa_parser_is_tolerant() {
+        println!("tolerant H1 parser: see test_h1_tolerant_high_byte_method_no_ub");
+        return;
+    }
     assert_eq!(
         repeat_until_error_or(
             5,
@@ -1000,7 +1038,7 @@ fn test_h1_invalid_utf8_method_no_crash() {
 // =========================================================================
 // Test 9: Tolerant-mode high-byte method does not trigger UB
 //
-// Under `--features tolerant-http1-parser` the kawa `tchar` stop set
+// Under kawa's `tolerant-parsing` feature its `tchar` stop set
 // shrinks to `0x7F..=0x9F`, so bytes `0xA0..=0xFF` slip through as valid
 // method-token characters and reach `Method::new`. Before this fix that
 // path called `from_utf8_unchecked` on the wire bytes — a lone
@@ -1011,10 +1049,9 @@ fn test_h1_invalid_utf8_method_no_crash() {
 // Both `0xA5` (a lone continuation byte) and `0xFF` (never valid in
 // UTF-8) are exercised: `0xFF` is the byte the strict-only
 // `test_h1_invalid_utf8_method_no_crash` sends, so it keeps end-to-end
-// coverage when that test is compiled out under this feature.
+// coverage when that test does not apply.
 // =========================================================================
 
-#[cfg(feature = "tolerant-http1-parser")]
 fn try_h1_tolerant_high_byte_method_no_ub(method_byte: u8) -> State {
     let label = "TOLERANT-HIGH-BYTE-METHOD";
     let front_address = create_local_address();
@@ -1085,9 +1122,12 @@ fn try_h1_tolerant_high_byte_method_no_ub(method_byte: u8) -> State {
     State::Success
 }
 
-#[cfg(feature = "tolerant-http1-parser")]
 #[test]
 fn test_h1_tolerant_high_byte_method_no_ub() {
+    if !kawa_parser_is_tolerant() {
+        println!("strict H1 parser: see test_h1_invalid_utf8_method_no_crash");
+        return;
+    }
     assert_eq!(
         repeat_until_error_or(
             5,
