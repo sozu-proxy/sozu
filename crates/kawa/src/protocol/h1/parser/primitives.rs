@@ -86,7 +86,8 @@ const LAST_INVALID_CHAR: u8 = 0x9F;
     It should be acceptable as tchars are delimited by spaces or colons and Kawa is not an HTTP
     validator, it parses the strict minimum to extract an higher representation. Nonetheless, the
     parsers are strict enough to ensure all slices are valid UTF-8, so from_utf8_uncheck can be
-    used on them.
+    used on them. This does not hold with the tolerant-parsing feature, which accepts the bytes
+    0xA0 to 0xFF in any order.
 */
 compile_lookup!(pub tchar => [0x00..0x20, b'('..b')', b'['..b']', b'{', b'}', b',', b':'..b'@', 0x7F..LAST_INVALID_CHAR]);
 

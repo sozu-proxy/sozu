@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:kawa-api-cleanup -->
+
+### Added
+
+- `kawa` documents its Cargo features and has an example, `cargo run -p kawa --example forward_request`, which reads an HTTP/1.1 request from a socket, edits its head and forwards it ([CleverCloud/kawa#10](https://github.com/CleverCloud/kawa/issues/10), [CleverCloud/kawa#14](https://github.com/CleverCloud/kawa/issues/14)). `doc/getting_started.md` says which `RUSTFLAGS` the `simd` feature of `sozu` needs to take effect.
+
+### Removed
+
+- **BREAKING (library API).** `kawa` loses its `custom-vecdeque` feature, with `kawa::VecDeque` and the `kawa::vecdeque` module: the feature replaced `std::collections::VecDeque` to save at most 2% of the parsing time in the benchmarks of `kawa`, and `sozu-lib` did not compile with it. It also loses `kawa::h2`, whose only item, `BlockConverter`, wrote a readable dump of a message and not HTTP/2. The HTTP/2 of Sōzu is in `sozu-lib` and does not change.
+
 <!-- changelog-slot:tree-cleanup -->
 
 ### Fixed

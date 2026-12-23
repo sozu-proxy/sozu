@@ -810,7 +810,7 @@ jobs:
   #
   # `kawa` joined them when its repository moved to `crates/kawa/`. It has its
   # own steps, at the end of the job, which run what the CI of its repository
-  # ran, plus clippy and the two feature sets its default one leaves out.
+  # ran, plus clippy and the tests without its default features.
   #
   # It is its own job rather than a `pipeline` step because nothing in these
   # six crates varies by crypto provider or by the cells' feature flags, so
