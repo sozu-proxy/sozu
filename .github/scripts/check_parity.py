@@ -146,10 +146,11 @@ STEP_ECHO = "\x1b[36;1m"
 STEP_START = "##[group]Run "
 # `Running tests/x.rs (target/debug/deps/x-<hash>)`, or under `--verbose`
 # `Running `/…/target/debug/deps/x-<hash> --skip …``. Anchored on the program
-# itself: a `rustdoc` command line also contains `/deps/lib…-<hash>` paths.
+# itself: a `rustdoc` command line also contains `/deps/lib…-<hash>` paths. An
+# example that has tests runs from `examples/` instead of `deps/`.
 RUNNING = re.compile(
-    r"^\s+Running (?:`?[^\s`]*/deps/([\w-]+)-[0-9a-f]{16}[ `]"
-    r"|.*\([^\s)]*/deps/([\w-]+)-[0-9a-f]{16}\)$)"
+    r"^\s+Running (?:`?[^\s`]*/(?:deps|examples)/([\w-]+)-[0-9a-f]{16}[ `]"
+    r"|.*\([^\s)]*/(?:deps|examples)/([\w-]+)-[0-9a-f]{16}\)$)"
 )
 DOC_TESTS = re.compile(r"^\s+Doc-tests (\S+)$")
 # `proc-observer-e2e` starts compiled test binaries by path, through `sudo`, so
@@ -1906,6 +1907,20 @@ def self_test():
         log_of("##[group]Run x", "     Running tests/two.rs (target/debug/deps/two" + HASH + ")")
     )
     expect("a binary announced without a run is reported", len(silent.problems), 1)
+    example = JobResult.from_log(
+        log_of(
+            "##[group]Run an example that has tests",
+            "     Running `/w/target/release/examples/shown" + HASH + "`",
+            "running 1 test",
+            "test reads_it ... ok",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+        )
+    )
+    expect(
+        "the tests of an example are read",
+        (example.passed, example.problems),
+        ({"shown::reads_it"}, []),
+    )
 
     # Tests against the initial state.
     where = frozenset({"CI/cell", "Other/cell"})
