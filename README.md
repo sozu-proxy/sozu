@@ -10,7 +10,7 @@
 - **Protects your network:** Sōzu protect backends by shielding them behind the reverse proxy, limiting direct network access. Sōzu uses Rust, a language primed for memory safety. And even if a worker is exploited, Sōzu workers are sandboxed.
 - **Optimize performance:** Sōzu makes the most of Rust's capacity to avoid useless copying and memory usage.
    Two key dependencies have been optimized in this way:
-   - [Kawa](https://github.com/CleverCloud/kawa) is a generic HTTP representation library that parses and translates HTTP messages with zero copy
+   - [Kawa](./crates/kawa/README.md) is a generic HTTP representation library that parses and translates HTTP messages with zero copy
    - [Rustls](https://github.com/rustls/rustls) is a TLS library that encrypts/decrypts TLS traffic with as little intermediate memory usage as it gets
 - **Live operator TUI:** `sozu top` (build with `--features tui`) is a btop/htop-style live dashboard over the existing command socket — sparklines, sortable cluster + backend tables, H2 flood-mitigation counters, and a colour-coded event tail in a single screen. See [`doc/sozu-top.md`](doc/sozu-top.md).
 
@@ -88,13 +88,14 @@ target/release/sozu start -c crates/bin/config.toml
 
 ## Exploring the source
 
-The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1.98.0):
+The Cargo workspace keeps every crate under `crates/` (Rust 2024 edition, MSRV 1.98.0, except `kawa`: edition 2021, MSRV 1.80.0):
 
 - `crates/lib/`: the `sozu-lib` reverse proxy library hosts the single-threaded mio event loop, the HTTP/1.1 (Kawa) and HTTP/2 multiplexer, TCP, UDP, and TLS protocols, routing, per-IP rate limiting, sockets, metrics, and the buffer pool.
 - `crates/bin/`: the `sozu` binary wraps the library in a master/worker supervisor, exposes the unix command socket, orchestrates hot reconfiguration and zero-downtime upgrades, and ships the optional `sozu top` TUI behind the `tui` feature.
 - `crates/command/`: the `sozu-command-lib` ships the protobuf IPC schema, configuration parser, replicated state, length-prefixed channels, and SCM FD-passing helpers used by both `lib` and `bin`.
 - `crates/client/`: `sozu-client`, an async client for the command socket, which the connectors are built on.
 - `crates/connectors/{pki,prometheus,pulsar}/`: the companion connectors, for filesystem certificate loading, metrics over HTTP and Pulsar-driven hot reload.
+- `crates/kawa/`: `kawa`, the zero-copy representation of HTTP messages, with the HTTP/1.1 parser, that `sozu-lib` parses and forwards with.
 - `crates/poule/`: `poule`, the buffer pool `sozu-lib` wraps.
 - `crates/testing/e2e/`: the `sozu-e2e` integration harness spawns real workers plus mock clients and backends to exercise the H1, H2, TLS, PROXY-protocol, command-channel hardening, and listener/upgrade hot-reconfig paths.
 - `crates/testing/sim/`: the `sozu-sim` test-only crate (`publish = false`) hosts the moonpool-sim-driven deterministic simulation of the sans-io UDP core; moonpool and tokio are dev-dependencies, so `lib` and `bin` stay async-free.

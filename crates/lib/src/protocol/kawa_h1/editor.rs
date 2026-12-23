@@ -4014,7 +4014,7 @@ mod tests {
     /// refuses every row first. Either see the clause's own predicate fail in
     /// `the_content_length_helper_judges_every_non_digit_value`, or pin
     /// kawa 0.7.1 (`kawa = { version = "=0.7.1", default-features = false }`
-    /// in the root `Cargo.toml`, then `cargo update -p kawa --precise 0.7.1`)
+    /// in the root `Cargo.toml`, in place of the path dependency)
     /// and delete the clause: the `plus`, `plus-zero` and
     /// `plus-then-canonical` rows then parse clean. Under that pin the
     /// `canonical-then-plus` assertion fails even with the clause present:
@@ -4198,7 +4198,7 @@ mod tests {
     /// TO SEE THIS RED: deleting the Content-Length clause of
     /// `on_response_headers` alone no longer turns it red. Pin
     /// kawa 0.7.1 (`kawa = { version = "=0.7.1", default-features = false }`
-    /// in the root `Cargo.toml`, then `cargo update -p kawa --precise 0.7.1`)
+    /// in the root `Cargo.toml`, in place of the path dependency)
     /// and delete the clause; the helper's own predicate is pinned by
     /// `the_content_length_helper_judges_every_non_digit_value`.
     #[test]
@@ -5865,7 +5865,7 @@ mod tests {
     /// turns it red, since kawa >= 0.7.2 terminates the request before that
     /// branch is reached. Pin
     /// kawa 0.7.1 (`kawa = { version = "=0.7.1", default-features = false }`
-    /// in the root `Cargo.toml`, then `cargo update -p kawa --precise 0.7.1`)
+    /// in the root `Cargo.toml`, in place of the path dependency)
     /// and delete the branch: every case then fails the first assertion,
     /// still in `Body`.
     #[test]

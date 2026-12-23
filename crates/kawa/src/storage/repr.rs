@@ -1,0 +1,834 @@
+use std::io::IoSlice;
+#[cfg(feature = "rc-alloc")]
+use std::rc::Rc;
+
+use crate::storage::{AsBuffer, BlockConverter, Buffer};
+
+#[cfg(feature = "custom-vecdeque")]
+use crate::storage::VecDeque;
+use log::warn;
+#[cfg(not(feature = "custom-vecdeque"))]
+use std::collections::VecDeque;
+
+/// Intermediate representation for both H1 and H2 protocols
+///
+/// /!\ note: the blocks and out fields should always contains "exclusive" data. More specifically
+/// out should always contain "older" data than blocks. This is an invariant of the prepare method.
+pub struct Kawa<T: AsBuffer> {
+    pub storage: Buffer<T>,
+    /// Protocol independant representation of the parsed data in the Buffer
+    pub blocks: VecDeque<Block>,
+    /// Protocol dependant representation generated from the Kawa representation in blocks
+    pub out: VecDeque<OutBlock>,
+
+    /// Store the content of specific Blocks away from the "main flow".
+    pub detached: DetachedBlocks,
+
+    // Those 4 last fields are set and used by external parsers,
+    // Kawa doesn't use them directly.
+    pub kind: Kind,
+    pub expects: usize,
+    pub parsing_phase: ParsingPhase,
+    pub body_size: BodySize,
+
+    /// The "consumed" field is not directly used by Kawa, it is intended for proxies, mainly to
+    /// easily know if a request started to be transfered. Kawa is responsible for setting it.
+    pub consumed: bool,
+}
+
+impl<T: AsBuffer> Kawa<T> {
+    /// Create a new Kawa struct around a given storage.
+    ///
+    /// note: the storage is moved into Kawa and shouldn't be directly accessed after that point.
+    /// You can retrieve it right before dropping Kawa.
+    pub fn new(kind: Kind, storage: Buffer<T>) -> Self {
+        Self {
+            kind,
+            blocks: VecDeque::new(),
+            out: VecDeque::new(),
+            expects: 0,
+            parsing_phase: ParsingPhase::StatusLine,
+            body_size: BodySize::Empty,
+            storage,
+            detached: DetachedBlocks {
+                status_line: StatusLine::Unknown,
+                jar: VecDeque::new(),
+            },
+            consumed: false,
+        }
+    }
+
+    /// Synchronize back every Store that reads from the Buffer with its underlying data.
+    /// This is necessary after a Buffer::shift.
+    ///
+    /// The Stores of out are not the only ones that point into the Buffer: so do the blocks a
+    /// converter has not taken yet, the crumbs left in the cookie jar and the fields of a status
+    /// line that was not popped. A shift moves the bytes of all of them, so all of them are
+    /// moved here. Rebasing out alone left the others pointing `amount` bytes too far, at
+    /// whatever the Buffer holds there: later bytes of the same message.
+    pub fn push_left(&mut self, amount: u32) {
+        for block in &mut self.out {
+            block.push_left(amount);
+        }
+        for block in &mut self.blocks {
+            block.push_left(amount);
+        }
+        for crumb in &mut self.detached.jar {
+            crumb.push_left(amount);
+        }
+        self.detached.status_line.push_left(amount);
+    }
+
+    /// Convert Kawa representation from Blocks to a protocol specific representation in out.
+    /// BlockConverter takes blocks one by one and should push Stores in the out vector using
+    /// dedicated push_out method or push_back on the out field. BlockConverter allows the
+    /// implementation of stateful behaviors.
+    ///
+    /// /!\ note: the interface can seem restrictive, but it enforces some invariants, some that
+    /// might not be appearant at first.
+    ///
+    /// note 2: converters can push delimiters in the out vector (via push_delimiter) to fragment
+    /// the "stream". This can be used to split H2 frames.
+    pub fn prepare<C: BlockConverter<T>>(&mut self, converter: &mut C) {
+        converter.initialize(self);
+        while let Some(block) = self.blocks.pop_front() {
+            if !converter.call(block, self) {
+                break;
+            }
+        }
+        converter.finalize(self);
+    }
+
+    /// Return a vector of IoSlices collecting every bytes from the out vector up to its end or a
+    /// delimiter: OutBlock::Delimiter. This can be used to split H2 frames.
+    ///
+    /// note: until you drop the resulting vector, Rust will prevent mutably borrowing Kawa as the
+    /// IoSlices keep a reference in the out vector. As always, nothing is copied.
+    pub fn as_io_slice(&self) -> Vec<IoSlice<'_>> {
+        self.out
+            .iter()
+            .take_while(|block| match block {
+                OutBlock::Delimiter => false,
+                OutBlock::Store(_) => true,
+            })
+            .map(|block| match block {
+                OutBlock::Delimiter => unreachable!(), // due to previous take_while
+                OutBlock::Store(store) => IoSlice::new(store.data(self.storage.buffer())),
+            })
+            .collect()
+    }
+
+    /// Given an amount of bytes consumed, this method removes the relevant OutBlocks from the out
+    /// vector and truncates any partially consumed block. It manages the underlying Buffer,
+    /// shifting and synchronizing the data if it deems appropriate.
+    ///
+    /// note: blocks does not have to be empty. A converter may stop before the end of the blocks
+    /// (a flow control window that closes in the middle of a body, a header block that waits for
+    /// its end) and what it wrote before stopping still has to be consumed. The blocks it left,
+    /// the cookie jar and the status line are kept in sync with the Buffer like out is.
+    pub fn consume(&mut self, mut amount: usize) {
+        if amount > 0 {
+            self.consumed = true;
+        }
+        while let Some(store) = self.out.pop_front() {
+            let (remaining, store) = store.consume(amount);
+            amount = remaining;
+            if let Some(store) = store {
+                self.out.push_front(OutBlock::Store(store));
+                break;
+            }
+        }
+        assert!(amount == 0);
+
+        // `leftmost_ref` is the lowest offset any queued Store still points at, so the
+        // Buffer can be released up to there and no further. A queued Store below
+        // `storage.start` would be a broken invariant: saturate instead of wrapping, which
+        // used to release the whole Buffer under the Stores still queued.
+        let leftmost = self.leftmost_ref();
+        debug_assert!(
+            leftmost >= self.storage.start,
+            "a queued Store points below the start of the Buffer"
+        );
+        let can_consume = leftmost.saturating_sub(self.storage.start);
+        self.storage.consume(can_consume);
+
+        if self.storage.should_shift() {
+            let amount = self.storage.shift() as u32;
+            self.push_left(amount);
+        }
+    }
+
+    /// Returns how much leading bytes from the Buffer are useless, meaning not referenced by
+    /// any Store. It measures how much memory could be saved by shifting the Buffer. It can
+    /// be used for monitoring, but it's intended use is internal only.
+    pub fn leftmost_ref(&self) -> usize {
+        // The out vector is NOT ordered by Buffer offset: the H1 converter drains the whole
+        // cookie jar at the first Block::Cookies, so the crumbs of a later Cookie header are
+        // queued before the headers that precede it in the Buffer, and the authority of the
+        // request line may come from a Host header that follows other headers. The leftmost
+        // reference is therefore the lowest offset over every Store left in out, not the
+        // offset of the first one.
+        let mut has_slice = false;
+        let mut leftmost = usize::MAX;
+        for block in &self.out {
+            match block {
+                OutBlock::Store(Store::Slice(slice)) => {
+                    has_slice = true;
+                    leftmost = leftmost.min(slice.start as usize);
+                }
+                // A Detached slice reads from the Buffer too. It can lower the result,
+                // never raise it.
+                OutBlock::Store(Store::Detached(slice)) => {
+                    leftmost = leftmost.min(slice.start as usize);
+                }
+                _ => {}
+            }
+        }
+        // So do the Stores that are not in out yet: the blocks a converter left, the crumbs of
+        // the cookie jar and the fields of the status line. They are newer than out and usually
+        // sit further in the Buffer, but nothing guarantees it, and `push_left` rebases them
+        // with the rest: none of them may be left below the amount the Buffer is shifted by.
+        // Like a Detached slice, they can lower the result, never raise it.
+        let queued = self
+            .blocks
+            .iter()
+            .filter_map(Block::leftmost_ref)
+            .chain(self.detached.jar.iter().filter_map(Pair::leftmost_ref))
+            .chain(self.detached.status_line.leftmost_ref())
+            .min();
+        if let Some(queued) = queued {
+            leftmost = leftmost.min(queued);
+        }
+        if has_slice {
+            return leftmost;
+        }
+        let unreferenced = if self.blocks.is_empty() {
+            // conservative estimate
+            self.storage.head
+        } else {
+            self.storage.start
+        };
+        unreferenced.min(leftmost)
+    }
+
+    pub fn push_block(&mut self, block: Block) {
+        self.blocks.push_back(block)
+    }
+    pub fn push_out(&mut self, store: Store) {
+        self.out.push_back(OutBlock::Store(store))
+    }
+    pub fn push_delimiter(&mut self) {
+        self.out.push_back(OutBlock::Delimiter)
+    }
+
+    pub fn is_initial(&self) -> bool {
+        self.parsing_phase == ParsingPhase::StatusLine
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.body_size == BodySize::Chunked
+    }
+
+    pub fn is_main_phase(&self) -> bool {
+        match self.parsing_phase {
+            ParsingPhase::Body
+            | ParsingPhase::Chunks { .. }
+            | ParsingPhase::Trailers
+            | ParsingPhase::Terminated => true,
+            ParsingPhase::StatusLine
+            | ParsingPhase::Headers
+            | ParsingPhase::Cookies { .. }
+            | ParsingPhase::Error { .. } => false,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self.parsing_phase, ParsingPhase::Error { .. })
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.parsing_phase == ParsingPhase::Terminated
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.blocks.is_empty() && self.out.is_empty()
+    }
+
+    /// Completely reset the Kawa state and storage.
+    pub fn clear(&mut self) {
+        // self.storage.clear();
+        self.blocks.clear();
+        self.out.clear();
+        self.detached.jar.clear();
+        self.detached.status_line = StatusLine::Unknown;
+        self.expects = 0;
+        self.consumed = false;
+        self.parsing_phase = ParsingPhase::StatusLine;
+        self.body_size = BodySize::Empty;
+    }
+}
+
+impl<T: AsBuffer + Clone> Clone for Kawa<T> {
+    fn clone(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            blocks: self.blocks.clone(),
+            out: self.out.clone(),
+            detached: self.detached.clone(),
+            kind: self.kind,
+            expects: self.expects,
+            parsing_phase: self.parsing_phase,
+            body_size: self.body_size,
+            consumed: self.consumed,
+        }
+    }
+}
+
+/// Separate the content of the StatusLine and the crumbs from all the cookies from the stream of
+/// Blocks. It allows better indexing, persistance and reordering of data. However it is a double
+/// edge sword as it currently enables some unwanted/unsafe behavior such as Slice desync and over
+/// consuming.
+#[derive(Debug, Clone)]
+pub struct DetachedBlocks {
+    pub status_line: StatusLine,
+    pub jar: VecDeque<Pair>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Request,
+    Response,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsingPhaseMarker {
+    StatusLine,
+    Headers,
+    Cookies,
+    Body,
+    Chunks,
+    Trailers,
+    Terminated,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsingErrorKind {
+    Consuming { index: u32 },
+    Processing { message: &'static str },
+}
+
+impl From<&'static str> for ParsingErrorKind {
+    fn from(message: &'static str) -> Self {
+        Self::Processing { message }
+    }
+}
+impl From<u32> for ParsingErrorKind {
+    fn from(index: u32) -> Self {
+        ParsingErrorKind::Consuming { index }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsingPhase {
+    StatusLine,
+    Headers,
+    Cookies {
+        first: bool,
+    },
+    Body,
+    /// The "first" field is not directly used by Kawa, it is intended for parsers, mainly H1
+    /// parsers that can benefit from distinguishing the start of the first chunk from the others.
+    Chunks {
+        first: bool,
+    },
+    Trailers,
+    Terminated,
+    Error {
+        marker: ParsingPhaseMarker,
+        kind: ParsingErrorKind,
+    },
+}
+
+impl ParsingPhase {
+    pub fn marker(&self) -> ParsingPhaseMarker {
+        match self {
+            ParsingPhase::StatusLine => ParsingPhaseMarker::StatusLine,
+            ParsingPhase::Headers => ParsingPhaseMarker::Headers,
+            ParsingPhase::Cookies { .. } => ParsingPhaseMarker::Cookies,
+            ParsingPhase::Body => ParsingPhaseMarker::Body,
+            ParsingPhase::Chunks { .. } => ParsingPhaseMarker::Chunks,
+            ParsingPhase::Trailers => ParsingPhaseMarker::Trailers,
+            ParsingPhase::Terminated => ParsingPhaseMarker::Terminated,
+            ParsingPhase::Error { .. } => ParsingPhaseMarker::Error,
+        }
+    }
+    pub fn error(&mut self, kind: ParsingErrorKind) {
+        *self = ParsingPhase::Error {
+            marker: self.marker(),
+            kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySize {
+    Empty,
+    Chunked,
+    Length(usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum Block {
+    StatusLine,
+    Header(Pair),
+    Cookies,
+    ChunkHeader(ChunkHeader),
+    Chunk(Chunk),
+    Flags(Flags),
+}
+
+impl Block {
+    pub fn push_left(&mut self, amount: u32) {
+        match self {
+            Block::Header(header) => header.push_left(amount),
+            Block::ChunkHeader(header) => {
+                header.length.push_left(amount);
+            }
+            Block::Chunk(chunk) => {
+                chunk.data.push_left(amount);
+            }
+            Block::StatusLine | Block::Cookies | Block::Flags(_) => {}
+        }
+    }
+
+    /// The lowest Buffer offset this Block reads from, if it reads from the Buffer at all.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match self {
+            Block::Header(header) => header.leftmost_ref(),
+            Block::ChunkHeader(header) => header.length.buffer_offset(),
+            Block::Chunk(chunk) => chunk.data.buffer_offset(),
+            Block::StatusLine | Block::Cookies | Block::Flags(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StatusLine {
+    Unknown,
+    Request {
+        version: Version,
+        method: Store,
+        authority: Store,
+        path: Store,
+        uri: Store,
+    },
+    Response {
+        version: Version,
+        code: u16,
+        status: Store,
+        reason: Store,
+    },
+}
+
+impl StatusLine {
+    /// Synchronize back the fields that read from the Buffer after a Buffer::shift.
+    pub fn push_left(&mut self, amount: u32) {
+        match self {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => {
+                method.push_left(amount);
+                authority.push_left(amount);
+                path.push_left(amount);
+                uri.push_left(amount);
+            }
+            StatusLine::Response { status, reason, .. } => {
+                status.push_left(amount);
+                reason.push_left(amount);
+            }
+            StatusLine::Unknown => {}
+        }
+    }
+
+    /// The lowest Buffer offset a field of this StatusLine reads from, if any does.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match self {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => [method, authority, path, uri]
+                .into_iter()
+                .filter_map(Store::buffer_offset)
+                .min(),
+            StatusLine::Response { status, reason, .. } => [status, reason]
+                .into_iter()
+                .filter_map(Store::buffer_offset)
+                .min(),
+            StatusLine::Unknown => None,
+        }
+    }
+
+    pub fn pop(&mut self) -> StatusLine {
+        match self {
+            StatusLine::Request { version, .. } => {
+                let mut owned = StatusLine::Request {
+                    version: *version,
+                    method: Store::Empty,
+                    authority: Store::Empty,
+                    path: Store::Empty,
+                    uri: Store::Empty,
+                };
+                std::mem::swap(self, &mut owned);
+                owned
+            }
+            StatusLine::Response { version, code, .. } => {
+                let mut owned = StatusLine::Response {
+                    version: *version,
+                    code: *code,
+                    status: Store::Empty,
+                    reason: Store::Empty,
+                };
+                std::mem::swap(self, &mut owned);
+                owned
+            }
+            StatusLine::Unknown => StatusLine::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Pair {
+    pub key: Store,
+    pub val: Store,
+}
+
+impl Pair {
+    /// Synchronize back the key and the value after a Buffer::shift.
+    pub fn push_left(&mut self, amount: u32) {
+        self.key.push_left(amount);
+        self.val.push_left(amount);
+    }
+
+    /// The lowest Buffer offset the key or the value reads from, if either does.
+    pub fn leftmost_ref(&self) -> Option<usize> {
+        match (self.key.buffer_offset(), self.val.buffer_offset()) {
+            (Some(key), Some(val)) => Some(key.min(val)),
+            (key, val) => key.or(val),
+        }
+    }
+
+    pub fn elide(&mut self) {
+        self.key = Store::Empty;
+    }
+
+    pub fn is_elided(&self) -> bool {
+        self.key.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChunkHeader {
+    pub length: Store,
+}
+
+#[derive(Debug, Clone)]
+pub struct Chunk {
+    pub data: Store,
+}
+
+#[derive(Debug, Clone)]
+pub struct Flags {
+    pub end_body: bool,
+    pub end_chunk: bool,
+    pub end_header: bool,
+    pub end_stream: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum OutBlock {
+    Delimiter,
+    Store(Store),
+}
+
+impl OutBlock {
+    pub fn push_left(&mut self, amount: u32) {
+        match self {
+            OutBlock::Store(store) => store.push_left(amount),
+            OutBlock::Delimiter => {}
+        }
+    }
+
+    pub fn consume(self, amount: usize) -> (usize, Option<Store>) {
+        match self {
+            OutBlock::Store(store) => store.consume(amount),
+            OutBlock::Delimiter => (amount, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Store {
+    Empty,
+    Slice(Slice),
+    Detached(Slice),
+    Static(&'static [u8]),
+    Alloc(Box<[u8]>, u32),
+    #[cfg(feature = "rc-alloc")]
+    Shared(Rc<[u8]>, u32),
+}
+
+impl Store {
+    pub fn new_slice(buffer: &[u8], data: &[u8]) -> Store {
+        Store::Slice(Slice::new(buffer, data))
+    }
+
+    pub fn new_detached(buffer: &[u8], data: &[u8]) -> Store {
+        Store::Detached(Slice::new(buffer, data))
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Store {
+        Store::Alloc(data.into_boxed_slice(), 0)
+    }
+
+    pub fn from_slice(data: &[u8]) -> Store {
+        Store::Alloc(data.to_vec().into_boxed_slice(), 0)
+    }
+
+    pub fn from_string(data: String) -> Store {
+        Store::Alloc(data.into_bytes().into_boxed_slice(), 0)
+    }
+
+    pub fn push_left(&mut self, amount: u32) {
+        match self {
+            Store::Slice(slice) => {
+                slice.start -= amount;
+            }
+            Store::Detached(slice) => {
+                slice.start -= amount;
+            }
+            _ => {}
+        }
+    }
+
+    /// Where this Store starts in the Buffer, if it reads from the Buffer: the Stores
+    /// `push_left` moves, and no other.
+    pub fn buffer_offset(&self) -> Option<usize> {
+        match self {
+            Store::Slice(slice) | Store::Detached(slice) => Some(slice.start as usize),
+            _ => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Store::Empty => 0,
+            Store::Slice(s) | Store::Detached(s) => s.len(),
+            Store::Static(s) => s.len(),
+            Store::Alloc(s, i) => s.len() - *i as usize,
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(s, i) => s.len() - *i as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Store::Empty)
+    }
+
+    pub fn data<'a>(&'a self, buf: &'a [u8]) -> &'a [u8] {
+        match self {
+            Store::Empty => unreachable!(),
+            Store::Slice(slice) | Store::Detached(slice) => slice.data(buf),
+            Store::Static(data) => data,
+            Store::Alloc(data, index) => &data[*index as usize..],
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(data, index) => &data[*index as usize..],
+        }
+    }
+    pub fn data_opt<'a>(&'a self, buf: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Store::Empty => None,
+            Store::Slice(slice) | Store::Detached(slice) => slice.data_opt(buf),
+            Store::Static(data) => Some(data),
+            Store::Alloc(data, index) => Some(&data[*index as usize..]),
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(data, index) => Some(&data[*index as usize..]),
+        }
+    }
+
+    pub fn capture(self, buf: &[u8]) -> Store {
+        match self {
+            Store::Slice(slice) | Store::Detached(slice) => Store::from_slice(slice.data(buf)),
+            _ => self,
+        }
+    }
+
+    pub fn modify(&mut self, buf: &mut [u8], new_value: &[u8]) {
+        match self {
+            Store::Slice(slice) | Store::Detached(slice) => {
+                let new_len = new_value.len();
+                if slice.len() >= new_len {
+                    let start = slice.start as usize;
+                    let end = start + new_len;
+                    buf[start..end].copy_from_slice(new_value);
+                    slice.len = new_len as u32;
+                } else {
+                    *self = Store::from_slice(new_value)
+                }
+            }
+            _ => {
+                warn!("modification is not expected on: {self:?}");
+                *self = Store::from_slice(new_value)
+            }
+        }
+    }
+
+    pub fn split(self, at: usize) -> (Store, Store) {
+        let at32 = at as u32;
+        match self {
+            Store::Empty => (Store::Empty, Store::Empty),
+            Store::Slice(Slice { start, len }) => (
+                Store::Slice(Slice { start, len: at32 }),
+                Store::Slice(Slice {
+                    start: start + at32,
+                    len: len - at32,
+                }),
+            ),
+            Store::Detached(Slice { start, len }) => (
+                Store::Detached(Slice { start, len: at32 }),
+                Store::Detached(Slice {
+                    start: start + at32,
+                    len: len - at32,
+                }),
+            ),
+            Store::Static(s) => (Store::Static(&s[..at]), Store::Static(&s[at..])),
+            Store::Alloc(s, i) => (
+                Store::from_slice(&s[i as usize..i as usize + at]),
+                Store::Alloc(s, i + at32),
+            ),
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(s, i) => (
+                Store::from_slice(&s[i as usize..i as usize + at]),
+                Store::Shared(s, i + at32),
+            ),
+        }
+    }
+
+    fn consume(self, amount: usize) -> (usize, Option<Store>) {
+        match self {
+            Store::Empty => (amount, None),
+            Store::Slice(slice) => {
+                let (remaining, opt) = slice.consume(amount);
+                (remaining, opt.map(Store::Slice))
+            }
+            Store::Detached(slice) => {
+                let (remaining, opt) = slice.consume(amount);
+                (remaining, opt.map(Store::Slice))
+            }
+            Store::Static(data) => {
+                if amount >= data.len() {
+                    (amount - data.len(), None)
+                } else {
+                    (0, Some(Store::Static(&data[amount..])))
+                }
+            }
+            Store::Alloc(data, index) => {
+                let left = data.len() - index as usize;
+                if amount >= left {
+                    (amount - left, None)
+                } else {
+                    (0, Some(Store::Alloc(data, index + amount as u32)))
+                }
+            }
+            #[cfg(feature = "rc-alloc")]
+            Store::Shared(data, index) => {
+                let left = data.len() - index as usize;
+                if amount >= left {
+                    (amount - left, None)
+                } else {
+                    (0, Some(Store::Shared(data, index + amount as u32)))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Slice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Slice {
+    /// data MUST be a subset of buffer
+    pub fn new(buffer: &[u8], data: &[u8]) -> Slice {
+        let offset = data.as_ptr() as usize - buffer.as_ptr() as usize;
+        // assert!(
+        //     offset <= u32::MAX as usize,
+        //     "slices should not start at more than 4GB from its beginning"
+        // );
+        // assert!(
+        //     data.len() <= u16::MAX as usize,
+        //     "slices should not be larger than 65536 bytes"
+        // );
+        Slice {
+            start: offset as u32,
+            len: data.len() as u32,
+        }
+    }
+
+    pub fn data<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
+        let start = self.start as usize;
+        let end = start + self.len();
+        &buffer[start..end]
+    }
+
+    pub fn data_opt<'a>(&self, buffer: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.start as usize;
+        let end = start + self.len();
+
+        if start <= buffer.len() && end <= buffer.len() {
+            Some(&buffer[start..end])
+        } else {
+            None
+        }
+    }
+
+    fn consume(self, amount: usize) -> (usize, Option<Slice>) {
+        if amount >= self.len() {
+            (amount - self.len(), None)
+        } else {
+            let Slice { start, len } = self;
+            (
+                0,
+                Some(Slice {
+                    start: start + (amount as u32),
+                    len: len - (amount as u32),
+                }),
+            )
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Version {
+    Unknown,
+    V10,
+    V11,
+    V20,
+}

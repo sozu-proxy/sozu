@@ -13,9 +13,9 @@
 //! bytes one uncut write produces, so a silent relocation bug fails as loudly
 //! as a panic does.
 //!
-//! TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise 0.7.2`
-//! after loosening the requirement in the root `Cargo.toml`). Every case but
-//! `single_cookie_field_control` then panics inside kawa, in `Kawa::consume`
+//! TO SEE THIS RED: build against kawa 0.7.2 from crates.io (`kawa = {
+//! version = "=0.7.2", default-features = false }` in the root `Cargo.toml`, in
+//! place of the path dependency). Every case but `single_cookie_field_control` then panics inside kawa, in `Kawa::consume`
 //! or in `Store::push_left`.
 
 use kawa::{Buffer, Kawa, Kind, OutBlock, SliceBuffer, h1::NoCallbacks};

@@ -65,13 +65,13 @@ jobs:
         run: |
           # The repo has no `[workspace.package]` table; each crate pins
           # its own `[package].version`. Validate every crate that tracks the
-          # release version — the ten workspace members plus the
+          # release version — the eleven workspace members plus the
           # out-of-workspace `crates/testing/fuzz/` crate — so a partial bump cannot ship.
           # `crates/testing/sim/` and `crates/testing/fuzz/` went unchecked until 2.2.0, which is how 2.1.1
           # shipped and then needed a follow-up commit to align `crates/testing/fuzz/`.
           set -euo pipefail
           fail=0
-          for manifest in crates/bin/Cargo.toml crates/lib/Cargo.toml crates/command/Cargo.toml crates/testing/e2e/Cargo.toml crates/testing/sim/Cargo.toml crates/poule/Cargo.toml crates/client/Cargo.toml crates/connectors/prometheus/Cargo.toml crates/connectors/pulsar/Cargo.toml crates/connectors/pki/Cargo.toml crates/testing/fuzz/Cargo.toml; do
+          for manifest in crates/bin/Cargo.toml crates/lib/Cargo.toml crates/command/Cargo.toml crates/testing/e2e/Cargo.toml crates/testing/sim/Cargo.toml crates/kawa/Cargo.toml crates/poule/Cargo.toml crates/client/Cargo.toml crates/connectors/prometheus/Cargo.toml crates/connectors/pulsar/Cargo.toml crates/connectors/pki/Cargo.toml crates/testing/fuzz/Cargo.toml; do
             v=$(grep -m1 -oP '^[[:space:]]*version[[:space:]]*=[[:space:]]*"\K[^"]+' "${manifest}" || true)
             echo "${manifest}: ${v}"
             if [ "${v}" != "${EXPECTED}" ]; then

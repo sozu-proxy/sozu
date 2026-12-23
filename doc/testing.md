@@ -83,7 +83,7 @@ catching.
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
 | **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, plus `crates/poule/test/{test,buffer}.rs` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors and `poule`, in a default cell and an `--all-features` one. `default-members` leaves four of the five out of a bare `cargo test`, so reach them with `-p` locally | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, plus `crates/poule/test/{test,buffer}.rs` and `crates/kawa/{src,tests}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` with `cargo test -p kawa --release`, in a command of its own | yes |
 | **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
@@ -312,7 +312,7 @@ cargo build --all-features --locked
 cargo +nightly fmt --all -- --check        # nightly REQUIRED (rustfmt.toml uses `ignore = [...]`)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --workspace --locked            # unit + simulation + regression guards + e2e
+cargo test --workspace --exclude kawa --locked  # unit + simulation + regression guards + e2e
 ```
 
 ### Targeted runs
@@ -1287,7 +1287,7 @@ this is the testing contract layered on top.
   behaviour updates `CHANGELOG.md` (Keep-a-Changelog). Stale docs are bugs.
 - **The full validation chain is green before pushing:** `cargo clippy
   --all-targets -- -D warnings`, `cargo +nightly fmt --all -- --check`, and
-  `cargo test --workspace --locked`. No CI clippy/fmt gate runs automatically on
+  `cargo test --workspace --exclude kawa --locked`. No CI clippy/fmt gate runs automatically on
   the per-PR path — run both locally.
 
 If a change touches a network-facing path, ask the TigerStyle question: *what

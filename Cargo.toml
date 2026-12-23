@@ -4,6 +4,7 @@ members = [
   "crates/command",
   "crates/bin",
   "crates/client",
+  "crates/kawa",
   "crates/poule",
   "crates/connectors/pki",
   "crates/connectors/prometheus",
@@ -26,6 +27,13 @@ members = [
 # `cargo clippy -p sozu-pki-connector --all-targets`. Add them here (or give
 # them their own CI job) once they have been run through this workspace's
 # `-D warnings` gate — see the note in CLAUDE.md.
+#
+# `kawa` is NOT here either, and must not be, although `sozu-lib` links it.
+# Cargo unifies features over the packages one command selects, and `kawa`
+# turns `simd` and `tolerant-parsing` on by default: selected here, it would
+# hand the tolerant H1 parser to the `sozu` of a bare `cargo build`. Left out,
+# `sozu-lib` alone chooses its features. For the same reason a `--workspace`
+# command takes `--exclude kawa`, and `kawa` is tested with `-p kawa`.
 default-members = [
   "crates/lib",
   "crates/command",
@@ -66,7 +74,7 @@ hyper-util = "^0.1.22"
 idna = "^1.1.0"
 itoa = "^1.0.19"
 jemallocator = "^0.5.4"
-kawa = { version = "^0.7.3", default-features = false }
+kawa = { version = "^2.3.8", path = "crates/kawa", default-features = false }
 lapin = { version = "^4.13.0", default-features = false }
 libc = "^0.2.192"
 log = "^0.4.35"

@@ -1545,11 +1545,12 @@ mod tests {
 
     /// A backend response status line is wire data, not a Sōzu-side invariant.
     ///
-    /// kawa 0.7.1 reads the status with `take(3)` followed by
-    /// `str::parse::<u16>()` and applies no range check
-    /// (`kawa/src/protocol/h1/parser/primitives.rs:194-203`); the
-    /// `Kind::Response` arm stores the resulting `code` verbatim
-    /// (`.../h1/parser/mod.rs:249-258`). `"000".parse::<u16>()` is `Ok(0)`, so
+    /// kawa reads the status with `take(3)` followed by `str::parse::<u16>()`
+    /// and applies no range check (`http_status`,
+    /// `crates/kawa/src/protocol/h1/parser/primitives.rs`); the
+    /// `Kind::Response` arm of `h1::parse`
+    /// (`crates/kawa/src/protocol/h1/parser/mod.rs`) stores the resulting
+    /// `code` verbatim. `"000".parse::<u16>()` is `Ok(0)`, so
     /// a backend that answers `HTTP/1.1 000 …` drives `code == 0` through
     /// [`HttpContext::on_response_headers`] into `context.status` and then into
     /// the status bucketer at the top of [`Stream::generate_access_log`], which

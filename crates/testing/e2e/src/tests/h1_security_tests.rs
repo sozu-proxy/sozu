@@ -685,9 +685,9 @@ fn test_h1_oversized_headers() {
 // (CleverCloud/kawa#31), before any callback of Sōzu's runs, so the request
 // is answered 400 and never reaches a backend.
 //
-// TO SEE THIS RED: pin kawa 0.7.2 (`cargo update -p kawa --precise 0.7.2`
-// after loosening the requirement in the root `Cargo.toml`). Every request
-// below then reaches the backend.
+// TO SEE THIS RED: build against kawa 0.7.2 from crates.io (`kawa = {
+// version = "=0.7.2", default-features = false }` in the root `Cargo.toml`, in
+// place of the path dependency). Every request below then reaches the backend.
 // =========================================================================
 
 /// Send each of `requests` on a connection of its own and require, for each,
