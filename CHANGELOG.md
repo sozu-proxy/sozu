@@ -234,6 +234,13 @@
 
 - A response that follows an interim one (`100 Continue`, `103 Early Hints`) carries the response headers its frontend sets: `Strict-Transport-Security` from `hsts`, and the entries of `headers` whose `position` is `response`. Sōzu applied them once, to the first head the backend sent, so the interim response left with them and the final one without: a browser never saw the HSTS policy on a page that came with early hints, and a backend header the frontend removes was only removed from the interim response. The final response now takes all of them. An interim one takes none of the headers they add, and loses those they remove or replace, however many the backend sends. A `101 Switching Protocols` is a final response. Covered by `test_hsts_after_interim_responses` and `test_response_headers_around_an_interim_response_h1_h1`.
 
+<!-- changelog-slot:answer-template-head -->
+
+### Fixed
+
+- A custom answer page that carries a `Host` line, the same `Content-Length` twice, or a `Content-Length` next to a `Transfer-Encoding` that is not `chunked`, no longer panics the process that compiles it. For a page of `answers`, `answer_NNN` or an answer file, that process is the main one, which checks the page before any worker receives it, when it loads the configuration or the saved state and on each `sozu cluster add` or listener command; for the `redirect_template` of a frontend, it was the worker, on every request that reached that frontend. The first two kinds of line are now left out of the page. A page of the third kind is refused, as one with a chunked body already was, because nothing delimits what it sends. Covered by `template_new_drops_the_lines_kawa_elides`.
+- The body of a custom answer page is sent whole, whatever `Content-Length` its author wrote. Sōzu writes line endings as CRLF and sends the length of the result, but first cut the body at the written value: a file saved with LF line endings and its own length lost one byte per line of its body, and a page lengthened without updating the header lost what had been added. The part of a body that was cut was not read either. A page that has a mistake there loaded before and is now refused, and with it the listener or the cluster that carries it: a placeholder that is not allowed there, such as `%RETRY_AFTER`, or one already used, such as a second `%REDIRECT_LOCATION`. Check custom pages before upgrading (`sozu config check` does not compile them). Covered by `template_content_length_never_cuts_the_body`.
+
 <!-- changelog-slot:h2-unreadable-target -->
 
 ### Security

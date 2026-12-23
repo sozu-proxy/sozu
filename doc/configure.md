@@ -4923,13 +4923,17 @@ Sōzu adds neither to a custom template, which is sent with the headers it was
 written with. A template whose body is plain text should say
 `Content-Type: text/plain`, or a `&` in a route is shown as `&amp;`.
 
-When the template carries a `Content-Length: <N>` header, the engine recomputes
-the value from the actual rendered body size after `%`-substitutions — so a
-literal value that drifted from the body length cannot land on the wire (RFC
-9110 §8.6 / RFC 7230 §3.3.2 anti- smuggling). Templates that omit
-`Content-Length` keep the byte-for-byte shape they were written with; nothing is
-synthesised. Operators who want a Content-Length include one; those who rely on
-`Connection: close` for body framing get a clean header-only response.
+The body is everything after the first empty line of the template, and it is
+always sent whole. When the template carries a `Content-Length: <N>` header, the
+engine recomputes the value from the actual rendered body size after
+`%`-substitutions and the conversion of line endings to CRLF, so `<N>` can be
+any number: a literal value that drifted from the body length neither lands on
+the wire (RFC 9110 §8.6 / RFC 7230 §3.3.2 anti-smuggling) nor cuts the body.
+Nothing is synthesised in a template that omits `Content-Length`. Operators who
+want a Content-Length include one; those who rely on `Connection: close` for
+body framing get a clean header-only response. A `Transfer-Encoding` header is
+refused when the body is chunked, or when a `Content-Length` comes with it. A
+`Host` line is left out of the answer.
 
 When a template carries `Connection: close`, the response will close an
 HTTP/1.1 frontend connection after delivery; a custom template without that

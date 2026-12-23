@@ -215,9 +215,10 @@ impl fmt::Debug for Template {
 }
 
 impl Template {
-    /// Sanitize the template (CR → CRLF), parse it as an HTTP/1.1 response,
-    /// validate every `%VAR` against the variable set, and pre-bake the
-    /// block sequence so [`Template::fill`] only needs to swap `Store`s.
+    /// Sanitize the template (CR → CRLF), parse its head as the one of an
+    /// HTTP/1.1 response, validate every `%VAR` against the variable set, and
+    /// pre-bake the block sequence so [`Template::fill`] only needs to swap
+    /// `Store`s.
     fn new(
         status: Option<u16>,
         answer: &str,
@@ -254,10 +255,20 @@ impl Template {
             .replace('\n', "\r\n")
             .into_bytes();
 
+        // kawa reads the head only, and what follows the first empty line is
+        // the body, whole. A `Content-Length` in the template does not
+        // delimit it: `fill` writes the length of what is sent, so the
+        // literal may be out of date, or count the line endings before the
+        // step above. A body kawa cut where it says would lose its last bytes.
         let len = answer.len();
+        let head_len = answer
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .map_or(len, |index| index + 4);
         let mut kawa = Kawa::new(Kind::Response, Buffer::new(SharedBuffer(Rc::from(answer))));
-        kawa.storage.end = len;
+        kawa.storage.end = head_len;
         kawa::h1::parse(&mut kawa, &mut NoCallbacks);
+        kawa.storage.end = len;
         if !kawa.is_main_phase() {
             return Err(TemplateError::InvalidTemplate(kawa.parsing_phase));
         }
@@ -299,6 +310,29 @@ impl Template {
         // `mux::stream::generate_access_log`, which is what that catch-all is
         // for.
         let buf = kawa.storage.buffer();
+        // A 1xx, a 204 and a 304 have no content (RFC 9110 §15), and one that
+        // follows their head would be read as the next response.
+        let body = match resolved_status {
+            100..=199 | 204 | 304 => &[],
+            _ => &buf[head_len..],
+        };
+        let body_blocks = [
+            (!body.is_empty()).then(|| {
+                Block::Chunk(Chunk {
+                    data: Store::new_slice(buf, body),
+                })
+            }),
+            // A body of known length ends the message by itself; without a
+            // length, the caller closes the message.
+            (!body.is_empty() && matches!(kawa.body_size, BodySize::Length(_))).then_some(
+                Block::Flags(Flags {
+                    end_body: true,
+                    end_chunk: false,
+                    end_header: false,
+                    end_stream: true,
+                }),
+            ),
+        ];
         let mut blocks = VecDeque::new();
         let mut header_replacements = Vec::new();
         let mut body_replacements = Vec::new();
@@ -323,22 +357,44 @@ impl Template {
         // specific Content-Length include it in their template; those
         // who don't get the bytes they wrote.
         let mut content_length_seen = false;
+        // A line kawa elided keeps its value unless it is the first `Host`,
+        // and its name is gone: beside a `Transfer-Encoding`, it is taken for
+        // the `Content-Length` kawa drops there.
+        let mut elided_value_seen = false;
+        let mut transfer_encoding_seen = false;
         // How this template's body escapes what is substituted into it. The
         // headers come before the body in the block sequence, so the answer is
         // settled when the first body chunk is walked. No `Content-Type` line:
         // markup. Lines that disagree: markup as well, which is the escaping a
         // browser needs if it ends up rendering the body.
         let mut body_escape: Option<BodyEscape> = None;
-        for mut block in kawa.blocks.into_iter() {
+        for mut block in kawa
+            .blocks
+            .into_iter()
+            .chain(body_blocks.into_iter().flatten())
+        {
             match &mut block {
                 Block::ChunkHeader(_) => return Err(TemplateError::UnsupportedStreaming),
                 Block::Flags(Flags {
-                    end_header: true, ..
+                    end_header: true,
+                    end_stream,
+                    ..
                 }) => {
+                    // `Content-Length: 0` above a body: kawa ended the message
+                    // with its head.
+                    *end_stream &= body.is_empty();
                     blocks.push_back(block);
                 }
                 Block::StatusLine | Block::Cookies | Block::Flags(_) => {
                     blocks.push_back(block);
+                }
+                // kawa empties the name of a line it takes out of a message:
+                // `Host`, a `Content-Length` that repeats the one before it,
+                // and any `Content-Length` beside a `Transfer-Encoding`. No
+                // converter writes such a line, and its name has no bytes to
+                // read.
+                Block::Header(pair) if pair.is_elided() => {
+                    elided_value_seen |= !pair.val.is_empty();
                 }
                 Block::Header(Pair { key, val }) => {
                     let val_data = val.data(buf);
@@ -348,6 +404,7 @@ impl Template {
                     {
                         keep_alive = false;
                     }
+                    transfer_encoding_seen |= compare_no_case(key_data, b"transfer-encoding");
                     if compare_no_case(key_data, b"content-type") {
                         let declared = BodyEscape::of_media_type(val_data);
                         body_escape = Some(match body_escape {
@@ -476,6 +533,14 @@ impl Template {
                     }
                 }
             }
+        }
+        // The only length was elided: a `Transfer-Encoding` that is not chunked
+        // contradicts it, and nothing would delimit the answer.
+        if transfer_encoding_seen && elided_value_seen && !content_length_seen {
+            return Err(TemplateError::InvalidSizeInfo(kawa.body_size));
+        }
+        if matches!(kawa.body_size, BodySize::Length(_)) {
+            kawa.parsing_phase = ParsingPhase::Terminated;
         }
         kawa.blocks = blocks;
         // Post (replacement bookkeeping): every replacement we recorded points
@@ -1961,6 +2026,117 @@ mod tests {
             ),
             "rendered body must contain the substituted ROUTE variable"
         );
+    }
+
+    /// What a filled template would send: its headers, its body, and whether
+    /// its last block, and no other, ends the message.
+    fn rendered(answer: &str) -> (Vec<(String, String)>, String, bool) {
+        let template = Template::new(None, answer, &[]).expect("template must compile");
+        let filled = template.fill(&[], &mut Vec::new());
+        let buf = filled.storage.buffer();
+        let text = |store: &kawa::Store| String::from_utf8_lossy(store.data(buf)).into_owned();
+        let mut headers = Vec::new();
+        let mut body = String::new();
+        let mut ends = Vec::new();
+        for (index, block) in filled.blocks.iter().enumerate() {
+            match block {
+                kawa::Block::Header(kawa::Pair { key, val }) => {
+                    headers.push((text(key), text(val)));
+                }
+                kawa::Block::Chunk(kawa::Chunk { data }) => body.push_str(&text(data)),
+                kawa::Block::Flags(kawa::Flags {
+                    end_stream: true, ..
+                }) => ends.push(index),
+                _ => {}
+            }
+        }
+        (headers, body, ends == [filled.blocks.len() - 1])
+    }
+
+    fn header(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
+    }
+
+    /// kawa takes the `Host` line out of a response, and the second of two
+    /// equal `Content-Length` lines, by emptying the name of the header. An
+    /// operator can write either in a template, and reading that name
+    /// panicked the process that compiled it.
+    #[test]
+    fn template_new_drops_the_lines_kawa_elides() {
+        for host in ["Host: a.test\r\n", "Host: a.test\r\nHost: b.test\r\n"] {
+            let answer = format!("HTTP/1.1 503 Busy\r\n{host}Connection: close\r\n\r\nbusy");
+            assert_eq!(
+                rendered(&answer),
+                (
+                    vec![header("Connection", "close")],
+                    "busy".to_owned(),
+                    false
+                ),
+                "{host:?}"
+            );
+        }
+        let repeated = "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbusy";
+        assert_eq!(
+            rendered(repeated),
+            (vec![header("Content-Length", "4")], "busy".to_owned(), true)
+        );
+        for undelimited in [
+            "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nbusy",
+            "HTTP/1.1 503 Busy\r\nTransfer-Encoding: gzip\r\nContent-Length: 4\r\n\r\nbusy",
+            "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nTransfer-Encoding: gzip\r\n\r\nbusy",
+        ] {
+            assert!(
+                Template::new(None, undelimited, &[]).is_err(),
+                "{undelimited:?} must be refused"
+            );
+        }
+    }
+
+    /// The body is sent whole, with its own length, whatever the template's
+    /// `Content-Length` says: a page saved with LF line endings and the
+    /// length of that file lost one byte per line, and one lengthened
+    /// without its header lost what was added.
+    #[test]
+    fn template_content_length_never_cuts_the_body() {
+        for (body, sent) in [
+            ("one\ntwo\nend", "one\r\ntwo\r\nend"),
+            ("one\r\ntwo\r\nend", "one\r\ntwo\r\nend"),
+            ("\n\nend\n", "\r\n\r\nend\r\n"),
+            ("one line", "one line"),
+            ("", ""),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                for literal in [0, 1, body.len(), sent.len(), 1000] {
+                    let answer =
+                        format!("HTTP/1.1 503 Busy{eol}Content-Length: {literal}{eol}{eol}{body}");
+                    let (headers, rendered, ended) = rendered(&answer);
+                    assert_eq!(rendered, sent, "{answer:?}");
+                    assert_eq!(
+                        headers,
+                        [header("Content-Length", &sent.len().to_string())],
+                        "{answer:?}"
+                    );
+                    // An empty body of announced length has nothing to end it
+                    // here: `ensure_default_answer_end_stream` does.
+                    assert!(ended || body.is_empty(), "{answer:?}");
+                }
+                let closed = format!("HTTP/1.1 503 Busy{eol}Connection: close{eol}{eol}{body}");
+                assert_eq!(rendered(&closed).1, sent, "{closed:?}");
+            }
+        }
+    }
+
+    /// A status without content keeps none, whatever follows its head.
+    #[test]
+    fn template_without_content_drops_its_body() {
+        for status in [103, 204, 304] {
+            let answer = format!("HTTP/1.1 {status} Test\r\nX-A: b\r\n\r\nignored");
+            assert_eq!(
+                rendered(&answer),
+                (vec![header("X-A", "b")], String::new(), true),
+                "{answer:?}"
+            );
+        }
     }
 
     /// Header-only variable referenced from the body must error at compile
