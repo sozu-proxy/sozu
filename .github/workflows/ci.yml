@@ -431,6 +431,10 @@ jobs:
       # four CPUs one stop took 355 ms. It runs alone afterwards, at the
       # default thread count it has always passed at.
       - name: Test sozu-e2e
+        env:
+          # These builds must link the strict H1 parser, the one Sōzu ships
+          # (`kawa_parser_is_tolerant` in `h1_security_tests.rs`).
+          SOZU_E2E_REQUIRE_STRICT_H1_PARSER: "1"
         run: |
           cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests:: --skip tests::tests::test_issue_810_timeout --test-threads=16
           cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --exact tests::tests::test_issue_810_timeout

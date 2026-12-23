@@ -5604,6 +5604,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "kafka-protocol",
+ "kawa",
  "lapin",
  "libc",
  "magnetar-driver",

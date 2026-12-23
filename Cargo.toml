@@ -33,7 +33,8 @@ members = [
 # turns `simd` and `tolerant-parsing` on by default: selected here, it would
 # hand the tolerant H1 parser to the `sozu` of a bare `cargo build`. Left out,
 # `sozu-lib` alone chooses its features. For the same reason a `--workspace`
-# command takes `--exclude kawa`, and `kawa` is tested with `-p kawa`.
+# command takes `--exclude kawa`, or it builds and tests a `sozu` with the
+# tolerant parser, and `kawa` is tested with `-p kawa`.
 default-members = [
   "crates/lib",
   "crates/command",
