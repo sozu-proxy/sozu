@@ -346,7 +346,7 @@ pub fn print_metrics(aggregated_metrics: &AggregatedMetrics) -> Result<(), Displ
 
     // workers
     for (worker_id, worker) in aggregated_metrics.workers.iter() {
-        if !worker.clusters.is_empty() && !worker.proxy.is_empty() {
+        if worker_has_metrics(worker) {
             println!("\nWorker {worker_id}\n=========");
             print_worker_metrics(worker)?;
         }
@@ -359,6 +359,13 @@ pub fn print_metrics(aggregated_metrics: &AggregatedMetrics) -> Result<(), Displ
     }
 
     Ok(())
+}
+
+/// A worker section is printed as soon as it carries any metric. Worker
+/// replies legitimately leave one half empty: `--no-clusters` returns only
+/// `proxy`, while `-k <cluster>` and `-b <backend>` return only `clusters`.
+fn worker_has_metrics(worker: &WorkerMetrics) -> bool {
+    !worker.proxy.is_empty() || !worker.clusters.is_empty()
 }
 
 fn print_proxy_metrics(proxy_metrics: &BTreeMap<String, FilteredMetrics>) {
@@ -1808,11 +1815,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::proto::command::{
-        ClientAuthMode, HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, PathRule,
-        RequestHttpFrontend, ResponseContent, SocketAddress, WorkerResponses,
+        ClientAuthMode, ClusterMetrics, FilteredMetrics, HeaderMatchKind, HeaderPredicate,
+        HttpsListenerConfig, PathRule, RequestHttpFrontend, ResponseContent, SocketAddress,
+        WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
     };
 
-    use super::{cluster_http_frontends_table, http_frontends_table};
+    use super::{cluster_http_frontends_table, http_frontends_table, worker_has_metrics};
 
     const CA_PEM_SENTINEL: &str = "CLIENT_CA_PEM_BODY_SENTINEL";
     const CRL_PEM_SENTINEL: &str = "CLIENT_CRL_PEM_BODY_SENTINEL";
@@ -1825,6 +1833,76 @@ mod tests {
             client_ca_crls: crls.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    fn count_metric(value: i64) -> FilteredMetrics {
+        FilteredMetrics {
+            inner: Some(Inner::Count(value)),
+        }
+    }
+
+    /// What a worker answers to `metrics get --no-clusters`: proxy metrics
+    /// and an empty `clusters` map.
+    fn proxy_only_worker() -> WorkerMetrics {
+        WorkerMetrics {
+            proxy: BTreeMap::from([("requests".to_owned(), count_metric(42))]),
+            clusters: BTreeMap::new(),
+        }
+    }
+
+    /// What a worker answers to `metrics get -k <cluster>` or `-b <backend>`:
+    /// cluster metrics and an empty `proxy` map.
+    fn clusters_only_worker() -> WorkerMetrics {
+        WorkerMetrics {
+            proxy: BTreeMap::new(),
+            clusters: BTreeMap::from([(
+                "cluster-a".to_owned(),
+                ClusterMetrics {
+                    cluster: BTreeMap::from([("requests".to_owned(), count_metric(7))]),
+                    backends: Vec::new(),
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn worker_with_only_proxy_metrics_is_printed() {
+        // Regression: `sozu metrics get --no-clusters -w` hid every worker
+        // because `print_metrics` required proxy AND cluster metrics.
+        let worker = proxy_only_worker();
+        assert!(worker.clusters.is_empty());
+        assert!(
+            worker_has_metrics(&worker),
+            "a worker with proxy metrics only must be printed"
+        );
+    }
+
+    #[test]
+    fn worker_with_only_cluster_metrics_is_printed() {
+        // Regression: `sozu metrics get -w -k <cluster>` (and `-b <backend>`)
+        // hid every worker because the worker's `proxy` map is empty.
+        let worker = clusters_only_worker();
+        assert!(worker.proxy.is_empty());
+        assert!(
+            worker_has_metrics(&worker),
+            "a worker with cluster metrics only must be printed"
+        );
+    }
+
+    #[test]
+    fn worker_with_both_metric_kinds_is_printed() {
+        let mut worker = proxy_only_worker();
+        worker.clusters = clusters_only_worker().clusters;
+        assert!(worker_has_metrics(&worker));
+    }
+
+    #[test]
+    fn worker_without_any_metric_is_not_printed() {
+        // An empty worker would only produce a bare "Worker N" header.
+        assert!(!worker_has_metrics(&WorkerMetrics {
+            proxy: BTreeMap::new(),
+            clusters: BTreeMap::new(),
+        }));
     }
 
     #[test]
