@@ -75,7 +75,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 # Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) files.
+See the [CONTRIBUTING.md](../../CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) files of Sōzu.
 
 # License
 

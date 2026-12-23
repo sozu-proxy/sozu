@@ -181,7 +181,7 @@ fn the_guard_refuses_the_lines_that_shipped_the_test_key() {
     }
     for accepted in [
         "cp -p crates/command/assets/custom_404.html %{buildroot}%{_datadir}/%{name}/html/404.html",
-        "    install -Dm644 \"crates/lib/assets/$file\" \"$pkgdir/etc/sozu/html/$file\"",
+        "    install -Dm644 \"crates/command/assets/custom_$file\" \"$pkgdir/etc/sozu/html/$file\"",
         "  for file in 404.html 503.html; do",
         "mkdir -p %{buildroot}%{_datadir}/%{name}/html",
         // A comment installs nothing.

@@ -12,6 +12,8 @@ for first contributors, please check them out!
 Most of the discussion around the project happens in the [issues](https://github.com/sozu-proxy/sozu/issues),
 so please check the list there.
 
+Everyone who takes part in the project follows the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## Navigating the source
 
 The proxy is designed to have a minimal core that you drive through external tooling.

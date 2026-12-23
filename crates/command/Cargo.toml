@@ -22,8 +22,6 @@ include = [
   "src/**/*",
   "assets/certificate.pem",
   "assets/key.pem",
-  "assets/404.html",
-  "assets/503.html",
 ]
 
 [dependencies]

@@ -32,11 +32,15 @@ crates/testing/fuzz/coverage/
 # lowercase-hex name, so seed files are unaffected.
 crates/testing/fuzz/corpus/*/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]
 
+### Connectors ###
+# The local configuration of a connector, which can hold a token; the tracked
+# sample is `example.config.toml`.
+crates/connectors/*/config.toml
+
 ### Python ###
-# `.github/scripts/check_doc_citations.py` is the only Python in the tree.
-# Running it leaves no cache — CPython never caches `__main__` — but
-# importing it does, which is what any editor, linter or REPL poking at it
-# will do.
+# Running `.github/scripts/check_doc_citations.py` leaves no cache — CPython
+# never caches `__main__` — but importing it does, which is what any editor,
+# linter or REPL poking at it will do.
 __pycache__/
 
 ### Claude/Codex ###

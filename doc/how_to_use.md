@@ -254,7 +254,7 @@ To build with another crypto provider (`crypto-aws-lc-rs` by default), for insta
 
 ### Using a custom `config.toml` configuration file
 
-The default configuration for sozu can be found in `../os-build/docker/config.toml`.
+The default configuration for sozu can be found in [`os-build/config.toml`](../os-build/config.toml).
 If `/my/custom/config.toml` is the path and name of your custom configuration file, you can start your sozu container with this in a volume to override the default configuration (note that only the directory path of the custom config file is used in this command):
 
     docker run -v /my/custom:/etc/sozu sozu

@@ -1443,19 +1443,19 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: sozu-${{ matrix.provider }}
-          path: .github/workflows
+          path: ci/bench
 
       - name: Download bombardier
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: bombardier
-          path: .github/workflows
+          path: ci/bench
 
       - name: Download lagging_server
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: lagging_server
-          path: .github/workflows
+          path: ci/bench
 
       - name: Host mapping sozu.io domains
         if: runner.environment == 'github-hosted'
@@ -1466,21 +1466,21 @@ jobs:
           sudo echo "0.0.0.0 ecdsa.sozu.io" | sudo tee -a /etc/hosts
 
       - name: Generate TLS key rsa 2048
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: |
           openssl req -newkey rsa:2048 -nodes -keyout rsa-2048.key -out rsa-2048.csr -config rsa-2048.cnf
           openssl x509 -req -days 365 -in rsa-2048.csr -signkey rsa-2048.key -out rsa-2048.pem -extensions req_ext -extfile rsa-2048.cnf
           openssl x509 -in rsa-2048.pem -noout -checkhost rsa-2048.sozu.io
 
       - name: Generate TLS key rsa 4096
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: |
           openssl req -newkey rsa:4096 -nodes -keyout rsa-4096.key -out rsa-4096.csr -config rsa-4096.cnf
           openssl x509 -req -days 365 -in rsa-4096.csr -signkey rsa-4096.key -out rsa-4096.pem -extensions req_ext -extfile rsa-4096.cnf
           openssl x509 -in rsa-4096.pem -noout -checkhost rsa-4096.sozu.io
 
       - name: Generate TLS key ecdsa
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: |
           openssl ecparam -name prime256v1 -genkey -out ecdsa.key
           openssl req -new -key ecdsa.key -out ecdsa.csr -config ecdsa.cnf
@@ -1491,7 +1491,7 @@ jobs:
       # Linux) instead of installing them into the system CA store. Each cert is self-signed (its
       # own CA), so bundling the three leaf certs together is sufficient.
       - name: Build local CA bundle for bombardier
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: cat rsa-2048.pem rsa-4096.pem ecdsa.pem > sozu-bench-ca-bundle.pem
 
       - name: Set up Python
@@ -1500,16 +1500,16 @@ jobs:
           python-version: 3.12
 
       - name: Fix rights
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: |
           chmod +x bombardier
           chmod +x lagging_server
           chmod +x sozu
 
       - name: Launch bench
-        working-directory: .github/workflows
+        working-directory: ci/bench
         env:
-          SSL_CERT_FILE: ${{ github.workspace }}/.github/workflows/sozu-bench-ca-bundle.pem
+          SSL_CERT_FILE: ${{ github.workspace }}/ci/bench/sozu-bench-ca-bundle.pem
         run: python bench.py
 
   bench-logs:
@@ -1532,10 +1532,10 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: bench_logger
-          path: .github/workflows
+          path: ci/bench
 
       - name: Fix rights
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: chmod +x bench_logger
 
       - name: Set up Python
@@ -1544,7 +1544,7 @@ jobs:
           python-version: 3.12
 
       - name: Bench logs
-        working-directory: .github/workflows
+        working-directory: ci/bench
         run: python bench_logs.py
 
   # ┌──────────────────────────────────────────────────────────────┐
