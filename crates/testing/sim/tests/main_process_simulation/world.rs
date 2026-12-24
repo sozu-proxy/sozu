@@ -22,8 +22,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    LEASED_BY_SOME, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS,
-    STOP_GIVEN_UP, UNDONE_LATE, UPGRADED,
+    LEASED_BY_SOME, LISTENS_AGAIN, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED,
+    NONE_STARTS, STOP_GIVEN_UP, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{
@@ -99,6 +99,16 @@ pub struct Client {
     pub waiting: Option<Waiting>,
 }
 
+impl Client {
+    /// The worker that it had replaced, while it waits for the end of that.
+    pub fn upgrades(&self) -> Option<WorkerId> {
+        match &self.waiting {
+            Some(Waiting::Upgrade(upgrade)) => Some(upgrade.worker),
+            _ => None,
+        }
+    }
+}
+
 pub struct World {
     pub machine: Rc<Machine>,
     pub hub: CommandHub,
@@ -128,6 +138,8 @@ pub struct World {
     /// The workers that a client had replaced since the last rest, and how many
     /// processes had been launched by the first time.
     upgraded: BTreeMap<WorkerId, u32>,
+    /// Those whose client left before it was told of the end.
+    pub abandoned: BTreeSet<WorkerId>,
     /// What the main process had yet to see through when the last turn began.
     doubts: Unsettled,
     /// The same, since that turn ended.
@@ -182,6 +194,7 @@ impl World {
             were_there: BTreeSet::new(),
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
+            abandoned: BTreeSet::new(),
             doubts: Unsettled::default(),
             unsettled: Unsettled::default(),
             is_stirred: true,
@@ -250,6 +263,7 @@ impl World {
         self.stop = None;
         self.has_a_start();
         self.upgraded.clear();
+        self.abandoned.clear();
         self.excused.clear();
         self.has_booted();
     }
@@ -611,11 +625,20 @@ impl World {
                 }
             }
         }
-        let upkeep = unsettled
-            .unanswered
-            .iter()
-            .filter(|order| self.tasks[&parts_of(order).1] == Task::Upkeep);
-        self.upkeep.extend(upkeep.cloned());
+        for order in &unsettled.unanswered {
+            let (worker, task, _) = parts_of(order);
+            if self.tasks[&task] != Task::Upkeep {
+                continue;
+            }
+            self.upkeep.insert(order.to_owned());
+            if self.doubts.deaf_workers.contains(&worker) {
+                assert!(
+                    !self.machine.is_stopping.get(),
+                    "worker {worker} is asked to listen again while all stop"
+                );
+                sometimes!(!self.is_waited_for(worker), LISTENS_AGAIN);
+            }
+        }
     }
 
     /// Whether the main process has a reason not to hand over in this turn: something
@@ -658,9 +681,19 @@ impl World {
         }
     }
 
+    /// Whether a client waits for the replacement of `worker`.
+    fn is_waited_for(&self, worker: WorkerId) -> bool {
+        let mut clients = self.clients.values();
+        clients.any(|client| client.upgrades() == Some(worker))
+    }
+
     /// The main process has the worker `old` leave, since a client had it replaced.
     fn check_replacement(&self, old: WorkerId) {
-        let launches = self.upgraded.get(&old).expect("nobody had it replaced");
+        assert!(
+            self.is_waited_for(old) || self.abandoned.contains(&old),
+            "worker {old} is replaced, and nobody asked for it, or was told that it is not"
+        );
+        let launches = self.upgraded[&old];
         let workers = self.machine.workers.borrow();
         let mut new = workers.range(launches + 1..);
         assert!(
@@ -1186,8 +1219,24 @@ impl World {
     /// client or the end of a worker can bring.
     fn check_rest(&mut self) {
         let unsettled = &self.unsettled;
+        let workers = self.machine.workers.borrow();
+        for deaf in unsettled
+            .deaf_workers
+            .iter()
+            .filter(|_| self.stop.is_none())
+        {
+            let orders = self
+                .upkeep
+                .iter()
+                .filter(|order| parts_of(order).0 == *deaf);
+            let last = orders.max_by_key(|order| parts_of(order));
+            let worker = &workers[&self.machine.number(*deaf)];
+            assert!(
+                last.is_none_or(|order| !worker.done.contains(order)),
+                "worker {deaf} answers, and is not asked to listen again"
+            );
+        }
         if !unsettled.unanswered.is_empty() {
-            let workers = self.machine.workers.borrow();
             let swallowed = |order| workers.values().any(|worker| worker.has_swallowed(order));
             for order in &unsettled.unanswered {
                 assert!(swallowed(order), "{order} was answered, or never sent");
@@ -1214,10 +1263,10 @@ impl World {
         self.tasks.clear();
         self.upkeep.clear();
         self.upgraded.clear();
+        self.abandoned.clear();
 
         let our_hashes = hashes(&self.hub.state);
         let wanted = active_listeners(&self.hub.state);
-        let workers = self.machine.workers.borrow();
         let mut running = 0;
         for session in self.hub.workers.values() {
             let number = self.machine.number(session.id);

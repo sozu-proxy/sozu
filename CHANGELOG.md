@@ -193,6 +193,12 @@
 
 - A worker that cannot start, because the memory for its buffers is missing for example, is launched again after a pause: one second, then twice as long each time, up to 30 seconds. The main process launched another one at once, tens of times per second: it kept a core busy and filled the log. The pause ends as soon as a worker is ready. A worker that ends after it was ready is still replaced at once.
 
+<!-- changelog-slot:worker-frozen-during-its-upgrade -->
+
+### Fixed
+
+- A worker that is frozen while `sozu upgrade --worker` waits for its listening sockets, for longer than two `worker_timeout`, serves again once it wakes up. It gave these sockets away when it came to the order, after the main process had given the upgrade up: it then stayed `RUNNING` and accepted no connection any more, until someone asked for its upgrade again. The main process now has it listen again as soon as it answers, and the failure of the upgrade says what to expect.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

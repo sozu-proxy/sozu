@@ -132,6 +132,11 @@ command fan-out, the same configuration and runtime command refusals apply.
 Retry `sozu upgrade --worker` with the original worker ID to continue
 recovery. During shutdown, the main retains the child and waits for its exit.
 
+A worker that says nothing for two `worker_timeout`, because it is frozen for
+example, is not upgraded: the command fails, and says that this worker may accept
+no new connection. The worker gives its listening sockets away when it wakes up,
+and the main asks it to listen again as soon as it answers.
+
 <a id="first-hot-upgrade-from-221"></a>
 
 ### First transition from 2.2.1

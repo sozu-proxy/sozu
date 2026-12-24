@@ -395,8 +395,8 @@ impl World {
         }
     }
 
-    /// The main process gave up on an upgrade before it knew where the listening
-    /// sockets are, or whether the replacement runs. It says so, and only another
+    /// The main process gave up on an upgrade before it knew whether the replacement
+    /// runs, or where the listening sockets of a worker that says nothing are. Another
     /// upgrade of the same worker finds out, or a stop.
     pub fn client_retries_upgrade(&mut self) {
         if self.stop.is_some() {
@@ -512,7 +512,8 @@ impl World {
             .collect();
         let id = self.machine.rng.borrow_mut().pick(&ids).copied();
         if let Some(id) = id {
-            self.clients.remove(&id);
+            let client = self.clients.remove(&id).expect("a client");
+            self.abandoned.extend(client.upgrades());
             self.machine.note(Event::Left { client: id });
             self.is_stirred = true;
         }

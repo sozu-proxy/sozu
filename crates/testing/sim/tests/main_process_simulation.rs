@@ -22,7 +22,8 @@
 //!    the configuration says, but for the replacements under way. A new worker gets the
 //!    listening sockets of the one that it replaces, and no other descriptor.
 //! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
-//!    fails for a reason only, and the old one then listens again.
+//!    fails for a reason only, and the old one then listens again. One that says nothing
+//!    does as soon as it answers.
 //! 8. A new main process knows all that the old one had to see through. If it does
 //!    not take over, the old one goes on.
 //! 9. The main process stops once its workers have ended, and stays, and says so, when
@@ -93,6 +94,7 @@ const SUPERSEDED: &str = "a change stays because a newer one on the same object 
 const UNDONE_LATE: &str = "a worker got from the main process a change that nobody accepts";
 const NEVER_ANSWERED: &str = "the main process waits for a worker until this one leaves";
 const UPGRADED: &str = "a worker is replaced on order";
+const LISTENS_AGAIN: &str = "a worker is asked to listen again after its upgrade was given up";
 const MAIN_UPGRADED: &str = "the main process is replaced while it waits for answers";
 const MAIN_KEPT: &str = "the new main process is ready, and the old one stays";
 const MAIN_STOPPED: &str = "the main process stops after its workers";
@@ -245,6 +247,7 @@ impl Model for World {
             UNDONE_LATE,
             NEVER_ANSWERED,
             UPGRADED,
+            LISTENS_AGAIN,
             MAIN_UPGRADED,
             MAIN_KEPT,
             MAIN_STOPPED,

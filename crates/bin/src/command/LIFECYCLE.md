@@ -823,6 +823,16 @@ stays marked and an explicit worker upgrade retry can reconcile it. The
 supervisor does not issue another `ReturnListenSockets` while the previous
 return is unresolved.
 
+A worker that answered neither in time still runs, and gives its listening
+sockets away when it comes to the order (`WorkerSession::may_be_deaf`). The
+client is told that this worker may accept no new connection. As soon as the
+worker answers anything, `recover_listeners`
+(`crates/bin/src/command/upgrade.rs`) sends the barrier again, then closes what
+the SCM endpoint holds and has the worker listen again, as after any other failed
+upgrade. This recovery has no client: its outcome goes to the log. It counts as
+an upgrade of the worker, so another one is refused until it is over. A
+supervisor that is told to stop leaves such a worker as it is.
+
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol
 and listener-key manifest captured when it dispatched the return request.

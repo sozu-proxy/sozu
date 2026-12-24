@@ -31,7 +31,7 @@ use crate::{
         },
         sessions::{
             ClientSession, ClientSessionSnapshot, ListenerHandoffRecovery, OptionalClient,
-            WorkerSessionSnapshot,
+            WorkerSession, WorkerSessionSnapshot,
         },
         tasks::{
             Gatherer, GatheringTask, RequestId, TaskContainerSnapshot, TaskId, TaskSnapshot,
@@ -187,7 +187,7 @@ impl UpgradeWorkerTaskSnapshot {
             },
         };
         Ok(Box::new(UpgradeWorkerTask {
-            client_token: Token(self.client_token),
+            client_token: Some(Token(self.client_token)),
             progress,
             ok: self.ok,
             errors: self.errors,
@@ -199,7 +199,9 @@ impl UpgradeWorkerTaskSnapshot {
 
 #[derive(Debug)]
 struct UpgradeWorkerTask {
-    pub client_token: Token,
+    /// `None` when the client had its answer: the main process has a worker listen
+    /// again on its own (`recover_listeners`).
+    pub client_token: Option<Token>,
     progress: UpgradeWorkerProgress,
 
     ok: usize,
@@ -489,7 +491,7 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
             .filter(|_| replacement.activation_requested)
         {
             UpgradeWorkerTask::reconcile_activation(
-                client.token,
+                Some(client.token),
                 server,
                 &mut Some(client),
                 workers,
@@ -497,7 +499,7 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
             );
         } else {
             UpgradeWorkerTask::fence_replacement(
-                client.token,
+                Some(client.token),
                 server,
                 &mut Some(client),
                 workers,
@@ -527,7 +529,7 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
     }
 
     let old_worker = (worker.token, old_worker_id);
-    let client_token = client.token;
+    let client_token = Some(client.token);
     if let Some(ListenerHandoffRecovery::Resume(transfer_id)) = &worker.listener_handoff_recovery {
         let transfer_id = transfer_id.to_owned();
         let abort = format!("Reconciling listener handoff {transfer_id}");
@@ -556,9 +558,34 @@ pub fn upgrade_worker(server: &mut Server, client: &mut ClientSession, old_worke
     }
 }
 
+/// Have `worker_id` listen again if its last upgrade was given up before it said
+/// whether it had handed its listening sockets over
+/// ([`WorkerSession::may_be_deaf`]). It answers now, and may still have to come to that
+/// order: a barrier goes first, as in an upgrade.
+///
+/// The client had its answer, so the log gets this one. A worker that does not answer
+/// the barrier in time is asked again when it answers next.
+pub(super) fn recover_listeners(server: &mut Server, worker_id: WorkerId) {
+    let Some(worker) = server.get_active_worker_by_id(worker_id) else {
+        return;
+    };
+    let is_deaf = worker.may_be_deaf();
+    let old_worker = (worker.token, worker_id);
+    if is_deaf
+        && server.run_state == ServerState::Running
+        && !server.worker_upgrade_in_flight(worker_id)
+    {
+        warn!(
+            "Worker {} answers after its upgrade was given up, and may have handed its listening sockets over: it is asked to listen again",
+            worker_id
+        );
+        UpgradeWorkerTask::reconcile_listener_handoff(None, server, &mut None, old_worker);
+    }
+}
+
 impl UpgradeWorkerTask {
     fn start_listener_handoff(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         (old_worker_token, old_worker_id): (Token, WorkerId),
@@ -611,7 +638,7 @@ impl UpgradeWorkerTask {
     }
 
     fn reconcile_listener_handoff(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         (old_worker_token, old_worker_id): (Token, WorkerId),
@@ -638,7 +665,7 @@ impl UpgradeWorkerTask {
     }
 
     fn request_listener_batch(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker: (Token, WorkerId),
@@ -678,7 +705,7 @@ impl UpgradeWorkerTask {
     }
 
     fn commit_listener_handoff(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker_token: Token,
@@ -716,7 +743,7 @@ impl UpgradeWorkerTask {
     }
 
     fn receive_listener_batch(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker: (Token, WorkerId),
@@ -804,7 +831,7 @@ impl UpgradeWorkerTask {
     }
 
     fn launch_replacement(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         (old_worker_token, old_worker_id): (Token, WorkerId),
@@ -889,7 +916,7 @@ impl UpgradeWorkerTask {
         }
     }
 
-    fn job(client_token: Token, progress: UpgradeWorkerProgress) -> Box<Self> {
+    fn job(client_token: Option<Token>, progress: UpgradeWorkerProgress) -> Box<Self> {
         Box::new(Self {
             client_token,
             progress,
@@ -910,7 +937,7 @@ impl UpgradeWorkerTask {
     }
 
     fn request_replacement_activation(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         (old_worker_id, new_worker_id): (WorkerId, WorkerId),
         transfer_id: String,
@@ -943,7 +970,7 @@ impl UpgradeWorkerTask {
     }
 
     fn reconcile_activation(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         workers: (WorkerId, WorkerId),
@@ -969,7 +996,7 @@ impl UpgradeWorkerTask {
     }
 
     fn rollback_listener_handoff(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker_id: WorkerId,
@@ -1013,7 +1040,7 @@ impl UpgradeWorkerTask {
     }
 
     fn fence_replacement(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         (old_worker_id, new_worker_id): (WorkerId, WorkerId),
@@ -1034,7 +1061,7 @@ impl UpgradeWorkerTask {
     }
 
     fn wait_for_replacement_exit(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         workers: (WorkerId, WorkerId),
@@ -1046,7 +1073,7 @@ impl UpgradeWorkerTask {
     }
 
     fn finish_replacement_fence(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         (old_worker_id, new_worker_id): (WorkerId, WorkerId),
@@ -1099,7 +1126,7 @@ impl UpgradeWorkerTask {
     }
 
     fn receive_listen_sockets(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker: (Token, WorkerId),
@@ -1159,7 +1186,7 @@ impl UpgradeWorkerTask {
     /// keeps serving only when it is asked nothing or confirms every
     /// activation.
     fn abort_keeping_old_worker(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker_id: WorkerId,
@@ -1208,7 +1235,7 @@ impl UpgradeWorkerTask {
     /// The new worker answered its initial `Status` with `Ok`: only now does
     /// the old worker stop, and the new one activate its listeners.
     fn stop_old_activate_new(
-        client_token: Token,
+        client_token: Option<Token>,
         server: &mut Server,
         client: &mut OptionalClient,
         old_worker_id: WorkerId,
@@ -1290,7 +1317,7 @@ pub(crate) fn requesting_listen_sockets_task(
     old_worker_id: WorkerId,
 ) -> Box<dyn GatheringTask> {
     Box::new(UpgradeWorkerTask {
-        client_token,
+        client_token: Some(client_token),
         progress: UpgradeWorkerProgress::RequestingListenSockets {
             old_worker_token,
             old_worker_id,
@@ -1314,7 +1341,7 @@ pub(crate) fn awaiting_readiness_task(
     transfer_id: Option<String>,
 ) -> Box<dyn GatheringTask> {
     Box::new(UpgradeWorkerTask {
-        client_token,
+        client_token: Some(client_token),
         progress: UpgradeWorkerProgress::AwaitingReadiness {
             old_worker_token,
             old_worker_id,
@@ -1330,7 +1357,7 @@ pub(crate) fn awaiting_readiness_task(
 
 impl GatheringTask for UpgradeWorkerTask {
     fn client_token(&self) -> Option<Token> {
-        Some(self.client_token)
+        self.client_token
     }
 
     fn get_gatherer(&mut self) -> &mut dyn Gatherer {
@@ -1396,8 +1423,12 @@ impl GatheringTask for UpgradeWorkerTask {
                 new_worker_id,
             },
         };
+        // The stages that go on without a client are refused above.
+        let client_token = self
+            .client_token
+            .ok_or(TaskSnapshotError::ListenerHandoffInFlight)?;
         Ok(TaskSnapshot::UpgradeWorker(UpgradeWorkerTaskSnapshot {
-            client_token: self.client_token.0,
+            client_token: client_token.0,
             progress,
             ok: self.ok,
             errors: self.errors,
@@ -1549,10 +1580,20 @@ impl GatheringTask for UpgradeWorkerTask {
                     } else {
                         "barrier failed"
                     };
-                    client.finish_failure(format!(
+                    let mut failure = format!(
                         "Could not reconcile the listener handoff from worker {old_worker_id}: {reason}; {:?}",
                         self.responses
-                    ));
+                    );
+                    if server
+                        .workers
+                        .get(&old_worker_token)
+                        .is_some_and(WorkerSession::may_be_deaf)
+                    {
+                        failure.push_str(&format!(
+                            "; worker {old_worker_id} may accept no new connection until it answers, and is then asked to listen again"
+                        ));
+                    }
+                    client.finish_failure(failure);
                     return;
                 }
                 let Some(worker) = server
@@ -1569,6 +1610,17 @@ impl GatheringTask for UpgradeWorkerTask {
                 // Status is ordered behind the old send on the worker's
                 // command channel. Only now may we read or drain its SCM data.
                 match worker.listener_handoff_recovery.take() {
+                    Some(ListenerHandoffRecovery::ReceiveLegacy(_))
+                        if self.client_token.is_none() =>
+                    {
+                        // Its client knows that this upgrade failed: the
+                        // worker gets listening sockets back, not a successor.
+                        let mut abort = format!("Upgrade of worker {old_worker_id} was given up");
+                        if let Err(error) = worker.discard_listener_transfer() {
+                            abort.push_str(&format!("; could not drain its SCM endpoint: {error}"));
+                        }
+                        Self::abort_keeping_old_worker(None, server, client, old_worker_id, abort);
+                    }
                     Some(ListenerHandoffRecovery::ReceiveLegacy(manifest)) => {
                         Self::receive_listen_sockets(
                             self.client_token,
@@ -3358,7 +3410,7 @@ pub(crate) mod tests {
         let timing = TaskSnapshotTiming { now };
         let tasks = [
             UpgradeWorkerTask {
-                client_token: Token(7),
+                client_token: Some(Token(7)),
                 progress: UpgradeWorkerProgress::RequestingListenSockets {
                     old_worker_token: Token(8),
                     old_worker_id: 9,
@@ -3375,7 +3427,7 @@ pub(crate) mod tests {
                 expected_responses: 1,
             },
             UpgradeWorkerTask {
-                client_token: Token(10),
+                client_token: Some(Token(10)),
                 progress: UpgradeWorkerProgress::StopOldActivateNew {
                     old_worker_id: 11,
                     new_worker_id: 12,
@@ -3437,7 +3489,7 @@ pub(crate) mod tests {
             .filter(|(_, response)| response.status == ResponseStatus::Ok as i32)
             .count();
         let task = Box::new(UpgradeWorkerTask {
-            client_token: client.token,
+            client_token: Some(client.token),
             progress: UpgradeWorkerProgress::StopOldActivateNew {
                 old_worker_id: 11,
                 new_worker_id: 12,
@@ -3566,7 +3618,7 @@ pub(crate) mod tests {
         hub.server.run_state = ServerState::WorkersStopping;
 
         UpgradeWorkerTask::rollback_listener_handoff(
-            Token(1),
+            Some(Token(1)),
             &mut hub.server,
             &mut None,
             11,
@@ -3591,7 +3643,7 @@ pub(crate) mod tests {
     #[test]
     fn phases_that_can_fence_retain_the_replacement_worker() {
         let task = |progress| UpgradeWorkerTask {
-            client_token: Token(1),
+            client_token: Some(Token(1)),
             progress,
             ok: 0,
             errors: 0,

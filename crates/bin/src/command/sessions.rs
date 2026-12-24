@@ -1058,6 +1058,16 @@ impl<S: ChannelStream> WorkerSession<S> {
         socket.receive_listener_batch()
     }
 
+    /// Whether it still takes orders although it may have handed all its listening
+    /// sockets over: it did not say so in time, and nobody asked it to listen again.
+    pub(crate) fn may_be_deaf(&self) -> bool {
+        self.is_active()
+            && matches!(
+                self.listener_handoff_recovery,
+                Some(ListenerHandoffRecovery::ReceiveLegacy(_))
+            )
+    }
+
     /// Drain only after a command reply orders all outstanding SCM sends.
     pub(crate) fn discard_listener_transfer(&mut self) -> Result<bool, ScmSocketError> {
         self.listener_handoff_recovery = Some(ListenerHandoffRecovery::Discard);
