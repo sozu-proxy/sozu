@@ -44,11 +44,18 @@
 //! Request Timeout` a server sends on a connection it times out, just
 //! before it closes it.
 //!
+//! No rule sees such bytes in time when they come behind the next request. A
+//! response with both `Content-Length` and `Transfer-Encoding` announces them:
+//! a proxy between Sōzu and the backend may read it as longer than Sōzu does.
+//! It is the last one of its connection.
+//!
 //! ## Test list
 //! 1. [`test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request`]
 //! 2. [`test_h1_backend_that_writes_past_its_response_is_not_reused`]
 //! 3. [`test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream`]
 //! 4. [`test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted`]
+//! 5. [`test_h1_a_response_with_two_framings_is_the_last_of_its_backend_connection`]
+//! 6. [`test_h2_a_response_with_two_framings_is_the_last_of_its_backend_connection`]
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -105,6 +112,11 @@ const TIMEOUT_NOTICE: &[u8] =
 /// test waits for can only be the worker's.
 const TIMEOUT_NOTICE_LATER: &str = "/timeout-notice-later";
 
+/// The path whose response has two framings. It ends at its last chunk, and a
+/// proxy that reads it by its `Content-Length` still has [`STRAY`] to relay:
+/// that comes in front of the answer to the next request of the connection.
+const TWO_FRAMINGS: &str = "/two-framings";
+
 /// The counter of connections closed for bytes their backend sent out of
 /// turn.
 const UNSOLICITED_DATA: &str = "backend.unsolicited_data";
@@ -116,7 +128,8 @@ struct Seen {
     connections: AtomicUsize,
     /// Connections the worker closed: the backend read their EOF or reset.
     closed_by_worker: AtomicUsize,
-    /// Out-of-turn writes: [`STRAY`] responses and [`TIMEOUT_NOTICE`]s.
+    /// Out-of-turn writes: [`STRAY`] responses and [`TIMEOUT_NOTICE`]s. A
+    /// [`TWO_FRAMINGS`] response is one, whose [`STRAY`] is still owed.
     strays: AtomicUsize,
     /// `(connection index, request path)`, in arrival order.
     requests: Mutex<Vec<(usize, String)>>,
@@ -124,9 +137,10 @@ struct Seen {
 
 /// An HTTP/1.1 keep-alive backend that answers `seen:<path>` to every
 /// request, and writes out of turn: [`STRAY`] after [`STRAY_LATER`] and
-/// [`STRAY_NOW`], [`TIMEOUT_NOTICE`] after [`TIMEOUT_NOTICE_LATER`]. One
-/// thread per connection: the worker dials a second connection while the
-/// first is still open.
+/// [`STRAY_NOW`], [`TIMEOUT_NOTICE`] after [`TIMEOUT_NOTICE_LATER`], and
+/// [`STRAY`] behind the request that follows [`TWO_FRAMINGS`]. One thread per
+/// connection: the worker dials a second connection while the first is still
+/// open.
 struct OutOfTurnBackend {
     stop: Arc<AtomicBool>,
     seen: Arc<Seen>,
@@ -218,6 +232,7 @@ fn serve_connection(mut stream: TcpStream, index: usize, stop: &AtomicBool, seen
         .set_read_timeout(Some(Duration::from_millis(50)))
         .expect("a backend connection must take a read timeout");
     let mut pending = Vec::new();
+    let mut owed: &[u8] = &[];
     let mut chunk = [0u8; 4096];
     while !stop.load(Ordering::Relaxed) {
         match stream.read(&mut chunk) {
@@ -248,18 +263,28 @@ fn serve_connection(mut stream: TcpStream, index: usize, stop: &AtomicBool, seen
                 .push((index, path.clone()));
 
             let body = format!("seen:{path}");
-            let mut answer = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .into_bytes();
+            let mut answer = std::mem::take(&mut owed).to_vec();
+            if path == TWO_FRAMINGS {
+                owed = STRAY;
+                let chunks = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+                let length = chunks.len() + owed.len();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n"
+                );
+                answer.extend(head.bytes().chain(chunks.bytes()));
+            } else {
+                let length = body.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                answer.extend(head.bytes().chain(body.bytes()));
+            }
             if path == STRAY_NOW {
                 answer.extend_from_slice(STRAY);
             }
             if stream.write_all(&answer).is_err() {
                 return;
             }
-            if path == STRAY_NOW {
+            if path == STRAY_NOW || path == TWO_FRAMINGS {
                 seen.strays.fetch_add(1, Ordering::SeqCst);
             }
             let out_of_turn = match path.as_str() {
@@ -363,8 +388,9 @@ fn unsolicited_data_count(worker: &mut Worker) -> i64 {
 }
 
 /// Send one keep-alive `GET path` on `client` and read its whole response:
-/// the head, then exactly the `Content-Length` it announces. Returns the
-/// body, or what was read when the response never completed.
+/// the head, then exactly the `Content-Length` it announces, or the one chunk
+/// of a [`TWO_FRAMINGS`] response. Returns the body, or what was read when the
+/// response never completed.
 fn get(client: &mut TcpStream, path: &str) -> Result<String, String> {
     client
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
@@ -378,14 +404,21 @@ fn get(client: &mut TcpStream, path: &str) -> Result<String, String> {
             let length = head
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .ok_or_else(|| format!("the response to {path} has no Content-Length: {head}"))?;
+                .and_then(|value| value.trim().parse::<usize>().ok());
             let body_start = head_end + 4;
-            if received.len() >= body_start + length {
-                return Ok(
-                    String::from_utf8_lossy(&received[body_start..body_start + length])
-                        .into_owned(),
-                );
+            let body = String::from_utf8_lossy(&received[body_start..]);
+            if let Some(length) = length {
+                if received.len() >= body_start + length {
+                    return Ok(
+                        String::from_utf8_lossy(&received[body_start..body_start + length])
+                            .into_owned(),
+                    );
+                }
+            } else if !head.contains("transfer-encoding: chunked") {
+                return Err(format!("the response to {path} has no framing: {head}"));
+            } else if let Some(chunk) = body.strip_suffix("\r\n0\r\n\r\n") {
+                let (_size, data) = chunk.split_once("\r\n").unwrap_or_default();
+                return Ok(data.to_owned());
             }
         }
         match client.read(&mut chunk) {
@@ -597,6 +630,42 @@ fn test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted() {
 #[test]
 fn test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream() {
     let label = "H2-UNSOLICITED-IDLE";
+    run_h2(label, STRAY_LATER).assert_no_stray_answer(label);
+}
+
+/// A response that carries both `Content-Length` and `Transfer-Encoding` ends
+/// at its last chunk (RFC 9112 §6.3 rule 3), unless a proxy between Sōzu and
+/// the backend reads it by its length: that one then relays the rest of it, and
+/// here that comes behind the next request. The backend connection is closed
+/// rather than used again. The client one is kept, since the client gets one
+/// framing, and nothing is counted: the backend sent nothing out of turn yet.
+///
+/// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
+/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop
+/// `&& !stream_context.response_has_two_framings`. `/second` is then answered
+/// `POISON`.
+#[test]
+fn test_h1_a_response_with_two_framings_is_the_last_of_its_backend_connection() {
+    let label = "H1-TWO-FRAMINGS";
+    let outcome = run_h1(label, TWO_FRAMINGS);
+    outcome.assert_closed_and_redialled(label);
+    assert_eq!(outcome.counted, 0, "{label}: got {outcome:#?}");
+}
+
+/// The same backend behind an HTTP/2 frontend, whose streams share the pool.
+///
+/// TO SEE THIS RED: the removal of
+/// [`test_h1_a_response_with_two_framings_is_the_last_of_its_backend_connection`].
+#[test]
+fn test_h2_a_response_with_two_framings_is_the_last_of_its_backend_connection() {
+    let label = "H2-TWO-FRAMINGS";
+    let outcome = run_h2(label, TWO_FRAMINGS);
+    outcome.assert_closed_and_redialled(label);
+    assert_eq!(outcome.counted, 0, "{label}: got {outcome:#?}");
+}
+
+/// [`run_h1`], with the requests as streams of one HTTP/2 client connection.
+fn run_h2(label: &str, first: &'static str) -> Outcome {
     let back = create_local_address();
     let backend = OutOfTurnBackend::start(back);
     let (mut worker, front_port, _front_address) = setup_h2_listener_only(label);
@@ -615,7 +684,7 @@ fn test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream() {
     let client = build_h2_client();
     let runtime = tokio::runtime::Runtime::new().expect("the client runtime must start");
     let (bodies, stray_written, closed_by_worker) = runtime.block_on(async {
-        let mut bodies = vec![(STRAY_LATER, h2_get(&client, front_port, STRAY_LATER).await)];
+        let mut bodies = vec![(first, h2_get(&client, front_port, first).await)];
         let stray_written = OutOfTurnBackend::wait_for(&backend.seen.strays, 1, ARRIVAL);
         let closed_by_worker =
             OutOfTurnBackend::wait_for(&backend.seen.closed_by_worker, 1, Duration::from_secs(2));
@@ -631,7 +700,7 @@ fn test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream() {
         stray_written,
         closed_by_worker,
         connections: backend.seen.connections.load(Ordering::SeqCst),
-        first_on: backend.connection_of(STRAY_LATER),
+        first_on: backend.connection_of(first),
         second_on: backend.connection_of("/second"),
         counted: unsolicited_data_count(&mut worker),
         stopped: {
@@ -642,7 +711,7 @@ fn test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream() {
     };
     backend.stop();
     println!("{label}: {outcome:#?}");
-    outcome.assert_no_stray_answer(label);
+    outcome
 }
 
 /// One `GET path` as a stream of `client`'s HTTP/2 connection to the

@@ -2094,7 +2094,15 @@ impl ConnectionH1 {
                 //   reading when its response ended, so the edge they raised
                 //   is still recorded, and `H1Shell::probe_unsolicited_input`
                 //   asks the kernel what is behind it.
+                //
+                // They may also come later, once the next request is written:
+                // a proxy between Sōzu and the backend may read a response
+                // that carries both `Content-Length` and `Transfer-Encoding`
+                // as longer than Sōzu did, and still have the rest of it to
+                // relay (`HttpContext::on_content_length_overridden`,
+                // `crates/lib/src/protocol/kawa_h1/editor.rs`).
                 let exchange_complete = stream_context.keep_alive_backend
+                    && !stream_context.response_has_two_framings
                     && holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
@@ -3245,6 +3253,8 @@ mod tests {
         HttpContext {
             keep_alive_backend: true,
             keep_alive_frontend: true,
+            request_has_two_framings: false,
+            response_has_two_framings: false,
             sticky_session_found: None,
             method: None,
             authority: None,

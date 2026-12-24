@@ -599,8 +599,17 @@ pub struct HttpContext {
     /// set to false if Kawa finds a "Connection" header with a "close" value in the response,
     /// or if the response is a non-persistent HTTP/1.0 one (RFC 9112 §9.3)
     pub keep_alive_backend: bool,
-    /// set to false if Kawa finds a "Connection" header with a "close" value in the request
+    /// set to false if Kawa finds a "Connection" header with a "close" value in the request, or
+    /// both framings (`request_has_two_framings`)
     pub keep_alive_frontend: bool,
+    /// The request came with both `Content-Length` and `Transfer-Encoding`:
+    /// the client connection closes behind its response, which says so
+    /// (RFC 9112 §6.1). Set by `on_content_length_overridden`.
+    pub(crate) request_has_two_framings: bool,
+    /// The response came with both: its backend connection gets no other
+    /// request (`ConnectionH1::end_stream`, `crates/lib/src/protocol/mux/h1.rs`).
+    /// Set by `on_content_length_overridden`.
+    pub(crate) response_has_two_framings: bool,
     /// the value of the sticky session cookie in the request
     pub sticky_session_found: Option<String>,
     // ---------- Status Line
@@ -1072,6 +1081,31 @@ pub struct TrailerFilterOutcome {
 }
 
 impl kawa::h1::ParserCallbacks<Checkout> for HttpContext {
+    /// Keep no connection behind a message that carries both `Content-Length`
+    /// and `Transfer-Encoding`.
+    ///
+    /// kawa ends its body by the second and takes the first out, so whoever
+    /// reads what Sōzu forwards finds the same end. The peer that it came from
+    /// may have found another one. A proxy that read it by its length takes the
+    /// bytes behind the last chunk for the rest of it, and Sōzu would take them
+    /// for the next message: a request that this proxy never checked, or the
+    /// answer to a request sent since (CWE-444). RFC 9112 §6.1 has a server
+    /// close the connection behind the response to such a request.
+    ///
+    /// A response leaves `keep_alive_backend` alone: cleared, it would have a
+    /// body cut before its last chunk pass for one that ends with the
+    /// connection (`shared::end_stream_decision`,
+    /// `crates/lib/src/protocol/mux/shared.rs`).
+    fn on_content_length_overridden(&mut self, stream: &GenericHttpStream) {
+        match stream.kind {
+            kawa::Kind::Request => {
+                self.request_has_two_framings = true;
+                self.keep_alive_frontend = false;
+            }
+            kawa::Kind::Response => self.response_has_two_framings = true,
+        }
+    }
+
     fn on_headers(&mut self, stream: &mut GenericHttpStream) {
         match stream.kind {
             kawa::Kind::Request => self.on_request_headers(stream),
@@ -1105,6 +1139,8 @@ impl HttpContext {
             closing: false,
             keep_alive_backend: true,
             keep_alive_frontend: true,
+            request_has_two_framings: false,
+            response_has_two_framings: false,
             protocol,
             public_address,
             session_address,
@@ -2285,8 +2321,18 @@ impl HttpContext {
         if is_http10 && !is_interim && (!asks_keep_alive || has_transfer_encoding) {
             self.keep_alive_backend = false;
         }
+        // The same goes for the close behind a request that carries both
+        // `Content-Length` and `Transfer-Encoding`, whose backend knows of one
+        // (`on_content_length_overridden`).
+        debug_assert!(
+            !(self.request_has_two_framings && self.keep_alive_frontend),
+            "a client connection is kept behind a request with two framings"
+        );
         if !is_interim
-            && (self.closing || may_end_too_early || (is_http10 && !self.keep_alive_backend))
+            && (self.closing
+                || self.request_has_two_framings
+                || may_end_too_early
+                || (is_http10 && !self.keep_alive_backend))
         {
             merge_connection_options_into_close(response, false);
             announces_close = true;
@@ -2542,6 +2588,8 @@ impl HttpContext {
         self.id = request_id;
         self.keep_alive_backend = true;
         self.keep_alive_frontend = true;
+        self.request_has_two_framings = false;
+        self.response_has_two_framings = false;
         self.sticky_session_found = None;
         // The sticky-session answer is request-scoped (#1822):
         // `backend_from_request` writes it only when the request's frontend
@@ -2608,6 +2656,8 @@ impl HttpContext {
                 && self.headers_response.is_empty()
                 && self.trailer_fields == 0
                 && !self.backends_unavailable
+                && !self.request_has_two_framings
+                && !self.response_has_two_framings
                 && !self.upgrade_requested
                 && self.upgrade_offer.is_empty(),
             "reset() must clear all request-scoped state"
@@ -5793,6 +5843,114 @@ mod tests {
                 .collect();
             assert_eq!(codings, ["Transfer-Encoding: chunked"], "{fields:?}");
             assert!(wire.ends_with(&format!("\r\n\r\n{BODY}")), "{wire:?}");
+        }
+    }
+
+    /// A request that carries both `Content-Length` and `Transfer-Encoding`
+    /// goes to its backend with the second alone, and the client connection
+    /// closes behind its response, which announces it whatever the backend
+    /// says of its own (RFC 9112 §6.1). A proxy that read the request by its
+    /// length takes what follows the last chunk for its body, so Sōzu must not
+    /// take that for another request.
+    ///
+    /// TO SEE THIS RED, delete `HttpContext::on_content_length_overridden`:
+    /// the client connection is kept, and no response announces the close.
+    #[test]
+    fn a_request_with_two_framings_closes_the_client_behind_its_response() {
+        const CLOSE: &str = "Connection: close";
+        // (the framing of the request, whether the client connection is kept)
+        let requests = [
+            (
+                "Content-Length: 13\r\nTransfer-Encoding: chunked\r\n",
+                false,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nContent-Length: 13\r\n",
+                false,
+            ),
+            // A length that says nothing is overridden like any other.
+            ("content-length: x\r\ntransfer-encoding: Chunked\r\n", false),
+            ("Transfer-Encoding: chunked\r\n", true),
+            ("Content-Length: 13\r\n", true),
+            ("Content-Length: 13\r\nContent-Length: 13\r\n", true),
+        ];
+        // (a response, its `Connection` lines behind a request that keeps the
+        // client connection, and behind one that does not)
+        let responses: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                &[],
+                &[CLOSE],
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                &["Connection: keep-alive"],
+                &[CLOSE],
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                &[CLOSE],
+                &[CLOSE],
+            ),
+            ("HTTP/1.1 200 OK\r\n\r\nok", &[], &[CLOSE]),
+            // It answers nothing yet.
+            ("HTTP/1.1 100 Continue\r\n\r\n", &[], &[]),
+        ];
+        for (fields, keeps) in requests {
+            for (response, kept, closed) in responses {
+                let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+                let request =
+                    format!("POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n3\r\nabc\r\n0\r\n\r\n");
+                let (mut kawa, ctx) = parse_request(&mut pool, request.as_bytes());
+                assert_eq!(ctx.keep_alive_frontend, keeps, "{fields:?}: the client");
+                assert!(ctx.keep_alive_backend, "{fields:?}: the backend is kept");
+                let wire = serialized_request(&mut kawa).to_ascii_lowercase();
+                let framings = ["\r\ncontent-length:", "\r\ntransfer-encoding:"]
+                    .map(|name| wire.matches(name).count());
+                assert_eq!(
+                    framings.iter().sum::<usize>(),
+                    1,
+                    "{fields:?}: one framing is forwarded, got {wire:?}"
+                );
+
+                let (mut kawa, mut ctx) = parse_response_on(&mut pool, ctx, response.as_bytes());
+                let wire = serialized_request(&mut kawa);
+                assert_eq!(
+                    connection_lines(&wire),
+                    if keeps { kept } else { closed },
+                    "{fields:?}, then {response:?}: got {wire:?}"
+                );
+                ctx.reset(Ulid::generate());
+                assert!(ctx.keep_alive_frontend, "{fields:?}: and the next request");
+            }
+        }
+    }
+
+    /// The mirror for a response that carries both `Content-Length` and
+    /// `Transfer-Encoding`: `ConnectionH1::end_stream` is told not to use its
+    /// backend connection again. The client gets one framing, so nothing
+    /// changes for its own connection.
+    ///
+    /// TO SEE THIS RED, delete `HttpContext::on_content_length_overridden`.
+    #[test]
+    fn a_response_with_two_framings_is_the_last_of_its_backend_connection() {
+        for (fields, has_two) in [
+            ("Content-Length: 14\r\nTransfer-Encoding: chunked\r\n", true),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 14\r\n", true),
+            ("Transfer-Encoding: chunked\r\n", false),
+            ("Content-Length: 14\r\n", false),
+            ("Content-Length: 14\r\nContent-Length: 14\r\n", false),
+        ] {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let response = format!("HTTP/1.1 200 OK\r\n{fields}\r\n4\r\nabcd\r\n0\r\n\r\n");
+            let (mut kawa, mut ctx) = parse_response(&mut pool, response.as_bytes());
+            assert_eq!(ctx.response_has_two_framings, has_two, "{fields:?}");
+            assert!(ctx.keep_alive_frontend, "{fields:?}: the client is kept");
+            assert!(ctx.keep_alive_backend, "{fields:?}: a cut body is an error");
+            let wire = serialized_request(&mut kawa);
+            assert!(connection_lines(&wire).is_empty(), "{fields:?}: {wire:?}");
+            ctx.reset(Ulid::generate());
+            assert!(!ctx.response_has_two_framings, "{fields:?}: the next one");
         }
     }
 

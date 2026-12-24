@@ -502,6 +502,43 @@ If the predicate holds, the guard increments
 short-circuit anything else in kawa — the very next line back in
 `kawa::h1::parse`'s loop re-checks `parsing_phase`, sees `Error`, and returns.
 
+#### A message with both framings (`on_content_length_overridden`)
+
+A `Content-Length` beside a chunked `Transfer-Encoding` is not refused. kawa ends
+the body at its last chunk and takes every `Content-Length` out (RFC 9112 §6.3
+rule 3), so what Sōzu forwards has one framing and every reader behind it finds
+the same end. The peer that the message came from may have found another one: a
+proxy in front of Sōzu that reads such a request by its length relays the bytes
+behind the last chunk as the rest of the body, and Sōzu used to route and answer
+them as the next request of the connection, which that proxy never checked
+(CWE-444). RFC 9112 §6.1 therefore requires a server that accepts such a request
+to close the connection behind its response.
+
+Nothing in the message that Sōzu holds says that it had both, so kawa tells its
+caller: `ParserCallbacks::on_content_length_overridden`
+(`crates/kawa/src/protocol/h1/parser/mod.rs`), called just before `on_headers`.
+`HttpContext` answers it by the kind of the message:
+
+- a request clears `keep_alive_frontend`, as a client's `Connection: close`
+  does, so `ConnectionH1::handle_write` closes the connection behind the
+  response and reads no other request from it. `request_has_two_framings` has
+  `on_response_headers` announce that close (RFC 9112 §9.6), which the backend
+  does not know of. A 1xx is left alone, as above;
+- a response sets `response_has_two_framings`, and `ConnectionH1::end_stream`
+  (`crates/lib/src/protocol/mux/h1.rs`) closes the backend connection instead of
+  pooling it. The client connection is kept, over HTTP/1.1 as over HTTP/2, since
+  the client got one framing. `keep_alive_backend` is not cleared: a body cut
+  before its last chunk would then pass for a close-delimited one
+  (`shared::end_stream_decision`, `crates/lib/src/protocol/mux/shared.rs`).
+
+Covered by `an_overridden_content_length_is_told_to_the_caller`
+(`crates/kawa/tests/edge_cases.rs`), `a_request_with_two_framings_closes_the_client_behind_its_response`
+and `a_response_with_two_framings_is_the_last_of_its_backend_connection` (unit, in
+`editor.rs`), and end to end by `test_h1_two_framings_end_the_connection`
+(`crates/testing/e2e/src/tests/h1_security_tests.rs`), where the hidden request used
+to reach its backend, and by the two `two_framings` tests of
+`crates/testing/e2e/src/tests/h1_backend_unsolicited_data_tests.rs`.
+
 #### Content-Length value clause
 
 Right after the Transfer-Encoding predicate, `on_request_headers` rejects a
