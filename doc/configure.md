@@ -3209,7 +3209,11 @@ an HTTP/2 client. A message whose `Connection` lists only `close`,
 `keep-alive` or `upgrade`, or that has none, takes no extra pass over its
 headers, and the removal's work grows with the number of options and fields,
 never with their product. An HTTP/2 client cannot
-send `Connection` at all (RFC 9113 §8.2.2). A `Connection` field in a backend's
+send `Connection` at all (RFC 9113 §8.2.2). RFC 9110 §7.6.1 also has the trailers
+that `Connection` names removed: Sōzu forwards them, in both directions, since the
+head that named them is gone when they come. The trailers it never takes from a
+client (client attribution, framing, authentication and the like) are dropped
+whether they are named or not. A `Connection` field in a backend's
 trailer section is forwarded unfiltered to an HTTP/1.x client (the HTTP/2
 converter drops it): that it cannot remove the headers Sōzu adds is an argument
 from RFC 9110 §6.5.1, which forbids a recipient to merge a trailer field into
