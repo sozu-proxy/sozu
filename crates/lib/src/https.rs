@@ -2725,6 +2725,7 @@ impl HttpsProxy {
             for certificate in retained_certificates {
                 if let Err(error) = self.add_certificate(certificate) {
                     self.listeners.remove(&token);
+                    self.publish_min_expiration_gauge();
                     return Err(error);
                 }
             }
@@ -2750,6 +2751,7 @@ impl HttpsProxy {
         }
         self.listeners
             .retain(|_, listener| !listener.borrow().is(&remove_address));
+        self.publish_min_expiration_gauge();
 
         if self.listeners.len() == len {
             info!(
@@ -3208,6 +3210,7 @@ impl HttpsProxy {
                 .add_certificate(&add_certificate)
                 .map_err(ProxyError::AddCertificate)?;
         }
+        self.publish_min_expiration_gauge();
 
         Ok(None)
     }
@@ -3246,6 +3249,7 @@ impl HttpsProxy {
                 result = Err(error);
             }
         }
+        self.publish_min_expiration_gauge();
         result
     }
 
@@ -3278,7 +3282,40 @@ impl HttpsProxy {
                 result = Err(error);
             }
         }
+        self.publish_min_expiration_gauge();
         result
+    }
+
+    /// Publish when the first certificate of this worker expires, whichever
+    /// listener holds it. To be called when a certificate or a listener comes or
+    /// goes, never on the hot TLS handshake path.
+    ///
+    /// There is one reading for all of them: per-SNI granularity would explode
+    /// statsd key cardinality (a listener can easily hold tens of thousands of
+    /// names on a public endpoint) and the `gauge!` macro has no label support.
+    /// Dashboards alert on this as the "next cert to rotate" deadline; operators
+    /// query per-cert detail through the command API. `x509` timestamps are
+    /// signed but `set_gauge` takes a `usize`, so we clamp already-expired certs
+    /// to 0 (which is still a "panic now" signal to any alerting rule).
+    fn publish_min_expiration_gauge(&self) {
+        let of_each_listener = self.listeners.values().filter_map(|listener| {
+            let listener = listener.borrow();
+            let resolver = listener.resolver.0.lock().ok()?;
+            resolver.soonest_expiration()
+        });
+        let Some(soonest) = of_each_listener.min() else {
+            // SECURITY: no certificate is not "every cert just expired"; it is
+            // typical at process boot, before the first `AddCertificate` request
+            // lands. Writing 0 here pages SOC tooling on every restart with the
+            // same alert as a real expired-cert event. Skip the emit so the
+            // gauge reflects the last known good state instead of being
+            // clobbered to 0.
+            return;
+        };
+        gauge!(
+            names::tls::CERT_MIN_EXPIRES_AT_SECONDS,
+            soonest.max(0) as usize
+        );
     }
 }
 
@@ -5536,6 +5573,7 @@ mod tests {
 #[cfg(test)]
 mod listener_sibling_tests {
     use sozu_command::{
+        certificate::calculate_fingerprint,
         config::ListenerBuilder,
         proto::command::{
             CertificateAndKey, HstsConfig, PathRule, RequestHttpFrontend, SocketAddress,
@@ -5543,7 +5581,10 @@ mod listener_sibling_tests {
     };
 
     use super::*;
-    use crate::testing::{ServerParts, prebuild_server, provide_port};
+    use crate::{
+        metrics::METRICS,
+        testing::{ServerParts, prebuild_server, provide_port},
+    };
 
     fn proxy() -> HttpsProxy {
         let ServerParts {
@@ -5644,6 +5685,92 @@ mod listener_sibling_tests {
         assert!(!routes(&proxy, 0));
         assert!(!routes(&proxy, 1));
     }
+
+    /// What `tls.cert.min_expires_at_seconds` says. `METRICS` is local to the
+    /// thread, and each test has its own.
+    fn soonest_expiration() -> Option<u64> {
+        use sozu_command::proto::command::filtered_metrics::Inner;
+        let gauges = METRICS.with(|metrics| metrics.borrow_mut().dump_local_proxy_metrics());
+        let gauge = gauges.get(names::tls::CERT_MIN_EXPIRES_AT_SECONDS)?;
+        match gauge.inner {
+            Some(Inner::Gauge(value)) => Some(value),
+            _ => panic!("not a gauge: {gauge:?}"),
+        }
+    }
+
+    /// Each listener has its own certificates, and one gauge warns about the
+    /// first of them all to expire: neither a change on another listener nor a
+    /// listener that is gone may hide it.
+    #[test]
+    fn the_expiration_gauge_covers_the_certificates_of_every_listener() {
+        let mut proxy = proxy();
+        let [one, other] = [0, 1].map(|token| {
+            let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+            add(&mut proxy, address, None, token);
+            address
+        });
+        let expiring = |address, expired_at| AddCertificate {
+            expired_at: Some(expired_at),
+            ..certificate(address)
+        };
+        let fingerprint =
+            calculate_fingerprint(certificate(one).certificate.certificate.as_bytes())
+                .map(hex::encode)
+                .expect("a certificate");
+
+        proxy
+            .add_certificate(expiring(one, 1_000))
+            .expect("add a certificate");
+        assert_eq!(soonest_expiration(), Some(1_000));
+        proxy
+            .add_certificate(expiring(other, 2_000))
+            .expect("add a certificate to the other listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(1_000),
+            "the certificate of the first listener still expires first"
+        );
+
+        proxy
+            .replace_certificate(ReplaceCertificate {
+                address: one,
+                new_certificate: certificate(one).certificate,
+                old_fingerprint: fingerprint.to_owned(),
+                new_expired_at: Some(3_000),
+            })
+            .expect("replace the certificate of the first listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(2_000),
+            "the certificate of the other listener now expires first"
+        );
+
+        proxy
+            .remove_listener(RemoveListener {
+                address: other,
+                proxy: ListenerType::Https.into(),
+                ..Default::default()
+            })
+            .expect("remove the other listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(3_000),
+            "a listener takes its certificates away with it"
+        );
+
+        proxy
+            .remove_certificate(RemoveCertificate {
+                address: one,
+                fingerprint,
+            })
+            .expect("remove the last certificate");
+        assert_eq!(
+            soonest_expiration(),
+            Some(3_000),
+            "no certificate is not a certificate that expired"
+        );
+    }
+
     fn hsts(max_age: u32) -> HstsConfig {
         HstsConfig {
             enabled: Some(true),

@@ -621,6 +621,8 @@ pub struct CertificateResolver {
     /// map of domain_name -> all fingerprints (and expiration) linked to this domain name
     //  the vector of (fingerprint, expiration) is sorted by expiration
     name_fingerprint_idx: HashMap<String, Vec<(Fingerprint, i64)>>,
+    /// when the first of the certificates expires
+    soonest_expiration: Option<i64>,
 }
 
 impl fmt::Debug for CertificateResolver {
@@ -646,35 +648,18 @@ impl CertificateResolver {
         self.certificates.get(fingerprint).map(ToOwned::to_owned)
     }
 
-    /// Recompute the aggregate `tls.cert.min_expires_at_seconds` gauge across
-    /// every certificate currently loaded. Per-SNI granularity would explode
-    /// statsd key cardinality (the resolver can easily hold tens of thousands
-    /// of names on a public endpoint) and the existing `gauge!` macro has no
-    /// label support, so we expose a single absolute unix-seconds reading of
-    /// the soonest-expiring cert. Dashboards alert on this as the "next cert
-    /// to rotate" deadline; operators query per-cert detail through the
-    /// command API. `x509` timestamps are signed but `set_gauge` takes a
-    /// `usize`, so we clamp already-expired certs to 0 (which is still a
-    /// monotonic "panic now" signal to any alerting rule).
-    ///
-    /// Called from `add_certificate` / `remove_certificate` — i.e. only when
-    /// the cert set actually changes, never on the hot TLS handshake path.
-    fn publish_min_expiration_gauge(&self) {
-        let Some(min_expiration) = self.certificates.values().map(|c| c.expiration).min() else {
-            // SECURITY: an empty resolver is not "every cert just
-            // expired"; it is "no cert
-            // has been loaded yet" — typical at process boot before the
-            // first AddCertificate request lands. Writing 0 here pages
-            // SOC tooling on every restart with the same alert as a real
-            // expired-cert event. Skip the emit so the gauge reflects the
-            // last known good state instead of being clobbered to 0.
-            return;
-        };
-        let clamped = min_expiration.max(0) as usize;
-        gauge!(names::tls::CERT_MIN_EXPIRES_AT_SECONDS, clamped);
+    /// When the first of its certificates expires, in Unix seconds. `HttpsProxy`
+    /// publishes the soonest of its listeners.
+    pub fn soonest_expiration(&self) -> Option<i64> {
+        self.soonest_expiration
     }
 
-    /// Insert one already validated wrapper without publishing metrics.
+    /// [`Self::soonest_expiration`], read from every certificate.
+    fn find_soonest_expiration(&self) -> Option<i64> {
+        self.certificates.values().map(|c| c.expiration).min()
+    }
+
+    /// Insert one already validated wrapper.
     /// Callers perform every fallible step before mutating the resolver.
     fn insert_validated_certificate(&mut self, certificate: CertifiedKeyWrapper) {
         for name in &certificate.names {
@@ -709,13 +694,23 @@ impl CertificateResolver {
             }
         }
 
+        let expiration = certificate.expiration;
+        self.soonest_expiration = Some(
+            self.soonest_expiration
+                .map_or(expiration, |soonest| soonest.min(expiration)),
+        );
         self.certificates
             .insert(certificate.fingerprint.to_owned(), certificate);
+        debug_assert_eq!(
+            self.soonest_expiration,
+            self.find_soonest_expiration(),
+            "a new certificate can only bring the soonest expiration forward"
+        );
     }
 
-    /// Remove one wrapper and all of its indexes without publishing metrics.
+    /// Remove one wrapper and all of its indexes.
     /// Returns whether the fingerprint was present.
-    fn remove_certificate_without_publishing(&mut self, fingerprint: &Fingerprint) -> bool {
+    fn remove_stored_certificate(&mut self, fingerprint: &Fingerprint) -> bool {
         let Some(certificate_to_remove) = self.certificates.get(fingerprint).cloned() else {
             return false;
         };
@@ -752,6 +747,14 @@ impl CertificateResolver {
         }
 
         self.certificates.remove(fingerprint);
+        if self.soonest_expiration == Some(certificate_to_remove.expiration) {
+            self.soonest_expiration = self.find_soonest_expiration();
+        }
+        debug_assert_eq!(
+            self.soonest_expiration,
+            self.find_soonest_expiration(),
+            "only the certificate that expires first can push the soonest expiration back"
+        );
         true
     }
 
@@ -785,7 +788,6 @@ impl CertificateResolver {
         );
 
         self.insert_validated_certificate(cert_to_add.to_owned());
-        self.publish_min_expiration_gauge();
 
         // Postconditions: the new fingerprint is now stored, the store grew by
         // exactly one (the dedup guard above ruled out an overwrite), and
@@ -830,10 +832,8 @@ impl CertificateResolver {
             .certificates
             .get(fingerprint)
             .map(|certificate| certificate.names.to_owned());
-        let removed = self.remove_certificate_without_publishing(fingerprint);
+        let removed = self.remove_stored_certificate(fingerprint);
         if removed {
-            self.publish_min_expiration_gauge();
-
             // Postconditions on the present-cert path: the fingerprint is
             // truly gone, the store shrank by exactly one, and no name still
             // points at the removed fingerprint in the index (a leftover would
@@ -878,7 +878,7 @@ impl CertificateResolver {
     }
 
     /// Validate the complete replacement before changing any resolver state,
-    /// then update the indexes and publish the aggregate gauge once.
+    /// then update the indexes.
     /// A byte-for-byte effective retry keeps the existing wrapper in place so
     /// it also preserves name-index ordering.
     pub fn replace_certificate(
@@ -915,19 +915,14 @@ impl CertificateResolver {
             return Ok(new_fingerprint);
         }
 
-        let mut resolver_changed = false;
         if !new_material_already_stored {
-            self.remove_certificate_without_publishing(&new_fingerprint);
+            self.remove_stored_certificate(&new_fingerprint);
             self.insert_validated_certificate(new_cert);
-            resolver_changed = true;
         }
         if let Ok(old_fingerprint) = old_fingerprint.as_ref()
             && old_fingerprint != &new_fingerprint
         {
-            resolver_changed |= self.remove_certificate_without_publishing(old_fingerprint);
-        }
-        if resolver_changed {
-            self.publish_min_expiration_gauge();
+            self.remove_stored_certificate(old_fingerprint);
         }
 
         debug_assert!(
