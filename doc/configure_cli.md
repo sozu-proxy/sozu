@@ -369,7 +369,7 @@ If sozu configurations (clusters, frontends & backends) are not written in the c
 sozu --config /etc/sozu/config.toml state save --file state.json
 ```
 
-The main process writes the file, not the CLI: a relative path is resolved against the main process's working directory. The dump holds every TLS private key and every cluster's Basic-auth hashes, so it is written to a new file with mode `0600`, then renamed over the destination. The main process therefore needs write access to the destination's directory, and a destination that exists must be a regular file: a symbolic link is not followed, and a device, a FIFO or a directory is refused.
+The main process writes the file, not the CLI. A relative path starts from the directory where the command is typed: the CLI sends the main process an absolute path. The dump holds every TLS private key and every cluster's Basic-auth hashes, so it is written to a new file with mode `0600`, then renamed over the destination. The main process therefore needs write access to the destination's directory, and a destination that exists must be a regular file: a symbolic link is not followed, and a device, a FIFO or a directory is refused.
 
 Then shutdown gracefully sozu:
 
@@ -440,7 +440,7 @@ Releases up to 2.3.8 fanned such a record out to every worker like the configura
 
 ### Who may name a file
 
-`state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
+`state save --file`, `state load --file` and `reload --file` send a path, and it is the main process that opens it, with its own rights: root in the default deployment. The CLI makes a relative path absolute, from the directory where the command is typed; a client of the command socket that sends a relative path names a file in the working directory of the main process. A client that is root, or the user Sōzu runs as, names any path. Any other client that `command_socket_mode` admits (`"0660"` or wider) is confined, or it would borrow those rights to write or read a file it cannot reach by itself:
 
 | Command | Path such a client may name |
 |---------|-----------------------------|

@@ -153,3 +153,32 @@ fn a_listener_added_without_tls_versions_accepts_the_default_ones() {
         [TlsVersion::TlsV12 as i32, TlsVersion::TlsV13 as i32]
     );
 }
+
+/// The main process opens the file a command names, from its own working
+/// directory: each of the three commands that name one sends an absolute path,
+/// which starts from the directory the command is typed in.
+///
+/// TO SEE THIS RED: in `CommandManager::load_state` and
+/// `CommandManager::reload_configuration`
+/// (`crates/bin/src/ctl/request_builder.rs`), send the path as it is typed.
+/// Measured: `left: "state.json"`.
+#[test]
+fn a_relative_path_starts_from_the_directory_of_the_command() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let typed_in = directory.path().canonicalize().expect("canonical path");
+    let sent = |arguments: &[&str]| match sozu(&typed_in, arguments).0 {
+        RequestType::SaveState(path)
+        | RequestType::LoadState(path)
+        | RequestType::ReloadConfiguration(path) => path,
+        other => panic!("{arguments:?} sent {other:?}"),
+    };
+    let here = |name: &str| typed_in.join(name).display().to_string();
+
+    for command in [&["state", "load"][..], &["state", "save"], &["reload"]] {
+        let sent = |file: &str| sent(&[command, &["--file", file]].concat());
+        assert_eq!(sent("state.json"), here("state.json"), "{command:?}");
+        assert_eq!(sent("../state.json"), here("../state.json"), "{command:?}");
+        assert_eq!(sent("/srv/state.json"), "/srv/state.json", "{command:?}");
+    }
+    assert_eq!(sent(&["reload"]), "", "no path: the configuration in use");
+}

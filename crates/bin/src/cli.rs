@@ -209,7 +209,7 @@ pub enum SubCmd {
         #[clap(
             short = 'f',
             long = "file",
-            help = "use a different configuration file from the current one"
+            help = "use a different configuration file from the current one. A relative path starts from the current directory"
         )]
         file: Option<String>,
     },
@@ -623,12 +623,20 @@ pub enum MetricsCmd {
 pub enum StateCmd {
     #[clap(name = "save", about = "Save state to that file")]
     Save {
-        #[clap(short = 'f', long = "file")]
+        #[clap(
+            short = 'f',
+            long = "file",
+            help = "path to the file. A relative path starts from the current directory"
+        )]
         file: String,
     },
     #[clap(name = "load", about = "Load state from that file")]
     Load {
-        #[clap(short = 'f', long = "file")]
+        #[clap(
+            short = 'f',
+            long = "file",
+            help = "path to the file. A relative path starts from the current directory"
+        )]
         file: String,
     },
     #[clap(

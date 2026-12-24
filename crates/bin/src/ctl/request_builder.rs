@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fs::File, io::Read as IoRead, os::fd::AsFd, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read as IoRead,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 
 use sozu_command_lib::basic_auth::parse_authorized_hash;
 use sozu_command_lib::{
@@ -193,23 +199,46 @@ fn warn_of_certificate_versions(versions: &[TlsVersion]) {
     }
 }
 
+/// The path to send to the main process for a file named on the command line.
+///
+/// The main process opens the file, and its working directory is not the one the
+/// command is typed in: a relative path starts from the latter. An absolute
+/// one is taken as it is, even if that directory was removed.
+fn absolute_path(path: &str) -> Result<String, CtlError> {
+    if Path::new(path).is_absolute() {
+        return Ok(path.to_owned());
+    }
+    std::env::current_dir()
+        .and_then(|directory| join_path(&directory, path))
+        .map_err(|error| CtlError::ResolvePath(path.to_owned(), error))
+}
+
+/// `path` as seen from `directory`. A result that is not UTF-8 cannot be sent,
+/// and is refused: a lossy conversion would name another file.
+fn join_path(directory: &Path, path: &str) -> std::io::Result<String> {
+    directory
+        .join(path)
+        .into_os_string()
+        .into_string()
+        .map_err(|path| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not UTF-8", path.display()),
+            )
+        })
+}
+
 impl CommandManager {
     pub fn save_state(&mut self, path: String) -> Result<(), CtlError> {
         debug!("Saving the state to file {}", path);
 
-        let current_directory =
-            std::env::current_dir().map_err(|err| CtlError::ResolvePath(path.to_owned(), err))?;
-
-        let absolute_path = current_directory.join(&path);
-        self.send_request(
-            RequestType::SaveState(String::from(absolute_path.to_string_lossy())).into(),
-        )
+        self.send_request(RequestType::SaveState(absolute_path(&path)?).into())
     }
 
     pub fn load_state(&mut self, path: String) -> Result<(), CtlError> {
         debug!("Loading the state on path {}", path);
 
-        self.send_request(RequestType::LoadState(path).into())
+        self.send_request(RequestType::LoadState(absolute_path(&path)?).into())
     }
 
     pub fn count_requests(&mut self) -> Result<(), CtlError> {
@@ -249,7 +278,13 @@ impl CommandManager {
 
     pub fn reload_configuration(&mut self, path: Option<String>) -> Result<(), CtlError> {
         debug!("Reloading configuration…");
-        self.send_request(RequestType::ReloadConfiguration(path.unwrap_or_default()).into())
+
+        // the empty path is the configuration in use
+        let path = match path {
+            Some(path) if !path.is_empty() => absolute_path(&path)?,
+            _ => String::new(),
+        };
+        self.send_request(RequestType::ReloadConfiguration(path).into())
     }
 
     pub fn list_frontends(
@@ -2792,6 +2827,22 @@ mod tests {
         ] {
             assert_eq!(count, 1, "one frontend of `wanted` per protocol");
         }
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    use super::*;
+
+    /// TO SEE THIS RED: return `to_string_lossy` from `join_path`. Measured: a
+    /// path that holds the replacement character.
+    #[test]
+    fn a_path_that_cannot_be_sent_is_refused() {
+        let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
+        let error = join_path(latin1, "state.json").expect_err("the path is not UTF-8");
+        assert!(error.to_string().contains("is not UTF-8"), "{error}");
     }
 }
 

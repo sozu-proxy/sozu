@@ -24,9 +24,10 @@ message Request {
     // separated by a 0 byte, to a file. This file can be used later
     // to bootstrap the proxy. This message is not forwarded to workers.
     // If the specified path is relative, it will be calculated relative to the current
-    // working directory of the proxy.
+    // working directory of the proxy. `sozu state save` sends an absolute one.
     string save_state = 1;
-    // load a state file, given its path
+    // load a state file, given its path. A relative path is read as for
+    // `save_state`; `sozu state load` sends an absolute one.
     string load_state = 2;
     // list the workers and their status
     ListWorkers list_workers = 4;
@@ -48,6 +49,8 @@ message Request {
     // reload the configuration from the config file, or a new file
     // CHECK: this used to be an option. None => use the config file, Some(string) => path_to_file
     // make sure it works using "" and "path_to_file"
+    // A relative path is read as for `save_state`; `sozu reload --file` sends
+    // an absolute one.
     string reload_configuration = 11;
     // give status of main process and all workers
     Status status = 12;
