@@ -174,10 +174,13 @@ pub enum SubCmd {
     },
     #[clap(
         name = "upgrade",
-        about = "upgrade the main process OR a specific worker. Specify a longer timeout."
+        about = "upgrade the main process, then every worker; with --worker, that worker only. Give a longer --timeout."
     )]
     Upgrade {
-        #[clap(long = "worker", help = "upgrade a specific worker")]
+        #[clap(
+            long = "worker",
+            help = "upgrade this worker only, not the main process"
+        )]
         worker: Option<u32>,
     },
 

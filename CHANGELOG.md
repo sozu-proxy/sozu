@@ -483,6 +483,7 @@
 - The CERTS pane of `sozu top` shows each certificate on the address of each HTTPS listener that holds it, with one row for each of its names. Every certificate was shown on `0.0.0.0:0`, with its first name only. The main process now gives the addresses in the new field `by_address` of `CertificatesWithFingerprints`, which `sozu --json certificate list` prints too. With a main process that does not have this field, the address is `-`.
 - `doc/metrics.md` names the gauge of the buffer pool `sozu.buffer.in_use`, its name since 2.0.0, and says that `sozu.zombies` is a counter. An alert on `sozu.buffer.number` never had data, and one that waits for `sozu.zombies` to come back to 0 never ends.
 - `sozu events` prints the events whatever the `log_level` of the configuration, and `sozu --json events` prints them at all. They were lines of the log of the command: with `log_level = "warn"` or `"error"`, or with `--json`, the command ran on and printed nothing, as if nothing happened to the proxy. An event of a kind that the command does not know is no longer shown as `backend down`.
+- The help of `sozu upgrade` says that the command upgrades the main process, then every worker. It said "the main process OR a specific worker", so nothing announced that all the workers are drained and replaced.
 
 <!-- changelog-slot:crates-directory -->
 
