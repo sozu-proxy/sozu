@@ -24,7 +24,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    Readiness, Ready, SessionMetrics, SessionResult, StateResult, protocol::SessionState,
+    Readiness, Ready, SessionMetrics, SessionResult, StateResult, clock, protocol::SessionState,
     socket::ShortReadProbe, timer::TimeoutContainer,
 };
 
@@ -260,7 +260,7 @@ impl TlsHandshake {
         let elapsed = self
             .handshake_started_at
             .take()
-            .map(|t| t.elapsed().as_millis());
+            .map(|t| (clock::now() - t).as_millis());
         // `take()` is idempotent-disarming: the anchor is always cleared so the
         // histogram is recorded at most once, and a duration is returned iff an
         // anchor existed.
@@ -281,7 +281,7 @@ impl TlsHandshake {
         // moving in either direction. Using `get_or_insert_with` keeps the
         // anchor sticky across `WouldBlock` retries and across the
         // readable/writable boundary.
-        self.handshake_started_at.get_or_insert_with(Instant::now);
+        self.handshake_started_at.get_or_insert_with(clock::now);
         // The anchor is sticky once set: this method must never run unanchored.
         debug_assert!(
             self.handshake_started_at.is_some(),
@@ -398,7 +398,7 @@ impl TlsHandshake {
 
     pub fn writable(&mut self) -> SessionResult {
         // Same anchor logic as `readable()` — see the comment there.
-        self.handshake_started_at.get_or_insert_with(Instant::now);
+        self.handshake_started_at.get_or_insert_with(clock::now);
         debug_assert!(
             self.handshake_started_at.is_some(),
             "handshake anchor must be set before driving TLS I/O"
@@ -707,7 +707,7 @@ impl SessionState for TlsHandshake {
 
     fn print_state(&self, context: &str) {
         error!(
-            "{} Session(Handshake)\n\tFrontend:\n\t\ttoken: {:?}\treadiness: {:?}",
+            "{} Session(Handshake) frontend: token: {:?}, readiness: {:?}",
             context, self.frontend_token, self.frontend_readiness
         );
     }

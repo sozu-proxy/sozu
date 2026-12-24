@@ -1,13 +1,15 @@
 //! The main process logs the close of a worker's command channel once.
 //!
 //! A worker that ends its event loop closes its command channel, and the poll
-//! of the main process keeps reporting that channel, readable and hung up,
-//! until the worker has exited. Each report runs `Server::handle_worker_close`
-//! (`crates/bin/src/command/server.rs`) again, and each run used to log
+//! of the main process can report that channel several times before the worker
+//! has exited. Each report runs `Server::handle_worker_close`
+//! (`crates/bin/src/command/server/workers.rs`) again, and each run used to log
 //! `closing session of worker N` at `info`: one `sozu upgrade --worker` left
 //! between 17 and 44 identical lines in a row, and up to 2 090 were seen under
 //! systemd. The close still runs on every report; only the first is logged at
-//! `info`.
+//! `info`. It is also the only one that shuts the channel down: each shutdown
+//! made one more report
+//! (`the_loop_sleeps_while_a_worker_that_closed_its_channel_exits`).
 //!
 //! Spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with two workers, no
 //! listener and a `file://` log target, upgrades worker 0 and then its

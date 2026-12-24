@@ -11,12 +11,13 @@ Source files covered by this document:
 | `crates/lib/src/protocol/mux/h2.rs` | `ConnectionH2` struct, state machine, flow-control orchestration |
 | `crates/lib/src/protocol/mux/h2_flow_control.rs` | `H2FlowControl` — connection-level send window, receive-side byte accounting + pending WINDOW_UPDATE queue (RFC 9113 §6.9), closed API. There is no receive *window*: the advertised one is not enforced — see below |
 | `crates/lib/src/protocol/mux/h2_flood_detector.rs` | `H2FloodConfig`, `H2FloodViolation`, `H2FloodDetector` — CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 flood/abuse detection, closed API |
-| `crates/lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
-| `crates/lib/src/protocol/mux/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
+| `crates/kawa/src/protocol/h2/headers.rs` | Field blocks to kawa messages: HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
+| `crates/lib/src/protocol/mux/pkawa.rs` | The limits, the trailer elisions, the rejection metrics and the `MUX-PKAWA` log lines around it |
+| `crates/kawa/src/protocol/h2/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
 | `crates/lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
-| `crates/lib/src/protocol/mux/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`) |
-| `crates/lib/src/protocol/mux/parser.rs` | H2 binary frame parser (nom) |
-| `crates/lib/src/protocol/mux/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
+| `crates/kawa/src/protocol/h2/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`); `crates/lib/src/protocol/mux/converter.rs` counts and logs what it did |
+| `crates/kawa/src/protocol/h2/parser.rs` | H2 binary frame parser (nom); `crates/lib/src/protocol/mux/parser.rs` re-exports it with its log lines |
+| `crates/kawa/src/protocol/h2/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
 
 ---
 
@@ -102,8 +103,8 @@ ConnectionH2
  |                                         // control frame and the rest of the one stream
  |                                         // frame a partial write cut, each queued whole
  |-- reads_wait_for_output: bool           // READABLE withdrawn at the output read cap
- |-- header_reassembly: h2_header_reassembly::HeaderBlockAccumulator  // Closed API
- |                                         // (h2_header_reassembly.rs, private fields): the
+ |-- header_reassembly: kawa::h2::header_block::HeaderBlockAccumulator  // Closed API
+ |                                         // (private fields): the
  |                                         // owned HEADERS+CONTINUATION field-block accumulator,
  |                                         // decoupled from `zero` so a control-frame flush
  |                                         // cannot reach it — no write-side site names this
@@ -205,10 +206,10 @@ connection, and only the bucket that supplied it ever rotates
 
 ### parse_rfc9218_priority()
 
-Located in `pkawa.rs`, this function parses the `priority` HTTP header value:
+Located in `kawa::h2::headers`, this function parses the `priority` HTTP header value:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:765
-pub(super) fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
+```rust crates/kawa/src/protocol/h2/headers.rs:669
+pub fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
 ```
 
 The header uses RFC 8941 Structured Fields dictionary format. Examples:
@@ -743,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5207-5220
+```rust crates/lib/src/protocol/mux/h2.rs:5164-5177
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -769,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5258-5264
+```rust crates/lib/src/protocol/mux/h2.rs:5215-5221
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -809,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3894-3895
+```rust crates/lib/src/protocol/mux/h2.rs:3851-3852
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -872,7 +873,7 @@ The name of the underlying trait method says *socket*, and that is what made
 this read as an I/O question for as long as it was spelled out at every site.
 It is a question about a buffer that happens to live behind the socket:
 `FrontRustls` is the only production `SocketHandler` that overrides it, the
-trait's default answer is `false`, and `Router::backends` is declared
+trait's default answer is `false`, and a worker's `Router::backends` holds
 `Connection<SessionTcpStream>` whatever the frontend is — so every **backend**
 H2 connection resolves every one of these queries statically to `false`.
 
@@ -922,8 +923,8 @@ used to reach the socket from somewhere the shell cannot stand:
   protected.
 - **`ConnectionH2::close`** hands `&mut self.socket` whole to
   `shared::drain_tls_close_notify`, which runs its own drain loop on the far
-  side. It moved to the shell entire; `ConnectionH1::close` shares that helper
-  byte-for-byte and is untouched.
+  side. It moved to the shell entire; `H1Shell::close` shares that helper
+  byte-for-byte.
 - **`ConnectionH2::force_disconnect`** is the one that could not simply move.
   See below.
 
@@ -1012,10 +1013,11 @@ Three consequences, in the order they matter:
   and the `mio` dev-dependency it forced are both gone.
 
 `ConnectionH2` requires **nothing** of `SocketHandler`: it does not name the
-trait and has no `Front` parameter. `H2Shell` requires `socket_read`,
-`socket_write`, `socket_write_vectored`, `socket_wants_write`, `socket_close`,
-`socket_write_then_close` and `peer_addr` — and `socket_ref` only through `Connection::socket`, which the
-event loop needs for registration. `H2Shell`'s own `Debug` is hand-written
+trait and has no `Front` parameter. `H2Shell` requires a `Transport`
+(`crates/lib/src/transport.rs`), which every `SocketHandler` is and which names
+no socket: a connection held in memory can stand on either side of a `Mux`.
+Only `Connection::socket` still asks for `socket_ref`, for the frontends that
+are sockets of the kernel. `H2Shell`'s own `Debug` is hand-written
 rather than derived for exactly the reason this section gives: a derive would
 render `socket` through `Front`'s `Debug` and hand the descriptor straight back
 through the wrapper.
@@ -1026,13 +1028,33 @@ reasons. It was the last `Debug` in `protocol/mux/` still handing
 connection rendered two different peers depending on which struct a trace
 carried: the H2 one the snapshot, the H1 one a live `getpeername(2)` taken at
 format time — which answers `ENOTCONN` once the peer has reset — alongside a
-file descriptor. The third reason does not transfer. `ConnectionH1` is still
-generic over `Front: SocketHandler`, and the three `sample_rtt` reads (the
-counted wrapper over `stats::socket_rtt` in `protocol/mux/mod.rs`) in
-`ConnectionH1::writable` still reach `socket_ref`; those read a round-trip
-time rather than an address, and they stay. Pinned by
+file descriptor. Since `ConnectionH1` was split from its socket (next section)
+the third reason holds for it too, and `H1Shell`'s `Debug` renders the core
+alone, as `H2Shell`'s does. Pinned by
 `debug_renders_the_proxy_advertised_peer_not_the_transport_socket`
 (`crates/lib/src/protocol/mux/h1.rs`).
+
+### The H1 connection has the same two halves
+
+`H1Shell<Front: Transport> { core: ConnectionH1, socket: Front, .. }`
+(`crates/lib/src/protocol/mux/h1.rs`) is what `Connection::H1` holds.
+`ConnectionH1` names no socket, so a driver without one can run it. An H1
+connection carries one stream, so its core needs four questions where H2 needs
+a phase machine:
+
+| pass | the core asks | the shell does | then calls |
+|---|---|---|---|
+| read | `ConnectionH1::poll_read_target` | one `socket_read` into `ConnectionH1::read_space` | `ConnectionH1::handle_read` |
+| write | `ConnectionH1::poll_write_target` | `H1Shell::transmit`: one `gather`, one vectored write, one `confirm` | `ConnectionH1::handle_write` |
+| write, nothing to send | the same | a flush of the TLS records | `ConnectionH1::handle_tls_flush` |
+| end of an exchange | `ConnectionH1::end_stream` | `H1Shell::probe_unsolicited_input` | `ConnectionH1::end_exchange` |
+
+What the TLS layer still holds (`socket_wants_write`) is read by the shell
+after the write and handed over in the arguments, never asked by the core.
+`ConnectionH1::handle_read` and `ConnectionH1::handle_write` answer
+`H1StepTarget::Close` when the client connection has to close: the
+`close_notify`, the `shutdown(2)` and the lingering drain are the shell's
+(`H1Shell::defer_close_for_tls_flush`).
 
 ### What the RTT read cost to remove
 
@@ -1132,7 +1154,7 @@ and the H1 sites and `Endpoint::peer_rtt` read their socket at every access
 log. On an H1 keep-alive connection that was two `getsockopt(TCP_INFO)` per
 request, about 17 % of the worker's syscalls. Each connection now reads its
 socket once: `memoized_rtt` (`crates/lib/src/protocol/mux/mod.rs`) stores the first
-sample in the connection (`ConnectionH1::rtt`, `H2Shell::local_rtt`) and
+sample in the connection (`H1Shell::local_rtt`, `H2Shell::local_rtt`) and
 `Connection::rtt` answers every later ask from it, frontend and backend alike,
 including a backend connection reused from the keep-alive pool.
 `Mux::expire_client_rtt` and `H2Shell::expire_local_rtt` are gone.
@@ -1162,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9899-9903
+```rust crates/lib/src/protocol/mux/h2.rs:9724-9728
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1344,14 +1366,14 @@ Key decisions in this method:
 Parses CONTINUATION frame headers, validates stream ID continuity, and tracks
 CONTINUATION flood counters (CVE-2024-27316). No longer touches
 `Headers.header_block_fragment`'s length: the accumulated field-block bytes
-live in `self.header_reassembly` (`h2_header_reassembly.rs`), appended by the
+live in `self.header_reassembly` (`kawa::h2::header_block`), appended by the
 `(H2State::ContinuationFrame(headers), _)` match arm in `handle_read()` once
 each CONTINUATION frame's payload has actually been read, not derived from a
 `(start, len)` window into `zero.storage`.
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10081-10085
+```rust crates/lib/src/protocol/mux/h2.rs:9906-9910
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1757,7 +1779,7 @@ the flush landed, so no `SocketResult` reaches the decision. `flush_output_buffe
 consume a status, through `update_readiness_after_write`.
 
 
-### The gather/confirm pair (`h2_transmit.rs`)
+### The gather/confirm pair (`kawa::h2::transmit`)
 
 A stream's bytes do not reach the socket in one call. Each round is one
 `H2WriteTarget::Transmit` answered by the shell:
@@ -1781,7 +1803,7 @@ because a QUIC datagram is all-or-nothing; there is no `poll_transmit` in this
 repository at all, and the sibling UDP core's coarser `UdpManager::poll_output`
 drains a manager-wide queue rather than one stream's `Kawa`.
 
-**A second caller: the H1 write pass.** `ConnectionH1::writable` walks the
+**A second caller: the H1 write pass.** `H1Shell::transmit` walks the
 same `kawa.out` the same way for the one stream it carries, so it calls this
 pair instead of keeping its own loop. It keeps the `Vec<IoSlice<'static>>` as
 the connection's `io_slices` field, so only the vector's capacity survives a
@@ -1809,7 +1831,8 @@ both sides.
 **Why the pair is exported asymmetrically.** `poll_read_target`,
 `handle_read`, `poll_write_target` and `handle_write` were widened so a driver
 outside this crate can eventually stand where `readable` and `write_streams`
-stand, and `h2_transmit` is `pub mod` so that driver can perform the write.
+stand, and `h2_transmit`, the name under which this crate re-exports
+`kawa::h2::transmit`, is `pub` so that driver can perform the write.
 `writable`'s own pair, `dispatch_writable_state` and
 `dispatch_writable_state_after_flush`, is deliberately NOT widened: both stay
 private and `H2WritableStateTarget` stays `pub(super)`, because the
@@ -1845,12 +1868,12 @@ stream. A machine keyed on `status != Continue` would end the pass there and
 truncate the response. That is why `handle_write` writes `pass.stalled` in one
 statement and `poll_write_target` never takes a `SocketResult` at all: adding
 one has to be a visible signature change. Note that a stalled pass is not fair
-to the streams it did not reach — see the module header and LIFECYCLE
+to the streams it did not reach — see the header of `h2_write_pass.rs` and LIFECYCLE
 invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9391
+```rust crates/lib/src/protocol/mux/h2.rs:9214
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2049,11 +2072,11 @@ by design.
 
 ### Fallible write_all() pattern
 
-All HPACK decode callbacks in `pkawa.rs` use fallible writes to kawa storage.
+All HPACK decode callbacks of `kawa::h2::headers` use fallible writes to kawa storage.
 The helper that stores one regular header returns a typed rejection instead of
 writing past the buffer:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:679-681
+```rust crates/kawa/src/protocol/h2/headers.rs:606-608
 if kawa.storage.write_all(stored).is_err() {
     return Err(RejectReason::OversizedPseudoValue);
 }
@@ -2061,11 +2084,13 @@ if kawa.storage.write_all(stored).is_err() {
 
 This prevents buffer overflows when the decoded header block exceeds available
 storage. `write_regular_header` returns `Err(RejectReason)` for each validity
-rule it enforces; the caller passes it to `metric_reject`, which increments
-`h2.headers.rejected.<reason>` via `reject_metric_key!`, and then sets the
-`invalid_headers` flag. The flag is checked after decoding completes and
-triggers a stream reset (`H2Error::ProtocolError`) rather than a connection
-error.
+rule it enforces; the caller adds it to `FieldBlockReport::rejected` and sets
+the `invalid_headers` flag. The flag is checked after decoding completes and
+refuses the block with `FieldBlockError::Malformed`. `kawa` neither counts nor
+logs: `pkawa.rs` passes each reason to `metric_reject`, which increments
+`h2.headers.rejected.<reason>` via `reject_metric_key!`, logs the
+`FieldBlockError`, and answers with its code, a stream reset
+(`H2Error::ProtocolError`) rather than a connection error.
 
 ### invalid_headers flag
 
@@ -2097,7 +2122,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7821-7823
+```rust crates/lib/src/protocol/mux/h2.rs:7727-7729
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2105,7 +2130,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7835-7841
+```rust crates/lib/src/protocol/mux/h2.rs:7741-7747
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
@@ -2307,7 +2332,7 @@ shrinking only those that individually exceed it.
 ### The sans-io codec (`hpack/`)
 
 The codec both coders of `HpackState` are built from lives in
-`crates/lib/src/protocol/mux/hpack/`, written from RFC 7541. It replaced the
+`crates/kawa/src/protocol/h2/hpack/`, written from RFC 7541. It replaced the
 `loona-hpack` crate (sozu-proxy/sozu#1616), whose decoder built a 257-entry
 `HashMap` for every Huffman-coded string and kept every dynamic-table entry as
 two owned `Vec<u8>`.
@@ -2317,8 +2342,8 @@ two owned `Vec<u8>`.
 `Encoder::encode_header_into` appends to a `Vec<u8>` the caller owns. The
 state is explicit: the dynamic table, the table-size bound, and one scratch
 buffer. Errors are the typed `DecoderError`, every variant a
-COMPRESSION_ERROR. The block must be complete: `h2_header_reassembly.rs`
-joins HEADERS and CONTINUATION fragments before `pkawa.rs` decodes them.
+COMPRESSION_ERROR. The block must be complete: `kawa::h2::header_block`
+joins HEADERS and CONTINUATION fragments before `kawa::h2::headers` decodes them.
 
 **Zero copy, zero allocation once warm.** The callback's two `Cow`s are
 always borrowed:
@@ -2454,7 +2479,7 @@ locks those fixes in:
 
 - `test_h2_php_apache_chunked_flush_drains_fully` — 312 KiB chunked body with
   per-chunk flush cadence exercising the peer-readiness re-arm in
-  `ConnectionH1::readable` — its three `peer.arm_writable()` sites, cited by
+  `ConnectionH1::handle_read` — its three `peer.arm_writable()` sites, cited by
   symbol because no single range covers them (`crates/lib/src/protocol/mux/h1.rs`)
   (C1).
 - `test_h2_slow_backend_idle_timeout_cancels` — 64 KiB chunked body streamed

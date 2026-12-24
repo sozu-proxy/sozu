@@ -2440,7 +2440,10 @@ Use the --json option to get a much more verbose result, with certificate conten
 
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum ConfigCmd {
-    #[clap(name = "check", about = "check configuration file syntax and exit")]
+    #[clap(
+        name = "check",
+        about = "check the configuration file and the custom answer pages it names, and exit"
+    )]
     Check,
     #[clap(
         name = "hash-password",

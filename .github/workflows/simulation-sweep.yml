@@ -117,10 +117,19 @@ jobs:
           - {harness: udp_simulation, knob: UDP, seeds: "${{ github.event.inputs.seeds || '1024' }}", steps: "${{ github.event.inputs.steps || '3000' }}"}
           - {harness: tcp_preread_sim, knob: TCP_PREREAD, seeds: "${{ github.event.inputs.tcp_preread_seeds || '4096' }}", steps: "${{ github.event.inputs.tcp_preread_steps || '256' }}"}
           - {harness: h2_simulation, knob: H2, seeds: 8192, steps: 400}
+          - {harness: client_sim, knob: CLIENT, seeds: 16384, steps: 60}
           - {harness: metrics_lease_sim, knob: METRICS_LEASE, seeds: 4096, steps: 1200}
           - {harness: backend_selection_sim, knob: BACKEND_SELECTION, seeds: 8192, steps: 400}
           - {harness: mutable_commands_simulation, knob: MUTABLE_COMMANDS, seeds: 1024, steps: 100}
           - {harness: timer_walk, knob: TIMER, seeds: 16384, steps: 600}
+          - {harness: command_channel_walk, knob: COMMAND_CHANNEL, seeds: 8192, steps: 1500}
+          - {harness: pool_walk, knob: POOL, seeds: 65536, steps: 400}
+          - {harness: checkout_walk, knob: CHECKOUT, seeds: 32768, steps: 400}
+          - {harness: kawa_h1_walk, knob: KAWA_H1, seeds: 16384, steps: 600}
+          - {harness: certificate_walk, knob: CERTIFICATE, seeds: 2048, steps: 150}
+          - {harness: router_walk, knob: ROUTER, seeds: 512, steps: 150}
+          - {harness: health_check_walk, knob: HEALTH_CHECK, seeds: 4096, steps: 600}
+          - {harness: tcp_session_walk, knob: TCP_SESSION, seeds: 8192, steps: 400}
     # Every value goes through an env var, the safe pattern for the inputs.
     env:
       HARNESS: ${{ matrix.harness }}
@@ -159,11 +168,22 @@ jobs:
             | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ' \
             | tee sweep.log
 
+      # `kawa` holds one HTTP/1 parser of two, chosen when it is compiled: a
+      # second build walks the one of the `tolerant-http1-parser` feature.
+      - name: Sweep the tolerant parser (debug, asserts live)
+        id: tolerant
+        if: matrix.harness == 'kawa_h1_walk'
+        run: |
+          set -o pipefail
+          env "SOZU_${KNOB}_SIM_SEEDS=$SEEDS" "SOZU_${KNOB}_SIM_STEPS=$STEPS" \
+            cargo test -p sozu-sim --locked --features tolerant-http1-parser \
+            --test "$HARNESS" seed_sweep -- --nocapture 2>&1 | tee sweep.log
+
       # From the first panic, which is the one of the simulated code, to the
       # command that replays its seed; or the end of the log when nothing
       # panicked.
       - name: Keep the failure for the report
-        if: failure() && steps.sweep.outcome == 'failure'
+        if: failure() && (steps.sweep.outcome == 'failure' || steps.tolerant.outcome == 'failure')
         run: |
           mkdir failure
           sed -n '/ panicked at /,$p' sweep.log >panic.log
@@ -171,7 +191,7 @@ jobs:
           head -n 40 panic.log | cut -c 1-1000 >"failure/$HARNESS.log"
 
       - name: Upload the failure
-        if: failure() && steps.sweep.outcome == 'failure'
+        if: failure() && (steps.sweep.outcome == 'failure' || steps.tolerant.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: sweep-failure-${{ matrix.harness }}

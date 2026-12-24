@@ -143,6 +143,17 @@ pub fn parse_v2_header(i: &[u8]) -> IResult<&[u8], HeaderV2> {
     ))
 }
 
+/// How long the header at the start of `i` says it is, once `i` holds its fixed
+/// part.
+///
+/// [`parse_v2_header`] answers `Incomplete` for a header whose bytes are still on
+/// their way, and also for one that is all there and too short for the addresses of
+/// its family. Only the first one is worth waiting for.
+pub fn declared_len(i: &[u8]) -> Option<usize> {
+    let fixed = i.first_chunk::<16>()?;
+    Some(fixed.len() + usize::from(u16::from_be_bytes([fixed[14], fixed[15]])))
+}
+
 fn parse_addr_v2(family: u8) -> impl Fn(&[u8]) -> IResult<&[u8], ProxyAddr> {
     move |i: &[u8]| match (family >> 4) & 0x0f {
         0x00 => Ok((i, ProxyAddr::AfUnspec)),
@@ -504,6 +515,16 @@ mod test {
         ];
 
         assert_eq!(Err(Err::Incomplete(Needed::new(2))), parse_v2_header(input));
+    }
+
+    #[test]
+    fn a_header_says_how_long_it_is_once_its_fixed_part_is_there() {
+        let mut header = PROTOCOL_SIGNATURE_V2.to_vec();
+        header.extend([0x21, 0x11, 0x01, 0x02]);
+        assert_eq!(declared_len(&header[..15]), None);
+        assert_eq!(declared_len(&header), Some(16 + 0x0102));
+        header.push(0);
+        assert_eq!(declared_len(&header), Some(16 + 0x0102));
     }
 
     #[test]

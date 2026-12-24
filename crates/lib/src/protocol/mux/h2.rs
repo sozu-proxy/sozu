@@ -14,7 +14,7 @@ use std::{
     cell::Cell,
     cmp::min,
     collections::BTreeMap,
-    io::{IoSlice, Write as _},
+    io::IoSlice,
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,15 @@ const _: () = assert!(
     "sozu requires at least 32-bit pointers"
 );
 
+use kawa::h2::header_block::HeaderBlockAccumulator;
+use kawa::{
+    edit::edit_response_head,
+    h1::framing,
+    response::{
+        awaits_final_head, holds_interim_head, holds_unencoded_continue,
+        reopen_behind_interim_head, requeue_continue, status_has_no_content,
+    },
+};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -40,20 +49,20 @@ use crate::{
         h2_control_tx,
         h2_drain::{self, GracefulDrainDecision},
         h2_flood_detector::{self, H2FloodConfig, H2FloodViolation},
-        h2_flow_control, h2_header_reassembly, h2_output, h2_scheduler, h2_stream_table,
-        h2_transmit,
+        h2_flow_control, h2_output, h2_scheduler, h2_stream_table, h2_transmit,
         h2_write_pass::{H2WritePass, H2WritePhase},
         hpack_state,
         parser::{self, Frame, FrameHeader, FrameType, H2Error, Headers, WindowUpdate},
         pkawa, remove_backend_stream, serializer, set_default_answer,
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
-            LINGER_MAX_BYTES, Linger, LingerRead, drain_discard, drain_tls_close_notify,
-            h2_end_stream_decision, reopen_behind_interim_head,
+            LINGER_MAX_BYTES, Linger, LingerRead, ShellEndpoint, drain_discard,
+            drain_tls_close_notify, h2_end_stream_decision,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
+    transport,
 };
 
 /// Protocol label + session descriptor used as a prefix on every
@@ -169,10 +178,11 @@ macro_rules! check_flood_or_return {
 
 // ── RFC 9113 §6.5.2 Settings Defaults ───────────────────────────────────────
 
-const DEFAULT_HEADER_TABLE_SIZE: u32 = 4096;
-const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
-pub(super) const DEFAULT_INITIAL_WINDOW_SIZE: u32 = (1 << 16) - 1; // 65535
-const DEFAULT_MAX_FRAME_SIZE: u32 = 1 << 14; // 16384
+pub(super) use kawa::h2::settings::{DEFAULT_INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE};
+use kawa::h2::{
+    body,
+    settings::{DEFAULT_MAX_CONCURRENT_STREAMS, H2Settings},
+};
 
 // RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE valid range [2^14, 2^24)
 const MIN_MAX_FRAME_SIZE: u32 = 1 << 14; // 16384
@@ -260,16 +270,11 @@ pub const CLIENT_PREFACE_SIZE: usize = 24 + parser::FRAME_HEADER_SIZE;
 // `H2FloodDetector` itself moved into `h2_flood_detector.rs`, behind the same
 // closed-API shape `hpack_state.rs`, `h2_flow_control.rs` and
 // `h2_stream_table.rs` established in the three prior extraction steps.
-// `MAX_HEADER_LIST_SIZE` stays here: `converter.rs` and `pkawa.rs` reference
-// it directly (`h2::MAX_HEADER_LIST_SIZE`) as a general HPACK encode/decode
-// safety ceiling, independent of any one connection's configured
-// `H2FloodConfig::max_header_list_size` — moving it would widen this
-// extraction into two unrelated modules for no benefit.
+// `MAX_HEADER_LIST_SIZE` comes from `kawa::h2::settings`: `kawa::h2::converter` and
+// `pkawa.rs` use it (`h2::MAX_HEADER_LIST_SIZE`) as a general HPACK
+// encode/decode safety ceiling, independent of any one connection's configured
+// `H2FloodConfig::max_header_list_size`, whose default it also is.
 
-/// Maximum accumulated header block size across CONTINUATION frames (64KB).
-/// Also the compile-time default for `H2FloodConfig::max_header_list_size`
-/// (`h2_flood_detector.rs`).
-pub(super) const MAX_HEADER_LIST_SIZE: usize = 65536;
 /// Cumulative outbound progress (bytes) a window-stalled stream must drain to
 /// clear its flow-control-stall deadline (M2 cumulative-stall budget). Below
 /// this, a `WINDOW_UPDATE(+1)` drip that trickles a few bytes per idle period
@@ -281,11 +286,6 @@ pub(super) const MAX_HEADER_LIST_SIZE: usize = 65536;
 /// operator dial for slow-link tolerance, and coupling a second knob invites
 /// misconfiguration (high floor + low deadline = mass false reaps).
 const FC_STALL_CLEAR_FLOOR: usize = 16 * 1024;
-/// RFC 9113 §6.5.2: the size accounted against `SETTINGS_MAX_HEADER_LIST_SIZE`
-/// is the uncompressed name + value octets PLUS a 32-octet overhead per field.
-/// The per-field overhead is what bounds the field count under a fixed byte
-/// budget — omitting it lets a peer materialize ~33× more fields than intended.
-pub(super) const HEADER_FIELD_SIZE_OVERHEAD: usize = 32;
 
 /// RFC 9113 §5.1.2: threshold of `REFUSED_STREAM` emissions per
 /// [`BACKPRESSURE_WINDOW_DURATION`] that triggers back-pressure — at this
@@ -653,35 +653,6 @@ pub enum H2State {
     Discard,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct H2Settings {
-    pub settings_header_table_size: u32,
-    pub settings_enable_push: bool,
-    pub settings_max_concurrent_streams: u32,
-    pub settings_initial_window_size: u32,
-    pub settings_max_frame_size: u32,
-    pub settings_max_header_list_size: u32,
-    /// RFC 8441
-    pub settings_enable_connect_protocol: bool,
-    /// RFC 9218
-    pub settings_no_rfc7540_priorities: bool,
-}
-
-impl Default for H2Settings {
-    fn default() -> Self {
-        Self {
-            settings_header_table_size: DEFAULT_HEADER_TABLE_SIZE,
-            settings_enable_push: false,
-            settings_max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
-            settings_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
-            settings_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-            settings_max_header_list_size: MAX_HEADER_LIST_SIZE as u32,
-            settings_enable_connect_protocol: false,
-            settings_no_rfc7540_priorities: true,
-        }
-    }
-}
-
 /// Byte accounting for connection overhead attribution.
 pub struct H2ByteAccounting {
     /// Bytes read on the zero stream not yet attributed to a stream.
@@ -845,7 +816,7 @@ pub struct ConnectionH2 {
     /// input only: control frames are serialised into `Self::output`
     /// (#1604), and a HEADERS+CONTINUATION block is reassembled in
     /// `Self::header_reassembly`; see that field's doc and
-    /// `h2_header_reassembly.rs` for why, and LIFECYCLE.md invariant 24 for
+    /// `kawa::h2::header_block` for why, and LIFECYCLE.md invariant 24 for
     /// the bugs the two splits close.
     pub zero: GenericHttpStream,
     /// The single ordered output queue: every control frame, and the unsent
@@ -860,9 +831,9 @@ pub struct ConnectionH2 {
     /// block (`H2State::ContinuationHeader`/`ContinuationFrame`). Separated
     /// from [`Self::zero`] so a control-frame flush that clears and reuses
     /// `zero.storage` has no way to name — and therefore cannot corrupt —
-    /// the bytes reassembled so far. See `h2_header_reassembly.rs` and
+    /// the bytes reassembled so far. See `kawa::h2::header_block` and
     /// LIFECYCLE.md invariant 24.
-    header_reassembly: h2_header_reassembly::HeaderBlockAccumulator,
+    header_reassembly: HeaderBlockAccumulator,
     /// Byte accounting for connection overhead attribution.
     pub bytes: H2ByteAccounting,
     /// CVE-mitigation flood/abuse counters (Rapid Reset, MadeYouReset,
@@ -998,16 +969,11 @@ pub struct ConnectionH2 {
     /// Clock snapshot for the pass currently executing — this connection's
     /// mirror of [`Context::now`](super::Context::now).
     ///
-    /// Every time-based decision in this module reads this field. The only
-    /// code below [`Mux`](super::Mux) that samples the real clock is
-    /// [`Self::new`], which takes one sample to seed this field,
-    /// `refuse_window_start` and the flood detector's window — a connection
-    /// is constructed outside any pass, so there is no snapshot to inherit.
-    /// `h2_flood_detector::H2FloodDetector` carries no clock-sampling
-    /// exception of its own any more: its former test-only `impl Default`
-    /// was removed in the same changeset that extracted it, so
-    /// [`Self::new`] is the sole place under `ConnectionH2` that reads
-    /// the system clock.
+    /// Every time-based decision in this module reads this field, and nothing
+    /// in it reads a clock (`crates/lib/tests/sans_io.rs`). A connection is
+    /// constructed outside any pass, so there is no snapshot to inherit:
+    /// [`Self::new`] is given the time, and seeds this field,
+    /// `refuse_window_start` and the flood detector's window with it.
     ///
     /// Assigned from `context.now` at each public entry point
     /// ([`H2Shell::readable`], [`H2Shell::writable`],
@@ -1242,8 +1208,8 @@ pub(super) enum MetricEvent {
     /// A stream could not emit because its flow-control window was exhausted.
     FlowControlStall,
     /// The same stall, on a connection writing toward a backend. Scoped by
-    /// `H2BlockConverter::position_is_client`, captured at converter
-    /// construction so the stall sites do not each need the position.
+    /// `H2ConverterPass::position_is_client`, captured when the write pass
+    /// starts.
     BackendFlowControlPaused,
     /// A header block was refused for exceeding the peer's declared budget.
     HeadersRejectedBudgetOverrun,
@@ -2090,14 +2056,9 @@ impl ConnectionH2 {
         timeout_duration: std::time::Duration,
         expect_read: Option<(H2StreamId, usize)>,
         readiness_interest: sozu_command::ready::Ready,
+        now: Instant,
     ) -> Option<Self> {
         let buffer = buffers.checkout()?;
-        // The one clock sample this module takes outside `Mux`'s sampling
-        // points. A connection is constructed at accept / backend-connect
-        // time, outside any `ready()` pass, so there is no snapshot to
-        // inherit; everything downstream of here reads `self.now`, which
-        // `Mux` refreshes from its next pass onward.
-        let now = Instant::now();
         let local_settings = H2Settings {
             settings_max_concurrent_streams: connection_config.max_concurrent_streams,
             ..H2Settings::default()
@@ -2142,7 +2103,7 @@ impl ConnectionH2 {
             zero: kawa::Kawa::new(kawa::Kind::Request, kawa::Buffer::new(buffer)),
             output: h2_output::H2Output::default(),
             reads_wait_for_output: false,
-            header_reassembly: h2_header_reassembly::HeaderBlockAccumulator::new(),
+            header_reassembly: HeaderBlockAccumulator::new(),
             bytes: H2ByteAccounting {
                 zero_bytes_read: 0,
                 overhead_bin: 0,
@@ -2381,8 +2342,7 @@ impl ConnectionH2 {
                     let read_in_body = if self.position.is_server() {
                         stream.front.is_main_phase()
                     } else {
-                        stream.back.is_main_phase()
-                            && !super::shared::holds_interim_head(&stream.back)
+                        stream.back.is_main_phase() && !holds_interim_head(&stream.back)
                     };
                     //
                     // RFC 9113 §8.1.1: such a message is malformed, a stream
@@ -2714,7 +2674,7 @@ impl ConnectionH2 {
                 // contiguously after the accumulated fragment inside
                 // `zero.storage` itself — that trick existed only to serve
                 // the old design where the fragment lived here. It now
-                // lives in `self.header_reassembly` (h2_header_reassembly.rs),
+                // lives in `self.header_reassembly` (`kawa::h2::header_block`),
                 // so there is nothing left to stay contiguous with.
                 self.zero.storage.clear();
                 if stream_id != headers.stream_id {
@@ -3225,7 +3185,7 @@ impl ConnectionH2 {
                 // `zero.storage` immediately — from this point until the
                 // next CONTINUATION's bytes start arriving, `zero.storage`
                 // holds nothing belonging to this header block. See
-                // `h2_header_reassembly.rs` and LIFECYCLE.md invariant 24.
+                // `kawa::h2::header_block` and LIFECYCLE.md invariant 24.
                 self.header_reassembly.append(kawa.storage.data());
                 kawa.storage.clear();
                 let headers = headers.clone();
@@ -3687,10 +3647,7 @@ impl ConnectionH2 {
                         // production once the listener-default HSTS reaches a
                         // non-trivial share of frontends.
                         if matches!(self.position, super::Position::Server) {
-                            super::shared::edit_response_head(
-                                kawa,
-                                &mut parts.context.headers_response,
-                            );
+                            edit_response_head(kawa, &mut parts.context.headers_response);
                         }
                         // One converter for exactly this `prepare` call. It borrows
                         // the encoder out of `self.hpack`; keeping that borrow no
@@ -6028,7 +5985,7 @@ enum RstOrigin {
 /// Recover the [`H2Error`] code that the converter's `initialize`
 /// chokepoint will encode into the synthesised RST_STREAM frame for a
 /// kawa stuck in [`kawa::ParsingPhase::Error`]. Mirrors the parse +
-/// fallback at `crates/lib/src/protocol/mux/converter.rs::initialize` so the
+/// fallback at `crates/kawa/src/protocol/h2/converter.rs::initialize` so the
 /// flood-accounting helper sees the same code that lands on the wire.
 fn rst_error_from_kawa<T: kawa::AsBuffer>(kawa: &kawa::Kawa<T>) -> H2Error {
     match kawa.parsing_phase {
@@ -6821,7 +6778,7 @@ impl ConnectionH2 {
         use crate::protocol::kawa_h1::parser::Method;
         self.position.is_client()
             && (context.method == Some(Method::Head)
-                || matches!(context.status, Some(100..=199 | 204 | 304)))
+                || context.status.is_some_and(status_has_no_content))
     }
 
     /// What `handle_data_frame` does with the DATA payload of a backend
@@ -6876,33 +6833,26 @@ impl ConnectionH2 {
             self.attribute_bytes_to_overhead();
             return MuxResult::Continue;
         };
-        let mut slice = data.payload;
         let stream = &mut context.streams[global_stream_id];
         // Unpadded application payload size — what is forwarded to the backend
         // and counted against Content-Length.
-        let content_len = slice.len();
+        let content_len = data.payload.len();
         // Full wire-payload size (includes pad-length byte and padding).
         // RFC 9113 §5.2: padding counts against flow-control windows.
         let wire_len = wire_payload_len as usize;
         let cl_exempt = self.content_length_exempt(&stream.context);
         let content = if !self.position.is_client() {
             BackendResponseContent::Forwarded
-        } else if super::shared::awaits_final_head(&stream.back) {
+        } else if awaits_final_head(&stream.back) {
             BackendResponseContent::Premature
         } else {
             Self::backend_response_content(&stream.context)
         };
 
-        // Extract declared content-length and update position-aware data counter
-        let (data_received, declared_length) = {
+        let (data_received, body_size) = {
             let parts = stream.split(&self.position);
             *parts.data_received += content_len;
-            let total = *parts.data_received;
-            let declared = match parts.rbuffer.body_size {
-                kawa::BodySize::Length(n) => Some(n),
-                _ => None,
-            };
-            (total, declared)
+            (*parts.data_received, parts.rbuffer.body_size)
         };
 
         // RFC 9113 §6.9 + §5.2: credit connection-level flow control BEFORE any
@@ -6952,8 +6902,7 @@ impl ConnectionH2 {
         // must not exceed the declared length (check on every frame).
         // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses (body absent by definition).
         if !cl_exempt
-            && let Some(expected) = declared_length
-            && data_received > expected
+            && let Some(expected) = body::broken_content_length(body_size, data_received, false)
         {
             error!(
                 "{} Content-Length mismatch: received {} > declared {}",
@@ -7024,66 +6973,23 @@ impl ConnectionH2 {
             // payload is never queued, as kawa's H1 parser leaves the bytes
             // an H1 backend sends after such a head unread, and its windows
             // were credited above.
-            let discarded = content == BackendResponseContent::Discarded && content_len > 0;
-            if discarded {
-                // The frame's wire payload is the tail of the buffer: drop
-                // it there. Kept behind `storage.head`, it would hold space
-                // only the frontend consuming a block frees, and no block
-                // refers to it, so a payload larger than the buffer would
-                // stop the backend connection from being read before its
-                // END_STREAM.
-                debug_assert_eq!(
-                    kawa.storage.end,
-                    kawa.storage.head + wire_len,
-                    "a DATA payload being read is the tail of the stream buffer"
-                );
-                kawa.storage.end = kawa.storage.head;
-            } else {
-                // Advance storage.head by the full wire payload length so the
-                // next frame doesn't read stale pad-length+padding bytes.
-                slice.start = slice.start.saturating_add(kawa.storage.head as u32);
-                kawa.storage.head += wire_len;
-            }
-            // Emit chunk framing for chunked transfer encoding (H2→H1 path).
-            // H2 converter ignores ChunkHeader and end_chunk Flags, so this is safe for H2→H2.
-            if kawa.body_size == kawa::BodySize::Chunked && content_len > 0 && !discarded {
-                let hex_len = {
-                    let mut buf = Vec::with_capacity(16);
-                    let _ = write!(buf, "{content_len:x}");
-                    buf
-                };
-                kawa.push_block(kawa::Block::ChunkHeader(kawa::ChunkHeader {
-                    length: kawa::Store::from_vec(hex_len),
-                }));
-            }
-
-            if discarded {
+            if content == BackendResponseContent::Discarded && content_len > 0 {
+                body::discard_data(kawa, wire_len);
                 debug!(
                     "{} DATA payload of {} bytes on a response to HEAD discarded",
                     log_context!(self),
                     content_len
                 );
             } else {
-                kawa.push_block(kawa::Block::Chunk(kawa::Chunk {
-                    data: kawa::Store::Slice(slice),
-                }));
-            }
-
-            if kawa.body_size == kawa::BodySize::Chunked && content_len > 0 && !discarded {
-                kawa.push_block(kawa::Block::Flags(kawa::Flags {
-                    end_body: false,
-                    end_chunk: true,
-                    end_header: false,
-                    end_stream: false,
-                }));
+                body::push_data(kawa, data.payload, wire_len);
             }
 
             if data.end_stream {
                 // RFC 9113 §8.1.1: on end_stream, total DATA must equal Content-Length.
                 // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses.
                 if !cl_exempt
-                    && let Some(expected) = declared_length
-                    && data_received != expected
+                    && let Some(expected) =
+                        body::broken_content_length(body_size, data_received, true)
                 {
                     error!(
                         "{} Content-Length mismatch: received {} != declared {}",
@@ -7101,18 +7007,11 @@ impl ConnectionH2 {
                     self.remove_dead_stream(data.stream_id, global_stream_id);
                     return result;
                 }
-                let is_chunked = kawa.body_size == kawa::BodySize::Chunked;
-                kawa.push_block(kawa::Block::Flags(kawa::Flags {
-                    end_body: true,
-                    end_chunk: is_chunked,
-                    end_header: false,
-                    end_stream: true,
-                }));
-                kawa.parsing_phase = kawa::ParsingPhase::Terminated;
+                body::end_body(kawa);
                 self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
             }
             if let StreamState::Linked(token) = stream_state {
-                // Mirror of `ConnectionH1::readable`'s close-delimited EOF branch
+                // Mirror of `ConnectionH1::handle_read`'s close-delimited EOF branch
                 // for the H2-backend → H2-frontend path: edge-triggered epoll will
                 // NOT re-fire for bytes we just pushed into stream.back; the
                 // synthetic event is the only wake path. LIFECYCLE invariant 15.
@@ -7345,7 +7244,7 @@ impl ConnectionH2 {
         // sequence fed this HEADERS (`header_reassembly.is_in_progress()`),
         // or straight out of `zero.storage` for the single-frame fast path
         // — the common case, which never touches the accumulator at all.
-        // See `h2_header_reassembly.rs`.
+        // See `kawa::h2::header_block`.
         let buffer: &[u8] = if self.header_reassembly.is_in_progress() {
             self.header_reassembly.data()
         } else {
@@ -7363,6 +7262,7 @@ impl ConnectionH2 {
         };
         let stream = &mut context.streams[global_stream_id];
         let parts = &mut stream.split(&self.position);
+        let unencoded_continue = holds_unencoded_continue(parts.rbuffer);
         let was_initial = reopen_behind_interim_head(parts.rbuffer) || parts.rbuffer.is_initial();
         let elide_x_real_ip = parts.context.elide_x_real_ip;
         let (header_events, status) = pkawa::handle_header(
@@ -7377,6 +7277,11 @@ impl ConnectionH2 {
             self.flood_detector.config().max_header_fields(),
             elide_x_real_ip,
         );
+        if unencoded_continue && status.is_ok() && holds_interim_head(parts.rbuffer) {
+            // The block is decoded, which is all the HPACK table needs, but
+            // the client may be waiting for the 100 it replaced.
+            requeue_continue(parts.rbuffer);
+        }
         self.metric_events.extend(header_events);
         if self.header_reassembly.is_in_progress() {
             self.header_reassembly.finish();
@@ -7410,8 +7315,9 @@ impl ConnectionH2 {
             // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses.
             if !was_initial && !self.content_length_exempt(&stream.context) {
                 let parts = stream.split(&self.position);
-                if let kawa::BodySize::Length(expected) = parts.rbuffer.body_size
-                    && *parts.data_received != expected
+                let body_size = parts.rbuffer.body_size;
+                if let Some(expected) =
+                    body::broken_content_length(body_size, *parts.data_received, true)
                 {
                     error!(
                         "{} Content-Length mismatch on trailers: received {} != declared {}",
@@ -7453,7 +7359,7 @@ impl ConnectionH2 {
             // `SessionMetrics::backend_stop` also anchors on.
             stream.metrics.backend_headers_received();
             // Passive layer-7 detection, on the same edge as the H1 twin in
-            // `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`): the
+            // `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): the
             // backend's final status. An interim 1xx re-enters this edge with
             // the final response, so it is skipped here.
             if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
@@ -8829,53 +8735,38 @@ impl ConnectionH2 {
                         self.readiness.arm_writable();
                         context.debug.set_interesting(true);
                     }
-                    EndStreamAction::CloseDelimited
-                        if stream.back.body_size != kawa::BodySize::Empty =>
-                    {
-                        // A `Content-Length` body short of its length, or a chunked body cut before
-                        // its `0\r\n\r\n` or in its trailers, is truncated (RFC 9112 §6.3, §7.1,
-                        // sozu-proxy/sozu#1633): RST_STREAM, never END_STREAM, as does
-                        // `ConnectionH1::terminate_close_delimited`. The blocks not yet encoded go
-                        // with it, among them a trailer block still waiting for
-                        // its closing flags, which the converter would otherwise
-                        // wait on forever; none of them touched the HPACK table
-                        // (sozu-proxy/sozu#1627).
-                        warn!(
-                            "{} H1 backend closed a {:?} response mid-body on H2 stream {}: emitting RST_STREAM",
-                            log_context!(self),
-                            stream.back.body_size,
-                            stream_gid
-                        );
-                        incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
-                        stream.back.blocks.clear();
-                        stream
-                            .back
-                            .parsing_phase
-                            .error(kawa::ParsingErrorKind::Processing {
-                                message: "INTERNAL_ERROR",
-                            });
-                        stream.state = StreamState::Unlinked;
-                        self.readiness.arm_writable();
-                        context.debug.set_interesting(true);
-                        debug_assert!(
-                            stream.back.is_error() && stream.back.blocks.is_empty(),
-                            "a truncated response ends in Error with nothing left to encode"
-                        );
-                    }
                     EndStreamAction::CloseDelimited => {
-                        debug!(
-                            "{} CLOSE DELIMITED H2 STREAM {} {:?}",
-                            log_context!(self),
-                            stream_gid,
-                            stream
-                        );
-                        stream.back.push_block(kawa::Block::Flags(kawa::Flags {
-                            end_body: true,
-                            end_chunk: false,
-                            end_header: false,
-                            end_stream: true,
-                        }));
-                        stream.back.parsing_phase = kawa::ParsingPhase::Terminated;
+                        // Logged as the close found it, before its end is queued.
+                        if stream.back.body_size == kawa::BodySize::Empty {
+                            debug!(
+                                "{} CLOSE DELIMITED H2 STREAM {} {:?}",
+                                log_context!(self),
+                                stream_gid,
+                                stream
+                            );
+                        }
+                        if !framing::end_at_close(&mut stream.back) {
+                            // A `Content-Length` body short of its length, or a chunked body cut
+                            // before its `0\r\n\r\n` or in its trailers, is truncated
+                            // (sozu-proxy/sozu#1633): RST_STREAM, never END_STREAM, as does
+                            // `ConnectionH1::terminate_close_delimited`. The blocks not yet
+                            // encoded go with it, among them a trailer block still waiting for
+                            // its closing flags, which the converter would otherwise
+                            // wait on forever; none of them touched the HPACK table
+                            // (sozu-proxy/sozu#1627).
+                            warn!(
+                                "{} H1 backend closed a {:?} response mid-body on H2 stream {}: emitting RST_STREAM",
+                                log_context!(self),
+                                stream.back.body_size,
+                                stream_gid
+                            );
+                            incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
+                            stream.back.blocks.clear();
+                            debug_assert!(
+                                stream.back.is_error() && stream.back.blocks.is_empty(),
+                                "a truncated response ends in Error with nothing left to encode"
+                            );
+                        }
                         stream.state = StreamState::Unlinked;
                         self.readiness.arm_writable();
                         context.debug.set_interesting(true);
@@ -9085,9 +8976,10 @@ impl ConnectionH2 {
 /// The split issue #1339 Q10 decided, in the shape it decided: the core is
 /// byte-in / byte-out and knows nothing about sockets, while everything that
 /// reaches one lives here. `Connection::H2` holds this rather than the core,
-/// so `Connection<Front: SocketHandler>` keeps its bound and `Router::backends`
-/// keeps its declared type — the parameter did not leave the mux, it moved off
-/// the state machine.
+/// so `Connection` keeps its `Front` parameter — it did not leave the mux, it
+/// moved off the state machine. `Front` is a
+/// [`Transport`](transport::Transport): the socket of a worker, or a connection
+/// that a simulation holds in memory.
 ///
 /// Both halves sit in this module, so this impl reaches the core's private
 /// fields exactly as the methods it inherited used to. Nothing was widened to
@@ -9095,7 +8987,7 @@ impl ConnectionH2 {
 /// exists for a driver OUTSIDE this crate — `crates/testing/sim/tests/h2_simulation.rs` is
 /// the first, and it builds its own shell over the same poll/handle pairs
 /// this one uses.
-pub struct H2Shell<Front: SocketHandler> {
+pub struct H2Shell<Front: transport::Transport> {
     /// The socket-free state machine.
     pub core: ConnectionH2,
     /// The only socket in the H2 frontend or backend path.
@@ -9129,7 +9021,7 @@ pub struct H2Shell<Front: SocketHandler> {
 /// [`ConnectionH2`]'s own `Debug` stopped rendering, and for the same reasons
 /// it gives. Wrapping the core in a new type must not hand that back through
 /// the wrapper.
-impl<Front: SocketHandler> std::fmt::Debug for H2Shell<Front> {
+impl<Front: transport::Transport> std::fmt::Debug for H2Shell<Front> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.core.fmt(f)
     }
@@ -9163,93 +9055,24 @@ impl<Front: SocketHandler> std::fmt::Debug for H2Shell<Front> {
 /// contribution would leak upward permanently, with no resync and no
 /// underflow to notice — which is what
 /// `dropping_a_connection_releases_its_ready_incremental_contribution` pins.
-/// The [`Endpoint`] the shell hands its core: every call forwards to `inner`,
-/// except [`Endpoint::local_rtt`], which the shell answers from its own socket.
-///
-/// The core asks for the local round-trip time only when it logs a stream
-/// (`ConnectionH2::snapshot_rtts`), so the `getsockopt(TCP_INFO)` happens then
-/// and only then, once per connection: the first ask samples and stores into
-/// `sample`, every later one on the connection reuses it. Built per core
-/// call from disjoint borrows of the shell's fields, so the core never holds
-/// the socket. Issue #1590.
-struct ShellEndpoint<'a, E, Front> {
-    inner: &'a mut E,
-    socket: &'a Front,
-    sample: &'a Cell<Option<Option<Duration>>>,
-}
-
-impl<'a, E, Front> ShellEndpoint<'a, E, Front> {
-    fn new(
-        inner: &'a mut E,
-        socket: &'a Front,
-        sample: &'a Cell<Option<Option<Duration>>>,
-    ) -> Self {
-        ShellEndpoint {
-            inner,
-            socket,
-            sample,
-        }
-    }
-}
-
-impl<E: Endpoint, Front: SocketHandler> std::fmt::Debug for ShellEndpoint<'_, E, Front> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShellEndpoint")
-            .field("inner", &self.inner)
-            .field("sample", &self.sample.get())
-            .finish()
-    }
-}
-
-impl<E: Endpoint, Front: SocketHandler> Endpoint for ShellEndpoint<'_, E, Front> {
-    fn readiness(&self, token: mio::Token) -> &Readiness {
-        self.inner.readiness(token)
-    }
-    fn readiness_mut(&mut self, token: mio::Token) -> &mut Readiness {
-        self.inner.readiness_mut(token)
-    }
-    fn peer_rtt(&self, token: mio::Token) -> Option<Duration> {
-        self.inner.peer_rtt(token)
-    }
-    fn local_rtt(&self) -> Option<Duration> {
-        super::memoized_rtt(self.sample, self.socket.socket_ref())
-    }
-    fn end_stream<L: ListenerHandler + L7ListenerHandler>(
-        &mut self,
-        token: mio::Token,
-        stream: GlobalStreamId,
-        context: &mut Context<L>,
-    ) {
-        self.inner.end_stream(token, stream, context)
-    }
-    fn start_stream<L: ListenerHandler + L7ListenerHandler>(
-        &mut self,
-        token: mio::Token,
-        stream: GlobalStreamId,
-        context: &mut Context<L>,
-    ) -> bool {
-        self.inner.start_stream(token, stream, context)
-    }
-}
-
-impl<Front: SocketHandler> Drop for H2Shell<Front> {
+impl<Front: transport::Transport> Drop for H2Shell<Front> {
     fn drop(&mut self) {
         self.core.release_connection_gauges();
         self.record_pending_metrics();
     }
 }
 
-impl<Front: SocketHandler> H2Shell<Front> {
+impl<Front: transport::Transport> H2Shell<Front> {
     /// The TLS layer is holding encrypted records — handshake, alert, session
     /// ticket or already-accepted application data — that it must push before
     /// this connection can call a pass finished.
     ///
     /// **Not "the socket is writable".** The name of the underlying
-    /// [`SocketHandler`] method says socket, and that is what made this look
+    /// [`Transport`](transport::Transport) method says socket, and that is what made this look
     /// like an I/O question for as long as it was spelled out at every site.
     /// It is a question about a buffer that happens to live behind the socket:
     /// `FrontRustls` is the only production handler that overrides it, the
-    /// trait's default answer is `false`, and `Router::backends` is declared
+    /// trait's default answer is `false`, and a worker's `Router::backends` holds
     /// `Connection<SessionTcpStream>` whatever the frontend is — so every
     /// backend H2 connection already resolves every one of these queries
     /// statically to `false`. The same core is monomorphised twice today, once
@@ -9593,6 +9416,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
         timeout_duration: std::time::Duration,
         expect_read: Option<(H2StreamId, usize)>,
         readiness_interest: sozu_command::ready::Ready,
+        now: Instant,
     ) -> Option<Self> {
         let core = ConnectionH2::new(
             session_ulid,
@@ -9606,6 +9430,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             timeout_duration,
             expect_read,
             readiness_interest,
+            now,
         )?;
         Some(H2Shell {
             core,
@@ -9693,7 +9518,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
 /// rather than dissolving it. `H2Harness::write_streams` in
 /// `crates/testing/sim/tests/h2_simulation.rs` opens and closes its own bracket inside its
 /// own single function, for the same reason and with the same shape.
-impl<Front: SocketHandler> H2Shell<Front> {
+impl<Front: transport::Transport> H2Shell<Front> {
     /// Answer a core step, settling any [`H2ForceDisconnectTarget`] it parked
     /// on the way.
     ///
@@ -9944,7 +9769,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             self.core.linger = Linger::Pending { deadline };
             return MuxResult::Continue;
         }
-        if let Err(e) = super::shutdown_write(self.socket.socket_ref(), false) {
+        if let Err(e) = super::shutdown_write(&self.socket, false) {
             debug!(
                 "{} H2 closing without lingering after the final GOAWAY: shutdown failed: {:?}",
                 log_context!(self.core),
@@ -9987,7 +9812,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             );
             return MuxResult::CloseSession;
         }
-        let result = match drain_discard(self.socket.socket_ref(), &mut remaining, |size| {
+        let result = match drain_discard(&mut self.socket, &mut remaining, |size| {
             record_metric(MetricEvent::FrontendBytesIn(size as i64));
         }) {
             LingerRead::Wait => {
@@ -10100,7 +9925,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
         self.core.check_slot_ownership(context);
         if self.write_failed {
             // The client is gone or its socket can never be flushed: close
-            // at once, as an H1 frontend does (`ConnectionH1::writable`).
+            // at once, as an H1 frontend does (`ConnectionH1::client_write_failed`).
             debug!(
                 "{} H2 closing the frontend after a failed write",
                 log_context!(self.core)
@@ -10359,7 +10184,7 @@ impl ConnectionH2 {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    use std::{cell::RefCell, collections::HashMap, io::Write as _, rc::Rc};
 
     use super::*;
     use crate::{
@@ -10374,7 +10199,7 @@ pub(super) mod tests {
                 test_support::{TestListener, connected_socket, test_context},
             },
         },
-        socket::SessionTcpStream,
+        socket::{SessionTcpStream, SocketHandler},
     };
 
     // ── H2FloodDetector / H2FloodViolation ─────────────────────────────
@@ -10737,7 +10562,7 @@ pub(super) mod tests {
     // ── Hex chunk formatting ────────────────────────────────────────────
 
     /// Verify that the Vec<u8> + write!() hex formatting used in
-    /// handle_data_frame produces output identical to format!("{:x}").
+    /// `kawa::h2::body::push_data` produces output identical to format!("{:x}").
     #[test]
     fn test_hex_chunk_length_formatting() {
         use std::io::Write as _;
@@ -11330,6 +11155,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
     }
 
@@ -11407,6 +11233,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -11807,6 +11634,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;
@@ -13271,6 +13099,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -13339,7 +13168,7 @@ pub(super) mod tests {
     /// the rest of the cut frame stays with its stream. Every test on this
     /// fixture then fails on the `an H2 stream queues whole frames only`
     /// debug assertion of `h2_transmit::queued_data_payload`
-    /// (`crates/lib/src/protocol/mux/h2_transmit.rs`, #1646): the stream's
+    /// (`crates/kawa/src/protocol/h2/transmit.rs`, #1646): the stream's
     /// `kawa.out` no longer tiles into whole frames. That is the
     /// first assertion to fire, so no test reaches `frame_tail`'s `a frame
     /// runs past the gathered bytes` or its own wire assertion. With debug
@@ -14050,6 +13879,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("pool");
         connection.core.state = H2State::Header;
@@ -14224,6 +14054,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -14598,7 +14429,7 @@ pub(super) mod tests {
     /// H2 backend encoded but did not send, an H1 client must receive an
     /// error response, not silence. The first fix answered with
     /// `forcefully_terminate_answer(REFUSED_STREAM)`, an empty response kawa
-    /// in `Error`, which `ConnectionH1::writable` cannot write: it withdraws
+    /// in `Error`, which `H1Shell::writable` cannot write: it withdraws
     /// WRITABLE and the client waits for its timeout.
     ///
     /// TO SEE THIS RED: in [`ConnectionH2::handle_goaway_frame`], answer the
@@ -15205,10 +15036,10 @@ pub(super) mod tests {
     /// Red on `d12c3299`, which deferred the trailer with no way out: the
     /// stream stayed open with its trailer queued forever, `stream 1 must end
     /// with RST_STREAM`, frames `[(1, 0), (0, 0)]`. TO SEE THIS RED now: in
-    /// `ConnectionH2::end_stream`, delete the `EndStreamAction::CloseDelimited`
-    /// arm guarded by `body_size != kawa::BodySize::Empty`. The truncated
-    /// response then ends silently: frames `[(1, 0), (0, 0), (0, 1)]`.
-    /// Verified 2026-09-27.
+    /// `ConnectionH2::end_stream`, end every response of the
+    /// `EndStreamAction::CloseDelimited` arm with `kawa::h2::body::end_body`. The
+    /// truncated response then ends silently: frames
+    /// `[(1, 0), (0, 0), (0, 1)]`. Verified 2026-12-24.
     #[test]
     fn a_chunked_response_closed_inside_its_trailers_ends_with_a_reset() {
         let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
@@ -15509,8 +15340,8 @@ pub(super) mod tests {
     // the reason this block is worth reading. Two things DO move on that
     // second visit, measured on the same fixture:
     //
-    //   - `converter.rs`'s flow-control-stall arm fires. It is the arm reached
-    //     BECAUSE the window is zero, and its `incr!(names::h2::FLOW_CONTROL_STALL)`
+    //   - the flow-control-stall arm of `H2BlockConverter::call` fires. It is
+    //     the arm reached BECAUSE the window is zero, and its `incr!(names::h2::FLOW_CONTROL_STALL)`
     //     is unconditional once there — on `Position::Client` it also fires
     //     `incr!(names::backend::FLOW_CONTROL_PAUSED)`. Measured with a `panic!`
     //     planted on that `incr!`: the fixture does NOT reach it under
@@ -15542,7 +15373,7 @@ pub(super) mod tests {
     //      prepare of an errored kawa with no window gate whatsoever, so
     //      without that set a second visit would put a duplicate RST on the
     //      wire regardless of the send window;
-    //   4. `edit_response_head` (`crates/lib/src/protocol/mux/shared.rs`) drains
+    //   4. `edit_response_head` (`crates/kawa/src/protocol/edit.rs`) drains
     //      the response-header edits, so a re-entry cannot apply them twice.
     //
     // The RFC 9218 §4 incremental yield is the one path that stops a prepare
@@ -16127,6 +15958,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         (connection, peer)
@@ -17021,6 +16853,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -17146,7 +16979,7 @@ pub(super) mod tests {
     /// outside the stream table, and the next valid request must still be
     /// accepted.
     ///
-    /// `:path /a#b` is malformed (RFC 9112 §3.2, `pkawa::handle_header`),
+    /// `:path /a#b` is malformed (RFC 9112 §3.2, `kawa::h2::headers::decode_head`),
     /// a stream error, so `ConnectionH2::handle_headers_frame` calls
     /// `ConnectionH2::reset_stream` then `ConnectionH2::remove_dead_stream`.
     /// The pool has the default limits, so if every reset slot keeps its two
@@ -18488,6 +18321,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection")
     }
@@ -18655,6 +18489,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -19605,6 +19440,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -20293,6 +20129,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             expect_read,
             interest,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;
@@ -20450,7 +20287,7 @@ pub(super) mod tests {
     ///
     /// TO SEE THIS RED: make `ConnectionH2::backend_response_content` return
     /// `BackendResponseContent::Forwarded` for every response, or keep the
-    /// discarded payload behind `storage.head` in `handle_data_frame`.
+    /// discarded payload behind `storage.head` in `kawa::h2::body::discard_data`.
     #[test]
     fn a_204_response_carrying_data_resets_its_backend_stream_and_a_head_response_discards_it() {
         use crate::protocol::kawa_h1::parser::Method;
@@ -21693,6 +21530,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -21823,6 +21661,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         let mut context = test_context(&pool);
@@ -22554,7 +22393,7 @@ pub(super) mod tests {
     /// `expect_read = Some((Zero, 9))`, waiting for the next CONTINUATION's
     /// header, with nothing of this block's history left in `zero.storage`
     /// to lose). Moving the accumulator out of `zero.storage` into
-    /// `self.header_reassembly` (`h2_header_reassembly.rs`) makes THIS
+    /// `self.header_reassembly` (`kawa::h2::header_block`) makes THIS
     /// scenario safe regardless of whether this stage is guarded: there is
     /// no accumulated history left in `zero.storage` for it to clobber.
     ///
@@ -23320,7 +23159,7 @@ pub(super) mod tests {
 
     // ── The HPACK encoder across one multi-stream write pass ────────────
     //
-    // `converter.rs`'s own unit tests drive ONE `H2BlockConverter` over ONE
+    // `kawa::h2::converter`'s own unit tests drive ONE `H2BlockConverter` over ONE
     // kawa. Nothing there can see a property that only exists across the
     // streams of a single `write_streams` pass, and those are precisely the
     // two the per-`kawa.prepare` converter scoping has to preserve: the
@@ -24497,6 +24336,7 @@ pub(super) mod tests {
             session_ulid: Ulid::generate(),
             configured_peer: None,
             recv_memory: Default::default(),
+            bytes_sent: 0,
         };
         (socket, peer, client)
     }
@@ -24527,6 +24367,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;
@@ -27409,7 +27250,7 @@ pub(super) mod tests {
     //
     // DO NOT READ THIS TEST AS COVERING H1. It drives
     // `ConnectionH2::handle_headers_frame` only. The H1 twin lives in
-    // `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`) and is pinned by
+    // `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`) and is pinned by
     // its own test there.
 
     /// Stage a response field block in the connection's stream-0 storage and

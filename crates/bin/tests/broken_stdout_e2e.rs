@@ -5,7 +5,7 @@
 //! went away, as with `sozu | logger` or a supervisor's log pipeline once the
 //! reader restarts. Three bare prints sat on paths a client reaches:
 //!
-//! - `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`), in its
+//! - `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), in its
 //!   "Unexpected malformed request" branch, called `kawa::debug_kawa` for a
 //!   request without a `Host`: an 18-byte request stopped the worker;
 //! - `ConfigState::write_initial_state_to_file` (`crates/command/src/state.rs`)
@@ -159,7 +159,7 @@ impl Drop for Proxy {
 const WITHOUT_HOST: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
 
 /// TO SEE THIS RED: put `kawa::debug_kawa(kawa)` back in the "Unexpected
-/// malformed request" branch of `ConnectionH1::readable`, and the request gets
+/// malformed request" branch of `ConnectionH1::handle_read`, and the request gets
 /// no answer because the worker is gone. Or put the `println!` back in
 /// `ConfigState::write_initial_state_to_file` or in `Logger::init`, and no
 /// worker comes back after the kill.

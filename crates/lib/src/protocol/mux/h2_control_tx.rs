@@ -2,7 +2,7 @@
 //!
 //! Groups the queued-RST state behind a narrow, closed API — the shape the
 //! `hpack_state` / `h2_flow_control` / `h2_stream_table` / `h2_drain` /
-//! `h2_flood_detector` / `h2_header_reassembly` / `h2_scheduler` steps
+//! `h2_flood_detector` / `h2_scheduler` steps
 //! established. Every field here is private to this module; `ConnectionH2`
 //! reaches them only through the accessor methods declared below.
 //!

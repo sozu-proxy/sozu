@@ -1481,7 +1481,7 @@ pub(crate) fn contains_headers_response(frames: &[(u8, u8, u32, Vec<u8>)]) -> bo
 /// which includes a trailers block and a block opening with a dynamic
 /// table size update. That last case is real, not hypothetical:
 /// `H2BlockConverter::emit_pending_size_update_if_new_block`
-/// (`crates/lib/src/protocol/mux/converter.rs`), armed by
+/// (`crates/kawa/src/protocol/h2/converter.rs`), armed by
 /// `ConnectionH2::handle_settings_frame`
 /// (`crates/lib/src/protocol/mux/h2.rs`), prepends a `001xxxxx` update when a
 /// peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e call sites do
@@ -1574,7 +1574,7 @@ pub(crate) fn headers_status_matches(frames: &[(u8, u8, u32, Vec<u8>)], code: &[
 /// * It is a byte scan, so it also fires on a length octet or a raw value
 ///   byte anywhere in the block. RFC 7541 §5.1 writes a 268-byte header
 ///   value as `7f 8d 01`, and the header-value control-character check in
-///   `H2BlockConverter::call` (`crates/lib/src/protocol/mux/converter.rs`)
+///   `H2BlockConverter::call` (`crates/kawa/src/protocol/h2/converter.rs`)
 ///   forwards raw value bytes ≥ `0x80` verbatim. That is issue #1353's
 ///   mechanism pointed at a security assertion.
 ///
@@ -1679,4 +1679,30 @@ pub(crate) fn connect_with_small_receive_buffer(addr: SocketAddr) -> std::net::T
         std::io::Error::last_os_error()
     );
     std::net::TcpStream::from(fd)
+}
+
+/// Let a client made by [`connect_with_small_receive_buffer`] read at full
+/// speed from now on: behind a small window the kernel paces the sender with
+/// its timers, a few kilobytes per second.
+pub(crate) fn grow_receive_buffer(client: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let size: libc::c_int = 1 << 20;
+    // SAFETY: `size` is a valid `c_int` for `SO_RCVBUF`, and `client` outlives
+    // the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &size as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "could not grow SO_RCVBUF: {}",
+        std::io::Error::last_os_error()
+    );
 }

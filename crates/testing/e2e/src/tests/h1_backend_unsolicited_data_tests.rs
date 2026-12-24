@@ -547,12 +547,12 @@ fn test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request() {
 /// of where its messages end. It is closed instead.
 ///
 /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), replace the
-/// `unsolicited` computation with `UnsolicitedInput::Nothing`. The worker
-/// of this debug build then stops on that arm's post-condition (`a pooled
-/// connection must hold no byte past its response`). Before the rule
-/// existed, the backend saw one connection carry all three requests and
-/// never saw it closed.
+/// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), drop the
+/// branch that finds unparsed bytes in the response buffer. The worker of
+/// this debug build then stops on the post-condition of
+/// `ConnectionH1::end_exchange` (`a pooled connection must hold no byte past
+/// its response`). Before the rule existed, the backend saw one connection
+/// carry all three requests and never saw it closed.
 #[test]
 fn test_h1_backend_that_writes_past_its_response_is_not_reused() {
     run_h1("H1-UNSOLICITED-SURPLUS", STRAY_NOW).assert_no_stray_answer("H1-UNSOLICITED-SURPLUS");
@@ -570,7 +570,7 @@ fn test_h1_backend_that_writes_past_its_response_is_not_reused() {
 /// the connection without it being examined at all.
 ///
 /// TO SEE THIS RED: drop the `is_request_timeout_status_line` arm of
-/// `ConnectionH1::probe_unsolicited_input` (`crates/lib/src/protocol/mux/h1.rs`).
+/// `H1Shell::probe_unsolicited_input` (`crates/lib/src/protocol/mux/h1.rs`).
 /// The notice is then counted like a stray response: `counted` is 1.
 #[test]
 fn test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted() {

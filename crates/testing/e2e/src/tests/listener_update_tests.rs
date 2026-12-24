@@ -529,7 +529,7 @@ fn try_strict_sni_binding_toggle() -> State {
     // for a Sōzu 200; `decode_status` returns `None` — hence `got_200 =
     // false` — for a block prefixed with an HPACK dynamic table size update
     // from `H2BlockConverter::emit_pending_size_update_if_new_block`
-    // (`crates/lib/src/protocol/mux/converter.rs`). `got_200` now enters
+    // (`crates/kawa/src/protocol/h2/converter.rs`). `got_200` now enters
     // `phase1_ok` below as the conjunct `&& !got_200`, so that false
     // negative can no longer carry the assertion on its own — it only fails
     // to *block* a phase that already produced a 421 or a real rejection.

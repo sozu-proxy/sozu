@@ -37,6 +37,8 @@ pub struct RecordedH2Request {
     /// The request trailer fields, recorded only by a backend started with
     /// [`H2Backend::start_recording_trailers`]; empty otherwise.
     pub trailers: Vec<(String, Vec<u8>)>,
+    /// The request body, recorded with [`Self::trailers`].
+    pub body: Vec<u8>,
 }
 
 /// An HTTP/2 mock backend that accepts cleartext H2 connections (h2c).
@@ -206,6 +208,7 @@ impl H2Backend {
                                         })
                                         .collect(),
                                     trailers: Vec::new(),
+                                    body: Vec::new(),
                                 };
                                 if record_trailers {
                                     match req.into_body().collect().await {
@@ -224,6 +227,7 @@ impl H2Backend {
                                                         .collect()
                                                 })
                                                 .unwrap_or_default();
+                                            recorded.body = collected.to_bytes().to_vec();
                                         }
                                         Err(e) => {
                                             eprintln!("{name}: request body error: {e}");

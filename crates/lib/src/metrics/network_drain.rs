@@ -12,6 +12,7 @@ use super::{
     MetricValue, StoredMetricValue, Subscriber,
     writer::{MetricSocket, MetricsWriter},
 };
+use crate::clock;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -66,7 +67,7 @@ impl NetworkDrain {
             removed_clusters: HashSet::new(),
             use_tagged_metrics: false,
             origin: String::from("x"),
-            created: Instant::now(),
+            created: clock::now(),
         }
     }
 
@@ -192,7 +193,7 @@ impl NetworkDrain {
     }
 
     pub fn send_metrics(&mut self) {
-        let now = Instant::now();
+        let now = clock::now();
         let secs = Duration::new(1, 0);
         let mut send_count = 0;
 

@@ -35,7 +35,10 @@
 
 use std::{
     fs,
-    os::{fd::AsRawFd, unix::net::UnixDatagram},
+    os::{
+        fd::AsRawFd,
+        unix::{net::UnixDatagram, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -218,8 +221,14 @@ fn process_exists(pid: i32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Start a main process with one worker and `NOTIFY_SOCKET` set.
-fn start(temp: &Path, notify_path: &Path) -> (Child, PathBuf, PathBuf) {
+/// Start a main process with `NOTIFY_SOCKET` set, whose launcher left it
+/// `sigchld` as the disposition of `SIGCHLD`.
+fn start(
+    temp: &Path,
+    notify_path: &Path,
+    worker_count: u16,
+    sigchld: libc::sighandler_t,
+) -> (Child, PathBuf, PathBuf) {
     let socket_path = temp.join("sozu.sock");
     let config_path = temp.join("config.toml");
     let pid_file = temp.join("sozu.pid");
@@ -229,7 +238,7 @@ command_socket = "{socket}"
 pid_file_path = "{pid_file}"
 command_buffer_size = 16384
 max_command_buffer_size = 163840
-worker_count = 1
+worker_count = {worker_count}
 worker_automatic_restart = false
 log_level = "info"
 log_target = "stderr"
@@ -240,14 +249,21 @@ activate_listeners = true
         pid_file = pid_file.display(),
     );
     fs::write(&config_path, &config).expect("write config");
-    let master = Command::new(env!("CARGO_BIN_EXE_sozu"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sozu"));
+    command
         .env_remove("RUST_LOG")
         .env("NOTIFY_SOCKET", notify_path)
         .args(["start", "-c", config_path.to_str().unwrap()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sozu start");
+        .stderr(Stdio::null());
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(libc::SIGCHLD, sigchld);
+            Ok(())
+        });
+    }
+    let master = command.spawn().expect("spawn sozu start");
     (master, config_path, pid_file)
 }
 
@@ -269,7 +285,7 @@ fn a_main_upgrade_hands_the_main_pid_over_and_ends_ready() {
     let temp = tempfile::tempdir().expect("tempdir");
     let notify_path = temp.path().join("notify.sock");
     let socket = notify_socket(&notify_path);
-    let (mut master, config_path, pid_file) = start(temp.path(), &notify_path);
+    let (mut master, config_path, pid_file) = start(temp.path(), &notify_path, 1, libc::SIG_DFL);
     let first_main = master.id() as i32;
 
     let mut unit = Unit::started(first_main);
@@ -313,4 +329,52 @@ fn a_main_upgrade_hands_the_main_pid_over_and_ends_ready() {
         |unit| unit.main_pid == new_main && unit.ready && !unit.reloading,
     );
     stop(new_main);
+}
+
+/// Stops the main process at the end of a test, whatever its outcome.
+struct Main(i32);
+
+impl Drop for Main {
+    fn drop(&mut self) {
+        stop(self.0);
+    }
+}
+
+/// Without a worker, the main processes do alone two things that the launch and
+/// the upgrade of a worker would do as well: wait for the protocol probe
+/// although the launcher of Sōzu ignores `SIGCHLD`, and close the reload window.
+///
+/// TO SEE THIS RED: in `Kernel::probe_new_main`
+/// (`crates/bin/src/command/system.rs`), delete the call to
+/// `ensure_waitable_children`; in `PreparedMain::take_over`
+/// (`crates/bin/src/upgrade.rs`), do not send `READY=1`.
+#[test]
+#[ignore = "spawns the sozu binary and upgrades its main process"]
+fn a_main_upgrade_without_a_worker_ends_ready() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let notify_path = temp.path().join("notify.sock");
+    let socket = notify_socket(&notify_path);
+    let (mut master, config_path, pid_file) = start(temp.path(), &notify_path, 0, libc::SIG_IGN);
+    let mut main = Main(master.id() as i32);
+    let mut unit = Unit::started(main.0);
+    unit.follow(
+        &socket,
+        Duration::from_secs(20),
+        "the main process never sent READY=1",
+        |unit| unit.ready,
+    );
+
+    assert!(sozu(&config_path, &["upgrade"]), "sozu upgrade failed");
+    main.0 = read_pid(&pid_file).expect("the new main process wrote its PID file");
+    unit.follow(
+        &socket,
+        Duration::from_secs(5),
+        "after the main upgrade, systemd does not see the new main process ready",
+        |unit| unit.main_pid == main.0 && unit.ready && !unit.reloading,
+    );
+    let exit_by = Instant::now() + Duration::from_secs(20);
+    while master.try_wait().expect("try_wait").is_none() {
+        assert!(Instant::now() < exit_by, "the old main process still runs");
+        thread::sleep(Duration::from_millis(50));
+    }
 }

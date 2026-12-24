@@ -95,7 +95,7 @@ fn send_block(tls: &mut Tls, stream_id: u32, block: &[u8], fragment: usize) -> b
 
 /// Reads frames until every stream of `streams` has ended, a GOAWAY arrived,
 /// or `deadline` elapsed.
-fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Frame> {
+pub(super) fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Frame> {
     let start = Instant::now();
     let mut carry = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
@@ -122,7 +122,7 @@ fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Fr
 /// Decodes every response field block in wire order with one decoder, as a
 /// client would, joining CONTINUATION fragments first. Returns each stream's
 /// fields in arrival order.
-fn decode_responses(
+pub(super) fn decode_responses(
     decoder: &mut Decoder,
     frames: &[Frame],
 ) -> Result<Vec<(u32, Vec<Field>)>, DecoderError> {
@@ -499,7 +499,7 @@ fn test_h2_hpack_huffman_and_raw() {
 /// one-octet indexed fields. Sōzu refuses the stream with a RST_STREAM and
 /// keeps the connection. Which limit trips first is the stream buffer: its
 /// 16 KiB fill after four decoded copies, `decode_headers_with_budget`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) marks the headers invalid and stops
+/// (`crates/kawa/src/protocol/h2/headers.rs`) marks the headers invalid and stops
 /// counting, so the RST carries PROTOCOL_ERROR rather than the
 /// ENHANCE_YOUR_CALM of the 64 KiB budget — measured, and accepted here
 /// either way. Sōzu must still decode the whole block, because the block

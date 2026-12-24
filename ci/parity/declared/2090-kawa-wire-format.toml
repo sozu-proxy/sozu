@@ -1,0 +1,39 @@
+# HTTP/2 frames, SETTINGS and HPACK move from `sozu-lib` to `kawa`. One test of
+# the HPACK module drives the converter of `sozu-lib` and stays with it.
+
+[[moved]]
+from = "sozu_lib::protocol::mux::hpack::tests::the_h2_converter_signals_the_smallest_table_size_first"
+to = "sozu_lib::protocol::mux::hpack_state::tests::the_h2_converter_signals_the_smallest_table_size_first"
+reason = "it drives `HpackState` and the converter, which stay in `sozu-lib`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::hpack::tests::*"
+to = "kawa::protocol::h2::hpack::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "HPACK moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::parser::tests::*"
+to = "kawa::protocol::h2::parser::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the frame parser moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::serializer::tests::*"
+to = "kawa::protocol::h2::serializer::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the frame serializer moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::h2_header_reassembly::tests::*"
+to = "kawa::protocol::h2::header_block::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the reassembly of a field block moves to `kawa`"
+
+# The output queue of a message moves from `sozu-lib` to `kawa`, with its tests.
+
+[[moved]]
+from = "sozu_lib::protocol::mux::h2_transmit::tests::*"
+to = "kawa::protocol::h2::transmit::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the vectored write of a queued message moves to `kawa`"

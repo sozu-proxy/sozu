@@ -98,7 +98,11 @@ use std::{
     time::Duration,
 };
 
-use kawa::Block;
+use kawa::{
+    edit::{insert_headers, remove_headers},
+    field::compare_no_case,
+    target::{is_routable, origin_form_target},
+};
 use mio::Token;
 use sozu_command::{
     logging::ansi_palette,
@@ -119,15 +123,13 @@ use crate::{
     Readiness, RetrieveClusterError,
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
-    protocol::http::{
-        editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
-        parser::compare_no_case,
-    },
+    protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
     router::{
         HeaderEdit, RequestHeaders, RewrittenHostRefusal, RouteResult, RouterError,
-        check_rewritten_host, is_routable,
+        check_rewritten_host,
     },
     socket::SessionTcpStream,
+    transport,
 };
 
 use crate::metrics::names;
@@ -641,12 +643,12 @@ pub(super) enum ConnectPlan {
 /// HAProxy needs no container here because a stream has one server
 /// connection, reached by pointer (`include/haproxy/stream-t.h`, `scb`); a
 /// mux session can hold several, hence the overflow map.
-pub struct BackendConnections {
-    first: Option<(Token, Connection<SessionTcpStream>)>,
-    rest: BTreeMap<Token, Connection<SessionTcpStream>>,
+pub struct BackendConnections<Back: transport::Transport = SessionTcpStream> {
+    first: Option<(Token, Connection<Back>)>,
+    rest: BTreeMap<Token, Connection<Back>>,
 }
 
-impl BackendConnections {
+impl<Back: transport::Transport> BackendConnections<Back> {
     pub const fn new() -> Self {
         Self {
             first: None,
@@ -666,14 +668,14 @@ impl BackendConnections {
         self.get(token).is_some()
     }
 
-    pub fn get(&self, token: &Token) -> Option<&Connection<SessionTcpStream>> {
+    pub fn get(&self, token: &Token) -> Option<&Connection<Back>> {
         match &self.first {
             Some((first, connection)) if first == token => Some(connection),
             _ => self.rest.get(token),
         }
     }
 
-    pub fn get_mut(&mut self, token: &Token) -> Option<&mut Connection<SessionTcpStream>> {
+    pub fn get_mut(&mut self, token: &Token) -> Option<&mut Connection<Back>> {
         match &mut self.first {
             Some((first, connection)) if first == token => Some(connection),
             _ => self.rest.get_mut(token),
@@ -684,8 +686,8 @@ impl BackendConnections {
     pub fn insert(
         &mut self,
         token: Token,
-        connection: Connection<SessionTcpStream>,
-    ) -> Option<Connection<SessionTcpStream>> {
+        connection: Connection<Back>,
+    ) -> Option<Connection<Back>> {
         match &mut self.first {
             None => {
                 self.first = Some((token, connection));
@@ -702,7 +704,7 @@ impl BackendConnections {
     }
 
     /// Remove and return the connection under `token`.
-    pub fn remove(&mut self, token: &Token) -> Option<Connection<SessionTcpStream>> {
+    pub fn remove(&mut self, token: &Token) -> Option<Connection<Back>> {
         match &self.first {
             Some((first, _)) if first == token => {
                 let removed = std::mem::replace(&mut self.first, self.rest.pop_first());
@@ -713,15 +715,15 @@ impl BackendConnections {
     }
 
     /// The connections in ascending `Token` order.
-    pub fn iter(&self) -> BackendConnectionsIter<'_> {
-        let split: fn(&BackendEntry) -> (&Token, &Connection<SessionTcpStream>) =
+    pub fn iter(&self) -> BackendConnectionsIter<'_, Back> {
+        let split: fn(&BackendEntry<Back>) -> (&Token, &Connection<Back>) =
             |(token, connection)| (token, connection);
         self.first.iter().map(split).chain(self.rest.iter())
     }
 
     /// The connections in ascending `Token` order, mutably.
-    pub fn iter_mut(&mut self) -> BackendConnectionsIterMut<'_> {
-        let split: fn(&mut BackendEntry) -> (&Token, &mut Connection<SessionTcpStream>) =
+    pub fn iter_mut(&mut self) -> BackendConnectionsIterMut<'_, Back> {
+        let split: fn(&mut BackendEntry<Back>) -> (&Token, &mut Connection<Back>) =
             |(token, connection)| (&*token, connection);
         self.first.iter_mut().map(split).chain(self.rest.iter_mut())
     }
@@ -730,64 +732,64 @@ impl BackendConnections {
         self.iter().map(|(token, _)| token)
     }
 
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection<SessionTcpStream>> {
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection<Back>> {
         self.iter_mut().map(|(_, connection)| connection)
     }
 }
 
-type BackendEntry = (Token, Connection<SessionTcpStream>);
+type BackendEntry<Back> = (Token, Connection<Back>);
 
 /// [`BackendConnections::iter`]: the inline connection, then the overflow map.
-pub type BackendConnectionsIter<'a> = std::iter::Chain<
+pub type BackendConnectionsIter<'a, Back = SessionTcpStream> = std::iter::Chain<
     std::iter::Map<
-        std::option::Iter<'a, BackendEntry>,
-        fn(&'a BackendEntry) -> (&'a Token, &'a Connection<SessionTcpStream>),
+        std::option::Iter<'a, BackendEntry<Back>>,
+        fn(&'a BackendEntry<Back>) -> (&'a Token, &'a Connection<Back>),
     >,
-    std::collections::btree_map::Iter<'a, Token, Connection<SessionTcpStream>>,
+    std::collections::btree_map::Iter<'a, Token, Connection<Back>>,
 >;
 
 /// [`BackendConnections::iter_mut`]: the inline connection, then the overflow map.
-pub type BackendConnectionsIterMut<'a> = std::iter::Chain<
+pub type BackendConnectionsIterMut<'a, Back = SessionTcpStream> = std::iter::Chain<
     std::iter::Map<
-        std::option::IterMut<'a, BackendEntry>,
-        fn(&'a mut BackendEntry) -> (&'a Token, &'a mut Connection<SessionTcpStream>),
+        std::option::IterMut<'a, BackendEntry<Back>>,
+        fn(&'a mut BackendEntry<Back>) -> (&'a Token, &'a mut Connection<Back>),
     >,
-    std::collections::btree_map::IterMut<'a, Token, Connection<SessionTcpStream>>,
+    std::collections::btree_map::IterMut<'a, Token, Connection<Back>>,
 >;
 
-impl<'a> IntoIterator for &'a BackendConnections {
-    type Item = (&'a Token, &'a Connection<SessionTcpStream>);
-    type IntoIter = BackendConnectionsIter<'a>;
+impl<'a, Back: transport::Transport> IntoIterator for &'a BackendConnections<Back> {
+    type Item = (&'a Token, &'a Connection<Back>);
+    type IntoIter = BackendConnectionsIter<'a, Back>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-impl<'a> IntoIterator for &'a mut BackendConnections {
-    type Item = (&'a Token, &'a mut Connection<SessionTcpStream>);
-    type IntoIter = BackendConnectionsIterMut<'a>;
+impl<'a, Back: transport::Transport> IntoIterator for &'a mut BackendConnections<Back> {
+    type Item = (&'a Token, &'a mut Connection<Back>);
+    type IntoIter = BackendConnectionsIterMut<'a, Back>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }
 }
 
-impl Default for BackendConnections {
+impl<Back: transport::Transport> Default for BackendConnections<Back> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl std::fmt::Debug for BackendConnections {
+impl<Back: transport::Transport + std::fmt::Debug> std::fmt::Debug for BackendConnections<Back> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
 #[derive(Debug)]
-pub struct Router {
-    pub backends: BackendConnections,
+pub struct Router<Back: transport::Transport = SessionTcpStream> {
+    pub backends: BackendConnections<Back>,
     pub configured_backend_timeout: Duration,
     pub configured_connect_timeout: Duration,
     /// Fallback readiness used when a backend token is missing from the map.
@@ -804,6 +806,17 @@ pub struct Router {
 
 impl Router {
     pub fn new(configured_backend_timeout: Duration, configured_connect_timeout: Duration) -> Self {
+        Self::with_timeouts(configured_backend_timeout, configured_connect_timeout)
+    }
+}
+
+impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
+    /// [`Router::new`], for backend connections that are not the sockets of a
+    /// worker.
+    pub fn with_timeouts(
+        configured_backend_timeout: Duration,
+        configured_connect_timeout: Duration,
+    ) -> Self {
         Self {
             backends: BackendConnections::new(),
             configured_backend_timeout,
@@ -868,7 +881,7 @@ impl Router {
         // Whether an earlier attempt of THIS request already ran, read before
         // the increment below. `attempts` is zero when a request starts
         // (`Context::create_stream` for a new or recycled slot, the keep-alive
-        // reset in `ConnectionH1::writable`), and a stream only comes back to
+        // reset in `ConnectionH1::handle_write`), and a stream only comes back to
         // `Link` after an attempt that routed it: every routing error ends in
         // a default answer (`Mux::ready_inner`), and a failed `connect(2)`
         // fails after routing.
@@ -904,7 +917,7 @@ impl Router {
         // `EndStreamAction::ReplayOnFreshBackend` case. Re-running routing
         // against a front kawa whose blocks are drained cannot reproduce its
         // decisions: the request line and headers it rewrites are no longer in
-        // `front.blocks`, and `end_of_headers_index` has no anchor to place
+        // `front.blocks`, and `kawa::edit::insert_headers` has no anchor to place
         // injected headers at. Whatever the next `prepare` did emit would land
         // BEHIND the replayed bytes, because `Kawa::prepare` appends to `out`
         // while `Stream::queue_upstream_replay` prepends — a second, partial
@@ -1308,7 +1321,7 @@ impl Router {
         stream_id: GlobalStreamId,
         context: &mut Context<L>,
         token: Token,
-        connection: Connection<SessionTcpStream>,
+        connection: Connection<Back>,
     ) {
         // No timer arming here: the connection arms its own connect-timeout
         // DEADLINE at construction and the `Mux` adapter reflects it onto the
@@ -1950,15 +1963,7 @@ pub(super) fn affinity_key(
     // read first should a worker ever receive both.
     let buf = front.storage.buffer();
     let value = if let Some(name) = cluster.affinity_header.as_deref() {
-        front.blocks.iter().find_map(|block| match block {
-            Block::Header(header)
-                if !header.is_elided()
-                    && compare_no_case(header.key.data(buf), name.as_bytes()) =>
-            {
-                Some(header.val.data(buf))
-            }
-            _ => None,
-        })
+        front.header(name.as_bytes())
     } else if let Some(name) = cluster.affinity_cookie.as_deref() {
         if name == sticky.name {
             // `HttpContext::on_request_headers` has already elided this
@@ -2009,15 +2014,7 @@ struct FrontRequestHeaders<'a>(&'a GenericHttpStream);
 
 impl RequestHeaders for FrontRequestHeaders<'_> {
     fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        let buf = self.0.storage.buffer();
-        self.0.blocks.iter().find_map(|block| match block {
-            Block::Header(header)
-                if !header.is_elided() && compare_no_case(header.key.data(buf), name) =>
-            {
-                Some(header.val.data(buf))
-            }
-            _ => None,
-        })
+        self.0.header(name)
     }
 }
 
@@ -2074,7 +2071,7 @@ pub struct SelectedBackend {
 ///    Host rule: the authority is the only carrier of the backend `Host`.
 ///    The H1 converter (`kawa::protocol::h1::converter`) writes
 ///    `Host: <authority>` right after the request line and the H2
-///    converter (`H2BlockConverter`, `crates/lib/src/protocol/mux/converter.rs`)
+///    converter (`H2BlockConverter`, `crates/kawa/src/protocol/h2/converter.rs`)
 ///    writes it as `:authority` and filters every `host` block, so a
 ///    `Host` header block is never added here: on an H1 backend it would
 ///    be a second `Host` line (sozu-proxy/sozu#1908).
@@ -2110,7 +2107,7 @@ fn apply_request_rewrites_and_headers(
     rewritten_path: Option<&str>,
     headers_request: &[HeaderEdit],
 ) {
-    use kawa::{Block, Pair, Store};
+    use kawa::{Pair, Store};
 
     if rewritten_host.is_none() && rewritten_path.is_none() && headers_request.is_empty() {
         return;
@@ -2174,15 +2171,15 @@ fn apply_request_rewrites_and_headers(
     // delete list (empty val) or the insert list (non-empty val). Two
     // passes was wasteful when an operator stacks many `--header` flags;
     // one pass keeps the allocation profile flat.
-    let host_lower = b"host";
-    let xfh_lower = b"x-forwarded-host";
+    const HOST: &[u8] = b"host";
+    const X_FORWARDED_HOST: &[u8] = b"x-forwarded-host";
     let rewriting_host = rewritten_host.is_some();
     // X-Forwarded-Host discloses the rewrite only in a mode that emits the
     // X-Forwarded-* family; `rfc7239` already elided a client one in
     // `HttpContext::on_request_headers`, and `none` leaves it as sent.
     let synthesises_xfh = rewriting_host && emits_x_forwarded(context.forwarded_headers);
-    let mut keys_to_drop: Vec<Vec<u8>> = Vec::with_capacity(headers_request.len() + 2);
-    let mut to_insert: Vec<Block> = Vec::with_capacity(headers_request.len() + 2);
+    let mut keys_to_drop: Vec<&[u8]> = Vec::with_capacity(headers_request.len() + 2);
+    let mut to_insert: Vec<Pair> = Vec::with_capacity(headers_request.len() + 2);
     // Track whether any operator-supplied edit names Host or
     // X-Forwarded-Host so the existing header blocks of that name are
     // dropped. A `Host` set-edit already moved into the authority above
@@ -2193,82 +2190,51 @@ fn apply_request_rewrites_and_headers(
     let mut operator_overrides_host = false;
     let mut operator_overrides_xfh = false;
     for edit in headers_request {
-        let key_is_host = edit.key.eq_ignore_ascii_case(host_lower);
-        let key_is_xfh = edit.key.eq_ignore_ascii_case(xfh_lower);
+        let key_is_host = edit.key.eq_ignore_ascii_case(HOST);
+        let key_is_xfh = edit.key.eq_ignore_ascii_case(X_FORWARDED_HOST);
         operator_overrides_host |= key_is_host;
         operator_overrides_xfh |= key_is_xfh;
         if edit.val.is_empty() {
-            keys_to_drop.push(edit.key.iter().map(u8::to_ascii_lowercase).collect());
+            keys_to_drop.push(&edit.key);
         } else if !key_is_host {
-            to_insert.push(Block::Header(Pair {
+            to_insert.push(Pair {
                 key: Store::from_slice(&edit.key),
                 val: Store::from_slice(&edit.val),
-            }));
+            });
         }
     }
     if rewriting_host || operator_overrides_host {
-        keys_to_drop.push(host_lower.to_vec());
+        keys_to_drop.push(HOST);
     }
     if synthesises_xfh || operator_overrides_xfh {
-        keys_to_drop.push(xfh_lower.to_vec());
+        keys_to_drop.push(X_FORWARDED_HOST);
     }
 
-    // ── delete pass on existing blocks ────────────────────────────────
-    let buf_ptr = kawa.storage.buffer();
+    // ── delete pass on existing headers ───────────────────────────────
     if !keys_to_drop.is_empty() {
-        // Read `key.data(buf_ptr)` only on non-elided headers — kawa's
-        // earlier passes (HPACK decoder, H1 header parser) tag suppressed
-        // headers with `Store::Empty` rather than removing them, and
-        // calling `.data()` on `Store::Empty` panics in
-        // `kawa-0.6.8/src/storage/repr.rs`. Pinning the guard explicitly
-        // until kawa changes its policy.
-        let buf = buf_ptr;
-        kawa.blocks.retain(|block| {
-            if let Block::Header(Pair { key, val: _ }) = block {
-                if matches!(key, Store::Empty) {
-                    return true;
-                }
-                let key_bytes = key.data(buf);
-                // Both `keys_to_drop` and `key_lower` are pre-lowercased,
-                // so a byte-equality compare is sufficient — a second
-                // ASCII-fold pass via `compare_no_case` would just burn
-                // cycles re-folding bytes that are already canonical.
-                let key_lower: Vec<u8> = key_bytes.iter().map(u8::to_ascii_lowercase).collect();
-                !keys_to_drop
-                    .iter()
-                    .any(|k| k.as_slice() == key_lower.as_slice())
-            } else {
-                true
-            }
+        remove_headers(kawa, |name| {
+            keys_to_drop.iter().any(|key| compare_no_case(key, name))
         });
     }
 
     // ── insertion before the end-of-headers flag ──────────────────────
     // Every header we add (X-Forwarded-Host, operator-supplied set/append
-    // edits) must land before `Block::Flags { end_header: true }` so the
-    // converter emits them as part of the request header block. A
-    // synthetic X-Forwarded-Host is prepended (it describes the rewrite,
-    // not an operator policy).
-    let end_header_idx = super::shared::end_of_headers_index(kawa);
-
+    // edits) must land in the header section so the converter emits them as
+    // part of the request header block. A synthetic X-Forwarded-Host comes
+    // first (it describes the rewrite, not an operator policy).
     if rewriting_host {
-        let mut synth: Vec<Block> = Vec::with_capacity(1);
         if synthesises_xfh && let Some(orig) = original_authority.as_deref() {
-            synth.push(Block::Header(Pair {
-                key: Store::Static(b"X-Forwarded-Host"),
-                val: Store::from_string(orig.to_owned()),
-            }));
+            to_insert.insert(
+                0,
+                Pair {
+                    key: Store::Static(b"X-Forwarded-Host"),
+                    val: Store::from_string(orig.to_owned()),
+                },
+            );
         }
         context.original_authority = original_authority;
-        synth.append(&mut to_insert);
-        to_insert = synth;
     }
-    if !to_insert.is_empty() {
-        let insert_at = end_header_idx.unwrap_or(kawa.blocks.len());
-        for (offset, block) in to_insert.into_iter().enumerate() {
-            kawa.blocks.insert(insert_at + offset, block);
-        }
-    }
+    insert_headers(kawa, to_insert);
 
     // An operator edit may add or delete `Upgrade` or `Connection`, or
     // replace the protocols `Upgrade` offers, so the fact
@@ -2278,72 +2244,6 @@ fn apply_request_rewrites_and_headers(
     // request asks, and only when the 101 names protocols it offers (RFC
     // 9110 §7.8).
     context.record_upgrade_request(kawa);
-}
-
-/// The origin-form request target (RFC 9112 §3.2.1) that replaces an
-/// absolute-form `uri` once the frontend rewrote the authority, or `None`
-/// when `uri` is in another form and is forwarded as it is.
-///
-/// The forms are the ones `kawa::protocol::h1::parser::primitives::parse_url`
-/// told apart when it parsed `uri` into `path`:
-/// - the origin form (`/x?k=v`), the asterisk form of `OPTIONS` (`*`) and an
-///   empty target name no authority;
-/// - the authority form of `CONNECT` (`host:port`) is nothing but an
-///   authority, and is never turned into a path. No `CONNECT` gets here from
-///   a session: `HttpContext::on_request_headers`
-///   (`crates/lib/src/protocol/kawa_h1/editor.rs`) refuses the method before
-///   routing, and `handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) resets an
-///   HTTP/2 stream that carries it. The branch stays so that this function is
-///   right on its own for every request line kawa accepts;
-/// - anything else is the absolute form (`http://host/x`), whose `path` is
-///   what follows the authority, which kawa ends at the first `/`, `?` or `#`
-///   and strips of any userinfo. A `path` that does not start with `/`
-///   (`?k=v`) gets a `/` in front, so that the target is in origin form
-///   whatever the client put after the authority. A `#` never gets here:
-///   `HttpContext::on_request_headers` (`crates/lib/src/protocol/kawa_h1/editor.rs`)
-///   refuses a request-target holding one before routing. A target with
-///   nothing after the authority has the path `/`, or `*` for `OPTIONS`,
-///   which is what RFC 9112 §3.2.4 has a proxy send.
-///
-/// An HTTP/2 request carries a `uri` equal to its `:path`, which
-/// `handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) only accepts as `*` or
-/// starting with `/`, so its target is never replaced.
-fn origin_form_target(
-    buffer: &[u8],
-    method: &kawa::Store,
-    uri: &kawa::Store,
-    path: &kawa::Store,
-) -> Option<kawa::Store> {
-    let uri_bytes = uri.data_opt(buffer)?;
-    let is_connect = method
-        .data_opt(buffer)
-        .is_some_and(|method| method.eq_ignore_ascii_case(b"CONNECT"));
-    if uri_bytes.is_empty() || uri_bytes[0] == b'/' || uri_bytes == b"*" || is_connect {
-        return None;
-    }
-    let path_bytes = path.data_opt(buffer);
-    // kawa fills `path` whenever it accepts a request line, and gives an
-    // absolute-form target with an empty path `/` (or `*` for `OPTIONS`).
-    debug_assert!(
-        path_bytes.is_some_and(|path| !path.is_empty()),
-        "an absolute-form target must come with the path kawa parsed from it"
-    );
-    let path_bytes = path_bytes?;
-    let target = if path_bytes.first() == Some(&b'/') || path_bytes == b"*" {
-        path.clone()
-    } else {
-        let mut target = Vec::with_capacity(path_bytes.len() + 1);
-        target.push(b'/');
-        target.extend_from_slice(path_bytes);
-        kawa::Store::from_vec(target)
-    };
-    debug_assert!(
-        target
-            .data_opt(buffer)
-            .is_some_and(|target| target.first() == Some(&b'/') || target == b"*"),
-        "an origin-form target starts with `/`, or is `*` for OPTIONS"
-    );
-    Some(target)
 }
 
 /// Copy a per-frontend response-edit slice into the per-stream
@@ -3589,7 +3489,7 @@ mod tests {
     /// check then refuses them, or a deny frontend answers its 401. Making
     /// `Decoding::writes` keep `%2F` and `%5C` encoded, `Decoding::reads_backslash`
     /// answer `false` and `stage_reads` answer `stage == Stage::AsSent` (all
-    /// in `crates/lib/src/router/canonical_path.rs`) reddens the `/files/..%2f` and
+    /// in `crates/kawa/src/protocol/path.rs`) reddens the `/files/..%2f` and
     /// `/files/..\` rows that leave `/files/`, which the rewrite check then
     /// refuses instead. Making `separator_len` count `/` alone reddens the
     /// `/files/..%2ffiles/x` and `/files/..\files/x` rows, which are then
@@ -6916,9 +6816,17 @@ mod backend_selection_order_tests {
         fn kind(&self) -> ListenerType {
             self.0.borrow().kind()
         }
+        fn dial(
+            &self,
+            session: Ulid,
+            address: SocketAddr,
+            unix_path: Option<&str>,
+        ) -> Result<SessionTcpStream, std::io::Error> {
+            self.0.borrow().dial(session, address, unix_path)
+        }
         fn register_socket(
             &self,
-            _socket: &mut mio::net::TcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: mio::Interest,
         ) -> Result<(), std::io::Error> {
@@ -8144,7 +8052,7 @@ mod upgrade_request_tests {
     }
 
     /// The head lines of `kawa`, lower-cased, serialised the way
-    /// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) sends them.
+    /// `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) sends them.
     fn forwarded_lines(kawa: &mut GenericHttpStream) -> Vec<String> {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
@@ -8357,7 +8265,7 @@ mod upgrade_request_tests {
     /// (h2c smuggling, RFC 9113 §3.1).
     ///
     /// TO SEE THIS RED: let `requests_upgrade`
-    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`) accept any non-empty
+    /// (`crates/kawa/src/protocol/h1/connection.rs`) accept any non-empty
     /// `Upgrade` again.
     #[test]
     fn an_operator_edit_that_adds_an_h2c_upgrade_does_not_ask_for_one() {
@@ -8431,7 +8339,7 @@ mod request_target_rewrite_tests {
     }
 
     /// The request line and the `Host` line, serialised the way
-    /// `ConnectionH1::writable` serialises them.
+    /// `ConnectionH1::poll_write_target` serialises them.
     fn request_head(kawa: &mut GenericHttpStream) -> String {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
@@ -8716,7 +8624,7 @@ mod request_target_rewrite_tests {
 
     /// The fields of the HEADERS frame an HTTP/2 backend receives for
     /// `request`, encoded by `H2BlockConverter`
-    /// (`crates/lib/src/protocol/mux/converter.rs`) after the frontend's rewrites
+    /// (`crates/kawa/src/protocol/h2/converter.rs`) after the frontend's rewrites
     /// and decoded as the backend decodes them.
     fn forwarded_to_h2(
         request: &[u8],

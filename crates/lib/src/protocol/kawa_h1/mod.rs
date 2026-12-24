@@ -13,8 +13,8 @@
 //!   `answers::HttpAnswers` and selected by `mux::answers`;
 //! - `editor::HttpContext` — per-request state plus the Kawa parser
 //!   callbacks that rewrite `Forwarded` / `X-Forwarded-*` / `Sozu-Id`;
-//! - `parser::Method` and `parser::hostname_and_port` — the owned-string-free
-//!   method enum and the authority splitter used by the mux router.
+//! - `parser::hostname_and_port` — the authority splitter used by the mux
+//!   router, beside `parser::Method`, the method enum of `kawa`.
 //!
 //! Long-form map: `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md`.
 

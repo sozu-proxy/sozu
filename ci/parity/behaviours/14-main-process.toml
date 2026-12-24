@@ -25,6 +25,16 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The undo of an order leaves alone what a worker accepted since"
+tests = []
+gap = "The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix."
+
+[[behaviour]]
+name = "An order that is undone is undone on the workers that started with it too"
+tests = []
+gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix."
+
+[[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"
 tests = [
   "sozu::command::requests::query_clusters_completion_tests::*",
@@ -37,6 +47,16 @@ tests = [
   "sozu::command::server::tests::reversible_ops_*",
   "soft_stop_waits_for_drain_e2e::*",
 ]
+
+[[behaviour]]
+name = "An order ends as soon as no worker is left to answer it"
+tests = []
+gap = "The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix."
+
+[[behaviour]]
+name = "The failure of an order says how many workers did not answer in time"
+tests = []
+gap = "The initial state only told what the others had answered. `a_client_is_told_how_many_workers_did_not_answer_in_time` came with the fix."
 
 [[behaviour]]
 name = "Certificates are found by domain, with the wildcard and expiration rules of the workers"

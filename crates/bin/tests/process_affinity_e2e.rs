@@ -20,7 +20,7 @@
 //! ```
 //!
 //! TO SEE THIS RED: remove the `self.server.rebalance_worker_affinity()` call
-//! from `CommandHub::run` (`crates/bin/src/command/server.rs`). Every worker then runs
+//! from `CommandHub::turn` (`crates/bin/src/command/server.rs`). Every worker then runs
 //! on the main process's whole set.
 #![cfg(target_os = "linux")]
 

@@ -72,7 +72,7 @@ catching.
 | Category | Where it lives | Needs | Gating | Per-PR? |
 |---|---|---|---|---|
 | **Unit** | `#[cfg(test)] mod tests` beside each module in `crates/lib/src/**`, `crates/command/src/**` | nothing beyond `protoc` + toolchain | run by `cargo test -p sozu-lib` | yes |
-| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, plus `crates/poule/test/{test,buffer}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` with `cargo test -p kawa --release`, in a command of its own | yes |
+| **Vendored crates** | `#[cfg(test)] mod tests` in `crates/client/src/**` and the three connectors' `src/**`, plus `crates/poule/test/{test,buffer}.rs` and `crates/kawa/{src,tests,examples}/**` | `protoc`, and `cmake` for `aws-lc-sys` (every connector reaches it) | `vendored-crates` CI job: `cargo clippy --all-targets -- -D warnings` and `cargo test`, over `sozu-client`, the three connectors, `poule` and `kawa`, in a default cell and an `--all-features` one. `default-members` leaves the first four out of a bare `cargo test`, so reach them with `-p` locally; reach `kawa` in a command of its own, with `cargo test -p kawa --release`, and with `cargo test -p kawa --lib` for the unit tests that need the debug assertions | yes |
 | **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
@@ -220,7 +220,7 @@ Notes:
   machines would say nothing about either. It opens 2..=5 streams with real
   HEADERS frames, gives each sozu's own 404 default answer through
   `answers::set_default_answer`, runs ONE `writable()` pass, and checks the
-  captured wire bytes. Both properties are invisible to `converter.rs`'s own
+  captured wire bytes. Both properties are invisible to `kawa::h2::converter`'s own
   unit tests, which drive a single `H2BlockConverter` over a single kawa, and
   both became cross-stream rather than structural when the converter was
   scoped to a single `kawa.prepare` call — see LIFECYCLE.md invariant 25. The
@@ -336,6 +336,7 @@ cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_o
 # Deterministic simulations (§5): every harness, then one of them.
 cargo test -p sozu-sim
 cargo test -p sozu-sim --test udp_simulation
+cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -487,19 +488,34 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `udp_simulation` | `UDP` | the UDP load-balancing core, `UdpManager` (`doc/udp_simulation.md`) | 256 × 3000 |
 | `tcp_preread_sim` | `TCP_PREREAD` | the TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | 256 × 48 connections |
 | `h2_simulation` | `H2` | the HTTP/2 core, `ConnectionH2`, bytes in and bytes out over two in-memory queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) | 256 × 400 client actions |
+| `client_sim` | `CLIENT` | `sozu-client`, pooled and unpooled, over an in-memory socket, against a Sōzu that answers late, badly or not at all | 256 × 60 |
 | `metrics_lease_sim` | `METRICS_LEASE` | the metrics cardinality lease of `Aggregator` and the tombstones of removed clusters and backends | 256 × 1200 |
 | `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
 | `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
 | `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
+| `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
+| `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
+| `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_lib::pool::Pool` | 256 × 400 |
+| `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter and the buffer they share, against a reader of whole messages | 1024 × 600 |
+| `certificate_walk` | `CERTIFICATE` | the certificates of an HTTPS listener, `CertificateResolver` and `ConfigState`: which one a client receives after any series of orders, and after a restart | 128 × 150 |
+| `router_walk` | `ROUTER` | the frontends of HTTP and HTTPS listeners, `Router` and `ConfigState`: which one a request gets, or a refusal, after any series of orders, and after a restart | 64 × 150 |
+| `health_check_walk` | `HEALTH_CHECK` | the two health checkers of a worker, `HealthChecker` and `UdpHealthChecker`, probing simulated backends while their configuration changes | 256 × 600 |
+| `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
-variables of §3, the swarm draw, the registry of known seeds, and the verdict. A
-campaign fails when a seed fails, and also when no seed reached a state that the
-harness marks as one it must build.
+variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
+of Unix sockets held in memory, `Socket`, which its tests compare with a real
+pair, and the simulated network. A campaign fails when a seed fails, and also when
+no seed reached a state that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
 unknown transport outcome: those claims require the process-level e2e suites.
+
+`kawa_h1_walk` runs twice, in the PR job and every night, because the parser is
+chosen when `kawa` is compiled: once over the one that Sōzu ships, and once with
+`--features tolerant-http1-parser`, which that feature of `sozu-sim` passes on.
+A seed that fails says which of the two it ran.
 
 Beyond its sweep, `h2_simulation` carries five properties that a unit test cannot
 state: byte-identical replay of one seed plus divergence across seeds; the
@@ -513,14 +529,49 @@ spent on that stream while frame headers straddle reads.
 
 ### Two engines
 
-- **`moonpool-walk`** for a pure state machine: no network, no `async`, and a
-  time that is only an argument. The harness implements `Model`: a list of
-  weighted actions, how each one changes both the core and its model, and what
-  must hold after every step. The rest (the seed, the swarm, the log, the
-  replay) is the engine's. `timer_walk.rs` is the example.
+- **`moonpool-walk`** for a pure state machine: no `async`, and a time that is only
+  an argument. The harness implements `Model`: a list of weighted actions, how each
+  one changes both the core and its model, and what must hold after every step. The
+  rest (the seed, the swarm, the log, the replay) is the engine's. `timer_walk.rs`
+  is the example. Code that reads and writes a stream it is given fits too:
+  `command_channel_walk.rs` gives it a `Socket`, and plays the poller. So do the
+  sessions that run on the simulated network below.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
+
+Both run on one thread. When a core can be called from several, the harness plays
+the others: they act in the middle of a call, where the core reads or writes what
+it shares with them. `pool_walk.rs` does it through the links of the free list
+(`poule::slots::Links`). It explores how the calls interleave, not whether the
+memory orderings are strong enough.
+
+Code that waits on Tokio's own clock, as `sozu-client` and its pool do, runs
+inside a `Workload` on a Tokio runtime whose clock is paused: `client_sim.rs` is
+the example.
+
+### A simulated network
+
+A session that holds its sockets needs a network to run on, and `sozu_sim::net`
+(`crates/testing/sim/src/net.rs`) is one. `SimNetwork` is a `Network` and
+`SimStream` a `Transport` (`crates/lib/src/transport.rs`). The harness plays every
+peer, and takes the events when it likes.
+
+It must not be kinder than the kernel. A session that misses an event which comes
+once sleeps for ever, and a harness that repeats events never sees it. So these
+sockets and their epoll follow the rules of Linux, and
+`crates/testing/sim/src/net/linux.rs` holds them to it: it makes the same random
+steps on one of them and on a loopback socket watched by a real epoll, and compares
+every answer and every event. `SOZU_NET_SIM_SEEDS` says how many sequences it
+draws, from `SOZU_SIM_SEED_BASE`.
+
+The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
+the harness before each call of the proxy.
+
+`tcp_session_walk.rs` is the example. It serves the events as `Server::run` does, then
+asks two questions that hold for any session. Did each peer get what the other one
+sent? And once no event is left, does every session that stays wait for something that
+only a peer can do?
 
 ### Worked example: the UDP simulation
 
@@ -584,6 +635,8 @@ paper's active-suppression and passive-competition mechanisms).
   (`ACTION_TABLE`). Each buggify arm is tied to its sibling feature (backend-set
   churn makes no sense in a configuration without `ChangeBackendSet`) and is
   skipped — never redrawn — when that feature is off.
+- `client_sim.rs`: what a caller does next (`Step`), or what Sōzu does with a
+  request (`Reply`). A seed draws one configuration of each.
 - `tcp_preread_sim.rs`: a scenario generator (`GENERATOR_TABLE`), plus the one
   genuinely orthogonal **fragmentation** axis (off → every delivery is
   one-shot, and the forced drip generator leaves the pool). The other
@@ -601,6 +654,7 @@ bug):
 |---|---|---|---|
 | UDP | `ClientDatagram` — the sole flow creator; without it every shadow-model invariant is vacuously green | `Drain`, `CloseAll`, `AbortFlow`, `SetMaxFlows` — each evicts flows, resets the manager, or sheds future admissions, repairing the very full-table state a capacity bug needs | `BackendResolved`, `BackendDatagram`, `AdvanceClock`, `ReconfigCluster`, `SetMaxRx` |
 | TCP preread | none — `SniPrereadCore` is fresh per connection, and the harness machinery (replay checks, coverage tally) is observation, not a feature | none — no state survives a connection, so nothing can suppress across connections; the swarm benefit here is pure passive competition | all 25 generators, plus the fragmentation axis |
+| Client | `Send` and `Answer` — without a request that gets its answer, no connection serves twice | `Restart`, `Silent`, `Cut`, `Close`, `AnswerThenClose`, `UnknownStatus`, `Garbage`, `Extra` — each ends a connection, and the one that replaces it holds nothing left over | `SendTooLarge`, `Hurry`, `Abandon`, `Rest`, `SpoilIdle`; `Burst`, `Late`, `LastMoment`, `Stall`, `Deaf` |
 | Metrics lease | `LeaseApply` — the sole lease creator; `RemoveCluster` — the sole tombstone armer; `EmitClusterMetric` — the sole resurrection prober; omitting any of the three makes an entire assertion class vacuously green | `LeaseClear`, `LeaseTick`, `AddCluster` — each shrinks the lease table or clears a tombstone, repairing the very full-table / still-tombstoned state a capacity or resurrection bug needs | `EmitBackendMetric`, `RemoveBackend`, `SetDetail`, `TableCapacityStress`, `BoundaryExpiry`, `RenewalAuthGate` |
 
 **Per-seed draw and campaign composition.** Campaigns run an explicit range of
@@ -660,6 +714,12 @@ its time as an argument (`now: Instant`) and leaves the sockets to its caller. T
 lists only shrink: the test also asks to remove a file that no longer needs its
 entry.
 
+What drives a core, or measures what it did, has no caller to give it the time:
+`Mux`, `SessionMetrics`, the timer wheel. It reads `sozu_lib::clock`, one clock
+per worker thread. In production it is the system's. A harness holds a
+`clock::GivenClock` for the length of a run and moves it with `advance`, so all of
+them see the same instant. `sans_io.rs` lists these files too.
+
 ### Recipe: adding a simulator over another core
 
 1. **Make the core sans-io.** Inject the clock (`now: Instant`) and any hash seed
@@ -714,6 +774,21 @@ and every assertion stayed exactly as written** — only the driver was rewritte
 That is the "swap the driver, keep the scenarios" promise each sub-machine
 extraction makes, and this is the first time it has been collected in full.
 
+**`Pipe`, the three PROXY protocol states and the ClientHello preread**
+(`crates/lib/src/protocol/pipe.rs`, `crates/lib/src/protocol/proxy_protocol/`,
+`crates/lib/src/protocol/tcp_preread/shell.rs`) keep the connection inside them, so they
+ask for less of it instead: any `Transport` (`crates/lib/src/transport.rs`) will do.
+Every `SocketHandler` is one, which costs production code nothing, and so is a
+connection held in memory, whose reads, room and events the harness decides. The
+trait's documentation is the contract such a connection has to keep, the
+edge-triggered events first. Their `splice(2)` twins are the exception: they move
+bytes between descriptors, so only real sockets test them.
+
+**`TcpSession` and `TcpProxy`** (`crates/lib/src/tcp.rs`) dial their backends, so they
+take the `Network` that does it as a parameter, and both connections of a session are
+streams of that network. `TcpProxy::open_session` starts a session on a connection that
+the harness made. What listens and accepts stays with the kernel's sockets.
+
 **Backend selection and backoff** take their time and randomness from the
 caller too (#1684), so a simulator that reaches them drives them from its own
 clock and seed. Every selection entry point takes `now`:
@@ -724,17 +799,16 @@ clock and seed. Every selection entry point takes `now`:
 them. Randomness comes from one generator per `BackendMap`:
 `BackendMap::with_seed(seed)` seeds every cluster's `Random` and `PowerOfTwo`
 policy and every backoff jitter from `seed`, where `BackendMap::new` seeds it
-from the OS once. Build backends with `Backend::new_at(.., now)`: `Backend::new`
-is the production default and stamps the wall clock, which the connection-time
-average decays from. Two production defaults remain outside these files and
-are not simulated: `Backend::new`'s stamp, and the TCP proxy (`tcp.rs`), which
-selects at `Instant::now()` and draws its backoff jitter from `rand::rng()`.
+from the OS once. The HTTP mux and the TCP proxy draw the jitter of a failed
+connection from that generator too. Build backends with `Backend::new_at(.., now)`:
+`Backend::new` is the production default and stamps the clock of the worker, which
+the connection-time average decays from.
 
 The mux's own seam into selection is `router::BackendSelector`, which
 `Router::backend_from_request` borrows for one call. A selector answers a
 `BackendId` and never a socket (#1684): the embedder dials, so a simulator can
-implement one without an OS socket type, and `crates/testing/sim/Cargo.toml` still carries
-no `mio`. Such a selector numbers its backends itself and mints their ids with
+implement one without an OS socket type. Such a selector numbers its backends
+itself and mints their ids with
 `BackendId::new(slot, backend_id, address)`; the worker's mux mints through
 the session's `BackendRegistry` instead. Whatever implements it must keep the
 reservation rule of `mux/LIFECYCLE.md` §9 invariant 14: selecting counts the
@@ -812,7 +886,7 @@ is proposed but intentionally left for a separate CI-wiring decision. Until
 then run it manually with the commands above when touching
 `crates/command/src/channel.rs`. `fuzz_hpack_roundtrip` is in the same position, by
 the same decision: run it with `fuzz_hpack_decoder` when touching
-`crates/lib/src/protocol/mux/hpack/`.
+`crates/kawa/src/protocol/h2/hpack/`.
 
 **When to run fuzzers.** Any H2 parser, HPACK, UDP-core, TCP SNI-preread, or
 command-channel-framing change must run the focused unit/e2e tests *and* the
@@ -963,7 +1037,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   points before pricing the fix. Both sites are decoded now.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
-  (`crates/lib/src/protocol/mux/converter.rs:123`, armed in
+  (`crates/kawa/src/protocol/h2/converter.rs:143`, armed in
   `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2451` (value 0) and
@@ -1055,7 +1129,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`.
 - **A clock refactor is not wire-falsifiable; the behaviour it drives is.**
   Changing *which* clock a deadline reads — e.g. the H2 core sampling
-  `Context::now` once per `Mux::ready` pass instead of calling `Instant::now()`
+  `Context::now` once per `Mux::ready` pass instead of reading the clock
   per frame — produces the same elapsed time to within an event-loop pass, so
   every e2e test stays green by construction. Do not write one and claim it
   guards the refactor; inject an instant in a unit test instead. What a wire

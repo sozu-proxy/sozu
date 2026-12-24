@@ -54,6 +54,16 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The main process sleeps while the workers that an upgrade replaced exit"
+tests = []
+gap = "The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix."
+
+[[behaviour]]
+name = "The orders in flight are undone newest first after the main process was replaced too"
+tests = []
+gap = "The initial state undid each one on its own, the oldest first. `unanswered_orders_are_undone_newest_first_across_an_upgrade` and `an_order_of_an_older_main_process_is_undone_on_its_own` came with the fix."
+
+[[behaviour]]
 name = "The snapshot is bounded, authenticated by its frame, and wiped on both sides"
 tests = ["sozu::upgrade::tests::*", "main_upgrade_v3_memory_e2e::*"]
 

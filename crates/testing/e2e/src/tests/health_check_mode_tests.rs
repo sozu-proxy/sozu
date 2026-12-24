@@ -327,6 +327,25 @@ fn add_backend(worker: &mut Worker, backend_id: &str, address: SocketAddr) {
     worker.read_to_last();
 }
 
+/// A worker that applied `configuration`, the content of a configuration file.
+fn worker_from_file(name: &str, configuration: &str) -> Worker {
+    let directory = tempfile::tempdir().expect("create the configuration directory");
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, configuration).expect("write the configuration");
+    let config = Config::load_from_path(path.to_str().expect("UTF-8 configuration path"))
+        .expect("load the configuration");
+    let (server_config, listeners, state) = Worker::empty_config();
+    let mut worker = Worker::start_new_worker_owned(name, server_config, listeners, state);
+    for request in config
+        .generate_config_messages()
+        .expect("generate the configuration requests")
+    {
+        worker.send_proxy_request(request.content);
+    }
+    worker.read_to_last();
+    worker
+}
+
 fn stop(mut worker: Worker) {
     worker.soft_stop();
     worker.wait_for_server_stop();
@@ -557,12 +576,10 @@ fn test_udp_http_health_check() {
         UdpBackend::bind("B", backend_b, 1).spawn(),
     ];
 
-    let directory = tempfile::tempdir().expect("create the configuration directory");
-    let config_path = directory.path().join("config.toml");
     let port = probe_a.port();
-    std::fs::write(
-        &config_path,
-        format!(
+    let mut worker = worker_from_file(
+        "UDP-HTTP-HEALTH-CHECK",
+        &format!(
             r#"
 activate_listeners = true
 
@@ -588,20 +605,7 @@ healthy_threshold = 2
 unhealthy_threshold = 2
 "#
         ),
-    )
-    .expect("write the UDP configuration");
-    let config = Config::load_from_path(config_path.to_str().expect("UTF-8 configuration path"))
-        .expect("load the UDP configuration with an HTTP health check");
-    let (server_config, listeners, state) = Worker::empty_config();
-    let mut worker =
-        Worker::start_new_worker_owned("UDP-HTTP-HEALTH-CHECK", server_config, listeners, state);
-    for request in config
-        .generate_config_messages()
-        .expect("generate UDP configuration requests")
-    {
-        worker.send_proxy_request(request.content);
-    }
-    worker.read_to_last();
+    );
 
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const DOWN: &[u8] =
@@ -696,6 +700,80 @@ unhealthy_threshold = 2
     for backend in backends {
         backend.stop();
     }
+}
+
+/// `UDP_PROBE` judges a backend by its replies to the configured datagram. Its
+/// TCP port, which says the opposite all along, does not count: a backend changes
+/// on three results in a row, and two probes that disagree never make three.
+#[test]
+fn test_udp_probe_judges_a_backend_by_its_replies() {
+    let front = create_unbound_local_address();
+    let [address_a, address_b] = [(); 2].map(|()| create_unbound_local_address());
+    let backend_a = UdpBackend::bind("A", address_a, 1).spawn();
+    let tcp_b = bind_std_listener(address_b, "TCP port of a UDP backend");
+    let mut worker = worker_from_file(
+        "UDP-PROBE",
+        &format!(
+            r#"
+activate_listeners = true
+
+[[listeners]]
+protocol = "udp"
+address = "{front}"
+front_timeout = 60
+back_timeout = 60
+
+[clusters.cluster_0]
+protocol = "tcp"
+load_balancing = "ROUND_ROBIN"
+frontends = [{{ address = "{front}" }}]
+backends = [{{ address = "{address_a}", backend_id = "A" }}, {{ address = "{address_b}", backend_id = "B" }}]
+
+[clusters.cluster_0.udp.health]
+mode = "UDP_PROBE"
+udp_probe_payload = "are you there?"
+rise = 3
+fall = 3
+probe_interval_seconds = 1
+probe_timeout_seconds = 1
+"#
+        ),
+    );
+
+    // Send four new flows at a time, until their replies are the `wanted` ones.
+    let reaches = |wanted: fn(&[String]) -> bool| {
+        let deadline = Instant::now() + VERDICT_BUDGET;
+        while Instant::now() < deadline {
+            let clients = [(); 4].map(|()| UdpClient::new("UDP-PROBE", front));
+            clients.iter().for_each(|client| client.send(b"echo"));
+            let reply = |client: &UdpClient| client.recv_string(Duration::from_millis(500));
+            let replies = clients.each_ref().map(reply);
+            if wanted(&replies.map(Option::unwrap_or_default)) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Nothing takes the datagrams of B, whose TCP port accepts connections.
+    assert!(
+        reaches(|replies| replies.iter().all(|reply| reply == "A:echo")),
+        "B replies to no datagram, and must go down"
+    );
+
+    drop(tcp_b);
+    let backend_b = UdpBackend::bind("B", address_b, 1).spawn();
+    assert!(
+        reaches(|replies| replies.iter().any(|reply| reply == "B:echo")),
+        "B replies to the probes, and must come back"
+    );
+    let probe = "are you there?".to_owned();
+    assert!(backend_b.payloads_utf8().contains(&probe));
+
+    worker.hard_stop();
+    assert!(worker.wait_for_server_stop(), "the worker did not stop");
+    backend_a.stop();
+    backend_b.stop();
 }
 
 /// A probe snapshots the policy at launch. A later `SetHealthCheck` is
@@ -830,6 +908,70 @@ fn in_flight_probe_finishes_with_old_policy_then_future_probe_uses_new_policy() 
     );
 
     stop(worker);
+}
+
+/// A worker that stops still picks backends for the requests it has left, so it
+/// probes until its last session ends. It does not wait for a probe in flight.
+#[test]
+fn a_stopping_worker_probes_until_its_last_session_ends() {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, _) = setup_async_test(
+        "HC-STOPPING",
+        config,
+        listeners,
+        state,
+        front_address,
+        0,
+        false,
+    );
+    let [traffic, probes] = ["traffic", "probes"].map(|name| {
+        let listener = bind_std_listener(create_local_address(), name);
+        listener
+            .set_nonblocking(true)
+            .expect("could not make the listener nonblocking");
+        listener
+    });
+    let address = |listener: &TcpListener| listener.local_addr().expect("a bound listener");
+    add_backend(&mut worker, "cluster_0-0", address(&traffic));
+    let timeout = 60;
+    let check = HealthCheckConfig {
+        timeout,
+        port: Some(address(&probes).port().into()),
+        ..fast_health_check(HealthCheckMode::Http)
+    };
+    assert_eq!(
+        set_health_check(&mut worker, check).status,
+        ResponseStatus::Ok as i32
+    );
+
+    // A request without its response keeps the worker from exiting.
+    let request = http_request("GET", "/api", "", "localhost");
+    let mut client = Client::new("client", front_address, request);
+    client.connect();
+    client.send();
+    let mut served = accept_probe(&traffic);
+    read_probe_request(&mut served);
+    worker.soft_stop();
+    worker.read_to_last();
+
+    // The first probe may have left before the order. The next one leaves once
+    // this one has its answer.
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let mut answered = accept_probe(&probes);
+    read_probe_request(&mut answered);
+    answered.write_all(OK).expect("could not answer a probe");
+    let _in_flight = accept_probe(&probes);
+
+    served.write_all(OK).expect("could not answer the client");
+    let response = client.receive().expect("the client gets its response");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let last_session = Instant::now();
+    assert!(worker.wait_for_server_stop(), "the worker did not stop");
+    assert!(
+        last_session.elapsed() < Duration::from_secs(u64::from(timeout) / 2),
+        "the worker waited for the probe in flight"
+    );
 }
 
 // ---------------------------------------------------------------------------

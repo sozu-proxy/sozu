@@ -1,0 +1,62 @@
+family = "HTTP, sticky sessions"
+note = "A client that stays with its backend."
+
+[[behaviour]]
+name = "A response to a client without a sticky cookie sets one that names the chosen backend"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request",
+]
+
+[[behaviour]]
+name = "A sticky-session cookie set for one request is not sent again on the next response of the same connection"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request",
+]
+
+[[behaviour]]
+name = "A sticky cookie chooses the backend only on a frontend with sticky sessions"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selector_tests::a_cookie_pins_only_a_frontend_that_sticks",
+]
+
+[[behaviour]]
+name = "A sticky cookie that names a live backend wins over the affinity key"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selector_tests::a_sticky_cookie_wins_over_the_affinity_key",
+]
+
+[[behaviour]]
+name = "Requests with the same affinity key go to the same backend"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selector_tests::a_keyed_request_stays_on_one_backend_under_hrw",
+]
+
+[[behaviour]]
+name = "A cluster can choose the backend from a request header, or from the source IP when it is missing or empty"
+tests = [
+  "sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_header_keys_the_request_and_the_source_ip_is_the_fallback",
+]
+
+[[behaviour]]
+name = "A cluster can choose the backend from a cookie matched by its exact name, the sticky-session cookie included"
+tests = [
+  "sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_cookie_keys_the_request",
+  "sozu_lib::protocol::mux::router::affinity_key_tests::an_affinity_cookie_named_like_the_sticky_cookie_reads_its_captured_value",
+]
+
+[[behaviour]]
+name = "Only clusters that balance by hash or are sharded read an affinity key from the request"
+tests = [
+  "sozu_lib::protocol::mux::router::affinity_key_tests::only_hrw_maglev_and_sharded_clusters_derive_a_key",
+]
+
+[[behaviour]]
+name = "Reading the affinity key of a request allocates nothing"
+tests = [
+  "sozu_lib::protocol::mux::router::affinity_key_tests::deriving_an_affinity_key_allocates_nothing",
+]
+
+[[behaviour]]
+name = "A request whose only cookie is the sticky one reaches an HTTP/1.1 backend with an empty Cookie header"
+tests = []
+gap = "Every test that sends a sticky cookie sends another cookie beside it."

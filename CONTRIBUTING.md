@@ -57,6 +57,7 @@ cargo build --all-features --locked
 cargo clippy --all-targets --all-features -- -D warnings
 cargo +nightly fmt --all -- --check
 cargo test --workspace --exclude kawa --locked
+cargo test -p kawa --lib --locked  # never in the same command as the proxy
 ```
 
 Rules every change is expected to follow:

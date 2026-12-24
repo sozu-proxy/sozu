@@ -3,7 +3,10 @@
 Agnostic representation of HTTP/1.1 and HTTP/2.0 for parsing, generating and translating HTTP
 messages, with zero-copy, made for Sōzu.
 
-Kawa ships the parser and the converter of HTTP/1.1. Those of HTTP/2 are part of Sōzu, in
+Kawa ships the parser and the converter of HTTP/1.1, and what an intermediary does with `Connection`,
+`Upgrade` and the trailers of a message (`kawa::h1`). For HTTP/2 it ships the converter, reads and
+writes the frames and the HPACK field blocks, and reads the head, the body and the trailers of a
+message (`kawa::h2`). The state of an HTTP/2 connection and of its streams is part of Sōzu, in
 [`crates/lib/src/protocol/mux`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/mux).
 
 ## Example
@@ -25,8 +28,59 @@ Every feature is on by default. To choose, depend on kawa with `default-features
 | Feature | Effect | Turn it off to |
 |---------|--------|----------------|
 | `simd` | Scans the head of a message 16 bytes at a time with SSE4.2, which takes about 30% less time on the request of `bench_long` (`tests/bench.rs`). It only applies to an `x86_64` target compiled with SSE4.2, for instance with `RUSTFLAGS="-C target-feature=+sse4.2"`. Any other build uses the scalar parser, which accepts the same messages. | Use the scalar parser everywhere |
-| `tolerant-parsing` | Accepts the bytes `0xA0` to `0xFF` in methods, URIs, header names and values, cookies and reason phrases. Without it, a message with such a byte is an error. With it, a parsed value is not always valid UTF-8, so check it with `str::from_utf8`. | Refuse these bytes, as Sōzu does by default |
+| `tolerant-parsing` | Accepts the bytes `0xA0` to `0xFF` in methods, URIs, header values, cookies and reason phrases. Without it, a message with such a byte is an error. With it, a parsed value is not always valid UTF-8, so check it with `str::from_utf8`. A header name is ASCII in both cases. | Refuse these bytes, as Sōzu does by default |
 | `rc-alloc` | Adds `Store::Shared`, an `Rc<[u8]>` that puts the same allocated value in several messages without copying it. | Get a `Kawa` that is `Send`, for instance to hold it across an `.await` in a task of a multi-threaded runtime |
+
+## Reading fields
+
+`kawa::field` compares field names without case, with the function the HTTP/1.1 parser uses, and
+reads comma-separated lists of tokens such as `Connection`. Do not read `Transfer-Encoding` with it to
+find the framing of a message: `Kawa::body_size` holds what the parser decided. `Kawa::header_lines`
+and `Kawa::header` give the header lines of a parsed message:
+
+```rs
+let closes = request
+    .header_lines()
+    .filter(|(name, _)| kawa::field::compare_no_case(name, b"connection"))
+    .any(|(_, value)| kawa::field::has_list_element(value, b"close"));
+```
+
+## Editing a head and ending a response
+
+`kawa::edit` removes, sets and appends header lines in a parsed head, before `Kawa::prepare`.
+
+`kawa::response` tells an interim response (1xx) from the final one: `Kawa::is_terminated` holds for
+both, `holds_whole_response` for the final one only. `kawa::h1::framing::end_at_close` tells whether
+the close of a connection ends a response or truncates it, and the rest of that module leaves out what
+HTTP/1.1 cannot carry in a message received over HTTP/2.
+
+## Reading a request target
+
+`kawa::target::origin_form_target` gives the target to forward once the authority of an absolute-form
+request was rewritten. `kawa::method::Method` reads a method, with its case (RFC 9110 §9.1), and tells
+whether the request may be sent twice.
+
+A backend may decode, merge and resolve a path before it serves it, each its own way: `/%61dmin`,
+`//admin` and `/x/../admin` are `/admin` to some. `kawa::path` gives the paths it may read, for a
+proxy that applies a policy to some of them:
+
+```rs
+use kawa::path::{read_at, url_form, Decoding, Reading};
+
+let is_admin = |path: &[u8]| {
+    path.starts_with(b"/admin")
+        || Decoding::ALL.iter().any(|&decoding| {
+            Reading::ALL
+                .iter()
+                .any(|&reading| read_at(path, decoding, reading).starts_with(b"/admin"))
+        })
+};
+let protected = is_admin(path) || (path.starts_with(b"/") && is_admin(&url_form(path)));
+```
+
+The second half is for a backend that hands the target to a URL parser first: it reads `\` as a
+separator and removes the dot segments before any `%2F` is decoded, so that `/a%2Fa/..\admin` is
+`/admin` to it, and to it alone.
 
 # Principles
 
@@ -392,3 +446,9 @@ out: [
 line until a converter takes them. `Kawa::leftmost_ref` counts them, so the `Buffer` is never
 released under them, and `Kawa::push_left` realigns them with the rest. `Kawa::consume` can
 therefore be called while `blocks` is not empty.
+
+A `Buffer` is shifted once more than half of it is unused, or all of it: until then, the next writes
+free more. A full `Buffer` with nothing left in `out` has no write to wait for. It holds a message
+head that is not whole, or blocks whose converter waits for the ones that follow, and these cannot be
+read without room. `Kawa::consume` then shifts it at once, by calling `Kawa::make_room`. Call that
+method before you read as well: your last read may have filled the `Buffer` after the last write.

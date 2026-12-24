@@ -1137,8 +1137,8 @@ fn try_h2_continuation_survives_a_graceful_drain_mid_reassembly() -> State {
     }
 
     // Trigger a graceful shutdown WHILE stream 3's CONTINUATION is still
-    // half-read — the mid-`socket_read()` window `h2_header_reassembly.rs`
-    // names, and the wire-level twin of the mid-frame interleave
+    // half-read — the mid-`socket_read()` window that invariant 24 of
+    // `crates/lib/src/protocol/mux/LIFECYCLE.md` names, and the wire-level twin of the mid-frame interleave
     // `reassembly_property` generates — while stream 1 is still unresolved on the backend holding
     // its response, so the worker actually drains instead of exiting with
     // nothing to wait for. `soft_stop()` only signals the worker; the drain

@@ -6,49 +6,39 @@
 //! Holds the worker registry, accepts hot-upgrade FDs, and surfaces
 //! supervisor metrics. Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
+mod workers;
+
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::{self, Debug},
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{Error as IoError, ErrorKind, Read, Write},
-    net::Shutdown,
-    ops::{Deref, DerefMut},
+    ops::{ControlFlow, Deref, DerefMut},
     os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
-    sync::atomic::{AtomicI32, Ordering},
+    rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
 
 use libc::pid_t;
 use mio::{
-    Events, Interest, Poll, Token,
+    Interest, Poll, Token,
     net::{UnixListener, UnixStream},
-    unix::SourceFd,
 };
-use nix::{
-    errno::Errno,
-    sys::{
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
-        socket::{Shutdown as SocketShutdown, shutdown},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
-    },
-    unistd::Pid,
-};
-use serde::{Deserialize, Serialize};
+use nix::errno::Errno;
 use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
         BackendEvent, BackendEventTagValues, Event, EventKind, Request, Response, ResponseContent,
-        ResponseStatus, RunState, Status, WorkerRequest, WorkerResponse, request::RequestType,
+        ResponseStatus, RunState, WorkerRequest, WorkerResponse, request::RequestType,
         response_content::ContentType,
     },
     ready::Ready,
-    scm_socket::{ListenerBatchProgress, ListenerBatchSend, Listeners, ScmSocket, ScmSocketError},
     secret::ProtectedTransfer,
     state::ConfigState,
     tags::ClusterTags,
@@ -56,28 +46,47 @@ use sozu_command_lib::{
 
 use sozu_lib::metrics::names;
 
+use self::workers::ListenerForward;
+#[cfg(test)]
+pub(crate) use self::workers::WorkerReadinessTask;
+pub(crate) use self::workers::{InitialStatusVerdict, judge_initial_status};
+pub(super) use self::workers::{REAP_POLL_INTERVAL, UNCONFIRMED_WORKER_EXIT};
+// Public paths of the library. The binary compiles these modules as its own and
+// does not use them all.
+#[allow(unused_imports)]
+pub use self::workers::WorkerTermination;
+#[allow(unused_imports)]
+pub use super::tasks::{
+    DefaultGatherer, Gatherer, RequestId, TaskId, TaskSnapshotError, Timeout,
+    parse_scatter_request_id,
+};
 use super::upgrade::{
     LegacyUpgradeData, ListenerHandoffReplacement, UpgradeDataError, UpgradeServerState,
-    UpgradeSnapshot, monotonic_nanos,
+    UpgradeSnapshot,
 };
 use crate::{
     command::{
         protected::ProtectedRuntime,
-        requests::{AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop},
+        refusals::RefusalLedger,
+        requests::{
+            AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop,
+            load_state, load_static_config,
+        },
         rollback::{RollbackLedger, RollbackTicket},
         sessions::{
-            ClientResult, ClientSession, EventSession, EventSessionResult, ListenerHandoffRecovery,
-            OptionalClient, PausedClientSession, PausedWorkerSession, SessionSnapshotError,
-            WorkerResult, WorkerSession, display_or_unknown, display_sanitized_kv_or_unknown,
-            wants_to_tick,
+            ClientResult, ClientSession, EventSession, EventSessionResult, PausedClientSession,
+            PausedWorkerSession, SessionSnapshotError, WorkerResult, WorkerSession,
+            display_or_unknown, display_sanitized_kv_or_unknown, wants_to_tick,
+        },
+        system::{Kernel, System},
+        tasks::{
+            GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
+            TaskSnapshotTiming, TaskTable, TaskVerdict, scatter_request_id,
         },
         upgrade::{UpgradeData, upgrade_main},
     },
-    util::{
-        UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path,
-        kill_and_reap_child,
-    },
-    worker::{ListenerBootstrap, OwnedListeners, WorkerError, fork_main_into_worker},
+    util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
+    worker::WorkerError,
 };
 
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
@@ -110,43 +119,6 @@ const EVENTS_SOCKET_KINDS: [EventKind; 6] = [
     EventKind::ClusterRecovered,
 ];
 
-/// Longest the event loop waits between nonblocking exit checks for stopped
-/// workers. The poll registry does not monitor process exits.
-pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(super) const UNCONFIRMED_WORKER_EXIT: &str = "worker exit is unconfirmed; wait for exit confirmation or arrange a controlled service restart";
-
-/// How long automatic worker restart waits after a launch failed before it
-/// tries again ([`Server::paced_workers_to_spawn`]). A launch fails on resource
-/// exhaustion (`fork`, descriptors, the disk behind the state file), which
-/// retrying at once only repeats: each attempt writes and syncs a state file,
-/// and the event loop would not block in `poll` meanwhile.
-const SPAWN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Write end of the `SIGTERM` self-pipe, `-1` until
-/// [`CommandHub::handle_sigterm`] installs the handler. The descriptor is never
-/// closed, so the handler can never write into a recycled one.
-static SIGTERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// `SIGTERM` handler of the main process. It only wakes the event loop, which
-/// turns the signal into a stop (`CommandHub::on_sigterm`). Everything here is
-/// async-signal-safe: an atomic load and one non-blocking `send(2)`, with
-/// `errno` restored for the code the signal interrupted. A full socket buffer
-/// drops the byte, which is harmless: the loop has a wake-up pending anyway.
-extern "C" fn sigterm_handler(_signal: libc::c_int) {
-    let errno = Errno::last_raw();
-    let fd = SIGTERM_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1u8;
-        // SAFETY: `fd` is the write end of the self-pipe, which stays open for
-        // the life of the process, and `byte` outlives the call.
-        unsafe {
-            libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL);
-        }
-    }
-    Errno::set_raw(errno);
-}
-
 fn descriptor_has_pending_byte(fd: i32) -> Result<bool, IoError> {
     let mut byte = 0u8;
     loop {
@@ -177,9 +149,7 @@ fn descriptor_has_pending_byte(fd: i32) -> Result<bool, IoError> {
 
 pub type ClientId = u32;
 pub type SessionId = usize;
-pub type TaskId = usize;
 pub type WorkerId = u32;
-pub type RequestId = String;
 
 /// Per-client capacity both buffers of every command-socket client channel are
 /// allocated at, deliberately NOT the global `command_buffer_size`. The one
@@ -190,9 +160,9 @@ pub type RequestId = String;
 ///
 /// `command_buffer_size` sizes the one-or-few channel kinds: the
 /// supervisor↔worker channels (`crate::worker`, `crate::upgrade`,
-/// `CommandHub::prepare_from_upgrade_data`) and the CLI's own end of this very
+/// `CommandHub::prepare_with_system`) and the CLI's own end of this very
 /// connection (`crate::ctl::create_channel`). This is the many-per-process
-/// kind: `CommandHub::run`'s accept loop registers one client per `accept()`
+/// kind: `CommandHub::turn`'s accept loop registers one client per `accept()`
 /// with no connection cap, so whatever goes here is multiplied by the number
 /// of simultaneously connected same-UID processes.
 ///
@@ -224,7 +194,7 @@ pub type RequestId = String;
 /// FILLS its buffers. A 200-byte `status` request faults one page, and the
 /// same 2000 clients with 1 KiB touched in each buffer cost 28 MiB RSS at the
 /// 1 MB size, not the 3837 MiB above. Both multiply against
-/// `CommandHub::run`'s uncapped accept loop, and a client that never writes
+/// `CommandHub::turn`'s uncapped accept loop, and a client that never writes
 /// never reaches `command_allowed_uids` (`crate::command::requests`), which
 /// rejects at the REQUEST layer, after registration. Capping connections is
 /// the fix for that and is a separate change; raising this floor before the
@@ -234,7 +204,7 @@ pub type RequestId = String;
 /// than assumed: `f0ecc544` introduced it as the only commit of PR #1060,
 /// which carries zero inline review comments, zero issue comments, and a body
 /// that mentions neither `4096` nor a buffer nor a capacity. In that same
-/// commit `from_upgrade_data` (now `CommandHub::prepare_from_upgrade_data`)
+/// commit `from_upgrade_data` (now `CommandHub::prepare_with_system`)
 /// already passed `command_buffer_size` — so the author had the configured
 /// values in hand and diverged here, plausibly for one page per connection.
 /// The `usize::MAX` ceiling it was paired with rules out a CEILING defence,
@@ -258,241 +228,6 @@ pub type RequestId = String;
 /// `client_channel_initial_capacity_is_independent_of_command_buffer_size`.
 const CLIENT_CHANNEL_INITIAL_BUFFER_SIZE: u64 = 4096;
 
-/// The `(worker_id, task_id, request_index)` triple [`Server::scatter_on`]
-/// embeds in every per-worker request id, `"{worker_id}-{task_id}-{request_index}"`.
-///
-/// The id carries no request name: a name would be a free-form prefix nothing
-/// reads back (the request itself is logged next to the id), and it is exactly
-/// what would make this parse ambiguous. `None` for any id that was not built
-/// by `scatter_on` (`INITIAL-STATUS-<worker>`, a worker-initiated event), which
-/// callers treat as "not attributable".
-pub fn parse_scatter_request_id(request_id: &str) -> Option<(WorkerId, TaskId, usize)> {
-    let mut segments = request_id.split('-');
-    let worker_id = segments.next()?.parse().ok()?;
-    let task_id = segments.next()?.parse().ok()?;
-    let request_index = segments.next()?.parse().ok()?;
-    // POSTCONDITION: exactly three segments. A longer id is some other
-    // producer's and must not be attributed to a scattered entry.
-    if segments.next().is_some() {
-        return None;
-    }
-    Some((worker_id, task_id, request_index))
-}
-
-/// Gather messages and notifies when there are no more left to read.
-#[allow(unused)]
-pub trait Gatherer {
-    /// increment how many responses we expect
-    fn inc_expected_responses(&mut self, count: usize);
-
-    /// Called once per [`Server::scatter_on`] fan-out, BEFORE any response
-    /// arrives.
-    ///
-    /// The default implementation only grows the expected-response budget,
-    /// which is all a single-request task ever needs. A BULK task — the state
-    /// replay and the static-configuration reload, which scatter hundreds of
-    /// entries onto the SAME gatherer — overrides it to keep a per-entry
-    /// budget keyed by `request_id` (the index `scatter_on` embeds in every
-    /// per-worker request id), plus whatever it must derive from the request
-    /// itself: sozu#1313 keeps the inverse used to revert an entry no worker
-    /// acknowledged, which is only reachable here, while the request is still
-    /// in hand.
-    fn on_scatter(&mut self, request_id: usize, worker_count: usize, request: &Request) {
-        let _ = (request_id, request);
-        self.inc_expected_responses(worker_count);
-    }
-
-    /// Take over the claim `ticket` that `Server::rollbacks` holds for the
-    /// entry `request_id` of this gatherer, which the main process state
-    /// already accepted. Returns whether the gatherer owns it now: it must
-    /// then settle it when the task ends, or hand it to
-    /// [`Self::take_rollback_tickets`] when the task is dropped. The default
-    /// refuses, and the caller releases the claim.
-    fn adopt_rollback_ticket(&mut self, request_id: usize, ticket: RollbackTicket) -> bool {
-        let _ = (request_id, ticket);
-        false
-    }
-
-    /// The claims this gatherer still owns, given up because its task is
-    /// dropped without ending ([`Server::cancel_task`]).
-    fn take_rollback_tickets(&mut self) -> Vec<RollbackTicket> {
-        Vec::new()
-    }
-
-    /// Return true if enough responses has been gathered
-    fn has_finished(&self) -> bool;
-
-    /// Aggregate a response
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    );
-}
-
-/// Must be satisfied by commands that need to wait for worker responses
-#[allow(unused)]
-pub(crate) trait GatheringTask: Debug {
-    /// Return a payload-free identifier suitable for retained-task logs.
-    fn kind(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-
-    /// get access to the client that sent the command (if any)
-    fn client_token(&self) -> Option<Token>;
-
-    /// get access to the gatherer for this task (each task can implement its own gathering strategy)
-    fn get_gatherer(&mut self) -> &mut dyn Gatherer;
-
-    /// Capture the complete task state without replaying its request.
-    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError>;
-
-    /// Worker session whose SCM/channel state must outlive this task.
-    /// Only the first phase of a worker upgrade owns such a dependency.
-    fn retained_worker_token(&self) -> Option<Token> {
-        None
-    }
-
-    /// Worker sessions whose exit evidence must outlive this task.
-    /// The collector keeps them even after their final response route retires.
-    fn retained_worker_ids(&self) -> Vec<WorkerId> {
-        Vec::new()
-    }
-
-    /// The worker whose `upgrade --worker` this task is a stage of, whichever
-    /// stage it is: while any live task names a worker here, no second upgrade
-    /// of that worker is admitted ([`Server::worker_upgrade_in_flight`]).
-    fn upgrading_worker_id(&self) -> Option<WorkerId> {
-        None
-    }
-
-    /// This task owns the listener set for a reversible worker handoff.
-    fn holds_listener_set(&self) -> bool {
-        false
-    }
-
-    /// This is called once every worker has answered
-    /// It allows to operate both on the server (launch workers...) and the client (send an answer...)
-    fn on_finish(
-        self: Box<Self>,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        timed_out: bool,
-    );
-}
-
-/// One shared clock sample used while snapshotting every task in a handoff.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TaskSnapshotTiming {
-    pub(crate) now: Instant,
-}
-
-impl TaskSnapshotTiming {
-    pub(crate) fn now() -> Self {
-        Self {
-            now: Instant::now(),
-        }
-    }
-}
-
-/// Clock context used when rebuilding task-local elapsed timers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TaskRestoreTiming {
-    pub(crate) now: Instant,
-    pub(crate) handoff_elapsed: Duration,
-}
-
-/// Serializable elapsed-time value used by task audit timers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ElapsedSnapshot {
-    nanos: u64,
-}
-
-impl ElapsedSnapshot {
-    pub(crate) fn capture(
-        started_at: Instant,
-        timing: TaskSnapshotTiming,
-    ) -> Result<Self, TaskSnapshotError> {
-        Ok(Self {
-            nanos: duration_nanos(
-                timing.now.saturating_duration_since(started_at),
-                "task elapsed time",
-            )?,
-        })
-    }
-
-    pub(crate) fn restore(self, timing: TaskRestoreTiming) -> Result<Instant, TaskSnapshotError> {
-        let elapsed = Duration::from_nanos(self.nanos)
-            .checked_add(timing.handoff_elapsed)
-            .ok_or(TaskSnapshotError::DurationOverflow(
-                "restored task elapsed time",
-            ))?;
-        timing
-            .now
-            .checked_sub(elapsed)
-            .ok_or(TaskSnapshotError::InstantOutOfRange)
-    }
-}
-
-fn duration_nanos(duration: Duration, field: &'static str) -> Result<u64, TaskSnapshotError> {
-    u64::try_from(duration.as_nanos()).map_err(|_| TaskSnapshotError::DurationOverflow(field))
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum TaskSnapshotError {
-    #[error("{0} exceeds the serializable monotonic duration range")]
-    DurationOverflow(&'static str),
-    #[error("restored task instant predates the process monotonic clock")]
-    InstantOutOfRange,
-    #[error("unknown audit tag pair {verb}/{counter}")]
-    UnknownAuditTag { verb: String, counter: String },
-    #[error("a protected health check change is in flight and cannot be handed over")]
-    ProtectedTransactionInFlight,
-    #[error("a new worker has not confirmed it is ready and cannot be handed over")]
-    WorkerReadinessInFlight,
-    #[error(
-        "an aborted worker upgrade is waiting for its old worker to listen again and cannot be handed over"
-    )]
-    OldWorkerRestoreInFlight,
-    #[error(
-        "a worker listener handoff is in flight or needs SCM reconciliation before main upgrade"
-    )]
-    ListenerHandoffInFlight,
-    #[error("an in-flight worker listener handoff is missing its dispatch-time manifest")]
-    MissingListenerHandoffManifest,
-    #[error("test-only task {0} cannot be upgraded")]
-    #[cfg_attr(not(test), allow(dead_code))]
-    UnsupportedTestTask(&'static str),
-}
-
-/// Exhaustive wire representation of every production gathering task.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum TaskSnapshot {
-    Request(Box<super::requests::RequestTaskSnapshot>),
-    UpgradeWorker(super::upgrade::UpgradeWorkerTaskSnapshot),
-}
-
-impl TaskSnapshot {
-    pub(crate) fn is_stop(&self) -> bool {
-        match self {
-            Self::Request(snapshot) => snapshot.is_stop(),
-            Self::UpgradeWorker(_) => false,
-        }
-    }
-
-    pub(crate) fn restore(
-        self,
-        timing: TaskRestoreTiming,
-    ) -> Result<Box<dyn GatheringTask>, TaskSnapshotError> {
-        match self {
-            Self::Request(snapshot) => (*snapshot).restore(timing),
-            Self::UpgradeWorker(snapshot) => snapshot.restore(),
-        }
-    }
-}
-
 /// Implemented by all objects that can behave like a client (for instance: notify of processing request)
 pub trait MessageClient {
     /// return an OK to the client
@@ -513,190 +248,6 @@ pub trait MessageClient {
         message: S,
         content: ResponseContent,
     );
-}
-
-/// A timeout for the tasks of the main process server
-pub enum Timeout {
-    None,
-    Default,
-    #[allow(unused)]
-    Custom(Duration),
-}
-
-/// Contains a task and its execution timeout
-struct TaskContainer {
-    job: Box<dyn GatheringTask>,
-    timeout: Option<Instant>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TaskContainerSnapshot {
-    job: TaskSnapshot,
-    deadline: DeadlineSnapshot,
-}
-
-impl TaskContainer {
-    fn snapshot(
-        &self,
-        timing: TaskSnapshotTiming,
-    ) -> Result<TaskContainerSnapshot, TaskSnapshotError> {
-        Ok(TaskContainerSnapshot {
-            job: self.job.snapshot(timing)?,
-            deadline: DeadlineSnapshot::capture(self.timeout, timing)?,
-        })
-    }
-}
-
-impl TaskContainerSnapshot {
-    pub(crate) fn is_stop(&self) -> bool {
-        self.job.is_stop()
-    }
-
-    fn restore(self, timing: TaskRestoreTiming) -> Result<TaskContainer, TaskSnapshotError> {
-        Ok(TaskContainer {
-            job: self.job.restore(timing)?,
-            timeout: self.deadline.restore(timing)?,
-        })
-    }
-}
-
-/// Remaining timeout budget at the snapshot boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct DeadlineSnapshot {
-    remaining_nanos: Option<u64>,
-}
-
-impl DeadlineSnapshot {
-    fn capture(
-        timeout: Option<Instant>,
-        timing: TaskSnapshotTiming,
-    ) -> Result<Self, TaskSnapshotError> {
-        Ok(Self {
-            remaining_nanos: timeout
-                .map(|deadline| {
-                    duration_nanos(
-                        deadline.saturating_duration_since(timing.now),
-                        "task deadline",
-                    )
-                })
-                .transpose()?,
-        })
-    }
-
-    fn restore(self, timing: TaskRestoreTiming) -> Result<Option<Instant>, TaskSnapshotError> {
-        self.remaining_nanos
-            .map(|remaining_nanos| {
-                let remaining =
-                    Duration::from_nanos(remaining_nanos).saturating_sub(timing.handoff_elapsed);
-                timing
-                    .now
-                    .checked_add(remaining)
-                    .ok_or(TaskSnapshotError::InstantOutOfRange)
-            })
-            .transpose()
-    }
-}
-
-impl Debug for TaskContainer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TaskContainer")
-            .field("task_kind", &self.job.kind())
-            .field("timeout_armed", &self.timeout.is_some())
-            .finish()
-    }
-}
-
-/// Default strategy when gathering responses from workers
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct DefaultGatherer {
-    /// number of OK responses received from workers
-    pub ok: usize,
-    /// number of failures received from workers
-    pub errors: usize,
-    /// worker responses are accumulated here
-    pub responses: Vec<(WorkerId, WorkerResponse)>,
-    /// number of expected responses, excluding processing responses
-    pub expected_responses: usize,
-}
-
-impl fmt::Debug for DefaultGatherer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DefaultGatherer")
-            .field("ok", &self.ok)
-            .field("errors", &self.errors)
-            .field("responses_count", &self.responses.len())
-            .field("expected_responses", &self.expected_responses)
-            .finish()
-    }
-}
-
-#[allow(unused)]
-impl Gatherer for DefaultGatherer {
-    fn inc_expected_responses(&mut self, count: usize) {
-        let before = self.expected_responses;
-        self.expected_responses += count;
-        // INVARIANT: the expected-response budget advances by exactly `count`
-        // — this is the number tracked against `ok + errors` to decide when a
-        // scattered task has heard from every worker. An off-by-one here means
-        // the task either finishes early (drops a worker's answer) or hangs
-        // until timeout.
-        debug_assert_eq!(
-            self.expected_responses,
-            before + count,
-            "inc_expected_responses must grow the budget by exactly count"
-        );
-    }
-
-    fn has_finished(&self) -> bool {
-        self.ok + self.errors >= self.expected_responses
-    }
-
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    ) {
-        // Snapshot the accounting before classifying so the post-conditions
-        // can assert that each message bumps at most one terminal counter and
-        // is always recorded exactly once.
-        let ok_before = self.ok;
-        let errors_before = self.errors;
-        let responses_before = self.responses.len();
-        match ResponseStatus::try_from(message.status) {
-            Ok(ResponseStatus::Ok) => self.ok += 1,
-            Ok(ResponseStatus::Failure) => self.errors += 1,
-            Ok(ResponseStatus::Processing) => client.return_processing(format!(
-                "Worker {} is processing {}. {}",
-                worker_id, message.id, message.message
-            )),
-            Err(e) => warn!("error decoding response status: {}", e),
-        }
-        self.responses.push((worker_id, message));
-        // INVARIANT: a single worker message counts toward completion at most
-        // once. An Ok bumps `ok`, a Failure bumps `errors`, a Processing /
-        // undecodable status bumps neither (it is not terminal). Double-
-        // counting would let `has_finished` fire before every worker replied.
-        debug_assert!(
-            self.ok - ok_before <= 1 && self.errors - errors_before <= 1,
-            "on_message must advance a terminal counter by at most one"
-        );
-        debug_assert_eq!(
-            (self.ok - ok_before) + (self.errors - errors_before),
-            usize::from(matches!(
-                ResponseStatus::try_from(self.responses[responses_before].1.status),
-                Ok(ResponseStatus::Ok | ResponseStatus::Failure)
-            )),
-            "exactly one terminal counter advances iff the message was Ok/Failure"
-        );
-        // INVARIANT: every message is archived exactly once for `on_finish`.
-        debug_assert_eq!(
-            self.responses.len(),
-            responses_before + 1,
-            "on_message must record the response exactly once"
-        );
-    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -738,7 +289,7 @@ pub enum HubError {
 /// Called on a cold start, and on an upgrade **only** when the snapshot
 /// carries no `events_socket_fd` — that is, when the replacement is taking
 /// over from a main that predates the feature. A normal upgrade inherits the
-/// descriptor instead (`prepare_from_upgrade_data`), which is what keeps a
+/// descriptor instead (`CommandHub::prepare_with_system`), which is what keeps a
 /// rollback safe: a failed upgrade leaves the OLD main running, and a path
 /// this function had already unlinked would strand that main's listener on a
 /// deleted inode with no way to re-bind it. Binding fresh is safe in the
@@ -772,12 +323,11 @@ pub(crate) fn bind_events_listener(config: &Config) -> Result<Option<UnixListene
 pub struct CommandHub {
     /// contains workers and the event loop
     pub server: Server,
-    /// keeps track of agents that contacted Sōzu on the UNIX socket
-    clients: HashMap<Token, ClientSession>,
-    /// register tasks, for parallel execution
-    tasks: HashMap<TaskId, TaskContainer>,
+    /// keeps track of agents that contacted Sōzu on the UNIX socket, in the
+    /// order they were accepted
+    clients: BTreeMap<Token, ClientSession>,
     /// Path of the command socket we're accepting on, stamped into every
-    /// accepted [`ClientSession::socket_path`]. Stored as `Arc<str>` so it
+    /// accepted [`ClientIdentity::socket_path`]. Stored as `Arc<str>` so it
     /// clones cheaply per-session.
     command_socket_path: std::sync::Arc<str>,
     /// read end of the `SIGTERM` self-pipe, set by [`CommandHub::handle_sigterm`]
@@ -785,7 +335,7 @@ pub struct CommandHub {
     /// Sessions whose userspace buffers or worker pending queue already held
     /// work at the snapshot boundary. Mio cannot rediscover userspace bytes,
     /// so each token is ticked once immediately after COMMIT.
-    restored_session_ticks: HashSet<Token>,
+    restored_session_ticks: BTreeSet<Token>,
     /// Cold start only: the systemd `READY=1` is still owed. Armed by
     /// [`CommandHub::arm_cold_ready`] once the initial workers and the static
     /// and saved configuration are queued, disarmed by the one announcement.
@@ -796,9 +346,29 @@ pub struct CommandHub {
     /// Readers connected to the events socket. Kept apart from `clients`
     /// because they are owed nothing: they never dispatch a request, never
     /// hold up a main upgrade, and never delay shutdown.
-    event_readers: HashMap<Token, EventSession>,
+    event_readers: BTreeMap<Token, EventSession>,
     /// Path of the events socket, stamped into every accepted reader.
     events_socket_path: std::sync::Arc<str>,
+    /// The instant clients that still hold unflushed bytes stop being waited
+    /// for once the main is `Stopping`; set when the loop first sees that state.
+    stopping_flush_deadline: Option<Instant>,
+}
+
+/// The tests of the supervisor name the tasks and their routes as fields of the
+/// `Server`: `hub.tasks`, `server.queued_tasks`, `server.in_flight`.
+#[cfg(test)]
+impl Deref for Server {
+    type Target = TaskTable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.task_table
+    }
+}
+#[cfg(test)]
+impl DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.task_table
+    }
 }
 
 /// Fully validated and registered replacement Hub that cannot touch any
@@ -807,14 +377,13 @@ pub struct PausedCommandHub {
     server: Server,
     clients: Vec<PausedClientSession>,
     workers: Vec<PausedWorkerSession>,
-    tasks: HashMap<TaskId, TaskContainer>,
     command_socket_path: std::sync::Arc<str>,
     /// The events listener the committed hub will own. Bound during PREPARED
     /// like every other resource, so a failure to bind rolls back to the old
     /// main instead of leaving a half-built one.
     events_listener: Option<UnixListener>,
     events_socket_path: std::sync::Arc<str>,
-    restored_session_ticks: HashSet<Token>,
+    restored_session_ticks: BTreeSet<Token>,
     restored_worker_tokens: HashSet<Token>,
     /// Read end of the SIGTERM self-pipe, installed during PREPARED so a
     /// failure to create it still rolls back to the old main.
@@ -832,29 +401,6 @@ impl DerefMut for CommandHub {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.server
     }
-}
-
-/// Create the SIGTERM self-pipe, register its read end on `poll` under
-/// `SIGTERM_TOKEN`, then install the handler that writes to it.
-fn install_sigterm_handler(poll: &Poll) -> Result<UnixStream, ServerError> {
-    let (sender, mut receiver) = UnixStream::pair().map_err(ServerError::SigtermPipe)?;
-    poll.registry()
-        .register(&mut receiver, SIGTERM_TOKEN, Interest::READABLE)
-        .map_err(ServerError::SigtermPipe)?;
-    let previous = SIGTERM_WRITE_FD.swap(sender.into_raw_fd(), Ordering::Relaxed);
-    debug_assert_eq!(
-        previous, -1,
-        "the SIGTERM handler is installed once per process"
-    );
-
-    let action = SigAction::new(
-        SigHandler::Handler(sigterm_handler),
-        SaFlags::SA_RESTART,
-        SigSet::empty(),
-    );
-    // SAFETY: `sigterm_handler` only performs async-signal-safe operations.
-    unsafe { sigaction(Signal::SIGTERM, &action) }.map_err(ServerError::SigtermHandler)?;
-    Ok(receiver)
 }
 
 /// Set CLOEXEC on every descriptor, trying them all and reporting the first
@@ -888,7 +434,11 @@ impl PausedCommandHub {
     /// with `SO_RCVTIMEO` is never restarted, even under `SA_RESTART`), so the
     /// signal cannot fail the handoff. See [`CommandHub::handle_sigterm`].
     pub fn handle_sigterm(&mut self) -> Result<(), ServerError> {
-        self.sigterm_receiver = Some(install_sigterm_handler(&self.server.poll)?);
+        self.sigterm_receiver = Some(
+            self.server
+                .system
+                .watch_sigterm(&self.server.poll, SIGTERM_TOKEN)?,
+        );
         Ok(())
     }
 
@@ -920,7 +470,7 @@ impl PausedCommandHub {
     /// Cross the COMMIT boundary. This is the first point at which restored
     /// client and worker channels can perform data I/O.
     pub fn activate(mut self) -> Result<CommandHub, HubError> {
-        let mut clients = HashMap::with_capacity(self.clients.len());
+        let mut clients = BTreeMap::new();
         for client in self.clients.drain(..) {
             clients.insert(client.token(), client.resume());
         }
@@ -932,7 +482,6 @@ impl PausedCommandHub {
         let mut hub = CommandHub {
             server: self.server,
             clients,
-            tasks: self.tasks,
             command_socket_path: self.command_socket_path,
             sigterm_receiver: self.sigterm_receiver,
             restored_session_ticks: self.restored_session_ticks,
@@ -944,8 +493,9 @@ impl PausedCommandHub {
             // with deferred responses — would hand a slow consumer a veto over
             // `sozu upgrade`. They observe EOF and reconnect to the listener
             // the new main now owns, within one event-loop iteration.
-            event_readers: HashMap::new(),
+            event_readers: BTreeMap::new(),
             events_socket_path: self.events_socket_path,
+            stopping_flush_deadline: None,
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -1017,121 +567,6 @@ impl CommandHub {
         }
     }
 
-    /// Remove unreferenced `Stopped` worker sessions with process proof,
-    /// and close their descriptors.
-    ///
-    /// A session is collected once no task retains its token or its worker
-    /// (`GatheringTask::retained_worker_token`, `retained_worker_ids`: a task
-    /// that may still stop the worker by id proves it from the session, see
-    /// [`Server::fence_worker`]), no live route names its worker, and
-    /// `WorkerSession::exit_is_confirmed` proves process exit.
-    /// A restored session's historical PID is only for reporting.
-    ///
-    /// Without this a worker death (a crash, an `upgrade --worker`, a fence)
-    /// kept two descriptors, two command buffers, its parked queue and a
-    /// zombie child for the life of the main process, and a crash loop under
-    /// `worker_automatic_restart` added one more of each per restart.
-    pub(crate) fn collect_unreferenced_restored_stopped_workers(&mut self) {
-        self.collect_stopped_worker_sessions();
-    }
-
-    fn collect_stopped_worker_sessions(&mut self) {
-        let any_stopped = self
-            .server
-            .workers
-            .values()
-            .any(|worker| worker.run_state == RunState::Stopped);
-        if !any_stopped && self.restored_worker_tokens.is_empty() {
-            return;
-        }
-
-        let live_task_ids = self
-            .tasks
-            .keys()
-            .chain(self.server.queued_tasks.keys())
-            .copied()
-            .collect::<HashSet<_>>();
-        let retained_worker_tokens = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
-            .filter_map(|task| task.job.retained_worker_token())
-            .collect::<HashSet<_>>();
-        let workers_with_live_routes = self
-            .server
-            .in_flight
-            .iter()
-            .filter_map(|(request_id, task_id)| {
-                live_task_ids
-                    .contains(task_id)
-                    .then(|| parse_scatter_request_id(request_id).map(|(worker_id, ..)| worker_id))
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        let retained_worker_ids = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
-            .flat_map(|task| task.job.retained_worker_ids())
-            .chain(
-                self.server
-                    .listener_handoff_replacements
-                    .values()
-                    .map(|replacement| replacement.worker_id),
-            )
-            .chain(
-                self.server
-                    .pending_stop
-                    .iter()
-                    .flat_map(|stop| stop.failed_workers.iter().copied()),
-            )
-            .collect::<HashSet<_>>();
-        let collect = self
-            .restored_worker_tokens
-            .iter()
-            .copied()
-            .chain(
-                self.server
-                    .workers
-                    .iter()
-                    .filter(|(_, worker)| worker.run_state == RunState::Stopped)
-                    .map(|(token, _)| *token),
-            )
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter(|token| {
-                self.server.workers.get(token).is_none_or(|worker| {
-                    worker.exit_is_confirmed()
-                        && !self.server.listener_forwards.contains_key(token)
-                        && !retained_worker_tokens.contains(token)
-                        && !workers_with_live_routes.contains(&worker.id)
-                        && !retained_worker_ids.contains(&worker.id)
-                })
-            })
-            .collect::<Vec<_>>();
-
-        for token in collect {
-            self.restored_worker_tokens.remove(&token);
-            self.restored_session_ticks.remove(&token);
-            let Some(mut worker) = self.server.workers.remove(&token) else {
-                continue;
-            };
-            if let Err(error) = self.server.poll.registry().deregister(&mut worker.channel) {
-                warn!(
-                    "could not deregister stopped worker {}: {}",
-                    worker.id, error
-                );
-            }
-            let worker_id = worker.id;
-            if let Err(error) = worker.close_descriptors() {
-                warn!(
-                    "could not close stopped worker {} SCM descriptor: {}",
-                    worker_id, error
-                );
-            }
-        }
-    }
-
     /// Promote queued tasks into the active map and finish every task whose
     /// gatherer or absolute deadline is already terminal. This is the first
     /// task sweep the replacement Hub runs after COMMIT, so restored queued
@@ -1144,19 +579,14 @@ impl CommandHub {
             .as_mut()
             .and_then(|stop| stop.superseded.take())
         {
-            self.tasks.remove(&task_id);
+            self.server.task_table.tasks.remove(&task_id);
             self.server.cancel_task(task_id);
         }
-        let mut tasks = std::mem::take(&mut self.tasks);
-        let mut queued_tasks = std::mem::take(&mut self.server.queued_tasks);
         let stopping_workers = self.server.run_state == ServerState::WorkersStopping;
-        self.tasks = tasks
-            .drain()
-            .chain(queued_tasks.drain())
-            .filter_map(|(task_id, mut task)| {
-                // Fleet shutdown owns the workers and retained replacements.
-                // Its stop can replace the upgrade's source stop on the worker.
-                if stopping_workers && let Some(worker_id) = task.job.upgrading_worker_id() {
+        let mut waiting = BTreeMap::new();
+        for (task_id, mut task) in self.server.task_table.begin_sweep() {
+            match task.verdict(now, stopping_workers) {
+                TaskVerdict::Interrupted(worker_id) => {
                     self.server.cancel_task(task_id);
                     let message =
                         format!("Upgrade of worker {worker_id} interrupted by supervisor shutdown");
@@ -1175,32 +605,30 @@ impl CommandHub {
                             1,
                         );
                     }
-                    return None;
                 }
-                if task.job.get_gatherer().has_finished() {
-                    self.handle_finishing_task(task_id, task, false);
-                    return None;
+                TaskVerdict::Finished => self.handle_finishing_task(task_id, task, false),
+                TaskVerdict::TimedOut => self.handle_finishing_task(task_id, task, true),
+                TaskVerdict::Waiting => {
+                    waiting.insert(task_id, task);
                 }
-                if let Some(timeout) = task.timeout
-                    && timeout < now
-                {
-                    self.handle_finishing_task(task_id, task, true);
-                    return None;
-                }
-                Some((task_id, task))
-            })
-            .collect();
+            }
+        }
+        self.server.task_table.end_sweep(waiting);
+        #[cfg(debug_assertions)]
+        self.server.rollbacks.check_invariants();
         self.finish_stop();
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
         // of them names it, so a task that ended however it ended frees it.
         self.server.upgrading_workers = self
-            .tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+            .server
+            .task_table
+            .live()
             .filter_map(|task| task.job.upgrading_worker_id())
             .collect();
         self.server.active_listener_handoff = self
+            .server
+            .task_table
             .tasks
             .values()
             .any(|task| task.job.holds_listener_set());
@@ -1279,6 +707,28 @@ impl CommandHub {
         }
     }
 
+    /// Launch the workers, then load the configuration and the saved state:
+    /// what a main process does before its event loop, unless it takes over
+    /// from another one.
+    pub fn boot(&mut self) -> Result<(), ServerError> {
+        info!("Launching workers");
+        for _ in 0..self.server.config.worker_count {
+            self.server.launch_new_worker(None)?;
+        }
+
+        info!("Load static configuration");
+        load_static_config(&mut self.server, None, None);
+
+        if let Some(path) = self.server.config.saved_state.clone() {
+            load_state(&mut self.server, None, &path);
+        }
+
+        // #228: systemd is told the master is ready (Type=notify) by the event
+        // loop, once the workers and the queued startup tasks have settled.
+        self.arm_cold_ready();
+        Ok(())
+    }
+
     /// Owe systemd the cold-start `READY=1`, to be announced by
     /// [`Self::announce_cold_ready`] once startup has settled.
     pub(crate) fn arm_cold_ready(&mut self) {
@@ -1301,8 +751,7 @@ impl CommandHub {
             .values()
             .filter(|worker| worker.run_state == RunState::Running)
             .count();
-        let quiet = self.tasks.is_empty()
-            && self.server.queued_tasks.is_empty()
+        let quiet = self.server.task_table.is_empty()
             && running >= usize::from(self.server.config.worker_count)
             && self.server.startup_workers.is_empty()
             && self.server.bootstrapping_workers.is_empty();
@@ -1312,7 +761,7 @@ impl CommandHub {
             super::protected::maybe_begin_cold_start(&mut self.server);
         }
         let settled = quiet
-            && self.server.queued_tasks.is_empty()
+            && self.server.task_table.is_empty()
             && self.server.protected.is_snapshot_safe(&self.server.state);
         if settled {
             self.cold_ready_pending = false;
@@ -1321,6 +770,23 @@ impl CommandHub {
     }
 
     pub fn new(
+        unix_listener: UnixListener,
+        events_listener: Option<UnixListener>,
+        config: Config,
+        executable_path: String,
+    ) -> Result<Self, HubError> {
+        Self::with_system(
+            Rc::new(Kernel::default()),
+            unix_listener,
+            events_listener,
+            config,
+            executable_path,
+        )
+    }
+
+    /// [`Self::new`] on the operating system `system`.
+    pub fn with_system(
+        system: Rc<dyn System>,
         unix_listener: UnixListener,
         events_listener: Option<UnixListener>,
         config: Config,
@@ -1337,17 +803,17 @@ impl CommandHub {
             .unwrap_or_else(|| "unknown".to_owned())
             .into();
         let mut hub = Self {
-            server: Server::new(unix_listener, config, executable_path)
+            server: Server::with_system(system, unix_listener, config, executable_path)
                 .map_err(HubError::CreateServer)?,
-            clients: HashMap::new(),
-            tasks: HashMap::new(),
+            clients: BTreeMap::new(),
             command_socket_path,
             sigterm_receiver: None,
-            restored_session_ticks: HashSet::new(),
+            restored_session_ticks: BTreeSet::new(),
             cold_ready_pending: false,
             events_listener,
-            event_readers: HashMap::new(),
+            event_readers: BTreeMap::new(),
             events_socket_path,
+            stopping_flush_deadline: None,
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -1557,17 +1023,21 @@ impl CommandHub {
     /// drain is a hard stop. Each worker then leaves its event loop and flushes
     /// its log buffers. Bounding the drain is left to the supervisor: systemd
     /// sends `SIGKILL` once `TimeoutStopSec` expires. The flush of the command
-    /// clients that follows the drain is bounded by [`Self::run`] itself, at
+    /// clients that follows the drain is bounded by [`Self::turn`] itself, at
     /// one `worker_timeout`.
     ///
     /// The handler writes to a socket pair whose read end joins the event loop
     /// under `SIGTERM_TOKEN`; the loop does the actual work
     /// (`CommandHub::on_sigterm`). Call it once per process, from the two entry
     /// points that run the loop: `begin_main_process` here, and
-    /// `begin_new_main_process` through [`PausedCommandHub::handle_sigterm`]
+    /// `PreparedMain::prepare` through [`PausedCommandHub::handle_sigterm`]
     /// before PREPARED.
     pub fn handle_sigterm(&mut self) -> Result<(), ServerError> {
-        self.sigterm_receiver = Some(install_sigterm_handler(&self.server.poll)?);
+        self.sigterm_receiver = Some(
+            self.server
+                .system
+                .watch_sigterm(&self.server.poll, SIGTERM_TOKEN)?,
+        );
         Ok(())
     }
 
@@ -1723,9 +1193,9 @@ impl CommandHub {
         &self,
     ) -> Vec<Result<TaskContainerSnapshot, TaskSnapshotError>> {
         let timing = TaskSnapshotTiming::now();
-        self.tasks
-            .values()
-            .chain(self.server.queued_tasks.values())
+        self.server
+            .task_table
+            .live()
             .map(|task| task.snapshot(timing))
             .collect()
     }
@@ -1733,7 +1203,7 @@ impl CommandHub {
     /// How many tasks are alive, active or queued.
     #[cfg(test)]
     pub(crate) fn live_task_count(&self) -> usize {
-        self.tasks.len() + self.server.queued_tasks.len()
+        self.server.task_table.live().count()
     }
 
     #[cfg(test)]
@@ -1759,6 +1229,12 @@ impl CommandHub {
         let token = *tokens.next().expect("a registered client");
         assert!(tokens.next().is_none(), "exactly one registered client");
         token
+    }
+
+    /// Drop a client as [`CommandHub::run`] does once its connection closed.
+    #[cfg(test)]
+    pub(crate) fn forget_client(&mut self, token: &Token) {
+        assert!(self.clients.remove(token).is_some(), "a registered client");
     }
 
     /// Recreate the descriptor-only Hub exported by Sōzu 2.2.1 without
@@ -1876,7 +1352,7 @@ impl CommandHub {
         server.run_state = ServerState::Running;
         server.next_client_id = next_client_id;
         server.next_session_id = next_session_id;
-        server.next_task_id = next_task_id;
+        server.task_table.next_task_id = next_task_id;
         server.next_worker_id = next_worker_id;
         server.boot_generation = boot_generation;
         server.update_counts();
@@ -1929,7 +1405,6 @@ impl CommandHub {
             server,
             clients: Vec::new(),
             workers: paused_workers,
-            tasks: HashMap::new(),
             command_socket_path,
             events_listener,
             events_socket_path,
@@ -1940,7 +1415,7 @@ impl CommandHub {
     }
 
     #[cfg(target_os = "linux")]
-    fn validate_worker_exit_handle(handle: &OwnedFd) -> Result<(), HubError> {
+    pub(super) fn validate_worker_exit_handle(handle: &OwnedFd) -> Result<(), HubError> {
         // Linux checks the descriptor type before checking for a waitable
         // child. ECHILD is expected for an inherited worker or a reaped child.
         // SAFETY: `handle` keeps the fd open. The Linux syscall accepts null
@@ -1963,7 +1438,8 @@ impl CommandHub {
         }
     }
 
-    /// Recreate and register the command Hub without consuming any data.
+    /// Recreate and register the command Hub, on the operating system `system`,
+    /// without consuming any data.
     ///
     /// The returned wrapper deliberately exposes no event loop or sessions.
     /// Registration validates descriptors during PREPARED; only `activate`
@@ -1973,7 +1449,8 @@ impl CommandHub {
     /// hand-over carries; it is imported only once the snapshot's own
     /// configuration names exactly what it holds. Protocol 2 and the legacy
     /// reader carry none and start from an empty runtime.
-    pub fn prepare_from_upgrade_data(
+    pub fn prepare_with_system(
+        system: Rc<dyn System>,
         upgrade_data: UpgradeData,
         protected: Option<ProtectedTransfer>,
         exit_handles: Vec<OwnedFd>,
@@ -1999,6 +1476,7 @@ impl CommandHub {
             boot_generation,
             events_socket_fd,
             events_sequence,
+            rollbacks,
         } = upgrade_data.into_snapshot()?;
 
         if workers.iter().any(|worker| {
@@ -2024,16 +1502,15 @@ impl CommandHub {
                 exit_handles.len()
             )));
         }
-        #[cfg(target_os = "linux")]
         for handle in &exit_handles {
-            Self::validate_worker_exit_handle(handle)?;
+            system.check_exit_handle(handle)?;
         }
-        let restored_monotonic_nanos = monotonic_nanos()?;
+        let restored_monotonic_nanos = system.monotonic_nanos()?;
         let handoff_nanos = restored_monotonic_nanos
             .checked_sub(captured_monotonic_nanos)
             .ok_or(UpgradeDataError::MonotonicClockWentBackwards)?;
         let restore_timing = TaskRestoreTiming {
-            now: Instant::now(),
+            now: system.now(),
             handoff_elapsed: Duration::from_nanos(handoff_nanos),
         };
 
@@ -2123,8 +1600,8 @@ impl CommandHub {
             None => bind_events_listener(&config)?,
         };
 
-        let mut server =
-            Server::new(unix_listener, config, executable_path).map_err(HubError::CreateServer)?;
+        let mut server = Server::with_system(system, unix_listener, config, executable_path)
+            .map_err(HubError::CreateServer)?;
 
         if let Some(transfer) = protected {
             server.protected = ProtectedRuntime::import_from_upgrade(transfer, &state)
@@ -2134,14 +1611,17 @@ impl CommandHub {
         server.run_state = ServerState::Running;
         server.next_client_id = next_client_id;
         server.next_session_id = next_session_id;
-        server.next_task_id = next_task_id;
+        server.task_table.next_task_id = next_task_id;
         server.next_worker_id = next_worker_id;
         server.boot_generation = boot_generation;
         // Carried, so a reader sees an upgrade as a gap in `sequence` rather
         // than as a publisher restart.
         server.events_sequence = events_sequence;
+        server.rollbacks = RollbackLedger::restore(rollbacks).ok_or_else(|| {
+            HubError::InvalidUpgradeSnapshot("two orders hold one rollback ticket".to_owned())
+        })?;
         server.event_subscribers = event_subscribers.into_iter().map(Token).collect();
-        server.in_flight = in_flight;
+        server.task_table.in_flight = in_flight;
         server.pending_audit_events = pending_audit_events;
 
         let task_ids = tasks.keys().copied().collect::<HashSet<_>>();
@@ -2162,7 +1642,7 @@ impl CommandHub {
         let max_task_id = tasks
             .keys()
             .chain(queued_tasks.keys())
-            .chain(server.in_flight.values())
+            .chain(server.task_table.in_flight.values())
             .copied()
             .max();
         if max_task_id.is_some_and(|id| next_task_id <= id) {
@@ -2172,14 +1652,14 @@ impl CommandHub {
             )));
         }
 
-        let restored_tasks = tasks
+        server.task_table.tasks = tasks
             .into_iter()
             .map(|(id, task)| task.restore(restore_timing).map(|task| (id, task)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        server.queued_tasks = queued_tasks
+            .collect::<Result<_, _>>()?;
+        server.task_table.queued_tasks = queued_tasks
             .into_iter()
             .map(|(id, task)| task.restore(restore_timing).map(|task| (id, task)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
+            .collect::<Result<_, _>>()?;
 
         let mut paused_clients = Vec::with_capacity(clients.len());
         for snapshot in clients {
@@ -2330,7 +1810,6 @@ impl CommandHub {
             server,
             clients: paused_clients,
             workers: paused_workers,
-            tasks: restored_tasks,
             command_socket_path,
             events_listener,
             events_socket_path,
@@ -2338,6 +1817,21 @@ impl CommandHub {
             restored_worker_tokens,
             sigterm_receiver: None,
         })
+    }
+
+    /// [`Self::prepare_with_system`] on the kernel.
+    #[cfg(test)]
+    pub(crate) fn prepare_from_upgrade_data(
+        upgrade_data: UpgradeData,
+        protected: Option<ProtectedTransfer>,
+        exit_handles: Vec<OwnedFd>,
+    ) -> Result<PausedCommandHub, HubError> {
+        Self::prepare_with_system(
+            Rc::new(Kernel::default()),
+            upgrade_data,
+            protected,
+            exit_handles,
+        )
     }
 
     /// contains the main event loop
@@ -2352,413 +1846,298 @@ impl CommandHub {
     /// (`SoftStop` / `HardStop`). The bin entry-point uses the
     /// distinction to decide whether to emit `STOPPING=1` to systemd.
     pub fn run(&mut self) -> bool {
-        let mut events = Events::with_capacity(100);
         debug!("running the command hub: {:?}", self);
-        // The instant clients that still hold unflushed bytes stop being
-        // waited for once the main is `Stopping`; set when the loop first sees
-        // that state.
-        let mut stopping_flush_deadline: Option<Instant> = None;
-
         loop {
-            let now = Instant::now();
-
-            self.finish_ready_tasks(now);
-            let run_state = self.run_state;
-            let forward_finished = self.advance_listener_forwards();
-            // The completion of a task raises its audit event here, outside
-            // any request handler (`GatheringTask::on_finish` runs only from
-            // this sweep): serve the subscribers now, since no later client
-            // request is owed.
-            self.flush_pending_audit_events();
-            self.announce_cold_ready();
-            self.server.rebalance_worker_affinity();
-
-            // Confirm exit of stopped workers via child wait status or a
-            // transferred pidfd. The collector also waits for tasks and
-            // response routes to release a session before removing it.
-            let waiting_for_exit = self.server.observe_unconfirmed_stopped_workers();
-            self.collect_unreferenced_restored_stopped_workers();
-
-            let mut poll_timeout = self.next_poll_timeout(now);
-            // Process exit does not raise a mio event. Check again soon
-            // while a wait status or pidfd readiness is pending.
-            if waiting_for_exit {
-                poll_timeout = Some(poll_timeout.map_or(REAP_POLL_INTERVAL, |timeout| {
-                    timeout.min(REAP_POLL_INTERVAL)
-                }));
+            if let ControlFlow::Break(upgrading) = self.turn() {
+                return upgrading;
             }
+        }
+    }
 
-            if self.run_state == ServerState::Stopping {
-                debug_assert!(self.server.listener_handoff_replacements.is_empty());
-                debug_assert!(self.server.pending_stop.is_none());
-                // The flush of a client that holds unflushed responses ends at a
-                // deadline dated when this loop first sees `Stopping`: a peer
-                // that stopped reading with a full socket buffer raises no
-                // event and no retry, and the workers are gone, so nothing
-                // else would end the wait before the service manager does.
-                // Event readers are owed nothing — no request of theirs is in
-                // flight and no reply is pending — so they must not extend the
-                // drain. Dropped on the first `Stopping` pass; they see EOF
-                // and reconnect to whatever main comes next.
-                if !self.event_readers.is_empty() {
-                    let dropped: u64 = self.event_readers.values().map(EventSession::dropped).sum();
-                    info!(
-                        "stopping: closing {} events reader(s), {} event(s) dropped in total",
-                        self.event_readers.len(),
-                        dropped
-                    );
-                    for (_, mut reader) in self.event_readers.drain() {
-                        let _ = self.server.poll.registry().deregister(&mut reader.channel);
-                    }
-                    gauge!(names::events_socket::READERS, 0);
-                }
+    /// One turn of the event loop: end the tasks that are over, wait once
+    /// through [`System::wait`], then serve what is ready. `Break` when the
+    /// loop is over, with what [`Self::run`] returns.
+    pub fn turn(&mut self) -> ControlFlow<bool> {
+        let now = self.now();
 
-                let flush_deadline = *stopping_flush_deadline.get_or_insert_with(|| {
-                    now + Duration::from_secs(u64::from(self.server.config.worker_timeout.max(1)))
-                });
-                let flush_expired = now >= flush_deadline;
-                if flush_expired {
-                    let stuck = self
-                        .clients
-                        .values()
-                        .filter(|s| s.has_unflushed_responses())
-                        .count();
-                    if stuck > 0 {
-                        warn!(
-                            "stopping: closing {} client(s) still holding unflushed responses \
-                             after the flush deadline",
-                            stuck
-                        );
-                    }
-                }
-                // Close idle clients and all remaining clients at the deadline.
-                self.clients
-                    .retain(|_, s| !flush_expired && s.has_unflushed_responses());
-                // when all ClientSession are closed, the CommandServer stops
-                if self.clients.is_empty() {
-                    return self.server.upgrading;
-                }
-                // Nothing wakes the loop for a stuck client: wake it when the
-                // flush deadline passes.
-                let remaining = flush_deadline.saturating_duration_since(now);
-                poll_timeout =
-                    Some(poll_timeout.map_or(remaining, |timeout| timeout.min(remaining)));
-            }
+        self.finish_ready_tasks(now);
+        let run_state = self.run_state;
+        let forward_finished = self.advance_listener_forwards();
+        // The completion of a task raises its audit event here, outside
+        // any request handler (`GatheringTask::on_finish` runs only from
+        // this sweep): serve the subscribers now, since no later client
+        // request is owed.
+        self.flush_pending_audit_events();
+        self.announce_cold_ready();
+        self.server.rebalance_worker_affinity();
 
-            let mut tick_tokens = std::mem::take(&mut self.restored_session_ticks);
-            tick_tokens.extend(
-                self.clients
-                    .iter()
-                    .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
-            );
-            // Not optional: mio cannot rediscover frames parked in a reader's
-            // own queue, so a reader that fell behind and then caught up would
-            // never get its backlog without this sweep.
-            tick_tokens.extend(
-                self.event_readers
-                    .iter()
-                    .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
-            );
-            tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
-                let has_working_shutdown_channel =
-                    self.server.shutdown_replacement(session.id).is_some()
-                        && Server::command_channel_open(session);
-                ((session.run_state != RunState::Stopped || has_working_shutdown_channel)
-                    && !self.server.listener_forwards.contains_key(token)
-                    && wants_to_tick(&session.channel))
-                .then_some(*token)
+        // Confirm exit of stopped workers via child wait status or a
+        // transferred pidfd. The collector also waits for tasks and
+        // response routes to release a session before removing it.
+        let waiting_for_exit = self.server.observe_unconfirmed_stopped_workers();
+        self.collect_unreferenced_restored_stopped_workers();
+
+        let mut poll_timeout = self.next_poll_timeout(now);
+        // Process exit does not raise a mio event. Check again soon
+        // while a wait status or pidfd readiness is pending.
+        if waiting_for_exit {
+            poll_timeout = Some(poll_timeout.map_or(REAP_POLL_INTERVAL, |timeout| {
+                timeout.min(REAP_POLL_INTERVAL)
             }));
-            let sessions_to_tick = tick_tokens
-                .into_iter()
-                .map(|token| (token, Ready::EMPTY, None))
-                .collect::<Vec<_>>();
+        }
 
-            let (workers_to_spawn, spawn_retry_wait) = self.paced_workers_to_spawn(now);
-            // The delay after a failed launch holds the spawn back, and with it
-            // the zero timeout below: wake up when it ends, since no event
-            // announces that.
-            if let Some(wait) = spawn_retry_wait {
-                poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
+        if self.run_state == ServerState::Stopping {
+            debug_assert!(self.server.listener_handoff_replacements.is_empty());
+            debug_assert!(self.server.pending_stop.is_none());
+            // The flush of a client that holds unflushed responses ends at a
+            // deadline dated when this loop first sees `Stopping`: a peer
+            // that stopped reading with a full socket buffer raises no
+            // event and no retry, and the workers are gone, so nothing
+            // else would end the wait before the service manager does.
+            // Event readers are owed nothing — no request of theirs is in
+            // flight and no reply is pending — so they must not extend the
+            // drain. Dropped on the first `Stopping` pass; they see EOF
+            // and reconnect to whatever main comes next.
+            if !self.event_readers.is_empty() {
+                let dropped: u64 = self.event_readers.values().map(EventSession::dropped).sum();
+                info!(
+                    "stopping: closing {} events reader(s), {} event(s) dropped in total",
+                    self.event_readers.len(),
+                    dropped
+                );
+                for mut reader in std::mem::take(&mut self.event_readers).into_values() {
+                    let _ = self.server.poll.registry().deregister(&mut reader.channel);
+                }
+                gauge!(names::events_socket::READERS, 0);
             }
 
-            // if we have sessions to tick or workers to spawn, we don't want to block on poll
-            if !sessions_to_tick.is_empty() || workers_to_spawn > 0 || forward_finished {
-                poll_timeout = Some(Duration::default());
+            let flush_deadline = *self.stopping_flush_deadline.get_or_insert_with(|| {
+                now + Duration::from_secs(u64::from(self.server.config.worker_timeout.max(1)))
+            });
+            let flush_expired = now >= flush_deadline;
+            if flush_expired {
+                let stuck = self
+                    .clients
+                    .values()
+                    .filter(|s| s.has_unflushed_responses())
+                    .count();
+                if stuck > 0 {
+                    warn!(
+                        "stopping: closing {} client(s) still holding unflushed responses \
+                             after the flush deadline",
+                        stuck
+                    );
+                }
             }
-
-            events.clear();
-            trace!("Tasks: count={}", self.tasks.len());
-            trace!("Sessions to tick: {:?}", sessions_to_tick);
-            trace!("Polling timeout: {:?}", poll_timeout);
-            match self.poll.poll(&mut events, poll_timeout) {
-                Ok(()) => {}
-                // a signal, `SIGTERM` included, interrupts the wait
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => error!("Error while polling: {:?}", error),
+            // Close idle clients and all remaining clients at the deadline.
+            self.clients
+                .retain(|_, s| !flush_expired && s.has_unflushed_responses());
+            // when all ClientSession are closed, the CommandServer stops
+            if self.clients.is_empty() {
+                return ControlFlow::Break(self.server.upgrading);
             }
+            // Nothing wakes the loop for a stuck client: wake it when the
+            // flush deadline passes.
+            let remaining = flush_deadline.saturating_duration_since(now);
+            poll_timeout = Some(poll_timeout.map_or(remaining, |timeout| timeout.min(remaining)));
+        }
 
-            self.automatic_worker_spawn(workers_to_spawn);
+        let mut tick_tokens = std::mem::take(&mut self.restored_session_ticks);
+        tick_tokens.extend(
+            self.clients
+                .iter()
+                .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
+        );
+        // Not optional: mio reports once that a socket has room again. A reader
+        // that fell behind and then catches up gets the rest of its backlog
+        // from this sweep.
+        tick_tokens.extend(
+            self.event_readers
+                .iter()
+                .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
+        );
+        // A worker can be fenced with the end of its channel already reported,
+        // and mio does not report it twice: the orders that this worker still
+        // owes an answer to fail only once its close is handled.
+        tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
+            let channel_open = Server::command_channel_open(session);
+            let has_working_shutdown_channel =
+                self.server.shutdown_replacement(session.id).is_some() && channel_open;
+            let owes_its_close = !channel_open && !session.channel_close_handled;
+            ((session.run_state != RunState::Stopped
+                || has_working_shutdown_channel
+                || owes_its_close)
+                && !self.server.listener_forwards.contains_key(token)
+                && wants_to_tick(&session.channel))
+            .then_some(*token)
+        }));
+        let sessions_to_tick = tick_tokens
+            .into_iter()
+            .map(|token| (token, Ready::EMPTY))
+            .collect::<Vec<_>>();
 
-            let events = sessions_to_tick.into_iter().chain(
-                events
-                    .into_iter()
-                    .map(|event| (event.token(), Ready::from(event), Some(event))),
-            );
-            for (token, ready, event) in events {
-                match token {
-                    Token(0) => {
-                        if run_state == ServerState::Stopping {
-                            // do not accept new clients when stopping
-                            continue;
-                        }
-                        if ready.is_readable() {
-                            while let Ok((stream, _addr)) = self.unix_listener.accept() {
-                                self.register_client(stream);
-                            }
+        let (workers_to_spawn, spawn_retry_wait) = self.paced_workers_to_spawn(now);
+        // The delay after a failed launch holds the spawn back, and with it
+        // the zero timeout below: wake up when it ends, since no event
+        // announces that.
+        if let Some(wait) = spawn_retry_wait {
+            poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
+        }
+
+        // if we have sessions to tick, workers to spawn or tasks to end, we don't want to block on poll
+        if !sessions_to_tick.is_empty()
+            || workers_to_spawn > 0
+            || forward_finished
+            || self.server.task_table.has_finished_task()
+        {
+            poll_timeout = Some(Duration::default());
+        }
+
+        trace!("Tasks: count={}", self.server.task_table.tasks.len());
+        trace!("Sessions to tick: {:?}", sessions_to_tick);
+        trace!("Polling timeout: {:?}", poll_timeout);
+        let server = &mut self.server;
+        let events = match server.system.wait(&mut server.poll, poll_timeout) {
+            Ok(events) => events,
+            // a signal, `SIGTERM` included, interrupts the wait
+            Err(error) if error.kind() == ErrorKind::Interrupted => Vec::new(),
+            Err(error) => {
+                error!("Error while polling: {:?}", error);
+                Vec::new()
+            }
+        };
+
+        self.automatic_worker_spawn(workers_to_spawn);
+
+        for (token, ready) in sessions_to_tick.into_iter().chain(events) {
+            match token {
+                Token(0) => {
+                    if run_state == ServerState::Stopping {
+                        // do not accept new clients when stopping
+                        continue;
+                    }
+                    if ready.is_readable() {
+                        while let Ok((stream, _addr)) = self.unix_listener.accept() {
+                            self.register_client(stream);
                         }
                     }
-                    EVENTS_LISTENER_TOKEN => {
-                        if run_state == ServerState::Stopping {
-                            continue;
+                }
+                EVENTS_LISTENER_TOKEN => {
+                    if run_state == ServerState::Stopping {
+                        continue;
+                    }
+                    if ready.is_readable() {
+                        // Collected first: `events_listener` is an
+                        // `Option` field, so holding `&self` across
+                        // `register_event_reader(&mut self)` would not
+                        // borrow-check the way the `Token(0)` arm does.
+                        let mut accepted = Vec::new();
+                        if let Some(listener) = self.events_listener.as_ref() {
+                            while let Ok((stream, _addr)) = listener.accept() {
+                                accepted.push(stream);
+                            }
                         }
-                        if ready.is_readable() {
-                            // Collected first: `events_listener` is an
-                            // `Option` field, so holding `&self` across
-                            // `register_event_reader(&mut self)` would not
-                            // borrow-check the way the `Token(0)` arm does.
-                            let mut accepted = Vec::new();
-                            if let Some(listener) = self.events_listener.as_ref() {
-                                while let Ok((stream, _addr)) = listener.accept() {
-                                    accepted.push(stream);
-                                }
-                            }
-                            for stream in accepted {
-                                self.register_event_reader(stream);
-                            }
+                        for stream in accepted {
+                            self.register_event_reader(stream);
                         }
                     }
-                    SIGTERM_TOKEN => self.on_sigterm(),
-                    token => {
-                        trace!("{:?} got event: {:?}", token, event);
-                        let mut upgrade_requested = false;
-                        let mut handled_request = false;
-                        if let Some((server, client)) = self.get_client_mut(&token) {
-                            client.update_readiness(ready);
-                            match client.ready() {
-                                ClientResult::NothingToDo => {}
-                                ClientResult::NewRequest(request) => {
-                                    debug!("Received new request: {:?}", request);
-                                    handled_request = true;
-                                    upgrade_requested = server
-                                        .handle_client_request(client, request)
-                                        == ClientRequestOutcome::UpgradeMain;
-                                }
-                                ClientResult::CloseSession => {
-                                    info!("Closing client {}", client.id);
-                                    debug!("closing client {:?}", client);
-                                    self.event_subscribers.remove(&token);
-                                    self.clients.remove(&token);
-                                    if let Some(stop) = self.server.pending_stop.as_mut() {
-                                        stop.clients.remove(&token);
-                                    }
+                }
+                SIGTERM_TOKEN => self.on_sigterm(),
+                token => {
+                    trace!("{:?} is ready: {:?}", token, ready);
+                    let mut upgrade_requested = false;
+                    let mut handled_request = false;
+                    if let Some((server, client)) = self.get_client_mut(&token) {
+                        client.update_readiness(ready);
+                        match client.ready() {
+                            ClientResult::NothingToDo => {}
+                            ClientResult::NewRequest(request) => {
+                                debug!("Received new request: {:?}", request);
+                                handled_request = true;
+                                upgrade_requested = server.handle_client_request(client, request)
+                                    == ClientRequestOutcome::UpgradeMain;
+                            }
+                            ClientResult::CloseSession => {
+                                info!("Closing client {}", client.id);
+                                debug!("closing client {:?}", client);
+                                self.event_subscribers.remove(&token);
+                                self.clients.remove(&token);
+                                if let Some(stop) = self.server.pending_stop.as_mut() {
+                                    stop.clients.remove(&token);
                                 }
                             }
-                        } else if let Some(worker) = self.server.workers.get_mut(&token) {
-                            if run_state == ServerState::Stopping {
-                                // do not read responses from workers when stopping
-                                continue;
-                            }
-                            worker.update_readiness(ready);
-                            if self.server.listener_forwards.contains_key(&token) {
-                                // Save the readiness edge while the FIFO is parked.
-                                continue;
-                            }
-                            let worker_id = worker.id;
-                            let result = worker.ready();
-                            let channel_closed = !Server::command_channel_open(worker);
-                            match result {
-                                WorkerResult::NothingToDo => {}
-                                WorkerResult::NewResponses(responses) => {
-                                    for response in responses {
-                                        self.handle_worker_response(worker_id, response);
-                                    }
-                                    // Process EOF before a task sweep can act on an
-                                    // activation reply drained in the same event.
-                                    if channel_closed
-                                        && (self.server.shutdown_replacement(worker_id).is_some()
-                                            || self
-                                                .server
-                                                .replacement_needs_exit_on_channel_close(worker_id))
-                                    {
-                                        self.on_worker_channel_closed(&token, worker_id);
-                                    }
+                        }
+                    } else if let Some(worker) = self.server.workers.get_mut(&token) {
+                        if run_state == ServerState::Stopping {
+                            // do not read responses from workers when stopping
+                            continue;
+                        }
+                        worker.update_readiness(ready);
+                        if self.server.listener_forwards.contains_key(&token) {
+                            // Save the readiness edge while the FIFO is parked.
+                            continue;
+                        }
+                        let worker_id = worker.id;
+                        let result = worker.ready();
+                        let channel_closed = !Server::command_channel_open(worker);
+                        match result {
+                            WorkerResult::NothingToDo => {}
+                            WorkerResult::NewResponses(responses) => {
+                                for response in responses {
+                                    self.handle_worker_response(worker_id, response);
                                 }
-                                WorkerResult::CloseSession => {
+                                // Process EOF before a task sweep can act on an
+                                // activation reply drained in the same event.
+                                if channel_closed
+                                    && (self.server.shutdown_replacement(worker_id).is_some()
+                                        || self
+                                            .server
+                                            .replacement_needs_exit_on_channel_close(worker_id))
+                                {
                                     self.on_worker_channel_closed(&token, worker_id);
                                 }
                             }
-                        } else if self.event_readers.contains_key(&token) {
-                            // After the client and worker branches on purpose:
-                            // the control plane's hot paths must not pay a
-                            // lookup for a socket that is usually empty.
-                            self.drive_event_reader(token, ready);
-                        } else if let Some(forward) = self
-                            .server
-                            .listener_forwards
-                            .values_mut()
-                            .find(|forward| forward.scm_token == token)
-                        {
-                            // A peer close also wakes sendmsg to report its error.
-                            forward.writable = true;
-                        }
-                        if upgrade_requested {
-                            upgrade_main(self, token);
-                            if self.server.upgrading {
-                                return true;
+                            WorkerResult::CloseSession => {
+                                self.on_worker_channel_closed(&token, worker_id);
                             }
-                        } else if handled_request {
-                            self.flush_pending_audit_events();
                         }
+                    } else if self.event_readers.contains_key(&token) {
+                        // After the client and worker branches on purpose:
+                        // the control plane's hot paths must not pay a
+                        // lookup for a socket that is usually empty.
+                        self.drive_event_reader(token, ready);
+                    } else if let Some(forward) = self
+                        .server
+                        .listener_forwards
+                        .values_mut()
+                        .find(|forward| forward.scm_token == token)
+                    {
+                        // A peer close also wakes sendmsg to report its error.
+                        forward.writable = true;
+                    }
+                    if upgrade_requested {
+                        upgrade_main(self, token);
+                        if self.server.upgrading {
+                            return ControlFlow::Break(true);
+                        }
+                    } else if handled_request {
+                        self.flush_pending_audit_events();
                     }
                 }
             }
         }
-    }
 
-    /// A worker channel reported `CloseSession`: retire the channel and answer
-    /// every request still in flight on it with a synthetic failure. Shutdown
-    /// waits for the exit of a retained replacement that may have activated.
-    ///
-    /// The failures are NOT gated on the worker's run state. A worker that is
-    /// already `Stopped` when its channel closes is the usual case after a
-    /// fence (`Server::fence_worker`, which can kill an owned child and marks the
-    /// session `Stopped` without touching the routes it still owes): the
-    /// readiness check of a `NotAnswering` worker that was also sent a
-    /// `SoftStop` fences it, and only its close, which arrives afterwards,
-    /// can fail that `Timeout::None` stop, or the `Timeout::Default` task
-    /// waiting on it would end only at its deadline. A `Stopping` worker (the
-    /// old worker of an `upgrade --worker`, whose `SoftStop` task has no
-    /// deadline) that closes before answering is the same case.
-    ///
-    /// Repeating the call is harmless: the session stays registered after
-    /// `close_worker` until `Self::collect_unreferenced_restored_stopped_workers`
-    /// removes it, and while a task or a route keeps it, it can report
-    /// `CloseSession` again on the next poll, but a synthetic `Failure` is a
-    /// terminal answer, so
-    /// `handle_worker_response` retires its route, and a `Stopped` worker is
-    /// never sent another request after its channel closes. The second call
-    /// finds no route and counts nothing.
-    pub(crate) fn on_worker_channel_closed(&mut self, token: &Token, worker_id: WorkerId) {
-        self.handle_worker_close(token);
-        self.fail_in_flight_requests_of_worker(worker_id);
-    }
-
-    /// Run one bounded send per writable transfer, then return to command
-    /// dispatch. A successful short write stays runnable; EAGAIN waits for mio.
-    fn advance_listener_forwards(&mut self) -> bool {
-        let now = Instant::now();
-        let running = self.server.run_state == ServerState::Running;
-        let mut finished = Vec::new();
-        let server = &mut self.server;
-        server.listener_forwards.retain(|worker_token, forward| {
-            // Session collection retains workers until this registration is gone.
-            let worker = &server.workers[worker_token];
-            let scm_socket = worker
-                .scm_socket
-                .as_ref()
-                .expect("scheduled listener forwarding has an open SCM endpoint");
-            let result = if now >= forward.deadline {
-                Err(ScmSocketError::SendTimeout)
-            } else if !running
-                || worker.run_state != RunState::NotAnswering
-                || worker.channel.readiness.is_hup()
-                || worker.channel.readiness.is_error()
-            {
-                Err(ScmSocketError::Send(
-                    "replacement stopped during startup".to_owned(),
-                ))
-            } else if forward.writable {
-                forward.send.advance(scm_socket)
-            } else {
-                return true;
-            };
-            match result {
-                Ok(ListenerBatchProgress::Pending) => return true,
-                Ok(ListenerBatchProgress::Blocked) => {
-                    forward.writable = false;
-                    return true;
-                }
-                Ok(ListenerBatchProgress::Complete) => {}
-                Err(ref error) => {
-                    warn!(
-                        "worker {}: could not forward listeners: {}",
-                        worker.id, error
-                    )
-                }
-            }
-            if let Err(error) = server
-                .poll
-                .registry()
-                .deregister(&mut SourceFd(&scm_socket.raw_fd()))
-            {
-                warn!(
-                    "worker {}: could not deregister SCM forwarding: {}",
-                    worker.id, error
-                );
-            }
-            finished.push((*worker_token, worker.id, forward.initialization, result));
-            false
-        });
-
-        let any_finished = !finished.is_empty();
-        for (token, worker_id, task_id, result) in finished {
-            match result {
-                Ok(_) => {
-                    let deadline = self.server.deadline(Timeout::Default);
-                    if let Some(task) = self
-                        .tasks
-                        .get_mut(&task_id)
-                        .or_else(|| self.server.queued_tasks.get_mut(&task_id))
-                    {
-                        task.timeout = deadline;
-                    }
-                }
-                Err(error) => {
-                    // Let the initialization finalizer fence the replacement
-                    // before failing the other orders queued on its FIFO.
-                    if let Some(task) = self
-                        .tasks
-                        .remove(&task_id)
-                        .or_else(|| self.server.queued_tasks.remove(&task_id))
-                    {
-                        self.handle_finishing_task(
-                            task_id,
-                            task,
-                            matches!(error, ScmSocketError::SendTimeout),
-                        );
-                    }
-                    self.on_worker_channel_closed(&token, worker_id);
-                }
-            }
-        }
-        any_finished
+        ControlFlow::Continue(())
     }
 
     /// How long the event loop may block in `poll` before a task deadline
-    /// must be revisited: until the EARLIEST outstanding deadline, `None` when
-    /// no task has one.
-    ///
-    /// sozu#1826: this used to wait for the LATEST deadline. A silent worker
-    /// produces no readiness, so with two tasks pending, the one due first
-    /// was only reaped — and its client only answered — once the later one
-    /// expired.
+    /// must be revisited: until the EARLIEST outstanding deadline
+    /// (`TaskTable::next_deadline`), `None` when no task has one.
     fn next_poll_timeout(&self, now: Instant) -> Option<Duration> {
-        self.tasks
-            .values()
-            // A finish callback can queue a fence check without sending a
-            // command. Its deadline must wake the loop by itself.
-            .chain(self.server.queued_tasks.values())
-            .filter_map(|task| task.timeout)
+        self.server
+            .task_table
+            .next_deadline()
+            .into_iter()
             .chain(self.server.listener_forwards.values().map(|forward| {
                 if forward.writable {
                     now
@@ -2808,111 +2187,49 @@ impl CommandHub {
             return;
         }
 
-        let Some(task_id) = self.in_flight.get(&response.id).copied() else {
-            // this will appear on startup, when requesting status. It is inconsequential.
-            warn!("Got a response for an unknown task: {}", response);
-            return;
+        let task_id = match self.server.task_table.route(worker_id, &response.id) {
+            Route::Task(task_id) => task_id,
+            Route::Unknown => {
+                // this will appear on startup, when requesting status. It is inconsequential.
+                warn!("Got a response for an unknown task: {}", response);
+                return;
+            }
+            Route::OtherWorker => {
+                warn!(
+                    "Ignoring response for route {} from unexpected worker {}",
+                    response.id, worker_id
+                );
+                return;
+            }
         };
-        if parse_scatter_request_id(&response.id)
-            .is_none_or(|(expected_worker, ..)| expected_worker != worker_id)
-        {
-            warn!(
-                "Ignoring response for route {} from unexpected worker {}",
-                response.id, worker_id
-            );
-            return;
-        }
 
-        // sozu#1313: a task scattered during THIS event-loop iteration is
-        // still parked in `Server::queued_tasks` — it only migrates into
-        // `self.tasks` at the top of the next iteration. A synthetic failure
-        // raised in the same iteration as the scatter (a worker closing while
-        // its requests are in flight) must reach it all the same, so both maps
-        // are searched. The container is taken OUT of its map because
-        // `on_message` needs `&mut self.server`, which `queued_tasks` is part
-        // of; it is put back verbatim below.
-        let (mut container, was_queued) = match self.tasks.remove(&task_id) {
-            Some(task) => (task, false),
-            None => match self.server.queued_tasks.remove(&task_id) {
-                Some(task) => (task, true),
-                None => {
-                    warn!("Got a response for an unknown task");
-                    return;
-                }
-            },
+        // The task is taken OUT of the table because `on_message` needs
+        // `&mut self.server`, which the table is part of; it is put back
+        // verbatim below.
+        let Some(mut task) = self.server.task_table.take(task_id) else {
+            warn!("Got a response for an unknown task");
+            return;
         };
 
         // sozu#1313: a TERMINAL answer retires its in-flight entry right away.
-        // The entry used to live until the whole task finished, so a worker
-        // that answered the first entries of a bulk replay and then closed had
-        // every one of its ids re-fed as a synthetic `Failure` by
-        // `fail_in_flight_requests_of_worker` — phantom rejections that failed
-        // a replay the fleet had applied. `Processing` is not terminal: the
-        // real answer is still owed. `handle_finishing_task`'s `retain` stays
-        // as the safety net for entries nobody ever answered.
+        // `Processing` is not terminal: the real answer is still owed.
+        // `handle_finishing_task` stays the safety net for entries nobody ever
+        // answered.
         let terminal = matches!(
             ResponseStatus::try_from(response.status),
             Ok(ResponseStatus::Ok | ResponseStatus::Failure)
         );
         if terminal {
-            self.server.in_flight.remove(&response.id);
+            self.server.task_table.retire_route(&response.id);
         }
 
-        let client = &mut container
-            .job
+        let job = &mut task.container.job;
+        let client = &mut job
             .client_token()
             .and_then(|token| self.clients.get_mut(&token));
-        container
-            .job
-            .get_gatherer()
+        job.get_gatherer()
             .on_message(&mut self.server, client, worker_id, response);
-
-        if was_queued {
-            self.server.queued_tasks.insert(task_id, container);
-        } else {
-            self.tasks.insert(task_id, container);
-        }
-    }
-
-    /// sozu#1313: answer every request still in flight on a worker that just
-    /// closed with a synthetic `Failure`.
-    ///
-    /// A closed worker never answers. Without this, `ok + errors` can never
-    /// reach `expected_responses`, so `has_finished` never fires and the task
-    /// only ends through its deadline — which, on the bulk replay paths that
-    /// used to scatter with `Timeout::None`, meant never: the client waited
-    /// forever. Routed through [`Self::handle_worker_response`] so the
-    /// accounting, the per-entry attribution and the rollback decision are the
-    /// ones a real rejection would have produced.
-    fn fail_in_flight_requests_of_worker(&mut self, worker_id: WorkerId) {
-        let orphaned: Vec<RequestId> = self
-            .server
-            .in_flight
-            .keys()
-            .filter(|request_id| {
-                parse_scatter_request_id(request_id).is_some_and(|(id, ..)| id == worker_id)
-            })
-            .cloned()
-            .collect();
-        if orphaned.is_empty() {
-            return;
-        }
-        info!(
-            "Worker {} closed with {} requests in flight, accounting them as failures",
-            worker_id,
-            orphaned.len()
-        );
-        for id in orphaned {
-            self.handle_worker_response(
-                worker_id,
-                WorkerResponse {
-                    id,
-                    status: ResponseStatus::Failure.into(),
-                    message: format!("worker {worker_id} closed before answering"),
-                    content: None,
-                },
-            );
-        }
+        self.server.task_table.put_back(task);
     }
 
     fn handle_finishing_task(&mut self, task_id: TaskId, task: TaskContainer, timed_out: bool) {
@@ -2935,15 +2252,7 @@ impl CommandHub {
         // rejection is ever observed). Pinned by
         // `handle_finishing_task_forwards_timed_out_flag`.
         task.job.on_finish(&mut self.server, client, timed_out);
-        self.in_flight
-            .retain(|_, in_flight_task_id| *in_flight_task_id != task_id);
-        // POST-CONDITION: every in-flight entry pointing at this finished task
-        // has been purged. A leftover would make a late/duplicate worker
-        // response resolve to a task that is already gone, mis-routing it.
-        debug_assert!(
-            self.in_flight.values().all(|id| *id != task_id),
-            "handle_finishing_task must purge all in-flight entries for the finished task"
-        );
+        self.server.task_table.retire_routes_of(task_id);
     }
 }
 
@@ -2978,7 +2287,7 @@ pub enum ServerState {
 pub(super) struct PendingStop {
     pub(super) task_id: TaskId,
     pub(super) hard: bool,
-    pub(super) clients: HashMap<Token, usize>,
+    pub(super) clients: BTreeMap<Token, usize>,
     /// Failed worker stops retain their exit evidence until the shared attempt
     /// settles, even if the soft stop task is superseded.
     pub(super) failed_workers: BTreeSet<WorkerId>,
@@ -2992,17 +2301,6 @@ pub(super) struct StopOutcome {
     pub(super) result: Result<String, String>,
 }
 
-/// The cursor borrows raw FD numbers from `_listeners`, whose drop closes
-/// the supervisor copies on every outcome.
-struct ListenerForward {
-    send: ListenerBatchSend,
-    _listeners: OwnedListeners,
-    scm_token: Token,
-    initialization: TaskId,
-    deadline: Instant,
-    writable: bool,
-}
-
 /// Manages workers
 /// Functions as an executer for tasks that have two steps:
 /// - scatter to workers
@@ -3011,18 +2309,20 @@ struct ListenerForward {
 pub struct Server {
     pub config: Config,
     /// Sōzu clients that subscribed to events
-    pub event_subscribers: HashSet<Token>,
+    pub event_subscribers: BTreeSet<Token>,
     /// Publication counter stamped into every `BackendEvent` on the events
     /// socket, so a reader can tell a gap (events it missed) from a restart
     /// (the counter going backwards). Strictly increasing across all readers.
     pub(super) events_sequence: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
-    /// keep track of the tasks
-    in_flight: HashMap<RequestId, TaskId>,
+    /// gives the time, waits for the sockets, starts and ends the other
+    /// processes
+    pub(super) system: Rc<dyn System>,
+    /// keep track of the tasks, and of the answers the workers owe them
+    task_table: TaskTable,
     next_client_id: ClientId,
     next_session_id: SessionId,
-    next_task_id: TaskId,
     next_worker_id: WorkerId,
     /// audit events emitted by the main process for control-plane mutations,
     /// drained by the [CommandHub] after each request and after each task
@@ -3050,9 +2350,7 @@ pub struct Server {
     pub boot_generation: u32,
     /// the MIO structure that registers sockets and polls them all
     poll: Poll,
-    /// all tasks created in one tick, to be propagated to the Hub at each tick
-    queued_tasks: HashMap<TaskId, TaskContainer>,
-    listener_forwards: HashMap<Token, ListenerForward>,
+    listener_forwards: BTreeMap<Token, ListenerForward>,
     /// contains all business logic of Sōzu (frontends, backends, routing, etc.)
     pub state: ConfigState,
     /// used to shut down gracefully
@@ -3073,7 +2371,9 @@ pub struct Server {
     /// the Sōzu processes running parallel to the main process.
     /// The workers perform the whole business of proxying and must be
     /// synchronized at all times.
-    pub workers: HashMap<Token, WorkerSession>,
+    /// In the order of their registration, so every pass over them, the fan-out
+    /// of an order included, is the same from one run to the next.
+    pub workers: BTreeMap<Token, WorkerSession>,
     /// Inherited sessions cannot be signalled or reaped by their historical PID.
     restored_worker_tokens: HashSet<Token>,
     /// Protected health-check values and the change in flight per cluster. Not
@@ -3093,10 +2393,14 @@ pub struct Server {
     /// of a snapshot: a task restored by a main process upgrade holds no claim
     /// and reverts on its own.
     pub(crate) rollbacks: RollbackLedger,
+    /// Which requests that `command_allowed_uids` refuses write a line of the
+    /// audit trail (`crates/bin/src/command/refusals.rs`). Not part of a
+    /// snapshot.
+    pub(crate) refusals: RefusalLedger,
     /// Workers an `upgrade --worker` is in flight for, as the last task sweep
-    /// ([`CommandHub::finish_ready_tasks`]) found them: the tasks of an
-    /// upgrade live in `CommandHub::tasks` after that sweep, out of reach of
-    /// `upgrade_worker`, which only holds the server. Derived, never
+    /// ([`CommandHub::finish_ready_tasks`]) found them: a sweep takes the
+    /// tasks out of the table while it ends some of them, so their callbacks
+    /// cannot look for an upgrade there. Derived, never
     /// maintained: each sweep replaces it with what the live tasks name
     /// ([`GatheringTask::upgrading_worker_id`]), so no way for a task to end
     /// can leave a worker marked, and a main process that took over a handoff
@@ -3116,7 +2420,7 @@ pub struct Server {
     /// exit, by source worker ID. Retains the replacement even after the source
     /// and the fencing task are collected. During shutdown the stop task owns
     /// exit reconciliation. Never part of an upgrade snapshot.
-    pub(crate) listener_handoff_replacements: HashMap<WorkerId, ListenerHandoffReplacement>,
+    pub(crate) listener_handoff_replacements: BTreeMap<WorkerId, ListenerHandoffReplacement>,
     /// Workers being given the confirmed protected health check values
     /// (`protected::begin_worker_bootstrap`), and those whose fence did not
     /// prove their process gone. A worker listed here accepts the exact
@@ -3135,144 +2439,22 @@ pub struct Server {
     spawn_retry_at: Option<Instant>,
 }
 
-/// What the answer to the initial `Status` of a new worker proves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InitialStatusVerdict {
-    /// Exact terminal `Ok` for the readiness request of the expected worker.
-    Ready,
-    /// Exact terminal `Failure` for that request.
-    Rejected,
-    /// Not an answer to that request (`Processing`, other sender, other id):
-    /// it proves nothing, and the task deadline stays the only way out.
-    Ignored,
-}
-
-/// Judge one response routed to a readiness task: only the worker the task was
-/// created for, answering the request `scatter_on` numbered `0`, can make it
-/// ready or rejected.
-pub(crate) fn judge_initial_status(
-    expected_worker: WorkerId,
-    from_worker: WorkerId,
-    response: &WorkerResponse,
-) -> InitialStatusVerdict {
-    let correlated = from_worker == expected_worker
-        && parse_scatter_request_id(&response.id)
-            .is_some_and(|(worker, _, request)| worker == expected_worker && request == 0);
-    if !correlated {
-        return InitialStatusVerdict::Ignored;
-    }
-    match ResponseStatus::try_from(response.status) {
-        Ok(ResponseStatus::Ok) => InitialStatusVerdict::Ready,
-        Ok(ResponseStatus::Failure) => InitialStatusVerdict::Rejected,
-        _ => InitialStatusVerdict::Ignored,
-    }
-}
-
-/// Readiness barrier of a worker nobody waits on a client for: cold start and
-/// automatic restart. Only an exact `Ok` promotes the session to `Running`;
-/// every other end (failure, deadline, closed channel) fences the child
-/// through the existing worker lifecycle.
-#[derive(Debug)]
-pub(crate) struct WorkerReadinessTask {
-    worker_id: WorkerId,
-    ok: usize,
-    errors: usize,
-    expected_responses: usize,
-}
-
-impl WorkerReadinessTask {
-    pub(crate) fn new(worker_id: WorkerId) -> Self {
-        Self {
-            worker_id,
-            ok: 0,
-            errors: 0,
-            expected_responses: 0,
-        }
-    }
-}
-
-impl Gatherer for WorkerReadinessTask {
-    fn inc_expected_responses(&mut self, count: usize) {
-        self.expected_responses += count;
-    }
-
-    fn has_finished(&self) -> bool {
-        self.ok + self.errors >= self.expected_responses
-    }
-
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        _client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    ) {
-        match judge_initial_status(self.worker_id, worker_id, &message) {
-            InitialStatusVerdict::Ready => {
-                // A session closed since the request left is no longer
-                // `NotAnswering` and must not come back as `Running`.
-                if server.mark_worker_ready(self.worker_id) {
-                    self.ok += 1;
-                } else {
-                    self.errors += 1;
-                }
-            }
-            InitialStatusVerdict::Rejected => self.errors += 1,
-            InitialStatusVerdict::Ignored => {
-                debug!(
-                    "worker {}: ignoring response {} to the initial status of worker {}",
-                    worker_id, message.id, self.worker_id
-                );
-            }
-        }
-    }
-}
-
-impl GatheringTask for WorkerReadinessTask {
-    fn client_token(&self) -> Option<Token> {
-        None
-    }
-
-    /// A worker that never confirmed it was ready is fenced when the task
-    /// ends.
-    fn retained_worker_ids(&self) -> Vec<WorkerId> {
-        vec![self.worker_id]
-    }
-
-    fn get_gatherer(&mut self) -> &mut dyn Gatherer {
-        self
-    }
-
-    fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
-        Err(TaskSnapshotError::WorkerReadinessInFlight)
-    }
-
-    fn on_finish(
-        self: Box<Self>,
-        server: &mut Server,
-        _client: &mut OptionalClient,
-        timed_out: bool,
-    ) {
-        server.startup_workers.remove(&self.worker_id);
-        if self.ok > 0 {
-            return;
-        }
-        error!(
-            "worker {} never confirmed it was ready ({}): fencing it",
-            self.worker_id,
-            if timed_out { "timeout" } else { "rejected" }
-        );
-        if !server.fence_worker(self.worker_id) {
-            error!(
-                "worker {} could not be proven stopped after failing its readiness check",
-                self.worker_id
-            );
-        }
-    }
-}
-
 impl Server {
     fn new(
+        unix_listener: UnixListener,
+        config: Config,
+        executable_path: String,
+    ) -> Result<Self, ServerError> {
+        Self::with_system(
+            Rc::new(Kernel::default()),
+            unix_listener,
+            config,
+            executable_path,
+        )
+    }
+
+    fn with_system(
+        system: Rc<dyn System>,
         mut unix_listener: UnixListener,
         config: Config,
         executable_path: String,
@@ -3315,38 +2497,43 @@ impl Server {
 
         Ok(Self {
             config,
-            event_subscribers: HashSet::new(),
+            event_subscribers: BTreeSet::new(),
             events_sequence: 0,
             executable_path,
-            in_flight: HashMap::new(),
+            system,
+            task_table: TaskTable::default(),
             next_client_id: 0,
             next_session_id: 1, // 0 is reserved for the UnixListener
-            next_task_id: 0,
             next_worker_id: 0,
             pending_audit_events: VecDeque::new(),
             audit_log_writer,
             audit_log_json_writer,
             boot_generation: 0,
             poll,
-            queued_tasks: HashMap::new(),
-            listener_forwards: HashMap::new(),
+            listener_forwards: BTreeMap::new(),
             state: ConfigState::new(),
             run_state: ServerState::Running,
             pending_stop: None,
             upgrading: false,
             unix_listener,
-            workers: HashMap::new(),
+            workers: BTreeMap::new(),
             restored_worker_tokens: HashSet::new(),
             protected: Default::default(),
             rollbacks: RollbackLedger::default(),
+            refusals: RefusalLedger::default(),
             startup_workers: HashSet::new(),
             upgrading_workers: HashSet::new(),
             affinity_pinned_for: Vec::new(),
             active_listener_handoff: false,
-            listener_handoff_replacements: HashMap::new(),
+            listener_handoff_replacements: BTreeMap::new(),
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
         })
+    }
+
+    /// The current time, from the clock of the main process.
+    pub(crate) fn now(&self) -> Instant {
+        self.system.now()
     }
 
     /// Append a fully rendered audit line to the dedicated sink if one is
@@ -3443,312 +2630,6 @@ fn open_audit_log_file(path: &str) -> Result<File, IoError> {
 }
 
 impl Server {
-    /// Cold-start entry (`begin_main_process`): fork a worker, register it as
-    /// `NotAnswering` and queue a correlated headerless `Status` for it.
-    ///
-    /// The worker becomes `Running` only once that `Status` is answered `Ok`
-    /// (see `WorkerReadinessTask`). Until then it is a live child that
-    /// `workers_to_spawn` counts, so startup never double-spawns, and it is
-    /// admitted to untargeted fan-out through `startup_workers` because the
-    /// caller scatters the static configuration before the event loop runs
-    /// (see `Server::begin_worker_initialization`).
-    pub fn launch_new_worker(
-        &mut self,
-        listeners: Option<Listeners>,
-    ) -> Result<&mut WorkerSession, ServerError> {
-        let (_, token) = self.launch_worker_awaiting_status(listeners, None, |id| {
-            Box::new(WorkerReadinessTask::new(id))
-        })?;
-        self.workers
-            .get_mut(&token)
-            .ok_or(ServerError::WorkerNotFound)
-    }
-
-    /// - fork the main process into a new worker
-    /// - register the worker in mio, `NotAnswering`
-    /// - queue `make_task(worker_id)` and send it a correlated `Status`
-    ///
-    /// The task decides what the answer means; it must promote the session
-    /// through [`Self::mark_worker_ready`] on an exact `Ok` only.
-    /// A reversible handoff whose forwarding setup fails retains its
-    /// registered child under the source worker ID until it is reaped.
-    pub(crate) fn launch_worker_awaiting_status(
-        &mut self,
-        listeners: Option<Listeners>,
-        paused_listener_handoff: Option<(WorkerId, &str)>,
-        make_task: impl FnOnce(WorkerId) -> Box<dyn GatheringTask>,
-    ) -> Result<(WorkerId, Token), ServerError> {
-        let worker_id = self.next_worker_id();
-        let listeners = listeners.unwrap_or_default();
-        let (listeners, forwarding) = match paused_listener_handoff {
-            Some((source, transfer_id)) => {
-                (None, Some((OwnedListeners(listeners), source, transfer_id)))
-            }
-            None => (Some(listeners), None),
-        };
-        let (worker_pid, main_to_worker_channel, main_to_worker_scm) = fork_main_into_worker(
-            &worker_id.to_string(),
-            &self.config,
-            self.executable_path.clone(),
-            &self.state,
-            listeners,
-            ListenerBootstrap {
-                paused_transfer: paused_listener_handoff.map(|(_, transfer_id)| transfer_id),
-                ..ListenerBootstrap::default()
-            },
-        )
-        .map_err(ServerError::ForkMain)?;
-
-        let token = self
-            .register_worker(
-                worker_id,
-                worker_pid,
-                main_to_worker_channel,
-                main_to_worker_scm,
-            )?
-            .token;
-
-        self.start_worker_initialization(token, forwarding, make_task(worker_id))?;
-        Ok((worker_id, token))
-    }
-
-    /// `handle_process_affinity`: pin every live worker to one of the CPUs
-    /// the main process may run on, shared out by `worker_affinity_plan`
-    /// (`crates/bin/src/util.rs`), whenever the set of live workers differs from the
-    /// one the last pinning was made for. The event loop calls it on every
-    /// pass, so a worker started by a restart or an upgrade is pinned before
-    /// it serves, and the CPU a stopped worker leaves is handed out again.
-    /// Best effort: a worker the kernel refuses to pin keeps running where it
-    /// can, with a warning.
-    pub(crate) fn rebalance_worker_affinity(&mut self) {
-        if !self.config.handle_process_affinity {
-            return;
-        }
-        let mut live: Vec<(WorkerId, pid_t)> = self
-            .workers
-            .values()
-            .filter(|worker| worker.pid > 0 && worker.is_active())
-            .map(|worker| (worker.id, worker.pid))
-            .collect();
-        live.sort_unstable();
-        if live == self.affinity_pinned_for {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let allowed = match crate::util::allowed_cpus() {
-                Ok(allowed) => allowed,
-                Err(error) => {
-                    warn!(
-                        "handle_process_affinity: could not read the CPUs the main process may use: {}",
-                        error
-                    );
-                    self.affinity_pinned_for = live;
-                    return;
-                }
-            };
-            if live.len() > allowed.len() {
-                warn!(
-                    "handle_process_affinity: {} workers for {} CPUs, some CPUs run more than one worker",
-                    live.len(),
-                    allowed.len()
-                );
-            }
-            for (pid, cpu) in crate::util::worker_affinity_plan(&live, &allowed) {
-                match crate::util::set_process_affinity(pid, cpu) {
-                    Ok(()) => debug!("worker process {} pinned to CPU {}", pid, cpu),
-                    Err(error) => warn!(
-                        "handle_process_affinity: could not pin worker process {} to CPU {}: {}",
-                        pid, cpu, error
-                    ),
-                }
-            }
-        }
-        self.affinity_pinned_for = live;
-    }
-
-    fn start_worker_initialization(
-        &mut self,
-        token: Token,
-        forwarding: Option<(OwnedListeners, WorkerId, &str)>,
-        job: Box<dyn GatheringTask>,
-    ) -> Result<(), ServerError> {
-        self.start_worker_initialization_with_shutdown(token, forwarding, job, |fd| {
-            shutdown(fd, SocketShutdown::Write)
-        })
-    }
-
-    fn start_worker_initialization_with_shutdown(
-        &mut self,
-        token: Token,
-        forwarding: Option<(OwnedListeners, WorkerId, &str)>,
-        job: Box<dyn GatheringTask>,
-        shutdown_write: impl FnOnce(i32) -> Result<(), Errno>,
-    ) -> Result<(), ServerError> {
-        let worker_id = self.workers[&token].id;
-        let Some((listeners, source, transfer_id)) = forwarding else {
-            self.begin_worker_initialization(worker_id, job);
-            return Ok(());
-        };
-
-        let deadline =
-            Instant::now() + Duration::from_secs(u64::from(self.config.worker_timeout.max(1)));
-        let scm_token = self.next_session_token();
-        let scm_fd = self.workers[&token]
-            .scm_fd()
-            .expect("a newly registered worker has an open SCM endpoint");
-        let register_forward = || {
-            let send = ListenerBatchSend::new(&listeners.0)
-                .map_err(WorkerError::SendListeners)
-                .map_err(ServerError::ForkMain)?;
-            self.poll
-                .registry()
-                .register(&mut SourceFd(&scm_fd), scm_token, Interest::WRITABLE)
-                .map_err(ServerError::RegisterChannel)?;
-            Ok(send)
-        };
-        let send = match register_forward() {
-            Ok(send) => send,
-            Err(error) => {
-                self.retain_listener_handoff_replacement(source, worker_id, transfer_id.to_owned());
-                // EOF lets a child waiting for the first batch fail startup
-                // even if SIGKILL was refused. The fence still requires waitpid.
-                if !self.fence_worker(worker_id)
-                    && let Err(shutdown_error) = shutdown_write(scm_fd)
-                {
-                    if shutdown_error != Errno::ENOTCONN {
-                        warn!(
-                            "worker {}: SCM write shutdown failed, closing the endpoint: {}",
-                            worker_id, shutdown_error
-                        );
-                    }
-                    let worker = self
-                        .workers
-                        .get_mut(&token)
-                        .expect("the failed setup still owns its worker session");
-                    if let Err(close_error) = worker.close_scm_socket() {
-                        warn!(
-                            "worker {}: could not close failed SCM endpoint: {}",
-                            worker_id, close_error
-                        );
-                    }
-                }
-                return Err(error);
-            }
-        };
-        // Queue startup now so later orders cannot overtake it or miss the
-        // state snapshot. Arm its separate deadline after the terminal frame.
-        let Some(initialization) = self.begin_worker_initialization(worker_id, job) else {
-            if let Err(error) = self.poll.registry().deregister(&mut SourceFd(&scm_fd)) {
-                warn!(
-                    "worker {}: could not deregister SCM forwarding: {}",
-                    worker_id, error
-                );
-            }
-            return Ok(());
-        };
-        self.rearm_task_timeout(initialization, Timeout::None);
-        let previous = self.listener_forwards.insert(
-            token,
-            ListenerForward {
-                send,
-                _listeners: listeners,
-                scm_token,
-                initialization,
-                deadline,
-                writable: true,
-            },
-        );
-        debug_assert!(previous.is_none(), "a replacement has one listener stream");
-        Ok(())
-    }
-
-    /// The post-fork half of [`Self::launch_worker_awaiting_status`] for the
-    /// registered `NotAnswering` worker `worker_id`, whose final `Status`
-    /// `job` judges.
-    ///
-    /// With no confirmed protected value the `Status` is queued at once and the
-    /// worker is admitted to untargeted fan-out, so every order scattered after
-    /// it follows it in the worker's FIFO. Otherwise the confirmed values
-    /// precede the `Status` (`protected::begin_worker_bootstrap`) and the
-    /// worker takes no ordinary order until it is ready.
-    pub(crate) fn begin_worker_initialization(
-        &mut self,
-        worker_id: WorkerId,
-        job: Box<dyn GatheringTask>,
-    ) -> Option<TaskId> {
-        match self.protected.bootstrap_plan(&self.state) {
-            Ok(None) => {
-                self.startup_workers.insert(worker_id);
-                Some(self.queue_initial_status(worker_id, job))
-            }
-            Ok(Some(plan)) => super::protected::begin_worker_bootstrap(self, worker_id, plan, job),
-            Err(_) => Some(super::protected::refuse_worker_bootstrap(
-                self, worker_id, job,
-            )),
-        }
-    }
-
-    /// Queue the correlated headerless `Status` of the registered
-    /// `NotAnswering` worker `worker_id`, whose answer `job` judges.
-    pub(crate) fn queue_initial_status(
-        &mut self,
-        worker_id: WorkerId,
-        job: Box<dyn GatheringTask>,
-    ) -> TaskId {
-        let task_id = self.new_task(job, Timeout::Default);
-        // The only request an initializing worker is asked: a send failure is
-        // accounted by `scatter_on_matching` as a synthetic `Failure` for the
-        // task, never ignored.
-        self.scatter_on_matching(
-            RequestType::Status(Status {}).into(),
-            task_id,
-            0,
-            &|worker| worker.id == worker_id && worker.run_state == RunState::NotAnswering,
-        );
-        task_id
-    }
-
-    /// Promote `worker_id` from `NotAnswering` to `Running`. `true` only when a
-    /// session made that transition: a stopped or stopping one never returns.
-    /// Its startup and bootstrap membership is dropped only after that
-    /// transition: an answer for a session that did not make it clears
-    /// nothing.
-    pub(crate) fn mark_worker_ready(&mut self, worker_id: WorkerId) -> bool {
-        let mut promoted = false;
-        for worker in self
-            .workers
-            .values_mut()
-            .filter(|worker| worker.id == worker_id && worker.run_state == RunState::NotAnswering)
-        {
-            worker.run_state = RunState::Running;
-            promoted = true;
-        }
-        if promoted {
-            self.startup_workers.remove(&worker_id);
-            self.bootstrapping_workers.remove(&worker_id);
-        }
-        promoted
-    }
-
-    /// Whether a registered worker is still unresolved after its bootstrap
-    /// began: being given the confirmed protected values, or `Stopped` without
-    /// a proof that its process is gone. Until it is `Running` or proven
-    /// stopped it takes no ordinary order, so none may be accepted; the run
-    /// state alone does not say, since `Stopped` is routing state.
-    pub(crate) fn worker_bootstrap_in_flight(&self) -> bool {
-        self.workers
-            .values()
-            .any(|worker| self.bootstrapping_workers.contains(&worker.id))
-    }
-
-    /// Stopped sessions whose processes may still be serving.
-    pub(super) fn unresolved_stopped_workers(&self) -> impl Iterator<Item = &WorkerSession> {
-        self.workers
-            .values()
-            .filter(|worker| worker.stop_is_unconfirmed())
-    }
-
     /// count backends and frontends in the cache, update gauge metrics
     pub fn update_counts(&mut self) {
         gauge!(names::configuration::CLUSTERS, self.state.clusters.len());
@@ -3798,29 +2679,7 @@ impl Server {
 
     /// The id the next task will receive.
     pub(crate) fn peek_next_task_id(&self) -> TaskId {
-        self.next_task_id
-    }
-
-    fn next_task_id(&mut self) -> TaskId {
-        let id = self.next_task_id;
-        self.next_task_id += 1;
-        debug_assert_eq!(
-            self.next_task_id,
-            id + 1,
-            "task id counter must advance by exactly one"
-        );
-        id
-    }
-
-    fn next_worker_id(&mut self) -> WorkerId {
-        let id = self.next_worker_id;
-        self.next_worker_id += 1;
-        debug_assert_eq!(
-            self.next_worker_id,
-            id + 1,
-            "worker id counter must advance by exactly one"
-        );
-        id
+        self.task_table.next_task_id
     }
 
     fn register(&mut self, token: Token, stream: &mut UnixStream) -> Result<(), ServerError> {
@@ -3828,171 +2687,6 @@ impl Server {
             .registry()
             .register(stream, token, Interest::READABLE | Interest::WRITABLE)
             .map_err(ServerError::RegisterChannel)
-    }
-
-    /// returns None if the worker is not alive
-    pub fn get_active_worker_by_id(&self, id: WorkerId) -> Option<&WorkerSession> {
-        self.workers
-            .values()
-            .find(|worker| worker.id == id && worker.is_active())
-    }
-
-    /// Whether an `upgrade --worker` of worker `id` is in flight: the worker
-    /// owns one pending shutdown id (`crates/lib/src/server.rs`, `shutting_down`), so a
-    /// second upgrade would take its listen sockets again (it has none left to
-    /// give), launch a second replacement for the same slot, and overwrite the
-    /// id of the first `SoftStop`, which then never gets its answer.
-    ///
-    /// Two sources, because a task changes hands: one created in this
-    /// event-loop iteration is still in `queued_tasks`, and one that went
-    /// through a sweep is only in [`Self::upgrading_workers`].
-    pub(crate) fn worker_upgrade_in_flight(&self, id: WorkerId) -> bool {
-        self.upgrading_workers.contains(&id)
-            || self
-                .queued_tasks
-                .values()
-                .any(|task| task.job.upgrading_worker_id() == Some(id))
-    }
-
-    pub(crate) fn listener_handoff_holds_listener_set(&self) -> bool {
-        self.active_listener_handoff
-            || self
-                .listener_handoff_replacements
-                .values()
-                .any(|replacement| replacement.transfer_id.is_some())
-            || self
-                .queued_tasks
-                .values()
-                .any(|task| task.job.holds_listener_set())
-            || self.workers.values().any(|worker| {
-                matches!(
-                    worker.listener_handoff_recovery,
-                    Some(ListenerHandoffRecovery::Resume(_))
-                )
-            })
-    }
-
-    /// Fleet-wide changes must reach every replacement that may be serving.
-    /// Single-frame replacements start with ingress enabled. Batched ones
-    /// can serve once their resume order is queued.
-    pub(crate) fn listener_handoff_has_fanout_gap(&self) -> bool {
-        self.listener_handoff_replacements
-            .values()
-            .filter(|replacement| replacement.may_be_serving())
-            .any(|replacement| {
-                !self.workers.values().any(|worker| {
-                    worker.id == replacement.worker_id
-                        && Self::receives_broadcast(worker, &self.startup_workers)
-                        && Self::command_channel_open(worker)
-                })
-            })
-    }
-
-    pub(crate) fn retain_listener_handoff_replacement(
-        &mut self,
-        source: WorkerId,
-        worker_id: WorkerId,
-        transfer_id: impl Into<Option<String>>,
-    ) {
-        let previous = self.listener_handoff_replacements.insert(
-            source,
-            ListenerHandoffReplacement {
-                worker_id,
-                transfer_id: transfer_id.into(),
-                activation_requested: false,
-            },
-        );
-        debug_assert!(previous.is_none(), "one replacement per source worker");
-    }
-
-    fn shutdown_replacement(&self, worker_id: WorkerId) -> Option<&ListenerHandoffReplacement> {
-        if self.run_state != ServerState::WorkersStopping {
-            return None;
-        }
-        self.listener_handoff_replacements
-            .values()
-            .find(|replacement| replacement.worker_id == worker_id)
-    }
-
-    /// register a worker session in the server, return the mutable worker session
-    ///
-    /// Takes ownership of the unreaped child PID and the SCM descriptor.
-    /// The session takes over both on success. On failure this function
-    /// closes the SCM descriptor and kills and reaps the child.
-    /// A PID of zero represents a test session without a child.
-    pub fn register_worker(
-        &mut self,
-        worker_id: WorkerId,
-        pid: pid_t,
-        mut channel: Channel<WorkerRequest, WorkerResponse>,
-        scm_socket: ScmSocket,
-    ) -> Result<&mut WorkerSession, ServerError> {
-        let token = self.next_session_token();
-        // `next_session_token` hands out a strictly increasing token, so the
-        // slot we are about to fill must be empty — a collision would evict a
-        // live worker session and orphan its channel.
-        debug_assert!(
-            !self.workers.contains_key(&token),
-            "register_worker must use a fresh, unoccupied session token"
-        );
-        let workers_before = self.workers.len();
-        if let Err(error) = self.register(token, &mut channel.sock) {
-            // SAFETY: the session that would own this descriptor was never
-            // made, and `scm_socket` is dropped right after without closing
-            // it: this is the sole close. A worker forked by this main got it
-            // from `fork_main_into_worker`, which handed it over open.
-            if unsafe { libc::close(scm_socket.raw_fd()) } != 0 {
-                error!(
-                    "could not close the SCM socket of worker {}: {}",
-                    worker_id,
-                    IoError::last_os_error()
-                );
-            }
-            if pid > 0 {
-                kill_and_reap_child(pid, "unregistered worker");
-            }
-            return Err(error);
-        }
-        let mut worker = WorkerSession::new(channel, worker_id, pid, token, scm_socket);
-        #[cfg(target_os = "linux")]
-        let exit_handle = if pid > 0 {
-            // Registration follows fork with SIGCHLD waitable. This main has
-            // not waited on the child, so the PID still names that process.
-            match crate::util::open_pidfd(pid) {
-                Ok(handle) => Some(handle),
-                Err(error) => {
-                    warn!(
-                        "could not open exit handle for worker {}: {}",
-                        worker_id, error
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let exit_handle = None;
-        worker.exit_handle = exit_handle;
-        self.workers.insert(token, worker);
-        // INVARIANT: exactly one worker session was added, and it is the one
-        // keyed by `token` carrying the id/pid we just registered. This is the
-        // bookkeeping anchor every later lookup (`scatter_on`, `close_worker`,
-        // `handle_worker_response`) relies on.
-        debug_assert_eq!(
-            self.workers.len(),
-            workers_before + 1,
-            "register_worker must add exactly one worker session"
-        );
-        debug_assert!(
-            self.workers
-                .get(&token)
-                .is_some_and(|w| w.token == token && w.id == worker_id && w.pid == pid),
-            "registered worker must map back from its token with matching id/pid"
-        );
-        self.workers
-            .get_mut(&token)
-            .ok_or(ServerError::WorkerNotFound)
     }
 
     /// Resolve a [`Timeout`] into the absolute instant the event loop compares
@@ -4004,7 +2698,7 @@ impl Server {
             Timeout::Default => Some(Duration::from_secs(self.config.worker_timeout as u64)),
             Timeout::Custom(duration) => Some(duration),
         }
-        .map(|duration| Instant::now() + duration)
+        .map(|duration| self.now() + duration)
     }
 
     /// sozu#1313: re-arm the deadline of a task that is still queued.
@@ -4015,38 +2709,15 @@ impl Server {
     /// before the first worker was even asked.
     pub fn rearm_task_timeout(&mut self, task_id: TaskId, timeout: Timeout) {
         let deadline = self.deadline(timeout);
-        match self.queued_tasks.get_mut(&task_id) {
-            Some(task) => task.timeout = deadline,
-            None => error!("no queued task found with id {}", task_id),
+        if !self.task_table.rearm(task_id, deadline) {
+            error!("no queued task found with id {}", task_id);
         }
     }
 
     /// Add a task in a queue to make it accessible until the next tick
     pub(crate) fn new_task(&mut self, job: Box<dyn GatheringTask>, timeout: Timeout) -> TaskId {
-        let task_id = self.next_task_id();
-        // `next_task_id` is monotonic, so this id must be unused in the queue;
-        // reusing one would silently drop the job already parked there.
-        debug_assert!(
-            !self.queued_tasks.contains_key(&task_id),
-            "new_task must allocate a fresh, unused task id"
-        );
-        let queued_before = self.queued_tasks.len();
-        let timeout = self.deadline(timeout);
-        self.queued_tasks
-            .insert(task_id, TaskContainer { job, timeout });
-        // INVARIANT: exactly one task was queued, retrievable by the id we
-        // return — the caller (`scatter`/`scatter_on`) immediately looks it
-        // up by this id.
-        debug_assert_eq!(
-            self.queued_tasks.len(),
-            queued_before + 1,
-            "new_task must queue exactly one task"
-        );
-        debug_assert!(
-            self.queued_tasks.contains_key(&task_id),
-            "the queued task must be retrievable by the returned id"
-        );
-        task_id
+        let deadline = self.deadline(timeout);
+        self.task_table.queue(job, deadline)
     }
 
     pub(crate) fn scatter(
@@ -4128,189 +2799,38 @@ impl Server {
         workers: &[WorkerId],
     ) -> TaskId {
         let task_id = self.new_task(job, timeout);
-        self.scatter_on_matching(request, task_id, 0, &|worker| {
-            workers.contains(&worker.id) && worker.run_state != RunState::Stopped
-        });
+        self.scatter_on_workers(request, task_id, 0, workers);
         task_id
     }
 
-    /// Whether `worker_id` is registered and not stopped: a worker a request
-    /// can still be queued on.
-    pub(crate) fn is_worker_reachable(&self, worker_id: WorkerId) -> bool {
-        self.workers
-            .values()
-            .any(|worker| worker.id == worker_id && worker.run_state != RunState::Stopped)
+    /// Scatter `request` to those of `workers` that are not stopped, as the entry
+    /// `request_id` of the queued task `task_id`.
+    pub(crate) fn scatter_on_workers(
+        &mut self,
+        request: Request,
+        task_id: TaskId,
+        request_id: usize,
+        workers: &[WorkerId],
+    ) {
+        self.scatter_on_matching(request, task_id, request_id, &|worker| {
+            workers.contains(&worker.id) && worker.run_state != RunState::Stopped
+        });
     }
 
-    /// Stop `worker_id` through the existing worker lifecycle, so no later
-    /// order can find it healthy. It is restarted from the main state when
-    /// automatic restart is on.
-    ///
-    /// `true` only when the process of every session of `worker_id` is proven
-    /// unable to act ([`WorkerTermination::is_proven`]); a worker that is not
-    /// registered, or whose exit has yet to be observed, is not proven
-    /// stopped. The sessions of
-    /// dead workers are removed by
-    /// [`CommandHub::collect_unreferenced_restored_stopped_workers`], never
-    /// while a task that may call this keeps its worker
-    /// (`GatheringTask::retained_worker_ids`).
-    #[must_use]
-    pub(crate) fn fence_worker(&mut self, worker_id: WorkerId) -> bool {
-        if self
-            .shutdown_replacement(worker_id)
-            .is_some_and(ListenerHandoffReplacement::may_be_serving)
-        {
-            return false;
+    /// Have the worker `worker_id` listen on what `requests` activates
+    /// (`ConfigState::generate_activate_requests`), as the entries of the queued
+    /// task `task_id` from `first_request_id` on.
+    pub(crate) fn have_worker_listen(
+        &mut self,
+        worker_id: WorkerId,
+        requests: Vec<Request>,
+        task_id: TaskId,
+        first_request_id: usize,
+    ) {
+        self.rollbacks.worker_listens(worker_id);
+        for (count, request) in requests.into_iter().enumerate() {
+            self.scatter_on(request, task_id, first_request_id + count, Some(worker_id));
         }
-        let tokens: Vec<Token> = self
-            .workers
-            .iter()
-            .filter(|(_, worker)| worker.id == worker_id)
-            .map(|(token, _)| *token)
-            .collect();
-        let mut fenced = !tokens.is_empty();
-        for token in tokens {
-            fenced &= self.close_worker(&token).is_proven();
-        }
-        fenced
-    }
-
-    /// Retained handoff replacements are children of this main. Reap the
-    /// exact child before reopening ingress or finishing shutdown. A fence or
-    /// a hard stop may retry a kill only while the child is still waitable.
-    pub(crate) fn replacement_has_exited(&mut self, worker_id: WorkerId, retry_kill: bool) -> bool {
-        let shutdown_owns_worker = self.shutdown_replacement(worker_id).is_some();
-        let Some(worker) = self
-            .workers
-            .values_mut()
-            .find(|worker| worker.id == worker_id)
-        else {
-            return false;
-        };
-        if self.restored_worker_tokens.contains(&worker.token)
-            || (worker.run_state != RunState::Stopped && !shutdown_owns_worker)
-        {
-            return false;
-        }
-        if !worker.exit_is_confirmed() && !Self::observe_owned_worker_exit(worker, retry_kill) {
-            return false;
-        }
-        self.startup_workers.remove(&worker_id);
-        self.release_worker_fences(worker_id);
-        true
-    }
-
-    /// Check unconfirmed stops. Reversible replacements keep exclusive
-    /// ownership of their child's wait status.
-    /// Return whether an exit observation still needs to be retried.
-    pub(super) fn observe_unconfirmed_stopped_workers(&mut self) -> bool {
-        let mut waiting = false;
-        let mut exited_workers = Vec::new();
-        for worker in self.workers.values_mut().filter(|worker| {
-            worker.stop_is_unconfirmed()
-                && !self
-                    .listener_handoff_replacements
-                    .values()
-                    .any(|replacement| replacement.worker_id == worker.id)
-        }) {
-            let inherited = self.restored_worker_tokens.contains(&worker.token);
-            let exited = if inherited {
-                Self::observe_worker_pidfd_exit(worker)
-            } else {
-                Self::observe_owned_worker_exit(worker, false)
-            };
-            if exited {
-                exited_workers.push(worker.id);
-            } else {
-                waiting |= worker.exit_handle.is_some() || (!inherited && worker.pid > 0);
-            }
-        }
-        for worker_id in exited_workers {
-            self.release_worker_fences(worker_id);
-        }
-        waiting
-    }
-
-    fn release_worker_fences(&mut self, worker_id: WorkerId) {
-        self.bootstrapping_workers.remove(&worker_id);
-        self.protected.reconcile_worker_exit(worker_id);
-    }
-
-    /// Observe local children through waitpid so exit proof also consumes the
-    /// wait status. Fall back to the original pidfd if wait ownership was lost.
-    fn observe_owned_worker_exit(worker: &mut WorkerSession, retry_kill: bool) -> bool {
-        (worker.pid > 0 && Self::try_reap_worker(worker, retry_kill))
-            || (worker.pid == 0 && Self::observe_worker_pidfd_exit(worker))
-    }
-
-    fn observe_worker_pidfd_exit(worker: &mut WorkerSession) -> bool {
-        let Some(handle) = worker.exit_handle.as_ref() else {
-            return false;
-        };
-        let mut event = libc::pollfd {
-            fd: handle.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll only borrows this one initialized entry and the
-        // session-owned pidfd remains open throughout the zero-timeout call.
-        let result = unsafe { libc::poll(&mut event, 1, 0) };
-        if result == 1 && event.revents & libc::POLLIN != 0 {
-            worker.process_stop_proven = true;
-            worker.kill_requested = false;
-            worker.exit_handle = None;
-            worker.run_state = RunState::Stopped;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// `worker` must be a child whose wait status this main alone owns.
-    fn try_reap_worker(worker: &mut WorkerSession, retry_kill: bool) -> bool {
-        debug_assert!(worker.pid > 0);
-        debug_assert!(!worker.process_stop_proven);
-        let killed = match waitpid(Pid::from_raw(worker.pid), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(..)) => false,
-            Ok(WaitStatus::Signaled(_, signal, _)) => signal == Signal::SIGKILL,
-            Ok(WaitStatus::StillAlive) if retry_kill && !worker.kill_requested => {
-                // The recovery record and the live task retain this session.
-                // This single-threaded supervisor owns the wait status, so
-                // even if the child exits now, its PID cannot be reused
-                // between waitpid and kill.
-                match kill_worker_process(worker.pid) {
-                    Ok(()) => {
-                        worker.kill_requested = true;
-                        worker.run_state = RunState::Stopped;
-                    }
-                    Err(error) => debug!(
-                        "could not terminate replacement worker {} (pid {}): {}",
-                        worker.id, worker.pid, error
-                    ),
-                }
-                return false;
-            }
-            Err(Errno::ECHILD) => {
-                // There is no exit proof. Retire this PID so another check
-                // cannot mistake a later child with the same PID for this one.
-                warn!(
-                    "lost waitable identity of worker {} (pid {})",
-                    worker.id, worker.pid
-                );
-                worker.pid = 0;
-                return false;
-            }
-            _ => return false,
-        };
-        // The terminal wait consumed the child status. The PID can now be
-        // reassigned, so retire it before another task sees the session.
-        worker.pid = 0;
-        worker.process_stop_proven = true;
-        worker.kill_requested = false;
-        worker.exit_was_killed = killed;
-        worker.exit_handle = None;
-        worker.run_state = RunState::Stopped;
-        true
     }
 
     fn scatter_on_matching(
@@ -4320,7 +2840,7 @@ impl Server {
         request_id: usize,
         matches: &dyn Fn(&WorkerSession) -> bool,
     ) {
-        if !self.queued_tasks.contains_key(&task_id) {
+        if !self.task_table.queued_tasks.contains_key(&task_id) {
             error!("no task found with id {}", task_id);
             return;
         }
@@ -4350,22 +2870,23 @@ impl Server {
         // `scatter_on` calls on the same task (see `requests.rs::load_state`,
         // `upgrade.rs`), so only the increment of THIS call is assertable,
         // never an absolute total.
-        let in_flight_before = self.in_flight.len();
+        let in_flight_before = self.task_table.in_flight.len();
 
         for worker in self.workers.values_mut().filter(|w| matches(w)) {
             worker_count += 1;
-            worker_request.id = format!("{}-{}-{}", worker.id, task_id, request_id);
+            worker_request.id = scatter_request_id(worker.id, task_id, request_id);
             debug!("scattering to worker {}: {:?}", worker.id, worker_request);
             match worker.send(&worker_request) {
                 Ok(()) => {
-                    self.in_flight.insert(worker_request.id.clone(), task_id);
+                    self.task_table
+                        .expect_answer(worker_request.id.clone(), task_id);
                 }
                 // No response can ever arrive for a request that never left the
                 // master, so no in-flight entry is registered for it.
                 Err(_) => write_failures.push((worker.id, worker_request.id.clone())),
             }
         }
-        if let Some(task) = self.queued_tasks.get_mut(&task_id) {
+        if let Some(task) = self.task_table.queued_tasks.get_mut(&task_id) {
             task.job
                 .get_gatherer()
                 .on_scatter(request_id, worker_count, &worker_request.content);
@@ -4378,7 +2899,7 @@ impl Server {
         // would mean an id collision overwrote an in-flight entry, which would
         // silently lose a worker's response and hang the task until timeout.
         debug_assert_eq!(
-            self.in_flight.len(),
+            self.task_table.in_flight.len(),
             in_flight_before + worker_count - write_failures.len(),
             "scatter_on must register exactly one in-flight entry per successfully queued request"
         );
@@ -4389,11 +2910,10 @@ impl Server {
         // Take the task out of the queue so `&mut self` is free for
         // `on_message` — the very method the event loop uses for a real worker
         // answer, so a write failure is accounted through exactly one path.
-        // The task is still QUEUED here (it only migrates into
-        // `CommandHub::tasks` at the top of the next iteration), which is why
-        // the synthetic failure is delivered here rather than through
-        // `CommandHub::handle_worker_response`.
-        let Some(mut container) = self.queued_tasks.remove(&task_id) else {
+        // The task is still QUEUED here (it only becomes active at the top of
+        // the next iteration), which is why the synthetic failure is delivered
+        // here rather than through `CommandHub::handle_worker_response`.
+        let Some(mut task) = self.task_table.take(task_id) else {
             return;
         };
         for (worker_id, failed_request_id) in write_failures {
@@ -4405,35 +2925,44 @@ impl Server {
                 message: format!("could not queue the request on worker {worker_id}"),
                 content: None,
             };
-            container
+            task.container
                 .job
                 .get_gatherer()
                 .on_message(self, &mut None, worker_id, response);
         }
-        self.queued_tasks.insert(task_id, container);
+        self.task_table.put_back(task);
     }
 
     /// Drop a task that is still queued, together with its worker response
     /// routes. Also retire the routes of a task removed by the Hub.
     ///
-    /// An active task must already have been removed from `CommandHub::tasks`.
+    /// An active task must already have been removed from the table.
     /// `load_state` cancels its queued task in the same tick as the scatter.
-    ///
-    /// sozu#1827: the routes used to stay in `in_flight`. A late worker answer
-    /// or a worker closing then resolved to the cancelled task, found no task,
-    /// and returned before any cleanup, so every failed replay leaked its
-    /// routes for the life of the main process. Routes of other tasks are kept.
     pub fn cancel_task(&mut self, task_id: TaskId) {
-        if let Some(mut task) = self.queued_tasks.remove(&task_id) {
-            // The entries it already put in the state stay there, as they
-            // always did, but they no longer hold back the revert of an older
-            // order on the same object.
-            for ticket in task.job.get_gatherer().take_rollback_tickets() {
-                self.rollbacks.settle(ticket, false);
-            }
+        // The entries it already put in the state stay there, as they always
+        // did, but they no longer hold back the revert of an older order on the
+        // same object.
+        for ticket in self.task_table.cancel(task_id) {
+            self.rollbacks.settle(ticket, false);
         }
-        self.in_flight
-            .retain(|_, in_flight_task_id| *in_flight_task_id != task_id);
+    }
+
+    /// Register on [`Self::rollbacks`] an order the state has just accepted, with
+    /// its inverse if it has one.
+    pub(crate) fn claim_rollback(
+        &mut self,
+        request: &Request,
+        inverse: Option<Request>,
+    ) -> Option<RollbackTicket> {
+        if let Some(inverse) = inverse {
+            return self.rollbacks.owe(inverse);
+        }
+        let request = request.request_type.as_ref()?;
+        if let RequestType::RemoveCluster(cluster_id) = request {
+            self.rollbacks.cluster_removed(cluster_id);
+        }
+        let listener = self.state.changed_listener(request)?;
+        Some(self.rollbacks.watch(listener))
     }
 
     /// Hand the claim `ticket` of [`Self::rollbacks`] to the gatherer of the
@@ -4445,339 +2974,23 @@ impl Server {
         request_id: usize,
         ticket: RollbackTicket,
     ) {
-        let adopted = self.queued_tasks.get_mut(&task_id).is_some_and(|task| {
-            task.job
-                .get_gatherer()
-                .adopt_rollback_ticket(request_id, ticket)
-        });
-        if !adopted {
+        if !self
+            .task_table
+            .adopt_rollback_ticket(task_id, request_id, ticket)
+        {
             self.rollbacks.settle(ticket, false);
         }
     }
-
-    fn replacement_needs_exit_on_channel_close(&self, worker_id: WorkerId) -> bool {
-        self.listener_handoff_replacements
-            .values()
-            .any(|replacement| {
-                replacement.worker_id == worker_id
-                    && (replacement.activation_may_have_run()
-                        || (self.run_state == ServerState::WorkersStopping
-                            && replacement.may_be_serving()))
-            })
-    }
-
-    /// A closed command channel normally fences its worker. A retained
-    /// replacement that may be serving sees EOF and stays tracked until exit.
-    ///
-    /// Called again each time the poll reports the closed channel, which it
-    /// does until the worker has exited: every call runs in full, since a
-    /// later one can be the one that observes the exit, but only the first is
-    /// logged at `info` (`WorkerSession::channel_close_handled`,
-    /// `crates/bin/src/command/sessions.rs`).
-    pub fn handle_worker_close(&mut self, token: &Token) {
-        let Some(worker) = self.workers.get_mut(token) else {
-            error!("No worker exists with token {:?}", token);
-            return;
-        };
-        let worker_id = worker.id;
-        if worker.channel_close_handled {
-            trace!(
-                "command channel of worker {} reported closed again",
-                worker_id
-            );
-        } else {
-            info!("closing session of worker {}", worker_id);
-            worker.channel_close_handled = true;
-        }
-        trace!("closing worker session {:?}", worker);
-
-        if self.replacement_needs_exit_on_channel_close(worker_id) {
-            self.startup_workers.remove(&worker_id);
-        } else if self.close_worker(token).is_proven() {
-            return;
-        }
-        let worker = self
-            .workers
-            .get_mut(token)
-            .expect("the stopped session is retained");
-        // Main can see EOF after a peer half-close while the worker can still
-        // read. End that direction too so the worker can exit on command EOF.
-        if let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
-            debug!(
-                "could not close the command link of worker {}: {}",
-                worker.id, error
-            );
-        }
-        worker.run_state = RunState::Stopped;
-        worker.channel.interest = Ready::EMPTY;
-        worker.channel.readiness = Ready::HUP;
-    }
-
-    /// At the ordinary hard-stop deadline, sever unanswered command links
-    /// even if the main must stay up to verify a retained child's exit.
-    pub(crate) fn disconnect_unanswered_workers(
-        &mut self,
-        responses: &[(WorkerId, WorkerResponse)],
-    ) {
-        for worker in self
-            .workers
-            .values_mut()
-            .filter(|worker| worker.run_state != RunState::Stopped)
-        {
-            let is_replacement = self
-                .listener_handoff_replacements
-                .values()
-                .any(|replacement| replacement.worker_id == worker.id);
-            let answered = responses.iter().any(|(id, response)| {
-                *id == worker.id
-                    && matches!(
-                        ResponseStatus::try_from(response.status),
-                        Ok(ResponseStatus::Ok | ResponseStatus::Failure)
-                    )
-            });
-            if is_replacement || answered {
-                continue;
-            }
-            if let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
-                warn!(
-                    "could not close the command link of worker {}: {}",
-                    worker.id, error
-                );
-            }
-            worker.channel.readiness.insert(Ready::HUP);
-        }
-    }
-
-    /// returns how many workers should be started to reach config count
-    ///
-    /// A `NotAnswering` child is alive for this count (`WorkerSession::is_active`):
-    /// a worker still awaiting its readiness answer is not replaced a second
-    /// time. A `Stopped` session with unconfirmed termination also occupies
-    /// its slot, since its process can still act. A protected bootstrap
-    /// occupies its slot until its own completion path releases it.
-    pub fn workers_to_spawn(&self) -> u16 {
-        if self.config.worker_automatic_restart && self.run_state == ServerState::Running {
-            let occupied = self
-                .workers
-                .values()
-                .filter(|worker| {
-                    worker.is_active()
-                        || worker.stop_is_unconfirmed()
-                        || (worker.run_state == RunState::Stopped
-                            && self.bootstrapping_workers.contains(&worker.id))
-                })
-                .count();
-            let missing = self
-                .config
-                .worker_count
-                .saturating_sub(u16::try_from(occupied).unwrap_or(u16::MAX));
-            // A worker that cannot be given the confirmed protected values
-            // (a change in flight, a fence, state that does not match them)
-            // would diverge from main: none is forked until they can.
-            if missing > 0 && self.protected.bootstrap_plan(&self.state).is_err() {
-                return 0;
-            }
-            missing
-        } else {
-            0
-        }
-    }
-
-    /// [`Self::workers_to_spawn`] as the event loop acts on it at `now`, and
-    /// how long `poll` may block when that is not at once.
-    ///
-    /// While the delay that follows a failed launch runs
-    /// ([`SPAWN_RETRY_INTERVAL`]) the count is `0`, so the loop neither spawns
-    /// nor polls with a zero timeout, and the second value is the time left:
-    /// the longest `poll` may block, since nothing else wakes the loop when the
-    /// delay ends. It is `None` whenever no delay holds a spawn back.
-    fn paced_workers_to_spawn(&self, now: Instant) -> (u16, Option<Duration>) {
-        let count = self.workers_to_spawn();
-        match self.spawn_retry_at {
-            Some(retry_at) if count > 0 && now < retry_at => (0, Some(retry_at - now)),
-            _ => (count, None),
-        }
-    }
-
-    /// spawn brand new workers
-    pub fn automatic_worker_spawn(&mut self, count: u16) {
-        self.automatic_worker_spawn_with(count, |server| {
-            // A restarted worker is `NotAnswering`, hence occupies a slot
-            // until its `Status` is answered. Its
-            // initialization admits it to the orders queued after that
-            // `Status`, or gives it the confirmed protected values first.
-            server
-                .launch_worker_awaiting_status(None, None, |id| {
-                    Box::new(WorkerReadinessTask::new(id))
-                })
-                .map(|_| ())
-        });
-    }
-
-    /// [`Self::automatic_worker_spawn`] with the launch given, so a test can
-    /// fail it without forking.
-    ///
-    /// The first launch that fails ends the round and starts the delay of
-    /// [`SPAWN_RETRY_INTERVAL`]: the cause is shared by the launches still to
-    /// come, and [`Self::paced_workers_to_spawn`] holds the next round back
-    /// until it has run. A launch that succeeds ends the delay.
-    fn automatic_worker_spawn_with(
-        &mut self,
-        count: u16,
-        mut launch: impl FnMut(&mut Self) -> Result<(), ServerError>,
-    ) {
-        if count == 0 {
-            return;
-        }
-
-        info!("Automatically restarting {} workers", count);
-        for _ in 0..count {
-            if let Err(err) = launch(self) {
-                error!(
-                    "could not launch new worker: {}; retrying in {:?}",
-                    err, SPAWN_RETRY_INTERVAL
-                );
-                self.spawn_retry_at = Some(Instant::now() + SPAWN_RETRY_INTERVAL);
-                return;
-            }
-            self.spawn_retry_at = None;
-        }
-    }
-
-    /// kill the worker process
-    ///
-    /// The bootstrap membership of the worker survives a termination that is
-    /// not proven ([`WorkerTermination::is_proven`]).
-    pub fn close_worker(&mut self, token: &Token) -> WorkerTermination {
-        self.close_worker_with(token, kill_worker_process)
-    }
-
-    pub(crate) fn close_worker_with(
-        &mut self,
-        token: &Token,
-        mut terminate: impl FnMut(pid_t) -> Result<(), Errno>,
-    ) -> WorkerTermination {
-        let worker = match self.workers.get_mut(token) {
-            Some(w) => w,
-            None => {
-                error!("No worker exists with token {:?}", token);
-                return WorkerTermination::NoSuchWorker;
-            }
-        };
-
-        // A routing state change cannot undo process proof. The pidfd is the
-        // only exit observation available for an inherited process.
-        let termination = if worker.exit_is_confirmed() {
-            WorkerTermination::AlreadyGone
-        } else if self.restored_worker_tokens.contains(token) {
-            if Self::observe_worker_pidfd_exit(worker) {
-                WorkerTermination::AlreadyGone
-            } else {
-                if worker.run_state != RunState::Stopped && worker.exit_handle.is_none() {
-                    warn!(
-                        "worker {} was inherited without a process handle and its termination is unconfirmed; use a controlled restart",
-                        worker.id
-                    );
-                }
-                WorkerTermination::StoppedUnproven
-            }
-        } else if worker.kill_requested {
-            WorkerTermination::KillRequested
-        } else if worker.run_state == RunState::Stopped {
-            WorkerTermination::StoppedUnproven
-        } else {
-            match terminate(worker.pid) {
-                Ok(()) => {
-                    info!("Sent SIGKILL to worker {}", worker.id);
-                    worker.kill_requested = true;
-                    WorkerTermination::KillRequested
-                }
-                Err(Errno::ESRCH) if Self::observe_owned_worker_exit(worker, false) => {
-                    WorkerTermination::AlreadyGone
-                }
-                Err(errno) => {
-                    error!(
-                        "worker {} (pid {}) could not be killed: {}",
-                        worker.id, worker.pid, errno
-                    );
-                    WorkerTermination::Unconfirmed(errno)
-                }
-            }
-        };
-        worker.run_state = RunState::Stopped;
-        let closed_id = worker.id;
-        self.startup_workers.remove(&closed_id);
-        // `Stopped` is routing state, not a proof of death: only a proven
-        // termination resolves the bootstrap barrier.
-        if termination.is_proven() {
-            self.release_worker_fences(closed_id);
-        }
-        // POST-CONDITION: a closed worker is terminal — `Stopped` excludes it
-        // from `is_active`/`scatter_on` targeting, so no later
-        // request can be fanned out to a killed process.
-        debug_assert_eq!(
-            self.workers.get(token).map(|w| w.run_state),
-            Some(RunState::Stopped),
-            "close_worker must leave the worker in the Stopped run state"
-        );
-        debug_assert!(
-            !self
-                .workers
-                .get(token)
-                .is_some_and(WorkerSession::is_active),
-            "a closed worker must not report as active"
-        );
-        termination
-    }
-}
-
-/// How `Server::close_worker` left the process of a worker. The session is
-/// `Stopped` and receives no ordinary orders whatever the outcome. Only
-/// `AlreadyGone` confirms process exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerTermination {
-    /// `SIGKILL` was delivered and exit has yet to be observed.
-    KillRequested,
-    /// Exit was observed by waitpid or pidfd.
-    AlreadyGone,
-    /// `SIGKILL` could not be delivered: the process may still be running.
-    Unconfirmed(Errno),
-    /// The session is `Stopped` without a proof that its process is gone
-    /// (an earlier kill failed, or it was restored by a main upgrade). Its
-    /// saved pid is not signalled again, so nothing is proven.
-    StoppedUnproven,
-    /// No session is registered under that token.
-    NoSuchWorker,
-}
-
-impl WorkerTermination {
-    /// Whether the worker process is known to be unable to act any more.
-    pub fn is_proven(self) -> bool {
-        matches!(self, Self::AlreadyGone)
-    }
-}
-
-/// `SIGKILL` exactly the process `pid`. A pid that is not strictly positive
-/// names a process group (`0`, `-n`) or every process (`-1`) to `kill(2)`, so
-/// it is refused without signalling anything.
-fn kill_worker_process(pid: pid_t) -> Result<(), Errno> {
-    #[cfg(test)]
-    if DENIED_WORKER_KILL.with(|denied| denied.get() == Some(pid)) {
-        return Err(Errno::EPERM);
-    }
-    kill(signal_target(pid)?, Signal::SIGKILL)
 }
 
 #[cfg(test)]
-thread_local! {
-    static DENIED_WORKER_KILL: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
-}
-
-fn signal_target(pid: pid_t) -> Result<Pid, Errno> {
-    if pid <= 0 {
-        return Err(Errno::EINVAL);
+impl TaskSnapshotTiming {
+    /// Sample the clock for one snapshot of the tasks.
+    pub(crate) fn now() -> Self {
+        Self {
+            now: Instant::now(),
+        }
     }
-    Ok(Pid::from_raw(pid))
 }
 
 impl CommandHub {
@@ -4899,15 +3112,17 @@ impl CommandHub {
         // that time back by extending deadlines and shortening audit elapsed
         // time. The tiny sampling gap is deliberately charged to the handoff,
         // which is conservative for both contracts.
-        let captured_monotonic_nanos = monotonic_nanos()?;
-        let timing = TaskSnapshotTiming::now();
-        let tasks = self
+        let captured_monotonic_nanos = self.server.system.monotonic_nanos()?;
+        let timing = TaskSnapshotTiming {
+            now: self.server.now(),
+        };
+        let task_table = &self.server.task_table;
+        let tasks = task_table
             .tasks
             .iter()
             .map(|(id, task)| task.snapshot(timing).map(|task| (*id, task)))
             .collect::<Result<HashMap<_, _>, _>>()?;
-        let queued_tasks = self
-            .server
+        let queued_tasks = task_table
             .queued_tasks
             .iter()
             .map(|(id, task)| task.snapshot(timing).map(|task| (*id, task)))
@@ -4962,7 +3177,7 @@ impl CommandHub {
             server_state: UpgradeServerState::Running,
             next_client_id: self.server.next_client_id,
             next_session_id: self.server.next_session_id,
-            next_task_id: self.server.next_task_id,
+            next_task_id: self.server.task_table.next_task_id,
             next_worker_id: self.server.next_worker_id,
             upgrade_client_token: upgrade_client_token.0,
             clients: self.clients.values().map(ClientSession::snapshot).collect(),
@@ -4978,7 +3193,7 @@ impl CommandHub {
                 .iter()
                 .map(|token| token.0)
                 .collect(),
-            in_flight: self.server.in_flight.clone(),
+            in_flight: self.server.task_table.in_flight.clone(),
             tasks,
             queued_tasks,
             pending_audit_events: self.server.pending_audit_events.clone(),
@@ -4989,6 +3204,7 @@ impl CommandHub {
                 .as_ref()
                 .map(|listener| listener.as_raw_fd()),
             events_sequence: self.server.events_sequence,
+            rollbacks: self.server.rollbacks.snapshot(),
         }))
     }
 }
@@ -5157,14 +3373,12 @@ impl Debug for Server {
             .field("config", &self.config)
             .field("event_subscribers", &self.event_subscribers)
             .field("executable_path", &self.executable_path)
-            .field("in_flight", &self.in_flight)
+            .field("task_table", &self.task_table)
             .field("next_client_id", &self.next_client_id)
             .field("next_session_id", &self.next_session_id)
-            .field("next_task_id", &self.next_task_id)
             .field("next_worker_id", &self.next_worker_id)
             .field("pending_audit_events", &self.pending_audit_events.len())
             .field("poll", &self.poll)
-            .field("queued_tasks", &self.queued_tasks)
             .field("run_state", &self.run_state)
             .field("unix_listener", &self.unix_listener)
             .field("workers", &self.workers)
@@ -5173,19 +3387,39 @@ impl Debug for Server {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) mod tests {
+    use std::{net::Shutdown, os::fd::IntoRawFd};
+
+    use mio::unix::SourceFd;
+
+    use super::{workers::SPAWN_RETRY_INTERVAL, *};
+    use crate::{
+        command::{
+            sessions::OptionalClient,
+            system::{DENIED_WORKER_KILL, signal_target},
+            tasks::{ElapsedSnapshot, TaskSnapshot, duration_nanos},
+        },
+        util::kill_and_reap_child,
+        worker::{ListenerBootstrap, OwnedListeners},
+    };
+    use nix::{
+        sys::{
+            signal::{SigHandler, Signal, kill},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
+        unistd::Pid,
+    };
     use sozu_command_lib::{
         config::{
             Config, DEFAULT_COMMAND_BUFFER_SIZE, DEFAULT_MAX_COMMAND_BUFFER_SIZE,
             DEFAULT_WORKER_TIMEOUT,
         },
         proto::command::{
-            AddBackend, CertificateSummary, CertificatesByAddress, ClientAuthMode, Cluster,
-            HttpsListenerConfig, ListOfCertificatesByAddress, RequestHttpFrontend,
-            RequestTcpFrontend, SocketAddress, SoftStop, WorkerResponse, request::RequestType,
-            response_content::ContentType,
+            AddBackend, ClientAuthMode, Cluster, HttpsListenerConfig, RequestHttpFrontend,
+            RequestTcpFrontend, SocketAddress, SoftStop, Status, WorkerResponse,
+            request::RequestType, response_content::ContentType,
         },
+        scm_socket::{Listeners, ScmSocket},
     };
     use sozu_lib::metrics::METRICS;
 
@@ -5282,7 +3516,7 @@ mod tests {
     }
 
     /// Helper to read a gauge value from the thread-local METRICS
-    fn read_gauge(key: &str) -> Option<u64> {
+    pub(in crate::command) fn read_gauge(key: &str) -> Option<u64> {
         METRICS.with(|metrics| {
             let mut m = metrics.borrow_mut();
             let proxy_metrics = m.dump_local_proxy_metrics();
@@ -7094,10 +5328,9 @@ mod tests {
     /// with a synthetic failure.
     ///
     /// A repeat is refused both in the event-loop iteration of the first
-    /// upgrade, while its task still sits in `Server::queued_tasks`, and in a
-    /// later one, once `CommandHub::finish_ready_tasks` has moved it into
-    /// `CommandHub::tasks`, which `upgrade_worker` cannot see: that is where
-    /// an operator retry finds it.
+    /// upgrade, while its task still sits in `TaskTable::queued_tasks`, and in
+    /// a later one, once `CommandHub::finish_ready_tasks` has moved it into
+    /// `TaskTable::tasks`: that is where an operator retry finds it.
     ///
     /// TO SEE THIS RED: delete the `if server.worker_upgrade_in_flight(..)`
     /// block of `upgrade_worker` (`crates/bin/src/command/upgrade.rs`): both repeats
@@ -7632,7 +5865,7 @@ mod tests {
     }
 
     /// A phase-one task a main process took over in a handoff is in
-    /// `CommandHub::tasks` from the first sweep and was never created by
+    /// `TaskTable::tasks` from the first sweep and was never created by
     /// `upgrade_worker` in this process: the worker it upgrades is refused a
     /// second upgrade all the same.
     ///
@@ -8929,7 +7162,7 @@ mod tests {
         crate::command::requests::READY_NOTIFICATIONS.with(|count| count.get())
     }
 
-    /// One event-loop sweep, as `CommandHub::run` runs it.
+    /// One event-loop sweep, as `CommandHub::turn` runs it.
     fn cold_ready_sweep(hub: &mut CommandHub) {
         hub.finish_ready_tasks(Instant::now());
         hub.announce_cold_ready();
@@ -9092,6 +7325,72 @@ mod tests {
             kinds(drain_worker_requests(&mut server, &mut running_side)),
             ["AddCluster"]
         );
+    }
+
+    /// A main process starts its workers, then sends them the static
+    /// configuration, then the saved state. systemd hears that it is ready once
+    /// they have applied everything.
+    ///
+    /// TO SEE THIS RED: in [`CommandHub::boot`], load the saved state before the
+    /// static configuration, or do not call [`CommandHub::arm_cold_ready`].
+    #[test]
+    fn a_main_process_boots_its_workers_then_its_configuration_then_its_saved_state() {
+        use sozu_command_lib::proto::command::HttpListenerConfig;
+
+        use crate::command::system::tests::scripted_hub;
+
+        let dir = tempfile::tempdir().expect("Could not create temp dir");
+        let saved_state = dir.path().join("saved.state");
+        let mut saved = ConfigState::new();
+        saved
+            .dispatch(
+                &RequestType::AddCluster(Cluster {
+                    cluster_id: "saved-cluster".to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("the saved state holds the cluster");
+        saved
+            .write_requests_to_file(&mut File::create(&saved_state).expect("a state file"))
+            .expect("the state is saved");
+
+        let (system, mut hub) = scripted_hub(Config {
+            worker_count: 2,
+            worker_timeout: 10,
+            http_listeners: vec![HttpListenerConfig::default()],
+            saved_state: Some(saved_state.display().to_string()),
+            ..Config::default()
+        });
+        hub.boot().expect("the system launches the workers");
+        assert_eq!(system.launched.borrow().len(), 2);
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+
+        for (worker_side, _scm) in system.launched.borrow_mut().iter_mut() {
+            worker_side.handle_events(Ready::READABLE);
+            let requests = crate::command::sessions::extract_messages(worker_side);
+            let kinds: Vec<_> = requests
+                .iter()
+                .map(|request| match request.content.request_type {
+                    Some(RequestType::Status(_)) => "Status",
+                    Some(RequestType::AddHttpListener(_)) => "AddHttpListener",
+                    Some(RequestType::AddCluster(_)) => "AddCluster",
+                    _ => "other",
+                })
+                .collect();
+            assert_eq!(kinds, ["Status", "AddHttpListener", "AddCluster"]);
+            for request in requests {
+                worker_side
+                    .write_message(&status_answer(&request.id, ResponseStatus::Ok))
+                    .expect("the answer is queued");
+            }
+            worker_side.handle_events(Ready::WRITABLE);
+            worker_side.writable().expect("the answer leaves");
+        }
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!(cold_ready_notifications(), 0, "the answers were just read");
+        cold_ready_sweep(&mut hub);
+        assert_eq!(cold_ready_notifications(), 1);
     }
 
     #[test]
@@ -9325,7 +7624,7 @@ mod tests {
     ///
     /// `command_buffer_size` sizes the one-or-few channel kinds — the
     /// supervisor↔worker channels and the CLI's own end of this very
-    /// connection. This kind is many-per-process: `CommandHub::run`'s accept
+    /// connection. This kind is many-per-process: `CommandHub::turn`'s accept
     /// loop registers one client per `accept()` and caps nothing. The value is
     /// an address-space floor per client, and a resident one for every page a
     /// client touches, because `try_shrink_front_buf` / `try_shrink_back_buf`
@@ -9402,8 +7701,8 @@ mod tests {
     /// This is the propagation half of the sozu#1314 guarantee: a panicking
     /// worker emits no response and no `expected_responses` decrement, so the
     /// timeout path is the only way its rejection ever reaches
-    /// `should_rollback_fanout` (crates/bin/src/command/requests.rs), whose decision
-    /// table is pinned by `rollback_predicate_tests`.
+    /// `should_rollback_fanout` (crates/bin/src/command/rollback.rs), whose decision
+    /// table is pinned by `rollback::predicate_tests`.
     #[test]
     fn handle_finishing_task_forwards_timed_out_flag() {
         use std::cell::Cell;
@@ -9456,133 +7755,6 @@ mod tests {
                 "handle_finishing_task must forward timed_out={expected} to on_finish"
             );
         }
-    }
-
-    #[derive(Debug)]
-    struct SecretBearingTask {
-        gatherer: DefaultGatherer,
-        secret: String,
-    }
-
-    impl GatheringTask for SecretBearingTask {
-        fn client_token(&self) -> Option<Token> {
-            None
-        }
-
-        fn get_gatherer(&mut self) -> &mut dyn Gatherer {
-            &mut self.gatherer
-        }
-
-        fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
-            Err(TaskSnapshotError::UnsupportedTestTask("SecretBearingTask"))
-        }
-
-        fn on_finish(
-            self: Box<Self>,
-            _server: &mut Server,
-            _client: &mut OptionalClient,
-            _timed_out: bool,
-        ) {
-        }
-    }
-
-    #[test]
-    fn task_sink_debug_does_not_format_concrete_task_payloads() {
-        const TASK_SECRET: &str = "RETAINED_TASK_PAYLOAD_SECRET_SENTINEL";
-
-        let secret = format!("{TASK_SECRET}{}", "x".repeat(4096));
-        let secret_len = secret.len();
-        let job = SecretBearingTask {
-            gatherer: DefaultGatherer::default(),
-            secret,
-        };
-        assert_eq!(
-            job.secret.len(),
-            secret_len,
-            "fixture must retain the full task payload before logging"
-        );
-        let task = TaskContainer {
-            job: Box::new(job),
-            timeout: None,
-        };
-        let output = format!("Task finish: {task:?}");
-
-        assert!(
-            !output.contains(TASK_SECRET),
-            "task completion sink leaked the concrete task payload: {output}"
-        );
-        assert!(
-            output.contains("SecretBearingTask"),
-            "task completion sink omitted the bounded task kind: {output}"
-        );
-        assert!(
-            output.len() <= 512,
-            "task completion sink output is not bounded: {} bytes",
-            output.len()
-        );
-    }
-
-    #[test]
-    fn default_gatherer_debug_bounds_retained_certificate_query_responses() {
-        const DOMAIN_SECRET: &str = "RETAINED_QUERY_DOMAIN_SECRET_SENTINEL";
-        const FINGERPRINT_SECRET: &str = "RETAINED_QUERY_FINGERPRINT_SECRET_SENTINEL";
-        const RESPONSE_ID_SECRET: &str = "RETAINED_QUERY_RESPONSE_ID_SECRET_SENTINEL";
-        const MESSAGE_SECRET: &str = "RETAINED_QUERY_MESSAGE_SECRET_SENTINEL";
-
-        let long_value = |marker: &str| format!("{marker}{}", "x".repeat(4096));
-        let content: ResponseContent =
-            ContentType::CertificatesByAddress(ListOfCertificatesByAddress {
-                certificates: vec![CertificatesByAddress {
-                    address: Default::default(),
-                    certificate_summaries: vec![CertificateSummary {
-                        domain: long_value(DOMAIN_SECRET),
-                        fingerprint: long_value(FINGERPRINT_SECRET),
-                    }],
-                }],
-            })
-            .into();
-        let responses = (0..128)
-            .map(|worker_id| {
-                (
-                    worker_id,
-                    WorkerResponse {
-                        id: long_value(RESPONSE_ID_SECRET),
-                        status: ResponseStatus::Ok as i32,
-                        message: long_value(MESSAGE_SECRET),
-                        content: Some(content.clone()),
-                    },
-                )
-            })
-            .collect();
-        let gatherer = DefaultGatherer {
-            ok: 128,
-            errors: 0,
-            responses,
-            expected_responses: 128,
-        };
-
-        let output = format!("{gatherer:?}");
-
-        for secret in [
-            DOMAIN_SECRET,
-            FINGERPRINT_SECRET,
-            RESPONSE_ID_SECRET,
-            MESSAGE_SECRET,
-        ] {
-            assert!(
-                !output.contains(secret),
-                "DefaultGatherer Debug leaked retained response marker {secret}: {output}"
-            );
-        }
-        assert!(
-            output.contains("responses_count: 128"),
-            "DefaultGatherer Debug omitted the retained response count: {output}"
-        );
-        assert!(
-            output.len() <= 512,
-            "DefaultGatherer Debug output is not cardinality-bounded: {} bytes",
-            output.len()
-        );
     }
 
     #[test]
@@ -10459,7 +8631,7 @@ mod tests {
     /// scheduling latitude cannot make waiting until B look like waiting for A.
     ///
     /// To see this pass under a controlled mutation, select the minimum task
-    /// deadline at the `CommandHub::run` poll calculation. Restore the maximum
+    /// deadline at the `CommandHub::turn` poll calculation. Restore the maximum
     /// selector to see the A+B run stop around B and leave no B task pending.
     #[test]
     fn poll_wakes_for_the_earliest_silent_worker_task_deadline() {
@@ -10559,7 +8731,7 @@ mod tests {
     /// get the event is for the loop to serve the queue itself.
     ///
     /// TO SEE THIS RED: delete the call to `flush_pending_audit_events` right
-    /// after `self.finish_ready_tasks(now)` in `CommandHub::run`: the
+    /// after `self.finish_ready_tasks(now)` in `CommandHub::turn`: the
     /// assertion "subscriber never received ..." fires.
     #[test]
     fn task_completion_audit_event_reaches_subscribers_without_a_later_request() {
@@ -10652,7 +8824,7 @@ mod tests {
     /// that gave up from one that was let go. `worker_timeout` is one second,
     /// the deadline the audit proposes for the flush.
     ///
-    /// TO SEE THIS RED: make the `Stopping` branch of `CommandHub::run`
+    /// TO SEE THIS RED: make the `Stopping` branch of `CommandHub::turn`
     /// retain every client with `back_buf` data again regardless of its
     /// deadline: "the main was still waiting ..." fires after 5 seconds. For
     /// the lower bound, make that `retain` closure return `false` for every
@@ -11006,7 +9178,8 @@ mod tests {
     /// the sweep that reaps an expired task. That timeout must not outlast A.
     ///
     /// To SEE THIS RED: select the deadline with `.max()` in
-    /// `CommandHub::next_poll_timeout` — the loop then sleeps until B.
+    /// `TaskTable::next_deadline` (`crates/bin/src/command/tasks.rs`) and drop
+    /// its assertion, which fires first — the loop then sleeps until B.
     #[test]
     fn poll_wakes_up_for_the_earliest_task_deadline() {
         let mut hub = create_test_hub();
@@ -11027,7 +9200,7 @@ mod tests {
                 .scatter_on(RequestType::Status(Status {}).into(), task_id, 1, None);
             task_ids.push(task_id);
         }
-        // What the top of `run` does once per iteration: queued tasks migrate
+        // What the top of `turn` does once per iteration: queued tasks migrate
         // into the hub's task map.
         let queued = std::mem::take(&mut hub.server.queued_tasks);
         hub.tasks.extend(queued);
@@ -11056,8 +9229,9 @@ mod tests {
     /// it; each failed state replay (`load_state`'s parse-error branch, the
     /// only caller) leaked its routes for the life of the main process.
     ///
-    /// To SEE THIS RED: drop the `in_flight.retain` from `Server::cancel_task`
-    /// — the cancelled task's two routes survive the cancellation.
+    /// To SEE THIS RED: drop the `retire_routes_of` from `TaskTable::cancel`
+    /// (`crates/bin/src/command/tasks.rs`) — the cancelled task's two routes
+    /// survive the cancellation.
     #[test]
     fn cancelling_a_task_retires_only_its_response_routes() {
         let mut hub = create_test_hub();
@@ -11626,6 +9800,7 @@ mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(3);
             while !Server::try_reap_worker(
+                &Kernel::default(),
                 hub.server.workers.get_mut(&worker.token).unwrap(),
                 false,
             ) {
@@ -12842,7 +11017,7 @@ mod tests {
         );
 
         hub.on_worker_channel_closed(&worker.token, 0);
-        // `CommandHub::run` sweeps at the top of the iteration that follows
+        // `CommandHub::turn` sweeps at the top of the iteration that follows
         // the close, usually before the `SIGKILL` has landed: a reaper that
         // looks only once, at that sweep, leaves the zombie behind.
         hub.collect_unreferenced_restored_stopped_workers();
@@ -13188,83 +11363,6 @@ mod tests {
     }
 
     #[test]
-    fn task_elapsed_snapshot_includes_time_spent_in_handoff_without_sleeping() {
-        let capture_now = Instant::now();
-        let original_started_at = capture_now
-            .checked_sub(Duration::from_secs(7))
-            .expect("test clock supports seven seconds of history");
-        let snapshot =
-            ElapsedSnapshot::capture(original_started_at, TaskSnapshotTiming { now: capture_now })
-                .expect("elapsed audit timer should snapshot");
-        let restore_now = capture_now
-            .checked_add(Duration::from_secs(5))
-            .expect("test clock supports five seconds in the future");
-
-        let restored_started_at = snapshot
-            .restore(TaskRestoreTiming {
-                now: restore_now,
-                handoff_elapsed: Duration::from_secs(5),
-            })
-            .expect("elapsed audit timer should restore");
-
-        assert_eq!(restored_started_at, original_started_at);
-        assert_eq!(
-            restore_now.duration_since(restored_started_at),
-            Duration::from_secs(12),
-            "audit elapsed time must include the seven pre-freeze seconds and five handoff seconds"
-        );
-    }
-
-    #[test]
-    fn task_deadline_snapshot_spends_handoff_time_and_expires_without_sleeping() {
-        let capture_now = Instant::now();
-        let restore_now = capture_now
-            .checked_add(Duration::from_secs(7))
-            .expect("test clock supports seven seconds in the future");
-        let timing = TaskSnapshotTiming { now: capture_now };
-        let restore_timing = TaskRestoreTiming {
-            now: restore_now,
-            handoff_elapsed: Duration::from_secs(7),
-        };
-
-        let live = DeadlineSnapshot::capture(
-            Some(
-                capture_now
-                    .checked_add(Duration::from_secs(30))
-                    .expect("test clock supports a thirty-second deadline"),
-            ),
-            timing,
-        )
-        .expect("live deadline should snapshot")
-        .restore(restore_timing)
-        .expect("live deadline should restore")
-        .expect("live deadline should remain armed");
-        assert_eq!(live.duration_since(restore_now), Duration::from_secs(23));
-
-        let expired = DeadlineSnapshot::capture(
-            Some(
-                capture_now
-                    .checked_add(Duration::from_secs(5))
-                    .expect("test clock supports a five-second deadline"),
-            ),
-            timing,
-        )
-        .expect("deadline should snapshot")
-        .restore(restore_timing)
-        .expect("deadline should restore")
-        .expect("expired deadline should remain armed");
-        assert_eq!(expired, restore_now);
-
-        assert_eq!(
-            DeadlineSnapshot::capture(None, timing)
-                .expect("unarmed deadline should snapshot")
-                .restore(restore_timing)
-                .expect("unarmed deadline should restore"),
-            None
-        );
-    }
-
-    #[test]
     fn hub_snapshot_clock_precedes_task_capture_and_charges_construction_time() {
         use std::sync::{
             Arc, Mutex,
@@ -13310,6 +11408,8 @@ mod tests {
                             metric_detail_audit: None,
                             clear_master_metrics_on_finish: false,
                             rollback: None,
+                            author: None,
+                            rollback_ticket: None,
                         },
                     )),
                 )))
@@ -13514,7 +11614,7 @@ mod tests {
     ///
     /// TO SEE THIS RED: in `WorkerTask::on_finish`
     /// (`crates/bin/src/command/requests.rs`) pass `None` instead of
-    /// `self.rollback_ticket` to `settle_rollback`, so that every task
+    /// `self.rollback_ticket` to `RollbackLedger::settle_order`, so that every task
     /// dispatches its own inverse as soon as it ends unacknowledged, as before
     /// the ledger: the final assertion finds
     /// `0.0.0.0:8080;stacked.example.com;P/` in `ConfigState::http_fronts`.
@@ -13737,7 +11837,7 @@ mod tests {
     /// not run ahead of the newer order either.
     ///
     /// TO SEE THIS RED: in `scatter_accepted_entry` (`crates/bin/src/command/requests.rs`)
-    /// skip the `server.rollbacks.owe` call (`let ticket = None;`): the replay
+    /// skip the `Server::claim_rollback` call (`let ticket = None;`): the replay
     /// entry reverts on its own when its deadline expires, finds the frontend
     /// already removed, and the removal's inverse puts the frontend back.
     #[test]

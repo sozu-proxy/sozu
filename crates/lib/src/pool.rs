@@ -9,7 +9,7 @@
 use std::{
     cmp,
     io::{self, Read, Write},
-    ops, ptr,
+    ops,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -20,6 +20,9 @@ static BUFFER_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub struct Pool {
     pub inner: poule::Pool<BufferMetadata>,
     pub buffer_size: usize,
+    /// How many buffers to lend before asking the system again for the memory
+    /// that it refused. See [`Self::ceiling`].
+    loans_before_growth: usize,
 }
 
 impl Pool {
@@ -30,7 +33,11 @@ impl Pool {
         );
         let mut inner = poule::Pool::with_extra(maximum, buffer_size);
         inner.grow_to(minimum);
-        let pool = Pool { inner, buffer_size };
+        let pool = Pool {
+            inner,
+            buffer_size,
+            loans_before_growth: 0,
+        };
         // Post-condition: a fresh pool hands out nothing and respects its
         // capacity ceiling. `grow_to(minimum)` may pre-allocate, but never
         // beyond `maximum`, and nothing is checked out yet.
@@ -45,17 +52,38 @@ impl Pool {
     }
 
     /// Buffers that can still be checked out before [`Self::checkout`]
-    /// refuses: the pool's ceiling (`max_buffers`) less what is checked out
+    /// refuses: the pool's `ceiling` less what is checked out
     /// now. Capacity the pool has not grown to yet counts as available, since
     /// `checkout` grows the pool on demand up to that ceiling.
     pub fn available(&self) -> usize {
         let used = self.inner.used();
-        let maximum = self.inner.maximum_capacity();
+        let ceiling = self.ceiling();
         debug_assert!(
-            used <= maximum,
-            "{used} buffers checked out of a pool capped at {maximum}"
+            used <= ceiling,
+            "{used} buffers checked out of a pool capped at {ceiling}"
         );
-        maximum - used
+        ceiling - used
+    }
+
+    /// How many buffers can be checked out at once: `max_buffers`, or the
+    /// buffers there are once the system has refused the memory for more.
+    ///
+    /// The pool asks again after as many loans as it has buffers, rather than
+    /// for each connection of a flood. With all its buffers back, its ceiling
+    /// is `max_buffers` again: a pool of one buffer, too few for a session,
+    /// would otherwise keep the accept gate closed forever.
+    pub(crate) fn ceiling(&self) -> usize {
+        if self.loans_before_growth > 0 && self.inner.used() > 0 {
+            self.inner.capacity()
+        } else {
+            self.inner.maximum_capacity()
+        }
+    }
+
+    /// Puts the pool in the state where the system refused it memory.
+    #[cfg(test)]
+    pub(crate) fn refuse_growth(&mut self) {
+        self.loans_before_growth = self.inner.capacity();
     }
 
     pub fn checkout(&mut self) -> Option<Checkout> {
@@ -63,22 +91,24 @@ impl Pool {
         #[cfg(debug_assertions)]
         self.check_invariants();
         // Snapshot used-count before any growth or checkout so the
-        // post-conditions can assert the exact delta. Read only inside
-        // `debug_assert!` → dead code in release, but it must still compile.
+        // post-conditions can assert the exact delta.
         let used_before = self.inner.used();
 
-        if self.inner.used() == self.inner.capacity()
-            && self.inner.capacity() < self.inner.maximum_capacity()
-        {
-            self.inner.grow_to(std::cmp::min(
-                self.inner.capacity() * 2,
-                self.inner.maximum_capacity(),
-            ));
-            debug!(
-                "growing pool capacity from {} to {}",
-                self.inner.capacity(),
-                std::cmp::min(self.inner.capacity() * 2, self.inner.maximum_capacity())
-            );
+        let (current, ceiling) = (self.inner.capacity(), self.ceiling());
+        if used_before < current {
+            self.loans_before_growth = self.loans_before_growth.saturating_sub(1);
+        } else if current < ceiling {
+            // Twice zero is zero: a pool that preallocates nothing
+            // (`min_buffers = 0`) starts with one buffer.
+            let grown = cmp::min(cmp::max(current * 2, 1), ceiling);
+            debug!("growing pool capacity from {} to {}", current, grown);
+            if let Err(reason) = self.inner.try_grow_to(grown) {
+                error!(
+                    "no memory to grow the buffer pool from {} to {} buffers of {} bytes: {}",
+                    current, grown, self.buffer_size, reason
+                );
+                self.loans_before_growth = cmp::max(current, 1);
+            }
         }
         let capacity = self.buffer_size;
         let buffer_size = self.buffer_size;
@@ -125,16 +155,18 @@ impl Pool {
             None => {
                 // Exhaustion is graceful (never a panic): the used-count must
                 // be unchanged on the failure path. The pool was at its hard
-                // ceiling, so capacity equals maximum_capacity.
+                // ceiling, so capacity equals maximum_capacity, or the system
+                // refused the memory to grow it.
                 debug_assert_eq!(
                     self.inner.used(),
                     used_before,
                     "a failed checkout must not change the used-count"
                 );
-                debug_assert_eq!(
-                    self.inner.capacity(),
-                    self.inner.maximum_capacity(),
-                    "checkout only fails once the pool is grown to its maximum"
+                debug_assert!(
+                    self.inner.capacity() == self.inner.maximum_capacity()
+                        || self.loans_before_growth > 0,
+                    "checkout only fails once the pool is grown to its maximum, \
+                     or when the system refuses the memory to grow it"
                 );
             }
         }
@@ -420,20 +452,11 @@ impl Checkout {
         let end = self.inner.end;
         let data_before = self.available_data();
         if pos > 0 {
-            // SAFETY: src and dst point into the same checkout buffer
-            // (`self.inner.extra`); the slice indexing above bounds-checks
-            // both ranges (`pos..end` and `..length`) against the live
-            // buffer length. `ptr::copy` is overlap-safe.
-            unsafe {
-                let length = end - pos;
-                ptr::copy(
-                    self.inner.extra()[pos..end].as_ptr(),
-                    self.inner.extra_mut()[..length].as_mut_ptr(),
-                    length,
-                );
-                self.inner.position = 0;
-                self.inner.end = length;
-            }
+            // `copy_within` checks both ranges against the buffer and allows
+            // them to overlap.
+            self.inner.extra_mut().copy_within(pos..end, 0);
+            self.inner.position = 0;
+            self.inner.end = data_before;
         }
         // Post-condition: shift relocates the readable window to the front but
         // never changes how many bytes are readable.
@@ -597,21 +620,9 @@ impl Write for Checkout {
 
 impl Read for Checkout {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = cmp::min(self.available_data(), buf.len());
-        // SAFETY: `len = min(available_data, buf.len())`, so the source
-        // range `position..position+len` lies inside `self.inner.extra` and
-        // the destination `buf[..len]` fits the caller's `&mut [u8]`. The
-        // two slices are in different allocations; `ptr::copy` is
-        // overlap-safe regardless.
-        unsafe {
-            ptr::copy(
-                self.inner.extra()[self.inner.position..self.inner.position + len].as_ptr(),
-                buf.as_mut_ptr(),
-                len,
-            );
-            self.inner.position += len;
-        }
-        Ok(len)
+        let len = self.data().read(buf)?;
+        // `consume` also makes room: an empty buffer can always be filled.
+        Ok(self.consume(len))
     }
 }
 
@@ -669,6 +680,17 @@ mod tests {
         let _b1 = pool.checkout().expect("first checkout");
         let _b2 = pool.checkout().expect("second checkout triggers growth");
         let _b3 = pool.checkout().expect("third checkout");
+    }
+
+    /// `min_buffers = 0` preallocates nothing. The pool used to double that
+    /// zero, and never lent a buffer.
+    #[test]
+    fn a_pool_that_preallocates_nothing_lends_up_to_its_maximum() {
+        let mut pool = Pool::with_capacity(0, 3, 256);
+        assert_eq!(pool.available(), 3);
+        let lent: Vec<Checkout> = std::iter::from_fn(|| pool.checkout()).collect();
+        assert_eq!(lent.len(), 3);
+        assert_eq!(pool.available(), 0);
     }
 
     /// Checks a buffer out of a one-buffer pool, so that the same memory comes
@@ -767,6 +789,22 @@ mod tests {
         assert_eq!(&out, b"hello");
     }
 
+    /// `Read` used to leave the free space where it was, behind the bytes that
+    /// it gave: a buffer that had been full was empty, and had no room.
+    #[test]
+    fn a_buffer_that_was_full_has_room_once_it_is_read() {
+        let mut pool = create_test_pool(64, 1);
+        let mut buf = checkout_with_data(&mut pool, &[b'x'; 64]);
+        assert_eq!(buf.available_space(), 0);
+
+        let mut out = [0u8; 64];
+        assert_eq!(buf.read(&mut out).unwrap(), 64);
+        assert_eq!(out, [b'x'; 64]);
+        assert!(buf.empty());
+        assert_eq!(buf.write(b"more").unwrap(), 4);
+        assert_eq!(buf.data(), b"more");
+    }
+
     #[test]
     fn test_consume_and_fill() {
         let mut pool = create_test_pool(1024, 2);
@@ -808,7 +846,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // shift() -- unsafe ptr::copy
+    // shift()
     // -----------------------------------------------------------------------
 
     #[test]

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -23,22 +24,21 @@ use sozu_command_lib::{
 use crate::{
     command::{
         requests::{AuditExtras, AuditResult, audit_emit_inline},
+        rollback::RollbackLedgerSnapshot,
         server::{
-            ClientId, CommandHub, Gatherer, GatheringTask, HubError, InitialStatusVerdict,
-            MessageClient, RequestId, Server, ServerState, SessionId, TaskContainerSnapshot,
-            TaskId, TaskSnapshot, TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId,
-            judge_initial_status,
+            ClientId, CommandHub, HubError, InitialStatusVerdict, MessageClient, Server,
+            ServerState, SessionId, WorkerId, judge_initial_status,
         },
         sessions::{
             ClientSession, ClientSessionSnapshot, ListenerHandoffRecovery, OptionalClient,
             WorkerSessionSnapshot,
         },
+        tasks::{
+            Gatherer, GatheringTask, RequestId, TaskContainerSnapshot, TaskId, TaskSnapshot,
+            TaskSnapshotError, TaskSnapshotTiming, Timeout,
+        },
     },
-    upgrade::{
-        UpgradePayload, fork_main_into_new_main, probe_main_upgrade_candidate,
-        send_upgrade_transfer,
-    },
-    util,
+    upgrade::UpgradePayload,
 };
 use sozu_command_lib::proto::command::EventKind;
 
@@ -1041,7 +1041,7 @@ impl UpgradeWorkerTask {
         abort: String,
     ) {
         let deadline =
-            Instant::now() + Duration::from_secs(server.config.worker_timeout.max(1) as u64);
+            server.now() + Duration::from_secs(server.config.worker_timeout.max(1) as u64);
         Self::finish_replacement_fence(client_token, server, client, workers, deadline, abort);
     }
 
@@ -1075,7 +1075,7 @@ impl UpgradeWorkerTask {
             } else {
                 Self::abort_keeping_old_worker(client_token, server, client, old_worker_id, abort);
             }
-        } else if Instant::now() < deadline {
+        } else if server.now() < deadline {
             server.new_task(
                 Self::job(
                     client_token,
@@ -1202,9 +1202,7 @@ impl UpgradeWorkerTask {
             }),
             Timeout::Default,
         );
-        for (count, request) in requests.into_iter().enumerate() {
-            server.scatter_on(request, task, count, Some(old_worker_id));
-        }
+        server.have_worker_listen(old_worker_id, requests, task, 0);
     }
 
     /// The new worker answered its initial `Status` with `Ok`: only now does
@@ -1278,14 +1276,8 @@ impl UpgradeWorkerTask {
         }
 
         // activate new worker
-        for (count, request) in server
-            .state
-            .generate_activate_requests()
-            .into_iter()
-            .enumerate()
-        {
-            server.scatter_on(request, finish_task, count + 1, Some(new_worker_id));
-        }
+        let requests = server.state.generate_activate_requests();
+        server.have_worker_listen(new_worker_id, requests, finish_task, 1);
     }
 }
 
@@ -1341,7 +1333,7 @@ impl GatheringTask for UpgradeWorkerTask {
         Some(self.client_token)
     }
 
-    fn get_gatherer(&mut self) -> &mut dyn super::server::Gatherer {
+    fn get_gatherer(&mut self) -> &mut dyn Gatherer {
         self
     }
 
@@ -2309,6 +2301,10 @@ pub(crate) struct UpgradeSnapshot {
     /// which is the honest signal. `0` from a main that predates the field.
     #[serde(default)]
     pub events_sequence: u64,
+    /// The orders that may still have to be undone (`Server::rollbacks`). Empty from
+    /// a main that predates the field, whose tasks hold no claim on them either.
+    #[serde(default)]
+    pub rollbacks: RollbackLedgerSnapshot,
 }
 
 /// The old main keeps running after a failed main upgrade: close again what
@@ -2378,8 +2374,10 @@ fn commit_and_wait_for_activation(
         .write_message(&UpgradeHandshake::new(UpgradeStage::Commit, protocol))
         .map_err(|error| format!("failed to send irreversible main-upgrade commit: {error}"))?;
 
-    let message = channel
-        .read_message_blocking_timeout(Some(timeout))
+    let message = hub
+        .server
+        .system
+        .read_handshake(channel, timeout)
         .map_err(|error| format!("replacement main failed after commit: {error}"))?;
     if message.stage() != UpgradeStage::Activated || message.protocol != u32::from(protocol) {
         return Err(format!(
@@ -2395,7 +2393,7 @@ fn commit_and_wait_for_activation(
 /// Under `Type=notify` with `NotifyAccess=main`, as in the packaged units,
 /// systemd takes a notification only from the main PID it knows, which is this
 /// process until it hears otherwise. The `MAINPID=` and `READY=1` that the
-/// replacement sends itself once it runs (`begin_new_main_process`,
+/// replacement sends itself once it runs (`PreparedMain::take_over`,
 /// `crates/bin/src/upgrade.rs`) used to be its first word to systemd, and were
 /// refused: the unit stayed `reloading` after the `RELOADING=1` this process
 /// sent, until systemd's reload timeout. Sent from here, the hand-over is
@@ -2435,16 +2433,18 @@ fn abort_before_commit(
     message: String,
 ) {
     drop(confirmation);
-    util::kill_and_reap_child(new_main_pid, "replacement main");
+    hub.server
+        .system
+        .kill_and_reap(new_main_pid, "replacement main");
     restore_cloexec_after_failed_upgrade(hub);
     close_reload_window_after_failed_upgrade();
     hub.fail_upgrade(client_token, message);
 }
 
 /// Time left before `deadline`, or `None` once it has passed.
-fn time_left(deadline: Instant) -> Option<Duration> {
+fn time_left(hub: &CommandHub, deadline: Instant) -> Option<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(hub.server.now())
         .filter(|left| !left.is_zero())
 }
 
@@ -2460,17 +2460,12 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
         return;
     }
 
-    // The protocol probe and the replacement main both need waitable status.
-    if let Err(error) = util::ensure_waitable_children() {
-        hub.fail_upgrade(client_token, format!("could not reset SIGCHLD: {error}"));
-        return;
-    }
-
+    let system = Rc::clone(&hub.server.system);
     // A candidate that cannot receive protocol 3 is refused here, before any
     // descriptor, key, journal or Hub state changes: there is no fallback to an
     // older transport, since a partial frame in a channel buffer may already
     // hold a protected value.
-    if let Err(error) = probe_main_upgrade_candidate(&hub.server.executable_path) {
+    if let Err(error) = system.probe_new_main(&hub.server.executable_path) {
         hub.fail_upgrade(client_token, error.to_string());
         return;
     }
@@ -2479,7 +2474,7 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
     // One absolute deadline covers the payload write and read, PREPARED,
     // COMMIT and ACTIVATED.
     let handoff_timeout = Duration::from_secs(hub.server.config.worker_timeout.max(1) as u64);
-    let deadline = Instant::now() + handoff_timeout;
+    let deadline = system.now() + handoff_timeout;
 
     let upgrade_data = match hub.generate_upgrade_data(client_token) {
         Ok(data) => data,
@@ -2513,19 +2508,18 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
         );
     }
 
-    let mut new_main =
-        match fork_main_into_new_main(hub.server.executable_path.clone(), &upgrade_data) {
-            Ok(new_main) => new_main,
-            Err(fork_error) => {
-                restore_cloexec_after_failed_upgrade(hub);
-                close_reload_window_after_failed_upgrade();
-                hub.fail_upgrade(
-                    client_token,
-                    format!("Could not start a new main process by forking: {fork_error}"),
-                );
-                return;
-            }
-        };
+    let mut new_main = match system.launch_new_main(&hub.server.executable_path, &upgrade_data) {
+        Ok(new_main) => new_main,
+        Err(fork_error) => {
+            restore_cloexec_after_failed_upgrade(hub);
+            close_reload_window_after_failed_upgrade();
+            hub.fail_upgrade(
+                client_token,
+                format!("Could not start a new main process by forking: {fork_error}"),
+            );
+            return;
+        }
+    };
     // The Hub is still frozen. Use the same worker order as the JSON snapshot
     // to transfer the kernel handles alongside it.
     let exit_handles = upgrade_data
@@ -2544,12 +2538,7 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
     drop(upgrade_data);
     let new_main_pid = new_main.pid;
 
-    let sent = send_upgrade_transfer(
-        &mut new_main.transfer,
-        &mut payload,
-        &exit_handles,
-        deadline,
-    );
+    let sent = system.send_payload(&mut new_main, &mut payload, &exit_handles, deadline);
     drop(payload);
     drop(new_main.transfer);
     if let Err(error) = sent {
@@ -2564,7 +2553,7 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
     }
     let mut fork_confirmation_channel = new_main.confirmation;
 
-    let Some(wait) = time_left(deadline) else {
+    let Some(wait) = time_left(hub, deadline) else {
         abort_before_commit(
             hub,
             client_token,
@@ -2574,8 +2563,8 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
         );
         return;
     };
-    let prepared = fork_confirmation_channel
-        .read_message_blocking_timeout(Some(wait))
+    let prepared = system
+        .read_handshake(&mut fork_confirmation_channel, wait)
         .map_err(|error| error.to_string())
         .and_then(|message| {
             validate_prepared(
@@ -2620,7 +2609,7 @@ pub fn upgrade_main(hub: &mut CommandHub, client_token: Token) {
         }
     }
 
-    let Some(wait) = time_left(deadline) else {
+    let Some(wait) = time_left(hub, deadline) else {
         abort_before_commit(
             hub,
             client_token,
@@ -2650,7 +2639,9 @@ pub(crate) mod tests {
     use std::{
         collections::{HashMap, VecDeque},
         net::SocketAddr,
+        ops::ControlFlow,
         os::fd::IntoRawFd,
+        rc::Rc,
         sync::mpsc,
         thread,
         time::Instant,
@@ -2663,18 +2654,21 @@ pub(crate) mod tests {
     use serde_json::Value;
 
     use super::{
-        LegacyUpgradeData, StagedListeners, UPGRADE_PROTOCOL_V2, UpgradeCounts, UpgradeData,
-        UpgradeHandshake, UpgradeServerState, UpgradeSnapshot, UpgradeStage, UpgradeWorkerProgress,
-        UpgradeWorkerTask, active_listener_manifest, commit_and_wait_for_activation,
-        listener_manifest, reconcile_legacy_listeners, validate_listener_manifest,
-        validate_prepared,
+        LegacyUpgradeData, StagedListeners, UPGRADE_PROTOCOL_V2, UPGRADE_PROTOCOL_V3,
+        UpgradeCounts, UpgradeData, UpgradeHandshake, UpgradeServerState, UpgradeSnapshot,
+        UpgradeStage, UpgradeWorkerProgress, UpgradeWorkerTask, active_listener_manifest,
+        commit_and_wait_for_activation, listener_manifest, reconcile_legacy_listeners,
+        upgrade_main, validate_listener_manifest, validate_prepared,
     };
     use crate::command::{
-        server::{
-            CommandHub, GatheringTask, PeerCred, ServerState, TaskRestoreTiming,
-            TaskSnapshotTiming, WorkerId,
-        },
+        rollback::RollbackLedgerSnapshot,
+        server::{CommandHub, PeerCred, ServerState, WorkerId},
         sessions::ClientSession,
+        system::{
+            PreparedMain, System, UpgradeError,
+            tests::{NEW_MAIN_PID, Scripted, UpgradeFailure, scripted_hub},
+        },
+        tasks::{GatheringTask, TaskRestoreTiming, TaskSnapshotTiming},
     };
     use sozu_command_lib::channel::Channel;
     use sozu_command_lib::{
@@ -2711,6 +2705,7 @@ pub(crate) mod tests {
             boot_generation: 16,
             events_socket_fd: Some(17),
             events_sequence: 18,
+            rollbacks: RollbackLedgerSnapshot::default(),
         })
     }
 
@@ -3057,6 +3052,154 @@ pub(crate) mod tests {
                 .kind(),
             ErrorKind::BrokenPipe,
         );
+    }
+
+    fn upgradable_config() -> Config {
+        Config {
+            worker_timeout: 10,
+            command_buffer_size: 4096,
+            max_command_buffer_size: 65536,
+            ..Config::default()
+        }
+    }
+
+    /// A main process with one client, whose upgrade fails at `failure`, once
+    /// the client has asked for it.
+    fn upgrade_failing_at(
+        failure: Option<UpgradeFailure>,
+    ) -> (Rc<Scripted>, CommandHub, Channel<Request, Response>) {
+        let (system, mut hub) = scripted_hub(upgradable_config());
+        hub.handle_sigterm().expect("the signal is watched");
+        let (peer, accepted) = mio::net::UnixStream::pair().expect("a client");
+        hub.register_client(accepted);
+        system.upgrade_failure.set(failure);
+        let client = hub.only_client_token();
+        upgrade_main(&mut hub, client);
+        (system, hub, Channel::new(peer, 4096, 65536))
+    }
+
+    /// Until COMMIT, whatever goes wrong leaves the old main process in service:
+    /// the new one is killed, the descriptors it would have inherited close on
+    /// `exec` again, and the client is told why.
+    ///
+    /// TO SEE THIS RED: in `abort_before_commit`, delete any of its calls.
+    #[test]
+    fn an_upgrade_that_fails_before_commit_leaves_the_old_main_in_service() {
+        for (failure, reason) in [
+            (UpgradeFailure::Probe, "did not answer the protocol probe"),
+            (UpgradeFailure::Launch, "Could not start a new main process"),
+            (UpgradeFailure::Payload, "truncated payload"),
+            (UpgradeFailure::SlowPayload, "handoff deadline exceeded"),
+            (UpgradeFailure::Prepared, "Timeout is reached: 10s"),
+            (UpgradeFailure::Counts, "unexpected child PREPARED message"),
+            (UpgradeFailure::Sigterm, "SIGTERM is pending"),
+            (UpgradeFailure::SlowPrepared, "handoff deadline exceeded"),
+        ] {
+            let (system, mut hub, mut peer) = upgrade_failing_at(Some(failure));
+            assert_eq!(hub.server.run_state, ServerState::Running, "{failure:?}");
+            assert!(!hub.server.upgrading, "{failure:?}");
+            let killed: &[_] = match failure {
+                UpgradeFailure::Probe | UpgradeFailure::Launch => &[],
+                _ => &[NEW_MAIN_PID],
+            };
+            assert_eq!(*system.killed.borrow(), killed, "{failure:?}");
+            let token = hub.only_client_token();
+            let (_, client) = hub.get_client_mut(&token).expect("the client is there");
+            // SAFETY: F_GETFD only reads a flag of a descriptor the client owns.
+            let flags = unsafe { libc::fcntl(client.channel.fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "{failure:?}");
+            let stops = hub.sigterm_pending().expect("the signal is watched");
+            assert_eq!(stops, failure == UpgradeFailure::Sigterm, "{failure:?}");
+
+            assert_eq!(hub.turn(), ControlFlow::Continue(()), "{failure:?}");
+            peer.handle_events(Ready::READABLE);
+            let answer = crate::command::sessions::extract_messages(&mut peer)
+                .pop()
+                .expect("the client is answered");
+            assert_eq!(answer.status(), ResponseStatus::Failure, "{failure:?}");
+            assert!(answer.message.contains(reason), "{failure:?}: {answer:?}");
+        }
+    }
+
+    /// From COMMIT on, the old main process stops, whether or not the new one
+    /// says that it took over, and leaves the answer to it.
+    ///
+    /// TO SEE THIS RED: in `upgrade_main`, call `abort_before_commit` if
+    /// `commit_and_wait_for_activation` fails.
+    #[test]
+    fn an_upgrade_that_reaches_commit_never_gives_the_service_back() {
+        for failure in [None, Some(UpgradeFailure::Activated)] {
+            let (system, hub, mut peer) = upgrade_failing_at(failure);
+            assert_eq!(hub.server.run_state, ServerState::Stopping, "{failure:?}");
+            assert!(hub.server.upgrading, "{failure:?}");
+            assert!(system.killed.borrow().is_empty(), "{failure:?}");
+            peer.handle_events(Ready::READABLE);
+            let told = crate::command::sessions::extract_messages(&mut peer);
+            assert!(told.is_empty(), "{failure:?}: {told:?}");
+        }
+    }
+
+    /// The new main process watches `SIGTERM` before it answers PREPARED, and
+    /// takes over only once it is told COMMIT.
+    ///
+    /// TO SEE THIS RED: in `PreparedMain::prepare` (`crates/bin/src/upgrade.rs`),
+    /// delete the call to `handle_sigterm`; in `PreparedMain::take_over`, go on
+    /// whatever `read_handshake` returns.
+    #[test]
+    fn a_new_main_takes_over_only_on_commit() {
+        for committed in [true, false] {
+            let (_, mut hub) = scripted_hub(upgradable_config());
+            let (peer, accepted) = mio::net::UnixStream::pair().expect("a client");
+            hub.register_client(accepted);
+            let data = hub
+                .generate_upgrade_data(hub.only_client_token())
+                .expect("a snapshot");
+            // The descriptors that the snapshot names now belong to the new main.
+            std::mem::forget(hub);
+
+            let system = Rc::new(Scripted::default());
+            let (mut old_main, mut confirmation) =
+                Channel::generate(4096, 65536).expect("a pair of channels");
+            confirmation.blocking().expect("a blocking channel");
+            let new_main = PreparedMain::prepare(
+                Rc::clone(&system) as Rc<dyn System>,
+                confirmation,
+                data,
+                None,
+                Vec::new(),
+                UPGRADE_PROTOCOL_V3,
+                None,
+            )
+            .expect("the new main is prepared");
+            assert!(system.sigterm.borrow().is_some(), "the signal is watched");
+            let prepared = old_main.read_message().expect("PREPARED");
+            assert_eq!(prepared.stage(), UpgradeStage::Prepared);
+
+            let mut peer = Channel::<Request, Response>::new(peer, 4096, 65536);
+            if committed {
+                old_main
+                    .write_message(&UpgradeHandshake::new(
+                        UpgradeStage::Commit,
+                        UPGRADE_PROTOCOL_V3,
+                    ))
+                    .expect("COMMIT leaves");
+                let mut hub = new_main.take_over().expect("the new main takes over");
+                let activated = old_main.read_message().expect("ACTIVATED");
+                assert_eq!(activated.stage(), UpgradeStage::Activated);
+                assert_eq!(hub.turn(), ControlFlow::Continue(()));
+                peer.handle_events(Ready::READABLE);
+                let answer = crate::command::sessions::extract_messages(&mut peer)
+                    .pop()
+                    .expect("the client is answered");
+                assert_eq!(answer.status(), ResponseStatus::Ok, "{answer:?}");
+            } else {
+                drop(old_main);
+                assert!(matches!(
+                    new_main.take_over(),
+                    Err(UpgradeError::SendConfirmation { .. })
+                ));
+            }
+        }
     }
 
     #[test]

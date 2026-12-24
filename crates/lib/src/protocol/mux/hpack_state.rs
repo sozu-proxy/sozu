@@ -91,7 +91,7 @@ impl HpackState {
     /// so the next header block opens with the smallest size reached since the
     /// previous block, then this one — see
     /// `Encoder::encode_size_updates_into`
-    /// (`crates/lib/src/protocol/mux/hpack/encoder.rs`).
+    /// (`crates/kawa/src/protocol/h2/hpack/encoder.rs`).
     pub(super) fn set_encoder_max_table_size(&mut self, size: usize) {
         self.encoder.change_max_table_size(size);
     }
@@ -99,7 +99,7 @@ impl HpackState {
     /// Empty the encoder's dynamic table after a block it encoded was
     /// dropped unsent, and answer the maximum size the next block must
     /// signal after a `0` — see `Encoder::reset_table`
-    /// (`crates/lib/src/protocol/mux/hpack/encoder.rs`).
+    /// (`crates/kawa/src/protocol/h2/hpack/encoder.rs`).
     pub(super) fn reset_encoder_table(&mut self) -> usize {
         self.encoder.reset_table()
     }
@@ -165,5 +165,125 @@ impl HpackState {
             self.cookie_buf.shrink_to(retain_size);
         }
         self.decoder.shrink_scratch(retain_size * 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kawa::{
+        Block, BlockConverter, Buffer, Kawa, Kind, Pair, SliceBuffer, StatusLine, Store,
+        h2::hpack::{Decoder, DecoderError, DynamicTable, encode_integer},
+    };
+
+    use super::HpackState;
+    use crate::protocol::mux::{buffer_source::PoolBufferSource, converter::H2ConverterPass};
+
+    type Field = (Vec<u8>, Vec<u8>);
+
+    fn decode(decoder: &mut Decoder, block: &[u8]) -> Result<Vec<Field>, DecoderError> {
+        let mut fields = Vec::new();
+        decoder.decode_with_cb(block, |name, value| {
+            fields.push((name.into_owned(), value.into_owned()));
+        })?;
+        Ok(fields)
+    }
+
+    fn entries(table: &DynamicTable) -> Vec<Field> {
+        table
+            .iter()
+            .map(|(name, value)| (name.to_vec(), value.to_vec()))
+            .collect()
+    }
+
+    fn size_updates(sizes: &[usize]) -> Vec<u8> {
+        let mut expected = Vec::new();
+        for &size in sizes {
+            encode_integer(size, 5, 0x20, &mut expected);
+        }
+        expected
+    }
+
+    /// Issue #1622 on the path the H2 connection takes, with only the calls
+    /// `ConnectionH2::handle_settings_frame` and `ConnectionH2::write_streams`
+    /// (`crates/lib/src/protocol/mux/h2.rs`) make: `HpackState::set_encoder_max_table_size`
+    /// per SETTINGS, the last size mirrored into an `H2ConverterPass`, and one
+    /// `H2BlockConverter` encoding the next response block.
+    ///
+    /// To SEE THIS RED: restore `HpackState::set_encoder_max_table_size` to
+    /// `Encoder::set_max_table_size` and `emit_pending_size_update_if_new_block`
+    /// to the single `encode_integer` it made. The block opens with 4096 alone
+    /// and the decoder keeps the first response's entry.
+    #[test]
+    fn the_h2_converter_signals_the_smallest_table_size_first() {
+        let mut source = PoolBufferSource::new(std::rc::Weak::new());
+        let mut hpack = HpackState::new(&mut source, 4096).expect("scratch buffers");
+        let mut decoder = Decoder::new();
+        decoder.set_max_allowed_table_size(4096);
+
+        let mut respond = |hpack: &mut HpackState, pending: Option<u32>, name: &'static [u8]| {
+            let mut pass = H2ConverterPass::new(
+                16384,
+                b"https",
+                false,
+                hpack.take_converter_buf(),
+                hpack.take_lowercase_buf(),
+                hpack.take_cookie_buf(),
+                pending,
+            );
+            let mut storage = vec![0u8; 1024];
+            let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut storage)));
+            kawa.detached.status_line = StatusLine::Response {
+                version: kawa::Version::V20,
+                code: 200,
+                status: Store::Static(b"200"),
+                reason: Store::Static(b"OK"),
+            };
+            // The closing flags are queued, as the converter requires before it
+            // encodes a field block; the block is read from `out` before them.
+            kawa.blocks.push_back(Block::Flags(kawa::Flags {
+                end_body: false,
+                end_chunk: false,
+                end_header: true,
+                end_stream: true,
+            }));
+            let mut converter = pass.converter(hpack.encoder_mut(), 1, 65535, false, 0);
+            assert!(converter.call(Block::StatusLine, &mut kawa));
+            assert!(converter.call(
+                Block::Header(Pair {
+                    key: Store::Static(name),
+                    val: Store::Static(b"sozu"),
+                }),
+                &mut kawa,
+            ));
+            let block = converter.out.clone();
+            pass.reclaim(converter, &mut Vec::new());
+            assert_eq!(pass.size_update_emitted(), pending.is_some());
+            let (out, lowercase, cookie) = pass.into_buffers();
+            hpack.put_converter_buf(out);
+            hpack.put_lowercase_buf(lowercase);
+            hpack.put_cookie_buf(cookie);
+            let decoded = decode(&mut decoder, &block).expect("the response block decodes");
+            assert_eq!(decoded[1], (name.to_vec(), b"sozu".to_vec()));
+            (block, entries(decoder.table()))
+        };
+
+        let (_, peer_table) = respond(&mut hpack, None, b"x-first");
+        assert_eq!(peer_table.len(), 1, "the first response fills the table");
+
+        // Two SETTINGS before the next block, as `handle_settings_frame` applies
+        // them: the connection's mirror ends up holding the last size only.
+        hpack.set_encoder_max_table_size(0);
+        hpack.set_encoder_max_table_size(4096);
+        let (block, peer_table) = respond(&mut hpack, Some(4096), b"x-second");
+        assert!(
+            block.starts_with(&size_updates(&[0, 4096])),
+            "the block opens with 0, then 4096: {block:02x?}"
+        );
+        assert_eq!(
+            peer_table,
+            entries(hpack.encoder_mut().table()),
+            "the peer's decoder holds what our encoder holds"
+        );
+        assert_eq!(peer_table.len(), 1);
     }
 }

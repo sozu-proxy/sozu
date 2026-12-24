@@ -1146,6 +1146,58 @@ fn test_h1_tolerant_high_byte_method_no_ub() {
     );
 }
 
+// =========================================================================
+// Test 9b: A field name outside ASCII is refused by both parsers
+//
+// A field name is an ASCII token (RFC 9110 §5.1). Under kawa's
+// `tolerant-parsing` feature it could hold the bytes `0xA0..=0xFF`, as a
+// method can, and the line was forwarded as received. Python's
+// `http.server` ends the head at such a line: it answered this request as
+// one without a body, then read `GET /admin` as the next request, which no
+// rule of Sōzu had seen (CWE-444).
+//
+// The oracle is the same for the strict and for the tolerant parser, so
+// this test does not ask `kawa_parser_is_tolerant` which one is linked.
+// =========================================================================
+
+fn try_h1_non_ascii_field_name_rejected(name: &[u8]) -> State {
+    const BODY: &[u8] = b"GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let head = format!(
+        ": 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        BODY.len()
+    );
+    let request = [
+        b"POST /api HTTP/1.1\r\nHost: localhost\r\n",
+        name,
+        head.as_bytes(),
+        BODY,
+    ]
+    .concat();
+    try_h1_bad_authority_rejected("NON-ASCII-FIELD-NAME", &request, "400")
+}
+
+#[test]
+fn test_h1_non_ascii_field_name_is_rejected_by_both_parsers() {
+    for name in [
+        &b"X\xE9"[..],
+        b"\xE9",
+        b"X\xA0",
+        b"Content-Length\xA0",
+        b"X\xFFY",
+    ] {
+        assert_eq!(
+            repeat_until_error_or(
+                2,
+                "H1 security: a field name outside ASCII is refused",
+                || try_h1_non_ascii_field_name_rejected(name),
+            ),
+            State::Success,
+            "field name {}",
+            name.escape_ascii(),
+        );
+    }
+}
+
 /// Shared body for "malformed request must never reach the backend" tests.
 ///
 /// Sets up a single-backend worker, writes the raw request bytes, polls
@@ -2217,6 +2269,130 @@ fn test_h1_te_ows_forwarded_canonically() {
 }
 
 // =========================================================================
+// A Transfer-Encoding that a backend may not read as Sōzu does
+//
+// RFC 9112 §6.1 has a recipient treat as faulty the framing of an HTTP/1.0
+// message that carries a Transfer-Encoding, and forbids a sender to apply
+// chunked twice. kawa frames both on the final coding, so the body is valid
+// chunked for Sōzu and only the guard of `editor.rs::on_request_headers`
+// refuses them. Forwarded as they came, on a backend connection Sōzu keeps
+// open, they leave the backend to choose: Go's `net/http` ignores
+// Transfer-Encoding in HTTP/1.0, reads an empty body and, under
+// `Connection: keep-alive`, takes the chunks for the next request (CWE-444).
+// =========================================================================
+
+/// Requests whose body is well framed for kawa, refused for their coding.
+const FAULTY_TE_CASES: [(&str, &[u8]); 4] = [
+    (
+        "http10-chunked",
+        b"POST /api HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+    ),
+    (
+        "http10-chunked-keep-alive",
+        b"POST /api HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+    ),
+    (
+        "http10-chunked-with-content-length",
+        b"POST /api HTTP/1.0\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+    ),
+    (
+        "chunked-twice",
+        b"POST /api HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+    ),
+];
+
+fn try_h1_faulty_transfer_encoding_refused() -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) = setup_sync_test(
+        "FAULTY-TE",
+        config,
+        listeners,
+        state,
+        front_address,
+        1,
+        false,
+    );
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let mut verdict = State::Success;
+    for (label, request) in FAULTY_TE_CASES {
+        let mut stream = raw_connect(front_address);
+        stream
+            .write_all(request)
+            .unwrap_or_else(|e| panic!("{label}: write request: {e}"));
+        if !assert_attack_not_forwarded(label, &mut backend, Duration::from_millis(300)) {
+            println!("{label}: FAIL — the request reached the backend");
+            verdict = State::Fail;
+            break;
+        }
+        // One 400 for the whole of it, then the end of the connection: what
+        // follows the head must not be read as a second request.
+        let mut response = Vec::new();
+        let closed = stream.read_to_end(&mut response).is_ok();
+        let response = String::from_utf8_lossy(&response);
+        if !closed
+            || !response.starts_with("HTTP/1.1 400 ")
+            || response.matches("HTTP/1.1 ").count() != 1
+        {
+            println!("{label}: FAIL — expected one 400 and a close ({closed}), got {response:?}");
+            verdict = State::Fail;
+            break;
+        }
+        println!("{label}: refused with one 400");
+    }
+
+    // An HTTP/1.0 request that frames its body with a Content-Length passes.
+    if matches!(verdict, State::Success) {
+        backend
+            .set_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong");
+        let mut stream = raw_connect(front_address);
+        stream
+            .write_all(b"POST /api HTTP/1.0\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nHello")
+            .expect("write the HTTP/1.0 request with a Content-Length");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut accepted = false;
+        while !accepted && Instant::now() < deadline {
+            accepted = backend.accept(0);
+        }
+        let forwarded = if accepted {
+            backend_drain(&mut backend, 0, Duration::from_millis(300))
+        } else {
+            String::new()
+        };
+        if accepted {
+            backend.send(0);
+        }
+        let response = raw_read(&mut stream);
+        if !forwarded.ends_with("\r\n\r\nHello")
+            || !matches!(&response, Some(r) if r.starts_with("HTTP/1.1 200") && r.contains("pong"))
+        {
+            println!(
+                "http10-content-length: FAIL — forwarded {forwarded:?}, answered {response:?}"
+            );
+            verdict = State::Fail;
+        }
+    }
+
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+    verdict
+}
+
+#[test]
+fn test_h1_faulty_transfer_encoding_refused() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1 security: Transfer-Encoding in an HTTP/1.0 request, or chunked listed twice, is answered 400 and never forwarded",
+            try_h1_faulty_transfer_encoding_refused,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
 // Test 13a: chunked request trailers cannot carry spoofed forwarding headers
 //
 // RFC 9110 §6.5.1: a trailer field must not carry routing or
@@ -2434,8 +2610,8 @@ fn try_h1_trailer_fields_dropped(kind: &str, trailers: &str, split: TrailerSplit
 }
 
 /// A chunked request pipelined behind a keep-alive `GET` in the same write
-/// is parsed by the keep-alive branch of `ConnectionH1::writable`
-/// (`crates/lib/src/protocol/mux/h1.rs`), not by `ConnectionH1::readable`, once the
+/// is parsed by the keep-alive branch of `ConnectionH1::handle_write`
+/// (`crates/lib/src/protocol/mux/h1.rs`), not by `ConnectionH1::handle_read`, once the
 /// first response is written: its trailer section must be filtered there
 /// too.
 fn try_h1_pipelined_trailer_fields_dropped(kind: &str, trailers: &str) -> State {
@@ -2786,7 +2962,7 @@ fn test_h1_trailer_field_limit_exceeded_rejected_split() {
 // so the close can only come from the incomplete request.
 // =========================================================================
 
-/// This test no longer goes red when the block of `ConnectionH1::readable`
+/// This test no longer goes red when the block of `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) that ends the linked backend stream before
 /// the `Position::Server` arm answers 400 is removed: since
 /// sozu-proxy/sozu#1721, the incomplete request closes the client session,

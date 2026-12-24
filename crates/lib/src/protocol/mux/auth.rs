@@ -20,7 +20,7 @@
 //! the standard 401 response. We never panic on hostile input.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use kawa::{Block, Pair, Store};
+use kawa::field::compare_no_case;
 use sozu_command_lib::basic_auth::{
     AuthorizedHash, PasswordDigest, legacy_entry, parse_authorized_hash, password_digest,
     salted_entry,
@@ -28,7 +28,6 @@ use sozu_command_lib::basic_auth::{
 use subtle::ConstantTimeEq;
 
 use super::GenericHttpStream;
-use crate::protocol::http::parser::compare_no_case;
 
 /// Built-in default for the maximum length, in bytes, of a base64-decoded
 /// `Authorization: Basic` payload. RFC 7617 does not impose a limit, but
@@ -73,23 +72,10 @@ fn max_decoded_credential_bytes() -> usize {
 /// Find the first `Authorization` header value in the front kawa.
 ///
 /// Returns the raw bytes of the header value. Header names are matched
-/// case-insensitively per RFC 9110 §5.1. Returns `None` when no header is
-/// present, when the header has been elided (`Store::Empty`), or when the
-/// value's underlying bytes can't be resolved against the kawa buffer.
+/// case-insensitively per RFC 9110 §5.1. Returns `None` when no such header
+/// is present, elided ones included.
 pub fn extract_authorization_header(kawa: &GenericHttpStream) -> Option<Vec<u8>> {
-    let buf = kawa.storage.buffer();
-    for block in &kawa.blocks {
-        if let Block::Header(Pair { key, val }) = block {
-            if matches!(key, Store::Empty) {
-                continue;
-            }
-            let key_bytes = key.data(buf);
-            if compare_no_case(key_bytes, b"authorization") {
-                return Some(val.data(buf).to_vec());
-            }
-        }
-    }
-    None
+    kawa.header(b"authorization").map(ToOwned::to_owned)
 }
 
 /// Decode a `Basic <token>` value into its username and the SHA-256 of its

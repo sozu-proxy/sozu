@@ -4,6 +4,7 @@ use std::{collections::VecDeque, io::IoSlice};
 
 use log::warn;
 
+use crate::field::compare_no_case;
 use crate::storage::{AsBuffer, BlockConverter, Buffer};
 
 /// Intermediate representation for both H1 and H2 protocols
@@ -54,6 +55,53 @@ impl<T: AsBuffer> Kawa<T> {
         }
     }
 
+    /// Every Store that reads from the Buffer reads bytes that it holds: none that was
+    /// released, and none that is still to come. Checked after every change, and compiled out in
+    /// release.
+    #[cfg(debug_assertions)]
+    pub(crate) fn check_invariants(&self) {
+        let (from, to) = (self.storage.start, self.storage.end);
+        let check = |store: &Store| {
+            if let Store::Slice(slice) | Store::Detached(slice) = store {
+                let start = slice.start as usize;
+                let end = start + slice.len();
+                debug_assert!(
+                    from <= start && end <= to,
+                    "a Store reads bytes {start}..{end} of a Buffer that holds {from}..{to}"
+                );
+            }
+        };
+        for block in &self.out {
+            if let OutBlock::Store(store) = block {
+                check(store);
+            }
+        }
+        for block in &self.blocks {
+            match block {
+                Block::Header(Pair { key, val }) => [key, val].into_iter().for_each(check),
+                Block::ChunkHeader(ChunkHeader { length }) => check(length),
+                Block::Chunk(Chunk { data }) => check(data),
+                Block::StatusLine | Block::Cookies | Block::Flags(_) => {}
+            }
+        }
+        for Pair { key, val } in &self.detached.jar {
+            [key, val].into_iter().for_each(check);
+        }
+        match &self.detached.status_line {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => [method, authority, path, uri].into_iter().for_each(check),
+            StatusLine::Response { status, reason, .. } => {
+                [status, reason].into_iter().for_each(check)
+            }
+            StatusLine::Unknown => {}
+        }
+    }
+
     /// Synchronize back every Store that reads from the Buffer with its underlying data.
     /// This is necessary after a Buffer::shift.
     ///
@@ -73,6 +121,8 @@ impl<T: AsBuffer> Kawa<T> {
             crumb.push_left(amount);
         }
         self.detached.status_line.push_left(amount);
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     /// Convert Kawa representation from Blocks to a protocol specific representation in out.
@@ -93,6 +143,32 @@ impl<T: AsBuffer> Kawa<T> {
             }
         }
         converter.finalize(self);
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+    }
+
+    /// The header lines still in blocks, in order, as name and value. Elided lines are left out,
+    /// since no converter writes them, and the fields of a trailer section are included.
+    ///
+    /// The H1 parser keeps the authority and the crumbs of a request apart from its header lines
+    /// (see DetachedBlocks): the `Host` and `Cookie` of a header section are not found here. In a
+    /// trailer section they are fields like any other, and they are.
+    pub fn header_lines(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let buffer = self.storage.buffer();
+        self.blocks.iter().filter_map(move |block| match block {
+            Block::Header(header) if !header.is_elided() => Some((
+                header.key.data(buffer),
+                header.val.data_opt(buffer).unwrap_or_default(),
+            )),
+            _ => None,
+        })
+    }
+
+    /// The value of the first header line named `name`, in any case, among header_lines.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.header_lines()
+            .find(|(key, _)| compare_no_case(key, name))
+            .map(|(_, value)| value)
     }
 
     /// Return a vector of IoSlices collecting every bytes from the out vector up to its end or a
@@ -149,9 +225,31 @@ impl<T: AsBuffer> Kawa<T> {
         self.storage.consume(can_consume);
 
         if self.storage.should_shift() {
-            let amount = self.storage.shift() as u32;
-            self.push_left(amount);
+            self.shift();
+        } else {
+            self.make_room();
         }
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+    }
+
+    /// Make room in a full Buffer, unless the next write is about to. `consume` does it, and a
+    /// caller should before it reads: its read may have filled the Buffer since.
+    ///
+    /// Past half of the Buffer, `consume` shifts it anyway. Short of that it counts on the next
+    /// write to release more, and there is none when nothing waits in out: the Buffer then
+    /// holds a head that is not whole, or blocks whose converter waits for what follows them,
+    /// as an HTTP/2 converter does for the last of the trailers. Without room for it, what
+    /// they wait for never comes.
+    pub fn make_room(&mut self) {
+        if self.out.is_empty() && self.storage.is_full() {
+            self.shift();
+        }
+    }
+
+    fn shift(&mut self) {
+        let amount = self.storage.shift() as u32;
+        self.push_left(amount);
     }
 
     /// Returns how much leading bytes from the Buffer are useless, meaning not referenced by
@@ -164,47 +262,22 @@ impl<T: AsBuffer> Kawa<T> {
         // request line may come from a Host header that follows other headers. The leftmost
         // reference is therefore the lowest offset over every Store left in out, not the
         // offset of the first one.
-        let mut has_slice = false;
-        let mut leftmost = usize::MAX;
-        for block in &self.out {
-            match block {
-                OutBlock::Store(Store::Slice(slice)) => {
-                    has_slice = true;
-                    leftmost = leftmost.min(slice.start as usize);
-                }
-                // A Detached slice reads from the Buffer too. It can lower the result,
-                // never raise it.
-                OutBlock::Store(Store::Detached(slice)) => {
-                    leftmost = leftmost.min(slice.start as usize);
-                }
-                _ => {}
-            }
-        }
+        let out = self.out.iter().filter_map(|block| match block {
+            OutBlock::Store(store) => store.buffer_offset(),
+            OutBlock::Delimiter => None,
+        });
         // So do the Stores that are not in out yet: the blocks a converter left, the crumbs of
         // the cookie jar and the fields of the status line. They are newer than out and usually
         // sit further in the Buffer, but nothing guarantees it, and `push_left` rebases them
         // with the rest: none of them may be left below the amount the Buffer is shifted by.
-        // Like a Detached slice, they can lower the result, never raise it.
         let queued = self
             .blocks
             .iter()
             .filter_map(Block::leftmost_ref)
             .chain(self.detached.jar.iter().filter_map(Pair::leftmost_ref))
-            .chain(self.detached.status_line.leftmost_ref())
-            .min();
-        if let Some(queued) = queued {
-            leftmost = leftmost.min(queued);
-        }
-        if has_slice {
-            return leftmost;
-        }
-        let unreferenced = if self.blocks.is_empty() {
-            // conservative estimate
-            self.storage.head
-        } else {
-            self.storage.start
-        };
-        unreferenced.min(leftmost)
+            .chain(self.detached.status_line.leftmost_ref());
+        // Nothing references what is not parsed yet, and it is not useless.
+        out.chain(queued).fold(self.storage.head, usize::min)
     }
 
     pub fn push_block(&mut self, block: Block) {
@@ -250,9 +323,12 @@ impl<T: AsBuffer> Kawa<T> {
         self.blocks.is_empty() && self.out.is_empty()
     }
 
-    /// Completely reset the Kawa state and storage.
+    /// Completely reset the Kawa state, for the next message.
+    ///
+    /// The storage is kept, because it may already hold the start of that message. It also keeps
+    /// the bytes of the message dropped here, until the next call to [`Kawa::consume`], if only
+    /// with 0.
     pub fn clear(&mut self) {
-        // self.storage.clear();
         self.blocks.clear();
         self.out.clear();
         self.detached.jar.clear();

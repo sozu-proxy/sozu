@@ -17,16 +17,37 @@ rust-version = "1.98.0"
 publish = false
 
 [dependencies]
+# `Socket` (`src/socket.rs`) registers with mio and is the stream of a `Channel`.
+mio = { workspace = true, features = ["os-poll", "net"] }
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
 moonpool-sim = { workspace = true }
 # moonpool-walk draws random sequences of actions for a core that has no I/O.
 moonpool-walk = { workspace = true }
 # Read `seeds/known-failing.toml`.
 serde = { workspace = true, features = ["derive"] }
+# The readiness words that `src/net.rs` gives, and for the harnesses the proto types
+# (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and MetricDetailLevel
+# that tests/metrics_lease_sim.rs reads from sozu-lib's metrics::Aggregator.
+sozu-command-lib = { workspace = true }
+# The cores under test, and the `Network` and `Transport` that `src/net.rs`
+# implements. A provider so that sozu-lib resolves one and compiles: only
+# `tests/certificate_walk.rs` touches TLS. It is the workspace default,
+# `crypto-aws-lc-rs`, so a `--workspace` build, which unifies this dependency's
+# features with the other members', links one rustls provider instead of adding
+# ring to aws-lc-rs.
+sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
 toml = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# `src/net/linux.rs` compares the simulated sockets with real ones.
+libc = { workspace = true }
+socket2 = { workspace = true }
+# What `tests/client_sim.rs` drives: the client with its pool, over a stream of
+# its own, on Tokio's clock, which `test-util` can pause.
+bb8 = { workspace = true }
+sozu-client = { workspace = true, features = ["unpooled"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"] }
 # The two sources a request ULID is built from. `tests/h2_simulation.rs`
 # supplies both so the ids the core mints are a pure function of the campaign
 # seed: `StdRng::seed_from_u64` replaces the OS-seeded `Context::request_id_rng`,
@@ -34,14 +55,27 @@ async-trait = { workspace = true }
 # `sozu-lib` already depends on both, and this crate is `publish = false`.
 rand = { workspace = true }
 rusty_ulid = { workspace = true }
-# A provider only so sozu-lib resolves one and compiles: no simulated core
-# touches TLS. It is the workspace default, `crypto-aws-lc-rs`, so a
-# `--workspace` build, which unifies this dev-dependency's features with the
-# other members', links one rustls provider instead of adding ring to aws-lc-rs.
-sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
-# proto types (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and
-# MetricDetailLevel for tests/metrics_lease_sim.rs, which drives sozu-lib's
-# metrics::Aggregator directly and inspects its query() output.
-sozu-command-lib = { workspace = true }
+# The `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
+rustls = { workspace = true }
+# The table of the sessions of a worker, which `tests/tcp_session_walk.rs` builds.
+slab = { workspace = true }
+# The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
+# jemalloc nor a second rustls provider: the harnesses share one build.
+sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }
+# The length of the messages that this harness sends, and the form that a hot
+# upgrade gives to a session, or to a whole state (`tests/certificate_walk.rs`).
+prost = { workspace = true }
+serde_json = { workspace = true }
+# The buffer pool that `tests/pool_walk.rs` walks.
+poule = { workspace = true }
+# Holds the buffers of the HTTP sessions in `tests/checkout_walk.rs`, and
+# parses what `tests/kawa_h1_walk.rs` writes. With the features that `sozu-lib`
+# picks: Cargo builds it once for both.
+kawa = { workspace = true, features = ["rc-alloc"] }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.
 tempfile = { workspace = true }
+
+[features]
+# `tests/kawa_h1_walk.rs` over the HTTP/1.1 parser that also takes the bytes
+# 0xA0 to 0xFF, a choice made at compile time. Off by default, as in Sōzu.
+tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]

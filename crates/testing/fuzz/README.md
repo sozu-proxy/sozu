@@ -94,7 +94,7 @@ arbitrary input. Each call exercises:
 
 Bug class defended: the length-confusion family of CVEs where a malformed
 length field could cause an under- or over-read of the body slice. The
-in-tree `ensure_frame_size!` macro (`crates/lib/src/protocol/mux/parser.rs`) was
+in-tree `ensure_frame_size!` macro (`crates/kawa/src/protocol/h2/parser.rs`) was
 extracted as part of the same hardening pass; the fuzzer is the regression
 gate that keeps it honest.
 
@@ -115,7 +115,7 @@ profiles, and the same bytes through the Huffman decoder alone:
 
 Bug class defended: header-block oversize, incomplete-update, table resize
 edge cases, Huffman padding and EOS. The fuzzer covers the worst-case shapes
-that the in-tree HPACK consumer (`crates/lib/src/protocol/mux/pkawa.rs`) routes
+that the in-tree HPACK consumer (`crates/kawa/src/protocol/h2/headers.rs`) routes
 into the decoder.
 
 ### 2.2b `fuzz_hpack_roundtrip`
@@ -478,8 +478,8 @@ Until ClusterFuzzLite is added, the existing safety nets are:
 - CI's dedicated `fuzz` job (§6.1), running the four originally-wired
   targets for 300 s each before a merge, in the merge queue;
 - the local `cargo +nightly fuzz run` workflow documented in §3, run by
-  reviewers when touching `crates/lib/src/protocol/mux/parser.rs`,
-  `crates/lib/src/protocol/mux/pkawa.rs`, `crates/lib/src/protocol/mux/serializer.rs`,
+  reviewers when touching `crates/kawa/src/protocol/h2/parser.rs`,
+  `crates/kawa/src/protocol/h2/headers.rs`, `crates/kawa/src/protocol/h2/serializer.rs`,
   `crates/lib/src/protocol/udp/`, `crates/lib/src/protocol/tcp_preread/`, or
   `crates/command/src/channel.rs` (`fuzz_command_channel`, not yet CI-wired — run
   it manually until it is, see §6.1);
@@ -493,9 +493,9 @@ Until ClusterFuzzLite is added, the existing safety nets are:
 - `crates/testing/e2e/src/tests/fuzz_tests.rs` — ordinary `#[test]` smoke wrappers (no
   `#[ignore]`) that exercise all four targets for a bounded time during
   `cargo test`, skipping gracefully when nightly / `cargo-fuzz` are absent.
-- `crates/lib/src/protocol/mux/parser.rs` — the H2 frame parser the
+- `crates/kawa/src/protocol/h2/parser.rs` — the H2 frame parser the
   `fuzz_frame_parser` target drives.
-- `crates/lib/src/protocol/mux/pkawa.rs` — in-tree HPACK consumer; the
+- `crates/kawa/src/protocol/h2/headers.rs` — in-tree HPACK consumer; the
   `fuzz_hpack_decoder` and `fuzz_hpack_roundtrip` targets verify the
   in-tree `hpack` module it relies on.
 - `crates/lib/src/protocol/mux/LIFECYCLE.md` — context for the framing rules

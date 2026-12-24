@@ -3,7 +3,7 @@
 //! This module provides a connection manager over Sōzu channel
 
 use std::{
-    os::fd::{AsRawFd, RawFd},
+    io::{ErrorKind, Read},
     path::PathBuf,
 };
 
@@ -14,10 +14,13 @@ use sozu_command_lib::{
     proto::command::{Request, Response},
     ready::Ready,
 };
-use tokio::io::{Interest, Ready as TokioReady, unix::AsyncFd};
+use tokio::io::Interest;
 use tracing::{debug, error};
 
-use crate::socket;
+use crate::{
+    socket,
+    transport::{AsyncChannel, Transport, UnixTransport},
+};
 
 // -----------------------------------------------------------------------------
 // Error
@@ -71,63 +74,40 @@ impl TryFrom<&PathBuf> for ConnectionProperties {
 // -----------------------------------------------------------------------------
 // ConnectionManager
 
-#[derive(Debug)]
-struct ChannelIo {
-    channel: Channel<Request, Response>,
-}
-
-impl AsRawFd for ChannelIo {
-    fn as_raw_fd(&self) -> RawFd {
-        self.channel.fd()
-    }
-}
-
-/// A Sōzu channel registered with Tokio's I/O driver.
+/// A Sōzu channel that Tokio watches.
 ///
-/// The inner channel is intentionally private: replacing it while its file
-/// descriptor is registered would violate [`AsyncFd`]'s safety contract.
+/// The inner channel is intentionally private: replacing it while its stream is
+/// registered would violate the safety contract of [`Transport::register`].
 #[derive(Debug)]
-pub struct Connection {
-    io: AsyncFd<ChannelIo>,
+pub struct Connection<T: Transport = UnixTransport> {
+    io: T::Channel,
     reusable: bool,
 }
 
-impl Connection {
-    pub(crate) fn new(mut channel: Channel<Request, Response>) -> Result<Self, Error> {
+impl<T: Transport> Connection<T> {
+    pub(crate) fn new(mut channel: Channel<Request, Response, T::Stream>) -> Result<Self, Error> {
         channel.nonblocking().map_err(Error::NonBlocking)?;
-        let io = ChannelIo { channel };
 
-        // SAFETY: `io` owns the channel and therefore its open socket. Its
-        // `AsRawFd` implementation always returns that socket's descriptor,
-        // and no API can replace or close the private channel while `AsyncFd`
-        // owns it. `AsyncFd` deregisters the descriptor before dropping `io`.
-        let io =
-            unsafe { AsyncFd::register_with_interest(io, Interest::READABLE | Interest::WRITABLE) }
-                .map_err(|error| {
-                    let (_, cause) = error.into_parts();
-                    Error::Register(cause)
-                })?;
+        // SAFETY: `io` is private to this module, which replaces neither the
+        // channel nor its stream.
+        let io = unsafe { T::register(channel) }.map_err(Error::Register)?;
 
         Ok(Self { io, reusable: true })
     }
 
     pub(crate) async fn write_message(&mut self, request: &Request) -> Result<(), ChannelError> {
         self.reusable = false;
-        self.io.get_mut().channel.write_message(request)?;
+        self.io.channel_mut().write_message(request)?;
 
-        while self.io.get_ref().channel.back_buf.available_data() > 0 {
-            let mut ready = self
-                .io
-                .ready_mut(Interest::WRITABLE)
+        while self.io.channel().back_buf.available_data() > 0 {
+            self.io
+                .when_ready(Interest::WRITABLE, |channel| {
+                    channel.handle_events(Ready::WRITABLE);
+                    let written = channel.writable();
+                    (written, channel.back_buf.available_data() == 0)
+                })
                 .await
-                .map_err(ChannelError::Write)?;
-            let channel = &mut ready.get_inner_mut().channel;
-            channel.handle_events(Ready::WRITABLE);
-            channel.writable()?;
-
-            if channel.back_buf.available_data() > 0 {
-                ready.clear_ready_matching(TokioReady::WRITABLE);
-            }
+                .map_err(ChannelError::Write)??;
         }
 
         Ok(())
@@ -135,65 +115,94 @@ impl Connection {
 
     pub(crate) async fn read_message(&mut self) -> Result<Response, ChannelError> {
         loop {
-            match self.io.get_mut().channel.read_message() {
+            match self.io.channel_mut().read_message() {
                 Ok(response) => return Ok(response),
                 Err(ChannelError::NothingRead) => {}
                 Err(error) => return Err(error),
             }
 
-            let mut ready = self
+            let read = self
                 .io
-                .ready_mut(Interest::READABLE)
+                .when_ready(Interest::READABLE, |channel| {
+                    channel.handle_events(Ready::READABLE);
+                    let read = channel.readable();
+                    // `Channel::readable` also stops when its bounded front buffer
+                    // is full. Preserve Tokio's readiness in that case so the
+                    // buffered frames can be decoded before reading the socket
+                    // again, even though no new edge may arrive.
+                    (read, channel.readiness.is_readable())
+                })
                 .await
                 .map_err(ChannelError::Read)?;
-            let read_result = {
-                let channel = &mut ready.get_inner_mut().channel;
-                channel.handle_events(Ready::READABLE);
-                channel.readable()
-            };
-            if ready.get_inner().channel.readiness.is_readable() {
-                // `Channel::readable` also stops when its bounded front buffer
-                // is full. Preserve Tokio's readiness in that case so the
-                // buffered frames can be decoded before reading the socket
-                // again, even though no new edge may arrive.
-                ready.retain_ready();
-            } else {
-                ready.clear_ready_matching(TokioReady::READABLE);
-            }
 
-            match read_result {
+            match read {
                 Ok(_) => {}
+                // Sōzu may answer, then close: the answer is in the buffer.
                 Err(ChannelError::NoByteToRead) => {
-                    return match ready.get_inner_mut().channel.read_message() {
+                    return match self.io.channel_mut().read_message() {
                         Ok(response) => Ok(response),
                         Err(ChannelError::NothingRead) => Err(ChannelError::NoByteToRead),
                         Err(error) => Err(error),
                     };
                 }
+                // A reset says that Sōzu closed before it had read the whole request,
+                // and it answers none before that. So a message in the buffer is not
+                // the answer.
                 Err(error) => return Err(error),
             }
         }
     }
 
     pub(crate) fn mark_reusable(&mut self) -> bool {
-        let readiness = self.io.get_ref().channel.readiness;
+        let readiness = self.io.channel().readiness;
         self.reusable =
             !(readiness.is_error() || readiness.is_hup() || readiness.is_write_closed());
         self.reusable
     }
 
-    fn socket_error(&mut self) -> Result<Option<std::io::Error>, std::io::Error> {
-        self.io.get_mut().channel.sock.take_error()
+    /// Check that the connection can serve a request: Sōzu keeps it open, and
+    /// nothing is left on it. A connection that fails is never reusable again.
+    ///
+    /// A [`Response`] does not say which request it answers, so the client takes
+    /// the next one that comes. One that is here before the request is sent answers
+    /// something else. One that comes later cannot be told from the answer.
+    pub(crate) fn check_idle(&mut self) -> Result<(), std::io::Error> {
+        let channel = self.io.channel_mut();
+        let left = match channel.front_buf.available_data() {
+            // The socket does not block. An error that it holds comes out here too.
+            0 => channel.sock.read(&mut [0]),
+            unread => Ok(unread),
+        };
+        let error = match left {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => error,
+            Ok(0) => {
+                std::io::Error::new(ErrorKind::ConnectionAborted, "Sōzu closed the connection")
+            }
+            Ok(_) => std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Sōzu sent a message that answers no request",
+            ),
+        };
+
+        self.reusable = false;
+        if error.kind() == ErrorKind::ConnectionAborted {
+            debug!("Sōzu closed an idle connection");
+        } else {
+            error!(error = error.to_string(), "connexion to sōzu has errors");
+        }
+        Err(error)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ConnectionManager {
+pub struct ConnectionManager<T: Transport = UnixTransport> {
     opts: ConnectionProperties,
+    transport: T,
 }
 
-impl ManageConnection for ConnectionManager {
-    type Connection = Connection;
+impl<T: Transport> ManageConnection for ConnectionManager<T> {
+    type Connection = Connection<T>;
     type Error = Error;
 
     #[tracing::instrument(skip_all)]
@@ -202,11 +211,11 @@ impl ManageConnection for ConnectionManager {
             path = self.opts.socket.display().to_string(),
             "Connect to Sōzu' socket"
         );
-        let sock = socket::connect(&self.opts.socket)
+        let sock = socket::connect_over(&self.transport, &self.opts.socket)
             .await
             .map_err(Error::Connect)?;
 
-        Connection::new(Channel::new(
+        Connection::new(Channel::with_stream(
             sock,
             self.opts.buffer_size,
             self.opts.max_buffer_size,
@@ -217,39 +226,25 @@ impl ManageConnection for ConnectionManager {
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         // We do not perform a ping-pong message as we know that the unix socket
         // is working if it is present.
-        //
-        // We only check that the socket behind the connection has no error.
-        match conn.socket_error() {
-            Ok(Some(err)) | Err(err) => {
-                error!(error = err.to_string(), "connexion to sōzu has errors");
-                Err(Error::SocketError(err))
-            }
-            Ok(None) => Ok(()),
-        }
+        conn.check_idle().map_err(Error::SocketError)
     }
 
     #[tracing::instrument(skip_all)]
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        if !conn.reusable {
-            return true;
-        }
-
-        // Check if the connection could be reused by the connection pool.
-        //
-        // We only check that the socket behind the connection has no error.
-        match conn.socket_error() {
-            Ok(Some(err)) | Err(err) => {
-                error!(error = err.to_string(), "connexion to sōzu has errors");
-                true
-            }
-            Ok(None) => false,
-        }
+        !conn.reusable || conn.check_idle().is_err()
     }
 }
 
 impl ConnectionManager {
     #[tracing::instrument(skip_all)]
     pub fn new(opts: ConnectionProperties) -> Self {
-        Self { opts }
+        Self::with_transport(opts, UnixTransport)
+    }
+}
+
+impl<T: Transport> ConnectionManager<T> {
+    /// Open the connections over `transport`.
+    pub fn with_transport(opts: ConnectionProperties, transport: T) -> Self {
+        Self { opts, transport }
     }
 }

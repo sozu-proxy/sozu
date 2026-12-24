@@ -18,7 +18,7 @@ use rusty_ulid::Ulid;
 use socket2::{Domain, Protocol, Socket, Type};
 use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette, ready::Ready};
 
-use crate::metrics::names;
+use crate::{metrics::names, transport::Network};
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerBindError {
@@ -128,6 +128,21 @@ pub trait SocketHandler {
     fn session_ulid(&self) -> Option<Ulid> {
         None
     }
+    /// Bytes the kernel has taken from this handler since it was built
+    /// (wrapping), or `None` for a handler that does not count them.
+    ///
+    /// This is what tells a peer that still reads, however slowly, from one
+    /// that stopped (`Mux::client_stopped_reading`,
+    /// `crates/lib/src/protocol/mux/mod.rs`). What [`Self::socket_write`]
+    /// accepts does not: a TLS handler buffers part of it while the peer
+    /// reads nothing.
+    fn bytes_sent(&self) -> Option<usize> {
+        None
+    }
+    /// Give up on what this handler still holds for its peer: from then on
+    /// [`Self::socket_wants_write`] reports nothing to flush. Nothing to do
+    /// for a handler that keeps nothing back.
+    fn discard_pending(&mut self) {}
 }
 
 /// Format the socket-layer log prefix `[<session_ulid_or_->]\tSOCKET\tSession(
@@ -268,7 +283,7 @@ fn log_socket_module_prefix(
 ///
 /// The returned error, when there is one, is a transport failure the caller
 /// logs with its socket context; the result is then [`SocketResult::Error`].
-fn plain_socket_read<R: Read>(
+pub(crate) fn plain_socket_read<R: Read>(
     stream: &mut R,
     buf: &mut [u8],
 ) -> (usize, SocketResult, Option<std::io::Error>) {
@@ -370,7 +385,7 @@ fn tcp_socket_read(
 /// [`tcp_socket_read`] does for [`plain_socket_read`]. Its counters are
 /// already bumped.
 #[derive(Debug)]
-enum PlainWriteFault {
+pub(crate) enum PlainWriteFault {
     /// The write loop ran [`MAX_LOOP_ITERATIONS`] times without settling.
     LoopLimit,
     /// The socket failed with something other than `WouldBlock`, a reset, a
@@ -408,7 +423,7 @@ fn plain_write_error(e: std::io::Error) -> (SocketResult, Option<PlainWriteFault
 /// so it must neither end the write as `WouldBlock`, which no edge would
 /// follow, nor as `Error`, which closes the session. The retry counts against
 /// [`MAX_LOOP_ITERATIONS`] like every other pass of the loop.
-fn plain_socket_write<W: Write>(
+pub(crate) fn plain_socket_write<W: Write>(
     stream: &mut W,
     buf: &[u8],
 ) -> (usize, SocketResult, Option<PlainWriteFault>) {
@@ -453,7 +468,7 @@ fn plain_socket_write<W: Write>(
 /// Body of [`tcp_socket_write_vectored`], generic over the transport so tests
 /// can script what each write answers. One `writev(2)`, retried at once when
 /// the kernel interrupts it (`EINTR`), as [`plain_socket_write`] retries.
-fn plain_socket_write_vectored<W: Write>(
+pub(crate) fn plain_socket_write_vectored<W: Write>(
     stream: &mut W,
     bufs: &[std::io::IoSlice],
 ) -> (usize, SocketResult, Option<PlainWriteFault>) {
@@ -606,6 +621,9 @@ pub struct SessionTcpStream {
     /// the `peer=` slot in `log_socket_module_prefix`, falling back to a
     /// live lookup when `None`.
     pub configured_peer: Option<SocketAddr>,
+    /// Bytes the kernel has taken from this handler (wrapping). See
+    /// [`SocketHandler::bytes_sent`].
+    bytes_sent: usize,
 }
 
 impl SessionTcpStream {
@@ -614,7 +632,23 @@ impl SessionTcpStream {
             stream,
             session_ulid,
             configured_peer,
+            bytes_sent: 0,
         }
+    }
+
+    /// Start to connect to a backend on `network`, on behalf of the session
+    /// `session_ulid`. The connection keeps `address`, so that SOCKET log lines
+    /// fired on ECONNREFUSED (or any failed async `connect()`) can still render
+    /// `peer=<backend>`: `getpeername(2)` returns ENOTCONN in that state, exactly
+    /// when the operator needs to know which backend it is.
+    pub fn dial(
+        network: &impl Network<Stream = TcpStream>,
+        session_ulid: Ulid,
+        address: SocketAddr,
+        unix_path: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let stream = network.dial(address, unix_path)?;
+        Ok(Self::new(stream, session_ulid, Some(address)))
     }
 }
 
@@ -629,21 +663,25 @@ impl SocketHandler for SessionTcpStream {
     }
 
     fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        tcp_socket_write(
+        let (size, result) = tcp_socket_write(
             &mut self.stream,
             buf,
             Some(self.session_ulid),
             self.configured_peer,
-        )
+        );
+        self.bytes_sent = self.bytes_sent.wrapping_add(size);
+        (size, result)
     }
 
     fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-        tcp_socket_write_vectored(
+        let (size, result) = tcp_socket_write_vectored(
             &mut self.stream,
             bufs,
             Some(self.session_ulid),
             self.configured_peer,
-        )
+        );
+        self.bytes_sent = self.bytes_sent.wrapping_add(size);
+        (size, result)
     }
 
     fn socket_ref(&self) -> &TcpStream {
@@ -678,6 +716,10 @@ impl SocketHandler for SessionTcpStream {
     fn session_ulid(&self) -> Option<Ulid> {
         Some(self.session_ulid)
     }
+
+    fn bytes_sent(&self) -> Option<usize> {
+        Some(self.bytes_sent)
+    }
 }
 
 pub struct FrontRustls {
@@ -696,6 +738,10 @@ pub struct FrontRustls {
     /// [`SocketHandler::socket_wants_write`] stops reporting the records
     /// rustls still holds: no write can deliver them, so they must neither
     /// keep the session open nor wait for a WRITABLE edge that will not come.
+    ///
+    /// [`SocketHandler::discard_pending`] sets it too, for a peer that is
+    /// still there but stopped reading: the session closes without waiting
+    /// for it.
     pub peer_reset: bool,
     /// `process_new_packets` failed on this connection: a corrupt record, a
     /// fatal alert, a protocol violation. rustls keeps that error for good,
@@ -717,9 +763,20 @@ pub struct FrontRustls {
     /// What the read path may assume about `stream`'s receive queue from one
     /// [`SocketHandler::socket_read`] call to the next. See [`RecvMemory`].
     pub recv_memory: RecvMemory,
+    /// Bytes of TLS records the kernel has taken since the mux drives this
+    /// connection (wrapping). See [`SocketHandler::bytes_sent`].
+    pub bytes_sent: usize,
 }
 
 impl FrontRustls {
+    /// [`flush_tls`] on this connection's own socket, counting in
+    /// `bytes_sent` what the kernel took.
+    fn flush_records(&mut self) -> std::io::Result<usize> {
+        let taken = flush_tls(&mut self.session, &mut self.stream)?;
+        self.bytes_sent = self.bytes_sent.wrapping_add(taken);
+        Ok(taken)
+    }
+
     /// Record that the event loop delivered `events` for `stream`: whatever a
     /// `recv` proved before, bytes may have arrived since. The HTTPS session
     /// calls it for every event on its frontend token, whatever its state
@@ -1294,7 +1351,7 @@ impl SocketHandler for FrontRustls {
             }
 
             loop {
-                match flush_tls(&mut self.session, &mut self.stream) {
+                match self.flush_records() {
                     Ok(0) => {
                         //can_write = false;
                         break;
@@ -1335,7 +1392,7 @@ impl SocketHandler for FrontRustls {
         // is never called.
         if !is_error && !is_closed && can_write && self.session.wants_write() {
             loop {
-                match flush_tls(&mut self.session, &mut self.stream) {
+                match self.flush_records() {
                     Ok(0) => break,
                     Ok(_) => {}
                     Err(e) => match e.kind() {
@@ -1490,7 +1547,7 @@ impl SocketHandler for FrontRustls {
             // caller can consume and retry with adjusted slices.
             if buffered_size > 0 && buffered_size < total_len {
                 loop {
-                    match flush_tls(&mut self.session, &mut self.stream) {
+                    match self.flush_records() {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(e) => match e.kind() {
@@ -1523,7 +1580,7 @@ impl SocketHandler for FrontRustls {
             }
 
             loop {
-                match flush_tls(&mut self.session, &mut self.stream) {
+                match self.flush_records() {
                     Ok(0) => {
                         break;
                     }
@@ -1558,7 +1615,7 @@ impl SocketHandler for FrontRustls {
 
         if !is_error && !is_closed && can_write && self.session.wants_write() {
             loop {
-                match flush_tls(&mut self.session, &mut self.stream) {
+                match self.flush_records() {
                     Ok(0) => break,
                     Ok(_) => {}
                     Err(e) => match e.kind() {
@@ -1652,6 +1709,14 @@ impl SocketHandler for FrontRustls {
         // wanting to write — a peer FIN still allows flushing TLS plaintext
         // buffered in rustls (half-close).
         !self.peer_reset && self.session.wants_write()
+    }
+
+    fn bytes_sent(&self) -> Option<usize> {
+        Some(self.bytes_sent)
+    }
+
+    fn discard_pending(&mut self) {
+        self.peer_reset = true;
     }
 
     fn socket_ref(&self) -> &TcpStream {
@@ -3106,7 +3171,7 @@ pub(crate) mod rustls_read_tests {
     }
 
     /// A settled TLS 1.3 server session and the client that feeds it.
-    fn handshaken_pair() -> (ServerConnection, rustls::ClientConnection) {
+    pub(crate) fn handshaken_pair() -> (ServerConnection, rustls::ClientConnection) {
         let (mut server, mut client) = fresh_pair(Vec::new());
         for _ in 0..16 {
             if !client.is_handshaking() && !server.is_handshaking() && !client.wants_write() {
@@ -3645,6 +3710,7 @@ pub(crate) mod rustls_read_tests {
             session_ulid: Ulid::generate(),
             configured_peer: None,
             recv_memory: RecvMemory::default(),
+            bytes_sent: 0,
         }
     }
 
@@ -3714,6 +3780,99 @@ pub(crate) mod rustls_read_tests {
         );
     }
 
+    /// A loopback connection: the non-blocking end a handler writes to, and
+    /// the blocking one of its peer.
+    fn connected_pair() -> (TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("test listener must bind to a loopback port");
+        let stream = std::net::TcpStream::connect(
+            listener
+                .local_addr()
+                .expect("test listener must report its local address"),
+        )
+        .expect("loopback connect must complete");
+        stream
+            .set_nonblocking(true)
+            .expect("mio requires a nonblocking stream");
+        let (peer, _) = listener.accept().expect("loopback accept must complete");
+        (TcpStream::from_std(stream), peer)
+    }
+
+    /// Write to `handler` until the kernel refuses more, its peer reading
+    /// nothing, then close it and let the peer read all there is: the raw
+    /// bytes it gets are the ones `bytes_sent` counted. Once
+    /// `discard_pending` was called, the handler has nothing left to flush.
+    fn assert_bytes_sent_is_what_the_peer_reads(
+        mut handler: impl SocketHandler,
+        mut peer: std::net::TcpStream,
+    ) {
+        let page = [b'x'; 32 * 1024];
+        let (head, body) = page.split_at(100);
+        let mut vectored = false;
+        loop {
+            let (_, result) = if vectored {
+                handler.socket_write_vectored(&[
+                    std::io::IoSlice::new(head),
+                    std::io::IoSlice::new(body),
+                ])
+            } else {
+                handler.socket_write(&page)
+            };
+            vectored = !vectored;
+            if result != SocketResult::Continue {
+                assert_eq!(result, SocketResult::WouldBlock);
+                break;
+            }
+        }
+        handler.discard_pending();
+        assert!(!handler.socket_wants_write());
+
+        let sent = handler.bytes_sent();
+        drop(handler);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received)
+            .expect("the peer must read to the end");
+        assert_eq!(sent, Some(received.len()));
+    }
+
+    /// `SessionTcpStream::bytes_sent` counts what the kernel took.
+    ///
+    /// TO SEE THIS RED: drop the count from one of its two write methods.
+    #[test]
+    fn a_tcp_handler_counts_the_bytes_its_peer_reads() {
+        let (stream, peer) = connected_pair();
+        assert_bytes_sent_is_what_the_peer_reads(
+            SessionTcpStream::new(stream, Ulid::generate(), None),
+            peer,
+        );
+    }
+
+    /// `FrontRustls::bytes_sent` counts the records the kernel took: neither
+    /// the plaintext they carry, nor what rustls holds back.
+    ///
+    /// TO SEE THIS RED: call `flush_tls` in place of
+    /// `FrontRustls::flush_records` in the main loop of one of its two write
+    /// methods.
+    #[test]
+    fn a_tls_handler_counts_the_bytes_its_peer_reads() {
+        let (stream, peer) = connected_pair();
+        let (session, _client) = handshaken_pair();
+        assert_bytes_sent_is_what_the_peer_reads(
+            FrontRustls {
+                stream,
+                session,
+                peer_disconnected: false,
+                peer_reset: false,
+                tls_fatal: false,
+                session_ulid: Ulid::generate(),
+                configured_peer: None,
+                recv_memory: RecvMemory::default(),
+                bytes_sent: 0,
+            },
+            peer,
+        );
+    }
+
     /// A settled TLS frontend over a socket whose connection the kernel
     /// refused: its first write answers `ECONNREFUSED`, which no arm but the
     /// generic one names.
@@ -3758,6 +3917,7 @@ pub(crate) mod rustls_read_tests {
             session_ulid: Ulid::generate(),
             configured_peer: None,
             recv_memory: RecvMemory::default(),
+            bytes_sent: 0,
         }
     }
 

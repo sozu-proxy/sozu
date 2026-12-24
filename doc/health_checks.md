@@ -116,7 +116,8 @@ has already sent on each readiness event (the socket is edge-triggered, so
 bytes left unread would raise no further event) and buffers at most 4096 bytes
 of response before reaching its verdict, interim responses included: a backend
 that sends, say, a `103 Early Hints` with more than about 4 KB of headers
-before its final status fails the probe.
+before its final status fails the probe. A final status that ends within these
+4096 bytes is judged, however the response is cut into packets.
 
 Setting both a non-zero `expected_status` and `accepted_statuses` is refused
 when the configuration is loaded or sent, so one never silently overrides the
@@ -128,6 +129,10 @@ A check fails when:
 - The check times out (`TCP` mode: the connection is not established within
   `timeout` seconds; `HTTP` mode: no response within `timeout` seconds)
 - `HTTP` mode only: the response status code is not accepted
+- `HTTP` mode only: the status line of an HTTP/1.1 response is not valid UTF-8,
+  because its reason phrase is in Latin-1 for instance. The proxy refuses such a
+  response as well, and answers `502`. Built with the `tolerant-http1-parser`
+  feature, Sōzu accepts it in both cases
 
 ### Effect on load balancing
 
@@ -337,7 +342,7 @@ value_file = "/run/secrets/sozu-probe-authorization"
 | --------------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------- |
 | `mode`                | string   | `"HTTP"` | `"HTTP"` probes `uri` and judges the status; `"TCP"` only checks that the TCP connection is established.        |
 | `uri`                 | string   | `"/"`    | `HTTP` mode: the path to request (e.g. `/livez`, `/healthz`, `/readyz`). Must start with `/`. Ignored in `TCP`. |
-| `interval`            | u32      | `10`     | Seconds between check cycles for this cluster.                                                                  |
+| `interval`            | u32      | `10`     | Seconds between check cycles for this cluster. Sōzu adds a fixed offset to it, less than a fifth of the interval and different for each cluster, so that clusters are not all probed at once. |
 | `timeout`             | u32      | `5`      | Seconds to wait for the connection (`TCP`) or the response (`HTTP`) before marking the check as failed.         |
 | `healthy_threshold`   | u32      | `3`      | Consecutive successes required to transition from unhealthy to healthy.                                         |
 | `unhealthy_threshold` | u32      | `3`      | Consecutive failures required to transition from healthy to unhealthy.                                          |
@@ -498,7 +503,8 @@ Stops health checking for the given cluster. All backends in the cluster are
 reset to healthy and resume receiving traffic immediately, including those a
 probe had marked DOWN; probes still in flight are dropped, so none can mark a
 backend DOWN after the reset. The `backend.available` gauge of such a backend
-returns to `1` with it, unless its retry policy still holds it down. Adding the
+returns to `1` with it, unless its retry policy still holds it down, and
+`health_check.healthy_backends` counts all the backends again. Adding the
 cluster again without a health check
 (`sozu cluster add` on the existing id) has the same effect. The protected
 header values held for the cluster are dropped with the health check. The
@@ -722,11 +728,11 @@ header names and order are kept. If it carries fingerprints of a foreign epoch,
 a name alone never activates a value. While the exact ordered metadata lacks its
 values, the health check sends no probe, and the complete ordered header list
 must match the restored metadata, name for name and fingerprint for fingerprint,
-before it does. Each skipped probe is counted by `health_check.missing_secret`;
-it is neither a success nor a failure, and the backend routing is not changed by
-it. In `health-check list`, the epoch (the third colon-separated field of a
-fingerprint) of such a header differs from the one of headers provided since the
-start.
+before it does. Each skipped cycle is counted once by
+`health_check.missing_secret`; it is neither a success nor a failure, and the
+backend routing is not changed by it. In `health-check list`, the epoch (the
+third colon-separated field of a fingerprint) of such a header differs from the
+one of headers provided since the start.
 
 There are two ways to provide the values again, and they differ. An operator or
 controller can explicitly re-inject the exact ordered headers with
@@ -789,10 +795,10 @@ Sōzu exposes the following health check metrics:
 | ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `health_check.success`          | counter | Total number of successful health check responses.                                                                                                                                                                                                                                                                                                  |
 | `health_check.failure`          | counter | Total number of failed health check attempts.                                                                                                                                                                                                                                                                                                       |
-| `health_check.missing_secret`   | counter | Probes not sent because the health check names [custom headers](#custom-request-headers) whose values this worker does not hold. Neither a success nor a failure.                                                                                                                                                                                   |
+| `health_check.missing_secret`   | counter | Check cycles that sent no probe because the health check names [custom headers](#custom-request-headers) whose values this worker does not hold. Neither a success nor a failure.                                                                                                                                                                   |
 | `health_check.up`               | counter | Number of healthy transitions (unhealthy → healthy).                                                                                                                                                                                                                                                                                                |
 | `health_check.down`             | counter | Number of unhealthy transitions (healthy → unhealthy).                                                                                                                                                                                                                                                                                              |
-| `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open). The label was missing in earlier releases and per-cluster values overwrote each other. |
+| `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open), and once more when the health check is removed. The label was missing in earlier releases and per-cluster values overwrote each other. |
 
 The cross-cluster availability story (`cluster.available_backends`,
 `cluster.total_backends`, `cluster.no_available_backends`,

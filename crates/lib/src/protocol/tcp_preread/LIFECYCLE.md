@@ -170,7 +170,7 @@ metric surface can never silently drop a reason).
 | `EchOuterAbsent` | `encrypted_client_hello` (`0xfe0d`) present but no usable outer SNI | ECH-enabled client hiding the real SNI in the encrypted inner hello — distinguished from `NoSni` because it is a different operational signal (see below) |
 | `SniUnmatched` | Normalized SNI matched no route in the trie | Client requested a hostname with no configured TCP frontend |
 | `AlpnUnmatched` | SNI matched a route, but no entry's `AlpnMatcher` accepted the client's offered ALPN (and no `Any` catch-all present) | Client's ALPN offer doesn't overlap any `--alpn` set on that `(address, sni)` |
-| `ProxyHeaderInvalid` | The PROXY-v2 header itself failed to parse | `expect_proxy = true` on a listener not actually receiving PPv2 from its LB |
+| `ProxyHeaderInvalid` | The PROXY-v2 header itself failed to parse, or is all there and too short for the addresses of its family | `expect_proxy = true` on a listener not actually receiving PPv2 from its LB |
 | `FrontClosed` | Frontend closed before a decision was reached | Bare TCP health check (SYN/ACK/FIN, no bytes — silent, no metric, see §9) or a genuine mid-preread abort (bytes seen — metered) |
 
 `NoSni` vs. `EchOuterAbsent` is a deliberate operational distinction

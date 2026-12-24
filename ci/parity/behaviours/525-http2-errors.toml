@@ -1,0 +1,94 @@
+family = "HTTP/2, errors and default answers"
+note = "What a stream receives when its request fails."
+
+[[behaviour]]
+name = "The HTTP/2 error codes keep their RFC numbers and names, in both directions"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_h2_error_as_str_roundtrip",
+  "sozu_lib::protocol::mux::parser::tests::test_h2_error_from_str",
+  "sozu_lib::protocol::mux::parser::tests::test_h2_error_try_from_valid",
+]
+
+[[behaviour]]
+name = "An HTTP/2 error number or name that no RFC defines is told apart from the known ones"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_h2_error_from_str",
+  "sozu_lib::protocol::mux::parser::tests::test_h2_error_try_from_invalid",
+]
+
+[[behaviour]]
+name = "Each stream in error gets exactly one RST_STREAM, which carries its first error"
+tests = [
+  "sozu_lib::protocol::mux::h2_control_tx::tests::test_enqueue_rst_into_bumps_total_for_distinct_ids",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::test_enqueue_rst_into_dedupe_does_not_rearm_writable",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::test_enqueue_rst_into_populates_queue_and_dedupe",
+]
+
+[[behaviour]]
+name = "A stream whose message failed inside Sōzu is reset with one RST_STREAM(INTERNAL_ERROR)"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_initialize_emits_rst_stream_on_error_phase",
+]
+
+[[behaviour]]
+name = "A message whose encoded headers exceed the maximum header list size is replaced by one RST_STREAM(INTERNAL_ERROR)"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::an_oversized_block_dropped_after_encoding_keeps_the_peer_table_in_sync",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_aborts_on_header_budget_overrun",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_finalize_commits_oversized_abort",
+]
+
+[[behaviour]]
+name = "Nothing of a message is sent after the RST_STREAM that replaced it"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_aborts_on_header_budget_overrun",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_finalize_commits_oversized_abort",
+]
+
+[[behaviour]]
+name = "A response Sōzu ends in error is sent to the client without waiting for another event"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_forcefully_terminate_answer_arms_event_and_interest",
+]
+
+[[behaviour]]
+name = "A default answer (404 or 502) ends its own stream only: the connection stays open without a GOAWAY and serves streams beside it and after it"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_default_answer_502_spares_other_streams",
+  "sozu_e2e::tests::h2_tests::test_h2_default_answer_terminates_stream",
+]
+
+[[behaviour]]
+name = "The worker survives a request to a cluster that has a custom 503 answer and no backend"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_custom_error_page_rendering"]
+
+[[behaviour]]
+name = "An HTTP/2 request whose backends are all unreachable never gets a success status"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_error_response_no_backend"]
+
+[[behaviour]]
+name = "A :path or :authority that is not valid UTF-8 gets a 400 and never reaches a backend"
+tests = [
+  "sozu_e2e::tests::h2_unreadable_target_tests::test_h2_unreadable_path_or_authority_is_a_400",
+]
+
+[[behaviour]]
+name = "An HTTP/2 backend response with a malformed :status gives the client a 502 or a reset, never a 200"
+tests = ["sozu_e2e::tests::h2_security_header_injection::test_h2_invalid_status_rejected"]
+
+[[behaviour]]
+name = "An HTTP/2 backend answering 101 gives an HTTP/1.1 client a 502 on a connection that stays open"
+tests = ["sozu_e2e::tests::h2_security_header_injection::test_h2_backend_101_is_a_bad_gateway"]
+
+[[behaviour]]
+name = "An HTTP/2 backend response to GET that ends with its headers but declares a content-length gives the client a 502"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_end_stream_keeps_the_backend_content_length",
+]
+
+[[behaviour]]
+name = "A frontend that answers directly ends its own stream only: the connection stays open and serves the other streams"
+tests = [
+  "sozu_e2e::tests::frontend_answer_tests::test_answer_h2c_with_and_without_data",
+  "sozu_e2e::tests::frontend_answer_tests::test_answer_https_h2_multiplexed",
+]

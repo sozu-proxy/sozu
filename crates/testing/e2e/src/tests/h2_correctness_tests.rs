@@ -35,12 +35,13 @@ use std::{
 };
 
 use sozu_command_lib::{
-    config::ListenerBuilder,
+    config::{DEFAULT_BUFFER_SIZE, ListenerBuilder},
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, ListenerType, RequestHttpFrontend,
         SocketAddress, request::RequestType,
     },
 };
+use sozu_lib::protocol::mux::hpack::Decoder;
 
 use crate::{
     mock::{
@@ -48,7 +49,13 @@ use crate::{
         raw_h2_stall_backend::RawH2StallBackend, sync_backend::Backend as SyncBackend,
     },
     sozu::worker::Worker,
-    tests::{State, h2_utils::*, provide_port, repeat_until_error_or, tests::create_local_address},
+    tests::{
+        State,
+        h2_hpack_tests::{decode_responses, read_until_done},
+        h2_utils::*,
+        provide_port, repeat_until_error_or,
+        tests::create_local_address,
+    },
 };
 
 // ============================================================================
@@ -2435,7 +2442,7 @@ fn test_h2_incremental_round_robin_closes_every_stream() {
 /// default since Chrome 107) must drain its full response body promptly.
 ///
 /// With only one stream in the urgency-0 incremental bucket, the round-robin
-/// yield in `H2BlockConverter::call` (`crates/lib/src/protocol/mux/converter.rs`)
+/// yield in `H2BlockConverter::call` (`crates/kawa/src/protocol/h2/converter.rs`)
 /// has no peer to rotate to; yielding strands the stream because
 /// `ConnectionH2::finalize_write` (`crates/lib/src/protocol/mux/h2.rs`) removes
 /// `Ready::WRITABLE` on a clean drain when `expect_write.is_none()`.
@@ -2583,7 +2590,7 @@ fn test_h2_solo_incremental_drains_fully() {
 /// Firefox does not emit `priority: u=0, i` by default, so any truncation
 /// observable on this shape lives outside the RFC 9218 solo-bucket fix in
 /// the incremental-yield branch of `H2BlockConverter::call`
-/// (`crates/lib/src/protocol/mux/converter.rs`).
+/// (`crates/kawa/src/protocol/h2/converter.rs`).
 fn build_get_headers_no_priority() -> Vec<u8> {
     vec![
         0x82, // :method GET (indexed)
@@ -2725,7 +2732,7 @@ fn setup_single_h1_backend_listener(
 
 /// Firefox shape: no `priority` header, H1 backend with Content-Length,
 /// 80 892 bytes (HAR-exact value from Sébastien Brunat's 2026-04-23 AM
-/// report). Exercises `ConnectionH1::readable`
+/// report). Exercises `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) on the write path — the site where C1
 /// (`signal_pending_write` missing on `Ready::WRITABLE` insert)
 /// historically parked large asset deliveries.
@@ -2793,7 +2800,7 @@ fn test_h2_firefox_shape_h1_cl_drains_fully() {
 /// Chrome shape: `priority: u=0, i`, H1 backend with Content-Length,
 /// 100 KiB. Locks in the RFC 9218 solo-bucket fix (the incremental-yield
 /// branch of `H2BlockConverter::call` in
-/// `crates/lib/src/protocol/mux/converter.rs`, commit `f6c02912`) on the
+/// `crates/kawa/src/protocol/h2/converter.rs`, commit `f6c02912`) on the
 /// H1-backend code path — the existing
 /// `test_h2_solo_incremental_drains_fully` uses an H2 backend via
 /// `setup_h2_test_with_large_bodies`, which internally spawns
@@ -2859,7 +2866,7 @@ fn test_h2_chrome_shape_h1_cl_drains_fully() {
 
 /// PHP/Apache shape: chunked + per-chunk `flush()` cadence from
 /// [`ChunkedFlushH1Backend`], 312 215 bytes (HAR-exact `big.svg`). Pre-C1
-/// fix this would park because `ConnectionH1::readable`
+/// fix this would park because `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) flipped `Ready::WRITABLE` on the peer
 /// without `signal_pending_write()` and edge-triggered epoll never
 /// re-fired for the queued bytes. Post-fix the stream drains within 5 s.
@@ -3259,7 +3266,7 @@ fn test_h2_coalesced_chrome_firefox_streams_drain() {
 //   yield with no `expect_write`. Fixed by `3f9f5e38`, which scopes the
 //   count per urgency bucket and looks it up per-stream by urgency —
 //   today `ReadyIncrementalCensus` in `mux/h2_scheduler.rs`.
-// * **Bug 1 (H1→H2 wake-gap)**: `ConnectionH1::readable`
+// * **Bug 1 (H1→H2 wake-gap)**: `ConnectionH1::handle_read`
 //   (`crates/lib/src/protocol/mux/h1.rs`) wraps the Linked-peer
 //   `signal_pending_write()` call inside `if kawa.is_main_phase()`.
 //   kawa 0.6.8 `storage/repr.rs` declares `Terminated` as a main-phase
@@ -3420,7 +3427,7 @@ fn test_h2_mixed_urgency_incremental_solo_drains() {
 /// sōzu's H1 reader at `mux/h1.rs` receives headers+body in a single
 /// `socket_read` cycle. `kawa::h1::parse` transitions kawa from
 /// `Headers` → `Body` → `Terminated` within one call. At the
-/// `kawa.is_main_phase()` guard of `ConnectionH1::readable`
+/// `kawa.is_main_phase()` guard of `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`), `kawa.is_main_phase() == false` after
 /// the transition, so the Linked-peer `signal_pending_write()` call inside
 /// that guard is skipped. The close-delimited fallback in the same method
@@ -4661,6 +4668,143 @@ fn test_h2_http10_close_delimited_body_ends_stream_at_backend_close() {
                 "HTTP/1.0 200 OK\r\n\r\nabcd",
                 4,
             ),
+        ),
+        State::Success
+    );
+}
+
+/// A response whose `Transfer-Encoding` ends with an empty element is chunked:
+/// the recipient of a list ignores its empty elements (RFC 9110 §5.6.1). Sozu
+/// took it for a close-delimited one, so the chunk sizes were a part of the body
+/// that the client received.
+#[test]
+fn test_h2_chunked_body_behind_an_empty_coding_is_decoded() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a chunked body whose codings end with an empty one is decoded",
+            || try_h2_body_complete_at_backend_close(
+                "H2-EMPTY-CODING",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+                4,
+            ),
+        ),
+        State::Success
+    );
+}
+
+/// Chunked responses of a keep-alive H1 backend whose trailers do not end in
+/// sozu's buffer, on successive streams of one H2 connection. Each reaches
+/// the client whole, trailers included.
+///
+/// Trailers go to an H2 client in one header block, which waits for their
+/// end. With a trailer line waiting, sozu used to keep the body in its buffer
+/// even once it had left, so the end of the trailers found no room and was
+/// not read. The stream ended at `back_timeout`, with RST_STREAM.
+///
+/// TO SEE THIS RED: in `Kawa::leftmost_ref`
+/// (`crates/kawa/src/storage/repr.rs`), return `storage.start` when `out` is
+/// empty and `blocks` is not. For the long trailers alone, make
+/// `Kawa::make_room` do nothing.
+fn try_h2_trailers_cut_by_the_end_of_the_buffer_arrive() -> State {
+    let name = "H2-TRAILERS-CUT";
+    let (worker, front_port, back_address) = setup_single_h1_backend_listener(name, None);
+    let mut backend = SyncBackend::new(format!("{name}-BACKEND"), back_address, "");
+    backend.connect();
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake_with_initial_window(&mut tls, 1_000_000);
+    // `read_until_done` ends with a read that finds nothing.
+    tls.sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let framing = head.len() + "0000\r\n\r\n0\r\n".len();
+    let first_line = "x-first: 1\r\n";
+    let mut decoder = Decoder::new();
+    let mut success = true;
+    // The length of the second trailer, and the bytes of the trailers that end
+    // the buffer.
+    let cases = [
+        (20, first_line.len()),
+        (20, first_line.len() + 15),
+        (
+            20,
+            first_line.len() + "x-second: ".len() + 20 + "\r\n\r".len(),
+        ),
+        // More than half of the buffer, so less than half for the body.
+        (12_000, 9_000),
+    ];
+    for (index, (length, cut)) in cases.into_iter().enumerate() {
+        let sid = 2 * index as u32 + 1;
+        let second = "2".repeat(length);
+        let size = DEFAULT_BUFFER_SIZE as usize - framing - cut;
+        let response = format!(
+            "{head}{size:04x}\r\n{}\r\n0\r\n{first_line}x-second: {second}\r\n\r\n",
+            "d".repeat(size)
+        );
+
+        let headers = H2Frame::headers(sid, build_get_headers_no_priority(), true, true);
+        tls.write_all(&headers.encode()).unwrap();
+        tls.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while index == 0 && !backend.accept(0) && Instant::now() < deadline {}
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") && Instant::now() < deadline {
+            request += &backend.receive(0).unwrap_or_default();
+        }
+        backend.set_response(response.as_str());
+        let sent = backend.send(0);
+
+        let frames = read_until_done(&mut tls, &[sid], Duration::from_secs(5));
+        let body: usize = frames
+            .iter()
+            .filter(|(kind, _, stream, _)| *kind == H2_FRAME_DATA && *stream == sid)
+            .map(|(.., payload)| payload.len())
+            .sum();
+        let blocks = decode_responses(&mut decoder, &frames).unwrap_or_default();
+        let trailers = blocks.last().map(|(_, fields)| fields.as_slice());
+        let expected = [
+            (b"x-first".to_vec(), b"1".to_vec()),
+            (b"x-second".to_vec(), second.into_bytes()),
+        ];
+        if sent != Some(response.len())
+            || body != size
+            || blocks.len() != 2
+            || trailers != Some(&expected)
+        {
+            println!(
+                "{name}: length={length} cut={cut} sent={sent:?} body={body}/{size} blocks={}",
+                blocks.len()
+            );
+            success = false;
+            break;
+        }
+    }
+
+    let infra_ok = teardown(
+        tls,
+        front_port,
+        worker,
+        Vec::<AsyncBackend<SimpleAggregator>>::new(),
+    );
+    drop(backend);
+    if success && infra_ok {
+        State::Success
+    } else {
+        println!("FAIL {name}: success={success} infra_ok={infra_ok}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_trailers_cut_by_the_end_of_the_buffer_arrive() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: trailers that end past sozu's buffer reach the client",
+            try_h2_trailers_cut_by_the_end_of_the_buffer_arrive
         ),
         State::Success
     );

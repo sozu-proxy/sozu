@@ -53,6 +53,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A cluster that lost its last backend or frontend hashes like one that never had any"
+tests = []
+gap = "The initial state kept an empty list, and `sozu cluster list` then marked the cluster as desynchronized once a worker had been replaced. `a_cluster_that_lost_its_objects_is_one_that_never_had_any` came with the fix."
+
+[[behaviour]]
 name = "Rules are replayed in the order they were added, regex host names included"
 tests = [
   "sozu_command_lib::state::tests::*regex*",
@@ -64,6 +69,11 @@ tests = [
   "sozu_command_lib::state::tests::the_arrival_numbers_*",
   "sozu_e2e::tests::state_replay_*",
 ]
+
+[[behaviour]]
+name = "For a replay as for the router, all the spellings of an internationalized host name are one host name"
+tests = []
+gap = "The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it."
 
 [[behaviour]]
 name = "The diff between two states is the smallest set of orders that leads from one to the other"
@@ -84,6 +94,11 @@ tests = [
   "sozu_command_lib::state::tests::*legacy*metadata*",
   "sozu_command_lib::state::tests::replacing_with_an_existing_*",
 ]
+
+[[behaviour]]
+name = "A certificate replaced without changing when it expires keeps its place, as it does for the workers"
+tests = []
+gap = "The initial state moved it behind the certificates that expire with it. `replacing_with_the_same_effective_expiration_*` and `diff_reaches_an_override_that_changes_no_expiration` came with the fix, and the simulation `certificate_walk` after it."
 
 [[behaviour]]
 name = "A runtime order is accepted and never saved nor replayed"

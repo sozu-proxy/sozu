@@ -22,6 +22,7 @@ use crate::{
     DEFAULT_REQUEST_TIMEOUT, Sender,
     channel::{Connection, ConnectionProperties},
     socket,
+    transport::{Transport, UnixTransport},
 };
 
 // -----------------------------------------------------------------------------
@@ -55,7 +56,10 @@ pub enum Error {
     Prepare(crate::channel::Error),
     #[error("Sōzu operation timed out after {0:?}; a request outcome may be unknown")]
     Timeout(Duration),
-    #[error("Sōzu connection is unavailable after an interrupted request")]
+    /// The only connection of this client cannot serve a request any more: one was
+    /// interrupted, Sōzu closed it, or it holds a message that answers no request.
+    /// Nothing was sent. Connect again.
+    #[error("Sōzu connection is unavailable, connect again")]
     Unavailable,
 }
 
@@ -69,13 +73,13 @@ impl From<JoinError> for Error {
 // -----------------------------------------------------------------------------
 // Client
 
-pub struct Client {
-    channel: Mutex<Option<Connection>>,
+pub struct Client<T: Transport = UnixTransport> {
+    channel: Mutex<Option<Connection<T>>>,
     request_timeout: Duration,
 }
 
 #[async_trait::async_trait]
-impl Sender for Client {
+impl<T: Transport> Sender for Client<T> {
     type Error = Error;
 
     #[tracing::instrument(skip_all)]
@@ -89,11 +93,12 @@ impl Sender for Client {
     }
 }
 
-impl Client {
+impl<T: Transport> Client<T> {
     async fn send_inner(&self, request: RequestType) -> Result<Response, Error> {
         trace!("Retrieve a connection to Sōzu's socket");
         let mut slot = self.channel.lock().await;
         let mut conn = slot.take().ok_or(Error::Unavailable)?;
+        conn.check_idle().map_err(|_| Error::Unavailable)?;
 
         trace!("Send request to Sōzu");
         conn.write_message(&Request {
@@ -164,9 +169,9 @@ impl Client {
             .await
     }
 
-    async fn run_with_timeout<T, F>(&self, operation: F) -> Result<T, Error>
+    async fn run_with_timeout<R, F>(&self, operation: F) -> Result<R, Error>
     where
-        F: Future<Output = Result<T, Error>>,
+        F: Future<Output = Result<R, Error>>,
     {
         timeout(self.request_timeout, operation)
             .await
@@ -175,13 +180,6 @@ impl Client {
 }
 
 impl Client {
-    /// Set the absolute deadline applied to every later request.
-    #[must_use]
-    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
-        self.request_timeout = request_timeout;
-        self
-    }
-
     #[tracing::instrument(skip_all)]
     pub async fn connect(props: ConnectionProperties) -> Result<Self, Error> {
         Self::connect_with_timeout(props, DEFAULT_REQUEST_TIMEOUT).await
@@ -193,12 +191,34 @@ impl Client {
         props: ConnectionProperties,
         request_timeout: Duration,
     ) -> Result<Self, Error> {
-        timeout(request_timeout, Self::connect_inner(props, request_timeout))
-            .await
-            .map_err(|_| Error::Timeout(request_timeout))?
+        Self::connect_over(UnixTransport, props, request_timeout).await
+    }
+}
+
+impl<T: Transport> Client<T> {
+    /// Set the absolute deadline applied to every later request.
+    #[must_use]
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// [`connect_with_timeout`](Client::connect_with_timeout), over `transport`.
+    pub async fn connect_over(
+        transport: T,
+        props: ConnectionProperties,
+        request_timeout: Duration,
+    ) -> Result<Self, Error> {
+        timeout(
+            request_timeout,
+            Self::connect_inner(transport, props, request_timeout),
+        )
+        .await
+        .map_err(|_| Error::Timeout(request_timeout))?
     }
 
     async fn connect_inner(
+        transport: T,
         props: ConnectionProperties,
         request_timeout: Duration,
     ) -> Result<Self, Error> {
@@ -207,11 +227,11 @@ impl Client {
             "Connect to Sōzu' socket"
         );
 
-        let sock = socket::connect(&props.socket)
+        let sock = socket::connect_over(&transport, &props.socket)
             .await
             .map_err(Error::Connect)?;
 
-        let channel = Channel::new(sock, props.buffer_size, props.max_buffer_size);
+        let channel = Channel::with_stream(sock, props.buffer_size, props.max_buffer_size);
         let connection = Connection::new(channel).map_err(Error::Prepare)?;
 
         Ok(Self {

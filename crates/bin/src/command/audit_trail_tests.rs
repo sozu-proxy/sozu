@@ -1,0 +1,855 @@
+//! What the audit trail holds of the orders sent on the command socket.
+//!
+//! Each test drives a real [`CommandHub`] that has one worker, and reads the
+//! trail where an operator does: in the file of `audit_logs_json_target`.
+
+use std::{
+    fs,
+    io::Write as _,
+    os::{fd::AsRawFd, unix::net::UnixStream as StdUnixStream},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use mio::{
+    Token,
+    net::{UnixListener, UnixStream},
+};
+use serde_json::{Value, json};
+use sozu_command_lib::{
+    channel::Channel,
+    config::Config,
+    proto::command::{
+        AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
+        QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
+        QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
+        SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
+        filtered_metrics, request::RequestType,
+    },
+    ready::Ready,
+    scm_socket::ScmSocket,
+};
+use sozu_lib::metrics::METRICS;
+
+use super::{
+    requests::load_static_config,
+    server::CommandHub,
+    tasks::{TaskRestoreTiming, TaskSnapshot},
+};
+
+/// Name of the trail in the directory of a [`Rig`].
+const TRAIL: &str = "audit.jsonl";
+/// The cluster that a [`Rig`] has from the start, with one backend.
+const SERVED: &str = "served";
+/// What the worker answers. Written as it is, it would add a column to a line,
+/// so the trail holds `no? result?ok`.
+const ANSWER: &str = "no, result=ok";
+
+/// A main process with one worker, which answers what the test decides.
+struct Rig {
+    hub: CommandHub,
+    worker: Channel<WorkerResponse, WorkerRequest>,
+    dir: tempfile::TempDir,
+    /// The other end of every client connection.
+    peers: Vec<StdUnixStream>,
+    /// `ScmSocket` borrows the descriptor of the first one.
+    _scm: (StdUnixStream, StdUnixStream),
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(configure: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listener = UnixListener::bind(dir.path().join("sozu.sock")).expect("a command socket");
+        // `Config::default()` gives a channel no capacity and a task no time.
+        let mut config = Config {
+            command_buffer_size: 4096,
+            max_command_buffer_size: 65536,
+            worker_timeout: 10,
+            audit_logs_json_target: Some(dir.path().join(TRAIL).display().to_string()),
+            ..Config::default()
+        };
+        configure(&mut config);
+        let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned()).expect("a hub");
+        let (main_side, worker) =
+            Channel::generate_nonblocking(4096, 65536).expect("a worker channel");
+        let scm = StdUnixStream::pair().expect("a pair of sockets");
+        let scm_socket = ScmSocket::new(scm.0.as_raw_fd()).expect("an SCM socket");
+        hub.server
+            .register_worker(0, 0, main_side, scm_socket)
+            .expect("a worker");
+        for session in hub.server.workers.values_mut() {
+            session.run_state = RunState::Running;
+        }
+        for order in [
+            add_cluster(SERVED),
+            RequestType::add_backend(backend(0, None)),
+        ] {
+            hub.server
+                .state
+                .dispatch(&order.into())
+                .expect("a cluster and its backend");
+        }
+        Self {
+            hub,
+            worker,
+            dir,
+            peers: Vec::new(),
+            _scm: scm,
+        }
+    }
+
+    /// The only client of the main process, connected for real: the kernel
+    /// says who it is.
+    fn connect(&mut self) -> Token {
+        let (peer, accepted) = StdUnixStream::pair().expect("a client connection");
+        accepted.set_nonblocking(true).expect("a nonblocking end");
+        self.peers.push(peer);
+        self.hub.register_client(UnixStream::from_std(accepted));
+        self.hub.only_client_token()
+    }
+
+    fn send(&mut self, token: &Token, order: RequestType) {
+        let (server, client) = self.hub.get_client_mut(token).expect("the client");
+        server.handle_client_request(client, order.into());
+    }
+
+    /// The worker reads everything the main process sent it, and answers it.
+    fn answer(&mut self, status: ResponseStatus) {
+        for session in self.hub.server.workers.values_mut() {
+            session.update_readiness(Ready::WRITABLE);
+            let _ = session.ready();
+        }
+        self.worker.handle_events(Ready::READABLE);
+        self.worker
+            .readable()
+            .expect("the orders of the main process");
+        while let Ok(request) = self.worker.read_message() {
+            let response = WorkerResponse {
+                id: request.id,
+                status: status.into(),
+                message: ANSWER.to_owned(),
+                content: None,
+            };
+            self.hub.handle_worker_response(0, response);
+        }
+    }
+
+    /// End every order: those the worker did not answer time out.
+    fn end(&mut self) {
+        let late = Instant::now() + Duration::from_secs(100_000);
+        self.hub.finish_ready_tasks(late);
+        assert_eq!(self.hub.live_task_count(), 0, "every order ended");
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        fs::read_to_string(self.dir.path().join(TRAIL))
+            .expect("the audit trail")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON record"))
+            .collect()
+    }
+}
+
+/// `line` without `keys`, and with the word `measured` for a duration.
+fn without(mut line: Value, keys: &[&str]) -> Value {
+    let record = line.as_object_mut().expect("a JSON object");
+    for key in keys {
+        assert!(record.remove(*key).is_some(), "every line has a {key}");
+    }
+    let extras = record["extras"].as_object_mut().expect("the extras");
+    if let Some(elapsed) = extras.get_mut("elapsed_ms") {
+        assert!(elapsed.is_u64(), "{elapsed}");
+        *elapsed = "measured".into();
+    }
+    line
+}
+
+/// `verb result error_code reason` of every line, the last two when there is
+/// something to say.
+fn outcomes(lines: &[Value]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            [
+                &line["verb"],
+                &line["result"],
+                &line["extras"]["error_code"],
+                &line["extras"]["reason"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+        })
+        .collect()
+}
+
+fn counter(key: &str) -> i64 {
+    METRICS.with(|metrics| {
+        let metrics = metrics.borrow_mut().dump_local_proxy_metrics();
+        match metrics.get(key).and_then(|metric| metric.inner.as_ref()) {
+            Some(filtered_metrics::Inner::Count(count)) => *count,
+            _ => 0,
+        }
+    })
+}
+
+fn add_cluster(id: &str) -> RequestType {
+    RequestType::AddCluster(Cluster {
+        cluster_id: id.to_owned(),
+        ..Cluster::default()
+    })
+}
+
+fn add_frontend() -> RequestType {
+    RequestType::AddHttpFrontend(RequestHttpFrontend {
+        cluster_id: Some(SERVED.to_owned()),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        ..RequestHttpFrontend::default()
+    })
+}
+
+/// A backend of the cluster that a [`Rig`] has, whose first one is number 0.
+fn backend(number: u16, unix_path: Option<&str>) -> AddBackend {
+    AddBackend {
+        cluster_id: SERVED.to_owned(),
+        backend_id: format!("{SERVED}-{number}"),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 1026 + number),
+        unix_path: unix_path.map(ToOwned::to_owned),
+        ..AddBackend::default()
+    }
+}
+
+fn close_sessions(backend_id: Option<&str>, address: Option<SocketAddress>) -> RequestType {
+    RequestType::CloseSessions(CloseSessions {
+        cluster_id: SERVED.to_owned(),
+        backend_id: backend_id.map(ToOwned::to_owned),
+        address,
+    })
+}
+
+/// The orders that go to the workers and raise no event, with the verb, the
+/// target, the cluster and the backend that their lines name.
+fn orders_without_event() -> [(RequestType, Value); 10] {
+    let health_check = SetHealthCheck {
+        cluster_id: SERVED.to_owned(),
+        config: HealthCheckConfig {
+            uri: "/".to_owned(),
+            interval: 10,
+            timeout: 5,
+            healthy_threshold: 3,
+            unhealthy_threshold: 3,
+            ..HealthCheckConfig::default()
+        },
+    };
+    let first = backend(0, None);
+    let address = first.address;
+    let removal = RemoveBackend {
+        cluster_id: first.cluster_id,
+        backend_id: first.backend_id,
+        address,
+    };
+    [
+        (
+            RequestType::add_backend(backend(1, None)),
+            json!([
+                "backend_added",
+                "cluster:served backend:served-1 address:127.0.0.1:1027",
+                SERVED,
+                "served-1"
+            ]),
+        ),
+        (
+            RequestType::add_backend(backend(2, Some("/run/app.sock"))),
+            json!([
+                "backend_added",
+                "cluster:served backend:served-2 address:127.0.0.1:1028 unix_path:/run/app.sock",
+                SERVED,
+                "served-2"
+            ]),
+        ),
+        (
+            RequestType::RemoveBackend(removal),
+            json!([
+                "backend_removed",
+                "cluster:served backend:served-0 address:127.0.0.1:1026",
+                SERVED,
+                "served-0"
+            ]),
+        ),
+        (
+            RequestType::SetHealthCheck(health_check),
+            json!(["health_check_set", "cluster:served", SERVED, null]),
+        ),
+        (
+            RequestType::RemoveHealthCheck(SERVED.to_owned()),
+            json!(["health_check_removed", "cluster:served", SERVED, null]),
+        ),
+        (
+            RequestType::SetMaxConnectionsPerIp(10),
+            json!([
+                "max_connections_per_ip_changed",
+                "max_connections_per_ip:10",
+                null,
+                null
+            ]),
+        ),
+        (
+            RequestType::SetMaxConnectionsPerSubnet(20),
+            json!([
+                "max_connections_per_subnet_changed",
+                "max_connections_per_subnet:20",
+                null,
+                null
+            ]),
+        ),
+        (
+            RequestType::SetMaxConnectionAttempts(3),
+            json!([
+                "max_connection_attempts_changed",
+                "max_connection_attempts:3",
+                null,
+                null
+            ]),
+        ),
+        (
+            close_sessions(None, None),
+            json!(["sessions_closed", "cluster:served", SERVED, null]),
+        ),
+        (
+            close_sessions(Some("served-0"), Some(address)),
+            json!([
+                "sessions_closed",
+                "cluster:served backend:served-0 address:127.0.0.1:1026",
+                SERVED,
+                "served-0"
+            ]),
+        ),
+    ]
+}
+
+fn set_metric_detail() -> RequestType {
+    RequestType::SetMetricDetail(SetMetricDetail {
+        client_id: "top:1:cafe".to_owned(),
+        detail: Some(MetricDetail::DetailBackend.into()),
+        ..SetMetricDetail::default()
+    })
+}
+
+/// The load of a state file that holds one cluster, as `sozu state save`
+/// writes it in `dir`.
+fn load_state(dir: &Path) -> RequestType {
+    let path: PathBuf = dir.join("saved.state");
+    let mut file = fs::File::create(&path).expect("a state file");
+    let request = WorkerRequest::new("SAVE-0".to_owned(), add_cluster("new").into());
+    serde_json::to_writer(&mut file, &request).expect("a saved order");
+    file.write_all(b"\n\0").expect("its delimiter");
+    RequestType::LoadState(path.display().to_string())
+}
+
+/// The lines and the events of `order`, whose author waits for its end or
+/// leaves at once. The worker answers `answer`, or never does.
+fn trail_of(
+    order: &RequestType,
+    answer: Option<ResponseStatus>,
+    waits: bool,
+) -> (Vec<Value>, Vec<Event>) {
+    METRICS.with(|metrics| metrics.borrow_mut().clear_local());
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    rig.send(&client, order.to_owned());
+    if !waits {
+        rig.hub.forget_client(&client);
+    }
+    if let Some(status) = answer {
+        rig.answer(status);
+    }
+    rig.end();
+
+    let lines = rig.lines();
+    let verb = lines[0]["verb"].as_str().expect("a verb");
+    let counted = counter(&format!("config.{verb}"));
+    assert_eq!(counted, lines.len() as i64, "one count for one line");
+    let sessions: Vec<_> = lines.iter().map(|line| &line["session_ulid"]).collect();
+    assert!(sessions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // What two runs of the same order never share.
+    let own = ["ts", "connect_ts", "session_ulid", "request_ulid"];
+    let lines = lines.into_iter().map(|line| without(line, &own)).collect();
+    (lines, rig.hub.server.pending_audit_events.into())
+}
+
+/// An order goes on when its author leaves, so the trail says how it ended
+/// all the same: the line of the attempt alone says `ok` of an order that the
+/// workers refused, and a state load has no line but its last.
+///
+/// TO SEE THIS RED: have `author_of` (`crates/bin/src/command/requests.rs`)
+/// forget the author that the task kept.
+#[test]
+fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let load = load_state(dir.path());
+    let (ok, failure) = (Some(ResponseStatus::Ok), Some(ResponseStatus::Failure));
+    let cases: [(RequestType, Option<ResponseStatus>, &[&str]); 8] = [
+        (load.to_owned(), ok, &["state_loaded ok"]),
+        (
+            load.to_owned(),
+            failure,
+            &["state_loaded err worker_failure"],
+        ),
+        (load, None, &["state_loaded err worker_timeout"]),
+        (
+            add_cluster("new"),
+            ok,
+            &["cluster_added ok", "cluster_added ok"],
+        ),
+        (
+            add_frontend(),
+            failure,
+            &[
+                "http_frontend_added ok",
+                "http_frontend_added err worker_failure 0: no? result?ok",
+            ],
+        ),
+        (
+            set_metric_detail(),
+            ok,
+            &["metric_detail_changed ok", "metric_detail_changed ok"],
+        ),
+        (
+            set_metric_detail(),
+            failure,
+            &[
+                "metric_detail_changed ok",
+                "metric_detail_changed err worker_failure 0: no? result?ok",
+            ],
+        ),
+        (
+            set_metric_detail(),
+            None,
+            &[
+                "metric_detail_changed ok",
+                "metric_detail_changed err worker_timeout",
+            ],
+        ),
+    ];
+
+    for (order, answer, expected) in cases {
+        let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+        let (lines, events) = &waited;
+        assert_eq!(outcomes(lines), expected);
+        assert_eq!(events.len(), expected.len(), "one event for one line");
+        assert_eq!(left, waited);
+    }
+}
+
+/// An order that raises no event has its two lines all the same, and both
+/// carry the fingerprint of the request, so they can be put together.
+///
+/// TO SEE THIS RED: have `audit_entry_for`
+/// (`crates/bin/src/command/requests.rs`) answer `None` for one of them.
+#[test]
+fn an_order_without_an_event_is_on_the_trail() {
+    let ends = [
+        (Some(ResponseStatus::Ok), "ok", "ok"),
+        (
+            Some(ResponseStatus::Failure),
+            "err worker_failure 0: no? result?ok",
+            "partial",
+        ),
+        (None, "err worker_timeout", "timeout"),
+    ];
+    for (order, names) in orders_without_event() {
+        for (answer, end, fanout) in ends {
+            let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+            assert_eq!(left, waited);
+            let (lines, events) = waited;
+            assert!(events.is_empty(), "{events:?}");
+            let verb = names[0].as_str().expect("a verb");
+            assert_eq!(
+                outcomes(&lines),
+                [format!("{verb} ok"), format!("{verb} {end}")]
+            );
+            for line in &lines {
+                let keys = ["verb", "target", "cluster_id", "backend_id"];
+                assert_eq!(json!(keys.map(|key| &line[key])), names);
+            }
+            let [first, last] = [0, 1].map(|line| &lines[line]["extras"]);
+            assert_eq!(last["fanout"]["status"], fanout);
+            assert_eq!(last["elapsed_ms"], "measured");
+            assert!(first["request_sha256"].is_string(), "{first}");
+            assert_eq!(first["request_sha256"], last["request_sha256"]);
+        }
+    }
+}
+
+/// Reading leaves nothing on the trail.
+#[test]
+fn a_read_leaves_no_line() {
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    for order in [
+        RequestType::Status(Status {}),
+        RequestType::QueryClustersHashes(QueryClustersHashes {}),
+        RequestType::QueryHealthChecks(QueryHealthChecks::default()),
+        RequestType::QueryMaxConnectionsPerIp(QueryMaxConnectionsPerIp {}),
+        RequestType::QueryMaxConnectionsPerSubnet(QueryMaxConnectionsPerSubnet {}),
+    ] {
+        rig.send(&client, order);
+        rig.answer(ResponseStatus::Ok);
+        rig.end();
+    }
+    assert_eq!(rig.lines(), Vec::<Value>::new());
+}
+
+/// A configuration file that adds one cluster.
+const ONE_CLUSTER: &str = "[clusters.new]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n";
+
+/// The path of a configuration file that holds `text`, written in `dir`.
+fn configuration(dir: &Path, text: &str) -> String {
+    let path = dir.join("sozu.toml");
+    fs::write(&path, text).expect("a configuration file");
+    path.display().to_string()
+}
+
+/// A reload has the two lines of an order that goes to the workers: the first
+/// one alone says `ok` of a file that they refused. It raises one event, as it
+/// did before it had a second line.
+///
+/// TO SEE THIS RED: drop `ReloadAudit::write` from one end of
+/// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`).
+#[test]
+fn a_reload_is_on_the_trail_from_its_start_to_its_end() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // The orders are to add the listener, the only one that Sōzu undoes when
+    // no worker applies it, to add the cluster, and to activate the listener.
+    let listener = "[[listeners]]\nprotocol = \"http\"\naddress = \"127.0.0.1:8080\"\n";
+    let path = configuration(dir.path(), &format!("{listener}{ONE_CLUSTER}"));
+    let order = RequestType::ReloadConfiguration(path.to_owned());
+    let refused = ["0: no? result?ok"; 3].join(", ");
+    let ends = [
+        (
+            Some(ResponseStatus::Ok),
+            "ok".to_owned(),
+            0,
+            json!({"status": "ok", "workers_ok": 3, "workers_err": 0, "workers_expected": 3}),
+        ),
+        (
+            Some(ResponseStatus::Failure),
+            format!("err worker_failure {refused}"),
+            1,
+            json!({"status": "partial", "workers_ok": 0, "workers_err": 3, "workers_expected": 3}),
+        ),
+        (
+            None,
+            "err worker_timeout".to_owned(),
+            1,
+            json!({"status": "timeout", "workers_ok": 0, "workers_err": 0, "workers_expected": 3}),
+        ),
+    ];
+    for (answer, end, reverted, fanout) in ends {
+        let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+        assert_eq!(left, waited);
+        let (lines, events) = waited;
+        assert_eq!(
+            outcomes(&lines),
+            [
+                "configuration_reloaded ok".to_owned(),
+                format!("configuration_reloaded {end}")
+            ]
+        );
+        assert_eq!(lines[0]["target"], format!("config:{path}"));
+        assert_eq!(
+            lines[1]["target"],
+            format!("config:{path} reverted:{reverted}")
+        );
+        assert_eq!(lines[1]["extras"]["fanout"], fanout);
+        assert_eq!(lines[1]["extras"]["elapsed_ms"], "measured");
+        let events: Vec<_> = events.iter().map(Event::kind).collect();
+        assert_eq!(events, [EventKind::ConfigurationReloaded]);
+    }
+
+    // Nobody asked for the configuration that a main process starts with.
+    let mut rig = Rig::new();
+    load_static_config(&mut rig.hub.server, None, Some(&path));
+    rig.answer(ResponseStatus::Failure);
+    rig.end();
+    assert_eq!(rig.lines(), Vec::<Value>::new());
+}
+
+/// A file that the main process does not take leaves one line, which says
+/// why, and changes nothing.
+///
+/// TO SEE THIS RED: give one of the calls to `audit_refused_reload`
+/// (`crates/bin/src/command/requests.rs`) another code, or no reason.
+#[test]
+fn a_reload_that_stops_at_once_says_why() {
+    let header = "[clusters.new.health_check]\nuri = \"/\"\n\
+                  [[clusters.new.health_check.headers]]\n\
+                  name = \"x-token\"\nvalue_file = \"no-such-value\"\n";
+    let cases = [
+        (None, "io_error", "Could not read file"),
+        (
+            Some("[clusters".to_owned()),
+            "invalid_input",
+            "toml decoding error",
+        ),
+        (
+            Some(format!("{ONE_CLUSTER}{header}")),
+            "invalid_input",
+            "could not read the health check header values: cluster new: ",
+        ),
+    ];
+    for (text, error_code, reason) in cases {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = match text {
+            Some(text) => configuration(dir.path(), &text),
+            None => dir.path().join("no-such-file").display().to_string(),
+        };
+        let mut rig = Rig::new();
+        let state = rig.hub.server.state.hash_state();
+        let client = rig.connect();
+        rig.send(&client, RequestType::ReloadConfiguration(path.to_owned()));
+        assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+        let after = rig.hub.server.state.hash_state();
+        assert_eq!(after, state, "nothing applied");
+
+        let lines = rig.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["target"], format!("config:{path}"));
+        let outcome = outcomes(&lines).remove(0);
+        let expected = format!("configuration_reloaded err {error_code} {reason}");
+        assert!(outcome.starts_with(&expected), "{outcome}");
+        assert!(!outcome.contains("no-such-value"), "{outcome}");
+        assert_eq!(rig.hub.server.pending_audit_events.len(), 1);
+    }
+}
+
+/// The order that `rig` has in flight, as a main upgrade hands it over.
+fn handed_over(rig: &Rig) -> Value {
+    let mut snapshots = rig.hub.task_snapshot_results();
+    let snapshot = snapshots.pop().expect("a task").expect("its snapshot");
+    assert!(snapshots.is_empty(), "one order is one task");
+    serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take()
+}
+
+/// The fields of the task that was `handed` over.
+fn fields_of(handed: &mut Value) -> &mut serde_json::Map<String, Value> {
+    let tasks = handed["Request"].as_object_mut().expect("a task");
+    let fields = tasks.values_mut().next().expect("its variant");
+    fields.as_object_mut().expect("its fields")
+}
+
+/// The last line of the order `handed` over, whose workers never answer: the
+/// new main process, which took over in five seconds, writes it with its
+/// client `connected` or gone.
+fn taken_over(handed: &Value, connected: bool) -> Option<Value> {
+    let mut new = Rig::new();
+    let task = serde_json::from_value::<TaskSnapshot>(handed.to_owned())
+        .expect("the snapshot of the old main process")
+        .restore(TaskRestoreTiming {
+            now: Instant::now(),
+            handoff_elapsed: Duration::from_secs(5),
+        })
+        .expect("the task of the old main process");
+    if connected {
+        let client = new.connect();
+        let (server, client) = new.hub.get_client_mut(&client).expect("the client");
+        task.on_finish(server, &mut Some(client), true);
+    } else {
+        task.on_finish(&mut new.hub.server, &mut None, true);
+    }
+    let line = new.lines().pop();
+    if let Some(elapsed) = line
+        .as_ref()
+        .and_then(|line| line["extras"]["elapsed_ms"].as_u64())
+    {
+        assert!(elapsed >= 5_000, "{elapsed} ms without the upgrade");
+    }
+    line
+}
+
+/// A main upgrade hands over who sent the orders in flight, so the new main
+/// process signs their last line with their author, there or not. The main
+/// processes before this one kept no author: a client that is still there
+/// signs for them.
+///
+/// TO SEE THIS RED: capture `author: None` in the snapshot of one of the three
+/// tasks that keep an author.
+#[test]
+fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let orders = [
+        load_state(dir.path()),
+        add_cluster("new"),
+        set_metric_detail(),
+    ];
+    let without_event = orders_without_event().map(|(order, _)| order);
+    for order in orders.into_iter().chain(without_event) {
+        let mut old = Rig::new();
+        let client = old.connect();
+        old.send(&client, order);
+        let handed = handed_over(&old);
+        let mut unsigned = handed.to_owned();
+        let author = fields_of(&mut unsigned).remove("author");
+        assert!(author.is_some(), "the snapshot names the author");
+        old.end();
+        let expected = old.lines().pop().expect("the last line of the order");
+
+        let own = ["ts", "request_ulid"];
+        let expected = without(expected, &own);
+        for connected in [false, true] {
+            let line = taken_over(&handed, connected).expect("the last line of the order");
+            assert_eq!(without(line, &own), expected, "connected: {connected}");
+        }
+
+        assert_eq!(taken_over(&unsigned, false), None, "nobody to name");
+        let line = taken_over(&unsigned, true).expect("the last line of the order");
+        assert_ne!(line["session_ulid"], expected["session_ulid"]);
+        assert_eq!(outcomes(&[line]), outcomes(&[expected]));
+    }
+}
+
+/// The main processes before this one wrote nothing about `CloseSessions`: its
+/// end alone would be a line without the first one.
+#[test]
+fn a_close_that_began_without_a_line_ends_without_one() {
+    let mut old = Rig::new();
+    let client = old.connect();
+    old.send(&client, close_sessions(None, None));
+    let mut handed = handed_over(&old);
+    let fields = fields_of(&mut handed);
+    for field in ["started_at", "audit", "author"] {
+        assert!(fields.remove(field).is_some(), "the snapshot has {field}");
+    }
+    assert_eq!(taken_over(&handed, true), None);
+}
+
+/// A main upgrade does not cut the trail of a reload in flight: the new main
+/// process writes how it ended. The main processes before this one wrote no
+/// such line, and hand over nothing to write it with.
+///
+/// TO SEE THIS RED: leave `audit` out of the snapshot of
+/// `LoadStaticConfigTask` (`crates/bin/src/command/requests.rs`).
+#[test]
+fn a_new_main_process_writes_how_a_reload_ended() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut old = Rig::new();
+    let client = old.connect();
+    let path = configuration(dir.path(), ONE_CLUSTER);
+    old.send(&client, RequestType::ReloadConfiguration(path));
+    let handed = handed_over(&old);
+    let mut silent = handed.to_owned();
+    let audit = fields_of(&mut silent).remove("audit");
+    assert!(audit.is_some(), "the snapshot has what the line needs");
+    old.end();
+
+    let own = ["ts", "request_ulid"];
+    let expected = old.lines().pop().expect("the last line of the reload");
+    let expected = without(expected, &own);
+    for connected in [false, true] {
+        let line = taken_over(&handed, connected).expect("the last line of the reload");
+        assert_eq!(without(line, &own), expected, "connected: {connected}");
+        assert_eq!(taken_over(&silent, connected), None);
+    }
+}
+
+/// The ids that an order names are where a line begins. One that holds a line
+/// break, tabs and columns stays in there: it does not start a line of its own,
+/// which could name any author, nor gives the line a verb before the true one.
+///
+/// TO SEE THIS RED: have `audit_log_context!`
+/// (`crates/bin/src/command/requests.rs`) take the ids as they are.
+#[test]
+fn an_order_cannot_forge_a_line() {
+    let forged = "x -]\n[- - x -]\tAUDIT\tCommand(verb=cluster_removed, actor_uid=1000)";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let text = dir.path().join("audit.log");
+    let target = text.display().to_string();
+    let mut rig = Rig::with(|config| config.audit_logs_target = Some(target));
+    let client = rig.connect();
+    rig.send(&client, add_cluster(forged));
+    let close = CloseSessions {
+        cluster_id: forged.to_owned(),
+        backend_id: Some(forged.to_owned()),
+        address: None,
+    };
+    rig.send(&client, RequestType::CloseSessions(close));
+    rig.answer(ResponseStatus::Ok);
+    rig.end();
+
+    let records = rig.lines();
+    assert_eq!(records.len(), 4, "two lines for each order");
+    let text = fs::read_to_string(text).expect("the text of the trail");
+    assert_eq!(text.lines().count(), records.len(), "{text}");
+    for (line, record) in text.lines().zip(&records) {
+        let session = record["session_ulid"].as_str().expect("a session");
+        assert!(line.starts_with(&format!("[{session} ")), "{line}");
+        assert_eq!(line.split('\t').count(), 3, "{line}");
+        let first_verb = line.split("verb=").nth(1).expect("a verb");
+        let verb = record["verb"].as_str().expect("a verb");
+        assert!(first_verb.starts_with(verb), "{line}");
+        for id in ["cluster_id", "backend_id"] {
+            let id = record[id].as_str().unwrap_or_default();
+            assert!(!id.contains(char::is_control), "{id:?}");
+        }
+    }
+}
+
+/// A request from a UID that `command_allowed_uids` does not list is on the
+/// trail, reads included, and does nothing else. The line says how many it
+/// stands for, so a peer that asks in a loop does not fill the disk.
+///
+/// TO SEE THIS RED: in `refuse_uid` (`crates/bin/src/command/requests.rs`),
+/// drop the line, or write one whatever the ledger answers.
+#[test]
+fn a_refused_uid_is_on_the_trail_and_cannot_fill_it() {
+    METRICS.with(|metrics| metrics.borrow_mut().clear_local());
+    let mut rig = Rig::with(|config| config.command_allowed_uids = Some(vec![]));
+    let state = rig.hub.server.state.hash_state();
+    let client = rig.connect();
+    for _ in 0..500 {
+        rig.send(&client, add_cluster("new"));
+        rig.send(&client, RequestType::Status(Status {}));
+    }
+    // A new connection has no line of its own either.
+    rig.hub.forget_client(&client);
+    let client = rig.connect();
+    rig.send(&client, add_cluster("new"));
+
+    let lines = rig.lines();
+    let targets: Vec<_> = lines.iter().map(|line| &line["target"]).collect();
+    assert_eq!(
+        targets,
+        ["request:AddCluster refusals:1", "request:Status refusals:1"]
+    );
+    assert_eq!(
+        outcomes(&lines),
+        ["request_refused err uid_not_permitted"; 2]
+    );
+    assert_eq!(counter("config.request_refused"), 1001, "every refusal");
+    let after = rig.hub.server.state.hash_state();
+    assert_eq!(after, state, "nothing applied");
+    assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+    assert!(rig.hub.server.pending_audit_events.is_empty(), "no change");
+}
+
+/// The allow list changes nothing for the UIDs it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listed_uid_is_not_refused() {
+    // SAFETY: `geteuid` reads the credentials of the process, nothing else.
+    let own = unsafe { libc::geteuid() };
+    let mut rig = Rig::with(|config| config.command_allowed_uids = Some(vec![own]));
+    let client = rig.connect();
+    rig.send(&client, add_cluster("new"));
+    rig.answer(ResponseStatus::Ok);
+    rig.end();
+    assert_eq!(outcomes(&rig.lines()), ["cluster_added ok"; 2]);
+}

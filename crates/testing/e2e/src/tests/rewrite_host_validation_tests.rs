@@ -430,8 +430,8 @@ fn test_rewritten_host_is_validated_h1() {
 /// refused literal sends `/l/x` to (j), which answers 200; the
 /// [`INVALID_PATH_REFUSED`] stream is still reset by the `:path` check. Each
 /// counter is held to the check that refuses its streams: delete the SP
-/// clause of the `:path` check in `pkawa::handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) and the SP stream reaches the
+/// clause of the `:path` check in `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`) and the SP stream reaches the
 /// rewritten-host check, which answers it 400 and counts it in
 /// [`REFUSED_COUNTER`]: it is no longer reset, and no longer counted in
 /// [`INVALID_PATH_COUNTER`].

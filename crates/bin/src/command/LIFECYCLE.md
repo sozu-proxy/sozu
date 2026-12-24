@@ -29,12 +29,13 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
 3. Constructs the `Server` (`crates/bin/src/command/server.rs`) and binds the
    unix command socket (`UnixListener` per the configured `command_socket`
    path, then `chmod` to `command_socket_mode`, `0o600` by default).
-4. Forks the configured number of workers via `fork_main_into_worker`
-   (`crates/bin/src/worker.rs`). Each worker inherits a `Channel` pair plus an
-   `ScmSocket` for FD passing. The forked child is a copy of the whole
-   supervisor, so it never returns into the caller: it `exec`s the worker
-   binary or, when that fails, logs the error and ends with `_exit(1)`. The
-   supervisor drops its copies of the worker-side command and SCM endpoints
+4. `CommandHub::boot` forks the configured number of workers, then queues the
+   static configuration and the saved state. The fork itself is
+   `fork_main_into_worker` (`crates/bin/src/worker.rs`). Each worker inherits a
+   `Channel` pair plus an `ScmSocket` for FD passing. The forked child is a copy
+   of the whole supervisor, so it never returns into the caller: it `exec`s the
+   worker binary or, when that fails, logs the error and ends with `_exit(1)`.
+   The supervisor drops its copies of the worker-side command and SCM endpoints
    immediately after `fork`. It sees that worker's channel close, answers its
    in-flight requests with synthetic failures (§1.2), and, with
    `worker_automatic_restart` (the default), forks a replacement
@@ -66,18 +67,20 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
 
 ### 1.2 Main loop — `CommandHub::run`
 
-The supervisor is a single-threaded mio event loop. Each tick:
+The supervisor is a single-threaded mio event loop. `CommandHub::run` repeats
+`CommandHub::turn` until the process stops or hands over to a new one. Each
+turn:
 
 - polls registered tokens (the command socket, every connected client, and
   every worker channel);
 - accepts new clients on the command socket and registers them in
   `CommandHub.clients` keyed by mio `Token`;
 - drains worker responses and routes them back to the originating client
-  via `GatheringTask` callbacks (`server.rs` declares the trait,
+  via `GatheringTask` callbacks (`tasks.rs` declares the trait,
   `requests.rs` defines the concrete tasks: `QueryClustersTask`,
   `LoadStaticConfigTask`, `WorkerTask`, `QueryMetricsTask`,
   `LoadStateTask`, `StatusTask`, `StopTask`, …);
-- ticks per-task timeouts (`Timeout`, `server.rs`) so a wedged worker
+- ticks per-task timeouts (`Timeout`, `tasks.rs`) so a wedged worker
   cannot block a client forever. `poll` blocks at most until the earliest
   outstanding task deadline (`CommandHub::next_poll_timeout`), so a task
   with a deadline whose worker stays silent is reaped at its own deadline,
@@ -127,7 +130,11 @@ The supervisor is a single-threaded mio event loop. Each tick:
   main opens a pidfd while it still owns the waitable child. After a main
   upgrade, readiness on the transferred pidfd proves exit of the same
   process. The loop checks pending exit observations at most every 100 ms
-  and releases the worker's slot on proof. `ECHILD` retires an owned child's
+  and releases the worker's slot on proof. It sleeps in between: it shuts the
+  command channel of that worker down once (`Server::handle_worker_close`),
+  since each shutdown is one more event of the poll. An order that a client
+  sends in between is judged on one more check
+  (`Server::handle_client_request`). `ECHILD` retires an owned child's
   numeric wait target without proving exit. The inherited PID is for reporting.
   Until proof arrives, the session remains visible in `ListWorkers` and
   fleet-wide changes and main upgrades are refused. An inherited worker
@@ -136,7 +143,29 @@ The supervisor is a single-threaded mio event loop. Each tick:
 `CommandHub` (`server.rs`) owns the per-client and per-worker session
 maps; it derefs to `Server` (`Deref` / `DerefMut for CommandHub`,
 `server.rs`) so verb handlers can
-reach both ends without juggling two mutable borrows.
+reach both ends without juggling two mutable borrows. The live tasks, their
+deadlines and the routes of the answers the workers owe them are in the
+`TaskTable` (`crates/bin/src/command/tasks.rs`) of the `Server`. The table reads
+no clock, no socket and no process: the loop gives it the time and runs the
+callbacks. Two sweeps with the same tasks and the same answers therefore end
+the same tasks in the same order, the oldest first.
+
+What a worker goes through, from its launch to the proof that its process is
+gone, is in `crates/bin/src/command/server/workers.rs`: the launch and its
+readiness check (`WorkerReadinessTask`), the fence (`Server::fence_worker`),
+the close of its command channel, the check of its exit, the removal of its
+session, and the pace of the automatic restarts. The workers are kept in the
+order of their registration, so the fan-out of an order writes to them in the
+same order each time. A debug build checks after each of these steps that no
+worker takes orders after its end and that nothing waits for a worker that has
+no session (`Server::check_worker_invariants`).
+
+The `Server` asks the operating system for the time, for the one wait of the
+loop, for the life of its worker processes (launch, exit handle, `SIGKILL`,
+wait status), for the `SIGTERM` it receives and for the main process that
+replaces it (probe, launch, payload, handshake) through the `System` trait
+(`crates/bin/src/command/system.rs`). `Kernel` is the implementation Sōzu runs
+on, and `CommandHub::with_system` takes another one in a test.
 
 ### 1.3 Shutdown and re-exec
 
@@ -145,15 +174,16 @@ Soft / hard stops are dispatched from `requests.rs::stop`
 `StopTask` (`requests.rs`).
 
 `SIGTERM` reaches the same path without a client. `CommandHub::handle_sigterm`
-(`server.rs`), called from `begin_main_process` and `begin_new_main_process`,
-installs a handler that writes one byte to a socket pair whose read end the
-event loop polls under `SIGTERM_TOKEN`. `CommandHub::on_sigterm` drains it and
-calls `begin_stop` once per signal: a soft stop while `Running`, a hard stop
-while `WorkersStopping`, nothing once `Stopping`. Workers ignore `SIGTERM`
-(`begin_worker_process`, `crates/bin/src/worker.rs`), so a `SIGTERM` sent to the whole
-control group, as systemd does for a unit without `ExecStop=`, leaves the
-workers to the main process's soft stop. A worker whose main process dies
-still leaves: its channel closes and its event loop returns.
+(`server.rs`), called from `begin_main_process` and, for a replacement, from
+`PreparedMain::prepare` (`crates/bin/src/upgrade.rs`), installs a handler that
+writes one byte to a socket pair whose read end the event loop polls under
+`SIGTERM_TOKEN`. `CommandHub::on_sigterm` drains it and calls `begin_stop` once
+per signal: a soft stop while `Running`, a hard stop while `WorkersStopping`,
+nothing once `Stopping`. Workers ignore `SIGTERM` (`begin_worker_process`,
+`crates/bin/src/worker.rs`), so a `SIGTERM` sent to the whole control group, as
+systemd does for a unit without `ExecStop=`, leaves the workers to the main
+process's soft stop. A worker whose main process dies still leaves: its channel
+closes and its event loop returns.
 
 On entering `WorkersStopping`, the stop task takes over every retained
 handoff replacement. An additional stop joins the active attempt. The first
@@ -258,7 +288,10 @@ process.
 ### 2.2 Per-session identity captured at accept time
 
 Every client gets a `ClientSession` (`crates/bin/src/command/sessions.rs`) at
-accept time. The relevant fields:
+accept time. What it knows of its peer is a `ClientIdentity` (`sessions.rs`),
+which the task of an audited order copies: the order goes on when its client
+disconnects, and its last audit line still names them (§5.2). The relevant
+fields:
 
 | Field           | Source                                                 | Used for                                                          |
 |-----------------|--------------------------------------------------------|-------------------------------------------------------------------|
@@ -333,10 +366,11 @@ Steps:
    `crates/command/src/config.rs`; enforced in `Server::handle_client_request`).
    When `Config::command_allowed_uids` is `None` (the default), every
    same-UID local process is permitted; when set,
-   `actor_uid` must be in the allowlist or the request is rejected with
-   `client.finish_failure("unauthorized: ...")` and recorded in the audit
-   trail. The historical "any same-UID" behaviour is preserved for sites
-   that do not set the field.
+   `actor_uid` must be in the allowlist or `refuse_uid`
+   (`crates/bin/src/command/requests.rs`) answers with
+   `client.finish_failure("unauthorized: ...")` and leaves the request in the
+   audit trail (§5.1). The historical "any same-UID" behaviour is preserved
+   for sites that do not set the field.
 3. Confine the path of `SaveState`, `LoadState` and `ReloadConfiguration`
    with `confine` (`crates/bin/src/command/paths.rs`). The main process opens that
    path with its own rights, so a peer keeps its spelling only when
@@ -413,11 +447,11 @@ instance, and at each start when the file was its `saved_state`.
 
 `load_state` and `load_static_config` are the two BULK apply paths: they
 scatter hundreds of independent entries onto ONE `GatheringTask`. Both
-gather through `PerEntryGatherer` (`requests.rs`), which keeps the
+gather through `PerEntryGatherer` (`rollback.rs`), which keeps the
 fleet-wide `DefaultGatherer` tally AND a per-entry breakdown keyed by the
 scatter `request_id` embedded in every per-worker request id
 (`{worker_id}-{task_id}-{request_id}`, parsed by
-`server.rs::parse_scatter_request_id`). On completion each entry is
+`tasks.rs::parse_scatter_request_id`). On completion each entry is
 judged on its own by `should_rollback_fanout`, the same predicate the live
 single-request path uses: an entry NO worker acknowledged is reverted from
 the master's `ConfigState` with the inverse `compute_rollback` captured at
@@ -466,20 +500,31 @@ frontend by its canonical `(address, sni, alpn)`, a UDP frontend by its address,
 a listener and its activation flag by type and `address%interface` — each
 spelled the way `ConfigState::dispatch` identifies the object, an order and
 the inverse that undoes it sharing one key. Every order registers with
-`RollbackLedger::owe` when the state accepts it (`worker_request`,
-`apply_saved_entry`, `load_static_config`) and settles with
+`Server::claim_rollback` (`server.rs`) when the state accepts it (`worker_request`,
+`scatter_accepted_entry`) and settles with
 `RollbackLedger::settle` when its fan-out ends, reverted or kept
-(`WorkerTask::on_finish`, `PerEntryGatherer::revert_unacknowledged`). `settle`
+(`WorkerTask::on_finish`, `PerEntryGatherer::settle`). `settle`
 walks the stack from the newest order: a revert waits while a newer order on
 its object is still in flight, then runs newest first behind it; an order that
 a worker acknowledged supersedes every older revert on its object, which is
-dropped; orders on different objects never wait for each other. A replay that
-`load_state` cancels gives its claims back with `Server::cancel_task`. The
-ledger is not part of an upgrade snapshot: a task restored by a main upgrade
-holds no claim and reverts on its own when it ends, exactly as before, so an
-unacknowledged order that straddles a main upgrade can still be reverted out of
-order, and a revert already parked in the ledger behind a newer order is lost
-with the old process, its task having ended. `cargo test -p sozu --lib stacked_unacknowledged_orders` and the
+dropped; orders on different objects never wait for each other. An order that
+nothing undoes registers too when it changes a listener
+(`ConfigState::changed_listener`, `crates/command/src/state.rs`): a patch, a removal,
+the activation of a listener that listens already. A worker that accepts one of
+them holds that listener, or no longer does, whatever became of its add. The
+removal of a cluster takes its frontends along, so `RollbackLedger::cluster_removed`
+drops the inverses that would put one of them back. The state that holds an order
+in flight also reaches workers that nobody sent the order to: one that starts from
+it, and one that is made to listen on every active listener
+(`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
+revert goes to them as an order that no client waits for (`undo_on_carriers`,
+`requests.rs`). A replay that
+`load_state` cancels gives its claims back with `Server::cancel_task`. A main
+upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each
+task its claims, so the next main process undoes what is in flight as this one would
+have. A task restored from a main process that did not hand them over holds no claim
+and reverts on its own when it ends.
+`cargo test -p sozu --lib stacked_unacknowledged_orders` and the
 tests of `rollback.rs` lock the ordering.
 
 A listener patch (`Update*Listener`) has no inverse either, so it relies on two
@@ -564,7 +609,7 @@ replay of its commands:
    write command or worker data. It then runs every fallible preparation that
    touches nothing shared with the old main: it restores `CLOEXEC` on the
    inherited descriptors, installs its `SIGTERM` handler and opens its PID
-   file without changing its content (`begin_new_main_process`,
+   file without changing its content (`PreparedMain::prepare`,
    `crates/bin/src/upgrade.rs`). A failure there still rolls back. It replies
    `PREPARED` with counts covering sessions, tasks, routes, buffered work and
    validated worker exit handles.
@@ -579,24 +624,25 @@ replay of its commands:
    post-commit handoff never resumes the old event loop. The old main exits,
    and its workers return from their event loops once their command channels
    close, so a replacement that fails after `COMMIT` stops the whole proxy.
-5. After receiving the complete `COMMIT`, the replacement activates the Hub,
-   ticks every restored session once so userspace-only buffered frames make
-   progress, publishes its PID and systemd `MAINPID`/`READY`, queues the
-   initiating client's terminal response, then sends `ACTIVATED`. Activation
-   is the only step left that can fail, because restoring a worker's SCM socket
-   changes the blocking mode of a file description the old main shares; a
-   failure to write the PID file, queue the terminal response or send
-   `ACTIVATED` is logged and the replacement keeps running. The old main stays
-   fenced until that acknowledgement or its failure, and then exits. A full client back buffer delays the terminal response without
-   losing or duplicating it. The snapshot preserves existing termination
+5. After receiving the complete `COMMIT`, the replacement
+   (`PreparedMain::take_over`) activates the Hub, ticks every restored session
+   once so userspace-only buffered frames make progress, publishes its PID and
+   systemd `MAINPID`/`READY`, queues the initiating client's terminal response,
+   then sends `ACTIVATED`. Activation is the only step left that can fail,
+   because restoring a worker's SCM socket changes the blocking mode of a file
+   description the old main shares; a failure to write the PID file, queue the
+   terminal response or send `ACTIVATED` is logged and the replacement keeps
+   running. The old main stays fenced until that acknowledgement or its failure,
+   and then exits. A full client back buffer delays the terminal response
+   without losing or duplicating it. The snapshot preserves existing termination
    proof for stopped workers. An older snapshot without that field leaves
    termination unconfirmed. A proven stopped session and its descriptors are
    retained until its last upgrade task or response route releases it. The
-   replacement main inherits worker sockets, routing state and the pidfds
-   of workers that still need exit observation. Successful SIGKILL delivery
-   fences local routing while the child remains pending. A main upgrade
-   proceeds only after exit proof for all stopped workers.
-   Historical PIDs carry no child ownership in the replacement main.
+   replacement main inherits worker sockets, routing state and the pidfds of
+   workers that still need exit observation. Successful SIGKILL delivery fences
+   local routing while the child remains pending. A main upgrade proceeds only
+   after exit proof for all stopped workers. Historical PIDs carry no child
+   ownership in the replacement main.
 
 A v2 or older v3 snapshot with workers lacking exit proof and pidfds fails
 before `PREPARED`. Historical transactional senders abort with a numeric
@@ -793,10 +839,10 @@ upgrade names its old worker (`GatheringTask::upgrading_worker_id`), the
 readiness stage included while the protected bootstrap of the replacement
 (`WorkerBootstrapTask`) holds it, which forwards the name as it forwards the
 retained workers; a refused bootstrap marks no worker as bootstrapping, so this
-is the only guard there. The answer is read from two places because a task
-changes hands: one created in the current event-loop iteration is still in
-`Server::queued_tasks`, and one that went through a sweep is only in
-`CommandHub::tasks`, out of the server's reach.
+is the only guard there. The answer is read from two places: a task created in
+the current event-loop iteration is still in `TaskTable::queued_tasks`, and one
+that went through a sweep is in `TaskTable::tasks`, which a sweep empties while
+it ends tasks and their callbacks run.
 The sweep (`CommandHub::finish_ready_tasks`) therefore rewrites
 `Server::upgrading_workers` from the tasks that stay alive, the ones just
 chained included. Nothing ever clears it by hand: an upgrade that ended however
@@ -835,9 +881,14 @@ the runtime `Config` by `ConfigBuilder::new`). Enforced in
 `Server::handle_client_request` (`crates/bin/src/command/requests.rs`).
 `None` preserves the historical "any same-UID local process" behaviour;
 `Some(allowlist)` rejects every actor UID outside the list. Rejected
-verbs still emit an audit line (`client.finish_failure(...)` is captured
-by the audit envelope at the verb call sites). Documented in the
-`command_allowed_uids` sections of `doc/configure.md` and
+verbs still emit an audit line, `verb=request_refused` whatever the request,
+from `refuse_uid` (`crates/bin/src/command/requests.rs`). Nothing slows down a
+rejected client, so `RefusalLedger` (`crates/bin/src/command/refusals.rs`)
+bounds these lines: one a minute for the same UID and the same request, with
+the number of refusals it stands for, and a bounded number of UIDs followed
+one by one. The `config.request_refused` counter and the `warn!` in the log of
+the main process are not bounded: they count and name every refusal.
+Documented in the `command_allowed_uids` sections of `doc/configure.md` and
 `crates/command/README.md`.
 
 ### 5.2 Audit-log envelope — commit `ad487958`
@@ -851,6 +902,9 @@ machinery:
   operators can grep `AUDIT` alongside data-plane lines.
 - `AuditEntry` / `AuditExtras` (`requests.rs`) — the typed payload
   built before the macro is invoked.
+- `audit_entry_for` (`requests.rs`) — the entry of a request that goes to the
+  workers. It names every request of the command socket, so a new one does not
+  compile until it has an entry, or a reason to have none.
 - `audit_emit` (`requests.rs`) — text sink (the `info!`-driven log
   drain).
 - `audit_record_to_json` (`requests.rs`) — JSON sink. Every free-form
@@ -863,11 +917,23 @@ machinery:
 - `sanitize_for_audit` (`crates/bin/src/command/sessions.rs`) — single-pass
   scrubber that replaces ASCII control bytes (`\x00..=\x1f`, `\x7f`) with
   `?`. Cheap (no allocation when the input is already clean).
+- `author_of` (`requests.rs`) — who signs the line that says how an order
+  ended: the `ClientIdentity` that `WorkerTask`, `SetMetricDetailTask`,
+  `CloseSessionsTask` and `LoadStateTask` kept when they were created, and
+  hand over in their snapshot at a main upgrade.
+- `ReloadAudit` (`requests.rs`) — the same for a configuration reload, whose
+  last line is written once: by `LoadStaticConfigTask`, or by
+  `ReloadProtected::finish` (`protected.rs`) when the file sets protected
+  health check headers.
+- `audit_protected_health_check` (`requests.rs`) — the only line of a
+  `SetProtectedHealthCheck`, written when the change is decided. Its author
+  waits in the `Origin` of the change (`protected.rs`), and the line has no
+  digest of a request that holds clear header values.
 
 The two helpers `display_or_unknown` (`sessions.rs`) and
 `display_sanitized_or_unknown` (`sessions.rs`) collapse the per-field
 "render `Option<T>` as `"unknown"` when missing" pattern so the five
-near-identical `actor_*_display` accessors on `ClientSession` cannot
+near-identical `actor_*_display` accessors on `ClientIdentity` cannot
 regress against the sanitization rule.
 
 `actor_comm` has a helper of its own, `display_sanitized_kv_or_unknown`

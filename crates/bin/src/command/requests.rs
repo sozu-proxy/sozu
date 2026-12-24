@@ -26,39 +26,45 @@ use sozu_command_lib::{
     basic_auth::salt_authorized_hashes,
     buffer::fixed::Buffer,
     certificate::{Fingerprint, parse_pem, parse_x509},
-    config::Config,
+    config::{Config, ConfigError},
     logging,
     parser::parse_several_requests,
     proto::command::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey,
-        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations, Event,
-        EventKind, FilteredMetrics, FrontendFilters, HardStop, MetricDetail, MetricDetailStatus,
-        MetricsConfiguration, QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions,
-        Request, ResponseContent, ResponseStatus, RunState, SetMetricDetail, SoftStop, Status,
-        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
-        UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest, WorkerResponse,
-        WorkerResponses, request::RequestType, response_content::ContentType,
+        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations,
+        CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters, HardStop,
+        MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
+        QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
+        SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
+        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
-    state::{ConfigState, rollback_request},
+    state::ConfigState,
 };
 use sozu_lib::{
     ListenerError,
     metrics::METRICS,
-    protocol::kawa_h1::answers::HttpAnswers,
+    protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
     router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode},
     tls::build_validated_certificate,
 };
 
 use crate::command::{
-    rollback::{RollbackTicket, Unwind},
-    server::{
-        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, MessageClient, PendingStop,
-        REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, TaskRestoreTiming, TaskSnapshot,
-        TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId, parse_scatter_request_id,
+    rollback::{
+        PerEntryGatherer, RollbackTicket, Unwind, compute_rollback, should_rollback_fanout,
     },
-    sessions::{ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv},
+    server::{
+        MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
+    },
+    sessions::{
+        ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv,
+    },
+    tasks::{
+        DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, TaskRestoreTiming, TaskSnapshot,
+        TaskSnapshotError, TaskSnapshotTiming, Timeout,
+    },
     upgrade::upgrade_worker,
 };
 
@@ -122,11 +128,19 @@ task_audit_tags! {
     ListenerRemoved => "listener_removed",
     MetricsConfigured => "metrics_configured",
     MetricDetailChanged => "metric_detail_changed",
+    HealthCheckSet => "health_check_set",
+    HealthCheckRemoved => "health_check_removed",
+    MaxConnectionsPerIpChanged => "max_connections_per_ip_changed",
+    MaxConnectionsPerSubnetChanged => "max_connections_per_subnet_changed",
+    MaxConnectionAttemptsChanged => "max_connection_attempts_changed",
+    SessionsClosed => "sessions_closed",
+    BackendAdded => "backend_added",
+    BackendRemoved => "backend_removed",
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AuditEntrySnapshot {
-    kind: EventKind,
+    kind: Option<EventKind>,
     tag: TaskAuditTag,
     cluster_id: Option<String>,
     backend_id: Option<String>,
@@ -201,10 +215,22 @@ pub(crate) enum RequestTaskSnapshot {
     CloseSessions {
         client_token: usize,
         gatherer: DefaultGatherer,
+        /// Absent, like the two fields below, from the snapshot of a main
+        /// process that did not audit this order.
+        #[serde(default)]
+        started_at: Option<ElapsedSnapshot>,
+        #[serde(default)]
+        audit: Option<AuditEntrySnapshot>,
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     LoadStaticConfig {
         gatherer: PerEntryGatherer,
         client_token: Option<usize>,
+        /// Absent from the snapshot of a main process that did not write how a
+        /// reload ended.
+        #[serde(default)]
+        audit: Option<ReloadAuditSnapshot>,
     },
     Worker(Box<WorkerTaskSnapshot>),
     SetMetricDetail {
@@ -215,6 +241,9 @@ pub(crate) enum RequestTaskSnapshot {
         master_previous_effective: MetricDetail,
         inline_audit: InlineAuditTargetSnapshot,
         metric_detail_audit: MetricDetailAuditFields,
+        /// Absent from the snapshot of a main process that did not keep it.
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     QueryMetrics {
         client_token: usize,
@@ -226,6 +255,9 @@ pub(crate) enum RequestTaskSnapshot {
         client_token: Option<usize>,
         gatherer: PerEntryGatherer,
         path: String,
+        /// Absent from the snapshot of a main process that did not keep it.
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     Status {
         client_token: usize,
@@ -249,6 +281,13 @@ pub(crate) struct WorkerTaskSnapshot {
     pub(crate) metric_detail_audit: Option<MetricDetailAuditFields>,
     pub(crate) clear_master_metrics_on_finish: bool,
     pub(crate) rollback: Option<Request>,
+    /// Absent from the snapshot of a main process that did not keep it.
+    #[serde(default)]
+    pub(crate) author: Option<ClientIdentity>,
+    /// Absent from the snapshot of a main process that kept its
+    /// `Server::rollbacks` for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rollback_ticket: Option<RollbackTicket>,
 }
 
 #[cfg(test)]
@@ -280,16 +319,27 @@ impl RequestTaskSnapshot {
             Self::CloseSessions {
                 client_token,
                 gatherer,
+                started_at,
+                audit,
+                author,
             } => Box::new(CloseSessionsTask {
                 client_token: Token(client_token),
+                author,
                 gatherer,
+                started_at: match started_at {
+                    Some(started_at) => started_at.restore(timing)?,
+                    None => timing.now,
+                },
+                audit: audit.map(AuditEntrySnapshot::restore),
             }),
             Self::LoadStaticConfig {
                 gatherer,
                 client_token,
+                audit,
             } => Box::new(LoadStaticConfigTask {
                 gatherer,
                 client_token: client_token.map(Token),
+                audit: audit.map(|audit| audit.restore(timing)).transpose()?,
                 reload: None,
                 notify_ready: false,
             }),
@@ -303,9 +353,12 @@ impl RequestTaskSnapshot {
                     metric_detail_audit,
                     clear_master_metrics_on_finish,
                     rollback,
+                    author,
+                    rollback_ticket,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
+                    author,
                     gatherer,
                     started_at: started_at.restore(timing)?,
                     audit: audit.map(AuditEntrySnapshot::restore),
@@ -313,9 +366,7 @@ impl RequestTaskSnapshot {
                     metric_detail_audit,
                     clear_master_metrics_on_finish,
                     rollback,
-                    // The ledger of the main process that took the snapshot
-                    // did not cross the handover.
-                    rollback_ticket: None,
+                    rollback_ticket,
                 })
             }
             Self::SetMetricDetail {
@@ -326,8 +377,10 @@ impl RequestTaskSnapshot {
                 master_previous_effective,
                 inline_audit,
                 metric_detail_audit,
+                author,
             } => Box::new(SetMetricDetailTask {
                 client_token: Token(client_token),
+                author,
                 gatherer,
                 started_at: started_at.restore(timing)?,
                 master_configured,
@@ -350,8 +403,10 @@ impl RequestTaskSnapshot {
                 client_token,
                 gatherer,
                 path,
+                author,
             } => Box::new(LoadStateTask {
                 client_token: client_token.map(Token),
+                author,
                 gatherer,
                 path,
             }),
@@ -418,11 +473,15 @@ macro_rules! audit_log_context {
     ($server:expr, $client:expr, $request_id:expr, $entry:expr, $result:expr) => {{
         use $crate::command::sessions::{sanitize_for_audit, sanitize_for_audit_kv};
         let (open, reset, grey, gray, white) = ::sozu_command_lib::logging::ansi_palette();
+        // The bracket comes before the columns: a `verb=` in an id would be the
+        // first one of the line.
+        let cluster_id = $entry.cluster_id.as_deref().map(sanitize_for_audit_kv);
+        let backend_id = $entry.backend_id.as_deref().map(sanitize_for_audit_kv);
         let log_ctx = ::sozu_command_lib::logging::LogContext {
             session_id: $client.session_ulid,
             request_id: Some(*$request_id),
-            cluster_id: $entry.cluster_id.as_deref(),
-            backend_id: $entry.backend_id.as_deref(),
+            cluster_id: cluster_id.as_deref(),
+            backend_id: backend_id.as_deref(),
         };
         let mut extras = String::new();
         if let Some(code) = $entry.extras.error_code {
@@ -632,34 +691,28 @@ impl Server {
     ) -> ClientRequestOutcome {
         let request_type = match request.request_type {
             Some(req) => req,
+            // What an order that this version does not know decodes to, too.
             None => {
                 error!("empty request sent by client {:?}", client);
+                client.finish_failure("The request holds no order that this version of Sōzu knows");
                 return ClientRequestOutcome::Continue;
             }
         };
         // Optional UID allowlist. `None` preserves the historical
         // behaviour (same-UID local process can do anything).
         // When set, requests from UIDs outside the list are rejected
-        // before dispatch — both read and write — and the rejection
-        // appears in the audit trail via `client.finish_failure`.
+        // before dispatch — both read and write — and `refuse_uid` leaves
+        // the rejection in the audit trail.
         if let Some(allowed) = self.config.command_allowed_uids.as_ref() {
-            let actor_uid = client.actor_uid;
-            let permitted = actor_uid.is_some_and(|u| allowed.contains(&u));
+            let permitted = client.actor_uid.is_some_and(|u| allowed.contains(&u));
             if !permitted {
                 warn!(
-                    "rejecting command-socket request from non-allowlisted UID: actor_uid={} allowed={:?} verb={:?}",
-                    actor_uid
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "unknown".to_owned()),
+                    "rejecting command-socket request from non-allowlisted UID: actor_uid={} allowed={:?} verb={}",
+                    client.actor_uid_display(),
                     allowed,
-                    std::mem::discriminant(&request_type)
+                    format_request_type(&request_type)
                 );
-                client.finish_failure(format!(
-                    "unauthorized: actor UID {} not in command_allowed_uids",
-                    actor_uid
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "unknown".to_owned())
-                ));
+                refuse_uid(self, client, &request_type);
                 return ClientRequestOutcome::Continue;
             }
         }
@@ -668,6 +721,9 @@ impl Server {
             return ClientRequestOutcome::UpgradeMain;
         }
 
+        // A worker can have exited while the loop slept: an order is not refused
+        // for an exit that can be proven now.
+        self.observe_unconfirmed_stopped_workers();
         // Reject changes to state owned by an in-flight operation before dispatch.
         if super::protected::refuse_while_busy(self, client, &request_type) {
             return ClientRequestOutcome::Continue;
@@ -867,8 +923,12 @@ impl Server {
                 super::protected::refuse_internal_verb(client);
             }
 
-            RequestType::LaunchWorker(_) => {} // not yet implemented, nor used, anywhere
-            RequestType::ReturnListenSockets(_) => {} // This is only implemented by workers,
+            RequestType::LaunchWorker(_) => {
+                client.finish_failure("LaunchWorker is not implemented");
+            }
+            RequestType::ReturnListenSockets(_) => {
+                client.finish_failure("ReturnListenSockets is an internal worker upgrade request");
+            }
             RequestType::ListenerHandoff(_) => {
                 client.finish_failure("ListenerHandoff is an internal worker upgrade request");
             }
@@ -1123,6 +1183,33 @@ pub fn list_frontend_command(
         Some(response) => client.finish_ok_with_content(response, "Successfully listed frontends"),
         None => client.finish_failure("main process could not list frontends"),
     }
+}
+
+/// Answer an actor that `command_allowed_uids` does not list, and leave the
+/// attempt in the audit trail. Nothing was read or changed for it.
+///
+/// The counter counts every refusal, but `RefusalLedger`
+/// (`crates/bin/src/command/refusals.rs`) decides which ones write a line.
+fn refuse_uid(server: &mut Server, client: &mut ClientSession, request_type: &RequestType) {
+    let (verb, counter) = audit_verb!("request_refused");
+    let now = server.now();
+    let told = server
+        .refusals
+        .refuse(client.actor_uid, std::mem::discriminant(request_type), now);
+    match told {
+        Some(refusals) => {
+            let order = format_request_type(request_type);
+            let target = format!("request:{order} refusals:{refusals}");
+            let mut entry = AuditEntry::without_event((verb, counter), target);
+            entry.extras.error_code = Some(AuditErrorCode::UidNotPermitted);
+            audit_emit(server, client, entry, AuditResult::Err);
+        }
+        None => count!(counter, 1),
+    }
+    client.finish_failure(format!(
+        "unauthorized: actor UID {} not in command_allowed_uids",
+        client.actor_uid_display()
+    ));
 }
 
 /// Answer a client that named a path it may not make the main process open,
@@ -1544,24 +1631,41 @@ impl GatheringTask for QueryClustersTask {
 #[derive(Debug)]
 pub struct CloseSessionsTask {
     pub client_token: Token,
+    /// Who signs the completion audit line: see [`author_of`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
+    started_at: Instant,
+    /// The entry of the completion audit line. `None` when the task comes from
+    /// a main process that did not audit this order.
+    audit: Option<AuditEntry>,
 }
 
 /// Fan a `CloseSessions` request out to every worker. Nothing touches the
 /// main process state: the request acts on live sessions only, so it is
 /// neither saved nor replayed by `load_state` or an upgrade.
 pub fn close_sessions(server: &mut Server, client: &mut ClientSession, request: CloseSessions) {
+    let started_at = server.now();
     info!(
         "closing the sessions of cluster {} (backend id {:?}, address {:?})",
         request.cluster_id, request.backend_id, request.address
     );
+    let request = RequestType::CloseSessions(request);
+    let mut audit = audit_entry_for(&request, &server.state);
+    let request = Request::from(request);
+    if let Some(entry) = &mut audit {
+        entry.extras.request_sha256 = Some(compute_request_sha256(&request));
+        audit_emit(server, client, clone_entry(entry), AuditResult::Ok);
+    }
     client.return_processing("Closing sessions...");
 
     server.scatter(
-        RequestType::CloseSessions(request).into(),
+        request,
         Box::new(CloseSessionsTask {
             client_token: client.token,
+            author: Some(client.identity.clone()),
             gatherer: DefaultGatherer::default(),
+            started_at,
+            audit,
         }),
         Timeout::Default,
         None,
@@ -1577,21 +1681,36 @@ impl GatheringTask for CloseSessionsTask {
         &mut self.gatherer
     }
 
-    fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
         Ok(TaskSnapshot::Request(Box::new(
             RequestTaskSnapshot::CloseSessions {
                 client_token: self.client_token.0,
                 gatherer: self.gatherer.clone(),
+                started_at: Some(ElapsedSnapshot::capture(self.started_at, timing)?),
+                audit: self
+                    .audit
+                    .as_ref()
+                    .map(AuditEntrySnapshot::capture)
+                    .transpose()?,
+                author: self.author.clone(),
             },
         )))
     }
 
     fn on_finish(
         self: Box<Self>,
-        _server: &mut Server,
+        server: &mut Server,
         client: &mut OptionalClient,
         timed_out: bool,
     ) {
+        if let (Some(author), Some(mut entry)) = (author_of(self.author, client), self.audit) {
+            let answers = worker_answers(&self.gatherer.responses);
+            let elapsed_ms = elapsed_ms(server, self.started_at);
+            let result = entry
+                .extras
+                .complete(elapsed_ms, &self.gatherer, timed_out, &answers);
+            audit_emit(server, &author, entry, result);
+        }
         match close_sessions_outcome(self.gatherer.responses, timed_out) {
             Ok(worker_responses) => client.finish_ok_with_content(
                 ContentType::WorkerResponses(WorkerResponses {
@@ -2002,11 +2121,133 @@ struct LoadStaticConfigTask {
     /// reverted instead of staying in the main-process state.
     gatherer: PerEntryGatherer,
     client_token: Option<Token>,
+    /// `None` at startup, and when the task comes from a main process that did
+    /// not write how a reload ended.
+    audit: Option<ReloadAudit>,
     /// The protected header changes to make once the generic part succeeded.
     reload: Option<Box<super::protected::ReloadProtected>>,
     /// Whether this task owes systemd the `READY=1` that closes the window the
     /// reload opened.
     notify_ready: bool,
+}
+
+/// What the last audit line of a configuration reload needs, kept until the
+/// reload ends.
+#[derive(Debug)]
+pub(crate) struct ReloadAudit {
+    author: ClientIdentity,
+    started_at: Instant,
+    target: String,
+    extras: AuditExtras,
+}
+
+impl ReloadAudit {
+    /// Take in how the orders of the reload ended: what the workers answered,
+    /// why they refused some, and how many the main process undid because no
+    /// worker applied them.
+    fn orders_ended(
+        &mut self,
+        server: &Server,
+        gatherer: &DefaultGatherer,
+        timed_out: bool,
+        refusals: &[String],
+        reverted: usize,
+    ) {
+        self.target.push_str(&format!(" reverted:{reverted}"));
+        self.extras.complete(
+            elapsed_ms(server, self.started_at),
+            gatherer,
+            timed_out,
+            refusals,
+        );
+    }
+
+    /// The workers applied the orders, and what came after them failed.
+    pub(crate) fn fail(&mut self, error_code: AuditErrorCode, reason: String) {
+        self.extras.error_code = Some(error_code);
+        self.extras.reason = Some(reason);
+    }
+
+    /// Write the line. It raises no event: the first line of the reload did,
+    /// and an event does not say how a reload ended.
+    pub(crate) fn write(mut self, server: &mut Server) {
+        self.extras.elapsed_ms = Some(elapsed_ms(server, self.started_at));
+        let result = match self.extras.error_code {
+            None => AuditResult::Ok,
+            Some(_) => AuditResult::Err,
+        };
+        let entry = AuditEntry {
+            extras: self.extras,
+            ..AuditEntry::without_event(audit_verb!("configuration_reloaded"), self.target)
+        };
+        audit_emit(server, &self.author, entry, result);
+    }
+}
+
+/// A [`ReloadAudit`] on its way to a new main process, before any worker has
+/// given its last answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReloadAuditSnapshot {
+    author: ClientIdentity,
+    started_at: ElapsedSnapshot,
+    target: String,
+}
+
+impl ReloadAuditSnapshot {
+    fn capture(audit: &ReloadAudit, timing: TaskSnapshotTiming) -> Result<Self, TaskSnapshotError> {
+        Ok(Self {
+            author: audit.author.clone(),
+            started_at: ElapsedSnapshot::capture(audit.started_at, timing)?,
+            target: audit.target.to_owned(),
+        })
+    }
+
+    fn restore(self, timing: TaskRestoreTiming) -> Result<ReloadAudit, TaskSnapshotError> {
+        Ok(ReloadAudit {
+            author: self.author,
+            started_at: self.started_at.restore(timing)?,
+            target: self.target,
+            extras: AuditExtras::default(),
+        })
+    }
+}
+
+/// Write the only audit line of a reload that stops before it changes
+/// anything. At startup nobody asked for it, and there is no line.
+fn audit_refused_reload(
+    server: &mut Server,
+    client: &OptionalClient,
+    target: String,
+    error_code: AuditErrorCode,
+    reason: String,
+) {
+    let Some(author) = client.as_deref() else {
+        return;
+    };
+    let (verb, counter) = audit_verb!("configuration_reloaded");
+    audit_emit_inline(
+        server,
+        author,
+        EventKind::ConfigurationReloaded,
+        verb,
+        counter,
+        target,
+        AuditResult::Err,
+        AuditExtras {
+            error_code: Some(error_code),
+            reason: Some(reason),
+            ..Default::default()
+        },
+    );
+}
+
+/// Whether a configuration was refused for a file that cannot be read, or for
+/// what it says.
+fn config_error_code(error: &ConfigError) -> AuditErrorCode {
+    match error {
+        ConfigError::FileOpen { .. } | ConfigError::FileRead { .. } => AuditErrorCode::IoError,
+        _ => AuditErrorCode::InvalidInput,
+    }
 }
 
 #[cfg(test)]
@@ -2057,6 +2298,7 @@ pub fn load_static_config(
     mut client: OptionalClient,
     path: Option<&str>,
 ) -> bool {
+    let started_at = server.now();
     let new_config;
 
     let config = match path {
@@ -2076,19 +2318,13 @@ pub fn load_static_config(
                     // it, then fail that client and leave the fleet untouched.
                     let reason = format!("cannot load configuration from '{path}': {config_err}");
                     error!("{}", reason);
-                    if let Some(client_ref) = client.as_deref() {
-                        let (verb, counter) = audit_verb!("configuration_reloaded");
-                        audit_emit_inline(
-                            server,
-                            client_ref,
-                            EventKind::ConfigurationReloaded,
-                            verb,
-                            counter,
-                            format!("config:{path}"),
-                            AuditResult::Err,
-                            AuditExtras::default(),
-                        );
-                    }
+                    audit_refused_reload(
+                        server,
+                        &client,
+                        format!("config:{path}"),
+                        config_error_code(&config_err),
+                        config_err.to_string(),
+                    );
                     client.finish_failure(reason);
                     return false;
                 }
@@ -2133,22 +2369,15 @@ pub fn load_static_config(
             value_free_config = Some(without_header_files(config, cold));
         }
         Err(reason) => {
-            if let Some(client_ref) = client.as_deref() {
-                let (verb, counter) = audit_verb!("configuration_reloaded");
-                audit_emit_inline(
-                    server,
-                    client_ref,
-                    EventKind::ConfigurationReloaded,
-                    verb,
-                    counter,
-                    audit_target.clone(),
-                    AuditResult::Err,
-                    AuditExtras::default(),
-                );
-            }
-            client.finish_failure(format!(
-                "could not read the health check header values: {reason}"
-            ));
+            let reason = format!("could not read the health check header values: {reason}");
+            audit_refused_reload(
+                server,
+                &client,
+                audit_target,
+                AuditErrorCode::InvalidInput,
+                reason.to_owned(),
+            );
+            client.finish_failure(reason);
             return false;
         }
     }
@@ -2184,21 +2413,13 @@ pub fn load_static_config(
             // `expected_responses == 0` and answer the client a second time,
             // contradicting the failure below.
 
-            // Only attribute the audit event when a client triggered the
-            // reload — at startup (`client == None`) there is no actor.
-            if let Some(client_ref) = client.as_deref() {
-                let (verb, counter) = audit_verb!("configuration_reloaded");
-                audit_emit_inline(
-                    server,
-                    client_ref,
-                    EventKind::ConfigurationReloaded,
-                    verb,
-                    counter,
-                    audit_target.clone(),
-                    AuditResult::Err,
-                    AuditExtras::default(),
-                );
-            }
+            audit_refused_reload(
+                server,
+                &client,
+                audit_target,
+                config_error_code(&config_err),
+                config_err.to_string(),
+            );
             client.finish_failure(format!("could not generate new config: {config_err}"));
             return false;
         }
@@ -2212,6 +2433,12 @@ pub fn load_static_config(
         Box::new(LoadStaticConfigTask {
             gatherer: PerEntryGatherer::default(),
             client_token: client.as_ref().map(|c| c.token),
+            audit: client.as_ref().map(|c| ReloadAudit {
+                author: c.identity.clone(),
+                started_at,
+                target: audit_target.to_owned(),
+                extras: AuditExtras::default(),
+            }),
             reload,
             notify_ready: client.is_some(),
         }),
@@ -2311,6 +2538,8 @@ pub fn load_static_config(
         scatter_accepted_entry(server, request, task_id, request_index);
     }
 
+    // Attempt-time audit, as for any order that goes to the workers: `ok` says
+    // that the main process took the file. The task writes how it ended.
     if let Some(client_ref) = client.as_deref() {
         let (verb, counter) = audit_verb!("configuration_reloaded");
         audit_emit_inline(
@@ -2336,7 +2565,7 @@ impl GatheringTask for LoadStaticConfigTask {
         &mut self.gatherer
     }
 
-    fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
         // The clear values of a reload have no wire form: a main upgrade waits.
         if self.reload.is_some() {
             return Err(TaskSnapshotError::ProtectedTransactionInFlight);
@@ -2345,6 +2574,11 @@ impl GatheringTask for LoadStaticConfigTask {
             RequestTaskSnapshot::LoadStaticConfig {
                 gatherer: self.gatherer.clone(),
                 client_token: self.client_token.map(|token| token.0),
+                audit: self
+                    .audit
+                    .as_ref()
+                    .map(|audit| ReloadAuditSnapshot::capture(audit, timing))
+                    .transpose()?,
             },
         )))
     }
@@ -2366,16 +2600,21 @@ impl GatheringTask for LoadStaticConfigTask {
         // The reload path had the same hole as the replay path — an entry the
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
-        let reverted = self.gatherer.revert_unacknowledged(server, timed_out);
+        let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
         // counted error. Read only inside the post-loop assert (ungated, E0425).
         let errors_before = self.gatherer.inner.errors;
         let mut messages = vec![];
-        for (worker_id, response) in self.gatherer.inner.responses {
+        let mut refusals = vec![];
+        for (worker_id, response) in &self.gatherer.inner.responses {
             match ResponseStatus::try_from(response.status) {
                 Ok(ResponseStatus::Failure) => {
-                    messages.push(format!("worker {worker_id}: {}", response.message))
+                    messages.push(format!("worker {worker_id}: {}", response.message));
+                    // As in `worker_answers`: a `,` or a `=` of a worker cannot
+                    // forge a column of the line.
+                    let refusal = sanitize_for_audit_kv(&response.message);
+                    refusals.push(format!("{worker_id}: {refusal}"));
                 }
                 Ok(ResponseStatus::Ok) | Ok(ResponseStatus::Processing) => {}
                 Err(e) => warn!("error decoding response status: {}", e),
@@ -2391,10 +2630,17 @@ impl GatheringTask for LoadStaticConfigTask {
             errors_before,
             "LoadStaticConfig failure-message count must equal the gatherer error tally"
         );
+        let mut audit = self.audit.take();
+        if let Some(audit) = audit.as_mut() {
+            audit.orders_ended(server, &self.gatherer.inner, timed_out, &refusals, reverted);
+        }
 
         // A timeout is a failure, never a success: some workers were never
         // heard from, so the reload did not provably apply everywhere.
         if self.gatherer.inner.errors > 0 || timed_out {
+            if let Some(audit) = audit {
+                audit.write(server);
+            }
             client.finish_failure(format!(
                 "\nloading static configuration failed: {} OK, {} errors, timed_out: {}, \
                  reverted entries: {}:\n- {}",
@@ -2410,12 +2656,15 @@ impl GatheringTask for LoadStaticConfigTask {
                 self.gatherer.inner.ok, self.gatherer.inner.errors,
             );
             if let Some(mut reload) = self.reload.take() {
-                // The client and systemd hear nothing until every protected
-                // change is decided.
-                reload.set_summary(tally);
+                // The client, systemd and the audit trail hear nothing until
+                // every protected change is decided.
+                reload.orders_applied(tally, audit);
                 server.update_counts();
                 super::protected::begin_reload_protected(server, client, reload);
                 return;
+            }
+            if let Some(audit) = audit {
+                audit.write(server);
             }
             client.finish_ok(format!("Successfully loaded the config: {tally}"));
         }
@@ -2482,6 +2731,8 @@ pub(crate) enum AuditErrorCode {
     /// The client named a path that only a peer holding the rights of the
     /// main process may make it open (`confine`, `crates/bin/src/command/paths.rs`).
     PathNotPermitted,
+    /// `command_allowed_uids` does not list the UID of the client.
+    UidNotPermitted,
 }
 
 impl AuditErrorCode {
@@ -2495,6 +2746,7 @@ impl AuditErrorCode {
             AuditErrorCode::IoError => "io_error",
             AuditErrorCode::Other => "other",
             AuditErrorCode::PathNotPermitted => "path_not_permitted",
+            AuditErrorCode::UidNotPermitted => "uid_not_permitted",
         }
     }
 }
@@ -2544,6 +2796,35 @@ pub(crate) struct FanoutSummary {
     workers_expected: u32,
 }
 
+impl FanoutSummary {
+    fn of(gatherer: &DefaultGatherer, timed_out: bool) -> Self {
+        let (ok, errors) = (gatherer.ok, gatherer.errors);
+        let expected = gatherer.expected_responses;
+        let status = if timed_out {
+            FanoutStatus::Timeout
+        } else if errors > 0 {
+            FanoutStatus::Partial
+        } else if expected == 0 {
+            FanoutStatus::LocalOnly
+        } else {
+            FanoutStatus::Ok
+        };
+        // INVARIANT: `LocalOnly` means no worker was scattered to, so there
+        // can be no per-worker tallies. If a worker answered while the status
+        // says local-only, the expected-count accounting drifted.
+        debug_assert!(
+            !matches!(status, FanoutStatus::LocalOnly) || (ok == 0 && errors == 0),
+            "LocalOnly fanout must have zero worker ok/err tallies"
+        );
+        Self {
+            status,
+            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
+            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
+            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
+        }
+    }
+}
+
 /// Optional audit-line fields populated at completion time or when a
 /// failure reason is known. Defaulted to all-`None` at `AuditEntry`
 /// construction so the existing build sites don't all need to set them;
@@ -2566,7 +2847,7 @@ pub(crate) struct AuditExtras {
     pub(crate) request_sha256: Option<String>,
     /// Operator-supplied `SetMetricDetail.client_id` (the lease key). Set
     /// only for the `MetricDetailChanged` audit verb. Distinct from the
-    /// connection-scoped `ClientSession.id` rendered in the outer audit
+    /// connection-scoped `ClientIdentity::id` rendered in the outer audit
     /// envelope: this one identifies the lease, that one identifies the
     /// command-socket caller. Rendered as a dedicated `lease_id=…` field
     /// so attacker-supplied `:` / `=` cannot smuggle a fake column.
@@ -2577,12 +2858,44 @@ pub(crate) struct AuditExtras {
     pub(crate) metric_detail_reason: Option<String>,
 }
 
+impl AuditExtras {
+    /// Fill in the fields of a completion-time line, which says how the order
+    /// ended on the workers, and return its result. `answers` is what they
+    /// said, the reason of a failure.
+    fn complete(
+        &mut self,
+        elapsed_ms: u64,
+        gatherer: &DefaultGatherer,
+        timed_out: bool,
+        answers: &[String],
+    ) -> AuditResult {
+        let fanout = FanoutSummary::of(gatherer, timed_out);
+        let error_code = match fanout.status {
+            FanoutStatus::Ok | FanoutStatus::LocalOnly => None,
+            FanoutStatus::Partial => Some(AuditErrorCode::WorkerFailure),
+            FanoutStatus::Timeout => Some(AuditErrorCode::WorkerTimeout),
+        };
+        self.elapsed_ms = Some(elapsed_ms);
+        self.fanout = Some(fanout);
+        self.error_code = error_code;
+        match error_code {
+            None => AuditResult::Ok,
+            Some(_) => {
+                self.reason = Some(answers.join(", "));
+                AuditResult::Err
+            }
+        }
+    }
+}
+
 /// A control-plane mutation, broken down into the pieces the audit trail
 /// needs (event kind, verb name for the log, the matching counter key, and
 /// the optional target identifiers populated on the emitted [Event]).
 #[derive(Debug)]
 struct AuditEntry {
-    kind: EventKind,
+    /// The event that tells the subscribers. `None` for a verb that has none:
+    /// its trace is its counter and its line.
+    kind: Option<EventKind>,
     /// Stable verb tag rendered inside the audit `Command(verb=...)` block.
     /// Always a static string.
     verb: &'static str,
@@ -2602,6 +2915,22 @@ struct AuditEntry {
     /// construction; populated via [`AuditEntry::with_extras`] on the hot
     /// paths that care.
     extras: AuditExtras,
+}
+
+impl AuditEntry {
+    /// The entry of a verb that has no event.
+    fn without_event((verb, counter): (&'static str, &'static str), target: String) -> Self {
+        Self {
+            kind: None,
+            verb,
+            counter,
+            cluster_id: None,
+            backend_id: None,
+            address: None,
+            target,
+            extras: AuditExtras::default(),
+        }
+    }
 }
 
 /// Truncated SHA-256 request fingerprint for dedupe / correlation.
@@ -2694,8 +3023,9 @@ fn sole_listener_at<V>(
     first
 }
 
-/// Build the [AuditEntry] for a control-plane request, or `None` for
-/// non-mutating verbs (the caller skips them — they have no audit footprint).
+/// Build the [AuditEntry] for a control-plane request, or `None` for a request
+/// that has no line, or whose handler writes its own. Every request is named
+/// here, so a new one does not compile until someone decides.
 ///
 /// `state` is used to snapshot the pre-change listener config for
 /// `UpdateHttp/Https/TcpListener` so the audit line can show
@@ -2709,7 +3039,7 @@ fn audit_entry_for(
         RequestType::AddCluster(cluster) => {
             let (verb, counter) = audit_verb!("cluster_added");
             Some(AuditEntry {
-                kind: EventKind::ClusterAdded,
+                kind: Some(EventKind::ClusterAdded),
                 verb,
                 counter,
                 target: format!("cluster:{}", cluster.cluster_id),
@@ -2722,7 +3052,7 @@ fn audit_entry_for(
         RequestType::RemoveCluster(cluster_id) => {
             let (verb, counter) = audit_verb!("cluster_removed");
             Some(AuditEntry {
-                kind: EventKind::ClusterRemoved,
+                kind: Some(EventKind::ClusterRemoved),
                 verb,
                 counter,
                 target: format!("cluster:{cluster_id}"),
@@ -2738,7 +3068,7 @@ fn audit_entry_for(
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
@@ -2754,7 +3084,7 @@ fn audit_entry_for(
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
@@ -2767,7 +3097,7 @@ fn audit_entry_for(
         RequestType::AddTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:tcp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2781,7 +3111,7 @@ fn audit_entry_for(
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
@@ -2795,7 +3125,7 @@ fn audit_entry_for(
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
@@ -2808,7 +3138,7 @@ fn audit_entry_for(
         RequestType::RemoveTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:tcp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2821,7 +3151,7 @@ fn audit_entry_for(
         RequestType::AddUdpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("udp_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:udp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2834,7 +3164,7 @@ fn audit_entry_for(
         RequestType::RemoveUdpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("udp_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:udp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2847,7 +3177,7 @@ fn audit_entry_for(
         RequestType::AddCertificate(add) => {
             let (verb, counter) = audit_verb!("certificate_added");
             Some(AuditEntry {
-                kind: EventKind::CertificateAdded,
+                kind: Some(EventKind::CertificateAdded),
                 verb,
                 counter,
                 target: format!("certificate:{}", add.address),
@@ -2860,7 +3190,7 @@ fn audit_entry_for(
         RequestType::RemoveCertificate(remove) => {
             let (verb, counter) = audit_verb!("certificate_removed");
             Some(AuditEntry {
-                kind: EventKind::CertificateRemoved,
+                kind: Some(EventKind::CertificateRemoved),
                 verb,
                 counter,
                 target: format!("certificate:{}:{}", remove.address, remove.fingerprint),
@@ -2882,7 +3212,7 @@ fn audit_entry_for(
                 compute_certificate_fingerprint(replace.new_certificate.certificate.as_bytes())
                     .unwrap_or_else(|| "unknown".to_owned());
             Some(AuditEntry {
-                kind: EventKind::CertificateReplaced,
+                kind: Some(EventKind::CertificateReplaced),
                 verb,
                 counter,
                 target: format!(
@@ -2898,7 +3228,7 @@ fn audit_entry_for(
         RequestType::ActivateListener(listener) => {
             let (verb, counter) = audit_verb!("listener_activated");
             Some(AuditEntry {
-                kind: EventKind::ListenerActivated,
+                kind: Some(EventKind::ListenerActivated),
                 verb,
                 counter,
                 target: format!(
@@ -2915,7 +3245,7 @@ fn audit_entry_for(
         RequestType::DeactivateListener(listener) => {
             let (verb, counter) = audit_verb!("listener_deactivated");
             Some(AuditEntry {
-                kind: EventKind::ListenerDeactivated,
+                kind: Some(EventKind::ListenerDeactivated),
                 verb,
                 counter,
                 target: format!(
@@ -2935,7 +3265,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.http_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -2956,7 +3286,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.https_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -2976,7 +3306,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.tcp_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -2996,7 +3326,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.udp_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -3013,7 +3343,7 @@ fn audit_entry_for(
         RequestType::AddHttpListener(listener) => {
             let (verb, counter) = audit_verb!("http_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:http:{}", listener.listener_key()),
@@ -3027,7 +3357,7 @@ fn audit_entry_for(
         | RequestType::AddHttpsListenerWithClientAuth(listener) => {
             let (verb, counter) = audit_verb!("https_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:https:{}", listener.listener_key()),
@@ -3040,7 +3370,7 @@ fn audit_entry_for(
         RequestType::AddTcpListener(listener) => {
             let (verb, counter) = audit_verb!("tcp_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:tcp:{}", listener.listener_key()),
@@ -3053,7 +3383,7 @@ fn audit_entry_for(
         RequestType::AddUdpListener(listener) => {
             let (verb, counter) = audit_verb!("udp_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:udp:{}", listener.listener_key()),
@@ -3066,7 +3396,7 @@ fn audit_entry_for(
         RequestType::RemoveListener(remove) => {
             let (verb, counter) = audit_verb!("listener_removed");
             Some(AuditEntry {
-                kind: EventKind::ListenerRemoved,
+                kind: Some(EventKind::ListenerRemoved),
                 verb,
                 counter,
                 target: format!("listener:{:?}:{}", remove.proxy(), remove.listener_key()),
@@ -3076,17 +3406,127 @@ fn audit_entry_for(
                 extras: AuditExtras::default(),
             })
         }
-        // AddBackend / RemoveBackend are intentionally not audited via this
-        // taxonomy — they are already covered by the BACKEND_DOWN / BACKEND_UP
-        // events emitted by the workers when traffic reaches them.
-        _ => None,
+        RequestType::SetHealthCheck(set) => Some(AuditEntry {
+            cluster_id: Some(set.cluster_id.to_owned()),
+            ..AuditEntry::without_event(
+                audit_verb!("health_check_set"),
+                format!("cluster:{}", set.cluster_id),
+            )
+        }),
+        RequestType::RemoveHealthCheck(cluster_id) => Some(AuditEntry {
+            cluster_id: Some(cluster_id.to_owned()),
+            ..AuditEntry::without_event(
+                audit_verb!("health_check_removed"),
+                format!("cluster:{cluster_id}"),
+            )
+        }),
+        RequestType::SetMaxConnectionsPerIp(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connections_per_ip_changed"),
+            format!("max_connections_per_ip:{limit}"),
+        )),
+        RequestType::SetMaxConnectionsPerSubnet(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connections_per_subnet_changed"),
+            format!("max_connections_per_subnet:{limit}"),
+        )),
+        RequestType::SetMaxConnectionAttempts(limit) => Some(AuditEntry::without_event(
+            audit_verb!("max_connection_attempts_changed"),
+            format!("max_connection_attempts:{limit}"),
+        )),
+        RequestType::CloseSessions(close) => {
+            let mut target = format!("cluster:{}", close.cluster_id);
+            if let Some(backend_id) = &close.backend_id {
+                target.push_str(&format!(" backend:{backend_id}"));
+            }
+            if let Some(address) = &close.address {
+                target.push_str(&format!(" address:{address}"));
+            }
+            Some(AuditEntry {
+                cluster_id: Some(close.cluster_id.to_owned()),
+                backend_id: close.backend_id.clone(),
+                address: close.address,
+                ..AuditEntry::without_event(audit_verb!("sessions_closed"), target)
+            })
+        }
+        // No event for the orders on backends: the workers publish
+        // `BACKEND_DOWN` and `BACKEND_UP`, which say if a backend answers. The
+        // trail says who added or removed it.
+        RequestType::AddBackend(backend) | RequestType::AddUnixBackend(backend) => {
+            let mut target = format!(
+                "cluster:{} backend:{} address:{}",
+                backend.cluster_id, backend.backend_id, backend.address
+            );
+            // The workers connect to this path, and never to the address.
+            if let Some(unix_path) = &backend.unix_path {
+                target.push_str(&format!(" unix_path:{unix_path}"));
+            }
+            Some(AuditEntry {
+                cluster_id: Some(backend.cluster_id.to_owned()),
+                backend_id: Some(backend.backend_id.to_owned()),
+                address: Some(backend.address),
+                ..AuditEntry::without_event(audit_verb!("backend_added"), target)
+            })
+        }
+        RequestType::RemoveBackend(backend) => Some(AuditEntry {
+            cluster_id: Some(backend.cluster_id.to_owned()),
+            backend_id: Some(backend.backend_id.to_owned()),
+            address: Some(backend.address),
+            ..AuditEntry::without_event(
+                audit_verb!("backend_removed"),
+                format!(
+                    "cluster:{} backend:{} address:{}",
+                    backend.cluster_id, backend.backend_id, backend.address
+                ),
+            )
+        }),
+        // The handlers of these verbs write their lines.
+        RequestType::SaveState(_)
+        | RequestType::LoadState(_)
+        | RequestType::ReloadConfiguration(_)
+        | RequestType::UpgradeMain(_)
+        | RequestType::UpgradeWorker(_)
+        | RequestType::SubscribeEvents(_)
+        | RequestType::SoftStop(_)
+        | RequestType::HardStop(_)
+        | RequestType::Logging(_)
+        | RequestType::ConfigureMetrics(_)
+        | RequestType::SetMetricDetail(_)
+        | RequestType::SetProtectedHealthCheck(_) => None,
+        // These read, and change nothing.
+        RequestType::ListWorkers(_)
+        | RequestType::ListFrontends(_)
+        | RequestType::ListListeners(_)
+        | RequestType::Status(_)
+        | RequestType::CountRequests(_)
+        | RequestType::QueryClusterById(_)
+        | RequestType::QueryClustersByDomain(_)
+        | RequestType::QueryClustersHashes(_)
+        | RequestType::QueryMetrics(_)
+        | RequestType::QueryCertificatesFromTheState(_)
+        | RequestType::QueryCertificatesFromWorkers(_)
+        | RequestType::QueryHealthChecks(_)
+        | RequestType::QueryMaxConnectionsPerIp(_)
+        | RequestType::QueryMaxConnectionsPerSubnet(_)
+        | RequestType::QueryProtectedHealthCheckSupport(_) => None,
+        // The main process does nothing for a client that sends these.
+        RequestType::LaunchWorker(_)
+        | RequestType::ReturnListenSockets(_)
+        | RequestType::ListenerHandoff(_)
+        | RequestType::ProtectedHealthCheckOrder(_) => None,
     }
 }
 
 /// Bump the per-verb counter, queue the [Event] for fan-out to subscribed
 /// clients, and write the structured audit log line at `info!` level. Used
 /// by every control-plane mutation handler.
-fn audit_emit(server: &mut Server, client: &ClientSession, entry: AuditEntry, result: AuditResult) {
+///
+/// `client` is the session of the author, or the identity their task kept
+/// ([`author_of`]).
+fn audit_emit(
+    server: &mut Server,
+    client: &ClientIdentity,
+    entry: AuditEntry,
+    result: AuditResult,
+) {
     // PRECONDITION: the verb tag and its counter key are non-empty. Both come
     // from `audit_verb!` string literals; an empty `counter` would silently
     // collapse every audited verb onto one metric series, and an empty `verb`
@@ -3122,8 +3562,11 @@ fn audit_emit(server: &mut Server, client: &ClientSession, entry: AuditEntry, re
 
     // Subscribers only see the proto Event; the verb / actor / request_id are
     // captured in the audit log line above (which is already structured).
+    let Some(kind) = entry.kind else {
+        return;
+    };
     server.push_audit_event(Event {
-        kind: entry.kind as i32,
+        kind: kind as i32,
         cluster_id: entry.cluster_id,
         backend_id: entry.backend_id,
         address: entry.address,
@@ -3134,6 +3577,34 @@ fn audit_emit(server: &mut Server, client: &ClientSession, entry: AuditEntry, re
         // `MetricDetailTransition` comments.
         metric_detail: None,
     });
+}
+
+/// Write the line of a `SetProtectedHealthCheck` order, once it is decided:
+/// nothing changed before, so there is no attempt-time line.
+///
+/// It carries no `request_sha256`, unlike that of any other order. This request
+/// holds clear header values, and its fingerprint would let whoever reads the
+/// trail check a guess at one of them.
+pub(crate) fn audit_protected_health_check(
+    server: &mut Server,
+    author: &ClientIdentity,
+    cluster_id: &str,
+    started_at: Instant,
+    outcome: Result<(), (AuditErrorCode, &str)>,
+) {
+    let target = format!("cluster:{cluster_id}");
+    let mut entry = AuditEntry::without_event(audit_verb!("protected_health_check_set"), target);
+    entry.cluster_id = Some(cluster_id.to_owned());
+    entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
+    let result = match outcome {
+        Ok(()) => AuditResult::Ok,
+        Err((error_code, reason)) => {
+            entry.extras.error_code = Some(error_code);
+            entry.extras.reason = Some(reason.to_owned());
+            AuditResult::Err
+        }
+    };
+    audit_emit(server, author, entry, result);
 }
 
 /// Audit a worker-local `METRIC_DETAIL_CHANGED` transition. Workers emit
@@ -3297,7 +3768,7 @@ pub fn audit_worker_metric_detail_transition(
 /// ```
 fn audit_record_to_json(
     server: &Server,
-    client: &ClientSession,
+    client: &ClientIdentity,
     request_id: &Ulid,
     entry: &AuditEntry,
     result: AuditResult,
@@ -3382,8 +3853,8 @@ fn audit_record_to_json(
         "verb": verb_sanitized,
         "target": target_sanitized,
         "result": result.to_string(),
-        "cluster_id": entry.cluster_id,
-        "backend_id": entry.backend_id,
+        "cluster_id": entry.cluster_id.as_deref().map(sanitize_for_audit),
+        "backend_id": entry.backend_id.as_deref().map(sanitize_for_audit),
         "sozu_version": SOZU_VERSION,
         "build_git_sha": SOZU_BUILD_GIT_SHA,
         "extras": extras,
@@ -3425,7 +3896,7 @@ fn strip_ansi(s: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_emit_inline(
     server: &mut Server,
-    client: &ClientSession,
+    client: &ClientIdentity,
     kind: EventKind,
     verb: &'static str,
     counter: &'static str,
@@ -3437,7 +3908,7 @@ pub(crate) fn audit_emit_inline(
         server,
         client,
         AuditEntry {
-            kind,
+            kind: Some(kind),
             verb,
             counter,
             target,
@@ -3456,6 +3927,9 @@ pub(crate) fn audit_emit_inline(
 #[derive(Debug)]
 struct WorkerTask {
     pub client_token: Token,
+    /// Who sent the order. They sign its completion audit line, and may have
+    /// left by then: see [`author_of`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
     /// Wall-clock reference captured at `worker_request` entry. Used by
     /// [`WorkerTask::on_finish`] to compute `elapsed_ms` for the
@@ -3513,6 +3987,13 @@ struct InlineAuditTarget {
     verb: &'static str,
     counter: &'static str,
     target: String,
+}
+
+/// Who signs the completion audit line of an order: the author its task kept,
+/// or the client still connected when the task comes from a main process that
+/// did not keep one. `None` when nobody sent the order.
+fn author_of(kept: Option<ClientIdentity>, client: &OptionalClient) -> Option<ClientIdentity> {
+    kept.or_else(|| client.as_deref().map(|client| client.identity.clone()))
 }
 
 /// Captured audit fields for `SetMetricDetail` whose operator-controlled
@@ -3745,25 +4226,60 @@ fn validate_certificate_request(request: &RequestType) -> Result<(), String> {
 ///
 /// The HTTP and HTTPS workers merge the legacy `answer_503` field into the
 /// `answers` map, with the map winning on a `503` collision, immediately
-/// before publishing the templates in their live registries. Keep that exact
-/// precedence here and compile the result with the same [`HttpAnswers`]
-/// builder. Otherwise a rejected cluster upsert has already replaced the
-/// cluster in main and worker configuration state when the runtime discovers
-/// the malformed template.
+/// before publishing the templates in their live registries. [`answer_pages`]
+/// keeps that exact precedence, and the result is compiled here with the same
+/// [`HttpAnswers`] builder. Otherwise a rejected cluster upsert has already
+/// replaced the cluster in main and worker configuration state when the
+/// runtime discovers the malformed template.
 fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
-    let RequestType::AddCluster(cluster) = request else {
+    if !matches!(request, RequestType::AddCluster(_)) {
         return Ok(());
-    };
-
-    let mut answers = cluster.answers.to_owned();
-    if let Some(answer_503) = cluster.answer_503.as_ref() {
-        answers
-            .entry("503".to_owned())
-            .or_insert_with(|| answer_503.to_owned());
     }
-    HttpAnswers::templates(&answers)
+
+    HttpAnswers::templates(&answer_pages(request))
         .map(|_| ())
         .map_err(|(name, error)| ListenerError::TemplateParse(name, error).to_string())
+}
+
+/// The custom answer pages a listener or a cluster order carries, by status,
+/// merged as the workers merge them: a legacy field (`answer_NNN` of a
+/// listener, `answer_503` of a cluster) gives the page of its status unless
+/// the `answers` map names that status too. Any other order carries none.
+///
+/// [`validate_cluster_request`] compiles those of a cluster, and `sozu config
+/// check` (`check_answer_pages` in `crates/bin/src/ctl/mod.rs`) both kinds. The
+/// gate of a listener, [`validate_listener_request`], merges them on its own
+/// in `sozu-lib` (`HttpListener::validate_config` in `crates/lib/src/http.rs`
+/// and its HTTPS twin): the test
+/// `config_check_compiles_the_pages_the_start_compiles` holds the two
+/// together.
+pub(crate) fn answer_pages(request: &RequestType) -> BTreeMap<String, String> {
+    let of_listener = |answers: &BTreeMap<String, String>, legacy: Option<&CustomHttpAnswers>| {
+        let mut pages = answers.to_owned();
+        if let Some(legacy) = legacy {
+            merge_legacy_into_map(&mut pages, legacy);
+        }
+        pages
+    };
+    match request {
+        RequestType::AddHttpListener(listener) => {
+            of_listener(&listener.answers, listener.http_answers.as_ref())
+        }
+        RequestType::AddHttpsListener(listener)
+        | RequestType::AddHttpsListenerWithClientAuth(listener) => {
+            of_listener(&listener.answers, listener.http_answers.as_ref())
+        }
+        RequestType::AddCluster(cluster) => {
+            let mut pages = cluster.answers.to_owned();
+            if let Some(answer_503) = &cluster.answer_503 {
+                pages
+                    .entry("503".to_owned())
+                    .or_insert_with(|| answer_503.to_owned());
+            }
+            pages
+        }
+        _ => BTreeMap::new(),
+    }
 }
 
 /// Salt every legacy Basic-auth entry of an `AddCluster` before the main
@@ -3885,147 +4401,50 @@ fn unix_now() -> i64 {
         })
 }
 
-/// The shared inverse from [`rollback_request`], used by the main-process
-/// fan-out rollback safety-net (sozu#1301/sozu#1314).
-///
-/// When the main process commits a request to its `ConfigState` and fans it
-/// out, but **no** worker acknowledges it, [`WorkerTask::on_finish`] applies
-/// this inverse to revert the main process's own state — so its authoritative
-/// `ConfigState` (the source of truth replayed into restarted or upgraded
-/// workers) never permanently holds an `Add` no worker confirmed.
-/// [`should_rollback_fanout`] owns the exact triggers and the one residual
-/// divergence they accept.
-///
-/// Only requests whose inverse is unambiguous WITHOUT capturing the prior value
-/// are covered: the non-upsert `Add` verbs — every listener type (inverse
-/// `RemoveListener`) and HTTP/HTTPS/TCP/UDP frontends (inverse is the same
-/// payload under the `Remove` variant). Upsert verbs (`AddCluster`, `AddBackend`, which
-/// replace a prior value in place) and certificates would need the prior value
-/// captured to revert correctly, so they are deliberately NOT covered and keep
-/// today's best-effort behavior; every other request returns `None`.
-///
-/// `ReplaceCertificate` (sozu-proxy/sozu#1404) is one of those certificate
-/// verbs, named explicitly here because it is easy to mistake for an `Add`:
-/// its only identity for the certificate it displaces is `old_fingerprint`, a
-/// one-way SHA-256 hash, never the displaced certificate's PEM/key bytes. An
-/// inverse would have to reconstruct "put the old certificate back", which is
-/// not computable from the hash — unlike `RemoveListener`/`Remove*Frontend`,
-/// whose covered `Add` requests already carry everything the inverse needs.
-/// Recovering that content would mean capturing it out-of-band, before
-/// `worker_request` calls `state.dispatch`, and changing this function's
-/// request-only signature to accept that snapshot — a materially bigger
-/// change than this function's other entries, and out of scope here.
-///
-/// `ConfigState::replace_certificate` (`crates/command/src/state.rs`) was fixed
-/// alongside this comment to add the new certificate before removing the
-/// old one, so a rejected dispatch (e.g. malformed PEM) is now a true no-op
-/// on `ConfigState`. That no-op property is NOT the one [`worker_request`]'s
-/// `state_hash_before` check already asserted: `ConfigState::hash_state`
-/// folds only `self.clusters`, `self.backends`, `self.tcp_fronts`,
-/// `self.http_fronts` and `self.https_fronts` — never `self.certificates` —
-/// so that check could not see a certificate-map corruption before this fix
-/// and still cannot see one after it. Nothing in either debug or release
-/// builds covered `self.certificates` before this changeset; that is
-/// precisely why #1404 could ship and sit there undetected.
-/// `ConfigState::check_invariants` (the OTHER debug-only postcondition,
-/// run inside `dispatch` itself) gained the missing coverage in the same
-/// changeset instead: every `self.certificates[address]` bucket must be
-/// non-empty, which in turn required fixing two further dangling-empty-
-/// bucket paths this coverage surfaced — `remove_certificate` (did not
-/// evict the address key when its last certificate was removed) and
-/// `add_certificate` (could leave a bucket behind for a previously-absent
-/// address on a rejected add). See `crates/command/src/state.rs`'s
-/// `check_invariants` and its certificate regression tests.
-/// This closes the internal partial-failure hazard #1404 was filed for. It
-/// does NOT touch the separate hazard this function guards against — a
-/// successful dispatch that zero workers ever acknowledge — which
-/// `ReplaceCertificate` still carries, same as `AddCertificate`/
-/// `RemoveCertificate` above.
-fn compute_rollback(request: &RequestType) -> Option<Request> {
-    rollback_request(request)
-}
-
-/// sozu#1301 / sozu#1314: does the fan-out outcome justify reverting the
-/// main-process `ConfigState` with the precomputed inverse of [`compute_rollback`]?
-///
-/// Two triggers, both requiring ZERO `Ok` answers — an entry a single worker
-/// acknowledged might be good, and is NEVER rolled back:
-///
-/// - unanimous rejection (`!timed_out`): every worker the request was scattered
-///   to answered `Failure`. The original sozu#1301 trigger, unchanged.
-/// - timeout with zero acknowledgements (`timed_out`): not one of the answers
-///   received before the deadline was an `Ok`, and there may have been no
-///   answer at all. A worker that PANICS produces no synthetic `Failure` and
-///   no `expected_responses` decrement, so
-///   `has_finished` (`ok + errors >= expected`) never fires and the task only
-///   ends through the event loop's timeout path; `errors > 0` alone therefore
-///   cannot express "the fleet refused this". Skipping the revert here left the
-///   main process permanently holding — and `SaveState` re-persisting — an entry
-///   no worker ever acknowledged, which is exactly how one unpatched worker
-///   panicking during a rolling upgrade commits a malformed frontend for good
-///   (sozu#1314). The client is already told `Failure` on this same path, so
-///   reverting keeps the authoritative state consistent with the reported
-///   outcome. That holds order by order only when the reverts of orders on
-///   one object run newest first: [`settle_rollback`] holds an older revert
-///   back until every newer order on its object has ended.
-///
-/// `expected == 0` (a local-only fan-out) is never a verdict about anything and
-/// never reverts; it is unreachable through the timeout path anyway, since
-/// `has_finished` is already true at `0 >= 0`.
-///
-/// ACCEPTED RESIDUAL: a slow-but-healthy worker that applies the request and
-/// answers `Ok` AFTER the deadline is invisible — the task is off the in-flight
-/// queue and its late answer is dropped. The main process reverts while that
-/// worker keeps the frontend until its next restart or state replay: a bounded
-/// divergence that self-heals on replay and matches the `Failure` the client
-/// already received. The alternative — today's behavior — permanently commits an
-/// entry no worker confirmed, which is strictly worse for this incident class.
-fn should_rollback_fanout(timed_out: bool, expected: usize, ok: usize, errors: usize) -> bool {
-    expected > 0 && ok == 0 && (errors > 0 || timed_out)
-}
-
-/// Give back the claim an ended order holds on [`Server::rollbacks`], with the
-/// verdict of [`should_rollback_fanout`] as `revert`, and return the inverses
-/// that may be dispatched to the main process state now, newest first.
-///
-/// An order revert is only the exact undo of that order while no newer order on
-/// the same object has changed the state since: the ledger holds the revert of
-/// an older order back until every newer order on its object has ended, and
-/// then releases the whole stack from the newest end. Two unacknowledged
-/// orders on one frontend, an add and the removal after it, used to be
-/// reverted in the order their deadlines expired: the add's removal found
-/// nothing to remove, and the removal's inverse then put back a frontend
-/// neither client was told exists.
-///
-/// An order with no claim (no inverse, or restored by a main process upgrade)
-/// reverts on its own, as it did before the ledger.
-fn settle_rollback(
+/// Revert every entry of `gatherer` NO worker acknowledged, now that its task
+/// is over, and return how many of THIS task's entries were reverted from the
+/// main-process `ConfigState` by this call. An entry whose revert waits behind
+/// a newer order on its object is reverted when that order ends, and is not
+/// counted: the revert this call releases on behalf of an older order is
+/// logged but belongs to that order's count, which is already closed.
+fn revert_unacknowledged(
     server: &mut Server,
-    ticket: Option<RollbackTicket>,
-    inverse: Option<&Request>,
-    revert: bool,
-) -> Vec<Unwind> {
-    match ticket {
-        Some(ticket) => server.rollbacks.settle(ticket, revert),
-        None => inverse
-            .filter(|_| revert)
-            .map(|inverse| {
-                vec![Unwind {
-                    inverse: inverse.clone(),
-                    deferred: false,
-                }]
-            })
-            .unwrap_or_default(),
+    gatherer: &PerEntryGatherer,
+    timed_out: bool,
+) -> usize {
+    let mut reverted = 0usize;
+    let mut undone = Vec::new();
+    for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+        // Counts only, never request content: a `RequestHttpFrontend`
+        // rendering carries the operator-supplied hostname.
+        match server.state.dispatch(&unwound.inverse) {
+            Ok(()) => {
+                reverted += usize::from(!unwound.deferred);
+                align_protected_journal(server, &unwound.inverse);
+                undone.push(unwound);
+            }
+            Err(revert_error) => error!(
+                "sozu#1313 rollback: could not revert an unacknowledged replay entry \
+                 (ok=0, errors={}, expected={}, timed_out={}){}: {}",
+                entry.errors,
+                entry.expected,
+                timed_out,
+                unwound.note(),
+                revert_error
+            ),
+        }
     }
-}
-
-/// What a log line says about an inverse that waited for a newer order.
-fn deferral_note(unwound: &Unwind) -> &'static str {
-    if unwound.deferred {
-        " [released behind a newer order on the same object]"
-    } else {
-        ""
+    undo_on_carriers(server, undone);
+    if reverted > 0 {
+        warn!(
+            "sozu#1313 rollback: reverted {} replay entries no worker acknowledged \
+             (of {} scattered, timed_out={})",
+            reverted,
+            gatherer.entries.len(),
+            timed_out
+        );
     }
+    reverted
 }
 
 /// Extra deadline granted per scattered entry by [`bulk_replay_timeout`].
@@ -4069,181 +4488,6 @@ fn bulk_replay_timeout(worker_timeout_secs: u32, entries: usize) -> Timeout {
         "a bulk replay deadline must stay within [worker_timeout, cap]"
     );
     Timeout::Custom(timeout)
-}
-
-/// sozu#1313: response accounting for the two BULK apply paths.
-///
-/// [`load_state`] and [`load_static_config`] scatter hundreds of INDEPENDENT
-/// entries onto a SINGLE task, so the fleet-wide `ok`/`errors` tally of a
-/// [`DefaultGatherer`] says nothing about any particular entry: one entry every
-/// worker rejected is invisible behind a hundred entries they accepted. The
-/// main process therefore kept — and `SaveState` re-persisted — entries no
-/// worker ever acknowledged, and the poisoned file re-injected them on the next
-/// replay.
-///
-/// This gatherer keeps the `DefaultGatherer` behaviour verbatim (it owns one)
-/// and adds a per-entry breakdown keyed by the scatter `request_id`, plus the
-/// inverse request from [`compute_rollback`] captured while the request is
-/// still in hand. [`Self::revert_unacknowledged`] then applies the very
-/// predicate the live fan-out uses, [`should_rollback_fanout`], to each entry
-/// on its own.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct PerEntryGatherer {
-    /// fleet-wide tally, `has_finished` and the response log
-    inner: DefaultGatherer,
-    /// per scatter `request_id` breakdown
-    entries: BTreeMap<usize, ScatteredEntry>,
-}
-
-/// What one entry of a bulk apply path scattered, and what came back for it.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct ScatteredEntry {
-    expected: usize,
-    ok: usize,
-    errors: usize,
-    /// inverse of the scattered request; `None` when it has no unambiguous one
-    /// (see [`compute_rollback`])
-    rollback: Option<Request>,
-    /// the claim of this entry on [`Server::rollbacks`], when the main process
-    /// that scattered it holds one. Never part of a snapshot, so an entry
-    /// restored by a main process upgrade reverts on its own.
-    #[serde(skip)]
-    ticket: Option<RollbackTicket>,
-}
-
-impl PerEntryGatherer {
-    /// Revert every entry NO worker acknowledged, and return how many of THIS
-    /// task's entries were reverted from the main-process `ConfigState` by this
-    /// call. An entry whose revert waits behind a newer order on its object is
-    /// reverted when that order ends, and is not counted: the revert this call
-    /// releases on behalf of an older order is logged but belongs to that
-    /// order's count, which is already closed.
-    ///
-    /// Same safety bound as the live fan-out: an entry at least one worker
-    /// applied is never reverted, and an entry whose verb has no unambiguous
-    /// inverse keeps today's best-effort behaviour.
-    fn revert_unacknowledged(&self, server: &mut Server, timed_out: bool) -> usize {
-        let mut reverted = 0usize;
-        for entry in self.entries.values() {
-            let revert = should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors);
-            // Every entry settles its claim, reverted or kept: a newer order on
-            // the same object may be waiting for it, and this entry's own
-            // revert may have to wait for one.
-            for unwound in settle_rollback(server, entry.ticket, entry.rollback.as_ref(), revert) {
-                let rollback = &unwound.inverse;
-                let note = deferral_note(&unwound);
-                // Counts only, never request content: a `RequestHttpFrontend`
-                // rendering carries the operator-supplied hostname.
-                match server.state.dispatch(rollback) {
-                    Ok(()) => {
-                        reverted += usize::from(!unwound.deferred);
-                        align_protected_journal(server, rollback);
-                    }
-                    Err(revert_error) => error!(
-                        "sozu#1313 rollback: could not revert an unacknowledged replay entry \
-                         (ok=0, errors={}, expected={}, timed_out={}){}: {}",
-                        entry.errors, entry.expected, timed_out, note, revert_error
-                    ),
-                }
-            }
-        }
-        if reverted > 0 {
-            warn!(
-                "sozu#1313 rollback: reverted {} replay entries no worker acknowledged \
-                 (of {} scattered, timed_out={})",
-                reverted,
-                self.entries.len(),
-                timed_out
-            );
-        }
-        reverted
-    }
-}
-
-impl Gatherer for PerEntryGatherer {
-    fn inc_expected_responses(&mut self, count: usize) {
-        self.inner.inc_expected_responses(count);
-    }
-
-    fn adopt_rollback_ticket(&mut self, request_id: usize, ticket: RollbackTicket) -> bool {
-        let entry = self.entries.entry(request_id).or_default();
-        // One claim per entry: an entry scattered again keeps the first.
-        if entry.ticket.is_some() {
-            return false;
-        }
-        entry.ticket = Some(ticket);
-        true
-    }
-
-    fn take_rollback_tickets(&mut self) -> Vec<RollbackTicket> {
-        self.entries
-            .values_mut()
-            .filter_map(|entry| entry.ticket.take())
-            .collect()
-    }
-
-    fn has_finished(&self) -> bool {
-        self.inner.has_finished()
-    }
-
-    fn on_scatter(&mut self, request_id: usize, worker_count: usize, request: &Request) {
-        let entry = self.entries.entry(request_id).or_default();
-        let expected_before = entry.expected;
-        entry.expected += worker_count;
-        // The bulk paths allocate a fresh `request_id` per entry, so the first
-        // scatter is the one that carries the request. Keeping the first
-        // inverse also keeps this idempotent if an entry is ever re-scattered.
-        if entry.rollback.is_none() {
-            entry.rollback = request.request_type.as_ref().and_then(compute_rollback);
-        }
-        // INVARIANT: the per-entry budget advances by exactly `worker_count`,
-        // in lockstep with the fleet-wide one. A drift either way would make
-        // `should_rollback_fanout` read a fan-out that never happened.
-        debug_assert_eq!(
-            self.entries[&request_id].expected,
-            expected_before + worker_count,
-            "on_scatter must grow the per-entry budget by exactly worker_count"
-        );
-        self.inner.inc_expected_responses(worker_count);
-    }
-
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    ) {
-        // Attribute BEFORE handing the message to the inner gatherer, which
-        // consumes it. The id is the one `scatter_on` built, so its last
-        // segment is the entry index.
-        match parse_scatter_request_id(&message.id) {
-            Some((_, _, request_index)) => {
-                let entry = self.entries.entry(request_index).or_default();
-                match ResponseStatus::try_from(message.status) {
-                    Ok(ResponseStatus::Ok) => entry.ok += 1,
-                    Ok(ResponseStatus::Failure) => {
-                        entry.errors += 1;
-                        // One line per rejection, before the tally decides
-                        // the rollback: the worker message is already
-                        // redacted on its side, so it is safe to relay.
-                        warn!(
-                            "worker {} rejected replay entry {}: {}",
-                            worker_id, request_index, message.message
-                        );
-                    }
-                    // Processing is not terminal, an undecodable status is
-                    // reported by the inner gatherer.
-                    Ok(ResponseStatus::Processing) | Err(_) => {}
-                }
-            }
-            // Never reached for a response to a scattered request; an
-            // unattributable answer still counts fleet-wide below, it just
-            // cannot protect its entry from the rollback.
-            None => warn!("could not attribute a worker response to a replay entry"),
-        }
-        self.inner.on_message(server, client, worker_id, message);
-    }
 }
 
 pub fn worker_request(
@@ -4291,7 +4535,7 @@ pub fn worker_request(
     // emit even when `state.dispatch` rejects the request AND so the
     // completion handler can re-emit with fanout + elapsed_ms.
     let audit = audit_entry_for(&request_content, &server.state);
-    let started_at = Instant::now();
+    let started_at = server.now();
 
     // Special-case ConfigureMetrics — the proto payload is an i32 enum (no
     // dedicated message), so we synthesise the audit entry inline. The
@@ -4472,7 +4716,7 @@ pub fn worker_request(
         if let Some(mut entry) = audit {
             entry.extras.error_code = Some(error_code);
             entry.extras.reason = Some(reason.clone());
-            entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+            entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             entry.extras.request_sha256 = Some(request_sha256.clone());
             audit_emit(server, client, entry, AuditResult::Err);
         } else if let Some(target) = metrics_target {
@@ -4486,7 +4730,7 @@ pub fn worker_request(
                 target,
                 AuditResult::Err,
                 AuditExtras {
-                    elapsed_ms: Some(elapsed_ms(started_at)),
+                    elapsed_ms: Some(elapsed_ms(server, started_at)),
                     error_code: Some(error_code),
                     reason: Some(reason.clone()),
                     ..Default::default()
@@ -4496,7 +4740,7 @@ pub fn worker_request(
             let (verb, counter) = audit_verb!("metric_detail_changed");
             let target = fields.target.clone();
             let mut extras = fields.into_extras();
-            extras.elapsed_ms = Some(elapsed_ms(started_at));
+            extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             extras.error_code = Some(error_code);
             extras.reason = Some(reason.clone());
             audit_emit_inline(
@@ -4528,7 +4772,7 @@ pub fn worker_request(
         );
         if let Some(mut entry) = audit {
             entry.extras.reason = Some(reason);
-            entry.extras.elapsed_ms = Some(elapsed_ms(started_at));
+            entry.extras.elapsed_ms = Some(elapsed_ms(server, started_at));
             entry.extras.request_sha256 = Some(request_sha256);
             audit_emit(server, client, entry, AuditResult::Ok);
         }
@@ -4643,13 +4887,12 @@ pub fn worker_request(
 
     // The state accepted the order: from here its revert is owed in the order
     // the orders were applied, and not in the order their deadlines expire.
-    let rollback_ticket = rollback
-        .as_ref()
-        .and_then(|inverse| server.rollbacks.owe(inverse.clone()));
+    let rollback_ticket = server.claim_rollback(&request, rollback.clone());
     server.scatter(
         request,
         Box::new(WorkerTask {
             client_token: client.token,
+            author: Some(client.identity.clone()),
             gatherer: DefaultGatherer::default(),
             started_at,
             audit: audit_for_task,
@@ -4692,6 +4935,8 @@ impl GatheringTask for WorkerTask {
                 metric_detail_audit: self.metric_detail_audit.clone(),
                 clear_master_metrics_on_finish: self.clear_master_metrics_on_finish,
                 rollback: self.rollback.clone(),
+                author: self.author.clone(),
+                rollback_ticket: self.rollback_ticket,
             })),
         )))
     }
@@ -4722,88 +4967,25 @@ impl GatheringTask for WorkerTask {
             "responses log must hold at least one entry per accounted ok/err"
         );
 
-        let mut messages = vec![];
-
-        for (worker_id, response) in self.gatherer.responses {
-            match ResponseStatus::try_from(response.status) {
-                Ok(ResponseStatus::Ok) => messages.push(format!("{worker_id}: OK")),
-                Ok(ResponseStatus::Failure) | Ok(ResponseStatus::Processing) | Err(_) => {
-                    // Worker error strings are partially operator-
-                    // influenced (request-derived fields, IPC payloads).
-                    // Run them through the column-boundary-aware
-                    // sanitiser before joining into `extras.reason` so
-                    // a `,` / `=` inside one worker's message cannot
-                    // forge an additional audit-row column when a SIEM
-                    // splits on `, ` / `=`. The strict variant also
-                    // strips the bidi class so a Trojan-Source-flavoured
-                    // payload cannot visually reorder the reason field.
-                    messages.push(format!(
-                        "{worker_id}: {}",
-                        sanitize_for_audit_kv(&response.message)
-                    ))
-                }
-            }
-        }
+        let mut messages = worker_answers(&self.gatherer.responses);
 
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
         let expected = self.gatherer.expected_responses;
-        let result = if errors > 0 || timed_out {
-            AuditResult::Err
-        } else {
-            AuditResult::Ok
-        };
-
-        let fanout_status = if timed_out {
-            FanoutStatus::Timeout
-        } else if errors > 0 {
-            FanoutStatus::Partial
-        } else if expected == 0 {
-            FanoutStatus::LocalOnly
-        } else {
-            FanoutStatus::Ok
-        };
-        let fanout_summary = FanoutSummary {
-            status: fanout_status,
-            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
-            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
-            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
-        };
-
-        // INVARIANT: the audit result mirrors the fanout status. A row tagged
-        // `result=ok` must never carry a Timeout/Partial fanout, and an
-        // `result=err` row must never claim a clean Ok/LocalOnly fanout —
-        // a SIEM correlating the two columns would otherwise see a row that
-        // contradicts itself.
-        debug_assert_eq!(
-            matches!(result, AuditResult::Err),
-            matches!(fanout_status, FanoutStatus::Timeout | FanoutStatus::Partial),
-            "AuditResult and FanoutStatus must agree on success vs failure"
-        );
-        // INVARIANT: `LocalOnly` means no worker was scattered to, so there
-        // can be no per-worker tallies. If a worker answered while the status
-        // says local-only, the expected-count accounting drifted.
-        debug_assert!(
-            !matches!(fanout_status, FanoutStatus::LocalOnly) || (ok == 0 && errors == 0),
-            "LocalOnly fanout must have zero worker ok/err tallies"
-        );
 
         // Completion-time audit: attributes the same verb as the attempt-time
-        // line but with fanout / worker counts / elapsed_ms filled in. Skip
-        // when the client disconnected or the verb is not audited.
-        if let (Some(client_ref), Some(mut entry)) = (client.as_deref(), self.audit) {
-            entry.extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            entry.extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                entry.extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                entry.extras.reason = Some(messages.join(", "));
-            }
-            audit_emit(server, client_ref, entry, result);
-        } else if let (Some(client_ref), Some(inline)) = (client.as_deref(), self.inline_audit) {
+        // line but with fanout / worker counts / elapsed_ms filled in. It is
+        // written whether the author waited for it or not: the attempt-time
+        // line alone says `ok` of an order the workers refused. Skip when the
+        // verb is not audited.
+        let author = author_of(self.author, client);
+        let elapsed_ms = elapsed_ms(server, self.started_at);
+        if let (Some(author), Some(mut entry)) = (&author, self.audit) {
+            let result = entry
+                .extras
+                .complete(elapsed_ms, &self.gatherer, timed_out, &messages);
+            audit_emit(server, author, entry, result);
+        } else if let (Some(author), Some(inline)) = (&author, self.inline_audit) {
             // Completion-time inline audit for ConfigureMetrics +
             // SetMetricDetail. Same shape as the entry-bearing arm above
             // but routed through `audit_emit_inline` since these verbs
@@ -4816,19 +4998,10 @@ impl GatheringTask for WorkerTask {
                 .metric_detail_audit
                 .map(MetricDetailAuditFields::into_extras)
                 .unwrap_or_default();
-            extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                extras.reason = Some(messages.join(", "));
-            }
+            let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
                 server,
-                client_ref,
+                author,
                 inline.kind,
                 inline.verb,
                 inline.counter,
@@ -4861,17 +5034,24 @@ impl GatheringTask for WorkerTask {
         // the same object may still be in flight, and then this revert waits
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
-        for unwound in settle_rollback(server, self.rollback_ticket, self.rollback.as_ref(), revert)
+        let mut undone = Vec::new();
+        for unwound in
+            server
+                .rollbacks
+                .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
         {
-            let note = deferral_note(&unwound);
+            let note = unwound.note();
             match server.state.dispatch(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
-                Ok(()) => warn!(
-                    "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
-                     (ok=0, errors={}, expected={}, timed_out={}){}",
-                    errors, expected, timed_out, note
-                ),
+                Ok(()) => {
+                    warn!(
+                        "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
+                         (ok=0, errors={}, expected={}, timed_out={}){}",
+                        errors, expected, timed_out, note
+                    );
+                    undone.push(unwound);
+                }
                 Err(revert_error) => error!(
                     "sozu#1301/sozu#1314 rollback: could not revert main-process state after an \
                      unacknowledged fan-out (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -4879,7 +5059,14 @@ impl GatheringTask for WorkerTask {
                 ),
             }
         }
+        undo_on_carriers(server, undone);
 
+        if timed_out {
+            let silent = expected.saturating_sub(ok + errors);
+            messages.push(format!(
+                "{silent} of {expected} workers did not answer in time"
+            ));
+        }
         if errors > 0 || timed_out {
             client.finish_failure(messages.join(", "));
         } else {
@@ -4890,9 +5077,111 @@ impl GatheringTask for WorkerTask {
     }
 }
 
+/// What each worker answered, as a line of the audit trail can hold it.
+fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
+    responses
+        .iter()
+        .map(
+            |(worker_id, response)| match ResponseStatus::try_from(response.status) {
+                Ok(ResponseStatus::Ok) => format!("{worker_id}: OK"),
+                // Worker error strings are partially operator-influenced
+                // (request-derived fields, IPC payloads). Run them through the
+                // column-boundary-aware sanitiser before they are joined into
+                // `AuditExtras::reason` so a `,` / `=` inside one worker's
+                // message cannot forge an additional audit-row column when a
+                // SIEM splits on `, ` / `=`. The strict variant also strips the
+                // bidi class so a Trojan-Source-flavoured payload cannot
+                // visually reorder the reason field.
+                Ok(ResponseStatus::Failure) | Ok(ResponseStatus::Processing) | Err(_) => {
+                    format!("{worker_id}: {}", sanitize_for_audit_kv(&response.message))
+                }
+            },
+        )
+        .collect()
+}
+
+/// The main process state no longer holds the orders of `undone`, which nobody
+/// acknowledged. Undo each one, in the same order, on the workers that got it from
+/// that state.
+fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
+    if undone.iter().all(|unwound| unwound.carriers.is_empty()) {
+        return;
+    }
+    let task = UndoTask {
+        gatherer: DefaultGatherer::default(),
+        started_at: server.now(),
+    };
+    let task = server.new_task(Box::new(task), Timeout::Default);
+    for (index, unwound) in undone.into_iter().enumerate() {
+        server.scatter_on_workers(unwound.inverse, task, index, &unwound.carriers);
+    }
+}
+
+/// Waits for the workers that undo some orders ([`undo_on_carriers`]). No client
+/// asked for it.
+#[derive(Debug)]
+struct UndoTask {
+    gatherer: DefaultGatherer,
+    started_at: Instant,
+}
+
+impl GatheringTask for UndoTask {
+    fn client_token(&self) -> Option<Token> {
+        None
+    }
+
+    fn get_gatherer(&mut self) -> &mut dyn Gatherer {
+        &mut self.gatherer
+    }
+
+    /// The next main process waits for it as for an order whose client left.
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+        Ok(TaskSnapshot::Request(Box::new(
+            RequestTaskSnapshot::Worker(Box::new(WorkerTaskSnapshot {
+                // The token of the command socket, which no client has.
+                client_token: 0,
+                gatherer: self.gatherer.clone(),
+                started_at: ElapsedSnapshot::capture(self.started_at, timing)?,
+                author: None,
+                audit: None,
+                inline_audit: None,
+                metric_detail_audit: None,
+                clear_master_metrics_on_finish: false,
+                rollback: None,
+                rollback_ticket: None,
+            })),
+        )))
+    }
+
+    fn on_finish(
+        self: Box<Self>,
+        _server: &mut Server,
+        _client: &mut OptionalClient,
+        timed_out: bool,
+    ) {
+        let DefaultGatherer {
+            ok,
+            errors,
+            expected_responses,
+            ..
+        } = self.gatherer;
+        if timed_out || errors > 0 {
+            warn!(
+                "rollback: {} of {} orders were not undone on the workers that started with them \
+                 (errors={}, timed_out={})",
+                expected_responses.saturating_sub(ok),
+                expected_responses,
+                errors,
+                timed_out
+            );
+        }
+    }
+}
+
 /// Elapsed milliseconds since `started_at`, saturating on overflow.
-fn elapsed_ms(started_at: Instant) -> u64 {
-    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+fn elapsed_ms(server: &Server, started_at: Instant) -> u64 {
+    let elapsed = server.now().saturating_duration_since(started_at);
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// SHA-256 of the proto `Request` wire-encoding, hex-truncated to 16 chars
@@ -4986,6 +5275,8 @@ fn clone_entry(entry: &AuditEntry) -> AuditEntry {
 #[derive(Debug)]
 struct SetMetricDetailTask {
     pub client_token: Token,
+    /// Who sent the order, as in [`WorkerTask`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
     started_at: Instant,
     /// Master-side `(configured, effective_before)` captured pre-apply
@@ -5078,7 +5369,7 @@ pub fn set_metric_detail_request(
         "SetMetricDetail must be TTL-validated before fan-out"
     );
 
-    let started_at = Instant::now();
+    let started_at = server.now();
     // Snapshot the cluster-hash so we can confirm SetMetricDetail is a
     // ConfigState no-op (it is runtime-only — `ConfigState::dispatch`
     // returns `Ok(())` without touching persisted state; see its
@@ -5102,7 +5393,7 @@ pub fn set_metric_detail_request(
         let (verb, counter) = audit_verb!("metric_detail_changed");
         let target = metric_detail_audit.target.clone();
         let mut extras = metric_detail_audit.into_extras();
-        extras.elapsed_ms = Some(elapsed_ms(started_at));
+        extras.elapsed_ms = Some(elapsed_ms(server, started_at));
         extras.error_code = Some(AuditErrorCode::DispatchError);
         extras.reason = Some(reason.clone());
         audit_emit_inline(
@@ -5165,6 +5456,7 @@ pub fn set_metric_detail_request(
     // the existing fanout summary rather than a dedicated skip list.
     let task = Box::new(SetMetricDetailTask {
         client_token: client.token,
+        author: Some(client.identity.clone()),
         gatherer: DefaultGatherer::default(),
         started_at,
         master_configured,
@@ -5194,6 +5486,7 @@ impl GatheringTask for SetMetricDetailTask {
                 master_previous_effective: self.master_previous_effective,
                 inline_audit: InlineAuditTargetSnapshot::capture(&self.inline_audit)?,
                 metric_detail_audit: self.metric_detail_audit.clone(),
+                author: self.author.clone(),
             },
         )))
     }
@@ -5257,27 +5550,6 @@ impl GatheringTask for SetMetricDetailTask {
         // fan-out summary on top.
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
-        let expected = self.gatherer.expected_responses;
-        let result = if errors > 0 || timed_out {
-            AuditResult::Err
-        } else {
-            AuditResult::Ok
-        };
-        let fanout_status = if timed_out {
-            FanoutStatus::Timeout
-        } else if errors > 0 {
-            FanoutStatus::Partial
-        } else if expected == 0 {
-            FanoutStatus::LocalOnly
-        } else {
-            FanoutStatus::Ok
-        };
-        let fanout_summary = FanoutSummary {
-            status: fanout_status,
-            workers_ok: u32::try_from(ok).unwrap_or(u32::MAX),
-            workers_err: u32::try_from(errors).unwrap_or(u32::MAX),
-            workers_expected: u32::try_from(expected).unwrap_or(u32::MAX),
-        };
         // INVARIANT: the per-worker status map holds only successfully-ACK'd
         // workers (the loop above skips non-Ok responses), so it can never be
         // larger than the OK tally. A larger map would mean a non-Ok worker
@@ -5286,41 +5558,23 @@ impl GatheringTask for SetMetricDetailTask {
             status.workers.len() <= ok,
             "MetricDetailStatus.workers must not exceed the OK worker tally"
         );
-        // INVARIANT: audit result agrees with fanout status (same as the
-        // generic WorkerTask path).
-        debug_assert_eq!(
-            matches!(result, AuditResult::Err),
-            matches!(fanout_status, FanoutStatus::Timeout | FanoutStatus::Partial),
-            "AuditResult and FanoutStatus must agree on success vs failure"
-        );
-        if let Some(client_ref) = client.as_deref() {
+        if let Some(author) = author_of(self.author, client) {
             let mut extras = self.metric_detail_audit.into_extras();
-            extras.elapsed_ms = Some(elapsed_ms(self.started_at));
-            extras.fanout = Some(fanout_summary);
-            if matches!(result, AuditResult::Err) {
-                extras.error_code = Some(if timed_out {
-                    AuditErrorCode::WorkerTimeout
-                } else {
-                    AuditErrorCode::WorkerFailure
-                });
-                let mut msgs = Vec::new();
-                for (worker_id, response) in &self.gatherer.responses {
-                    // Same column-boundary sanitisation as
-                    // `WorkerTask::on_finish` above.
-                    // `SetMetricDetail` is itself the
-                    // operator-controlled verb most likely to be probed
-                    // for SIEM column smuggling, so this site is the
-                    // higher-leverage of the two reason-join paths.
-                    msgs.push(format!(
-                        "{worker_id}: {}",
-                        sanitize_for_audit_kv(&response.message)
-                    ));
-                }
-                extras.reason = Some(msgs.join(", "));
-            }
+            // Same column-boundary sanitisation as `worker_answers`.
+            // `SetMetricDetail` is itself the operator-controlled verb most
+            // likely to be probed for SIEM column smuggling, so this site is
+            // the higher-leverage of the two reason-join paths.
+            let messages: Vec<_> = self
+                .gatherer
+                .responses
+                .iter()
+                .map(|(id, response)| format!("{id}: {}", sanitize_for_audit_kv(&response.message)))
+                .collect();
+            let elapsed_ms = elapsed_ms(server, self.started_at);
+            let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
                 server,
-                client_ref,
+                &author,
                 self.inline_audit.kind,
                 self.inline_audit.verb,
                 self.inline_audit.counter,
@@ -5480,6 +5734,9 @@ impl GatheringTask for QueryMetricsTask {
 struct LoadStateTask {
     /// this task may be called by the main process, without a client
     pub client_token: Option<Token>,
+    /// Who asked for the load, as in [`WorkerTask`]. `None` when the main
+    /// process loads its own state at startup.
+    author: Option<ClientIdentity>,
     /// sozu#1313: per-entry accounting, so an entry no worker acknowledged is
     /// reverted from the main-process state instead of being re-persisted by
     /// the next `SaveState` and re-injected by every later replay.
@@ -5562,6 +5819,7 @@ fn load_state_from(
     let task_id = server.new_task(
         Box::new(LoadStateTask {
             client_token: client.as_ref().map(|c| c.token),
+            author: client.as_ref().map(|c| c.identity.clone()),
             gatherer: PerEntryGatherer::default(),
             path: path.to_owned(),
         }),
@@ -5826,11 +6084,8 @@ fn scatter_accepted_entry(
     task_id: usize,
     request_id: usize,
 ) {
-    let ticket = request
-        .request_type
-        .as_ref()
-        .and_then(compute_rollback)
-        .and_then(|inverse| server.rollbacks.owe(inverse));
+    let inverse = request.request_type.as_ref().and_then(compute_rollback);
+    let ticket = server.claim_rollback(&request, inverse);
     server.scatter_on(request, task_id, request_id, None);
     if let Some(ticket) = ticket {
         server.adopt_rollback_ticket(task_id, request_id, ticket);
@@ -5852,6 +6107,7 @@ impl GatheringTask for LoadStateTask {
                 client_token: self.client_token.map(|token| token.0),
                 gatherer: self.gatherer.clone(),
                 path: self.path.clone(),
+                author: self.author.clone(),
             },
         )))
     }
@@ -5862,7 +6118,12 @@ impl GatheringTask for LoadStateTask {
         client: &mut OptionalClient,
         timed_out: bool,
     ) {
-        let Self { gatherer, path, .. } = *self;
+        let Self {
+            author,
+            gatherer,
+            path,
+            ..
+        } = *self;
         let ok = gatherer.inner.ok;
         let errors = gatherer.inner.errors;
         // PRECONDITION: the gatherer ran to completion — either every expected
@@ -5878,7 +6139,7 @@ impl GatheringTask for LoadStateTask {
         // main process does not keep — and `SaveState` does not re-persist — an
         // entry the whole fleet refused. Runs before `update_counts` so the
         // frontend/backend gauges reflect the reverted state.
-        let reverted = gatherer.revert_unacknowledged(server, timed_out);
+        let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
         // A timeout is a failure, never a success: entries were left
         // unacknowledged, and the reverts above already assume as much.
@@ -5895,11 +6156,13 @@ impl GatheringTask for LoadStateTask {
             errors == 0 && !timed_out,
             "LoadStateTask audit result must agree with the worker error tally and the deadline"
         );
-        if let Some(client_ref) = client.as_deref() {
+        // The one audit line of a load, so it does not wait on the client: one
+        // that left would take every trace of the load with it.
+        if let Some(author) = author_of(author, client) {
             let (verb, counter) = audit_verb!("state_loaded");
             audit_emit_inline(
                 server,
-                client_ref,
+                &author,
                 EventKind::StateLoaded,
                 verb,
                 counter,
@@ -5921,6 +6184,8 @@ impl GatheringTask for LoadStateTask {
             ));
             return;
         }
+        // `was_loaded` (`crates/connectors/pulsar/src/svc/messaging/connector.rs`)
+        // reads this text to tell a refusal from a deadline.
         client.finish_failure(format!(
             "loading state: {ok} ok messages, {errors} errors, timed out: {timed_out}, \
              reverted entries: {reverted}"
@@ -6167,7 +6432,7 @@ impl GatheringTask for StopTask {
             .take()
             .expect("stop task owns the pending stop");
         debug_assert_eq!(stop.hard, self.hardness);
-        let now = Instant::now();
+        let now = server.now();
         let starting_exit_check = self.exit_check.is_none();
         let exit_check = self.exit_check.take().unwrap_or_else(|| StopExitCheck {
             deadline: now + Duration::from_secs(u64::from(server.config.worker_timeout.max(1))),
@@ -6764,7 +7029,7 @@ mod audit_format_tests {
 
     fn sample_entry(cluster_id: Option<&str>) -> AuditEntry {
         AuditEntry {
-            kind: EventKind::ClusterAdded,
+            kind: Some(EventKind::ClusterAdded),
             verb: "cluster_added",
             counter: "config.cluster_added",
             cluster_id: cluster_id.map(str::to_owned),
@@ -7020,95 +7285,6 @@ mod mutating_verb_policy_tests {
 }
 
 #[cfg(test)]
-mod rollback_predicate_tests {
-    //! sozu#1314: the sozu#1301 rollback safety-net must also fire when the
-    //! scatter TIMES OUT with zero worker acknowledgements — a worker that
-    //! panics answers nothing at all, so `errors` alone never proves the
-    //! fleet refused the change.
-    //!
-    //! `WorkerTask::on_finish` needs a real `&mut Server` and the timeout
-    //! itself lives in the event loop, so the guarantee is composed of two
-    //! locked properties: `handle_finishing_task_forwards_timed_out_flag`
-    //! (crates/bin/src/command/server.rs) pins the propagation of `timed_out` down
-    //! to `on_finish`, and the exhaustive cases below pin the decision the
-    //! flag feeds. Same pattern as sozu#1301, where only `compute_rollback`
-    //! is unit-tested.
-    //!
-    //! To SEE THESE RED (regression proof): restore the pre-fix body of
-    //! [`super::should_rollback_fanout`],
-    //! `!timed_out && expected > 0 && ok == 0 && errors > 0` — the two
-    //! rolls-back-on-timeout expectations below then fail.
-    use super::should_rollback_fanout;
-
-    #[test]
-    fn unanimous_rejection_still_rolls_back() {
-        // sozu#1301, unchanged: every scattered worker answered Failure.
-        assert!(
-            should_rollback_fanout(false, 3, 0, 3),
-            "a unanimous rejection must still revert the main-process commit"
-        );
-    }
-
-    #[test]
-    fn timeout_with_no_answer_at_all_rolls_back() {
-        // The incident shape: a single worker panics on the malformed
-        // hostname, produces no synthetic Failure and no expected_responses
-        // decrement, and the task ends through the timeout path.
-        assert!(
-            should_rollback_fanout(true, 1, 0, 0),
-            "a scatter that timed out with zero answers must revert the commit"
-        );
-    }
-
-    #[test]
-    fn timeout_with_only_failures_rolls_back() {
-        // The rolling-upgrade shape of sozu#1314: the patched workers answer
-        // Failure, the unpatched one panics and stays silent until timeout.
-        assert!(
-            should_rollback_fanout(true, 3, 0, 2),
-            "a timeout whose received answers are all failures must revert the commit"
-        );
-    }
-
-    #[test]
-    fn any_acknowledgement_prevents_a_rollback() {
-        // `ok == 0` is the safety bound: an entry at least one worker applied
-        // is never reverted, timeout or not — reverting it would diverge the
-        // main process from the workers that accepted it.
-        for (timed_out, expected, ok, errors) in
-            [(false, 3, 1, 2), (true, 3, 1, 0), (true, 3, 1, 2)]
-        {
-            assert!(
-                !should_rollback_fanout(timed_out, expected, ok, errors),
-                "an entry acknowledged by a worker must never be rolled back \
-                 (timed_out={timed_out}, expected={expected}, ok={ok}, errors={errors})"
-            );
-        }
-    }
-
-    #[test]
-    fn a_clean_fanout_never_rolls_back() {
-        assert!(
-            !should_rollback_fanout(false, 3, 0, 0),
-            "a fan-out that neither failed nor timed out must not be reverted"
-        );
-    }
-
-    #[test]
-    fn a_local_only_fanout_never_rolls_back() {
-        // expected == 0 means nothing was scattered; there is no fleet verdict
-        // to act on. Unreachable through the timeout path anyway (has_finished
-        // is true at 0 >= 0), but the predicate stays safe on its own.
-        for timed_out in [false, true] {
-            assert!(
-                !should_rollback_fanout(timed_out, 0, 0, 0),
-                "a local-only fan-out must not be reverted (timed_out={timed_out})"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod listener_validation_tests {
     //! sozu#1301: an invalid listener config must be rejected by the main
     //! process BEFORE it is committed to `ConfigState`, so it never reserves
@@ -7122,13 +7298,13 @@ mod listener_validation_tests {
     //! process committed listener configs without validating them. The
     //! `is_err()` assertions below then fail.
     use super::{
-        RequestOrigin, validate_cluster_request, validate_h2_knob_floors,
-        validate_listener_request, validate_request,
+        HttpAnswers, RequestOrigin, answer_pages, validate_cluster_request,
+        validate_h2_knob_floors, validate_listener_request, validate_request,
     };
     use sozu_command_lib::{
         config::ListenerBuilder,
         proto::command::{
-            CertificateAndKey, Cluster, HttpsListenerConfig, ReplaceCertificate,
+            CertificateAndKey, Cluster, CustomHttpAnswers, HttpsListenerConfig, ReplaceCertificate,
             RequestTcpFrontend, RequestUdpFrontend, SocketAddress, request::RequestType,
         },
         state::{ConfigState, StateError},
@@ -7214,8 +7390,8 @@ mod listener_validation_tests {
     fn listener_patches_are_refused_by_the_main_process_exactly_when_a_worker_refuses_them() {
         use mio::Token;
         use sozu_command_lib::proto::command::{
-            AlpnProtocols, CustomHttpAnswers, HstsConfig, ProxyProtocolTrustedSources,
-            UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+            AlpnProtocols, HstsConfig, ProxyProtocolTrustedSources, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig,
         };
 
         const BAD: &str = "not a valid http response";
@@ -7658,6 +7834,79 @@ mod listener_validation_tests {
             validate_listener_request(&request).is_err(),
             "an unbuildable HTTP listener must be rejected before commit"
         );
+    }
+
+    /// `sozu config check` compiles the pages [`answer_pages`] gives it, and
+    /// the main process those its own gate reads: they are the same, whatever
+    /// the order that carries a page, the key it is written under, and which
+    /// of the two pages of one status does not compile.
+    ///
+    /// TO SEE THIS RED: in `answer_pages`, leave the legacy fields of a
+    /// listener out. Measured: `HTTP listener, answers: None, legacy:
+    /// Some(false)`, accepted by the check and refused by the start.
+    #[test]
+    fn config_check_compiles_the_pages_the_start_compiles() {
+        let page = |compiles: bool| {
+            match compiles {
+                true => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                false => "not a valid HTTP response template",
+            }
+            .to_owned()
+        };
+        let written = [None, Some(true), Some(false)];
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+
+        for map in written {
+            for legacy in written {
+                let answers: BTreeMap<String, String> = map
+                    .map(|compiles| ("503".to_owned(), page(compiles)))
+                    .into_iter()
+                    .collect();
+                let answer_503 = legacy.map(page);
+                let http_answers = Some(CustomHttpAnswers {
+                    answer_503: answer_503.to_owned(),
+                    ..Default::default()
+                });
+
+                let mut http = ListenerBuilder::new_http(address)
+                    .to_http(None)
+                    .expect("HTTP listener config");
+                http.answers = answers.to_owned();
+                http.http_answers = http_answers.to_owned();
+                let mut https = https_config(address, true);
+                https.answers = answers.to_owned();
+                https.http_answers = http_answers;
+                let cluster = Cluster {
+                    cluster_id: "pages".to_owned(),
+                    answers,
+                    answer_503,
+                    ..Default::default()
+                };
+
+                for (carrier, order) in [
+                    ("HTTP listener", RequestType::AddHttpListener(http)),
+                    (
+                        "HTTPS listener",
+                        RequestType::AddHttpsListener(https.to_owned()),
+                    ),
+                    (
+                        "HTTPS listener with client authentication",
+                        RequestType::AddHttpsListenerWithClientAuth(https),
+                    ),
+                    ("cluster", RequestType::AddCluster(cluster)),
+                ] {
+                    let case = format!("{carrier}, answers: {map:?}, legacy: {legacy:?}");
+                    let checked = HttpAnswers::templates(&answer_pages(&order)).is_ok();
+                    let started = validate_request(&order, RequestOrigin::Authored).is_ok();
+                    assert_eq!(checked, started, "{case}: the check and the start differ");
+                    assert_eq!(
+                        started,
+                        map.or(legacy).unwrap_or(true),
+                        "{case}: the page of the map wins"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -8459,8 +8708,8 @@ mod load_state_rollback_tests {
     //! (`a_request_that_cannot_be_queued_is_accounted_as_a_failure`,
     //! `closing_a_worker_only_fails_its_unanswered_requests`,
     //! `a_bulk_scatter_larger_than_the_back_buffer_is_fully_delivered`):
-    //! `Server::queued_tasks` and `Server::in_flight` are private to that
-    //! module, so the accounting is not observable from here.
+    //! the accounting is checked there, on the tasks and the routes of the
+    //! supervisor.
     use std::sync::Arc;
 
     use prost::Message as _;
@@ -8479,8 +8728,9 @@ mod load_state_rollback_tests {
         bulk_replay_timeout, load_state, load_static_config,
     };
     use crate::command::{
-        server::{CommandHub, GatheringTask, PeerCred, parse_scatter_request_id},
+        server::{CommandHub, PeerCred},
         sessions::ClientSession,
+        tasks::{GatheringTask, parse_scatter_request_id},
     };
     use mio::{Token, net::UnixListener};
     use sozu_command_lib::config::Config;
@@ -8543,7 +8793,7 @@ mod load_state_rollback_tests {
     /// `Server::scatter_on` builds. Hand-filling the counters would let the
     /// fixture drift from the accounting it is meant to lock.
     fn fan_out(server: &mut Server, entries: Vec<Fanout>) -> PerEntryGatherer {
-        use crate::command::server::Gatherer;
+        use crate::command::tasks::Gatherer;
         use sozu_command_lib::proto::command::WorkerResponse;
 
         let mut gatherer = PerEntryGatherer::default();
@@ -9010,6 +9260,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9102,6 +9353,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9305,6 +9557,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9358,6 +9611,7 @@ mod load_state_rollback_tests {
         // entry — a worker killed mid-replay answers nothing at all, so
         // `errors` alone can never express "the fleet never took it".
         let task = LoadStateTask {
+            author: None,
             client_token: Some(client.token),
             gatherer: fan_out(
                 &mut hub.server,
@@ -9394,6 +9648,42 @@ mod load_state_rollback_tests {
         );
     }
 
+    /// The Pulsar connector acknowledges a batch that workers refused in part,
+    /// and consumes again one that a worker did not answer for in time. It
+    /// tells the two apart by the text of the answer: `was_loaded`
+    /// (`crates/connectors/pulsar/src/svc/messaging/connector.rs`).
+    #[test]
+    fn a_replay_refused_by_workers_reads_as_the_pulsar_connector_expects() {
+        let (mut hub, _dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let task = LoadStateTask {
+            client_token: Some(client.token),
+            author: None,
+            gatherer: fan_out(
+                &mut hub.server,
+                vec![Fanout {
+                    request_id: 1,
+                    request: RequestType::AddHttpFrontend(frontend("refused.example.com", 8080)),
+                    expected: 2,
+                    ok: 0,
+                    errors: 2,
+                }],
+            ),
+            path: "/tmp/replayed.state".to_owned(),
+        };
+        Box::new(task).on_finish(&mut hub.server, &mut Some(&mut client), false);
+
+        let responses = queued_responses(&client);
+        let last = responses.last().expect("the client must be answered");
+        assert_eq!(last.status, ResponseStatus::Failure as i32);
+        assert!(
+            last.message.starts_with("loading state: ")
+                && last.message.contains("timed out: false"),
+            "the connector would consume this batch forever: {}",
+            last.message
+        );
+    }
+
     #[test]
     fn per_entry_attribution_reverts_only_the_rejected_entry() {
         let (mut hub, _dir) = create_test_hub();
@@ -9417,6 +9707,7 @@ mod load_state_rollback_tests {
         // Both entries are on the SAME task and the same fleet-wide tally
         // (3 ok, 3 errors): only the per-entry breakdown can tell them apart.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9467,6 +9758,7 @@ mod load_state_rollback_tests {
             client_token: None,
             reload: None,
             notify_ready: false,
+            audit: None,
             gatherer: fan_out(
                 &mut hub.server,
                 vec![Fanout {
@@ -9511,7 +9803,7 @@ mod load_state_rollback_tests {
 
     #[test]
     fn per_entry_tallies_follow_the_scatter_request_ids() {
-        use crate::command::server::Gatherer;
+        use crate::command::tasks::Gatherer;
         use sozu_command_lib::proto::command::WorkerResponse;
 
         let (mut hub, _dir) = create_test_hub();
@@ -9672,7 +9964,7 @@ mod path_confinement_tests {
         request: RequestType,
     ) -> (ClientSession, Vec<Response>) {
         let (mut client, _peer) = test_client();
-        client.actor_uid = Some(uid);
+        client.identity.actor_uid = Some(uid);
         hub.server
             .handle_client_request(&mut client, request.into());
         let responses = queued_responses(&client);
@@ -9856,7 +10148,7 @@ mod status_tests {
         StatusTask,
         load_state_rollback_tests::{create_test_hub, queued_responses, test_client},
     };
-    use crate::command::server::{DefaultGatherer, GatheringTask};
+    use crate::command::tasks::{DefaultGatherer, GatheringTask};
 
     fn info(id: u32, run_state: RunState) -> (u32, WorkerInfo) {
         (
@@ -9942,6 +10234,46 @@ mod status_tests {
             "a draining worker must stay Stopping and an exited one Stopped; \
              only the probed running workers resolve to Running or NotAnswering"
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_verb_tests {
+    use sozu_command_lib::proto::command::{
+        ListenerHandoff, Request, ResponseStatus, ReturnListenSockets, request::RequestType,
+    };
+
+    use super::load_state_rollback_tests::{create_test_hub, queued_responses, test_client};
+
+    /// A client that gets no answer waits until it gives up. An order that no
+    /// client may give is therefore refused, and so is one that a later version of
+    /// Sōzu brings, which decodes to an empty request here.
+    ///
+    /// TO SEE THIS RED: drop one `finish_failure` from
+    /// `Server::handle_client_request`.
+    #[test]
+    fn an_order_that_no_client_may_give_is_refused() {
+        for request_type in [
+            None,
+            Some(RequestType::LaunchWorker("one more".to_owned())),
+            Some(RequestType::ReturnListenSockets(ReturnListenSockets {})),
+            Some(RequestType::ListenerHandoff(ListenerHandoff::default())),
+        ] {
+            let (mut hub, _dir) = create_test_hub();
+            let (mut client, _peer) = test_client();
+            let request = Request { request_type };
+            hub.server
+                .handle_client_request(&mut client, request.clone());
+
+            let answers = queued_responses(&client);
+            assert_eq!(answers.len(), 1, "{request:?}");
+            assert_eq!(
+                answers[0].status,
+                ResponseStatus::Failure as i32,
+                "{request:?}"
+            );
+            assert_eq!(hub.live_task_count(), 0, "{request:?}");
+        }
     }
 }
 
@@ -10243,7 +10575,7 @@ mod certificate_domain_filter_tests {
 #[cfg(test)]
 mod upgrade_task_snapshot_tests {
     use super::*;
-    use crate::command::server::{TaskRestoreTiming, TaskSnapshotTiming};
+    use crate::command::tasks::{TaskRestoreTiming, TaskSnapshotTiming};
 
     #[test]
     fn all_request_task_variants_round_trip_without_replaying_entrypoints() {
@@ -10279,6 +10611,7 @@ mod upgrade_task_snapshot_tests {
                 Box::new(LoadStaticConfigTask {
                     gatherer: PerEntryGatherer::default(),
                     client_token: Some(Token(12)),
+                    audit: None,
                     reload: None,
                     notify_ready: false,
                 }),
@@ -10286,11 +10619,12 @@ mod upgrade_task_snapshot_tests {
             (
                 "WorkerTask",
                 Box::new(WorkerTask {
+                    author: None,
                     client_token: Token(13),
                     gatherer: DefaultGatherer::default(),
                     started_at,
                     audit: Some(AuditEntry {
-                        kind: EventKind::ClusterAdded,
+                        kind: Some(EventKind::ClusterAdded),
                         verb: audit_verb,
                         counter: audit_counter,
                         cluster_id: Some("cluster-a".to_owned()),
@@ -10309,6 +10643,7 @@ mod upgrade_task_snapshot_tests {
             (
                 "SetMetricDetailTask",
                 Box::new(SetMetricDetailTask {
+                    author: None,
                     client_token: Token(14),
                     gatherer: DefaultGatherer::default(),
                     started_at,
@@ -10335,6 +10670,7 @@ mod upgrade_task_snapshot_tests {
             (
                 "LoadStateTask",
                 Box::new(LoadStateTask {
+                    author: None,
                     client_token: Some(Token(16)),
                     gatherer: PerEntryGatherer::default(),
                     path: "/tmp/state.json".to_owned(),

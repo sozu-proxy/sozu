@@ -18,13 +18,12 @@
 //! though the type itself is `pub` because `crates/lib/src/http.rs` and
 //! `crates/lib/src/https.rs` hand it their listener configuration.
 //! `MAX_HEADER_LIST_SIZE` (the compile-time default for
-//! `H2FloodConfig::max_header_list_size`) stays declared in `h2.rs` for the
-//! same reason in reverse: `converter.rs` and `pkawa.rs` reference it
-//! directly as a general HPACK encode/decode safety ceiling, independent of
-//! any one connection's configured value, so moving it would widen this
-//! extraction's blast radius into two unrelated modules for no benefit. This
-//! module reaches it via `super::h2::MAX_HEADER_LIST_SIZE`, same as
-//! `converter.rs`/`pkawa.rs` do.
+//! `H2FloodConfig::max_header_list_size`) is not declared here but in
+//! `kawa::h2::settings` (`crates/kawa/src/protocol/h2/settings.rs`), which
+//! `h2.rs` re-exports: `kawa::h2::converter` and `pkawa.rs` also use it, as a general
+//! HPACK encode/decode safety ceiling, independent of any one connection's
+//! configured value. This module reaches it via
+//! `super::h2::MAX_HEADER_LIST_SIZE`, same as `pkawa.rs` does.
 //!
 //! The fields were `pub` until sozu-proxy/sozu#1418, and that is exactly what
 //! went wrong: `crates/lib/src/http.rs`/`crates/lib/src/https.rs` built `H2FloodConfig` with
@@ -77,30 +76,10 @@
 //!   streams with `REFUSED_STREAM` (RFC 9113 §8.7) and keeps serving the open
 //!   ones. It reads the counters above and moves none of them.
 //!
-//! ## Clock: the last self-sampling exception is gone
+//! ## Clock
 //!
-//! Before this extraction, `impl Default for H2FloodDetector` called
-//! `Instant::now()` — documented as test-only (LIFECYCLE.md invariant 20) and
-//! verified so here too: the sole production constructor is
-//! `ConnectionH2::new`, which calls `H2FloodDetector::new(flood_config, now)`
-//! with its own single accept-time sample, and `Default` was reachable from
-//! nowhere else (`grep -rn 'H2FloodDetector::default\|H2FloodDetector::new'`
-//! outside `h2.rs`/`h2_flood_detector.rs` returns nothing; every `default()`
-//! call site was inside `h2.rs`'s `#[cfg(test)] mod tests`, `h2.rs:6946`
-//! onward at the pre-extraction revision).
-//!
-//! A test can pass a clock as easily as inherit one, and every test that used
-//! `H2FloodDetector::default()` only needed *a* instant, never a specific
-//! one — so this extraction removes `impl Default` entirely rather than
-//! moving it. Every former `H2FloodDetector::default()` call site below now
-//! reads `H2FloodDetector::new(H2FloodConfig::default(), Instant::now())`,
-//! and the old test comparing default-constructed vs. explicitly-constructed
-//! detectors — whose entire premise was comparing `default()` against
-//! `new()` — is deleted along with it, rather than adapted, because there is
-//! no longer a second constructor for it to compare against. This closes
-//! LIFECYCLE.md invariant 20's one
-//! remaining exception: the only code under `ConnectionH2` that ever samples
-//! the clock is now `ConnectionH2::new` itself.
+//! The detector reads none. Its one constructor and every check take `now`,
+//! which `ConnectionH2` gives from its snapshot (LIFECYCLE.md invariant 20).
 //!
 //! ## Determinism — there is none to fix, because there is no collection
 //!
@@ -467,7 +446,7 @@ impl H2FloodConfig {
     /// check, it makes the first event its counter sees a violation, and how
     /// far that reaches depends on the knob: `max_header_list_size` and
     /// `max_header_fields` are also the HPACK decode budget
-    /// `pkawa::decode_headers_with_budget` enforces, so `0` refuses every
+    /// `kawa::h2::headers::decode_head` enforces, so `0` refuses every
     /// request on the listener with `ENHANCE_YOUR_CALM` — per stream for a
     /// header block that fits one HEADERS frame, and as a connection
     /// `GOAWAY` for one that spans CONTINUATION frames, where

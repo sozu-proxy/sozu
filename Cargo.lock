@@ -975,9 +975,6 @@ name = "cookie-factory"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
-dependencies = [
- "futures",
-]
 
 [[package]]
 name = "core-foundation"
@@ -2651,7 +2648,9 @@ name = "kawa"
 version = "2.3.8"
 dependencies = [
  "log",
+ "memchr",
  "nom 8.0.0",
+ "quickcheck",
 ]
 
 [[package]]
@@ -5576,6 +5575,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hmac",
+ "idna",
  "libc",
  "log",
  "memchr",
@@ -5644,7 +5644,6 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "base64 0.23.1",
- "cookie-factory",
  "criterion",
  "hdrhistogram",
  "hex",
@@ -5685,6 +5684,7 @@ dependencies = [
  "clap",
  "config",
  "mime",
+ "mio",
  "paw",
  "prometheus",
  "sentry",
@@ -5693,6 +5693,7 @@ dependencies = [
  "serde_json",
  "sozu-client",
  "sozu-command-lib",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5734,6 +5735,7 @@ dependencies = [
  "hostname",
  "magnetar-driver",
  "mime",
+ "mio",
  "paw",
  "prometheus",
  "prost",
@@ -5756,14 +5758,27 @@ name = "sozu-sim"
 version = "2.3.8"
 dependencies = [
  "async-trait",
+ "bb8",
+ "kawa",
+ "libc",
+ "mio",
  "moonpool-sim",
  "moonpool-walk",
+ "poule",
+ "prost",
  "rand 0.10.5",
+ "rustls",
  "rusty_ulid",
  "serde",
+ "serde_json",
+ "slab",
+ "socket2",
+ "sozu",
+ "sozu-client",
  "sozu-command-lib",
  "sozu-lib",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

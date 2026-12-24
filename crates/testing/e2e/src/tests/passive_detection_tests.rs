@@ -11,12 +11,17 @@
 //!   request stays in rotation however many it sends.
 //! - `observe = layer4` on a TCP cluster counts a backend that accepts the
 //!   connection and then resets it: two resets take it out of selection.
+//! - A backend that its health check and its failed connections both keep out
+//!   reads `backend.available = 0` until it is back for both.
 //!
 //! Every cluster keeps a second, sound backend, so the load balancer always
 //! has a candidate and never fails open onto a backend these tests expect
-//! excluded. The verdicts are read both from routing — which backend answers
-//! — and from the worker's cluster-level `backend.passive.*` counters
-//! (`publish_passive_outcome`, `crates/lib/src/backends.rs`).
+//! excluded. The clusters of the last item have a single backend, because they
+//! need just that: only the fail-open regime sends a request to a backend that
+//! its health check marked down. The verdicts are read both from routing —
+//! which backend answers — and from the worker's cluster-level
+//! `backend.passive.*` counters (`publish_passive_outcome`,
+//! `crates/lib/src/backends.rs`).
 
 use std::{
     collections::HashMap,
@@ -39,8 +44,11 @@ use sozu_command_lib::{
         response_content::ContentType,
     },
 };
-use sozu_lib::metrics::names::backend::{
-    PASSIVE_ERRORS_LAYER4, PASSIVE_ERRORS_LAYER7, PASSIVE_MARKED_DOWN, UP,
+use sozu_lib::metrics::names::{
+    backend::{
+        AVAILABLE, DOWN, PASSIVE_ERRORS_LAYER4, PASSIVE_ERRORS_LAYER7, PASSIVE_MARKED_DOWN, UP,
+    },
+    health_check,
 };
 
 use crate::{
@@ -669,6 +677,157 @@ fn test_passive_layer4_resets_take_a_tcp_backend_out() {
             "observe = layer4: two backend resets take a TCP backend out",
             try_layer4_resets_take_a_tcp_backend_out,
         ),
+        State::Success
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `backend.available`
+// ---------------------------------------------------------------------------
+
+/// What ends one of the two reasons that keep the backend of
+/// [`try_backend_available_waits_for`] out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cure {
+    /// The health check passes.
+    Check,
+    /// A connection is accepted.
+    Connection,
+}
+
+/// The value that the worker holds for the metric `name`, a proxy-level one or
+/// one of `cluster_0`: a count or a gauge. An absent one reads as `None`.
+fn metric(worker: &mut Worker, name: &str) -> Option<i64> {
+    worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
+        metric_names: vec![name.to_owned()],
+        ..Default::default()
+    }));
+    let response = loop {
+        let response = worker.read_proxy_response()?;
+        if response.id == worker.command_id.last {
+            break response;
+        }
+    };
+    let Some(ContentType::WorkerMetrics(metrics)) = response.content?.content_type else {
+        return None;
+    };
+    let of_cluster = metrics.clusters.get("cluster_0");
+    let of_cluster = of_cluster.and_then(|cluster| cluster.cluster.get(name));
+    match of_cluster.or(metrics.proxy.get(name))?.inner.as_ref()? {
+        filtered_metrics::Inner::Count(count) => Some(*count),
+        filtered_metrics::Inner::Gauge(gauge) => i64::try_from(*gauge).ok(),
+        _ => None,
+    }
+}
+
+/// Run `step` until the metric `name` reaches 1, or the budget runs out.
+fn reaches_one(worker: &mut Worker, name: &str, mut step: impl FnMut()) -> bool {
+    let deadline = Instant::now() + VERDICT_BUDGET;
+    while Instant::now() < deadline {
+        step();
+        if metric(worker, name) == Some(1) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// The only backend of a cluster is out for its health check, which is
+/// refused, and for its failed connections: one is enough (`error_limit = 1`).
+/// Then `first` ends one of the two reasons, and the other one ends later.
+fn try_backend_available_waits_for(first: Cure) -> State {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let name = format!("AVAILABLE-{first:?}");
+    let (mut worker, _) = setup_async_test(name, config, listeners, state, front_address, 0, false);
+    let (address, probed) = (
+        create_unbound_local_address(),
+        create_unbound_local_address(),
+    );
+    send_and_expect_ok(
+        &mut worker,
+        RequestType::AddCluster(Cluster {
+            error_limit: Some(1),
+            health_check: Some(HealthCheckConfig {
+                healthy_threshold: 1,
+                unhealthy_threshold: 1,
+                mode: HealthCheckMode::Tcp as i32,
+                port: Some(probed.port().into()),
+                ..reinstating_health_check()
+            }),
+            ..Worker::default_cluster("cluster_0")
+        }),
+    );
+    send_and_expect_ok(
+        &mut worker,
+        RequestType::AddBackend(Worker::default_backend(
+            "cluster_0",
+            "cluster_0-0",
+            address,
+            None,
+        )),
+    );
+    let request = || {
+        request_through(front_address);
+    };
+    let out = reaches_one(&mut worker, health_check::DOWN, || {})
+        && reaches_one(&mut worker, DOWN, request)
+        && metric(&mut worker, AVAILABLE) == Some(0);
+
+    let mut listeners = Vec::new();
+    let mut backends = Vec::new();
+    let mut cure = |cure: Cure, worker: &mut Worker| match cure {
+        Cure::Check => {
+            listeners.push(bind_std_listener(probed, "probed port"));
+            reaches_one(worker, health_check::UP, || {})
+        }
+        Cure::Connection => {
+            let healthy = Arc::new(AtomicBool::new(true));
+            backends.push(spawn_switchable_backend(
+                "BACKEND", address, "pong", healthy,
+            ));
+            reaches_one(worker, UP, request)
+        }
+    };
+    let last = match first {
+        Cure::Check => Cure::Connection,
+        Cure::Connection => Cure::Check,
+    };
+    let half_back = out && cure(first, &mut worker);
+    let halfway = metric(&mut worker, AVAILABLE);
+    let back = half_back && cure(last, &mut worker);
+    let end = metric(&mut worker, AVAILABLE);
+
+    stop(worker);
+    for mut backend in backends {
+        backend.stop_and_get_aggregator();
+    }
+
+    println!(
+        "{AVAILABLE}: out={out}, then {first:?}={half_back} and it reads {halfway:?}, \
+         then {last:?}={back} and it reads {end:?}"
+    );
+    if !back {
+        println!("the backend did not go out and come back as the test needs");
+        State::Fail
+    } else if (halfway, end) != (Some(0), Some(1)) {
+        println!("the gauge must read 0 until both reasons end, then 1");
+        State::Fail
+    } else {
+        State::Success
+    }
+}
+
+#[test]
+fn test_backend_available_waits_for_a_connection_once_the_check_passes() {
+    assert_eq!(try_backend_available_waits_for(Cure::Check), State::Success);
+}
+
+#[test]
+fn test_backend_available_waits_for_the_check_once_a_connection_is_accepted() {
+    assert_eq!(
+        try_backend_available_waits_for(Cure::Connection),
         State::Success
     );
 }

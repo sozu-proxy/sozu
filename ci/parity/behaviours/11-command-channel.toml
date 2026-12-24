@@ -55,6 +55,11 @@ name = "Each verb keeps its wire tag, and an older worker refuses what it cannot
 tests = ["sozu_command_lib::request::tests::*"]
 
 [[behaviour]]
+name = "A client gets a refusal for a request that this version does not know, or that no client may send"
+tests = []
+gap = "The initial state did not answer. `an_order_that_no_client_may_give_is_refused` came with the fix."
+
+[[behaviour]]
 name = "Listener keys carry an optional interface and keep the bare address form"
 tests = [
   "sozu_command_lib::listener_key::tests::*",

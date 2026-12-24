@@ -6,7 +6,7 @@
 //! release the buffer only up to the lowest offset any queued store still
 //! points at.
 //!
-//! No Sōzu type is involved: this is the sequence `ConnectionH1::writable`
+//! No Sōzu type is involved: this is the sequence `H1Shell::writable`
 //! (`crates/lib/src/protocol/mux/h1.rs`) runs, reduced to the kawa calls, with the
 //! socket replaced by a closure that says how many bytes one write accepted.
 //! Every case compares the bytes that left through partial writes with the
@@ -39,7 +39,7 @@ fn offered(kawa: &Kawa<SliceBuffer>, blocks: usize, bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for block in kawa.out.iter().take(blocks) {
         if let OutBlock::Store(store) = block {
-            // `push_out_blocks` (`crates/lib/src/protocol/mux/h2_transmit.rs`) calls
+            // `push_out_blocks` (`crates/kawa/src/protocol/h2/transmit.rs`) calls
             // exactly this.
             let data = store.data(buffer);
             let left = bytes - out.len();

@@ -9,7 +9,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use mio::{net::TcpStream, *};
-use nom::{Err, HexDisplay};
+use nom::Err;
 use rusty_ulid::Ulid;
 use sozu_command::{
     config::MAX_LOOP_ITERATIONS,
@@ -29,9 +29,10 @@ use crate::{
     sozu_command::ready::Ready,
     tcp::TcpListener,
     timer::TimeoutContainer,
+    transport::Transport,
 };
 
-pub(super) const V2_FIXED_HEADER_LEN: usize = 16;
+const V2_FIXED_HEADER_LEN: usize = 16;
 const MAX_HEADER_LEN: usize = 232;
 
 /// Module-level prefix used on every log line emitted from this module when
@@ -84,7 +85,7 @@ pub enum HeaderLen {
 }
 
 // TODO: should have a backend
-pub struct ExpectProxyProtocol<Front: SocketHandler> {
+pub struct ExpectProxyProtocol<Front: Transport> {
     pub addresses: Option<ProxyAddr>,
     pub container_frontend_timeout: TimeoutContainer,
     frontend_buffer: [u8; MAX_HEADER_LEN],
@@ -97,6 +98,12 @@ pub struct ExpectProxyProtocol<Front: SocketHandler> {
 }
 
 impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
+    pub fn front_socket(&self) -> &TcpStream {
+        self.frontend.socket_ref()
+    }
+}
+
+impl<Front: Transport> ExpectProxyProtocol<Front> {
     /// Instantiate a new ExpectProxyProtocol SessionState with:
     /// - frontend_interest: READABLE | HUP | ERROR
     /// - frontend_event: EMPTY
@@ -282,9 +289,9 @@ impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
             }
             Err(Err::Error(e)) | Err(Err::Failure(e)) => {
                 error!(
-                    "{} parse error, closing the connection:\n{}",
+                    "{} parse error, closing the connection: \"{}\"",
                     log_context!(self),
-                    e.input.to_hex(16)
+                    e.input.escape_ascii()
                 );
                 incr!(names::proxy_protocol::ERRORS);
                 self.frontend_readiness.reset();
@@ -293,18 +300,14 @@ impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
         }
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
     pub fn into_pipe(
         self,
         front_buf: Checkout,
         back_buf: Checkout,
-        backend_socket: Option<TcpStream>,
+        backend_socket: Option<Front>,
         backend_token: Option<Token>,
         listener: Rc<RefCell<TcpListener>>,
-    ) -> Pipe<Front, TcpListener> {
+    ) -> Pipe<Front, TcpListener, Front> {
         // Prefer the source address parsed from the PROXY-v2 header over
         // the TCP `peer_addr` so the pipe phase records the real client
         // — `peer_addr` here is the upstream PROXY-emitter (an LB / edge
@@ -320,7 +323,7 @@ impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
             .addresses
             .as_ref()
             .and_then(|pa| pa.source())
-            .or_else(|| self.front_socket().peer_addr().ok());
+            .or_else(|| self.frontend.peer_addr());
 
         let mut pipe = Pipe::new(
             back_buf,
@@ -368,7 +371,7 @@ impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
     }
 }
 
-impl<Front: SocketHandler> SessionState for ExpectProxyProtocol<Front> {
+impl<Front: Transport> SessionState for ExpectProxyProtocol<Front> {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
@@ -469,7 +472,7 @@ impl<Front: SocketHandler> SessionState for ExpectProxyProtocol<Front> {
 
     fn print_state(&self, context: &str) {
         error!(
-            "{} {} Session(Expect)\n\tFrontend:\n\t\ttoken: {:?}\treadiness: {:?}",
+            "{} {} Session(Expect) frontend: token: {:?}, readiness: {:?}",
             log_context!(self),
             context,
             self.frontend_token,
@@ -492,7 +495,7 @@ mod expect_test {
     use rusty_ulid::Ulid;
 
     use super::*;
-    use crate::protocol::proxy_protocol::header::*;
+    use crate::{protocol::proxy_protocol::header::*, transport::MemoryTransport};
 
     /// Address pair the upfront middleware encapsulates in its header. Under
     /// `Command::Local` these are the *forged* values a crafted peer would
@@ -567,6 +570,44 @@ mod expect_test {
             None,
             "a LOCAL header must attribute no source, so into_pipe falls back to peer_addr"
         );
+    }
+
+    /// No socket is needed to read a header: cut every three bytes, it gives the
+    /// addresses it gives whole, and the payload that came with its last bytes is
+    /// still there for the state that follows.
+    #[test]
+    fn a_header_read_in_memory_leaves_the_payload_unread() {
+        setup_test_logger!();
+        let mut expect_pp = ExpectProxyProtocol::new(
+            TimeoutContainer::new_empty(Duration::from_secs(10)),
+            MemoryTransport::default(),
+            Token(0),
+            Ulid::generate(),
+        );
+        let mut metrics = SessionMetrics::new(None);
+
+        let mut wire = HeaderV2::new(Command::Proxy, header_src(), header_dst()).into_bytes();
+        let header_len = wire.len();
+        wire.extend_from_slice(b"payload");
+        let mut results = Vec::new();
+        for arrived in wire[..header_len - 1].chunks(3) {
+            expect_pp.frontend.arrived.extend(arrived);
+            expect_pp.frontend_readiness.event.insert(Ready::READABLE);
+            results.push(expect_pp.readable(&mut metrics));
+        }
+        assert!(
+            results
+                .iter()
+                .all(|result| *result == SessionResult::Continue),
+            "a header that misses a byte is not one yet: {results:?}"
+        );
+
+        expect_pp.frontend.arrived.extend(&wire[header_len - 1..]);
+        expect_pp.frontend_readiness.event.insert(Ready::READABLE);
+        assert_eq!(expect_pp.readable(&mut metrics), SessionResult::Upgrade);
+        let addresses = expect_pp.addresses.as_ref();
+        assert_eq!(addresses.and_then(ProxyAddr::source), Some(header_src()));
+        assert_eq!(expect_pp.frontend.arrived, b"payload");
     }
 
     #[test]
@@ -718,9 +759,17 @@ mod expect_test {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("the expect stage never asks the proxy")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+            unreachable!("the expect stage never asks the proxy")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut crate::socket::SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {

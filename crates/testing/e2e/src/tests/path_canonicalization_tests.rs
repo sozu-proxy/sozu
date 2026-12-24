@@ -758,7 +758,7 @@ const FORWARDED_CONTROLS: [&str; 5] = [
     "//cdn/img.png",
 ];
 
-/// To SEE THIS RED: in `Decoding::writes` (`crates/lib/src/router/canonical_path.rs`)
+/// To SEE THIS RED: in `Decoding::writes` (`crates/kawa/src/protocol/path.rs`)
 /// return `None` for every byte that is not unreserved, make
 /// `Decoding::reads_backslash` return `false`, and make `stage_reads` answer
 /// `stage == Stage::AsSent`: every line answers 200 and reaches the backend,

@@ -316,7 +316,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   PROXY-protocol frontend it is the source the PROXY header advertised, so it
   names the client and agrees with the `HTTP`/`HTTPS` line for the same
   request id rather than naming the load balancer. (A `MUX-H2` frontend line
-  exists on a TLS frontend, where `Connection::new_h2_server` is called from
+  exists on a TLS frontend, where `MuxSetup::http2` is called from
   the ALPN branch of `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`),
   and on a cleartext listener only with `h2c_prior_knowledge`, from
   `HttpSession::upgrade_sniff` (`crates/lib/src/http.rs`). A `MUX-H1` frontend line
@@ -502,11 +502,10 @@ via `Pipe::set_tls_metadata` called from `https.rs::upgrade_mux`.
 ### The cost of one access-log line
 
 An ASCII access-log line costs **no heap allocation in steady state**, on
-every target. Every `RequestRecord` field is a borrow, `file://` and `stdout`
-format straight into their own line buffer, and the socket targets format into
-the one `LoggerBuffer` the logger reuses for every record. What is left to keep
-free is the rendering of the fields themselves, and each one that used to
-build a `String` now writes into the formatter
+every target. Every `RequestRecord` field is a borrow, and the line is
+formatted in the one `LoggerBuffer` that the logger reuses for every record.
+What is left to keep free is the rendering of the fields themselves, and each
+one that used to build a `String` now writes into the formatter
 (`crates/command/src/logging/display.rs`):
 
 | Field | Rendered by | Replaced |
@@ -525,9 +524,9 @@ through the same encoder, every main-log line that carries a
 Two tests in `crates/command/tests/access_log_allocations.rs` hold the contract under
 a counting global allocator: `a_file_access_log_line_does_not_allocate` and
 `a_udp_access_log_line_does_not_allocate` emit a record that exercises every
-field above and require 64 lines after warm-up to allocate nothing. The two
-targets are the two rendering paths, the `MultiLineWriter` and the reused
-buffer. Before this change each line allocated 10 times. On a release worker
+field above and require 64 lines after warm-up to allocate nothing. The first
+target batches its lines in a `MultiLineWriter`, the second sends each one at
+once. Before this change each line allocated 10 times. On a release worker
 serving 20 sequential HTTP/1.1 requests to a `file://` target, the worker's
 `malloc` plus `realloc` count fell from 83.8 to 73.7 per request, and the
 backtraces of the remaining allocations no longer name the logging module.
@@ -544,6 +543,12 @@ two zero bytes. A `tcp://` target receives the frame through
 prefix, and a discarded count would truncate the record and shift every record
 after it ([#1830](https://github.com/sozu-proxy/sozu/issues/1830),
 `short_writes_keep_consecutive_protobuf_records_framed`).
+The workers share a `file://` target and the standard output, so a frame
+reaches them in one `write(2)`, through `MultiLineWriter::write_record` and
+`write_stdout_record`: a reader that finds a frame cut in two never finds the
+next one (`protobuf_records_of_two_workers_stay_whole_in_one_file`). When the
+standard output is a pipe and the pipe is full, the kernel can still cut a
+frame of more than 4096 bytes. Prefer another target for the protobuf format.
 
 ### What a client can write in a line
 
@@ -592,6 +597,34 @@ every Unicode scalar value, and
 `crates/command/tests/access_log_allocations.rs`, whose record holds values that need
 escaping, and end to end by `test_access_log_client_values_stay_in_their_column`
 (`crates/testing/e2e/src/tests/access_log_tests.rs`).
+
+### A message is one line
+
+The other values that a line quotes come from the command socket, from a worker
+or from the system: a cluster id, a tag, a path, the text of an error. A line
+break in one of them would begin a line that nothing tells from a message of
+Sōzu. So the logger looks at each message once it is formatted
+(`LoggerBuffer::keep_one_line`, `crates/command/src/logging/logs.rs`), and writes
+as two characters what ends a line for one of its readers:
+
+| In the message | Written | Why it is not copied |
+|---|---|---|
+| a line feed | `\n` | it ends the line |
+| a carriage return | `\r` | a terminal writes the rest over the line |
+| a NUL | `\0` | journald ends the line there |
+
+The rule holds on every target, for the messages of the main log and for the
+ASCII access logs. It keeps the lines apart and does not make a value decodable:
+a value that held a backslash and an `n` reads the same.
+
+Only a `trace!` keeps its line breaks. Many are dumps to read over several
+lines, and a release build has none unless it asks for `logs-trace`. Write any
+other message on one line, since its own line breaks read `\n` too.
+
+The search of these three bytes costs about 20 ns per message, and nothing is
+copied when there is none. Covered by `crates/command/tests/logger_lines.rs`
+and `a_record_is_one_line_whatever_it_quotes`
+(`crates/command/src/logging/logs.rs`).
 
 ### Where a frontend's `--tags` come from
 
@@ -682,7 +715,7 @@ escapes it: see [What a client can write in a line](#what-a-client-can-write-in-
 
 The values are the pseudo-header slices already written into the stream's
 front buffer, borrowed, so this adds no allocation either:
-`record_rejected_request` (`crates/lib/src/protocol/mux/pkawa.rs`) keeps them as a
+`record_rejected_request` (`crates/kawa/src/protocol/h2/headers.rs`) keeps them as a
 `Version::V20` request line and marks the front in error, and
 `rejected_request_line` reads them back.
 
@@ -754,16 +787,23 @@ surfaces:
 
 1. An `Event` of the matching `EventKind` is published on the
    `SubscribeEvents` bus. The 14 mutation variants are enumerated in
-   `crates/command/src/command.proto::EventKind`.
+   `crates/command/src/command.proto::EventKind`. Some verbs have no
+   `EventKind` and skip this surface: `backend_added`, `backend_removed`,
+   `health_check_set`, `health_check_removed`, `protected_health_check_set`,
+   `max_connections_per_ip_changed`, `max_connections_per_subnet_changed`,
+   `max_connection_attempts_changed` and `sessions_closed`. A configuration
+   reload publishes its event once, with its first audit line.
 2. An `incr!("config.<verb>")` counter is bumped (e.g.
    `config.cluster_added`).
 3. A structured audit log line is emitted at `info!` level in the MUX-family
    layout (keyword `Command(...)` rather than `Session(...)`, which names a
    data-plane session). Every free-form field (`target`, `actor_comm`,
-   `actor_user`, `socket`, `reason`) is sanitized at render time — control
-   chars (`\x00..=\x1f`, `\x7f`) are replaced with `?` so attacker-influenced
-   input cannot forge additional audit lines via embedded `\t` / `\n` /
-   ANSI escapes. Rendered form (ANSI colours off):
+   `actor_user`, `socket`, `reason`, and the cluster and backend ids of the
+   bracket) is sanitized at render time — control chars (`\x00..=\x1f`,
+   `\x7f`) are replaced with `?` so attacker-influenced input cannot forge
+   additional audit lines via embedded `\t` / `\n` / ANSI escapes. The ids of
+   the bracket come before the columns, so their `,` and `=` are replaced too.
+   Rendered form (ANSI colours off):
 
    ```
    [01HXS4GZ9EYP3F2R7K8M6B4N2C 01HXS4H5K2QR9C7PVWXY8T6ZNA my_app -]	AUDIT	Command(verb=cluster_added, actor_uid=1000, actor_gid=1000, actor_pid=12345, actor_user=florentin, actor_comm=sozu, client_id=42, socket=/run/sozu/sozu.sock, target=cluster:my_app, result=ok, sozu_version=1.1.1)
@@ -805,8 +845,9 @@ surfaces:
    - `error_code` — structured failure bucket: `dispatch_error`,
      `worker_failure`, `worker_timeout`, `peer_cred_unavailable`,
      `invalid_input`, `io_error`, `other`, `path_not_permitted` (a client
-     named a file it may not make the main process open). Present when
-     `result=err`.
+     named a file it may not make the main process open),
+     `uid_not_permitted` (`command_allowed_uids` does not list the client).
+     Present when `result=err`.
    - `reason` — truncated human-readable failure detail (max 256 chars,
      sanitized). Pairs with `error_code`.
    - `elapsed_ms` — wall-clock time between request acceptance and audit
@@ -818,7 +859,8 @@ surfaces:
      `fanout`.
    - `request_sha256` — truncated (64-bit, 16 hex chars) SHA-256 of the
      proto `Request` wire-encoding. Set for verbs that flow through
-     `worker_request`. Useful for dedupe / replay detection.
+     `worker_request`, and for `CloseSessions`. Useful for dedupe / replay
+     detection.
 
    ### Dedicated sink: `audit_logs_target`
 
@@ -901,19 +943,32 @@ surfaces:
 
    ### Two lines per worker-fanning verb
 
-   Verbs that fan out to every worker (AddCluster, RemoveHttpFrontend,
-   UpdateHttpsListener, AddCertificate, …) emit **two** audit lines:
+   Verbs that fan out to every worker (AddCluster, AddBackend,
+   RemoveHttpFrontend, UpdateHttpsListener, AddCertificate, SetHealthCheck,
+   CloseSessions, …) emit **two** audit lines:
 
    - **Attempt-time**: `result=ok` means "accepted by the main process
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
      elapsed_ms.
    - **Completion-time**: emitted when every worker has responded (or the
-     scatter deadline fires). Carries `fanout=ok|partial|timeout`,
+     scatter deadline fires), also when the client that sent the order has
+     disconnected by then. Carries `fanout=ok|partial|timeout`,
      `workers=<ok>/<err>/<expected>`, `elapsed_ms`, and — on `result=err`
      — `error_code` + `reason`.
 
-   Operators correlate the two via the shared `[session_ulid request_ulid …]`
-   bracket.
+   Operators correlate the two via the `session_ulid` of the bracket and the
+   `request_sha256` field (`lease_id` for `SetMetricDetail`), which both lines
+   share. `request_ulid` names one line, not one order.
+
+   `ReloadConfiguration` emits these two lines for all the orders of the file
+   together. `target=config:<path>` puts them together, and the last one adds
+   `reverted:<n>`, the number of orders that no worker applied and that the
+   main process undid. Its `workers` counts one answer for each order and each
+   worker. When the file also sets protected health check headers, the last
+   line waits for them: `result=err` with `fanout=ok` says that the workers
+   applied the orders and that the headers failed. A file that the main process
+   does not take leaves one line, with `error_code=io_error` when it cannot be
+   read and `invalid_input` otherwise.
 
    ### Local-only verbs
 
@@ -928,27 +983,60 @@ surfaces:
    carries `error_code=worker_timeout` when the replay hit its bounded
    deadline, `worker_failure` when workers rejected entries.
 
+   ### Protected health checks
+
+   `SetProtectedHealthCheck` emits a single line,
+   `verb=protected_health_check_set`, once every worker has applied the change
+   or the change has failed: nothing changed before that. `error_code` is
+   `invalid_input` or `dispatch_error` when the main process refused the order,
+   `worker_failure` when it went to the workers. The line has no
+   `request_sha256`. The request holds the values of the headers, so its digest
+   would let a reader of the trail check a guess at one of them.
+
+   ### Orders turned away
+
+   An order that the main process turns away because another operation holds
+   what it would change, such as a protected health check or the upgrade of a
+   worker, has no line. It changed nothing, and its client is told to try
+   again.
+
+   ### Refused requests
+
+   A request from a UID that `command_allowed_uids` does not list, a read
+   included, does nothing. It leaves a line with `verb=request_refused`,
+   `target=request:<order> refusals:<n>`, `result=err` and
+   `error_code=uid_not_permitted`, and no event on the bus.
+
+   A refused client can ask in a loop, so the trail has one line a minute at
+   most for the same UID and the same order. The first refusal writes it at
+   once. `refusals` says how many requests a line stands for: itself, and
+   those refused since the line before it. `config.request_refused` counts
+   every refusal, when it happens. Past 1024 pairs of a UID and an order in
+   the same minute, the other UIDs share one line per order, signed by the
+   client whose request wrote it.
+
    Bracket slots follow the `[session_ulid request_ulid cluster_id|- backend_id|-]`
    convention shared with `MUX` / `MUX-ROUTER` / `RUSTLS` / `PIPE` / `TCP` lines.
 
 The `actor_uid` is captured at unix-socket accept time via `SO_PEERCRED`
-(`crates/bin/src/command/server.rs`, stored on `ClientSession.actor_uid`). Failed
+(`crates/bin/src/command/server.rs`, stored on `ClientIdentity.actor_uid`). Failed
 syscalls or non-Linux builds collapse to `actor_uid=unknown` rather than
 panicking. This satisfies PCI-DSS 10.2 / ISO 27001 A.8.15 / SOC 2 audit-trail
 requirements without an external audit shim.
 
-To add a new audited verb:
+To add a new audited verb, in `crates/bin/src/command/requests.rs`:
 
-1. Add the `EventKind` variant to the proto (preserve existing tags).
-2. Update `Display for Event` in `crates/command/src/proto/display.rs`.
-3. In the `crates/bin/src/command/requests.rs` handler:
-   - Push the `Event` to the bus (find an existing `EventKind::CLUSTER_ADDED`
-     emit site to copy from).
-   - Emit `incr!("config.<verb>")`.
-   - Emit the audit line via the `audit_log_context!` macro in
-     `crates/bin/src/command/requests.rs` — it renders the verb into the MUX
-     `Session(verb=..., actor_uid=..., client_id=..., target=..., result=...)`
-     block automatically.
+1. Give it an `AuditEntry` in `audit_entry_for`. This function names every
+   request of the command socket, so a new one does not compile without a
+   decision. `audit_emit` turns the entry into the `config.<verb>` counter, the
+   audit line and the event.
+2. If the workers answer the request, add the verb to `task_audit_tags!`. A
+   main upgrade hands over the orders in flight by these tags, and is refused
+   while an order whose tag it does not know is running.
+3. If subscribers must hear of it, add the `EventKind` variant to the proto
+   (preserve existing tags) and update `Display for Event` in
+   `crates/command/src/proto/display.rs`. Otherwise build the entry with
+   `AuditEntry::without_event`.
 
 ## Extension checklist
 
@@ -970,9 +1058,9 @@ Before merging an instrumentation change:
 - [ ] New access-log fields land on `RequestRecord`, `ProtobufAccessLog`
   (new tag), all four emit sites, and `RequestRecord::duplicate()`.
 - [ ] [`configure.md`](configure.md) is updated in the same changeset.
-- [ ] Privileged control-plane verbs land an `EventKind` + `config.<verb>`
-  counter + audit log line (MUX `Session(...)` layout, `info!` level,
-  routed via the `audit_log_context!` macro).
+- [ ] Privileged control-plane verbs land a `config.<verb>` counter + audit
+  log line (`Command(...)` layout, `info!` level, both from `audit_emit`),
+  and an `EventKind` when subscribers must hear of them.
 
 ## See also
 

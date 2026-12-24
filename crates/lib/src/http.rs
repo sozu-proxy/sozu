@@ -38,6 +38,7 @@ use crate::{
     ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
     SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
+    clock,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -46,12 +47,12 @@ use crate::{
             answers::HttpAnswers,
             parser::{Method, hostname_and_port},
         },
-        mux::{self, Mux, MuxClear},
+        mux::{self, MuxClear},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::server_bind,
+    socket::{SessionTcpStream, server_bind},
     timer::TimeoutContainer,
 };
 
@@ -72,7 +73,7 @@ StateMachineBuilder! {
         Expect(ExpectProxyProtocol<TcpStream>),
         Sniff(H2cPrefaceSniff),
         Mux(MuxClear),
-        WebSocket(Pipe<crate::socket::SessionTcpStream, HttpListener>),
+        WebSocket(Pipe<SessionTcpStream, HttpListener>),
     }
 }
 
@@ -151,7 +152,7 @@ impl HttpSession {
         token: Token,
         wait_time: Duration,
     ) -> Result<Self, AcceptError> {
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
         let container_frontend_timeout = TimeoutContainer::new(configured_request_timeout, token);
 
         let state = if expect_proxy {
@@ -186,43 +187,32 @@ impl HttpSession {
             // the other branch ignores it: the session address comes from the
             // PROXY header at `upgrade_expect`.
             let session_address = Some(peer);
-            let session_ulid = rusty_ulid::Ulid::generate();
-            let sock = crate::socket::SessionTcpStream::new(sock, session_ulid, session_address);
-
-            let frontend = mux::Connection::new_h1_server(
-                session_ulid,
-                sock,
-                container_frontend_timeout.duration(),
-            );
-            let router = mux::Router::new(configured_backend_timeout, configured_connect_timeout);
-            let mut context = mux::Context::new(
-                session_ulid,
-                pool.clone(),
-                listener.clone(),
-                session_address,
-                public_address,
-            );
-            context
-                .create_stream(request_id, 1 << 16)
-                .ok_or(AcceptError::BufferCapacityReached)?;
+            let session_ulid = clock::ulid();
+            let mux = mux::MuxSetup {
+                frontend_token: token,
+                context: mux::Context::new(
+                    session_ulid,
+                    pool.clone(),
+                    listener.clone(),
+                    session_address,
+                    public_address,
+                ),
+                timeout: container_frontend_timeout,
+                backends,
+                configured_frontend_timeout,
+                configured_backend_timeout,
+                configured_connect_timeout,
+            }
+            .http1(
+                SessionTcpStream::new(sock, session_ulid, session_address),
+                request_id,
+            )
+            .ok_or(AcceptError::BufferCapacityReached)?;
             // Raised only once nothing can fail any more: a refused accept
             // builds no `HttpSession`, so no `close` would ever take the gauge
             // back down.
             gauge_add!(names::protocol::HTTP, 1);
-            HttpStateMachine::Mux(Mux {
-                configured_frontend_timeout,
-                frontend_token: token,
-                frontend,
-                router,
-                context,
-                session_ulid,
-                // Carry the already-armed handshake entry into the adapter
-                // rather than dropping it and arming a fresh one: the session's
-                // request timeout started when the socket was accepted.
-                timeouts: mux::MuxTimeouts::new(container_frontend_timeout),
-                backend_registry: mux::BackendRegistry::default(),
-                backends,
-            })
+            HttpStateMachine::Mux(mux)
         };
 
         // Invariant: `create_session` allocates `token` from the session slab
@@ -258,8 +248,8 @@ impl HttpSession {
             frontend_token: token,
             has_been_closed: false,
             h2c_prior_knowledge,
-            silence: FrontendSilence::new(Instant::now()),
-            last_event: Instant::now(),
+            silence: FrontendSilence::new(clock::now()),
+            last_event: clock::now(),
             listener,
             metrics,
             pool,
@@ -415,48 +405,22 @@ impl HttpSession {
                 Some(HttpStateMachine::Sniff(sniff))
             }
             Some((Some(public_address), Some(session_address))) => {
-                let session_ulid = rusty_ulid::Ulid::generate();
-                let frontend = mux::Connection::new_h1_server(
-                    session_ulid,
-                    crate::socket::SessionTcpStream::new(
-                        expect.frontend,
-                        session_ulid,
-                        Some(session_address),
-                    ),
-                    expect.container_frontend_timeout.duration(),
-                );
-                let router = mux::Router::new(
-                    self.configured_backend_timeout,
-                    self.configured_connect_timeout,
-                );
-                let mut context = mux::Context::new(
-                    session_ulid,
-                    self.pool.clone(),
-                    self.listener.clone(),
+                let setup = self.mux_setup(
                     Some(session_address),
                     public_address,
+                    expect.container_frontend_timeout,
                 );
-                if context.create_stream(expect.request_id, 1 << 16).is_none() {
+                let front_stream = SessionTcpStream::new(
+                    expect.frontend,
+                    setup.context.session_ulid,
+                    Some(session_address),
+                );
+                let Some(mut mux) = setup.http1(front_stream, expect.request_id) else {
                     error!(
                         "{} expect upgrade failed: could not create stream",
                         log_context!(self)
                     );
                     return None;
-                }
-                let mut mux = Mux {
-                    configured_frontend_timeout: self.configured_frontend_timeout,
-                    frontend_token: self.frontend_token,
-                    frontend,
-                    router,
-                    context,
-                    session_ulid,
-                    timeouts: mux::MuxTimeouts::new(expect.container_frontend_timeout),
-                    backend_registry: mux::BackendRegistry::default(),
-                    // Read once, at the upgrade: the proxy is not borrowed
-                    // while a session runs, and `HttpProxy::backends` is never
-                    // reassigned, so this is the map the session would have
-                    // reached on every dial.
-                    backends: Rc::clone(&self.proxy.borrow().backends),
                 };
                 mux.frontend.readiness_mut().event = expect.frontend_readiness.event;
 
@@ -520,60 +484,30 @@ impl HttpSession {
             return None;
         }
 
-        let session_ulid = rusty_ulid::Ulid::generate();
-        let front_stream = crate::socket::SessionTcpStream::new(
-            sniff.frontend,
-            session_ulid,
-            sniff.session_address,
-        );
-        let router = mux::Router::new(
-            self.configured_backend_timeout,
-            self.configured_connect_timeout,
-        );
-        let mut context = mux::Context::new(
-            session_ulid,
-            self.pool.clone(),
-            self.listener.clone(),
+        // The entry armed at accept goes with it: the request timeout that
+        // bounded the sniff keeps running for the first request.
+        let setup = self.mux_setup(
             sniff.session_address,
             sniff.public_address,
+            sniff.container_frontend_timeout,
         );
-        let timeout_duration = sniff.container_frontend_timeout.duration();
-        let mut frontend = if verdict == Some(PrefaceVerdict::H2) {
-            let (flood_config, connection_config, stream_idle_timeout, graceful_shutdown_deadline) = {
-                let listener = self.listener.borrow();
-                (
-                    listener.get_h2_flood_config(),
-                    listener.get_h2_connection_config(),
-                    listener.get_h2_stream_idle_timeout(),
-                    listener.get_h2_graceful_shutdown_deadline(),
-                )
-            };
-            let Some(frontend) = mux::Connection::new_h2_server(
-                session_ulid,
-                front_stream,
-                &mut *context.buffers,
-                timeout_duration,
-                flood_config,
-                connection_config,
-                stream_idle_timeout,
-                graceful_shutdown_deadline,
-            ) else {
-                error!(
-                    "{} h2c upgrade failed: could not allocate the H2 connection buffers",
-                    log_context!(self)
-                );
-                return None;
-            };
-            frontend
+        let front_stream = SessionTcpStream::new(
+            sniff.frontend,
+            setup.context.session_ulid,
+            sniff.session_address,
+        );
+        let mux = if verdict == Some(PrefaceVerdict::H2) {
+            setup.http2(front_stream)
         } else {
-            if context.create_stream(sniff.request_id, 1 << 16).is_none() {
-                error!(
-                    "{} h2c sniff upgrade failed: could not create stream",
-                    log_context!(self)
-                );
-                return None;
-            }
-            mux::Connection::new_h1_server(session_ulid, front_stream, timeout_duration)
+            setup.http1(front_stream, sniff.request_id)
+        };
+        let Some(mut mux) = mux else {
+            error!(
+                "{} h2c sniff upgrade failed: no buffer left for {:?}",
+                log_context!(self),
+                verdict
+            );
+            return None;
         };
         // The sniff only peeked: the bytes it decided on are still queued and
         // raise no new edge, so the mux must start READABLE or it waits for a
@@ -582,35 +516,44 @@ impl HttpSession {
         // WRITABLE edge was delivered to the sniff — the same reasoning as
         // `upgraded_frontend_events` (`crates/lib/src/https.rs`). Everything else
         // the sniff observed (HUP, WRITE_CLOSED) carries over unchanged.
-        frontend
-            .readiness_mut()
-            .event
-            .insert(sniff.frontend_readiness.event | Ready::READABLE | Ready::WRITABLE);
+        let events = &mut mux.frontend.readiness_mut().event;
+        events.insert(sniff.frontend_readiness.event | Ready::READABLE | Ready::WRITABLE);
         debug_assert!(
-            frontend.readiness_mut().event.is_readable()
-                && frontend.readiness_mut().event.is_writable(),
+            events.is_readable() && events.is_writable(),
             "the upgraded mux frontend must be armed READABLE and WRITABLE"
         );
         // Only the H1 branch owns a stream before the first request.
         debug_assert_eq!(
-            context.streams.len(),
+            mux.context.streams.len(),
             usize::from(verdict == Some(PrefaceVerdict::Http1)),
             "the H1 mux owns exactly its request stream, the H2 mux none yet"
         );
 
-        Some(HttpStateMachine::Mux(Mux {
-            configured_frontend_timeout: self.configured_frontend_timeout,
+        Some(HttpStateMachine::Mux(mux))
+    }
+
+    /// What a mux starts with once the first state of this session is over.
+    fn mux_setup(
+        &self,
+        session_address: Option<SocketAddr>,
+        public_address: SocketAddr,
+        timeout: TimeoutContainer,
+    ) -> mux::MuxSetup<HttpListener> {
+        mux::MuxSetup {
             frontend_token: self.frontend_token,
-            frontend,
-            router,
-            context,
-            session_ulid,
-            // Carry the entry armed at accept: the request timeout that
-            // bounded the sniff keeps running for the first request.
-            timeouts: mux::MuxTimeouts::new(sniff.container_frontend_timeout),
-            backend_registry: mux::BackendRegistry::default(),
+            context: mux::Context::new(
+                clock::ulid(),
+                self.pool.clone(),
+                self.listener.clone(),
+                session_address,
+                public_address,
+            ),
+            timeout,
             backends: Rc::clone(&self.proxy.borrow().backends),
-        }))
+            configured_frontend_timeout: self.configured_frontend_timeout,
+            configured_backend_timeout: self.configured_backend_timeout,
+            configured_connect_timeout: self.configured_connect_timeout,
+        }
     }
 
     fn upgrade_mux(&mut self, mut mux: MuxClear) -> Option<HttpStateMachine> {
@@ -646,8 +589,10 @@ impl HttpSession {
         // used to inherit from `ConnectionH1`.
         let mut container_frontend_timeout = mux.timeouts.frontend;
         let (frontend_readiness, frontend_socket) = match mux.frontend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                readiness, socket, ..
+            mux::Connection::H1(mux::H1Shell {
+                core: mux::ConnectionH1 { readiness, .. },
+                socket,
+                ..
             }) => (readiness, socket),
             mux::Connection::H2(_) => {
                 error!(
@@ -689,9 +634,14 @@ impl HttpSession {
             .remove(&back_token)
             .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
         let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                position: mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
-                readiness,
+            mux::Connection::H1(mux::H1Shell {
+                core:
+                    mux::ConnectionH1 {
+                        position:
+                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
+                        readiness,
+                        ..
+                    },
                 socket,
                 ..
             }) => (cluster_id, backend, readiness, socket),
@@ -792,7 +742,7 @@ impl HttpSession {
 
     fn upgrade_websocket(
         &self,
-        ws: Pipe<crate::socket::SessionTcpStream, HttpListener>,
+        ws: Pipe<SessionTcpStream, HttpListener>,
     ) -> Option<HttpStateMachine> {
         // what do we do here?
         error!(
@@ -918,7 +868,7 @@ impl ProxySession for HttpSession {
             token,
             super::ready_to_string(events)
         );
-        self.last_event = Instant::now();
+        self.last_event = clock::now();
         self.metrics.wait_start();
         if token == self.frontend_token {
             self.silence.observe(events);
@@ -1001,6 +951,14 @@ impl ProxySession for HttpSession {
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
     }
+
+    fn pool_buffers(&self) -> usize {
+        self.state.pool_buffers()
+    }
+
+    fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        self.state.buffers_to_serve(http2_backends)
+    }
 }
 
 pub type Hostname = String;
@@ -1017,14 +975,15 @@ pub type Hostname = String;
 /// - No `Upgrade: h2c` handler, ever: Sōzu never responds `101 Switching
 ///   Protocols` with an HTTP/2 connection preface itself, and it does not
 ///   forward the upgrade either. `strip_h2c_upgrade`
-///   (`crates/lib/src/protocol/kawa_h1/editor.rs`) removes the `h2c` protocol from
+///   (`crates/kawa/src/protocol/h1/connection.rs`) removes the `h2c` protocol from
 ///   `Upgrade`, every `HTTP2-Settings` field and the `Connection` options
 ///   that nominated them, so the backend answers in HTTP/1.1; other
 ///   `Upgrade` protocols, such as `websocket`, are forwarded, and a backend
 ///   101 must name only protocols the forwarded request offered. A backend 101
 ///   to an upgrade request offering only h2c (`requests_upgrade`, same
 ///   file), or one whose own `Upgrade` lists h2c
-///   (`HttpContext::on_response_headers`, same file), is refused with a
+///   (`HttpContext::on_response_headers`,
+///   `crates/lib/src/protocol/kawa_h1/editor.rs`), is refused with a
 ///   502, because it would hand the client
 ///   connection to that backend as a raw HTTP/2 tunnel past routing (h2c
 ///   smuggling). RFC 9113 deprecates the mechanism.
@@ -1138,7 +1097,7 @@ impl L7ListenerHandler for HttpListener {
         method: &Method,
         headers: &dyn RequestHeaders,
     ) -> Result<RouteResult, FrontendFromRequestError> {
-        let start = Instant::now();
+        let start = clock::now();
         let (remaining_input, (hostname, _)) = match hostname_and_port(host.as_bytes()) {
             Ok(tuple) => tuple,
             Err(parse_error) => {
@@ -1184,7 +1143,7 @@ impl L7ListenerHandler for HttpListener {
                 }
             })?;
 
-        let now = Instant::now();
+        let now = clock::now();
 
         if let Some(cluster) = route.cluster_id.as_deref() {
             time!(
@@ -2424,13 +2383,22 @@ impl L7Proxy for HttpProxy {
         ListenerType::Http
     }
 
+    fn dial(
+        &self,
+        session: Ulid,
+        address: SocketAddr,
+        unix_path: Option<&str>,
+    ) -> Result<SessionTcpStream, std::io::Error> {
+        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    }
+
     fn register_socket(
         &self,
-        source: &mut TcpStream,
+        source: &mut SessionTcpStream,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(source, token, interest)
+        self.registry.register(&mut source.stream, token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {

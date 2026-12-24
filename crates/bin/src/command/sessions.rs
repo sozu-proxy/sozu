@@ -5,24 +5,29 @@
 //! worker responses. Owns the PID-reuse-guarded `peer_comm` snapshot used
 //! by the audit envelope so reused PIDs cannot impersonate another
 //! command source. Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
+//!
+//! The sessions run over any [`ChannelStream`]: a Unix socket in the main
+//! process, a stream in memory in a simulation.
 
 use std::{
     collections::VecDeque,
     fmt::Debug,
     io,
+    ops::Deref,
     os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::Arc,
     time::SystemTime,
 };
 
 use libc::pid_t;
-use mio::{Interest, Registry, Token, net::UnixStream as MioUnixStream};
+use mio::{Interest, Registry, Token, event::Source, net::UnixStream as MioUnixStream};
 use prost::Message;
 use rusty_ulid::Ulid;
 use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
     channel::{
-        Channel, ChannelError, ChannelSnapshot, ChannelSnapshotError, PausedChannel, delimiter_size,
+        Channel, ChannelError, ChannelSnapshot, ChannelSnapshotError, ChannelStream, PausedChannel,
+        delimiter_size,
     },
     proto::command::{
         Request, Response, ResponseContent, ResponseStatus, RunState, WorkerInfo, WorkerRequest,
@@ -101,24 +106,16 @@ impl ClientSessionSnapshot {
 ///
 /// The active [`ClientSession`] remains inaccessible until `resume`, so this
 /// wrapper cannot read, write, or consume its userspace buffers before COMMIT.
-pub struct PausedClientSession {
-    channel: PausedChannel<Response, Request>,
-    id: ClientId,
-    session_ulid: Ulid,
+pub struct PausedClientSession<S: ChannelStream = MioUnixStream> {
+    channel: PausedChannel<Response, Request, S>,
+    identity: ClientIdentity,
     token: Token,
-    actor_uid: Option<u32>,
-    actor_gid: Option<u32>,
-    actor_pid: Option<i32>,
-    actor_comm: Option<String>,
-    actor_user: Option<String>,
-    socket_path: Arc<str>,
-    connect_ts: SystemTime,
     requires_post_commit_tick: bool,
 }
 
-impl PausedClientSession {
+impl<S: ChannelStream> PausedClientSession<S> {
     pub fn id(&self) -> ClientId {
-        self.id
+        self.identity.id
     }
 
     pub fn token(&self) -> Token {
@@ -136,7 +133,10 @@ impl PausedClientSession {
     }
 
     /// Validate mio registration during PREPARED without performing I/O.
-    pub fn register(&mut self, registry: &Registry) -> io::Result<()> {
+    pub fn register(&mut self, registry: &Registry) -> io::Result<()>
+    where
+        S: Source,
+    {
         self.channel.register(
             registry,
             self.token,
@@ -145,19 +145,11 @@ impl PausedClientSession {
     }
 
     /// Expose the active session only after the Hub commits the handoff.
-    pub fn resume(self) -> ClientSession {
+    pub fn resume(self) -> ClientSession<S> {
         ClientSession {
             channel: self.channel.resume(),
-            id: self.id,
-            session_ulid: self.session_ulid,
+            identity: self.identity,
             token: self.token,
-            actor_uid: self.actor_uid,
-            actor_gid: self.actor_gid,
-            actor_pid: self.actor_pid,
-            actor_comm: self.actor_comm,
-            actor_user: self.actor_user,
-            socket_path: self.socket_path,
-            connect_ts: self.connect_ts,
             deferred_responses: VecDeque::new(),
             deferred_response_bytes: 0,
             read_again: false,
@@ -165,16 +157,18 @@ impl PausedClientSession {
     }
 }
 
-/// Track a client from start to finish
-#[derive(Debug)]
-pub struct ClientSession {
-    pub channel: Channel<Response, Request>,
+/// Who a client is, apart from its connection: what a line of the audit trail
+/// says of the author of an order.
+///
+/// The task of an order keeps a copy. The order goes on when its client
+/// leaves, and the line that says how it ended still names them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientIdentity {
     pub id: ClientId,
     /// Per-connection ULID generated at accept time. Unlike `id` (a monotonic
     /// accept counter), this survives as a grep-correlation key across every
     /// audit log line a sozu CLI invocation produces.
     pub session_ulid: Ulid,
-    pub token: Token,
     /// UID of the peer process on the unix socket, captured via `SO_PEERCRED`
     /// at accept time. `None` if the peer credentials could not be read
     /// (e.g. non-Linux build or the syscall failed).
@@ -207,6 +201,53 @@ pub struct ClientSession {
     /// in the 30s before the incident"). Stored as `SystemTime` so it
     /// survives across the formatting boundary.
     pub connect_ts: SystemTime,
+}
+
+impl ClientIdentity {
+    /// Render the captured peer UID for audit logs. Returns the literal
+    /// `"unknown"` when the value is missing so log lines stay structured.
+    pub fn actor_uid_display(&self) -> String {
+        display_or_unknown(self.actor_uid)
+    }
+
+    /// Render the captured peer GID. `"unknown"` when absent.
+    pub fn actor_gid_display(&self) -> String {
+        display_or_unknown(self.actor_gid)
+    }
+
+    /// Render the captured peer PID. `"unknown"` when absent.
+    pub fn actor_pid_display(&self) -> String {
+        display_or_unknown(self.actor_pid)
+    }
+
+    /// Render the connection-accept timestamp as an RFC 3339 UTC string,
+    /// computed via the std-only `crate::command::requests::rfc3339_utc`
+    /// helper. Caller is `audit_log_context!`.
+    pub fn connect_ts_display(&self) -> String {
+        crate::command::requests::rfc3339_utc(self.connect_ts)
+    }
+
+    /// Render the captured `/proc/<pid>/comm` string for audit output,
+    /// through [`display_sanitized_kv_or_unknown`]: the peer chooses these
+    /// bytes. `"unknown"` when absent.
+    pub fn actor_comm_display(&self) -> String {
+        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
+    }
+
+    /// Render the resolved POSIX account name (`getpwuid_r(uid)`),
+    /// sanitized for audit output. `"unknown"` when absent.
+    pub fn actor_user_display(&self) -> String {
+        display_sanitized_or_unknown(self.actor_user.as_deref())
+    }
+}
+
+/// Track a client from start to finish
+#[derive(Debug)]
+pub struct ClientSession<S: ChannelStream = MioUnixStream> {
+    pub channel: Channel<Response, Request, S>,
+    /// Who is at the other end, read once when the connection was accepted.
+    pub identity: ClientIdentity,
+    pub token: Token,
     /// Responses behind the channel's back buffer, in delivery order. Adjacent
     /// identical responses share one allocation and carry a repeat count.
     /// Main upgrade waits until these responses have entered the back buffer.
@@ -214,6 +255,14 @@ pub struct ClientSession {
     deferred_response_bytes: usize,
     /// A successful read can leave work in userspace without a new mio edge.
     read_again: bool,
+}
+
+impl<S: ChannelStream> Deref for ClientSession<S> {
+    type Target = ClientIdentity;
+
+    fn deref(&self) -> &Self::Target {
+        &self.identity
+    }
 }
 
 /// The return type of the ready method
@@ -231,9 +280,9 @@ enum ResponseWrite {
     Fatal,
 }
 
-impl ClientSession {
+impl<S: ChannelStream> ClientSession<S> {
     pub fn new(
-        mut channel: Channel<Response, Request>,
+        mut channel: Channel<Response, Request, S>,
         id: ClientId,
         token: Token,
         peer_cred: PeerCred,
@@ -244,16 +293,18 @@ impl ClientSession {
         channel.interest = Ready::READABLE | Ready::ERROR | Ready::HUP;
         Self {
             channel,
-            id,
-            session_ulid: Ulid::generate(),
+            identity: ClientIdentity {
+                id,
+                session_ulid: Ulid::generate(),
+                actor_uid: peer_cred.uid,
+                actor_gid: peer_cred.gid,
+                actor_pid: peer_cred.pid,
+                actor_comm,
+                actor_user,
+                socket_path,
+                connect_ts: SystemTime::now(),
+            },
             token,
-            actor_uid: peer_cred.uid,
-            actor_gid: peer_cred.gid,
-            actor_pid: peer_cred.pid,
-            actor_comm,
-            actor_user,
-            socket_path,
-            connect_ts: SystemTime::now(),
             deferred_responses: VecDeque::new(),
             deferred_response_bytes: 0,
             read_again: false,
@@ -401,7 +452,7 @@ impl ClientSession {
         debug_assert_eq!(self.deferred_response_bytes, 0);
     }
 
-    pub(super) fn has_deferred_responses(&self) -> bool {
+    pub fn has_deferred_responses(&self) -> bool {
         !self.deferred_responses.is_empty()
     }
 
@@ -414,11 +465,11 @@ impl ClientSession {
     /// The descriptor remains paused after its flags and trusted receiver
     /// limits are validated by `Channel::restore_paused`.
     pub fn restore_paused(
-        sock: MioUnixStream,
+        sock: S,
         snapshot: ClientSessionSnapshot,
         expected_initial_buffer_size: usize,
         expected_max_buffer_size: usize,
-    ) -> Result<PausedClientSession, SessionSnapshotError> {
+    ) -> Result<PausedClientSession<S>, SessionSnapshotError> {
         if snapshot.version != SESSION_SNAPSHOT_VERSION {
             return Err(SessionSnapshotError::UnsupportedVersion {
                 session: "client",
@@ -436,54 +487,20 @@ impl ClientSession {
 
         Ok(PausedClientSession {
             channel,
-            id: snapshot.id,
-            session_ulid: snapshot.session_ulid,
+            identity: ClientIdentity {
+                id: snapshot.id,
+                session_ulid: snapshot.session_ulid,
+                actor_uid: snapshot.actor_uid,
+                actor_gid: snapshot.actor_gid,
+                actor_pid: snapshot.actor_pid,
+                actor_comm: snapshot.actor_comm,
+                actor_user: snapshot.actor_user,
+                socket_path: Arc::from(snapshot.socket_path),
+                connect_ts: snapshot.connect_ts,
+            },
             token: Token(snapshot.token),
-            actor_uid: snapshot.actor_uid,
-            actor_gid: snapshot.actor_gid,
-            actor_pid: snapshot.actor_pid,
-            actor_comm: snapshot.actor_comm,
-            actor_user: snapshot.actor_user,
-            socket_path: Arc::from(snapshot.socket_path),
-            connect_ts: snapshot.connect_ts,
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
         })
-    }
-
-    /// Render the captured peer UID for audit logs. Returns the literal
-    /// `"unknown"` when the value is missing so log lines stay structured.
-    pub fn actor_uid_display(&self) -> String {
-        display_or_unknown(self.actor_uid)
-    }
-
-    /// Render the captured peer GID. `"unknown"` when absent.
-    pub fn actor_gid_display(&self) -> String {
-        display_or_unknown(self.actor_gid)
-    }
-
-    /// Render the captured peer PID. `"unknown"` when absent.
-    pub fn actor_pid_display(&self) -> String {
-        display_or_unknown(self.actor_pid)
-    }
-
-    /// Render the connection-accept timestamp as an RFC 3339 UTC string,
-    /// computed via the std-only `crate::command::requests::rfc3339_utc`
-    /// helper. Caller is `audit_log_context!`.
-    pub fn connect_ts_display(&self) -> String {
-        crate::command::requests::rfc3339_utc(self.connect_ts)
-    }
-
-    /// Render the captured `/proc/<pid>/comm` string for audit output,
-    /// through [`display_sanitized_kv_or_unknown`]: the peer chooses these
-    /// bytes. `"unknown"` when absent.
-    pub fn actor_comm_display(&self) -> String {
-        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
-    }
-
-    /// Render the resolved POSIX account name (`getpwuid_r(uid)`),
-    /// sanitized for audit output. `"unknown"` when absent.
-    pub fn actor_user_display(&self) -> String {
-        display_sanitized_or_unknown(self.actor_user.as_deref())
     }
 
     /// queue a response for the client (the event loop does the send)
@@ -495,7 +512,7 @@ impl ClientSession {
         self.channel.handle_events(events);
     }
 
-    pub(super) fn wants_to_tick(&self) -> bool {
+    pub fn wants_to_tick(&self) -> bool {
         self.read_again || wants_to_tick(&self.channel)
     }
 
@@ -519,13 +536,9 @@ impl ClientSession {
         self.read_again = request.is_some()
             && (self.channel.front_buf.available_data() > 0
                 || self.channel.readiness.is_readable());
-        if let Some(request) = request {
-            // A read at the capacity ceiling clears this interest. Decoding a
-            // frame permits another read using the same kernel readiness edge.
-            self.channel.interest.insert(Ready::READABLE);
-            ClientResult::NewRequest(request)
-        } else {
-            ClientResult::NothingToDo
+        match request {
+            Some(request) => ClientResult::NewRequest(request),
+            None => ClientResult::NothingToDo,
         }
     }
 }
@@ -652,7 +665,7 @@ pub fn display_sanitized_kv_or_unknown(value: Option<&str>) -> String {
     }
 }
 
-impl MessageClient for ClientSession {
+impl<Stream: ChannelStream> MessageClient for ClientSession<Stream> {
     fn finish_ok<T: Into<String>>(&mut self, message: T) {
         let message = message.into();
         debug!("{}", message);
@@ -753,8 +766,8 @@ impl MessageClient for OptionalClient<'_> {
 
 /// Follow a worker throughout its lifetime (launching, communitation, softstop/hardstop)
 #[derive(Debug)]
-pub struct WorkerSession {
-    pub channel: Channel<WorkerRequest, WorkerResponse>,
+pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
+    pub channel: Channel<WorkerRequest, WorkerResponse, S>,
     pub id: WorkerId,
     /// sozu#1313: requests accepted for delivery that did not fit in the
     /// channel back buffer, in scatter order. A BULK sender (`load_state`,
@@ -790,11 +803,13 @@ pub struct WorkerSession {
     /// resume. Reconcile it before another handoff or a main upgrade.
     pub(crate) listener_handoff_recovery: Option<ListenerHandoffRecovery>,
     /// The main has handled the close of this worker's command channel at
-    /// least once (`Server::handle_worker_close`, `crates/bin/src/command/server.rs`).
-    /// The poll keeps reporting a closed channel, readable and hung up, until
-    /// the worker has exited, and each report runs the close again: only the
-    /// first one is logged at `info`. Never part of a snapshot: a main started
-    /// by an upgrade logs the first close it sees itself.
+    /// least once (`Server::handle_worker_close`,
+    /// `crates/bin/src/command/server/workers.rs`).
+    /// The poll can report a closed channel, readable and hung up, several times
+    /// before the worker has exited, and each report runs the close again: only
+    /// the first one is logged at `info`, and shuts the channel down. Never part
+    /// of a snapshot: a main started by an upgrade logs the first close it sees
+    /// itself.
     pub(super) channel_close_handled: bool,
     pub token: Token,
 }
@@ -864,12 +879,12 @@ impl WorkerSessionSnapshot {
 ///
 /// Dropping the paused worker before COMMIT closes its channel, SCM socket
 /// and exit handle. Only activation turns the SCM descriptor into a socket.
-enum PausedWorkerChannel {
-    Snapshot(PausedChannel<WorkerRequest, WorkerResponse>),
-    Legacy(Channel<WorkerRequest, WorkerResponse>),
+enum PausedWorkerChannel<S: ChannelStream> {
+    Snapshot(PausedChannel<WorkerRequest, WorkerResponse, S>),
+    Legacy(Channel<WorkerRequest, WorkerResponse, S>),
 }
 
-impl PausedWorkerChannel {
+impl<S: ChannelStream> PausedWorkerChannel<S> {
     fn fd(&self) -> RawFd {
         match self {
             Self::Snapshot(channel) => channel.fd(),
@@ -877,7 +892,10 @@ impl PausedWorkerChannel {
         }
     }
 
-    fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
+    fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()>
+    where
+        S: Source,
+    {
         match self {
             Self::Snapshot(channel) => {
                 channel.register(registry, token, Interest::READABLE | Interest::WRITABLE)
@@ -890,7 +908,7 @@ impl PausedWorkerChannel {
         }
     }
 
-    fn resume(self) -> Channel<WorkerRequest, WorkerResponse> {
+    fn resume(self) -> Channel<WorkerRequest, WorkerResponse, S> {
         match self {
             Self::Snapshot(channel) => channel.resume(),
             Self::Legacy(channel) => channel,
@@ -898,8 +916,8 @@ impl PausedWorkerChannel {
     }
 }
 
-pub struct PausedWorkerSession {
-    channel: PausedWorkerChannel,
+pub struct PausedWorkerSession<S: ChannelStream = MioUnixStream> {
+    channel: PausedWorkerChannel<S>,
     id: WorkerId,
     pending: VecDeque<WorkerRequest>,
     pid: pid_t,
@@ -911,7 +929,7 @@ pub struct PausedWorkerSession {
     requires_post_commit_tick: bool,
 }
 
-impl PausedWorkerSession {
+impl<S: ChannelStream> PausedWorkerSession<S> {
     pub fn id(&self) -> WorkerId {
         self.id
     }
@@ -936,12 +954,15 @@ impl PausedWorkerSession {
     }
 
     /// Validate mio registration during PREPARED without performing I/O.
-    pub fn register(&mut self, registry: &Registry) -> io::Result<()> {
+    pub fn register(&mut self, registry: &Registry) -> io::Result<()>
+    where
+        S: Source,
+    {
         self.channel.register(registry, self.token)
     }
 
     /// Activate the worker after COMMIT, including its SCM socket.
-    pub fn resume(self) -> Result<WorkerSession, SessionSnapshotError> {
+    pub fn resume(self) -> Result<WorkerSession<S>, SessionSnapshotError> {
         let legacy_scm_is_already_blocking =
             matches!(&self.channel, PausedWorkerChannel::Legacy(_));
         let scm_fd = self.scm_fd.into_raw_fd();
@@ -995,7 +1016,7 @@ fn is_transient_overflow(error: &ChannelError) -> bool {
     )
 }
 
-impl WorkerSession {
+impl<S: ChannelStream> WorkerSession<S> {
     pub(crate) fn scm_fd(&self) -> Option<RawFd> {
         self.scm_socket.as_ref().map(ScmSocket::raw_fd)
     }
@@ -1039,12 +1060,12 @@ impl WorkerSession {
 
     /// Drop the command channel and close any SCM endpoint still owned by
     /// this terminal session.
-    pub(crate) fn close_descriptors(mut self) -> io::Result<()> {
+    pub fn close_descriptors(mut self) -> io::Result<()> {
         self.close_scm_socket()
     }
 
     pub fn new(
-        mut channel: Channel<WorkerRequest, WorkerResponse>,
+        mut channel: Channel<WorkerRequest, WorkerResponse, S>,
         id: WorkerId,
         pid: pid_t,
         token: Token,
@@ -1099,12 +1120,12 @@ impl WorkerSession {
     /// validates it with `F_GETFL`; `ScmSocket::new` and its `F_SETFL` happen
     /// in `PausedWorkerSession::resume` after COMMIT.
     pub fn restore_paused(
-        sock: MioUnixStream,
+        sock: S,
         received_scm_fd: OwnedFd,
         snapshot: WorkerSessionSnapshot,
         expected_initial_buffer_size: usize,
         expected_max_buffer_size: usize,
-    ) -> Result<PausedWorkerSession, SessionSnapshotError> {
+    ) -> Result<PausedWorkerSession<S>, SessionSnapshotError> {
         if snapshot.version != SESSION_SNAPSHOT_VERSION {
             return Err(SessionSnapshotError::UnsupportedVersion {
                 session: "worker",
@@ -1144,7 +1165,9 @@ impl WorkerSession {
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
         })
     }
+}
 
+impl WorkerSession {
     /// Rebuild the descriptor-only worker shape exported by Sōzu 2.2.1.
     ///
     /// The legacy payload contains neither userspace channel buffers nor a
@@ -1208,7 +1231,9 @@ impl WorkerSession {
             requires_post_commit_tick: true,
         })
     }
+}
 
+impl<S: ChannelStream> WorkerSession<S> {
     /// accept a request for delivery to the worker (the event loop does the
     /// send)
     ///
@@ -1329,6 +1354,15 @@ impl WorkerSession {
     pub fn ready(&mut self) -> WorkerResult {
         let status = self.channel.writable();
         trace!("Worker writable: {:?}", status);
+        if matches!(
+            status,
+            Err(ChannelError::Write(_) | ChannelError::NoByteWritten)
+        ) {
+            // The worker left, and a failed write shuts the channel for
+            // reading too. Its last answers are still in the socket.
+            self.channel.interest.insert(Ready::READABLE);
+            self.channel.readiness.insert(Ready::READABLE);
+        }
         let mut failures = Vec::new();
         self.flush_pending(&mut failures);
         let mut responses = extract_messages(&mut self.channel);
@@ -1374,18 +1408,20 @@ impl WorkerSession {
 }
 
 /// read and parse messages (Requests or Responses) from the channel
-pub fn extract_messages<Tx, Rx>(channel: &mut Channel<Tx, Rx>) -> Vec<Rx>
+pub fn extract_messages<Tx, Rx, S>(channel: &mut Channel<Tx, Rx, S>) -> Vec<Rx>
 where
     Tx: Debug + Default + Message,
     Rx: Debug + Default + Message,
+    S: ChannelStream,
 {
     std::iter::from_fn(|| extract_next_message(channel)).collect()
 }
 
-fn extract_next_message<Tx, Rx>(channel: &mut Channel<Tx, Rx>) -> Option<Rx>
+fn extract_next_message<Tx, Rx, S>(channel: &mut Channel<Tx, Rx, S>) -> Option<Rx>
 where
     Tx: Debug + Default + Message,
     Rx: Debug + Default + Message,
+    S: ChannelStream,
 {
     // Spin guard for the compaction retry below. A compaction frees space
     // without consuming anything, so "it freed space" cannot be trusted as
@@ -1483,7 +1519,7 @@ where
 
 /// used by the event loop to know wether to call ready on a session,
 /// given the state of its channel
-pub fn wants_to_tick<Tx, Rx>(channel: &Channel<Tx, Rx>) -> bool {
+pub fn wants_to_tick<Tx, Rx, S>(channel: &Channel<Tx, Rx, S>) -> bool {
     (channel.readiness.is_writable() && channel.back_buf.available_data() > 0)
         || (channel.readiness.is_hup() || channel.readiness.is_error())
 }
@@ -1792,6 +1828,108 @@ mod tests {
                  actor_comm=sh? actor_uid?0"
             ),
             "{line}"
+        );
+    }
+
+    /// A reader that stops reading fills the socket, then the channel, then the
+    /// queue. Only the poller can then tell that it reads again. A session that asks
+    /// for a tick in the meantime keeps the main process on a full core for nothing.
+    ///
+    /// TO SEE THIS RED: make `EventSession::wants_to_tick` true as long as
+    /// `EventSession::queued` holds an event.
+    #[test]
+    fn an_events_reader_that_stopped_reading_asks_for_no_tick() {
+        let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(64, 256).expect("could not generate reader channels");
+        let mut reader = super::EventSession::new(
+            channel,
+            7,
+            Token(74),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        let event = |number: usize| Response {
+            message: format!("event {number}"),
+            ..Response::default()
+        };
+
+        reader.update_readiness(Ready::WRITABLE);
+        let mut published = 0;
+        while reader.dropped() == 0 {
+            reader.publish(&event(published));
+            published += 1;
+            assert!(matches!(
+                reader.ready(),
+                super::EventSessionResult::NothingToDo
+            ));
+        }
+        assert!(
+            !reader.wants_to_tick(),
+            "nothing can move before the peer reads"
+        );
+
+        // The peer catches up. The poller reports each time that the socket has room.
+        let mut received = Vec::new();
+        loop {
+            peer.handle_events(Ready::READABLE);
+            let read = extract_messages(&mut peer);
+            if read.is_empty() {
+                break;
+            }
+            received.extend(read);
+            reader.update_readiness(Ready::WRITABLE);
+            while reader.wants_to_tick() {
+                assert!(matches!(
+                    reader.ready(),
+                    super::EventSessionResult::NothingToDo
+                ));
+            }
+        }
+        // All but the last one, which is the one that was dropped.
+        let expected: Vec<Response> = (0..published - 1).map(event).collect();
+        assert_eq!(received, expected);
+    }
+
+    /// No reader can receive an event over the ceiling of the channel, however fast it
+    /// reads. That event is dropped and counted, and the reader gets the others.
+    ///
+    /// TO SEE THIS RED: in `EventSession::publish`, compare `frame_len` with the ceiling
+    /// after the first write to the channel. That write marks the session for closing.
+    #[test]
+    fn an_event_over_the_ceiling_does_not_disconnect_its_reader() {
+        let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(64, 256).expect("could not generate reader channels");
+        let mut reader = super::EventSession::new(
+            channel,
+            7,
+            Token(74),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        let event = |message: &str| Response {
+            message: message.to_owned(),
+            ..Response::default()
+        };
+
+        reader.publish(&event("before"));
+        reader.publish(&event(&"x".repeat(256)));
+        reader.publish(&event("after"));
+        assert_eq!(reader.dropped(), 1);
+        reader.update_readiness(Ready::WRITABLE);
+        assert!(matches!(
+            reader.ready(),
+            super::EventSessionResult::NothingToDo
+        ));
+        peer.handle_events(Ready::READABLE);
+        assert_eq!(
+            extract_messages(&mut peer),
+            [event("before"), event("after")]
         );
     }
 
@@ -2154,6 +2292,90 @@ mod tests {
         );
     }
 
+    /// Two responses written at once, for a read buffer whose ceiling holds one and a
+    /// half. The first read fills it and leaves the end of the second response in the
+    /// socket. The session must read it in the same tick: `wants_to_tick` does not
+    /// schedule a session that is merely readable, and the poller will not report again
+    /// bytes that it has already reported.
+    ///
+    /// TO SEE THIS RED: remove `interest.insert` from the success arm of
+    /// `Channel::read_message_nonblocking` (`crates/command/src/channel.rs`). Only the
+    /// first response is delivered.
+    #[test]
+    fn worker_session_delivers_the_response_cut_by_a_full_buffer() {
+        let (channel, mut peer): (
+            Channel<WorkerRequest, WorkerResponse>,
+            Channel<WorkerResponse, WorkerRequest>,
+        ) = Channel::generate_nonblocking(64, 64).expect("could not generate the channels");
+        let (scm, _scm_peer) = StdUnixStream::pair().expect("could not create the SCM socket");
+        let scm = ScmSocket::new(scm.as_raw_fd()).expect("could not wrap the SCM socket");
+        let mut worker = WorkerSession::new(channel, 17, 0, Token(91), scm);
+
+        let mut wire = Vec::new();
+        for id in ["one", "two"] {
+            let response = WorkerResponse::error(id, "x".repeat(26));
+            peer.write_delimited_message(&response)
+                .expect("could not frame a response");
+            wire.extend_from_slice(peer.back_buf.data());
+            peer.back_buf.reset();
+        }
+        assert!(
+            wire.len() > 64 && wire.len() / 2 > 32,
+            "the ceiling must cut the second response, and the first one must reach past \
+             the middle of the buffer: {} bytes",
+            wire.len()
+        );
+        std::io::Write::write_all(&mut peer.sock, &wire)
+            .expect("could not write both responses at once");
+
+        worker.update_readiness(Ready::READABLE | Ready::WRITABLE);
+        let WorkerResult::NewResponses(responses) = worker.ready() else {
+            panic!("the worker answered");
+        };
+        let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+        assert!(matches!(worker.ready(), WorkerResult::NothingToDo));
+        assert!(!wants_to_tick(&worker.channel));
+    }
+
+    /// A worker answers, then leaves while the main process has a request for it, at
+    /// the end of a stop or in a crash. The request cannot be written, but the answers
+    /// are in the socket. The main process must read them before it closes the session,
+    /// or it reports as failed what the worker has done.
+    ///
+    /// TO SEE THIS RED: remove what `WorkerSession::ready` does after a failed write.
+    /// The session closes, and no response is delivered.
+    #[test]
+    fn worker_session_delivers_the_last_responses_of_a_worker_that_left() {
+        let (channel, mut peer): (
+            Channel<WorkerRequest, WorkerResponse>,
+            Channel<WorkerResponse, WorkerRequest>,
+        ) = Channel::generate_nonblocking(64, 256).expect("could not generate the channels");
+        let (scm, _scm_peer) = StdUnixStream::pair().expect("could not create the SCM socket");
+        let scm = ScmSocket::new(scm.as_raw_fd()).expect("could not wrap the SCM socket");
+        let mut worker = WorkerSession::new(channel, 17, 0, Token(91), scm);
+
+        for id in ["one", "two"] {
+            peer.write_message(&WorkerResponse::ok(id))
+                .expect("could not queue a response");
+        }
+        peer.handle_events(Ready::WRITABLE);
+        peer.writable().expect("could not send the responses");
+        drop(peer);
+
+        worker
+            .send(&worker_request("three"))
+            .expect("could not queue the request");
+        worker.update_readiness(Ready::READABLE | Ready::WRITABLE | Ready::HUP);
+        let WorkerResult::NewResponses(responses) = worker.ready() else {
+            panic!("the worker answered before it left");
+        };
+        let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+        assert!(wants_to_tick(&worker.channel));
+        assert!(matches!(worker.ready(), WorkerResult::CloseSession));
+    }
+
     fn worker_request(id: &str) -> WorkerRequest {
         WorkerRequest {
             id: id.to_owned(),
@@ -2228,10 +2450,10 @@ mod tests {
             Some("operator".to_owned()),
             Arc::from("/run/sozu/control.sock"),
         );
-        client.session_ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        client.identity.session_ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
             .parse()
             .expect("fixed ULID should parse");
-        client.connect_ts = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        client.identity.connect_ts = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
 
         let request = Request::from(RequestType::SoftStop(SoftStop {}));
         peer.write_message(&request)
@@ -2328,7 +2550,7 @@ mod tests {
             None,
             Arc::from("/run/sozu/control.sock"),
         );
-        client.connect_ts = UNIX_EPOCH - Duration::from_nanos(1);
+        client.identity.connect_ts = UNIX_EPOCH - Duration::from_nanos(1);
 
         let error = serde_json::to_vec(&client.snapshot())
             .expect_err("serde's SystemTime representation rejects pre-epoch values");
@@ -2648,16 +2870,16 @@ pub enum EventSessionResult {
 /// - `CommandHub::generate_upgrade_data` refuses a main upgrade while any
 ///   client still has deferred responses. Applying that to readers would hand
 ///   a slow event consumer a veto over `sozu upgrade`.
-/// - `CommandHub::run`'s `Stopping` branch keeps the loop alive until every
+/// - `CommandHub::turn`'s `Stopping` branch keeps the loop alive until every
 ///   client has drained. A stalled reader is owed nothing, so it must not
 ///   delay shutdown.
 #[derive(Debug)]
-pub struct EventSession {
+pub struct EventSession<S: ChannelStream = MioUnixStream> {
     /// `Rx = Request` only so the channel type matches the command socket's
     /// and `sozu-client` can read the socket unchanged. No read path is ever
     /// driven: incoming bytes are drained and discarded by
     /// `Self::drain_input` (private, so named rather than linked).
-    pub channel: Channel<Response, Request>,
+    pub channel: Channel<Response, Request, S>,
     pub id: ClientId,
     pub session_ulid: Ulid,
     pub token: Token,
@@ -2685,10 +2907,10 @@ pub struct EventSession {
     drop_logged: bool,
 }
 
-impl EventSession {
+impl<S: ChannelStream> EventSession<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        mut channel: Channel<Response, Request>,
+        mut channel: Channel<Response, Request, S>,
         id: ClientId,
         token: Token,
         peer_cred: PeerCred,
@@ -2740,7 +2962,7 @@ impl EventSession {
         display_or_unknown(self.actor_gid)
     }
 
-    /// Same rendering as `ClientSession::actor_comm_display`: the reader
+    /// Same rendering as `ClientIdentity::actor_comm_display`: the reader
     /// chooses the bytes of its `comm`.
     pub fn actor_comm_display(&self) -> String {
         display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
@@ -2782,19 +3004,38 @@ impl EventSession {
         self.channel.handle_events(events);
     }
 
-    /// Mio cannot rediscover frames sitting in [`Self::queued`], so a reader
-    /// that fell behind and then caught up has to be ticked by the loop.
-    pub(super) fn wants_to_tick(&self) -> bool {
-        !self.queued.is_empty() || wants_to_tick(&self.channel)
+    /// Whether the loop must call [`Self::ready`] without waiting for an event.
+    ///
+    /// The channel alone tells. A frame only sits in `Self::queued` while the
+    /// channel holds bytes to send, so as long as the socket takes them the reader is
+    /// ticked, and each tick refills the channel from the queue. Once the socket is
+    /// full nothing moves before the poller reports that it has room again: a tick
+    /// asked for in the meantime would come back at once, and for ever if the reader
+    /// stopped reading.
+    pub fn wants_to_tick(&self) -> bool {
+        debug_assert!(
+            self.queued.is_empty() || self.channel.back_buf.available_data() > 0,
+            "a frame waits in the queue of a channel that has nothing left to send"
+        );
+        wants_to_tick(&self.channel)
     }
 
     /// Publish one event to this reader, or count it as dropped.
     ///
     /// Never fatal on a full queue and never blocking: the main process's
     /// event loop must not be held up by a consumer that stopped reading.
-    pub(super) fn publish(&mut self, response: &Response) {
+    pub fn publish(&mut self, response: &Response) {
         if self.channel.readiness.is_error() || self.channel.readiness.is_hup() {
             return;
+        }
+
+        let frame_len = response.encoded_len() + delimiter_size();
+        if frame_len > self.queue_bytes_max {
+            // One event with an unusually large tag map. Unlike
+            // `ClientSession::queue_response`, whose caller owes a reply and
+            // must therefore fail the session, dropping it here keeps the
+            // stream alive for every other event.
+            return self.count_drop("a frame larger than the channel ceiling");
         }
 
         // Fast path: nothing queued, so try the channel directly and keep the
@@ -2821,14 +3062,6 @@ impl EventSession {
             }
         }
 
-        let frame_len = response.encoded_len() + delimiter_size();
-        if frame_len > self.queue_bytes_max {
-            // One event with an unusually large tag map. Unlike
-            // `ClientSession::queue_response`, whose caller owes a reply and
-            // must therefore fail the session, dropping it here keeps the
-            // stream alive for every other event.
-            return self.count_drop("a frame larger than the channel ceiling");
-        }
         if self.queued.len() >= self.queue_frames_max
             || self.queued_bytes.saturating_add(frame_len) > self.queue_bytes_max
         {
@@ -2892,8 +3125,6 @@ impl EventSession {
     /// unread would sit in the kernel receive buffer for the life of the
     /// connection. Reading them is also how EOF is observed.
     fn drain_input(&mut self) -> bool {
-        use std::io::Read;
-
         let mut scratch = [0u8; 512];
         loop {
             match self.channel.sock.read(&mut scratch) {

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::net::TcpStream;
+use mio::{Interest, Registry, Token, net::TcpStream};
 use rand::{
     Rng, SeedableRng,
     rngs::{StdRng, SysRng},
@@ -22,7 +22,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    PeakEWMA,
+    PeakEWMA, clock,
     load_balancing::{
         Candidates, LeastLoaded, LoadBalancingAlgorithm, Maglev, PowerOfTwo, Random, Rendezvous,
         RequestUnit, RoundRobin, ShuffleSharding, count_sibling_step, hrw_score,
@@ -30,6 +30,7 @@ use crate::{
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
+    transport::Network,
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -308,7 +309,38 @@ impl From<PassiveTransition> for PassiveOutcome {
     }
 }
 
-/// Publish a [`PassiveOutcome`] of `backend_id` in `cluster_id`: the
+/// Publish the `backend.available` gauge of `backend`, whose health or retry
+/// policy just moved. It reads `1` only when [`Backend::is_available`] holds:
+/// a backend that comes back for one of the two stays at `0` as long as the
+/// other keeps it out.
+///
+/// A backend that left its cluster publishes nothing: the row of its id went
+/// with it, or belongs to the backend that took its id.
+///
+/// `incarnation` is the one of [`publish_passive_outcome`].
+pub(crate) fn publish_availability(
+    backend: &Backend,
+    cluster_id: Option<&str>,
+    incarnation: Option<crate::metrics::ClusterMetricsCapture>,
+) {
+    if backend.status != BackendStatus::Normal {
+        return;
+    }
+    let available = backend.is_available();
+    let backend_id = Some(backend.backend_id.as_str());
+    match incarnation {
+        Some(incarnation) => gauge!(
+            names::backend::AVAILABLE,
+            available,
+            cluster_id,
+            backend_id,
+            incarnation
+        ),
+        None => gauge!(names::backend::AVAILABLE, available, cluster_id, backend_id),
+    }
+}
+
+/// Publish a [`PassiveOutcome`] of `backend` in `cluster_id`: the
 /// `backend.passive.errors.<kind>` counter of a counted failure, then for its
 /// transition the `backend.down` / `backend.up` counters, the
 /// `backend.available` gauge, `backend.passive.marked_down`, and the
@@ -322,23 +354,15 @@ impl From<PassiveTransition> for PassiveOutcome {
 pub(crate) fn publish_passive_outcome(
     outcome: PassiveOutcome,
     cluster_id: Option<&str>,
-    backend_id: &str,
-    address: SocketAddr,
+    backend: &Backend,
     incarnation: Option<crate::metrics::ClusterMetricsCapture>,
 ) {
+    let (backend_id, address) = (backend.backend_id.as_str(), backend.address);
     macro_rules! labelled {
         (incr, $key:expr) => {
             match incarnation {
                 Some(incarnation) => incr!($key, cluster_id, Some(backend_id), incarnation),
                 None => incr!($key, cluster_id, Some(backend_id)),
-            }
-        };
-        (gauge, $key:expr, $value:expr) => {
-            match incarnation {
-                Some(incarnation) => {
-                    gauge!($key, $value, cluster_id, Some(backend_id), incarnation)
-                }
-                None => gauge!($key, $value, cluster_id, Some(backend_id)),
             }
         };
     }
@@ -366,7 +390,7 @@ pub(crate) fn publish_passive_outcome(
     }
     if newly_down {
         labelled!(incr, names::backend::DOWN);
-        labelled!(gauge, names::backend::AVAILABLE, 0);
+        publish_availability(backend, cluster_id, incarnation);
         push_event(Event {
             kind: EventKind::BackendDown as i32,
             backend_id: Some(backend_id.to_owned()),
@@ -377,7 +401,7 @@ pub(crate) fn publish_passive_outcome(
     }
     if up {
         labelled!(incr, names::backend::UP);
-        labelled!(gauge, names::backend::AVAILABLE, 1);
+        publish_availability(backend, cluster_id, incarnation);
         push_event(Event {
             kind: EventKind::BackendUp as i32,
             backend_id: Some(backend_id.to_owned()),
@@ -456,7 +480,7 @@ pub struct Backend {
 /// families: `read(2)`, `write(2)`, `writev(2)`, `shutdown(2)`, `SO_ERROR`,
 /// `getpeername(2)` through `socket2` (std's `peer_addr` rejects a non-INET
 /// family), `recv(2)` with `MSG_PEEK` (the probe of an idle H1 connection,
-/// `ConnectionH1::probe_unsolicited_input` in `crates/lib/src/protocol/mux/h1.rs`),
+/// `H1Shell::probe_unsolicited_input` in `crates/lib/src/protocol/mux/h1.rs`),
 /// and epoll registration. The TCP-only options are skipped by the
 /// callers (`TCP_NODELAY`) or already optional (`TCP_INFO` in
 /// `socket::stats::socket_rtt` answers `None`), and the peer the logs render
@@ -482,6 +506,29 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> std::io:
     Ok(stream)
 }
 
+/// The network of a worker: the sockets of the kernel, and the events that the
+/// `mio::Poll` of this registry returns.
+impl Network for Registry {
+    type Stream = TcpStream;
+
+    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> std::io::Result<TcpStream> {
+        connect_backend(address, unix_path)
+    }
+
+    fn register(
+        &self,
+        stream: &mut TcpStream,
+        token: Token,
+        interest: Interest,
+    ) -> std::io::Result<()> {
+        Registry::register(self, stream, token, interest)
+    }
+
+    fn deregister(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        Registry::deregister(self, stream)
+    }
+}
+
 impl Backend {
     /// A backend created now, on the wall clock.
     ///
@@ -502,7 +549,7 @@ impl Backend {
             sticky_id,
             load_balancing_parameters,
             backup,
-            Instant::now(),
+            clock::now(),
         )
     }
 
@@ -591,11 +638,6 @@ impl Backend {
     pub fn with_unix_path(mut self, unix_path: Option<String>) -> Backend {
         self.unix_path = unix_path;
         self
-    }
-
-    /// Open a nonblocking connection to this backend, see [`connect_backend`].
-    pub fn connect_socket(&self) -> std::io::Result<TcpStream> {
-        connect_backend(self.address, self.unix_path.as_deref())
     }
 
     pub fn set_closing(&mut self) {
@@ -1051,24 +1093,26 @@ impl Backend {
         self.connection_time.get(self.active_connections, now)
     }
 
-    /// Open a connection to this backend. A failure at `now` arms the retry
-    /// policy, whose backoff jitter is drawn from `rng`.
-    pub fn try_connect<R: Rng + ?Sized>(
+    /// Open a connection to this backend on `network`. A failure at `now` arms
+    /// the retry policy, whose backoff jitter is drawn from `rng`.
+    pub fn try_connect<N: Network, R: Rng + ?Sized>(
         &mut self,
+        network: &N,
         now: Instant,
         rng: &mut R,
-    ) -> Result<mio::net::TcpStream, BackendError> {
-        self.try_connect_observed(now, rng).0
+    ) -> Result<N::Stream, BackendError> {
+        self.try_connect_observed(network, now, rng).0
     }
 
     /// [`Self::try_connect`], also returning what a failure did to passive
     /// detection, for [`BackendMap::backend_from_cluster_id`] to publish
     /// under the cluster's id.
-    fn try_connect_observed<R: Rng + ?Sized>(
+    fn try_connect_observed<N: Network, R: Rng + ?Sized>(
         &mut self,
+        network: &N,
         now: Instant,
         rng: &mut R,
-    ) -> (Result<mio::net::TcpStream, BackendError>, PassiveOutcome) {
+    ) -> (Result<N::Stream, BackendError>, PassiveOutcome) {
         if self.status != BackendStatus::Normal {
             return (
                 Err(BackendError::Status(self.status.to_owned())),
@@ -1085,7 +1129,7 @@ impl Backend {
         let failures_before = self.failures;
         let connections_before = self.active_connections;
 
-        match self.connect_socket() {
+        match network.dial(self.address, self.unix_path.as_deref()) {
             Ok(tcp_stream) => {
                 //self.retry_policy.succeed();
                 self.inc_connections();
@@ -1410,7 +1454,8 @@ impl BackendMap {
     /// as [`set_health_check_config`](Self::set_health_check_config) does for a
     /// `RemoveHealthCheck`: the cluster is back to having no prober, and none
     /// would ever mark them UP again. The caller drops the probes still in
-    /// flight (`Server::handle_protected_health_check`), which only it can.
+    /// flight (`HealthChecker::handle_protected_order` in
+    /// `crates/lib/src/health_check.rs`), which only it can.
     pub fn restore_health_check(
         &mut self,
         cluster_id: &str,
@@ -1421,10 +1466,7 @@ impl BackendMap {
             Some(config) => {
                 self.health_check_configs.insert(cluster_id.into(), config);
             }
-            None => {
-                self.health_check_configs.remove(cluster_id);
-                self.reset_cluster_health(cluster_id);
-            }
+            None => self.drop_health_check(cluster_id),
         }
         match headers {
             Some(headers) => {
@@ -1458,10 +1500,20 @@ impl BackendMap {
             Some(c) => {
                 self.health_check_configs.insert(cluster_id.into(), c);
             }
-            None => {
-                self.health_check_configs.remove(cluster_id);
-                self.reset_cluster_health(cluster_id);
-            }
+            None => self.drop_health_check(cluster_id),
+        }
+    }
+
+    /// Forget the health check of a cluster, if it has one, and what its probes
+    /// said of the backends.
+    fn drop_health_check(&mut self, cluster_id: &str) {
+        let had_check = self.health_check_configs.remove(cluster_id).is_some();
+        self.reset_cluster_health(cluster_id);
+        // The gauge follows the results of the probes, and none will come any
+        // more: without this it would hold the last count for good, `0` when
+        // the check was removed because it marked every backend DOWN.
+        if had_check && let Some(backend_list) = self.backends.get(cluster_id) {
+            backend_list.publish_healthy_backends(cluster_id);
         }
     }
 
@@ -1484,7 +1536,7 @@ impl BackendMap {
             return;
         }
         if let Some(backend_list) = self.backends.get(cluster_id) {
-            let now = Instant::now();
+            let now = clock::now();
             for backend in &backend_list.backends {
                 let mut backend = backend.borrow_mut();
                 let was_healthy = backend.health.is_healthy();
@@ -1495,13 +1547,16 @@ impl BackendMap {
                 // cluster without a health check, so this is the defensive
                 // path of an aborted protected health check.
                 if backend.release_mark(now) {
-                    let (backend_id, address) = (backend.backend_id.to_owned(), backend.address);
-                    log_passive_transition(PassiveTransition::Up, cluster_id, &backend_id, address);
+                    log_passive_transition(
+                        PassiveTransition::Up,
+                        cluster_id,
+                        &backend.backend_id,
+                        backend.address,
+                    );
                     publish_passive_outcome(
                         PassiveTransition::Up.into(),
                         Some(cluster_id),
-                        &backend_id,
-                        address,
+                        &backend,
                         None,
                     );
                     continue;
@@ -1510,15 +1565,10 @@ impl BackendMap {
                 // `backend.available = 0` and no probe will ever flip
                 // it back: a backend the reset made routable again
                 // must say so. One that is still unavailable (retry
-                // policy down, retired) keeps its 0, and one that was
-                // never marked DOWN holds no stale value.
-                if !was_healthy && backend.is_available() {
-                    gauge!(
-                        names::backend::AVAILABLE,
-                        1,
-                        Some(cluster_id),
-                        Some(backend.backend_id.as_str())
-                    );
+                // policy down) keeps its 0, and one that was never
+                // marked DOWN holds no stale value.
+                if !was_healthy {
+                    publish_availability(&backend, Some(cluster_id), None);
                 }
             }
         }
@@ -1641,7 +1691,7 @@ impl BackendMap {
             .unwrap_or(false)
     }
 
-    /// Select a backend of `cluster_id` at `now` and connect to it.
+    /// Select a backend of `cluster_id` at `now` and connect to it on `network`.
     ///
     /// The TCP proxy's entry point: it selects and connects in one call, and
     /// `Backend::try_connect` counts the connection once it is established.
@@ -1659,12 +1709,13 @@ impl BackendMap {
     /// `POWER_OF_TWO` policy reads `load_metric = "REQUESTS"` is compared on
     /// its backends' active connections, one session being one request,
     /// instead of on a request count that stays `0` everywhere (#1983).
-    pub fn backend_from_cluster_id(
+    pub fn backend_from_cluster_id<N: Network>(
         &mut self,
+        network: &N,
         cluster_id: &str,
         key: Option<u64>,
         now: Instant,
-    ) -> Result<(Rc<RefCell<Backend>>, TcpStream), BackendError> {
+    ) -> Result<(Rc<RefCell<Backend>>, N::Stream), BackendError> {
         let next_backend =
             self.select_backend(cluster_id, key, now, &[], RequestUnit::Session, false)?;
 
@@ -1681,7 +1732,8 @@ impl BackendMap {
                 )
             );
 
-            let (connected, outcome) = borrowed_backend.try_connect_observed(now, &mut self.rng);
+            let (connected, outcome) =
+                borrowed_backend.try_connect_observed(network, now, &mut self.rng);
             if outcome != PassiveTransition::Unchanged.into() {
                 log_passive_transition(
                     outcome.transition,
@@ -1689,13 +1741,7 @@ impl BackendMap {
                     &borrowed_backend.backend_id,
                     borrowed_backend.address,
                 );
-                publish_passive_outcome(
-                    outcome,
-                    Some(cluster_id),
-                    &borrowed_backend.backend_id,
-                    borrowed_backend.address,
-                    None,
-                );
+                publish_passive_outcome(outcome, Some(cluster_id), &borrowed_backend, None);
             }
             connected.map_err(|backend_error| BackendError::ConnectionFailures {
                 cluster_id: cluster_id.to_owned(),
@@ -2074,13 +2120,7 @@ impl BackendMap {
                     &backend.backend_id,
                     backend.address,
                 );
-                publish_passive_outcome(
-                    transition.into(),
-                    Some(cluster_id),
-                    &backend.backend_id,
-                    backend.address,
-                    None,
-                );
+                publish_passive_outcome(transition.into(), Some(cluster_id), &backend, None);
             }
         }
         debug_assert!(
@@ -2340,6 +2380,36 @@ impl BackendList {
         );
         debug_assert_eq!(total, self.backends.len(), "total must equal backend count");
         (available, total)
+    }
+
+    /// Publish the `health_check.healthy_backends` gauge of this cluster, `0`
+    /// included: it is the documented signal by which a dashboard sees that
+    /// every backend is down. An empty cluster publishes nothing.
+    ///
+    /// Returns `(healthy, total)`.
+    pub(crate) fn publish_healthy_backends(&self, cluster_id: &str) -> (usize, usize) {
+        let total = self.backends.len();
+        let healthy = self
+            .backends
+            .iter()
+            .filter(|b| b.borrow().health.is_healthy())
+            .count();
+        // Gauge pairing: the healthy count is a subset of the total, so the
+        // emitted gauge can never exceed the cluster size (it is a usize, but
+        // a gauge above `total` would be an accounting bug, not rounding).
+        debug_assert!(
+            healthy <= total,
+            "healthy backend count ({healthy}) must not exceed total ({total})"
+        );
+        if total > 0 {
+            gauge!(
+                names::health_check::HEALTHY_BACKENDS,
+                healthy,
+                Some(cluster_id),
+                None
+            );
+        }
+        (healthy, total)
     }
 
     /// Full invariant sweep over the backend list. Called as a `debug_assert!`
@@ -3536,6 +3606,115 @@ fn record_capacity_outcome(cluster_id: &str, capacity: CapacityOutcome, picked: 
     }
 }
 
+/// A network to dial on, for a test that waits for no event.
+#[cfg(test)]
+fn kernel() -> Registry {
+    mio::Poll::new()
+        .and_then(|poll| poll.registry().try_clone())
+        .expect("create a poll")
+}
+
+#[cfg(test)]
+mod network_tests {
+    use std::{
+        io::{ErrorKind, Write},
+        net::TcpListener,
+        os::{fd::OwnedFd, unix::net::UnixListener},
+    };
+
+    use mio::{Events, Poll, event::Event};
+
+    use super::*;
+    use crate::transport::Transport;
+
+    /// The one event that comes, and nothing after it: none is repeated.
+    fn one_event<T>(poll: &mut Poll, read: impl Fn(&Event) -> T) -> T {
+        let mut events = Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_secs(5)))
+            .expect("wait for an event");
+        let seen: Vec<T> = events.iter().map(read).collect();
+        assert!(silent(poll), "an event came twice");
+        let [event] = seen
+            .try_into()
+            .unwrap_or_else(|seen: Vec<T>| panic!("{} events", seen.len()));
+        event
+    }
+
+    fn silent(poll: &mut Poll) -> bool {
+        let mut events = Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_millis(50)))
+            .expect("wait for no event");
+        events.is_empty()
+    }
+
+    /// To SEE THIS RED: in the implementation for `mio::Registry`, dial `address`
+    /// whatever `unix_path` says, register for `Interest::READABLE` only, or make
+    /// `deregister` do nothing.
+    #[test]
+    fn a_dialed_connection_tells_each_of_its_events_once() {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = tcp.local_addr().expect("the address of the listener");
+        let path = std::env::temp_dir().join(format!("sozu-network-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let unix = UnixListener::bind(&path).expect("bind a Unix listener");
+        for (unix_path, listener) in [
+            (None, tcp),
+            (path.to_str(), TcpListener::from(OwnedFd::from(unix))),
+        ] {
+            let mut poll = Poll::new().expect("create a poll");
+            let network = poll.registry().try_clone().expect("share the poll");
+            let mut stream = network.dial(address, unix_path).expect("start to connect");
+            let both = Interest::READABLE | Interest::WRITABLE;
+            Network::register(&network, &mut stream, Token(7), both).expect("watch the connection");
+
+            let connected = one_event(&mut poll, |event| (event.token(), event.is_writable()));
+            assert_eq!(connected, (Token(7), true), "{unix_path:?}");
+            assert!(
+                matches!(stream.connect_outcome(), Ok(true)),
+                "{unix_path:?}"
+            );
+
+            // A Unix peer has no address for `TcpListener::accept` to return.
+            let accepted = socket2::SockRef::from(&listener).accept();
+            let (peer, _) = accepted.expect("the dial reached its listener");
+            (&peer).write_all(b"x").expect("send a byte");
+            let readable = one_event(&mut poll, |event| (event.token(), event.is_readable()));
+            assert_eq!(readable, (Token(7), true), "{unix_path:?}");
+
+            Network::deregister(&network, &mut stream).expect("watch it no more");
+            (&peer).write_all(b"y").expect("send another byte");
+            assert!(
+                silent(&mut poll),
+                "{unix_path:?}: an event after deregister"
+            );
+        }
+        std::fs::remove_file(&path).expect("remove the Unix listener");
+    }
+
+    #[test]
+    fn a_refused_dial_tells_its_reason_after_an_event() {
+        let mut poll = Poll::new().expect("create a poll");
+        let network = poll.registry().try_clone().expect("share the poll");
+        // The listener is gone at the end of this line, so its port refuses.
+        let address = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("bind a loopback port");
+        // `connect(2)` may also refuse on the spot: the dial itself tells it then.
+        let mut stream = match network.dial(address, None) {
+            Ok(stream) => stream,
+            Err(error) => return assert_eq!(error.kind(), ErrorKind::ConnectionRefused),
+        };
+        let both = Interest::READABLE | Interest::WRITABLE;
+        Network::register(&network, &mut stream, Token(3), both).expect("watch the connection");
+        let ended = one_event(&mut poll, |event| (event.token(), event.is_error()));
+        assert_eq!(ended, (Token(3), true));
+        assert_eq!(
+            stream.connect_outcome().map_err(|error| error.kind()),
+            Err(ErrorKind::ConnectionRefused)
+        );
+    }
+}
+
 #[cfg(test)]
 mod backends_test {
 
@@ -3581,7 +3760,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id(cluster_id, None, Instant::now())
+                .backend_from_cluster_id(&kernel(), cluster_id, None, Instant::now())
                 .is_ok()
         );
         sender.send(()).unwrap();
@@ -3633,7 +3812,7 @@ mod backends_test {
         let mut dialled = Vec::new();
         for _ in 0..6 {
             let (backend, stream) = backend_map
-                .backend_from_cluster_id("tcp", None, Instant::now())
+                .backend_from_cluster_id(&kernel(), "tcp", None, Instant::now())
                 .expect("a cluster of reachable backends dials one");
             dialled.push(position(&backend));
             streams.push(stream);
@@ -3659,7 +3838,7 @@ mod backends_test {
             "an HTTP selection compares requests"
         );
         let (dialled, _stream) = backend_map
-            .backend_from_cluster_id("tcp", None, Instant::now())
+            .backend_from_cluster_id(&kernel(), "tcp", None, Instant::now())
             .expect("a TCP dial selects");
         assert_eq!(position(&dialled), 1, "a TCP dial compares connections");
         drop(listeners);
@@ -3729,7 +3908,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id(cluster_not_recorded, None, Instant::now())
+                .backend_from_cluster_id(&kernel(), cluster_not_recorded, None, Instant::now())
                 .is_err()
         );
     }
@@ -3740,7 +3919,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id("dumb", None, Instant::now())
+                .backend_from_cluster_id(&kernel(), "dumb", None, Instant::now())
                 .is_err()
         );
     }
@@ -4453,6 +4632,145 @@ mod backends_test {
             None,
             backend_available_gauge(cluster_id, "never-down"),
             "a backend never marked DOWN holds no gauge for the reset to refresh"
+        );
+    }
+
+    /// The `health_check.healthy_backends` gauge currently held for `cluster_id`
+    /// in this thread's metrics aggregator, if any.
+    fn healthy_backends_gauge(cluster_id: &str) -> Option<u64> {
+        use sozu_command_lib::proto::command::{
+            QueryMetricsOptions, filtered_metrics::Inner, response_content::ContentType,
+        };
+        let name = names::health_check::HEALTHY_BACKENDS;
+        let options = QueryMetricsOptions {
+            metric_names: vec![name.to_owned()],
+            cluster_ids: vec![cluster_id.to_owned()],
+            ..Default::default()
+        };
+        let response = crate::metrics::METRICS
+            .with(|m| m.borrow_mut().query(&options))
+            .expect("metrics query succeeds");
+        let Some(ContentType::WorkerMetrics(metrics)) = response.content_type else {
+            panic!("expected WorkerMetrics in the query response");
+        };
+        let metric = metrics.clusters.get(cluster_id)?.cluster.get(name)?;
+        match &metric.inner {
+            Some(Inner::Gauge(value)) => Some(*value),
+            other => panic!("{name} must be a gauge, got {other:?}"),
+        }
+    }
+
+    /// Only the results of a health check update
+    /// `health_check.healthy_backends`, so its removal must leave a count that
+    /// holds without them: every backend is healthy again. A check that marks
+    /// every backend DOWN by mistake is a likely one to remove, and the gauge
+    /// kept its `0` for good. A cluster that never had a check gets no gauge.
+    ///
+    /// To SEE THIS RED: publish nothing in `drop_health_check`, or publish
+    /// without looking at `had_check`.
+    #[test]
+    fn removing_a_health_check_counts_its_backends_as_healthy_again() {
+        let mut map = BackendMap::new();
+        let cluster_id = "c-hc-reset-healthy-backends";
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9808));
+        map.add_backend(cluster_id, unhealthy_backend("b2", 9809));
+        map.set_health_check_config(cluster_id, None);
+        assert_eq!(None, healthy_backends_gauge(cluster_id));
+
+        let removed: fn(&mut BackendMap, &str) =
+            |map, cluster_id| map.set_health_check_config(cluster_id, None);
+        let aborted: fn(&mut BackendMap, &str) =
+            |map, cluster_id| map.restore_health_check(cluster_id, None, None);
+        for goes_away in [removed, aborted] {
+            map.set_health_check_config(cluster_id, Some(HealthCheckConfig::default()));
+            let backends = &map.backends[cluster_id];
+            for backend in backends.backends() {
+                assert!(backend.borrow_mut().health.record_failure(1));
+            }
+            backends.publish_healthy_backends(cluster_id);
+            assert_eq!(Some(0), healthy_backends_gauge(cluster_id));
+
+            goes_away(&mut map, cluster_id);
+            assert_eq!(Some(2), healthy_backends_gauge(cluster_id));
+        }
+    }
+
+    /// `backend.available` reads `1` only for a backend that takes requests:
+    /// one that its health check and its failed connections both keep out stays
+    /// at `0` until both let it back, whichever does so first.
+    ///
+    /// To SEE THIS RED: publish the health alone, or the retry policy alone, in
+    /// `publish_availability`.
+    #[test]
+    fn backend_available_waits_for_all_that_keeps_a_backend_out() {
+        crate::metrics::METRICS.with(|m| {
+            m.borrow_mut()
+                .set_up_detail(sozu_command::config::MetricDetailLevel::Backend);
+        });
+        let cluster_id = "c-two-reasons";
+        let now = Instant::now();
+        for check_first in [true, false] {
+            let mut backend = unhealthy_backend("b1", 9805);
+            backend.set_passive_detection(PassiveDetection {
+                error_limit: 1,
+                ..Default::default()
+            });
+            let outcome = backend.record_connect_failure(now, &mut StdRng::seed_from_u64(0));
+            assert_eq!(PassiveTransition::Down, outcome.transition);
+            publish_passive_outcome(outcome, Some(cluster_id), &backend, None);
+            assert_eq!(Some(0), backend_available_gauge(cluster_id, "b1"));
+
+            // What lets the backend back, in turn, and what the gauge reads then.
+            for (is_check, available) in [(check_first, 0), (!check_first, 1)] {
+                if is_check {
+                    assert!(backend.health.record_success(1), "one success is enough");
+                    publish_availability(&backend, Some(cluster_id), None);
+                } else {
+                    let transition = backend.record_connect_success(now);
+                    assert_eq!(PassiveTransition::Up, transition);
+                    publish_passive_outcome(transition.into(), Some(cluster_id), &backend, None);
+                }
+                assert_eq!(
+                    Some(available),
+                    backend_available_gauge(cluster_id, "b1"),
+                    "the check passes first: {check_first}, just now: {is_check}"
+                );
+            }
+        }
+    }
+
+    /// A session can hold a backend that left its cluster, and report what
+    /// becomes of its connection. The gauge of its id went with it, or belongs
+    /// to the backend that took the id since: the removed one leaves it alone.
+    ///
+    /// To SEE THIS RED: drop the check of the status in `publish_availability`.
+    #[test]
+    fn a_removed_backend_leaves_the_gauge_of_its_id_alone() {
+        crate::metrics::METRICS.with(|m| {
+            m.borrow_mut()
+                .set_up_detail(sozu_command::config::MetricDetailLevel::Backend);
+        });
+        let cluster_id = "c-removed-backend";
+        let mut map = BackendMap::new();
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9806));
+        let removed = map.backends[cluster_id].backends[0].to_owned();
+        let address = removed.borrow().address;
+        assert!(map.remove_backend(cluster_id, "b1", &address));
+
+        publish_availability(&removed.borrow(), Some(cluster_id), None);
+        assert_eq!(
+            None,
+            backend_available_gauge(cluster_id, "b1"),
+            "no backend has this id any more"
+        );
+
+        let replacement = Backend::new("b1", "127.0.0.1:9807".parse().unwrap(), None, None, None);
+        publish_availability(&replacement, Some(cluster_id), None);
+        publish_availability(&removed.borrow(), Some(cluster_id), None);
+        assert_eq!(
+            Some(1),
+            backend_available_gauge(cluster_id, "b1"),
+            "the gauge says that the replacement is up"
         );
     }
 
@@ -5755,7 +6073,8 @@ mod backends_test {
             matches!(result, Err(BackendError::NoBackendForCluster(_)))
         };
         assert!(refused(
-            &map.backend_from_cluster_id("closed", None, now).map(|_| ())
+            &map.backend_from_cluster_id(&kernel(), "closed", None, now)
+                .map(|_| ())
         ));
         assert!(refused(
             &map.reserve_backend("closed", None, now).map(|_| ())
@@ -6327,7 +6646,7 @@ mod unix_path_tests {
             .with_unix_path(Some(socket_path("missing").to_str().unwrap().to_owned()));
         let mut rng = StdRng::seed_from_u64(0);
         let error = backend
-            .try_connect(Instant::now(), &mut rng)
+            .try_connect(&kernel(), Instant::now(), &mut rng)
             .expect_err("no socket file means no connection");
         assert!(matches!(error, BackendError::MioConnection(_)));
         assert_eq!(backend.failures, 1);
@@ -6341,7 +6660,9 @@ mod unix_path_tests {
         let mut backend = Backend::new("b", "127.0.0.1:1".parse().unwrap(), None, None, None)
             .with_unix_path(Some(path.to_str().unwrap().to_owned()));
         let mut rng = StdRng::seed_from_u64(0);
-        let stream = backend.try_connect(Instant::now(), &mut rng).unwrap();
+        let stream = backend
+            .try_connect(&kernel(), Instant::now(), &mut rng)
+            .unwrap();
         assert_eq!(backend.active_connections, 1);
         assert_eq!(backend.failures, 0);
         assert_round_trip(stream, &listener);
@@ -6938,11 +7259,11 @@ mod max_connections_tests {
                 .with_max_connections(Some(1)),
         );
         let (held, _stream) = map
-            .backend_from_cluster_id(cluster, None, now)
+            .backend_from_cluster_id(&kernel(), cluster, None, now)
             .expect("the backend has room");
         assert_eq!(held.borrow().active_connections, 1);
         assert!(matches!(
-            map.backend_from_cluster_id(cluster, None, now),
+            map.backend_from_cluster_id(&kernel(), cluster, None, now),
             Err(BackendError::NoBackendForCluster(_))
         ));
         assert_eq!(held.borrow().active_connections, 1, "no second dial");

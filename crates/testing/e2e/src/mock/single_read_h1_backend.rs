@@ -4,7 +4,7 @@
 //! app returning a small JSON payload. The point is to make sōzu's H1 parser
 //! observe the response in ONE `socket_read` cycle that transitions kawa
 //! directly from `Headers` to `Terminated`, which hits the wake-gap where
-//! `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`) guards the
+//! `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`) guards the
 //! `signal_pending_write()` call inside an `if kawa.is_main_phase()` branch
 //! that is FALSE by the end of a single successful parse.
 //!
@@ -13,7 +13,7 @@
 //! so the `TcpStream` is dropped and the peer observes a TCP FIN. A `FIN`
 //! marks the connection non-keep-alive for sōzu's H1 reader path (via
 //! `status == SocketResult::Closed`), which routes cleanup through the
-//! close-delimited path of `ConnectionH1::readable`
+//! close-delimited path of `ConnectionH1::handle_read`
 //! (`crates/lib/src/protocol/mux/h1.rs`). The customer's real-world Clever Cloud
 //! backend keeps the connection alive, so the close-delimited wake never
 //! fires — which is exactly the scenario this mock reproduces.

@@ -14,6 +14,9 @@ use windows_sys::Win32::System::Memory::{
     VirtualProtect,
 };
 
+/// Size of a memory page. A map starts on a page and is made of whole ones.
+pub const PAGE_SIZE: usize = 0x1000;
+
 /// Memory map backend for the pool
 ///
 /// This acts like a buffer that we can grow without changing its address
@@ -171,14 +174,13 @@ impl Drop for GrowableMemoryMap {
 }
 
 pub fn page_size(data_len: usize) -> usize {
-    let page_size = 0x1000;
-    let count = data_len / page_size;
-    let rem = data_len % page_size;
+    let count = data_len / PAGE_SIZE;
+    let rem = data_len % PAGE_SIZE;
 
     if rem == 0 {
         data_len
     } else {
-        (count + 1) * page_size
+        (count + 1) * PAGE_SIZE
     }
 }
 

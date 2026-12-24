@@ -24,6 +24,31 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The last answer reaches its caller when the connection ends behind it, and a connection ended or in error serves no other request"
+tests = []
+gap = "No test of the initial state. `connection_lifecycle::test_an_answer_*`, `test_a_connection_*` and `test_an_unknown_status_*` prove it since."
+
+[[behaviour]]
+name = "A message that answers no request is never given as the answer to the next one"
+tests = []
+gap = "No test of the initial state. `connection_lifecycle::test_a_message_that_answers_no_request_*` and `test_unpooled_client_does_not_use_*` prove it since."
+
+[[behaviour]]
+name = "The client waits for Sōzu to listen, to answer and to read, and never spins"
+tests = []
+gap = "No test of the initial state. `connection_lifecycle::test_connect_*` and `test_waiting_for_sozu_does_not_spin` prove it since."
+
+[[behaviour]]
+name = "A batch reaches Sōzu as one file, which does not outlive its answer"
+tests = []
+gap = "No test of the initial state. `connection_lifecycle::test_a_batch_*` proves it since."
+
+[[behaviour]]
+name = "The client keeps its invariants under any answer, cut, caller and clock (simulation)"
+tests = []
+gap = "No test of the initial state. `client_sim::*` proves it since."
+
+[[behaviour]]
 name = "A refusal reaches the caller with the answer of Sōzu"
 tests = ["failure_response::*"]
 

@@ -1,0 +1,414 @@
+family = "HTTP/2, flood protection"
+note = "What a hostile peer may cost."
+
+[[behaviour]]
+name = "Each HTTP/2 flood threshold an operator sets applies to its own limit"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_accessors_read_their_own_field",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_from_optional_maps_each_knob_to_its_own_field",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_custom_thresholds",
+]
+
+[[behaviour]]
+name = "An HTTP/2 flood threshold left unset keeps its documented default"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_default_matches_constants",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_default_values",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_from_optional_all_none_is_default",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_stream0_honours_default",
+]
+
+[[behaviour]]
+name = "An HTTP/2 flood threshold of zero is raised to one, so it does not cut every connection"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_from_optional_clamps_every_zero_to_one",
+]
+
+[[behaviour]]
+name = "Two HTTP/2 flood configurations are equal only if their thresholds are"
+tests = ["sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_config_equality"]
+
+[[behaviour]]
+name = "A connection exactly at its flood thresholds is not cut"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_no_flood_below_threshold",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_stream0_trips_at_threshold",
+]
+
+[[behaviour]]
+name = "The counts of a flood window are halved when it ends, so a past burst is forgiven"
+tests = [
+  "sozu_e2e::tests::h2_clock_tests::test_h2_flood_window_decays_between_bursts",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_decay_prevents_flood",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_half_decay_on_window_expiry",
+]
+
+[[behaviour]]
+name = "A connection that answered a flood with GOAWAY reads nothing more from the peer"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_flood_goaway_raised_by_a_data_reset_survives_the_discard",
+  "sozu_lib::protocol::mux::h2::tests::a_flood_goaway_raised_by_a_headers_reset_survives_the_discard",
+]
+
+[[behaviour]]
+name = "A rapid-reset flood, too many RST_STREAM frames in one window, ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_rapid_reset_triggers_goaway",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_custom_thresholds",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_rapid_reset",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_leaves_the_hard_limit_unchanged",
+]
+
+[[behaviour]]
+name = "A PING flood ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_ping_flood_triggers_goaway",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_ping_flood",
+]
+
+[[behaviour]]
+name = "A SETTINGS flood ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_settings_flood_triggers_goaway",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_settings_flood",
+]
+
+[[behaviour]]
+name = "A connection that sends too many PING or SETTINGS frames over its whole life is ended with ENHANCE_YOUR_CALM"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_violation_metric_keys_are_unique_and_namespaced",
+]
+
+[[behaviour]]
+name = "The lifetime limit on PING and on SETTINGS frames is 200,000 each, and the end of a flood window does not forgive them"
+tests = []
+gap = "The only test forces the counters to their maximum and checks the metric names."
+
+[[behaviour]]
+name = "A flood of empty DATA frames ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_empty_data_flood",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_empty_data_flood",
+]
+
+[[behaviour]]
+name = "A flood of empty DATA frames on a stream Sōzu reset ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::empty_data_frames_on_a_reset_backend_stream_count_toward_the_flood_limit",
+]
+
+[[behaviour]]
+name = "A flood of DATA frames holding only padding never takes the worker down"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_data_flood_with_padding"]
+
+[[behaviour]]
+name = "A flood of DATA frames holding only padding ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = []
+gap = "test_h2_data_flood_with_padding also passes when the flood is not refused, as long as the worker survives."
+
+[[behaviour]]
+name = "A CONTINUATION flood ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_continuation_flood_triggers_goaway",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_continuation_flood",
+]
+
+[[behaviour]]
+name = "An oversized header block, in a request, its trailers or a backend response, ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::an_oversized_header_block_ends_the_connection_without_refusing_its_stream",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_header_size_flood",
+]
+
+[[behaviour]]
+name = "An oversized header block of a refused stream ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_refused_header_block_counts_its_first_fragment_toward_its_size",
+]
+
+[[behaviour]]
+name = "The CONTINUATION count and the header size count start again with each header block"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_reset_continuation",
+]
+
+[[behaviour]]
+name = "A header block with more fields than the configured maximum is refused with ENHANCE_YOUR_CALM"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::test_h2_header_field_count_cap_rejects_bomb"]
+
+[[behaviour]]
+name = "The size of a header list counts 32 octets more per field, and a list over the limit is refused with ENHANCE_YOUR_CALM"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_header_list_size_includes_32_octet_overhead",
+]
+
+[[behaviour]]
+name = "Each cookie of a Cookie field counts as exactly one field against the maximum number of fields"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookie_crumb_count_cap_rejects_bomb",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookie_crumb_count_exact_n_boundary",
+]
+
+[[behaviour]]
+name = "A PRIORITY flood never takes the worker down"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::e2e_h2_flood_priority_map_cap",
+  "sozu_e2e::tests::h2_security_tests::test_h2_priority_flood",
+]
+
+[[behaviour]]
+name = "A flood of connection-level WINDOW_UPDATE frames that answer no DATA ends the connection"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_unsolicited_window_updates_still_trip",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_stream0_trips_at_threshold",
+]
+
+[[behaviour]]
+name = "Connection-level WINDOW_UPDATE frames that answer the DATA sent, even one per frame, are not taken for a flood"
+tests = [
+  "sozu_e2e::tests::h2_flood_threshold_tests::test_h2_per_frame_connection_window_updates_do_not_trip",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_chained_proxy_window_updates_are_not_counted",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_credit_covers_data_in_flight",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_updates_answering_data_are_not_counted",
+]
+
+[[behaviour]]
+name = "The WINDOW_UPDATE frames allowed by the DATA sent are allowed once, and cannot be saved for a later flood"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_credit_is_capped",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_window_update_credit_is_spent_once",
+]
+
+[[behaviour]]
+name = "A flood of WINDOW_UPDATE frames on a closed stream ends the connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = ["sozu_e2e::tests::h2_security_tests::e2e_h2_flood_window_update_on_closed_stream"]
+
+[[behaviour]]
+name = "An HTTP/2 backend that floods PING, SETTINGS or WINDOW_UPDATE frames loses its connection with GOAWAY(ENHANCE_YOUR_CALM)"
+tests = []
+gap = "The three upstream flood tests never set cluster.http2, so Sōzu speaks HTTP/1.1 to the mock backend."
+
+[[behaviour]]
+name = "Too many minor protocol anomalies (glitches) in one window end the connection with ENHANCE_YOUR_CALM"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_detects_glitch_flood",
+]
+
+[[behaviour]]
+name = "A client whose frames keep provoking stream resets loses its connection once past the glitch limit"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_flood_goaway_raised_by_a_data_reset_survives_the_discard",
+  "sozu_lib::protocol::mux::h2::tests::a_flood_goaway_raised_by_a_headers_reset_survives_the_discard",
+  "sozu_lib::protocol::mux::h2::tests::peer_provoked_resets_count_as_glitches",
+]
+
+[[behaviour]]
+name = "A client that keeps opening streams past the limit gets GOAWAY(ENHANCE_YOUR_CALM) once past the glitch limit, not one RST_STREAM per stream without end"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_outbound_flood_from_rst_stream",
+  "sozu_lib::protocol::mux::h2::tests::refused_streams_keep_rst_sent_bounded_and_trip_the_glitch_budget",
+]
+
+[[behaviour]]
+name = "A client that keeps opening streams refused under flood pressure loses its connection once past the glitch limit"
+tests = ["sozu_lib::protocol::mux::h2::tests::soft_refusals_count_toward_the_glitch_budget"]
+
+[[behaviour]]
+name = "A flood of unfinished requests past the concurrent-stream limit never takes the worker down"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_headers_flood_no_end_stream"]
+
+[[behaviour]]
+name = "Refusals spread over several time windows do not lower the maximum number of concurrent streams"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::backpressure_window_rolls_over_on_the_connection_snapshot",
+]
+
+[[behaviour]]
+name = "A burst of 1000 refused streams within a minute halves the number of concurrent streams Sōzu accepts"
+tests = []
+gap = "The only test stays one refusal below the threshold in each window."
+
+[[behaviour]]
+name = "A client that repeats GOAWAY while its stream is in flight gets GOAWAY(ENHANCE_YOUR_CALM)"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_repeated_client_goaway_is_bounded"]
+
+[[behaviour]]
+name = "A burst of requests on invalid stream ids draws at most a few GOAWAY frames, not one per request"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_outbound_flood_from_goaway"]
+
+[[behaviour]]
+name = "DATA a backend had in flight on a reset stream costs it nothing, and each DATA frame beyond the stream window counts as a glitch"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::data_on_a_reset_backend_stream_counts_a_glitch_beyond_its_window_only",
+  "sozu_lib::protocol::mux::h2::tests::frames_on_a_backend_stream_sozu_reset_are_ignored",
+]
+
+[[behaviour]]
+name = "A backend repeating header blocks on a reset stream ends its connection with GOAWAY(ENHANCE_YOUR_CALM), the first two being free"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::header_blocks_on_a_reset_backend_stream_beyond_two_count_glitches",
+]
+
+[[behaviour]]
+name = "Resets that outnumber the answered streams, such as those of streams already gone, end the connection once past a lifetime limit, however slowly they come"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::resets_of_streams_already_gone_trip_the_lifetime_cap",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_lifetime_rst_cap_triggers_enhance_your_calm",
+]
+
+[[behaviour]]
+name = "A client that cancels every stream after its response started never loses its connection for it"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::resets_after_the_response_never_trip_the_lifetime_cap",
+]
+
+[[behaviour]]
+name = "Cancels sent before the response started do not count toward the lifetime limit on received resets"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::pre_response_resets_do_not_count_toward_the_lifetime_cap",
+]
+
+[[behaviour]]
+name = "Streams reset before their response, and only those, count toward a much lower limit, a thousand by default, which ends the connection with ENHANCE_YOUR_CALM"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::e2e_h2_flood_rapid_reset_abusive_lifetime",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_abusive_rst_cap_triggers_first",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_rapid_reset_trips_just_past_the_floor",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_response_started_rst_not_abusive",
+]
+
+[[behaviour]]
+name = "The limit on resets before the response cuts only a client that resets more than half of its streams"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_minority_pre_response_cancels_never_trip",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_pre_response_cap_is_half_of_streams_opened",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_pre_response_cap_trips_only_above_half",
+]
+
+[[behaviour]]
+name = "A few dozen requests cancelled before their response do not end the connection"
+tests = [
+  "sozu_e2e::tests::h2_flood_threshold_tests::test_h2_pre_response_cancels_keep_the_connection",
+]
+
+[[behaviour]]
+name = "Streams that never reached a backend do not raise the number of resets a client may send"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_5xx_answered_without_a_backend_is_not_routed",
+  "sozu_lib::protocol::mux::h2::tests::unanswered_streams_do_not_dilute_the_reset_caps",
+]
+
+[[behaviour]]
+name = "Streams answered 502, 503 or 504 during a backend outage count as answered, so ordinary cancels do not end the connection"
+tests = [
+  "sozu_e2e::tests::h2_flood_threshold_tests::test_h2_cancels_during_a_backend_outage_keep_the_connection",
+  "sozu_lib::protocol::mux::h2::tests::a_5xx_answered_during_a_backend_outage_is_routed",
+]
+
+[[behaviour]]
+name = "Resets a client sends and resets it provokes before the response count toward one limit"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_pre_response_caps_share_one_count",
+]
+
+[[behaviour]]
+name = "A client that provokes too many resets from Sōzu (MadeYouReset) is cut, however slowly it does it"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_emitted_cap_scales_with_streams_opened",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_emitted_rst_cap_triggers_made_you_reset",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_emitted_rst_counter_does_not_decay",
+]
+
+[[behaviour]]
+name = "Provoked resets that stay few, or a small share of the streams, never cut the connection"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_emitted_cap_scales_with_streams_opened",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_detector_emitted_rst_below_threshold_is_clean",
+]
+
+[[behaviour]]
+name = "Resets Sōzu decides on its own, such as idle timeouts, are never held against the peer"
+tests = ["sozu_lib::protocol::mux::h2::tests::local_resets_are_not_charged_to_the_peer"]
+
+[[behaviour]]
+name = "A backend that resets streams before answering them is not treated as a Rapid Reset attacker"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::backend_resets_before_the_response_are_not_rapid_reset",
+]
+
+[[behaviour]]
+name = "Once resets before the response pass half of their limit and exceed the answered streams, new streams are refused with REFUSED_STREAM while the connection and its open upload go on"
+tests = [
+  "sozu_e2e::tests::h2_flood_threshold_tests::test_h2_cancels_past_the_soft_threshold_refuse_new_streams",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_engages_past_half_the_pre_response_floor",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_follows_the_pre_response_ratio",
+]
+
+[[behaviour]]
+name = "New streams are accepted again one window after the last reset before the response"
+tests = [
+  "sozu_e2e::tests::h2_flood_threshold_tests::test_h2_cancels_past_the_soft_threshold_refuse_new_streams",
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_lifts_once_pre_response_resets_stop",
+]
+
+[[behaviour]]
+name = "Resets that follow a response, however fast, never make new streams refused"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_ignores_the_rst_rate",
+]
+
+[[behaviour]]
+name = "The refusal of new streams under flood pressure is disabled at 0 and does nothing at 100 or above"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_disabled_at_zero_and_inert_at_hundred",
+]
+
+[[behaviour]]
+name = "A client that keeps resetting streams while refused is still cut at the unchanged hard limits"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_soft_refusal_leaves_the_hard_limit_unchanged",
+]
+
+[[behaviour]]
+name = "Resetting a stream refused under flood pressure counts as a reset sent before the response"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_client_reset_of_a_refused_stream_on_the_wire_ends_the_refusals",
+  "sozu_lib::protocol::mux::h2::tests::resets_of_streams_refused_under_flood_count_as_pre_response",
+]
+
+[[behaviour]]
+name = "A client that resets a stream refused under flood pressure is refused no more streams that way"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_client_reset_of_a_refused_stream_on_the_wire_ends_the_refusals",
+  "sozu_lib::protocol::mux::h2::tests::resets_of_streams_refused_under_flood_count_as_pre_response",
+]
+
+[[behaviour]]
+name = "A stream served between two refusals under flood pressure is never taken for a refused one"
+tests = ["sozu_lib::protocol::mux::h2::tests::an_accepted_stream_ends_the_flood_refused_run"]
+
+[[behaviour]]
+name = "The number of RST_STREAM frames waiting to be sent is bounded, even when many streams time out at once, and one past the bound leaves no trace"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::mass_reap_keeps_the_pending_rst_queue_within_its_hard_cap",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::prop_pending_rst_queue_stays_within_its_bound",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::test_enqueue_rst_into_refuses_at_capacity_without_side_effects",
+]
+
+[[behaviour]]
+name = "The bound on waiting RST_STREAM frames grows with the advertised number of concurrent streams"
+tests = ["sozu_lib::protocol::mux::h2_control_tx::tests::the_bound_follows_max_concurrent_streams"]
+
+[[behaviour]]
+name = "Only an RST_STREAM that found the queue full counts as an overflow, and it still does once the queue is sent"
+tests = [
+  "sozu_lib::protocol::mux::h2_control_tx::tests::draining_keeps_any_number_of_resets_within_the_bound",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::overflow_is_set_by_a_refused_insert_and_survives_the_drain",
+]
+
+[[behaviour]]
+name = "The total of RST_STREAM frames queued on a connection never goes down"
+tests = [
+  "sozu_lib::protocol::mux::h2_control_tx::tests::clearing_the_queue_does_not_rewind_the_lifetime_counter",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::the_drain_serializes_every_queued_frame_when_the_buffer_is_large_enough",
+]

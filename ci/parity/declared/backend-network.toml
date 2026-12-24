@@ -1,0 +1,14 @@
+# `BackendMap::backend_from_cluster_id` and `Backend::try_connect` dial on the
+# network they are given. The tests that call them give them the sockets of the
+# kernel, which these functions named themselves until then. What the tests
+# assert about the answer is the same.
+
+[[renamed]]
+from = "backend_from_cluster_id("
+to = "backend_from_cluster_id(&kernel(),"
+reason = "The network is an argument, so that a simulation can give its own."
+
+[[renamed]]
+from = "backend.try_connect("
+to = "backend.try_connect(&kernel(),"
+reason = "The network is an argument, so that a simulation can give its own."

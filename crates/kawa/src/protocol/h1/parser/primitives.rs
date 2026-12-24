@@ -14,7 +14,7 @@ use nom::{
 
 use crate::{
     compile_lookup, make_char_table,
-    protocol::utils::compare_no_case,
+    protocol::field::compare_no_case,
     storage::{Store, Version},
 };
 
@@ -61,7 +61,7 @@ const LAST_INVALID_CHAR: u8 = 0xFF;
 const LAST_INVALID_CHAR: u8 = 0x9F;
 
 /*
-    Creates a tchar module for parsing header keys and http methods.
+    Creates a tchar module for parsing http methods.
 
     Control characters
    \0                   \a \b \t \n \v \f \r
@@ -90,6 +90,16 @@ const LAST_INVALID_CHAR: u8 = 0x9F;
     0xA0 to 0xFF in any order.
 */
 compile_lookup!(pub tchar => [0x00..0x20, b'('..b')', b'['..b']', b'{', b'}', b',', b':'..b'@', 0x7F..LAST_INVALID_CHAR]);
+
+/*
+    Creates a name_char module for parsing header keys.
+
+    It is tchar without the bytes 0xA0 to 0xFF that the tolerant-parsing feature adds: a field name
+    is ASCII in both modes (RFC 9110 5.1). Peers read a line with another name in different ways.
+    Some of them end the head at that line, and take the fields that follow, Content-Length among
+    them, for the start of the body: they find another message in the bytes of this one.
+*/
+compile_lookup!(pub name_char => [0x00..0x20, b'('..b')', b'['..b']', b'{', b'}', b',', b':'..b'@', 0x7F..0xFF]);
 
 /*
     Creates a vchar module for preparsing URIs.
@@ -194,9 +204,13 @@ fn http_version(i: &[u8]) -> IResult<&[u8], Version> {
 #[inline]
 fn http_status(i: &[u8]) -> IResult<&[u8], (&[u8], u16)> {
     let (i, status) = take(3usize).parse(i)?;
-    let code = std::str::from_utf8(status)
-        .ok()
-        .and_then(|status| status.parse::<u16>().ok());
+    // RFC 9112 §4: status-code = 3DIGIT. `u16::from_str` also accepts a leading
+    // '+', and the status is forwarded with its original spelling.
+    let code = status.iter().try_fold(0, |code, digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| code * 10 + u16::from(digit - b'0'))
+    });
     match code {
         Some(code) => Ok((i, (status, code))),
         None => Err(error_position(i, NomErrorKind::MapRes)),
@@ -275,7 +289,7 @@ pub fn trim_ows(mut data: &[u8]) -> &[u8] {
 #[inline]
 #[allow(clippy::type_complexity)]
 pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>> {
-    let (i, key) = tchar::take_while_fast(i)?;
+    let (i, key) = name_char::take_while_fast(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
     // `: value` is not a field line: a field name is a token.
     at_least_one(key)?;
@@ -294,7 +308,7 @@ pub fn parse_header_or_cookie(i: &[u8]) -> IResult<&[u8], Option<(&[u8], &[u8])>
 /// example: `Content-Length: 42\r\n`
 #[inline]
 pub fn parse_header(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8])> {
-    let (i, key) = tchar::take_while_fast(i)?;
+    let (i, key) = name_char::take_while_fast(i)?;
     let (i, _) = tag(&b":"[..]).parse(i)?;
     // `: value` is not a field line: a field name is a token.
     at_least_one(key)?;

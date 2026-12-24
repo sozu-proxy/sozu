@@ -391,6 +391,64 @@ fn try_access_log_client_values_stay_in_their_column() -> State {
     }
 }
 
+/// The path of the second request, longer than what the log file waits for
+/// before it is written (`MultiLineWriter`, `crates/command/src/writer.rs`).
+const LONG_PATH_LENGTH: usize = 12_000;
+
+fn try_access_log_keeps_a_long_path_in_its_line() -> State {
+    let front_address = create_local_address();
+    let capture = WorkerLogCapture::new("access-log-long-path");
+    let (config, listeners, state) = Worker::empty_http_config(front_address);
+    let mut worker = Worker::start_new_worker_owned_with_logging(
+        WORKER_TAG,
+        config,
+        listeners,
+        state,
+        &capture.target(),
+        "info",
+    );
+    worker.send_proxy_request_type(RequestType::AddHttpListener(
+        ListenerBuilder::new_http(front_address.into())
+            .to_http(None)
+            .expect("valid HTTP listener"),
+    ));
+    worker.send_proxy_request_type(RequestType::ActivateListener(ActivateListener {
+        interface: None,
+        address: front_address.into(),
+        proxy: ListenerType::Http.into(),
+        from_scm: false,
+    }));
+    worker.read_to_last();
+
+    // No frontend takes them, so each one is answered 404 and logged.
+    let paths = [
+        "/before".to_owned(),
+        format!("/{}", "a".repeat(LONG_PATH_LENGTH - 1)),
+        "/after".to_owned(),
+    ];
+    let statuses = paths.each_ref().map(|path| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h1_status(front_address, request.as_bytes())
+    });
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    // What a reader takes for the lines of three requests: each begins with
+    // the prompt of the logger, and ends with the request it is about.
+    let lines = capture.lines_containing("-ACCESS");
+    let lines_ok = lines.len() == paths.len()
+        && lines.iter().zip(&paths).all(|(line, path)| {
+            let end = format!("] None http localhost GET {path} 404 | H1::Complete");
+            line.starts_with("20") && with_trace_column_as_none(line).ends_with(&end)
+        });
+    if statuses == [Some(404); 3] && lines_ok && stopped {
+        State::Success
+    } else {
+        println!("{WORKER_TAG} - statuses={statuses:?} stopped={stopped} lines={lines:#?}");
+        State::Fail
+    }
+}
+
 /// `with_trace_column_as_none` reads the trace column of a build with the
 /// `opentelemetry` feature, here a line that build logged for the control
 /// request, and leaves every other line as it is.
@@ -431,6 +489,25 @@ fn test_access_log_client_values_stay_in_their_column() {
             2,
             "Access log: a client's values stay in their column",
             try_access_log_client_values_stay_in_their_column,
+        ),
+        State::Success
+    );
+}
+
+/// A client chooses how long its path is. In a log file, a path longer than
+/// the buffer of the writer used to come before the beginning of its own
+/// line, so the client chose how a line begins.
+///
+/// TO SEE THIS RED: in `MultiLineWriter::write`
+/// (`crates/command/src/writer.rs`), drop `self.buf.is_empty()`. The line of
+/// the second request then begins with its path.
+#[test]
+fn test_access_log_keeps_a_long_path_in_its_line() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "Access log: a long path stays in its line",
+            try_access_log_keeps_a_long_path_in_its_line,
         ),
         State::Success
     );

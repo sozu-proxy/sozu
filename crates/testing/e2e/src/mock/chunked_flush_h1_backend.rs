@@ -3,7 +3,7 @@
 //! (`mod_deflate`, `flush()`, `SendfileMaxPipeSize`). Used by the H2
 //! large-asset repro suite to characterise the cross-connection edge-triggered
 //! `WRITABLE` wake-gap (see the `StreamState::Linked` /
-//! `interest.insert(Ready::WRITABLE)` flip of `ConnectionH1::readable` in
+//! `interest.insert(Ready::WRITABLE)` flip of `ConnectionH1::handle_read` in
 //! `crates/lib/src/protocol/mux/h1.rs`).
 //!
 //! Divergence from [`CloseDelimitedBackend`] in `crates/testing/e2e/src/tests/h2_tests.rs`:

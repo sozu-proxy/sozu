@@ -61,8 +61,10 @@ fn forward(client: &mut impl Read, backend: &mut impl Write) -> io::Result<Reque
     let mut request = Kawa::new(Kind::Request, Buffer::new(storage));
 
     while !request.is_terminated() {
-        // Everything parsed so far was written, so a full buffer holds one element that is too
-        // large for it: the head of the request, most of the time.
+        // Everything whole has left the buffer. A full one holds the start of an element: make
+        // room for the rest. If there is none to make, the element is too large for the buffer:
+        // the head of the request, most of the time.
+        request.make_room();
         if request.storage.is_full() {
             return Err(io::Error::new(ErrorKind::InvalidData, "head too large"));
         }
@@ -158,6 +160,18 @@ mod tests {
         let (head, forwarded_body) = forwarded.split_once("\r\n\r\n").expect("a complete head");
         assert!(head.contains("\r\nVia: 1.1 kawa"), "{head}");
         assert_eq!(forwarded_body, body);
+    }
+
+    #[test]
+    fn a_trailer_that_fits_only_at_the_front_of_the_buffer_is_forwarded() {
+        let trailer = format!("X-Long: {}\r\n\r\n", "x".repeat(3_500));
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3e8\r\n{}\r\n0\r\n{trailer}",
+            "0123456789".repeat(100)
+        );
+        let mut forwarded = Vec::new();
+        forward(&mut request.as_bytes(), &mut forwarded).expect("forward");
+        assert!(forwarded.ends_with(trailer.as_bytes()));
     }
 
     #[test]

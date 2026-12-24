@@ -66,6 +66,13 @@ fn ok_response(message: &str) -> Response {
     }
 }
 
+fn processing_response() -> Response {
+    Response {
+        status: ResponseStatus::Processing as i32,
+        ..Response::default()
+    }
+}
+
 fn progress_gated_server(path: &Path, progress: mpsc::Receiver<()>) -> JoinHandle<bool> {
     let listener = UnixListener::bind(path).expect("server socket must bind");
 
@@ -111,13 +118,7 @@ fn processing_server(path: &Path) -> JoinHandle<()> {
         channel.read_message().expect("client request must decode");
 
         for _ in 0..4 {
-            if channel
-                .write_message(&Response {
-                    status: ResponseStatus::Processing as i32,
-                    ..Response::default()
-                })
-                .is_err()
-            {
+            if channel.write_message(&processing_response()).is_err() {
                 return;
             }
             thread::sleep(Duration::from_millis(40));
@@ -125,6 +126,28 @@ fn processing_server(path: &Path) -> JoinHandle<()> {
 
         let _ = channel.write_message(&ok_response("too late"));
     })
+}
+
+/// Put `first`, a stream of `Processing` and a final answer in the socket at once.
+fn preload(channel: &mut Channel<Response, Request>, first: &Response) {
+    channel
+        .nonblocking()
+        .expect("server channel must become non-blocking");
+    channel
+        .write_message(first)
+        .expect("first response must be buffered");
+    for _ in 0..1_024 {
+        channel
+            .write_message(&processing_response())
+            .expect("Processing response must be buffered");
+    }
+    channel
+        .write_message(&ok_response("too late"))
+        .expect("terminal response must be buffered");
+    channel.handle_events(Ready::WRITABLE);
+    channel
+        .writable()
+        .expect("preloaded responses must fit in one socket write");
 }
 
 fn preloaded_processing_server(
@@ -137,27 +160,7 @@ fn preloaded_processing_server(
     thread::spawn(move || {
         let mut channel = channel(accept_before(&listener, Duration::from_secs(1)));
         channel.read_message().expect("first request must decode");
-        channel
-            .nonblocking()
-            .expect("server channel must become non-blocking");
-        channel
-            .write_message(&ok_response("first response"))
-            .expect("first response must be buffered");
-        for _ in 0..1_024 {
-            channel
-                .write_message(&Response {
-                    status: ResponseStatus::Processing as i32,
-                    ..Response::default()
-                })
-                .expect("Processing response must be buffered");
-        }
-        channel
-            .write_message(&ok_response("too late"))
-            .expect("terminal response must be buffered");
-        channel.handle_events(Ready::WRITABLE);
-        channel
-            .writable()
-            .expect("preloaded responses must fit in one socket write");
+        preload(&mut channel, &ok_response("first response"));
         assert_eq!(
             channel.back_buf.available_data(),
             0,
@@ -170,7 +173,10 @@ fn preloaded_processing_server(
         channel
             .blocking()
             .expect("server channel must become blocking");
-        channel.read_message().expect("second request must decode");
+        assert!(
+            channel.read_message().is_err(),
+            "no request may follow responses that answer none"
+        );
         response_drained
             .recv_timeout(Duration::from_secs(1))
             .expect("test must keep the socket open until the request ends");
@@ -218,10 +224,7 @@ fn burst_server(
             .expect("server channel must become non-blocking");
         for _ in 0..64 {
             channel
-                .write_message(&Response {
-                    status: ResponseStatus::Processing as i32,
-                    ..Response::default()
-                })
+                .write_message(&processing_response())
                 .expect("Processing response must be sent");
         }
         channel
@@ -410,6 +413,97 @@ fn test_preloaded_processing_responses_cannot_starve_the_request_deadline() {
     server.join().expect("server must exit cleanly");
 
     assert_timeout(error, Duration::ZERO);
+}
+
+/// Send a request, and let its deadline expire while a stream of `Processing` and a
+/// final answer wait in the socket.
+fn expire_before_a_ready_stream<F, T>(path: &Path, request: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let listener = UnixListener::bind(path).expect("server socket must bind");
+    let (received_tx, received_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (written_tx, written_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut channel = channel(accept_before(&listener, Duration::from_secs(1)));
+        channel.read_message().expect("request must decode");
+        received_tx.send(()).expect("test must await the request");
+        gate_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("test must open the gate");
+        preload(&mut channel, &processing_response());
+        assert_eq!(channel.back_buf.available_data(), 0, "all of it is sent");
+        written_tx
+            .send(channel)
+            .expect("test must await the stream");
+    });
+
+    let output = runtime().block_on(async {
+        let request = tokio::spawn(request);
+        tokio::task::spawn_blocking(move || received_rx.recv_timeout(Duration::from_secs(1)))
+            .await
+            .expect("request observer must run")
+            .expect("server must receive the request");
+
+        // The runtime has one thread, so the request sees nothing of this before the
+        // test awaits it: the whole stream, and a deadline that has expired.
+        gate_tx.send(()).expect("server must wait at the gate");
+        let _open = written_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("server must write the stream");
+        thread::sleep(STREAM_DEADLINE);
+        request.await.expect("request task must finish")
+    });
+    server.join().expect("server must exit cleanly");
+    output
+}
+
+const STREAM_DEADLINE: Duration = Duration::from_millis(300);
+
+#[test]
+fn test_a_ready_processing_stream_cannot_starve_the_request_deadline() {
+    let directory = tempfile::tempdir().expect("temporary directory must be created");
+    let path = directory.path().join("sozu.sock");
+    let properties = properties(&path);
+
+    let result = expire_before_a_ready_stream(&path, async move {
+        Client::try_new(properties)
+            .await
+            .expect("client must be created")
+            .with_request_timeout(STREAM_DEADLINE)
+            .send(RequestType::Status(Status {}))
+            .await
+    });
+
+    let error = result.expect_err("a ready stream must not starve an expired deadline");
+    assert_timeout(error, STREAM_DEADLINE);
+}
+
+#[cfg(feature = "unpooled")]
+#[test]
+fn test_a_ready_processing_stream_cannot_starve_the_unpooled_deadline() {
+    let directory = tempfile::tempdir().expect("temporary directory must be created");
+    let path = directory.path().join("sozu.sock");
+    let properties = properties(&path);
+
+    let result = expire_before_a_ready_stream(&path, async move {
+        sozu_client::unpooled::Client::connect_with_timeout(properties, STREAM_DEADLINE)
+            .await
+            .expect("unpooled client must connect")
+            .send(RequestType::Status(Status {}))
+            .await
+    });
+
+    let error = result.expect_err("a ready stream must not starve an expired deadline");
+    assert!(
+        matches!(
+            error,
+            sozu_client::unpooled::Error::Timeout(STREAM_DEADLINE)
+        ),
+        "got {error:?}"
+    );
 }
 
 #[test]

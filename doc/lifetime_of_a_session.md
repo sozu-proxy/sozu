@@ -39,13 +39,17 @@ poller, then loops in `Server::run`:
    `poll_timeout` (1 s);
 2. the command channel (token 0), the timer wheel (token 1), the metrics socket
    (token 2), the TCP and UDP health checkers, then every other token through
-   `Server::ready` to the session that owns it — the session that owned it when
-   `epoll_wait` returned: `Server::ready_if_still_owned` drops an event whose
-   token another session took over earlier in the same result (§11);
+   `Server::ready` to the session that owns it, unless the token was given since
+   `epoll_wait` returned: `Server::ready_if_same_socket` drops the event of a
+   socket that closed earlier in the same result (§11);
 3. `handle_remaining_readiness`, `create_sessions` (the accept queue, §3.2),
    `zombie_check`, the health checkers' `poll` and `UdpProxy::health_poll`;
 4. the gauges, the metrics flush, and — during a soft stop — one
    `shut_down_sessions` pass (§10).
+
+What a turn does with a session is in `crates/lib/src/turn.rs`, apart from the
+sockets, so that a simulated worker does the same: how long to wait, what a run
+or a deadline leaves to do, which sessions to come back to, how to close one.
 
 Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the worker's `Registry` instead of cloning it,
@@ -54,7 +58,7 @@ whether or not a UDP cluster existed
 ([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). Loop time is observable
 through the `epoll_time` and `event_loop_time` metrics
 (`names::event_loop`, `crates/lib/src/metrics/names.rs`). Clocks are read through the
-vDSO and cost no system call: the mux samples `Instant::now()` once per pass
+vDSO and cost no system call: the mux samples the clock once per pass
 (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.5).
 
 ### 2.2 Edge-triggered readiness and short reads
@@ -135,7 +139,7 @@ writers.
 
 The converse also holds: a write that answered `WouldBlock` is waiting for the
 kernel's next writable edge, and a synthetic one would only repeat it.
-`ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) therefore signals a
+`ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) therefore signals a
 pending write while rustls still holds records only when its write answered
 `SocketResult::Continue`; signalling after a blocked one ran `Mux::ready_inner`
 to `MAX_LOOP_ITERATIONS` whenever a TLS client stopped reading a large response
@@ -334,7 +338,24 @@ buffers when it is accepted, before its client has sent anything
 checks out two itself), so 1000 buffers back 500 sessions against a
 `max_connections` of 10000. An HTTPS
 session takes its buffers when its handshake ends; refusing it at accept when
-the pool cannot back it spares a handshake whose session could not serve.
+the pool cannot back it spares a handshake whose session could not serve. By
+the end of the handshake, or when an HTTP/2 client opens a stream, or when a
+request opens an HTTP/2 connection to a backend, silent connections accepted
+meanwhile may hold the whole pool. A session is therefore not run at once when
+the next request of its client, sent and not read yet, may take more buffers than
+the pool has left (`ProxySession::buffers_to_serve`, compared in
+`Server::may_lack_buffers`) and silent sessions hold some. It waits until every
+event of the poll has been delivered, so that a client whose first bytes came
+with that poll is not taken for a silent one; `Server::run_starved_sessions` then
+closes silent sessions as below, and runs it before any new connection is
+accepted. The event need not be one of its client: a session that stopped reading
+an upload for want of room reads on when its backend takes some of it, and finds
+the client's next stream behind. `Server::serve` makes room the same way for a
+session that runs after a yield or a timeout. A session that needs no more
+buffers, such as an HTTP/1.1 one whose backends speak HTTP/1.1, is never held
+back. Room is made for one request at a time: of the streams that an HTTP/2
+client opens in one segment, those behind the first can still be refused with
+`REFUSED_STREAM`, which the client may send again.
 
 When the worker gives up on a connection for want of room
 (`Server::refuse_a_session`), the accept gate closes
@@ -381,11 +402,28 @@ and the connection count is under the threshold `decr` reopens at
 (`SessionManager::reopen_accept_gate_with_room`), so a gate closed at
 `max_connections` keeps its hysteresis.
 
+Room can also be made. Eviction, below, runs for a connection of the accept
+queue, and a closed gate keeps that queue empty. While a parked listener has
+connections waiting in the kernel backlog, the same turn therefore asks
+`Server::reopen_accept_gate_to_evict` whether sessions may be closed to serve
+one of them, the question eviction itself asks (`Server::sessions_to_evict`),
+and reopens the gate if so. A look that finds nothing to close is repeated after
+`GATE_LOOK_DELAY` (250 ms), since each one walks the slab, and `epoll_wait` is
+bounded by the next look: no event may come to wake the worker up for it.
+Without it, a gate that a refusal or a deferral had closed over silent sessions
+stayed closed until one of them timed out, with every other client waiting. A
+worker full of sessions it may not close keeps the hysteresis above.
+
 A refused connection is not necessarily dropped: `make_room_for_a_session`
 first evicts, in rounds of 1% of what the worker can hold (the lower of
 `max_connections` and the sessions the pool backs, at least one:
-`Server::eviction_batch`). Sessions whose client has not sent a byte go
-first, oldest first, whatever `evict_on_queue_full` says
+`Server::eviction_batch`), until there is room. `Server::sessions_to_evict`
+chooses among the sessions that hold what is missing, and chooses none when
+closing them all would not make room: when the pool is dry, a silent TLS
+connection, which holds no buffer (`ProxySession::pool_buffers`), is left alone
+and does not stand in front of the plain HTTP ones that hold it. Sessions whose
+client has not sent a byte go first, oldest first, whatever
+`evict_on_queue_full` says
 (`ProxySession::silent_since`, fed by `FrontendSilence::observe` in each
 session's `update_readiness`, `crates/lib/src/lib.rs`): they have asked for nothing,
 so closing one loses no request, and leaving them alone is what let a source
@@ -528,9 +566,9 @@ sub-state machines is in
 ## 6. HTTP/1.1 request lifecycle
 
 H1 runs on the mux: `HttpStateMachine` and `HttpsStateMachine` carry a `Mux`
-variant, whose frontend is a `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`)
-driving a [kawa](../crates/kawa/README.md) parser over a pooled
-buffer. The per-request state is an `HttpContext`
+variant, whose frontend is a `ConnectionH1`, wrapped in an `H1Shell` that owns
+the socket (`crates/lib/src/protocol/mux/h1.rs`), driving a
+[kawa](../crates/kawa/README.md) parser over a pooled buffer. The per-request state is an `HttpContext`
 (`crates/lib/src/protocol/kawa_h1/editor.rs`) inside a `Stream`
 (`crates/lib/src/protocol/mux/stream.rs`). The standalone `kawa_h1::Http` session that
 used to own this path was removed on 2026-09-20 (sozu#1346).
@@ -538,7 +576,7 @@ used to own this path was removed on 2026-09-20 (sozu#1346).
 ### 6.1 Read and parse
 
 `Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`) hands a frontend READABLE edge to
-`ConnectionH1::readable`, which reads into the stream's front buffer with one
+`H1Shell::readable`, which reads into the stream's front buffer with one
 `recv(2)` (a short read ends the read, §2.2) and runs `kawa::h1::parse` with
 the `HttpContext` callbacks. kawa (0.7.2 and later) refuses a `Content-Length`
 that is not `1*DIGIT` and ends a request that declares no body after its
@@ -562,6 +600,12 @@ kawa admits and RFC 9112 §3.2 does not, then edits the request in place
 
 A parse error answers a default 400 (`set_default_answer`) before routing, so a
 malformed request never reaches a backend.
+
+The head has `request_timeout` to come whole, however its bytes are spaced:
+from the start of the connection (the end of the handshake over TLS) for the
+first request, from its own first byte for a later one. Past that deadline Sōzu
+answers a 408 and closes. The body has no such deadline: `front_timeout` bounds
+the silence between two of its bytes (`mux/LIFECYCLE.md` §7.1).
 
 ### 6.2 Route and gate
 
@@ -588,7 +632,7 @@ reused, unless its backend was removed from the cluster since, with no system ca
 reused connection already closed by the backend is replayed on a fresh one,
 from a copy of the bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md`
 §8.5). Keeping that copy costs one allocation per request on a reused
-connection (the replay capture of `ConnectionH1::writable`).
+connection (the replay capture of `ConnectionH1::capture_request`).
 
 A connection whose backend sent bytes no request asked for is not reused: past
 the end of a response it is closed instead of pooled, and while idle it is
@@ -636,7 +680,7 @@ reaches the session through the timer alone, so `Server::timeout` runs the
 
 ### 6.4 Forward the request, read the response
 
-`ConnectionH1::writable` on the backend position gathers the request's kawa
+`H1Shell::writable` on the backend position gathers the request's kawa
 blocks into one `writev(2)` through `h2_transmit::gather` and `confirm`, over a
 descriptor vector the connection keeps for its lifetime (`io_slices`,
 [#1582](https://github.com/sozu-proxy/sozu/pull/1582)). The response is read the
@@ -668,7 +712,7 @@ request, and repeated on every later line of the connection (`memoized_rtt`,
 
 ### 6.6 Keep-alive or close
 
-`ConnectionH1::writable` keeps the client connection only while both
+`ConnectionH1::handle_write` keeps the client connection only while both
 `keep_alive_frontend` and `keep_alive_backend` hold, so a backend's
 `Connection: close` also closes the client connection once the response is
 flushed ([#1648](https://github.com/sozu-proxy/sozu/pull/1648)). On keep-alive,
@@ -711,7 +755,7 @@ builds the same `ConnectionH2` over the cleartext socket
 (`HttpSession::upgrade_sniff`, `crates/lib/src/http.rs`); a byte that diverges from
 the preface builds the HTTP/1.1 frontend of §6. The shell holds the only
 OS handles; the connection core holds the wire state: HPACK encoder and decoder
-(the in-tree sans-io codec, `crates/lib/src/protocol/mux/hpack/`), flow-control
+(the in-tree sans-io codec, `crates/kawa/src/protocol/h2/hpack/`), flow-control
 windows, the GOAWAY/drain state and the flood detector. A `Context`
 (`crates/lib/src/protocol/mux/mod.rs`) owns the `Vec<Stream>` whose buffers carry each
 request and response; the two are linked by `GlobalStreamId = usize`.
@@ -848,7 +892,7 @@ for mio's `is_write_closed` (`EPOLLHUP` or `EPOLLERR`), which a half-close
 (`EPOLLRDHUP` alone) never raises. ERROR alone is not enough, because a reset
 whose error a `read` or `write` consumed first is reported as `EPOLLHUP`
 without `EPOLLERR`. A write to the client that fails closes the session as
-well, on H1 (`ConnectionH1::writable`) and on H2 (`H2Shell::writable`), and
+well, on H1 (`ConnectionH1::client_write_failed`) and on H2 (`H2Shell::writable`), and
 the connection then reports nothing left to flush, so the delayed close does
 not wait for a flush that cannot happen
 ([#1779](https://github.com/sozu-proxy/sozu/issues/1779),
@@ -916,7 +960,10 @@ and an ERROR still closes at once.
    arms `Backend::retry_policy` (which keeps the backend out of selection for
    its back-off window) and counts `backend.connections.error`, then the
    connect is retried while the cluster's `max_connection_attempts` (5 by
-   default) lasts. A connect still unanswered when `connect_timeout`
+   default) lasts. What the client sends in the meantime waits in the session's
+   buffer: `TcpSession::hold_connecting_backend` keeps the session from writing
+   to a connecting socket, since that write could take the refusal and close the
+   session without a retry. A connect still unanswered when `connect_timeout`
    expires reaches the session through the backend timer alone, and
    `Server::timeout` runs no `ready` pass for TCP: `TcpSession::timeout`
    charges the backend itself with the same `TcpSession::fail_backend_connection`
@@ -974,7 +1021,7 @@ the frontend `ERROR` and the loop limit included, writes the access log line and
 the end-of-session metrics once. On `wss://`, `FrontRustls::socket_write`
 reports plaintext written as soon as rustls has absorbed it, and what the kernel
 refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
-`SocketHandler::socket_wants_write` as response in flight, `Pipe::writable`
+`Transport::socket_wants_write` as response in flight, `Pipe::writable`
 flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 (`Pipe::flush_frontend_records`, then the same `check_connections` gate as any
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE
@@ -1046,6 +1093,9 @@ A session ends when:
 - an H1 response completes and either side closes the connection;
 - an H2 connection ends on GOAWAY, after its streams drain;
 - a protocol error, a flood violation or a timeout forces the close;
+- its client stops reading: during a whole `front_timeout`, it took nothing of
+  what Sōzu holds for it (`Mux::client_stopped_reading`,
+  `crates/lib/src/protocol/mux/mod.rs`; `mux/LIFECYCLE.md` §7.1);
 - the zombie checker decides it is wedged.
 
 On a TLS frontend the close path shuts down the **write side only**
@@ -1073,7 +1123,7 @@ socket shutdown on the same condition (`conn_sock_shutw`,
 `include/haproxy/connection.h`). The TLS `close_notify` is kept: RFC 8446 §6.1
 requires it before the write side closes, whether or not the peer sent its own.
 
-An H1 backend read that meets the EOF records HUP (`ConnectionH1::readable`,
+An H1 backend read that meets the EOF records HUP (`ConnectionH1::handle_read`,
 [#1603](https://github.com/sozu-proxy/sozu/issues/1603)), so the dead-backend
 check closes the backend without waiting for the `EPOLLRDHUP` edge. Since
 [#1606](https://github.com/sozu-proxy/sozu/issues/1606) a short read stops the
@@ -1095,17 +1145,18 @@ that close costs a system call and removes nothing. The argument needs the
 close to be the *last* one: a duplicated descriptor would keep the file, and
 its registration, alive under a slab token that may already belong to a new
 session. What the close cannot reach is the result being walked: the slab
-hands the most recently freed key to the next allocation, so a session
-dispatched later in the same `epoll_wait` result can dial a backend under a
-token freed a moment earlier while that result still carries an event of the
-closed socket. `Server::run` records the session owning each event's token
-before dispatching the result, and `Server::ready_if_still_owned` drops an
-event whose token changed hands since
-([#1877](https://github.com/sozu-proxy/sozu/issues/1877)). The guard compares
-sessions, not sockets: a session that closes one of its own backends and dials
-a new one in the same result, on another descriptor's event, gets the freed
-key back under the same session, and a queued event of the old socket still
-reaches it. Nothing duplicates a session socket: there is no `dup` or `try_clone`
+hands the most recently freed key to the next allocation, so a backend dialed
+later in the same `epoll_wait` result can take a token freed a moment earlier
+while that result still carries an event of the closed socket. Another session
+can dial it ([#1877](https://github.com/sozu-proxy/sozu/issues/1877)), and so
+can the session that closed the socket: an HTTP/2 client resets a request and
+sends another in one segment. Read as an event of the new socket, a HUP is a
+failed dial, and the backend is put aside for its back-off. So `SessionSlab`
+(`crates/lib/src/session_slab.rs`) notes the turn in which it gives each key,
+`Server::run` begins a turn each time `epoll_wait` returns, and
+`Server::ready_if_same_socket` drops an event whose token was given in the
+current turn: the socket behind it was not in the epoll set when the result
+was made. Nothing duplicates a session socket: there is no `dup` or `try_clone`
 of one, a worker never forks, and SCM_RIGHTS (`crates/command/src/scm_socket.rs`)
 carries only listeners. mio keeps no per-source state on epoll or kqueue that a
 deregister would release, and BSD also drops a descriptor's kevents on close.
@@ -1160,14 +1211,20 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   ([#1645](https://github.com/sozu-proxy/sozu/pull/1645)).
 - **H1.** There is no GOAWAY: a session whose stream is still linked to a
   backend is kept until its response is done, and an idle keep-alive
-  connection, whose stream the keep-alive branch of `ConnectionH1::writable`
+  connection, whose stream the keep-alive branch of `ConnectionH1::handle_write`
   returned to `StreamState::Idle`, closes on the next call
   (`Mux::shutting_down_inner` waits only for `Linked` and non-quiesced
   `Unlinked` streams). The linked stream is marked `closing`, so its response
   announces `Connection: close` only while the backend response headers are
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
-  forwarded as received), and `ConnectionH1::writable` closes the
-  frontend once that response is sent.
+  forwarded as received), and `ConnectionH1::handle_write` closes the
+  frontend once that response is sent. A client that stops reading it does not
+  hold the worker: `front_timeout` closes the session, and
+  `Mux::drive_frontend_shutdown_io`, which offers the client its response again
+  on every call, does not move that deadline when the client takes nothing.
+  That call also reads what the client sends behind its request, the start of
+  one that will never be served: left unread, it would turn the close into a
+  reset, and the client would lose the end of its response.
 - **Targeted close.** A `CloseSessions` request applies
   `ProxySession::shutting_down` to the sessions holding a backend connection to
   one cluster or backend (`Server::close_sessions`), and

@@ -8,11 +8,12 @@ pub mod primitives;
 
 use crate::{
     protocol::{
+        field::{compare_no_case, trim_ows},
         h1::parser::primitives::{
             crlf, parse_chunk_header, parse_header, parse_header_or_cookie, parse_request_line,
-            parse_response_line, parse_single_crumb, parse_url, trim_ows,
+            parse_response_line, parse_single_crumb, parse_url,
         },
-        utils::compare_no_case,
+        response::status_has_no_content,
     },
     storage::{
         AsBuffer, Block, BodySize, Chunk, ChunkHeader, Flags, Kawa, Kind, Pair, ParsingPhase,
@@ -62,6 +63,16 @@ fn ends_with_chunked_coding(val: &[u8]) -> bool {
     compare_no_case(trim_ows(last_token), CHUNKED)
 }
 
+/// A list without the empty elements that follow its last one. A recipient ignores them, and a
+/// sender writes none (RFC 9110 §5.6.1).
+#[inline]
+fn trim_empty_elements(mut list: &[u8]) -> &[u8] {
+    while let [rest @ .., b',' | b' ' | b'\t'] = list {
+        list = rest;
+    }
+    list
+}
+
 fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
     let buf = kawa.storage.buffer();
 
@@ -100,8 +111,19 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
             if let Store::Slice(key) = &header.key {
                 if compare_no_case(key.data(buf), b"transfer-encoding") {
                     transfer_encoding_present = true;
-                    transfer_encoding_final_chunked =
-                        ends_with_chunked_coding(header.val.data(buf));
+                    let mut codings = header.val.data(buf);
+                    // The final coding of a response is its last element that
+                    // is not empty: "chunked," is chunked, and so is "chunked"
+                    // before an empty line. A request spelled that way is
+                    // refused below, as one whose final coding is not chunked:
+                    // its next reader may not find the same coding.
+                    if kawa.kind == Kind::Response {
+                        codings = trim_empty_elements(codings);
+                        if codings.is_empty() {
+                            continue;
+                        }
+                    }
+                    transfer_encoding_final_chunked = ends_with_chunked_coding(codings);
                 }
             }
         }
@@ -179,9 +201,18 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                     // defensively rather than panic on network-controlled input.
                     BodySize::Chunked => header.elide(),
                 }
+            } else if kawa.kind == Kind::Response && compare_no_case(key, b"transfer-encoding") {
+                // Written without the empty elements that the pre-scan skipped,
+                // and a line of nothing else is not written.
+                let codings = trim_empty_elements(header.val.data(buf));
+                if codings.is_empty() {
+                    header.elide();
+                } else {
+                    header.val = Store::new_slice(buf, codings);
+                }
             }
-            // Transfer-Encoding header lines are intentionally left in place;
-            // their combined framing was resolved by the pre-scan above. Their
+            // Transfer-Encoding header lines are otherwise left in place; their
+            // combined framing was resolved by the pre-scan above. Their
             // values carry no leading/trailing OWS (RFC 9112 §5 -- stripped at
             // parse time), so what is forwarded is the coding we framed on,
             // never an obfuscated spelling of it.
@@ -225,9 +256,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
         // This class of status code indicates a provisional response,
         // consisting only of the Status-Line and optional headers, and is
         // terminated by an empty line.
-        StatusLine::Response { code, .. }
-            if *code == 204 || *code == 304 || (*code >= 100 && *code < 200) =>
-        {
+        StatusLine::Response { code, .. } if status_has_no_content(*code) => {
             kawa.body_size = BodySize::Length(0);
         }
         _ => {}
@@ -450,7 +479,14 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
         }
         // it is absolutely essential that this line is called at the end of a parsing phase
         // do not for any reason short circuit this line
-        kawa.storage.head = buf.offset(unparsed_buf);
+        let parsed = buf.offset(unparsed_buf);
+        debug_assert!(
+            kawa.storage.head <= parsed && parsed <= kawa.storage.end,
+            "the parser stops outside of what it was given"
+        );
+        kawa.storage.head = parsed;
+        #[cfg(debug_assertions)]
+        kawa.check_invariants();
         if need_processing {
             process_headers(kawa);
             if kawa.is_error() {

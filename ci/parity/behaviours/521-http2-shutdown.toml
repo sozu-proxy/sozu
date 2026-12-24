@@ -1,0 +1,300 @@
+family = "HTTP/2, GOAWAY and shutdown"
+note = "How a connection ends without losing a request."
+
+[[behaviour]]
+name = "A GOAWAY frame of eight octets is read as its last stream id and error code, and a shorter one is refused with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_goaway_minimum_payload_accepted",
+  "sozu_lib::protocol::mux::parser::tests::test_goaway_short_payload_rejected",
+]
+
+[[behaviour]]
+name = "The reserved bit of the last stream id of a received GOAWAY is ignored"
+tests = []
+gap = "The parser tests of this frame never set the reserved bit."
+
+[[behaviour]]
+name = "The reserved bit of the last stream id of a sent GOAWAY is always zero"
+tests = [
+  "sozu_lib::protocol::mux::serializer::tests::gen_goaway_masks_reserved_bit_in_last_stream_id",
+]
+
+[[behaviour]]
+name = "A soft stop lets requests in flight complete, then the worker stops"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_goaway_graceful_drain",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_shutdown_completes_large_transfer",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_shutdown_waits_for_inflight_request",
+]
+
+[[behaviour]]
+name = "A soft stop sends an idle client GOAWAY, with a last stream id that never grows from one GOAWAY to the next"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_double_goaway_graceful_shutdown"]
+
+[[behaviour]]
+name = "A graceful drain sends its first GOAWAY once, however often it is requested"
+tests = [
+  "sozu_lib::protocol::mux::h2_drain::tests::begin_graceful_drain_is_idempotent_and_does_not_rearm_the_budget",
+  "sozu_lib::protocol::mux::h2_drain::tests::begin_graceful_drain_sends_the_initial_goaway_on_the_first_call",
+]
+
+[[behaviour]]
+name = "A client in the middle of sending a header block gets GOAWAY(NO_ERROR) as soon as a drain begins, before the block ends and before the connection closes"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_mid_header_block_sends_goaway_before_closing",
+  "sozu_lib::protocol::mux::h2::tests::a_legitimate_continuation_survives_a_graceful_goaway",
+]
+
+[[behaviour]]
+name = "A request whose header block is still arriving when a soft stop begins is served once the block completes"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_continuation_survives_a_graceful_drain_mid_reassembly",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_waits_for_an_incomplete_header_block",
+]
+
+[[behaviour]]
+name = "A drain that ends once its last stream completes sends an advisory GOAWAY(2^31-1), then a final GOAWAY that names this stream, as the last frame"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_close_sessions_lets_a_stream_finish",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_waits_for_an_incomplete_header_block",
+]
+
+[[behaviour]]
+name = "A draining HTTP/2 session stays open for a request received but not yet sent to a backend"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_draining_h2_session_waits_for_a_stream_awaiting_its_link",
+]
+
+[[behaviour]]
+name = "A drain that refused an upload carrying trailers still ends with GOAWAY(NO_ERROR)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_drain_with_a_refused_upload_carrying_trailers_ends_with_no_error",
+]
+
+[[behaviour]]
+name = "A final GOAWAY puts the connection in drain, with or without a graceful drain before it"
+tests = [
+  "sozu_lib::protocol::mux::h2_drain::tests::enter_final_goaway_after_a_graceful_drain_keeps_the_budget_armed",
+  "sozu_lib::protocol::mux::h2_drain::tests::enter_final_goaway_marks_draining_even_without_a_prior_graceful_drain",
+]
+
+[[behaviour]]
+name = "A GOAWAY, initial or final, raised while a frame is half written follows that frame and the pending ACK"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_goaway_during_a_half_written_frame_follows_it_and_the_ack",
+  "sozu_lib::protocol::mux::h2::tests::an_initial_goaway_during_a_half_written_frame_follows_it_and_the_ack",
+]
+
+[[behaviour]]
+name = "The graceful shutdown deadline runs from the first request to drain, not before, and is never extended"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::graceful_shutdown_deadline_is_evaluated_against_the_connection_snapshot",
+  "sozu_lib::protocol::mux::h2_drain::tests::begin_graceful_drain_is_idempotent_and_does_not_rearm_the_budget",
+  "sozu_lib::protocol::mux::h2_drain::tests::enter_final_goaway_after_a_graceful_drain_keeps_the_budget_armed",
+  "sozu_lib::protocol::mux::h2_drain::tests::soft_stop_after_a_peer_goaway_arms_the_budget_once",
+]
+
+[[behaviour]]
+name = "A soft stop closes requests the backend never answers at the configured graceful shutdown deadline, neither sooner nor later, and never without a drain or a deadline"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_shutdown_deadline_configurable_long",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_shutdown_deadline_configurable_short",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_shutdown_timeout_forces_close",
+  "sozu_lib::protocol::mux::h2_drain::tests::deadline_elapsed_false_when_unarmed",
+  "sozu_lib::protocol::mux::h2_drain::tests::deadline_elapsed_never_fires_when_deadline_is_none",
+  "sozu_lib::protocol::mux::h2_drain::tests::deadline_elapsed_respects_configured_budget",
+  "sozu_lib::protocol::mux::h2_drain::tests::initial_state",
+]
+
+[[behaviour]]
+name = "h2_graceful_shutdown_deadline_seconds = 0 lets a drain wait for its streams without a limit"
+tests = []
+gap = "Tests check that 0 is accepted and that a drain without a deadline never expires, but none drains a listener set to 0."
+
+[[behaviour]]
+name = "A GOAWAY from the client starts no forced-close deadline, and a later soft stop does"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_client_goaway_then_soft_stop_honors_deadline",
+  "sozu_lib::protocol::mux::h2_drain::tests::observe_peer_goaway_marks_draining_without_arming_budget",
+  "sozu_lib::protocol::mux::h2_drain::tests::soft_stop_after_a_peer_goaway_arms_the_budget_once",
+]
+
+[[behaviour]]
+name = "A silent draining HTTP/2 session is closed once its deadline elapses, although no event wakes it"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_idle_draining_h2_session_makes_one_writable_pass_per_shutdown_tick",
+  "sozu_lib::protocol::mux::tests::shutting_down_refreshes_the_snapshot_so_the_drain_budget_expires",
+]
+
+[[behaviour]]
+name = "An idle draining HTTP/2 session costs a single write pass per shutdown tick"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_idle_draining_h2_session_makes_one_writable_pass_per_shutdown_tick",
+]
+
+[[behaviour]]
+name = "When the drain deadline cuts a request whose header block never completed, the final GOAWAY excludes its stream and the request is never forwarded"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway",
+]
+
+[[behaviour]]
+name = "When the drain deadline cuts a request already forwarded to a backend, the final GOAWAY covers its stream"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_close_sessions_is_bounded_by_the_graceful_deadline",
+  "sozu_e2e::tests::h2_tests::test_h2_graceful_drain_deadline_with_a_linked_stream_sends_final_goaway",
+]
+
+[[behaviour]]
+name = "Closing sessions on demand serves the stream in flight in full, then closes the connection well before the deadline"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_close_sessions_lets_a_stream_finish"]
+
+[[behaviour]]
+name = "Closing sessions on demand closes a connection whose backend never answers at the graceful shutdown deadline, and reports it as draining meanwhile"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_close_sessions_is_bounded_by_the_graceful_deadline"]
+
+[[behaviour]]
+name = "A client GOAWAY(NO_ERROR) is answered with a GOAWAY"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_client_goaway_keeps_in_flight_response",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_no_error_clean_close",
+]
+
+[[behaviour]]
+name = "A response in flight when the client sends GOAWAY(NO_ERROR) is delivered whole before the connection closes"
+tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_client_goaway_keeps_in_flight_response"]
+
+[[behaviour]]
+name = "A client that aborts with an error GOAWAY in the middle of a response gets no more of it"
+tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body"]
+
+[[behaviour]]
+name = "An abrupt client disconnection, with or without GOAWAY, leaves the worker serving other clients and able to stop"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_during_response_body",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_peer_goaway_protocol_error_then_rst_clean_drain",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_session_teardown_clean_with_active_backends",
+  "sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated",
+]
+
+[[behaviour]]
+name = "A client that closes its sending side right after its request still receives the response"
+tests = ["sozu_e2e::tests::h2_security_session::e2e_session_tls_client_fin_not_truncated"]
+
+[[behaviour]]
+name = "A client that half-closes during a drain still receives the rest of the frame being sent"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_half_closed_client_still_receives_the_frame_a_short_write_cut_while_draining",
+]
+
+[[behaviour]]
+name = "A Connection: close or HTTP/1.0 response of an HTTP/1.1 backend never closes the HTTP/2 client connection"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_close_delimited_body_keeps_the_h2_connection",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_with_connection_close_keeps_the_h2_connection",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_http10_close_delimited_body_keeps_the_h2_connection",
+]
+
+[[behaviour]]
+name = "A closing connection stays open, for a client still there, until its pending TLS records are flushed"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_flush_that_does_not_drain_keeps_the_connection_open",
+  "sozu_lib::protocol::mux::h2::tests::a_force_disconnect_raised_inside_handle_read_is_settled_before_the_pass_returns",
+  "sozu_lib::protocol::mux::h2::tests::a_refused_goaway_flush_waits_for_the_kernel_edge_then_closes",
+  "sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_error_state_stays_open_until_its_records_drain",
+  "sozu_lib::protocol::mux::h2::tests::a_rustls_frontend_in_goaway_stays_open_until_its_records_drain",
+  "sozu_lib::protocol::mux::h2::tests::force_disconnect_over_a_real_rustls_frontend_waits_for_the_records_to_drain",
+  "sozu_lib::protocol::mux::h2::tests::force_disconnect_re_arms_while_tls_records_are_pending",
+  "sozu_lib::protocol::mux::h2_close::tests::error_arm_is_exhaustive",
+  "sozu_lib::protocol::mux::h2_close::tests::force_disconnect_arm_is_exhaustive",
+  "sozu_lib::protocol::mux::h2_close::tests::goaway_after_flush_is_exhaustive_and_ignores_peer_gone",
+  "sozu_lib::protocol::mux::h2_close::tests::goaway_before_flush_is_exhaustive",
+  "sozu_lib::protocol::mux::h2_close::tests::no_site_closes_on_a_live_peer_with_records_pending",
+]
+
+[[behaviour]]
+name = "A closing connection with nothing left to flush closes at once"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_flush_that_succeeds_closes_within_one_writable_call",
+  "sozu_lib::protocol::mux::h2::tests::force_disconnect_closes_when_no_tls_records_are_pending",
+  "sozu_lib::protocol::mux::h2::tests::force_disconnect_over_a_real_rustls_frontend_waits_for_the_records_to_drain",
+]
+
+[[behaviour]]
+name = "A closing connection whose client is gone is closed at once, even with TLS records pending"
+tests = [
+  "sozu_lib::protocol::mux::h2_close::tests::force_disconnect_arm_is_exhaustive",
+  "sozu_lib::protocol::mux::h2_close::tests::goaway_before_flush_is_exhaustive",
+]
+
+[[behaviour]]
+name = "After a GOAWAY, pending TLS records are flushed once, then the connection waits for the socket"
+tests = [
+  "sozu_lib::protocol::mux::h2_close::tests::flush_is_never_returned_after_a_flush",
+  "sozu_lib::protocol::mux::h2_close::tests::goaway_after_flush_is_exhaustive_and_ignores_peer_gone",
+  "sozu_lib::protocol::mux::h2_close::tests::the_two_phases_are_not_interchangeable",
+]
+
+[[behaviour]]
+name = "An HTTP/2 connection in error closes its session, where a sent GOAWAY only disconnects"
+tests = [
+  "sozu_lib::protocol::mux::h2_close::tests::error_arm_is_exhaustive",
+  "sozu_lib::protocol::mux::h2_close::tests::the_error_arm_closes_where_goaway_disconnects",
+]
+
+[[behaviour]]
+name = "The final GOAWAY and the TLS close_notify leave in one write, the GOAWAY first"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::the_final_goaway_and_close_notify_leave_in_one_tls_write",
+]
+
+[[behaviour]]
+name = "A closing TLS client connection sends close_notify before it half-closes and lingers"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_linger_deferred_behind_close_notify_starts_on_the_next_pass",
+]
+
+[[behaviour]]
+name = "After its last GOAWAY an HTTP/2 connection drains the client, so the client receives the whole response"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_h2_frontend_lingers_after_its_final_goaway_so_the_client_reads_everything",
+]
+
+[[behaviour]]
+name = "A soft stop closes an HTTP/2 session that is draining its client once the shutdown deadline elapses"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_soft_stop_closes_a_lingering_h2_session_once_its_budget_elapses",
+]
+
+[[behaviour]]
+name = "An error GOAWAY is never followed by a second GOAWAY(NO_ERROR)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::an_error_goaway_gets_no_second_graceful_goaway_when_the_parked_stream_retires",
+]
+
+[[behaviour]]
+name = "A connection that sent an error GOAWAY with a frame half written goes on to its short lingering close without waiting for a timer"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::an_error_goaway_whose_parked_stream_retires_still_reaches_the_error_linger",
+  "sozu_lib::protocol::mux::h2::tests::an_error_goaway_whose_parked_stream_stays_open_still_reaches_the_error_linger",
+]
+
+[[behaviour]]
+name = "After a GOAWAY with an error code, open streams and their backend connections are released at once and none is routed any more"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_error_goaway_linger_pending_on_close_notify_releases_before_pending_links",
+  "sozu_lib::protocol::mux::tests::an_error_goaway_linger_releases_its_streams_and_backends_when_it_starts",
+]
+
+[[behaviour]]
+name = "The close after an error GOAWAY waits for less time and fewer bytes than after a graceful one"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_error_goaway_lingers_under_the_short_budget_and_a_graceful_one_keeps_its_own",
+]
+
+[[behaviour]]
+name = "The test-only shortcuts to a draining connection leave it in the state a real drain does"
+tests = [
+  "sozu_lib::protocol::mux::h2_drain::tests::test_backdoors_match_the_shapes_their_callers_need",
+]

@@ -46,10 +46,10 @@ of synthesised replies. It has no `SessionState` implementation.
 | Item | Consumed by |
 |---|---|
 | `editor::HttpContext` | `mux/stream.rs`, `mux/router.rs`, `mux/answers.rs`, `mux/h2.rs` |
-| `editor::HeaderEditMode`, `editor::HeaderEditSnapshot` | `mux/shared.rs`, `mux/router.rs`, `router/mod.rs` |
+| `editor::HeaderEditMode`, `editor::HeaderEditSnapshot`, both re-exported from `kawa::edit` | `mux/router.rs`, `router/mod.rs` |
 | `answers::HttpAnswers` | `crates/lib/src/http.rs`, `crates/lib/src/https.rs`, `mux/answers.rs` |
 | `answers::DefaultAnswerStream`, `answers::merge_legacy_into_map` | `mux/answers.rs`, `crates/lib/src/http.rs`, `crates/lib/src/https.rs` |
-| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `mux/auth.rs`, `router/mod.rs` |
+| `parser::hostname_and_port`, and `parser::Method` and `parser::compare_no_case`, both re-exported from `kawa` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `router/mod.rs` |
 | `DefaultAnswer` (in `mod.rs`) | `protocol/pipe.rs`, `crates/lib/src/http.rs`, `mux/answers.rs` |
 
 ### 1.2 Module layout
@@ -58,7 +58,7 @@ of synthesised replies. It has no `SessionState` implementation.
 |--------------|-------------------------------------------|--------------------------------------------------------------------------------------------|
 | `mod.rs`     | `crates/lib/src/protocol/kawa_h1/mod.rs`          | `DefaultAnswer` catalogue, its `u16` mapping, the `GenericHttpStream` alias and the crate's single `kawa::AsBuffer for Checkout` impl |
 | `editor.rs`  | `crates/lib/src/protocol/kawa_h1/editor.rs`       | `HttpContext`, header rewrites (`Forwarded`, `X-Forwarded-*`, `Sozu-Id`), `log_context()`     |
-| `parser.rs`  | `crates/lib/src/protocol/kawa_h1/parser.rs`       | `Method` enum, hostname/port helper, tolerant-vs-strict charset split                        |
+| `parser.rs`  | `crates/lib/src/protocol/kawa_h1/parser.rs`       | Hostname/port helper, tolerant-vs-strict charset split                                        |
 | `answers.rs` | `crates/lib/src/protocol/kawa_h1/answers.rs`      | `Template`, `HttpAnswers`, `DefaultAnswerStream` for synthesised 3xx/4xx/5xx replies          |
 
 ### 1.3 Key types
@@ -68,8 +68,8 @@ of synthesised replies. It has no `SessionState` implementation.
 | `DefaultAnswer`       | `crates/lib/src/protocol/kawa_h1/mod.rs`             | Catalogue of synthesised replies (301/302/308/400/401/404/408/413/421/429/502/503/504/507) |
 | `GenericHttpStream`   | `crates/lib/src/protocol/kawa_h1/mod.rs`             | `kawa::Kawa<Checkout>` — the pooled-buffer parser stream            |
 | `HttpContext`         | `crates/lib/src/protocol/kawa_h1/editor.rs`          | Per-request mutable state used by Kawa parser callbacks             |
-| `HeaderEditMode` / `HeaderEditSnapshot` | `crates/lib/src/protocol/kawa_h1/editor.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
-| `Method`              | `crates/lib/src/protocol/kawa_h1/parser.rs`          | Owned-string-free method enum                                       |
+| `HeaderEditMode` / `HeaderEditSnapshot` | `crates/kawa/src/protocol/edit.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
+| `Method`              | `crates/kawa/src/protocol/method.rs`                 | Owned-string-free method enum                                       |
 | `HttpAnswers`         | `crates/lib/src/protocol/kawa_h1/answers.rs`         | Listener + cluster template registry                                |
 | `DefaultAnswerStream` | `crates/lib/src/protocol/kawa_h1/answers.rs`         | `Kawa<SharedBuffer>` carrying a rendered default answer             |
 
@@ -119,7 +119,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   (`editor.rs`) acts as the intermediary RFC 9110 §7.6.1 describes: every
   field a `Connection` option nominates is elided, wherever it lies, and
   `Connection` keeps only the options Sōzu acts on itself, `close`,
-  `keep-alive` and `upgrade` (`is_own_connection_option`, `editor.rs`). A
+  `keep-alive` and `upgrade` (`is_own_connection_option`, `editor.rs`). The
+  rewrite itself is `kawa::h1::connection::strip_connection_nominated_fields`
+  (`crates/kawa/src/protocol/h1/connection.rs`), which takes those options as a
+  parameter. A
   line whose options are all Sōzu's own is left as the client spelled it,
   one that loses an option is rewritten in place, and one that loses them
   all, an empty line included, is elided. Forwarded verbatim, a client's
@@ -135,7 +138,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   walk because the walk records a client `X-Forwarded-For`, `Forwarded`,
   `X-Forwarded-Proto` or `X-Forwarded-Port` and then skips synthesising
   Sōzu's own. `Host`, `Content-Length` and `Transfer-Encoding` never go on
-  a client's say-so (`survives_nomination`, `editor.rs`): only the option
+  a client's say-so (`survives_nomination`,
+  `crates/kawa/src/protocol/h1/connection.rs`): only the option
   naming them is dropped, so the framing and the authority Sōzu read are the
   ones it forwards. A nominated `Cookie` empties the cookie jar, so no
   cookie, the sticky one included, is read or forwarded. The fields named
@@ -149,7 +153,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   walk and no allocation for it. The client chooses how many options and
   fields it sends, bounded only by the buffer, so the strip copies the
   nominated names into one arena sized beforehand, sorts and de-duplicates
-  them without case (`cmp_no_case`, `editor.rs`) and finds each header name
+  them without case (`kawa::field::cmp_no_case`) and finds each header name
   by binary search: with k nominated options the work is
   O((name bytes + header-name bytes) × log k) byte comparisons, both byte
   counts bounded by the head, never the product of the two counts. Whatever
@@ -177,7 +181,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `test_h1_websocket_upgrade_survives_a_dropped_connection_option`
   (`crates/testing/e2e/src/tests/h1_connection_nomination_tests.rs`).
   A request whose `Connection` lines list the `close` option clears
-  `keep_alive_frontend`, so `ConnectionH1::writable`
+  `keep_alive_frontend`, so `ConnectionH1::handle_write`
   (`crates/lib/src/protocol/mux/h1.rs`) closes the client connection after the
   response (RFC 9112 §9.6). `close` is matched as a case-insensitive list
   token across every `Connection` line (RFC 9110 §7.6.1), as
@@ -191,9 +195,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   (`crates/testing/e2e/src/tests/mux_tests.rs`).
   While Sōzu shuts down (`HttpContext::closing`, set by
   `Mux::shutting_down_inner`, `crates/lib/src/protocol/mux/mod.rs`),
-  `ConnectionH1::writable` closes the client connection after the response
+  `ConnectionH1::handle_write` closes the client connection after the response
   whatever the flags say, and the request announces it (sozu-proxy/sozu#1690):
-  `merge_connection_options_into_close` (`editor.rs`) elides every
+  `merge_connection_options_into_close`
+  (`crates/kawa/src/protocol/h1/connection.rs`) elides every
   `Connection` line and pushes one that lists the remaining options
   followed by a single `close`, dropping the `keep-alive` the close
   contradicts. Only Sōzu's own options remain by then: the others went
@@ -205,7 +210,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   with every `Upgrade` field it nominates, so the backend answers in
   HTTP/1.1, which it always may (RFC 9110 §7.8), and the client retries
   the upgrade on a new connection. Keeping it would not upgrade either:
-  `ConnectionH1::writable` tests `closing` before it handles a 101, so the
+  `ConnectionH1::handle_write` tests `closing` before it handles a 101, so the
   client would be switched to a connection that closes at once. Covered by
   `a_shutting_down_request_announces_only_the_close` and
   `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
@@ -231,7 +236,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `Transfer-Encoding` excepted, and the line keeps only `close`,
   `keep-alive` and `upgrade`, so a proxy between Sōzu and the client cannot
   be told to delete the `Sozu-Id` pushed here or the response edits and
-  HSTS `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) adds after
+  HSTS `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) adds after
   the callback. The walk's reading stands, since the strip keeps both
   options, and a response that needs no strip pays no walk for it. A 101
   keeps its `Connection: Upgrade`. A backend's trailer section is not
@@ -244,8 +249,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   unless the field's definition permits it, which that of `Connection` does
   not; no test sends such a trailer. The HTTP/2 converter
   drops it with every connection-specific field
-  (`is_connection_specific_header`, `crates/lib/src/protocol/mux/pkawa.rs`, read by
-  `crates/lib/src/protocol/mux/converter.rs`). Covered by
+  (`H2BlockConverter::call` reads `is_connection_specific_header`, both in
+  `crates/kawa/src/protocol/h2/converter.rs`). Covered by
   `a_field_the_backend_connection_nominates_is_not_forwarded` (unit, in
   `editor.rs`),
   `test_h1_backend_connection_cannot_nominate_sozus_response_headers`,
@@ -264,15 +269,36 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   none of them is mistaken for one. An HTTP/1.1 close-delimited response is
   forwarded as the backend sent it, its `Connection` options aside (above),
   with no `Connection` line added: its
-  framing already tells the client the body ends with the close. That flag
-  is what sends a backend EOF into
+  framing already tells the client the body ends with the close. Two kinds of
+  such responses are told apart (`may_end_too_early`), because some clients
+  end their body earlier, and would send their next request while Sōzu still
+  forwards what this backend sends: one that asks for `keep-alive`, which
+  Varnish takes for an empty body, and one with a `Transfer-Encoding` line that
+  names `chunked` anywhere (`names_chunked_coding`), as in `chunked, identity`
+  or in a line `chunked` followed by another one, which nginx before 1.23,
+  Varnish or curl end at the last chunk. Their `Connection` options are merged
+  into a line ending in `close`, as for an HTTP/1.0 response below, so no
+  client sends another request on the connection. Pinned by
+  `an_unframed_response_that_asks_for_keep_alive_announces_the_close` and
+  `a_response_that_names_chunked_without_being_chunked_announces_the_close`
+  (`editor.rs`), and by the e2e tests of the same names in `mux_tests.rs`.
+  A response whose codings end with `chunked` and then empty elements, as in
+  `chunked,` or in a line `chunked` followed by an empty one, is not among
+  them: a recipient ignores empty elements (RFC 9110 §5.6.1), so kawa reads
+  the response as chunked, and leaves them out of what it writes
+  (`trim_empty_elements`, `crates/kawa/src/protocol/h1/parser/mod.rs`). It
+  refuses a request spelled that way (§2.1). Pinned by
+  `a_response_that_ends_with_empty_codings_is_chunked` (`editor.rs`) and
+  `test_h2_chunked_body_behind_an_empty_coding_is_decoded`
+  (`h2_correctness_tests.rs`).
+  The cleared flag is what sends a backend EOF into
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
   RST_STREAM to an H2 client and a closed connection to an H1 one
   (`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4). It is also what closes an H1
   client connection after the response, cleanly ended or not:
-  `ConnectionH1::writable` keeps the connection only while both
+  `ConnectionH1::handle_write` keeps the connection only while both
   `keep_alive_frontend` and `keep_alive_backend` hold (RFC 9112 §9.6,
   sozu-proxy/sozu#1642). The callback never clears `keep_alive_frontend`
   itself: `HttpContext` also serves H2 frontends, where that flag sends a
@@ -304,7 +330,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   so `Connection: keep-alive, close` closes the backend too. While Sōzu
   shuts down, every final response gets the same merged line ending in
   `close`, in HTTP/1.1 as in HTTP/1.0 and with or without a `Connection` of
-  its own, since `ConnectionH1::writable` closes the client connection after
+  its own, since `ConnectionH1::handle_write` closes the client connection after
   it; the backend's own `close` still clears `keep_alive_backend`, and a 1xx
   is left alone as above (sozu-proxy/sozu#1690, covered by
   `a_shutting_down_response_announces_only_the_close` and
@@ -365,7 +391,7 @@ comes from the request line or from the one `Host` line there is: kawa 0.7.2
 routed on the first line and dropped the others without a trace. A request
 kawa refuses is answered 400 and a response 502, before any callback runs.
 The HTTP/2 path refuses a repeated `host` field itself
-(`pkawa::handle_header`, `crates/lib/src/protocol/mux/pkawa.rs`). Pinned by
+(`kawa::h2::headers::decode_head`, `crates/kawa/src/protocol/h2/headers.rs`). Pinned by
 `test_h1_multiple_host_headers`, `test_h1_empty_request_line_tokens`,
 `test_h1_empty_field_name` and `test_h1_empty_field_name_in_response`
 (`crates/testing/e2e/src/tests/h1_security_tests.rs`), all four red against kawa 0.7.2.
@@ -403,24 +429,42 @@ version this workspace locks, resolve Transfer-Encoding identically):
 The guard therefore folds over every non-elided `Transfer-Encoding` header in
 `request.blocks` (the `te_count` fold at the top of
 `HttpContext::on_request_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`),
-producing `te_count` and `te_all_suffix_chunked` — the latter true only when EVERY such value's literal
-trailing bytes are `chunked` (`compare_no_case` over the last seven bytes). The
-rejection predicate is exactly (the `if` that follows the fold):
+producing `te_count`, `te_all_suffix_chunked` — true only when EVERY such value's literal
+trailing bytes are `chunked` (`compare_no_case` over the last seven bytes) — and
+`te_repeats_chunked`, true when an element listed before those seven bytes is the
+chunked coding already (`is_chunked_coding`, `editor.rs`: any case, any parameter).
+`is_http10` comes from the version of the request line. The rejection predicate is
+exactly (the `if` that follows the fold):
 
 ```rust
 te_count > 1
     || (te_count == 1
-        && (!te_all_suffix_chunked || request.body_size != kawa::BodySize::Chunked))
+        && (is_http10
+            || !te_all_suffix_chunked
+            || te_repeats_chunked
+            || request.body_size != kawa::BodySize::Chunked))
 ```
 
-which rejects three distinct shapes:
+which rejects five distinct shapes:
 
 - `te_count > 1` — more than one non-elided TE header. RFC 9112 §6.1 requires
   `chunked` be applied once and be the final coding; multiple TE field lines
   cannot be safely reconciled here, and forwarding them all hands the backend the
-  combining problem sōzu just declined to solve. **This is the only clause that
-  can fire on a request kawa >= 0.7.1 accepted**, in the `identity`-then-`chunked`
-  shape above;
+  combining problem sōzu just declined to solve. It fires on a request kawa
+  accepted, in the `identity`-then-`chunked` shape above;
+- a TE header in an HTTP/1.0 request (`is_http10`). `Transfer-Encoding` came with
+  HTTP/1.1, and RFC 9112 §6.1 has a recipient treat the framing of an HTTP/1.0
+  message that carries it as faulty, even with a `Content-Length` beside it. kawa
+  frames the body as chunked, whatever the version, and leaves the verdict to its
+  caller, so this clause is the only one that refuses it. The request used to be
+  forwarded as it came, `HTTP/1.0` included, on a backend connection Sōzu keeps
+  open: a backend that ignores `Transfer-Encoding` in HTTP/1.0, as Go's `net/http`
+  does, read an empty body and, under `Connection: keep-alive`, took the chunks for
+  its next request;
+- one TE header that lists `chunked` more than once (`te_repeats_chunked`),
+  e.g. `Transfer-Encoding: chunked, chunked`. A sender MUST NOT apply chunked twice
+  (RFC 9112 §6.1). kawa frames such a request on its final coding, once, and accepts
+  it, so this clause too is the only one that refuses it;
 - one surviving TE header whose final coding is not `chunked`
   (`!te_all_suffix_chunked`), e.g. `Transfer-Encoding: chunked, gzip`;
 - one surviving TE header while kawa did not adopt chunked framing
@@ -432,7 +476,10 @@ is chunked-final, or kawa already refused the request, and `body_size` is then
 either as closing a live hole, and do not delete them on that basis. The
 `not-final-coding` and `multi-line-chunked-then-identity` rows of `e2e`'s
 `TE_SMUGGLING_CASES` do still answer 400, but through kawa's own refusal rather
-than through this predicate.
+than through this predicate. Only this predicate refuses the HTTP/1.0 and the
+repeated-coding requests: `FAULTY_TE_CASES`, in the same file, sends them to a
+worker, and `an_http10_request_with_a_transfer_encoding_is_rejected` and
+`a_transfer_encoding_that_lists_chunked_twice_is_rejected` pin them in `editor.rs`.
 
 **An OWS-obfuscated coding is NOT rejected by this guard.** kawa >= 0.7.1
 excludes leading/trailing OWS from every field value (RFC 9112 §5), so
@@ -497,13 +544,13 @@ elided) while `+5` then `5` was rejected by this clause; kawa >= 0.7.2 judges
 every line against `1*DIGIT` first, so both orders are refused by kawa. The guard
 increments `names::http::FRONTEND_CONTENT_LENGTH_INVALID`, logs a `warn!`
 and errors the parse, like the predicate above. The clause cannot fire for an
-H2 request: `pkawa::write_regular_header` already refuses a non-digit
-`content-length` with `RejectReason::DuplicateCl` before this callback runs.
+H2 request: `write_regular_header` (`crates/kawa/src/protocol/h2/headers.rs`)
+already refuses a non-digit `content-length` with `RejectReason::DuplicateCl` before this callback runs.
 
 `on_response_headers` applies the same check first, before the 204/304/1xx
 override of `body_size`, and increments
 `names::http::BACKEND_CONTENT_LENGTH_INVALID`. The failed response parse makes
-`ConnectionH1::readable` end the backend stream, and
+`ConnectionH1::handle_read` end the backend stream, and
 `shared::end_stream_decision` answers the client 502 because no byte of the
 response was consumed.
 
@@ -525,7 +572,7 @@ root `Cargo.toml`, in place of the path dependency) and delete the clause: the `
 rows then parse clean.
 
 The resulting `ParsingPhase::Error` is observed by the mux H1 connection in
-`ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`), which checks
+`ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), which checks
 `kawa.is_error()` immediately after `kawa::h1::parse` and, on the server side,
 calls
 `set_default_answer(..., 400, ...)` and returns — before routing or the
@@ -537,7 +584,7 @@ rejected before it reaches routing. Note that `crate::protocol::http` is a
 consumers must search both spellings.
 
 Mirrors the equivalent HTTP/2 → H1 defense, `RejectReason::ClTeConflict`
-(`crates/lib/src/protocol/mux/pkawa.rs`).
+(`crates/kawa/src/protocol/h2/headers.rs`).
 
 #### Request-target fragment clause
 
@@ -562,11 +609,11 @@ Content-Length clause above this one fires on traffic kawa accepts, and deleting
 tests red. The guard increments
 `names::http::FRONTEND_REQUEST_TARGET_FRAGMENT`, logs a `warn!` and errors the
 parse, which is answered 400 before routing at both frontend parse sites of
-`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::readable`, which
+`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::handle_read`, which
 also counts `http.frontend_parse_errors`, and the keep-alive branch of
-`ConnectionH1::writable` that parses a pipelined request, which does not.
+`ConnectionH1::handle_write` that parses a pipelined request, which does not.
 
-The clause cannot fire for an H2 request: `pkawa::handle_header` already
+The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
 refuses a `:path` carrying `#` with `RejectReason::InvalidPath`
 (`h2.headers.rejected.invalid_path`) before this callback runs, and builds the
 status line's `uri` from that `:path`.
@@ -599,8 +646,8 @@ it turns its tests red. The guard increments
 which is answered 400 before routing at the same two parse sites as the
 request-target clause, with the same `http.frontend_parse_errors` accounting.
 
-The clause cannot fire for an H2 request: `pkawa::handle_header` already resets
-a stream whose `:method` is `CONNECT` with `RejectReason::ConnectMethod`
+The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
+refuses a stream whose `:method` is `CONNECT` with `RejectReason::ConnectMethod`
 (`h2.headers.rejected.connect_method`) before this callback runs, whether the
 request follows RFC 9113 §8.5 or carries `:scheme` and `:path`.
 
@@ -630,9 +677,9 @@ request, `kawa::h1::parse` maps `BodySize::Empty` to
 `ParsingPhase::Terminated` before calling `callbacks.on_headers`, pushes the
 end-of-headers `Flags` block with `end_stream: true`, and leaves the bytes
 that follow in `unparsed_data()`. Responses keep the close-delimited mapping.
-The request is therefore forwarded complete, `ConnectionH1::readable` stops
+The request is therefore forwarded complete, `ConnectionH1::handle_read` stops
 reading the frontend, and the pipelined request stays unparsed until the
-keep-alive branch of `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+keep-alive branch of `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
 parses, routes and edits it on its own. `body_size` stays `Empty`: nothing is
 injected on the wire, the phase alone ends the message.
 
@@ -696,8 +743,8 @@ block, and nothing bounded the number of trailer fields but the buffer.
 
 `HttpContext::filter_request_trailers` (`editor.rs`) closes both paths. Both
 frontend parse sites of `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`) call it
-right after `kawa::h1::parse`: `ConnectionH1::readable`, and the keep-alive
-branch of `ConnectionH1::writable` that parses a pipelined request.
+right after `kawa::h1::parse`: `ConnectionH1::handle_read`, and the keep-alive
+branch of `ConnectionH1::handle_write` that parses a pipelined request.
 
 - **Client attribution.** Every field named in `TRAILER_SPOOF_VECTOR_HEADERS`
   (`editor.rs`), compared without case, is elided: `X-Real-IP`,
@@ -707,7 +754,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   list, so the two frontends drop the same names. Each elided H1 field
   increments `http.trailer.spoof_vector_elided`.
 - **Header-only fields.** Every field named in `TRAILER_FORBIDDEN_FIELDS`
-  (`editor.rs`), compared without case, is elided and increments
+  (`crates/kawa/src/protocol/field.rs`), compared without case, is elided and increments
   `http.trailer.forbidden_field_elided`. `pkawa::handle_trailer` reads the
   same list for an H2 request trailer block and counts each drop in
   `h2.trailer.forbidden_field_elided` (sozu-proxy/sozu#1714). RFC 9110
@@ -739,7 +786,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   kawa in error, so the parse-error branch of the call site answers it: 400
   when no response started, or a cut response when the backend already
   answered (the `Position::Server` arms of that branch in
-  `ConnectionH1::readable`). Both arms first end the backend stream when the
+  `ConnectionH1::handle_read`). Both arms first end the backend stream when the
   stream is linked, because the head and body may already sit on the backend
   as a request cut before its trailer section. On an H1 backend the
   connection then closes and is never pooled. The 400 arm clears the response
@@ -751,7 +798,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   connection stays open for its other streams (sozu-proxy/sozu#1716). The
   client connection closes once the answer is flushed, whatever the answer's
   `Connection` header says: the rejected request was never received whole, so
-  `ConnectionH1::writable` reads no further request from that connection
+  `ConnectionH1::handle_write` reads no further request from that connection
   (RFC 9112 §6.3, sozu-proxy/sozu#1721). The field over the bound is never forwarded. The request
   is refused rather than trimmed, as H2 resets the stream with
   `ENHANCE_YOUR_CALM`, because a peer sending that many trailer fields is
@@ -792,13 +839,13 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   keeps its own rules.
 
 The H2 frontend applies `TRAILER_FORBIDDEN_FIELDS` too (sozu-proxy/sozu#1714):
-`pkawa::handle_trailer` elides a request trailer field the list names while it
+`pkawa::handle_trailer` elides a request trailer field the list names while kawa
 decodes the trailer HEADERS frame, before a backend is chosen, so the set of
 trailer fields left for an H1 or an H2 backend is the same; this says nothing
 about how each backend protocol frames them. The connection-specific names the
 list shares with RFC 9113 §8.2.2 (`Connection`, `Keep-Alive`,
 `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and a `TE` other than
-`trailers`) never reach that check: `classify_invalid_h2_header` refuses them
+`trailers`) never reach that check: `kawa::h2::headers::decode_trailers` refuses them
 first and the stream is reset, as for a header block. Response trailers keep
 these fields on both frontends.
 
@@ -838,7 +885,7 @@ receives and the answer the client gets. The H2 side is covered by
 ### 2.4 A 101 answers only a request that asked for it
 
 A backend's `101 Switching Protocols` hands the rest of the client connection
-to that backend: `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+to that backend: `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
 answers a forwarded 101 with `MuxResult::Upgrade`, and
 `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`) or `HttpsSession::upgrade_mux`
 (`crates/lib/src/https.rs`) turns the session into a `Pipe`, which forwards every
@@ -851,15 +898,16 @@ host, path, cluster or cookies, past routing, header editing,
 9113 §8.6).
 
 RFC 9110 §7.8 lets a server send 101 only to a request that asked to switch.
-`requests_upgrade` (`editor.rs`) decides that from the request as forwarded:
+`requests_upgrade` (`crates/kawa/src/protocol/h1/connection.rs`) decides that
+from the request as forwarded:
 it is HTTP/1.1, it carries an `Upgrade` field offering a protocol other
-than h2c (`offers_upgrade_protocol`, `editor.rs`; §2.5), and a `Connection`
+than h2c (`offers_upgrade_protocol`, same file; §2.5), and a `Connection`
 line lists the `upgrade` option, matched as a case-insensitive list token
-across every line (`has_connection_option`, `editor.rs`). An HTTP/1.0 request
+across every line (`kawa::field::has_list_element`). An HTTP/1.0 request
 never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
 `Upgrade` that `Connection` does not nominate asks for nothing (§7.6.1), and
 neither does `Connection: upgrade` without an `Upgrade` field. An H2 request is
-`Version::V20` and `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`)
+`Version::V20` and `kawa::h2::headers::decode_head` (`crates/kawa/src/protocol/h2/headers.rs`)
 refuses both fields in it (RFC 9113 §8.2.2), so it never asks.
 The answer is stored in `HttpContext::upgrade_requested` twice. `on_request_headers`
 records it after the shutdown merge, which withdraws an upgrade. The router's
@@ -877,9 +925,10 @@ speaking HTTP/1.1, and the tunnel carried the client's next requests to it
 unrouted, past `required_auth` and the deny frontends of the same backend.
 Both recording points therefore go through `HttpContext::record_upgrade_request`
 (`editor.rs`), which stores the flag and, only when it is set, the names the
-request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`:
+request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`
+(`record_upgrade_offer`, `crates/kawa/src/protocol/h1/connection.rs`):
 the part of each element before any `/version`, trimmed
-(`upgrade_protocol_name`, `editor.rs`, which `is_h2c_protocol` also reads),
+(`upgrade_protocol_name`, same file, which `is_h2c_protocol` also reads),
 kept once whatever its case, in offer order, each followed by a comma. A name
 that is not a token, or h2c, is left out, since no forwarded 101 can name it;
 the request itself is still forwarded as the client wrote it. A request that
@@ -887,16 +936,16 @@ asks for nothing leaves the offer empty and allocates nothing for it. The
 offer is read from the request as forwarded, after the h2c strip and the
 shutdown merge, and again after operator edits, which can replace it;
 `HttpContext::reset` clears it with the flag and keeps its capacity.
-`switches_only_to_offered_protocols` (`editor.rs`) then requires the 101's
+`switches_only_to_offered_protocols` (same file) then requires the 101's
 `Upgrade` lines, across comma lists and several lines, to name at least one
 protocol; every element to have the form `protocol-name ["/"
 protocol-version]` with both parts tokens (`is_upgrade_protocol`,
-`editor.rs`); and its name to match a recorded one without ASCII case.
+same file); and its name to match a recorded one without ASCII case.
 Versions are not compared, so `websocket/13` answers a `WebSocket` offer and
 `SPDY/3.1` answers `SPDY/3.1`, while RFC 2817's `TLS/1.0, HTTP/1.1` to a
 `TLS/1.0` offer names `HTTP`, which was not offered, and is refused.
 
-The comparison is bounded. At most `MAX_UPGRADE_OFFER_NAMES` (`editor.rs`,
+The comparison is bounded. At most `MAX_UPGRADE_OFFER_NAMES` (same file,
 eight) distinct names are recorded, so each element of a 101's `Upgrade` costs
 at most eight comparisons, each of which `compare_no_case` ends at once on a
 length mismatch: a request and a 101 each carrying a 16 KiB `Upgrade` of
@@ -912,15 +961,15 @@ Content-Length clause of §2.1
 and before the status is captured. It
 increments `names::http::BACKEND_UNSOLICITED_UPGRADE`, logs a `warn!` and
 errors the parse. The decision has to be made there. A parsed head is
-serialised to the client, and the 101 arm of `ConnectionH1::writable` runs
+serialised to the client, and the 101 arm of `ConnectionH1::handle_write` runs
 only once the response is completely written, so by then the 101 is on the
 wire and can no longer become a 502. The failed parse takes the path of §2.1:
-`ConnectionH1::readable` ends the backend stream and, the response being
+`ConnectionH1::handle_read` ends the backend stream and, the response being
 neither terminated nor kept alive, force-disconnects that backend connection,
 whose protocol state is now unknown. `shared::end_stream_decision` then
 answers 502 to the client, H1 or H2. No byte of the 101 has left by then,
 even when its head arrives over several backend reads: the H1 frontend's
-`ConnectionH1::writable` writes nothing of a response whose head has not
+`ConnectionH1::poll_write_target` writes nothing of a response whose head has not
 finished parsing, and `ConnectionH2::write_streams`
 (`crates/lib/src/protocol/mux/h2.rs`) prepares nothing before the main phase. Before
 that gate an H1 client could read the partial 101 head, cut or followed by
@@ -930,7 +979,7 @@ final response. The access log records that 502 under the routed cluster,
 and `names::http::BACKEND_PARSE_ERRORS` counts it too. A backend that closes
 inside the 101 head is never judged as a 101 and is not counted: the stream
 ends on a dead backend, which is also a 502. The 101 arm of
-`ConnectionH1::writable` keeps a `debug_assert!` on the flag and, should a
+`ConnectionH1::handle_write` keeps a `debug_assert!` on the flag and, should a
 101 ever reach it unasked, counts it, marks the stream closing, and closes
 the connection instead of tunnelling. That 101 has already been written, so
 the client gets no 502 there. The H2-backend twin is the 101 refusal of
@@ -988,12 +1037,12 @@ straight to that backend. Every stream it opened reached the backend at
 whatever authority and path it named, past the per-frontend routing,
 `required_auth` and path rules, header edits and access log: h2c smuggling.
 
-`strip_h2c_upgrade` (`editor.rs`) closes it in `on_request_headers`, just
-before the shutdown merge of §2.4, whatever the version and whether or not
+`strip_h2c_upgrade` (`crates/kawa/src/protocol/h1/connection.rs`) closes it in
+`on_request_headers`, just before the shutdown merge of §2.4, whatever the version and whether or not
 `Connection` nominates the fields:
 
 - every `HTTP2-Settings` field is elided;
-- when an `Upgrade` line lists h2c (`is_h2c_protocol`, `editor.rs`: the
+- when an `Upgrade` line lists h2c (`is_h2c_protocol`, same file: the
   protocol name before any `/version`, matched without case and with
   optional whitespace trimmed), every `Upgrade` line is elided and the
   protocols that are not h2c are pushed back in order on one line, or on
@@ -1010,7 +1059,7 @@ before the shutdown merge of §2.4, whatever the version and whether or not
   (`a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`,
   unit, in `editor.rs`).
 
-Both rebuilds go through `rebuild_list_field` (`editor.rs`), the
+Both rebuilds go through `rebuild_list_field` (same file), the
 elide-and-push of the shutdown merge (`merge_connection_options_into_close`
 uses it too). A request that offers no h2c and carries no `HTTP2-Settings` is
 left byte for byte and allocates nothing more. The backend therefore sees a
@@ -1137,9 +1186,13 @@ a wedged session, or a security regression.
    feature on `sozu-lib` and `sozu-bin` (the `tolerant-http1-parser` entry of
    the `[features]` table in `crates/lib/Cargo.toml` and `crates/bin/Cargo.toml`). Tolerant
    mode relaxes the hostname charset rules (the two `cfg`-gated
-   `is_hostname_char` in `parser.rs`). It must not be enabled in security-sensitive
-   deployments without measuring the risk against the upstream backends'
-   strictness.
+   `is_hostname_char` in `parser.rs`). It also has kawa accept the bytes `0xA0`
+   to `0xFF` in methods, request targets, field values, cookies and reason
+   phrases (`crates/kawa/src/protocol/h1/parser/primitives.rs`). A field name
+   stays ASCII in both modes: a backend may end the head at any other name, and
+   read a second request in the body of the first (CWE-444). The mode must not be
+   enabled in security-sensitive deployments without measuring the risk against
+   the upstream backends' strictness.
 
 4. **`HttpContext` outlives a single request when keep-alive is in play.**
    `HttpContext::reset` (`editor.rs`) clears the per-request fields but
@@ -1149,7 +1202,7 @@ a wedged session, or a security regression.
    mode, and the rendered `sozu_id_header` label
    (`editor.rs`). The request id (`HttpContext::id`, `editor.rs`) IS
    rotated per request: `reset` takes the next request's id as its argument,
-   and the keep-alive branch of `ConnectionH1::writable`
+   and the keep-alive branch of `ConnectionH1::handle_write`
    (`crates/lib/src/protocol/mux/h1.rs`) mints it with `Context::next_request_id`
    (`crates/lib/src/protocol/mux/mod.rs`), the per-session source that also numbers
    H2 streams — no syscall, no allocation. `Sozu-Id` (request and response),

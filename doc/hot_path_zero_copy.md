@@ -153,10 +153,14 @@ request**. The buffer is reused, so the change costs no allocation.
 **The other targets were measured and left as they are.** `file://` writes
 through a `MultiLineWriter` that flushes whole records when its 4 KiB buffer
 fills, measured at 0.10 `write(2)` per request — ten times better than one per
-line; routing it through the per-record buffer would have been a tenfold
-regression. `unix://` costs one call per record, which a datagram sink needs
+line. Since then its records are formatted in the per-record buffer as well, and
+copied whole into the `MultiLineWriter`, which still decides when to write: that
+copy costs less than formatting into it piece by piece (2.3 → 1.5 µs per line).
+`unix://` costs one call per record, which a datagram sink needs
 for framing, and `stdout` one per record too, more for a long line (a
-2 764-byte line left in three writes).
+2 764-byte line left in three writes). `stdout` goes through the per-record
+buffer since: the workers share it, so a line in three writes could have the
+line of another worker in its middle.
 
 **No allocation per line
 ([#1592](https://github.com/sozu-proxy/sozu/pull/1592)).** Rendering one ASCII
@@ -361,7 +365,7 @@ response). Both write paths built that vector per pass.
   ([#1620](https://github.com/sozu-proxy/sozu/pull/1620)).** `loona-hpack`
   rebuilt a `HashMap`-based Huffman decoder for every string, returned owned
   vectors and stored each dynamic-table entry in two allocations.
-  `crates/lib/src/protocol/mux/hpack/` is written from RFC 7541: the decoder calls back
+  `crates/kawa/src/protocol/h2/hpack/` is written from RFC 7541: the decoder calls back
   per field with borrowed slices, Huffman decoding runs through a 256-state
   nibble machine a `const fn` derives from Appendix B, and the dynamic table is
   one byte buffer plus a ring of offsets. The wire is unchanged (a differential
@@ -538,7 +542,7 @@ that they compare with each other.
   and ring handshake costs per connection (§2.3); `0` removes both, at the cost
   of session resumption. A configuration trade, not a defect.
 - **The HTTP/1.1 replay capture** of a pooled upstream connection reserves one
-  buffer per request (`ConnectionH1::writable`); it was measured and left
+  buffer per request (`ConnectionH1::capture_request`); it was measured and left
   ([#1628](https://github.com/sozu-proxy/sozu/pull/1628)).
 - **TLS allocations of an H1 keep-alive request:** 4 per request beyond the
   clear-text path, measured on 2026-09-28 with rustls 0.23.45 (§2.3). None is
@@ -617,7 +621,7 @@ but not the blocks a converter had left behind, so a body held back by an
 HTTP/2 flow-control window was read from the wrong offset once the window
 reopened (CleverCloud/kawa#30, #32,
 `a_body_held_back_by_the_window_follows_a_buffer_shift` in
-`crates/lib/src/protocol/mux/converter.rs`). And the request grammar now refuses empty
+`crates/kawa/src/protocol/h2/converter.rs`). And the request grammar now refuses empty
 tokens and a second `Host` line (CleverCloud/kawa#31, `kawa_h1/LIFECYCLE.md`
 §2).
 
@@ -728,7 +732,8 @@ were swallowed or reported as read errors
 
 Each property below is held by a test that was seen red before its fix. Run the
 unit tests with `cargo test -p sozu-lib --lib` (the allocation tests are
-compiled into that binary) and `cargo test -p sozu-command-lib`.
+compiled into that binary, except those of HPACK), `cargo test -p sozu-command-lib`
+and, in a command of its own, `cargo test -p kawa --lib` for HPACK.
 
 | Property | Held by |
 |---|---|
@@ -740,7 +745,7 @@ compiled into that binary) and `cargo test -p sozu-command-lib`.
 | The header editor's per-request budget | `a_bare_request_costs_one_scratch_and_one_copy_per_forwarding_header`, `a_response_shares_the_request_id_rendering`, `keep_alive_requests_reuse_the_connection_forwarding_hop`, `a_response_reason_is_borrowed_when_standard_and_copied_otherwise` |
 | A warm write pass allocates nothing | `a_warm_write_pass_allocates_nothing` (H2), `a_warm_h1_response_write_pass_allocates_nothing`, `a_warm_h1_request_write_pass_allocates_nothing` |
 | Session setup: no debug ring, first backend and timer handles inline | `creating_a_debug_history_allocates_nothing`, `the_first_backend_connection_of_a_session_allocates_nothing`, `a_session_holds_its_frontend_and_first_backend_wheel_handles_without_allocating` |
-| HPACK decoding allocates nothing per field | `huffman_decoding_allocates_nothing`, `a_steady_state_block_allocates_nothing` |
+| HPACK decoding allocates nothing per field | `huffman_decoding_allocates_nothing`, `a_steady_state_block_allocates_nothing` (`crates/kawa/src/protocol/h2/hpack/tests.rs`) |
 | One `TCP_INFO` read per connection and side | `keep_alive_requests_read_tcp_info_once_per_connection`, `snapshot_rtts_samples_the_frontend_once_per_connection`, `a_pass_that_logs_nothing_reads_no_tcp_info` |
 | No `recv` that can only answer `EAGAIN` | `frames_sharing_one_record_cost_one_recv`, `a_short_handshake_read_stops_without_an_eagain`, `the_upgraded_frontend_reads_only_when_a_read_is_due`, `after_a_short_read_new_bytes_raise_a_new_edge`, `data_and_fin_in_one_edge_keep_readable_until_the_eof_is_read` |
 | The server preface is one write, the final GOAWAY and `close_notify` one more | `server_preface_settings_window_update_and_ack_share_one_write`, `the_final_goaway_and_close_notify_leave_in_one_tls_write` |

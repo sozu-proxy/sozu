@@ -6,9 +6,9 @@ use std::{
     fmt::{self, Debug, Write},
     rc::Rc,
     str::from_utf8,
-    time::Instant,
 };
 
+use kawa::path::{Decoding, Reading, Stage, is_stable};
 use regex::bytes::Regex;
 use sozu_command::{
     config::{validate_answer_policy, validate_header_predicate},
@@ -23,11 +23,11 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
+    clock,
     protocol::{http::editor::HeaderEditMode, http::parser::Method},
     router::pattern_trie::{InlineTrieMatches, InsertResult, TrieNode, TrieSubMatch},
     sozu_command::logging::ansi_palette,
 };
-pub(crate) use canonical_path::is_routable;
 use canonical_path::{PatternCensus, PatternForms};
 
 /// Module-level prefix tag for `crates/lib/src/router/`. Honours the runtime
@@ -155,7 +155,7 @@ pub enum RouterError {
     /// `crates/lib/src/router/canonical_path.rs`). The mux refuses with it too a
     /// path that does not start with `/`, other than an empty path, a bare
     /// query and `OPTIONS *`, before the lookup (`is_routable` in
-    /// `crates/lib/src/router/canonical_path.rs`). Answered 400. Carries lengths
+    /// `crates/kawa/src/protocol/target.rs`). Answered 400. Carries lengths
     /// only, never the path.
     #[error("path_divergence method={method:?} host_bytes={host_bytes} path_bytes={path_bytes}")]
     PathDivergence {
@@ -234,11 +234,7 @@ enum Patterns {
     /// Their form under this reading after this decoding at this stage,
     /// precomputed when the rule was added: the lookups of the divergence
     /// check.
-    Read(
-        canonical_path::Stage,
-        canonical_path::Decoding,
-        canonical_path::Reading,
-    ),
+    Read(Stage, Decoding, Reading),
 }
 
 /// The rule a lookup selected, borrowed from the router.
@@ -400,7 +396,7 @@ impl Router {
         // paying up to `MAX_CHECK_LOOKUPS` lookups of a long target that one
         // HTTP/2 client can resend for a few bytes through its HPACK table.
         if let Some(raw) = selected.as_ref().map(Selected::rule)
-            && (self.patterns.any_rewritten() || !canonical_path::is_stable(path_b))
+            && (self.patterns.any_rewritten() || !is_stable(path_b))
         {
             self.refuse_divergent_path(hostname_b, path_b, method, headers, raw)?;
         }
@@ -1615,11 +1611,11 @@ impl HeaderRule {
         match &self.matcher {
             HeaderMatch::Exact(expected) => value == expected.as_slice(),
             HeaderMatch::Regex(regex) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(value);
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
-                    start.elapsed().as_millis()
+                    (clock::now() - start).as_millis()
                 );
                 is_a_match
             }
@@ -2008,10 +2004,14 @@ pub enum DomainRule {
 ///   below: `/a/.x|y.com` assembled to `\A(?:a)\.x|y\.com\z`, which
 ///   matched `a.xZZZ` and `ZZZy.com`.
 ///
-/// A label the operator did NOT wrap in slashes is a literal, and the two
-/// arms must not be confused: grouping it would confine an alternation but
-/// leave `+`, `?`, `*`, `^` and `$` live inside it, so `b+c` would still
-/// match `bbbc`. [`regex::escape`] is the treatment that matches the
+/// A label the operator did NOT wrap in slashes is a literal. One that is not
+/// ASCII goes through IDNA as in [`tree_hostname_to_ascii`]: a host comes in
+/// ASCII, and `bücher` as it is written would match none. An ASCII label stays
+/// as it is written, even `xn--a`, which IDNA refuses and a host can hold.
+///
+/// The two arms must not be confused: grouping a literal would confine an
+/// alternation but leave `+`, `?`, `*`, `^` and `$` live inside it, so `b+c`
+/// would still match `bbbc`. [`regex::escape`] is the treatment that matches the
 /// grammar. It is a no-op in matching behaviour for every label a real
 /// hostname can carry — an LDH label is `[A-Za-z0-9-]`, of which `escape`
 /// touches only `-`, and `\-` is `-` outside a character class. Two
@@ -2082,24 +2082,15 @@ fn convert_regex_domain_rule(hostname: &str) -> Option<String> {
             }
         } else {
             let start = index;
-            for i in start..s.len() + 1 {
-                index = i;
-                if i < s.len() && s[i] == b'.' {
-                    match std::str::from_utf8(&s[start..i]) {
-                        // A LITERAL label is not a pattern: escape it so it
-                        // matches itself. See this function's doc comment.
-                        Ok(r) => result.push_str(&regex::escape(r)),
-                        Err(_) => return None,
-                    }
-                    break;
-                }
-            }
-            if index == s.len() {
-                match std::str::from_utf8(&s[start..]) {
-                    Ok(r) => result.push_str(&regex::escape(r)),
-                    Err(_) => return None,
-                }
-            }
+            index = (start..s.len()).find(|&i| s[i] == b'.').unwrap_or(s.len());
+            let label = std::str::from_utf8(&s[start..index]).ok()?;
+            let label = match label.is_ascii() {
+                true => Cow::Borrowed(label),
+                false => Cow::Owned(::idna::domain_to_ascii(label).ok()?),
+            };
+            // A LITERAL label is not a pattern: escape it so it matches
+            // itself. See this function's doc comment.
+            result.push_str(&regex::escape(&label));
         }
 
         if index == s.len() {
@@ -2150,9 +2141,9 @@ impl DomainRule {
             }
             DomainRule::Exact(s) => split_absolute_form(s).0.as_bytes() == hostname,
             DomainRule::Regex(r) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = r.is_match(hostname);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()
@@ -2411,9 +2402,9 @@ impl PathRule {
         match self {
             PathRule::Prefix(prefix) => match_prefix(prefix.as_bytes(), path),
             PathRule::Regex(regex) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(path);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()
@@ -2427,9 +2418,9 @@ impl PathRule {
             }
             PathRule::RegexPath(regex) => {
                 let (path_only, _) = split_query(path);
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(path_only);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()
@@ -3323,11 +3314,18 @@ impl Frontend {
         // template can reference for this rule pair. Index 0 is always the
         // full hostname/path; subsequent indices are wildcard tail / regex
         // groups.
+        //
+        // On the trie, `*` captures the leftmost label wherever it stands. A
+        // pre or post rule reads it as any host when it is alone
+        // (`DomainRule::Any`) and as a literal beside a regex label
+        // (`convert_regex_domain_rule`), and captures nothing for it.
+        let star_on_the_trie = front.position == RulePosition::Tree
+            && (front.hostname == "*" || front.hostname.starts_with("*."));
         let mut capture_cap_host = match domain_rule {
-            DomainRule::Any => 1,
+            DomainRule::Any => 1 + usize::from(star_on_the_trie),
             DomainRule::Exact(_) => 1,
             DomainRule::Wildcard(_) => 2,
-            DomainRule::Regex(regex) => regex.captures_len(),
+            DomainRule::Regex(regex) => regex.captures_len() + usize::from(star_on_the_trie),
         };
         let mut capture_cap_path = match path_rule {
             PathRule::Equals(_) | PathRule::EqualsPath(_) => 1,
@@ -8063,9 +8061,9 @@ mod tests {
     /// none.
     ///
     /// To SEE THIS RED: drop the escaping in the literal arm of
-    /// `convert_regex_domain_rule` — push `r` instead of `&regex::escape(r)`
-    /// at both exits. The `Pre` row for `zz.x.example.com` then routes and
-    /// fails with `left: true, right: false`. (That mutation also reddens
+    /// `convert_regex_domain_rule` — push `&label` instead of
+    /// `&regex::escape(&label)`. The `Pre` row for `zz.x.example.com` then
+    /// routes and fails with `left: true, right: false`. (That mutation also reddens
     /// `a_literal_hostname_label_is_escaped_and_cannot_become_a_pattern` and
     /// `convert_regex`.)
     #[test]
@@ -8299,8 +8297,8 @@ mod tests {
     /// of the hostname grammar in the abstract.
     ///
     /// To SEE THIS RED: drop the escaping in the literal arm of
-    /// `convert_regex_domain_rule` — push `r` instead of `&regex::escape(r)`
-    /// at both of its exits. The `a.xZZZ` row then fails with
+    /// `convert_regex_domain_rule` — push `&label` instead of
+    /// `&regex::escape(&label)`. The `a.xZZZ` row then fails with
     /// `left: true, right: false`. That mutation reddens THREE tests, not
     /// just this one: `convert_regex`'s two `*` rows go back to the
     /// unescaped spelling, and
@@ -8854,6 +8852,64 @@ mod tests {
                 Some("1-x-9"),
                 "{position:?}: $HOST[n] must number the captures left to right",
             );
+        }
+    }
+
+    /// On the trie, `*` captures the leftmost label, whether it stands alone
+    /// or beside regex labels, so `$HOST[n]` goes one capture further than the
+    /// groups of the regexes. `Frontend::new` counted the captures of a pre or
+    /// post rule, which reads `*` alone as any host and `*` beside a regex
+    /// label as itself: it refused a template that named the last capture.
+    /// Those two positions still have nothing to capture there.
+    ///
+    /// To SEE THIS RED: drop `star_on_the_trie` from `Frontend::new`.
+    #[test]
+    fn a_star_label_is_a_host_capture_on_the_trie_only() {
+        let rewritten_host =
+            |position: RulePosition, hostname: &str, template: &str, asked: &str| {
+                let mut front = test_http_frontend();
+                front.hostname = hostname.to_owned();
+                front.position = position;
+                front.rewrite_host = Some(template.to_owned());
+                let mut router = Router::new();
+                router.add_http_front(&front)?;
+                Ok(router.lookup(asked, "/", &Method::Get)?.rewritten_host)
+            };
+
+        for (hostname, template, asked, expected, one_too_many) in [
+            (
+                "*",
+                "$HOST[1].internal",
+                "localhost",
+                "localhost.internal",
+                "$HOST[2]",
+            ),
+            (
+                "*./app([0-9]+)/.example.com",
+                "$HOST[2]-$HOST[1].internal",
+                "blue.app7.example.com",
+                "7-blue.internal",
+                "$HOST[3]",
+            ),
+        ] {
+            assert_eq!(
+                rewritten_host(RulePosition::Tree, hostname, template, asked),
+                Ok(Some(expected.to_owned())),
+                "{hostname}: `*` is a capture on the trie",
+            );
+            for (position, template) in [
+                (RulePosition::Tree, one_too_many),
+                (RulePosition::Pre, template),
+                (RulePosition::Post, template),
+            ] {
+                assert!(
+                    matches!(
+                        rewritten_host(position, hostname, template, asked),
+                        Err(RouterError::InvalidHostRewrite(_)),
+                    ),
+                    "{position:?} {hostname}: {template} names a capture that does not exist",
+                );
+            }
         }
     }
 
@@ -11114,6 +11170,66 @@ mod tests {
                 .is_err(),
             "and removing it must actually unroute it",
         );
+    }
+
+    /// The same at the other positions, where one regex matches the whole
+    /// host. It kept the literal labels as they were written, and a host comes
+    /// in ASCII, so a `PRE` or `POST` frontend whose hostname had a regex and a
+    /// Unicode label answered nothing.
+    ///
+    /// To SEE THIS RED: in `convert_regex_domain_rule`, do not convert the
+    /// literal label.
+    #[test]
+    fn a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position() {
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            for (hostname, asked) in [
+                (
+                    "/\\D+/.MÜNCHEN.example.com",
+                    "abc.xn--mnchen-3ya.example.com",
+                ),
+                (
+                    "MÜNCHEN./\\D+/.example.com",
+                    "xn--mnchen-3ya.abc.example.com",
+                ),
+                // IDNA maps this full stop to a dot.
+                ("/\\D+/.example。com", "abc.example.com"),
+            ] {
+                assert!(
+                    regex_host_routes(position, hostname, asked).is_some(),
+                    "{position:?}: {hostname} answers {asked}",
+                );
+                let other = asked.replace("abc", "123");
+                assert_eq!(
+                    regex_host_routes(position, hostname, &other),
+                    None,
+                    "{position:?}: the regex of {hostname} is copied as it is",
+                );
+            }
+        }
+    }
+
+    /// A label that is not ASCII and that IDNA refuses can match no host, so
+    /// the frontend is refused, at every position. An ASCII one can:
+    /// `PRE` and `POST` still take it as it is written.
+    ///
+    /// To SEE THIS RED: in `convert_regex_domain_rule`, convert the ASCII
+    /// labels too, or keep a label that IDNA refuses.
+    #[test]
+    fn a_label_without_an_ascii_form_is_refused_beside_a_regex_segment() {
+        for position in [RulePosition::Pre, RulePosition::Post] {
+            let (hostname, asked) = ("/\\D+/.xn--a.example.com", "abc.xn--a.example.com");
+            assert!(
+                regex_host_routes(position, hostname, asked).is_some(),
+                "{position:?}: {hostname} answers {asked}",
+            );
+        }
+        for position in [RulePosition::Tree, RulePosition::Pre, RulePosition::Post] {
+            let mut front = test_http_frontend();
+            front.hostname = "/\\D+/.xn--bücher.example.com".to_owned();
+            front.position = position;
+            let added = Router::new().add_http_front(&front);
+            assert!(added.is_err(), "{position:?}: {} is taken", front.hostname);
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════

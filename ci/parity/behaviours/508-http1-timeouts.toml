@@ -1,0 +1,411 @@
+family = "HTTP/1, timeouts and closing"
+note = "Who is late, what the client is told, and how the connection closes."
+
+[[behaviour]]
+name = "A client that sends nothing is answered 408 and closed at the request timeout"
+tests = ["sozu_e2e::tests::mux_tests::test_idle_timeout_no_underflow"]
+
+[[behaviour]]
+name = "A client that sent no byte of a request gets its 408 and an immediate close, without a lingering close"
+tests = ["sozu_lib::protocol::mux::tests::a_408_to_a_silent_client_closes_without_lingering"]
+
+[[behaviour]]
+name = "A request already answered 408 is never forwarded when the rest of its head arrives"
+tests = ["sozu_lib::protocol::mux::tests::an_answered_request_is_never_linked"]
+
+[[behaviour]]
+name = "A backend timeout before any response answers 504 and closes the backend connection"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_backend_timeout_answering_504_closes_the_backend_that_still_owes_an_answer",
+]
+
+[[behaviour]]
+name = "A backend timeout after a whole response keeps the backend connection for the next request"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_backend_timeout_after_a_whole_response_keeps_the_backend_pooled",
+]
+
+[[behaviour]]
+name = "A backend timeout leaves no request attached to that backend"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_backend_timeout_leaves_no_linked_stream_behind_on_the_close_path",
+  "sozu_lib::protocol::mux::tests::a_completed_backend_response_timeout_unlinks_through_end_stream_alone",
+]
+
+[[behaviour]]
+name = "A backend timeout does not cut a response that waits for a slow client, which still receives it whole"
+tests = [
+  "sozu_e2e::tests::large_response_tests::test_large_download_client_pause_longer_than_back_timeout_plain",
+  "sozu_lib::protocol::mux::tests::a_backend_timeout_defers_to_the_client_while_response_bytes_wait_for_it",
+]
+
+[[behaviour]]
+name = "A client timeout does not cut a response that waits for its backend"
+tests = [
+  "sozu_e2e::tests::large_response_tests::test_large_download_backend_pause_longer_than_front_timeout_plain",
+  "sozu_lib::protocol::mux::tests::a_frontend_timeout_defers_to_the_backend_while_the_client_waits_on_it",
+]
+
+[[behaviour]]
+name = "A client timeout cuts a response the client stopped reading"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_frontend_timeout_cutting_a_response_detaches_the_backend_still_sending_it",
+  "sozu_lib::protocol::mux::tests::a_frontend_timeout_still_cuts_a_response_waiting_on_the_client",
+]
+
+[[behaviour]]
+name = "A client timeout that answers 504 or cuts a response also ends the request on its backend"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_frontend_timeout_answering_504_detaches_the_backend_it_was_waiting_on",
+  "sozu_lib::protocol::mux::tests::a_frontend_timeout_cutting_a_response_detaches_the_backend_still_sending_it",
+]
+
+[[behaviour]]
+name = "The late answer of a timed-out HTTP/1.1 backend neither reaches another request nor crashes the worker"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_late_backend_answer_never_indexes_a_slot_the_session_dropped",
+  "sozu_lib::protocol::mux::tests::a_late_backend_answer_never_reaches_the_request_that_reused_the_slot",
+]
+
+[[behaviour]]
+name = "A backend connection not opened in time is retried like a refused one, not answered 504"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_connect_timeout_flags_the_dial_dead_instead_of_answering_504",
+]
+
+[[behaviour]]
+name = "A timeout acts once its configured duration has passed, never before, even if its timer wakes early"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_delivery_past_the_deadline_runs_the_timeout_body",
+  "sozu_lib::protocol::mux::tests::an_early_wheel_delivery_does_not_run_the_timeout_body",
+  "sozu_lib::protocol::mux::tests::an_early_wheel_delivery_leaves_a_live_entry_at_the_same_deadline",
+]
+
+[[behaviour]]
+name = "A timer that fires with no deadline recorded acts as a timeout, so the session cannot live forever"
+tests = ["sozu_lib::protocol::mux::tests::a_firing_with_no_deadline_is_treated_as_due"]
+
+[[behaviour]]
+name = "A timeout that acted is not fired again in a loop"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_real_expiry_clears_the_elapsed_deadline_instead_of_re_arming_it",
+]
+
+[[behaviour]]
+name = "A backend connection that is gone leaves no timer behind"
+tests = ["sozu_lib::protocol::mux::tests::a_departed_backend_releases_its_wheel_handle"]
+
+[[behaviour]]
+name = "A complete response carrying the backend's Connection: close closes the client connection after it"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_complete_then_backend_close_closes_client",
+  "sozu_e2e::tests::tests::test_keep_alive",
+]
+
+[[behaviour]]
+name = "A response delimited by the end of the connection is complete at the backend's EOF, with or without Connection: close"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::an_h1_frontend_ends_a_response_whose_close_delimited_backend_is_gone",
+  "sozu_lib::protocol::mux::h1::tests::an_unframed_http11_response_without_connection_close_is_not_truncated_by_the_backend_eof",
+  "sozu_lib::protocol::mux::h1::tests::only_a_close_delimited_body_ends_cleanly_at_the_backend_eof",
+]
+
+[[behaviour]]
+name = "A body delimited by the backend's close reaches the client whole, then the client connection closes"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_read_with_the_eof_closes_client",
+]
+
+[[behaviour]]
+name = "A Content-Length response cut short by the backend closes the client connection instead of passing for complete"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_truncated_after_forwarded_head_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_truncated_by_backend_close_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_keep_alive_backend_dying_mid_body_closes_client",
+  "sozu_lib::protocol::mux::h1::tests::an_h1_frontend_ends_a_response_whose_close_delimited_backend_is_gone",
+  "sozu_lib::protocol::mux::h1::tests::only_a_close_delimited_body_ends_cleanly_at_the_backend_eof",
+]
+
+[[behaviour]]
+name = "A chunked response cut short by the backend closes the client connection without a final chunk"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_chunked_truncated_by_backend_close_closes_client",
+  "sozu_lib::protocol::mux::h1::tests::only_a_close_delimited_body_ends_cleanly_at_the_backend_eof",
+]
+
+[[behaviour]]
+name = "A response cut short after part of it reached the client is never followed by an error answer"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_chunked_truncated_by_backend_close_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_truncated_after_forwarded_head_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_keep_alive_backend_dying_mid_body_closes_client",
+  "sozu_lib::protocol::mux::shared::tests::an_errored_response_already_handed_to_the_client_is_not_replaced",
+]
+
+[[behaviour]]
+name = "A backend that sends 100 Continue and then closes does not leave the client waiting without an answer"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_backend_close_after_100_continue_does_not_leave_the_request_unanswered",
+]
+
+[[behaviour]]
+name = "A backend that closes after its last bytes is closed in turn without delay, once those bytes are forwarded"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_backend_eof_read_with_its_last_bytes_closes_the_backend_in_the_same_pass",
+  "sozu_lib::protocol::mux::tests::a_fin_after_epoll_wait_closes_the_backend_on_the_next_round_at_the_latest",
+]
+
+[[behaviour]]
+name = "The end of a connection that arrived together with its last bytes is still read"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_short_read_after_hup_keeps_readable_to_read_the_eof",
+  "sozu_lib::protocol::mux::tests::data_and_fin_in_one_edge_keep_readable_until_the_eof_is_read",
+]
+
+[[behaviour]]
+name = "A read that emptied the socket waits for the next event instead of reading again"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_short_read_without_hup_drops_readable",
+  "sozu_lib::protocol::mux::tests::an_empty_read_after_hup_still_drops_readable",
+]
+
+[[behaviour]]
+name = "A connection whose peer stopped sending can still be written to"
+tests = ["sozu_lib::protocol::mux::tests::update_readiness_after_read_closed_keeps_writable"]
+
+[[behaviour]]
+name = "The end of a backend's data marks the backend as gone, the end of a client's data does not"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_h1_backend_eof_read_records_hup_and_a_frontend_one_does_not",
+]
+
+[[behaviour]]
+name = "Closing a session shuts the write side of its backends, with no useless call on one that already closed"
+tests = [
+  "sozu_lib::protocol::mux::tests::mux_close_keeps_the_backend_shutdown_while_the_backend_is_there",
+  "sozu_lib::protocol::mux::tests::mux_close_skips_the_backend_shutdown_once_the_backend_closed",
+]
+
+[[behaviour]]
+name = "A client that only stopped sending still receives its response"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_half_closed_slow_client_receives_the_whole_response_of_a_backend_that_closed",
+  "sozu_lib::protocol::mux::tests::a_hang_up_without_error_closes_a_waiting_request",
+]
+
+[[behaviour]]
+name = "A client still reading a response when its backend closes receives all of it"
+tests = [
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_tls_h2_alpn",
+  "sozu_lib::protocol::mux::tests::a_half_closed_slow_client_receives_the_whole_response_of_a_backend_that_closed",
+  "sozu_lib::protocol::mux::tests::a_slow_client_receives_the_whole_response_of_a_backend_that_closed",
+]
+
+[[behaviour]]
+name = "A client that hung up both ways is closed at once, even with a request in progress"
+tests = ["sozu_lib::protocol::mux::tests::a_hang_up_without_error_closes_a_waiting_request"]
+
+[[behaviour]]
+name = "A client connection on which a write fails is closed at once"
+tests = ["sozu_lib::protocol::mux::tests::a_failed_write_to_the_client_closes_the_session"]
+
+[[behaviour]]
+name = "A client that disconnects during its request leaves the worker serving other clients"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_client_hup_during_request",
+  "sozu_e2e::tests::mux_tests::test_concurrent_hup",
+  "sozu_e2e::tests::mux_tests::test_keepalive_then_hup",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_hup",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_keepalive_hup",
+]
+
+[[behaviour]]
+name = "Clients that connect and leave, or stay silent, do not keep the worker from serving valid requests"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_rapid_connect_disconnect",
+  "sozu_e2e::tests::mux_tests::test_rapid_idle_with_valid_traffic",
+]
+
+[[behaviour]]
+name = "PROXY protocol v2 LOCAL health checks that close at once leave the listener serving"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_local_healthcheck",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_mixed_traffic",
+  "sozu_e2e::tests::mux_tests::test_rapid_proxy_protocol_healthchecks",
+]
+
+[[behaviour]]
+name = "A connection closed after a short or incomplete PROXY protocol v2 header leaves the listener serving"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_af_unspec_healthcheck",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_partial_header",
+  "sozu_e2e::tests::mux_tests::test_rapid_proxy_protocol_healthchecks",
+]
+
+[[behaviour]]
+name = "An early response reaches a client that is still uploading whole, then the connection closes cleanly"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_early_response_survives_the_rest_of_the_upload",
+]
+
+[[behaviour]]
+name = "A connection closed before its request was fully received shuts its write side first, then drains the client until its EOF"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_completes_the_response_once",
+  "sozu_lib::protocol::mux::h1::tests::a_lingering_close_half_closes_then_drains_to_the_client_eof",
+  "sozu_lib::protocol::mux::tests::a_lingering_frontend_reads_the_clients_last_bytes_before_closing",
+]
+
+[[behaviour]]
+name = "A lingering close ends at its byte budget or at its own deadline, whatever the client does"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_lingering_close_stops_at_its_byte_budget_and_its_deadline",
+  "sozu_lib::protocol::mux::tests::a_linger_started_by_a_timeout_write_keeps_its_own_deadline",
+  "sozu_lib::protocol::mux::tests::a_silent_client_is_closed_at_the_linger_deadline",
+]
+
+[[behaviour]]
+name = "A request refused after part of it was forwarded closes its backend connection and its client connection"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_trailer_field_limit_exceeded_split_closes_backend",
+]
+
+[[behaviour]]
+name = "A transfer that keeps moving is not cut at the work limit of one pass, and resumes without a new event"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_transfer_progressing_at_the_loop_limit_yields_and_resumes_without_a_new_event",
+  "sozu_lib::protocol::mux::tests::only_a_byte_per_budgeted_iteration_counts_as_progress_at_the_loop_budget",
+]
+
+[[behaviour]]
+name = "At the work limit of one pass, a session waits for a client that still has response bytes to take"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_second_loop_limit_without_progress_closes_the_session",
+  "sozu_lib::protocol::mux::tests::the_loop_limit_waits_for_the_client_while_a_stream_holds_its_response",
+]
+
+[[behaviour]]
+name = "A session at the work limit of one pass is closed if it owes the client nothing"
+tests = ["sozu_lib::protocol::mux::tests::the_loop_limit_closes_a_session_with_nothing_queued"]
+
+[[behaviour]]
+name = "A session at the work limit of one pass is closed if the client took no byte since the previous time"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_second_loop_limit_without_progress_closes_the_session",
+  "sozu_lib::protocol::mux::tests::a_stream_slot_reused_between_two_loop_limits_does_not_fake_progress",
+]
+
+[[behaviour]]
+name = "While Sōzu shuts down, a forwarded request announces the close in a single Connection: close and nothing else"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_h2c_request_announces_only_the_close",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_request_announces_only_the_close",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_request_with_an_empty_upgrade_line_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "While Sōzu shuts down, an upgrade request is forwarded as a plain request"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_h2c_request_announces_only_the_close",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_request_does_not_upgrade",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_request_with_an_empty_upgrade_line_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "While Sōzu shuts down, a 101 answering a forwarded request is refused"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_101_to_a_request_forwarded_while_shutting_down_is_refused",
+]
+
+[[behaviour]]
+name = "While Sōzu shuts down, a final response announces the close in a single Connection: close and nothing else"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_response_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "While Sōzu shuts down, an interim response (100 or 101) keeps its own Connection header"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_interim_response_is_left_alone",
+]
+
+[[behaviour]]
+name = "With drain_timeout_seconds, a TCP session keeps forwarding both ways after a soft stop until either peer closes it"
+tests = [
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_backend_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_client_closes",
+  "sozu_e2e::tests::drain_tests::test_upgrade_drains_the_old_worker_tcp_session",
+]
+
+[[behaviour]]
+name = "With drain_timeout_seconds, a WebSocket session on an HTTP listener keeps forwarding both ways after a soft stop until a peer closes it"
+tests = [
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_websocket_session_until_the_backend_closes",
+]
+
+[[behaviour]]
+name = "With drain_timeout_seconds, a WebSocket session on an HTTPS listener keeps forwarding both ways after a soft stop until a peer closes it"
+tests = ["sozu_e2e::tests::drain_tests::test_drain_keeps_a_wss_session_until_the_client_closes"]
+
+[[behaviour]]
+name = "A draining TCP session no peer closes is closed at the drain deadline, not before"
+tests = ["sozu_e2e::tests::drain_tests::test_drain_closes_a_tcp_session_at_its_deadline"]
+
+[[behaviour]]
+name = "A draining WebSocket session no peer closes is closed at the drain deadline, not before"
+tests = ["sozu_e2e::tests::drain_tests::test_drain_closes_a_websocket_session_at_its_deadline"]
+
+[[behaviour]]
+name = "With drain_timeout_seconds at 0, a soft stop closes a TCP session at once"
+tests = ["sozu_e2e::tests::drain_tests::test_drain_timeout_zero_closes_a_tcp_session_at_once"]
+
+[[behaviour]]
+name = "Without drain_timeout_seconds, a soft stop closes a WebSocket session at once"
+tests = ["sozu_e2e::tests::drain_tests::test_without_drain_a_websocket_session_closes_at_once"]
+
+[[behaviour]]
+name = "A hard stop ends a draining worker at once and its sessions stop forwarding"
+tests = ["sozu_e2e::tests::drain_tests::test_hard_stop_cuts_a_draining_tcp_session_at_once"]
+
+[[behaviour]]
+name = "A worker stops as soon as its last draining session has ended"
+tests = [
+  "sozu_e2e::tests::drain_tests::test_drain_closes_a_tcp_session_at_its_deadline",
+  "sozu_e2e::tests::drain_tests::test_drain_closes_a_websocket_session_at_its_deadline",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_backend_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_client_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_websocket_session_until_the_backend_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_wss_session_until_the_client_closes",
+  "sozu_e2e::tests::drain_tests::test_upgrade_drains_the_old_worker_tcp_session",
+]
+
+[[behaviour]]
+name = "During a worker upgrade the new worker serves new connections while the old one drains its TCP sessions"
+tests = ["sozu_e2e::tests::drain_tests::test_upgrade_drains_the_old_worker_tcp_session"]
+
+[[behaviour]]
+name = "A drain_timeout_seconds set at runtime on an HTTP listener applies to its WebSocket sessions"
+tests = [
+  "sozu_e2e::tests::drain_tests::test_drain_closes_a_websocket_session_at_its_deadline",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_websocket_session_until_the_backend_closes",
+]
+
+[[behaviour]]
+name = "A drain_timeout_seconds set at runtime on a TCP or HTTPS listener applies to its sessions"
+tests = []
+gap = "Tests change it at runtime only on an HTTP listener; the TCP and HTTPS ones set it when the listener is added."
+
+[[behaviour]]
+name = "A backend that closes without answering the request it received is answered 502"
+tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
+
+[[behaviour]]
+name = "A soft stop closes an idle kept-alive HTTP/1.1 connection without writing anything to it, then the worker stops"
+tests = ["sozu_e2e::tests::tests::test_msg_close"]
+
+[[behaviour]]
+name = "A backend that stops while the zombie check runs never takes the worker down"
+tests = ["sozu_e2e::tests::tests::test_issue_808"]
+gap = "The body of this test is commented out: it checks nothing and always passes."

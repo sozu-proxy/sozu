@@ -1,0 +1,8 @@
+# The decision to undo an order that no worker acknowledged moves from
+# `command/requests.rs` to `command/rollback.rs`, beside the ledger that says when
+# an inverse may run. The six tests of its predicate move with it, unchanged.
+
+[[moved]]
+from = "sozu::command::requests::rollback_predicate_tests::*"
+to = "sozu::command::rollback::predicate_tests::*"
+reason = "`should_rollback_fanout` moves to `rollback.rs`"

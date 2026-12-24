@@ -2838,7 +2838,7 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///
 /// To SEE THIS RED, three recipes, one per check:
 ///
-/// - in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) invert the
+/// - in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) invert the
 ///   `if stream.context.keep_alive_frontend` arm that resets the slot to
 ///   `Idle` — sozu then closes every frontend after one response, and the
 ///   liveness check reports "there was no idle keep-alive session left for
@@ -5322,7 +5322,7 @@ fn test_h1_to_h2_basic_request() {
 /// as its SETTINGS_INITIAL_WINDOW_SIZE. Both backends read every request
 /// body to its end before answering.
 ///
-/// TO SEE THIS RED: in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`),
+/// TO SEE THIS RED: in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`),
 /// drop the clearing of `back_received_end_of_stream` from the keep-alive
 /// reset: in a debug build the fresh-backend-leg `debug_assert!` of
 /// `ConnectionH2::start_stream` panics on the second request, and in a
@@ -6381,7 +6381,7 @@ fn test_forwarded_ipv6_brackets_via_proxy_v2() {
 /// trailer header and reach the backend unscrubbed.
 ///
 /// The §6.15 plumbing (`elide_x_real_ip` parameter on `handle_trailer`,
-/// early-return inside the HPACK decode closure when the trailer key
+/// which has the decoder of kawa leave the field out when the trailer key
 /// matches `x-real-ip`) closes that gap; this test pins the contract by
 /// driving the trailer-decode code path with `elide_x_real_ip = true`.
 ///
@@ -6405,7 +6405,7 @@ fn test_forwarded_ipv6_brackets_via_proxy_v2() {
 /// surface received trailers; per `pkawa.rs` the H1 serialiser does not
 /// even emit trailers when content-length is fixed (RFC 9110 §6.5).
 /// The unit-level invariant is the elision check inside
-/// `handle_trailer`'s decode closure; this e2e exercises that closure
+/// `handle_trailer`'s elision closure; this e2e exercises that closure
 /// is invoked end-to-end.
 fn try_x_real_ip_elide_h2_trailer() -> State {
     use std::io::Write;

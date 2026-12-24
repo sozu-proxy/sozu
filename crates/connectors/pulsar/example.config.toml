@@ -13,8 +13,8 @@ deduplicate = false
 max-requests = 10_000
 # The maximum size of requests to send in a batch in bytes
 max-size = 190_000
-# The maximum duration to wait between two batch is milliseconds
-max-wait-time = 15_000
+# The maximum duration to wait between two batches, in seconds
+max-wait-time = 15
 
 [pulsar]
 # Binary url of Pulsar deployment

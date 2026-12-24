@@ -1,11 +1,11 @@
 //! Growable ring buffer (`Buffer`).
 //!
 //! Same `position` / `end` / `capacity` discipline as `fixed.rs` but
-//! grows the backing `Vec<u8>` on demand up to a configured cap. `shift` and
-//! `read` use overlapping-safe `std::ptr::copy` (NOT `copy_nonoverlapping`)
-//! between ranges that slice indexing has checked. `delete_slice`,
-//! `replace_slice` and `insert_slice` hold no `unsafe`: they move bytes with
-//! `copy_within`, and their `start` counts from the first pending byte.
+//! grows the backing `Vec<u8>` on demand up to a configured cap. `read` uses
+//! overlapping-safe `std::ptr::copy` (NOT `copy_nonoverlapping`) between ranges
+//! that slice indexing has checked. `shift`, `delete_slice`, `replace_slice` and
+//! `insert_slice` hold no `unsafe`: they move bytes with `copy_within`. The
+//! `start` of the last three counts from the first pending byte.
 //!
 //! The buffer carries command-channel frames, some of which hold protected
 //! values, so it keeps one invariant: every byte of `memory` outside the
@@ -180,20 +180,9 @@ impl Buffer {
     pub fn shift(&mut self) {
         if self.position > 0 {
             let previous_end = self.end;
-            // SAFETY: src and dst point into `self.memory` (same
-            // allocation); the slice indexing above bounds-checks both
-            // ranges (`position..end` and `..length`) against the live
-            // buffer length. `ptr::copy` is overlap-safe.
-            unsafe {
-                let length = self.end - self.position;
-                ptr::copy(
-                    self.memory[self.position..self.end].as_ptr(),
-                    self.memory[..length].as_mut_ptr(),
-                    length,
-                );
-                self.position = 0;
-                self.end = length;
-            }
+            self.memory.copy_within(self.position..previous_end, 0);
+            self.end = previous_end - self.position;
+            self.position = 0;
             // The window moved down; what it used to cover above its new end
             // is a stale copy.
             self.erase(self.end, previous_end);

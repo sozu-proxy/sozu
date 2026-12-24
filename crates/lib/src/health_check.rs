@@ -10,28 +10,38 @@
 //!   connection is established, then close it.
 //!
 //! The result updates the backend's health state accordingly.
+//!
+//! [`HealthChecker`] opens no socket and reads no clock. Its caller hands it the time
+//! and a [`Network`]: the event loop of the worker in production, a network that
+//! misbehaves on purpose in a simulation.
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
-    io::{Read, Write},
+    io,
     net::SocketAddr,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use mio::{Interest, Registry, Token, net::TcpStream};
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
-    proto::command::{Event, EventKind, HealthCheckConfig, HealthCheckMode},
+    proto::command::{
+        Event, EventKind, HealthCheckConfig, HealthCheckMode, ProtectedHealthCheckPhase,
+        WorkerResponse, request::RequestType,
+    },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
-    state::ClusterId,
+    state::{ClusterId, ConfigState},
 };
 
 use crate::metrics::names;
 use crate::{
-    backends::{Backend, BackendMap, PassiveTransition, publish_passive_outcome},
+    Interest, Token,
+    backends::{
+        Backend, BackendMap, PassiveTransition, publish_availability, publish_passive_outcome,
+    },
+    protected_health_check::ProtectedWorker,
     protocol::mux::{
         hpack::Representation,
         parser::{
@@ -41,6 +51,7 @@ use crate::{
         serializer::H2_PRI,
     },
     server::push_event,
+    transport::{Network, Transport},
 };
 
 /// Canonical log envelope tag for the health-checker. Mirrors the
@@ -89,8 +100,8 @@ type PendingChecks = Vec<(
 )>;
 
 /// Tracks an in-flight health check connection
-struct InFlightCheck {
-    stream: TcpStream,
+struct InFlightCheck<S> {
+    stream: S,
     token: Token,
     cluster_id: ClusterId,
     backend_id: String,
@@ -122,7 +133,7 @@ struct InFlightCheck {
 
 /// Metadata only: `request_bytes` and `config` carry configured header values
 /// (typically an `Authorization`), `response_buf` carries backend bytes.
-impl std::fmt::Debug for InFlightCheck {
+impl<S> std::fmt::Debug for InFlightCheck<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InFlightCheck")
             .field("token", &self.token)
@@ -143,22 +154,22 @@ impl std::fmt::Debug for InFlightCheck {
     }
 }
 
-/// Manages health checks across all clusters and backends
+/// Manages health checks across all clusters and backends, over the network `N`
 #[derive(Debug)]
-pub struct HealthChecker {
-    in_flight: Vec<InFlightCheck>,
+pub struct HealthChecker<N: Network> {
+    in_flight: Vec<InFlightCheck<N::Stream>>,
     last_check_time: HashMap<ClusterId, Instant>,
     next_token_id: usize,
     ready_tokens: HashSet<Token>,
 }
 
-impl Default for HealthChecker {
+impl<N: Network> Default for HealthChecker<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl HealthChecker {
+impl<N: Network> HealthChecker<N> {
     pub fn new() -> Self {
         HealthChecker {
             in_flight: Vec::new(),
@@ -254,7 +265,7 @@ impl HealthChecker {
         owned
     }
 
-    /// Called by the server event loop when mio reports readiness for a health check socket.
+    /// Called by the server event loop when the network reports readiness for a health check socket.
     pub fn ready(&mut self, token: Token) {
         self.ready_tokens.insert(token);
         // Post-condition: the readiness set now records this token. The set is
@@ -266,19 +277,27 @@ impl HealthChecker {
         );
     }
 
-    /// Called on each event loop iteration. Initiates new health checks when intervals
-    /// have elapsed, and progresses in-flight checks.
-    pub fn poll(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
-        if self.in_flight.is_empty() && backends.borrow().health_check_configs.is_empty() {
-            return;
-        }
-        self.initiate_checks(backends, registry);
-        self.progress_checks(backends, registry);
+    /// Whether [`Self::poll`] has nothing to do: no cluster has a health check
+    /// and no probe is in flight. Most workers are in that case on every turn
+    /// of their event loop, which asks first and reads the clock only when
+    /// there is something to give it to.
+    pub fn is_idle(&self, backends: &Rc<RefCell<BackendMap>>) -> bool {
+        self.in_flight.is_empty() && backends.borrow().health_check_configs.is_empty()
     }
 
-    fn initiate_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
+    /// Called on each event loop iteration. Initiates new health checks when intervals
+    /// have elapsed, and progresses in-flight checks. `now` never goes backwards from
+    /// one call to the next.
+    pub fn poll(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
+        if self.is_idle(backends) {
+            return;
+        }
+        self.initiate_checks(backends, network, now);
+        self.progress_checks(backends, network, now);
+    }
+
+    fn initiate_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let backend_map = backends.borrow();
-        let now = Instant::now();
 
         let mut to_check: PendingChecks = Vec::new();
 
@@ -372,6 +391,9 @@ impl HealthChecker {
         }
 
         drop(backend_map);
+        // `HashMap` iterates in another order in every process. Launching in
+        // the order of the cluster ids lets a simulation replay a seed.
+        to_check.sort_unstable_by(|one, other| one.0.cmp(&other.0));
 
         for (cluster_id, config, headers, h2c, backends_to_check) in to_check {
             self.last_check_time.insert(cluster_id.to_owned(), now);
@@ -393,18 +415,15 @@ impl HealthChecker {
             };
 
             for (backend_id, address, incarnation) in backends_to_check {
-                // Dialed like traffic is (`connect_backend`), so a `unix_path`
-                // backend is probed over its UNIX socket; `address` is the
-                // probed one, which `Backend::connect_socket` would lose. A
-                // backend removed since the list was taken is not probed.
+                // Dialed like traffic is, so a `unix_path` backend is probed
+                // over its UNIX socket; `address` is the probed one, whose port
+                // `health_check.port` can set. A backend removed since the list
+                // was taken is not probed.
                 // `health_check.port` and `unix_path` never meet in a cluster
                 // (`HEALTH_CHECK_PORT_UNIX_REFUSED`).
                 let dialed = match incarnation.upgrade() {
-                    Some(backend) => crate::backends::connect_backend(
-                        address,
-                        backend.borrow().unix_path.as_deref(),
-                    ),
-                    None => Err(std::io::ErrorKind::NotFound.into()),
+                    Some(backend) => network.dial(address, backend.borrow().unix_path.as_deref()),
+                    None => Err(io::ErrorKind::NotFound.into()),
                 };
                 match dialed {
                     Ok(mut stream) => {
@@ -418,10 +437,11 @@ impl HealthChecker {
                                 &incarnation,
                                 false,
                                 &config,
+                                now,
                             );
                             continue;
                         };
-                        if let Err(e) = registry.register(&mut stream, token, interest) {
+                        if let Err(e) = network.register(&mut stream, token, interest) {
                             debug!(
                                 "{} failed to register socket for {} ({}) in cluster {}: {}",
                                 log_context!(),
@@ -436,6 +456,7 @@ impl HealthChecker {
                                 &incarnation,
                                 false,
                                 &config,
+                                now,
                             );
                             continue;
                         }
@@ -460,13 +481,14 @@ impl HealthChecker {
                                     log_context!(),
                                     cluster_id
                                 );
-                                let _ = registry.deregister(&mut stream);
+                                let _ = network.deregister(&mut stream);
                                 Self::record_check_result(
                                     backends,
                                     &cluster_id,
                                     &incarnation,
                                     false,
                                     &config,
+                                    now,
                                 );
                                 continue;
                             };
@@ -513,6 +535,7 @@ impl HealthChecker {
                             &incarnation,
                             false,
                             &config,
+                            now,
                         );
                     }
                 }
@@ -520,10 +543,9 @@ impl HealthChecker {
         }
     }
 
-    fn progress_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
+    fn progress_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         const MAX_HEALTH_RESPONSE_SIZE: usize = 4096;
 
-        let now = Instant::now();
         let mut completed = Vec::new();
         let ready = std::mem::take(&mut self.ready_tokens);
         // Post-condition of the wholesale take: the live readiness set is now
@@ -563,7 +585,7 @@ impl HealthChecker {
                 continue;
             }
 
-            // Skip I/O if the socket has not been reported ready by mio
+            // Skip I/O if the socket has not been reported ready by the network
             if !ready.contains(&check.token) {
                 continue;
             }
@@ -583,7 +605,7 @@ impl HealthChecker {
             }
 
             if let Some(ref request_bytes) = check.request_bytes {
-                match check.stream.write(&request_bytes[check.write_offset..]) {
+                match check.stream.raw_write(&request_bytes[check.write_offset..]) {
                     Ok(n) => {
                         check.write_offset += n;
                         if check.write_offset >= request_bytes.len() {
@@ -592,7 +614,7 @@ impl HealthChecker {
                             continue;
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         continue;
                     }
                     Err(_e) => {
@@ -607,13 +629,21 @@ impl HealthChecker {
             // stay queued after a read: a single 256-byte read would leave the
             // rest of a burst unread with nothing to wake the probe again
             // before its timeout. Read until the queue is empty (`WouldBlock`),
-            // the peer closes, a verdict is reached or the response exceeds
+            // the peer closes, a verdict is reached or the response fills
             // `MAX_HEALTH_RESPONSE_SIZE`. Every iteration that does not leave
             // the loop appends at least one byte to a buffer capped at that
             // size, so the loop is bounded.
             let mut buf = [0u8; 256];
             loop {
-                match check.stream.read(&mut buf) {
+                // No more than what is left before the limit: a read that went
+                // past it would refuse a status that ends before it.
+                let room = MAX_HEALTH_RESPONSE_SIZE - check.response_buf.len();
+                if room == 0 {
+                    completed.push((idx, false));
+                    break;
+                }
+                let room = room.min(buf.len());
+                match check.stream.raw_read(&mut buf[..room]) {
                     Ok(0) => {
                         let success =
                             parse_probe_response(&check.response_buf, &check.config, check.h2c)
@@ -622,20 +652,14 @@ impl HealthChecker {
                         break;
                     }
                     Ok(n) => {
-                        // A successful read never reports more bytes than the
-                        // fixed-size stack buffer can hold.
+                        // A successful read never reports more bytes than it
+                        // was given room for.
                         debug_assert!(
-                            n <= buf.len(),
-                            "read reported {n} bytes into a {}-byte buffer",
-                            buf.len()
+                            n <= room,
+                            "read reported {n} bytes into a {room}-byte buffer"
                         );
-                        if check.response_buf.len() + n > MAX_HEALTH_RESPONSE_SIZE {
-                            completed.push((idx, false));
-                            break;
-                        }
                         check.response_buf.extend_from_slice(&buf[..n]);
-                        // The accumulator stays within the documented ceiling
-                        // once the over-limit guard above has run.
+                        // The accumulator stays within the documented ceiling.
                         debug_assert!(
                             check.response_buf.len() <= MAX_HEALTH_RESPONSE_SIZE,
                             "response buffer must stay within the max health response size"
@@ -648,7 +672,7 @@ impl HealthChecker {
                         }
                     }
                     // The queue is drained: wait for the next readiness edge.
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_e) => {
                         completed.push((idx, false));
                         break;
@@ -681,13 +705,14 @@ impl HealthChecker {
                 len_before - 1,
                 "swap_remove must drop exactly one in-flight check"
             );
-            let _ = registry.deregister(&mut check.stream);
+            let _ = network.deregister(&mut check.stream);
             Self::record_check_result(
                 backends,
                 &check.cluster_id,
                 &check.backend,
                 success,
                 &check.config,
+                now,
             );
         }
     }
@@ -702,6 +727,7 @@ impl HealthChecker {
         incarnation: &Weak<RefCell<Backend>>,
         success: bool,
         config: &HealthCheckConfig,
+        now: Instant,
     ) {
         let mut backend_map = backends.borrow_mut();
         let Some(backend_list) = backend_map.backends.get_mut(cluster_id) else {
@@ -759,12 +785,7 @@ impl HealthChecker {
                     cluster_id
                 );
                 incr!(names::health_check::UP);
-                gauge!(
-                    names::backend::AVAILABLE,
-                    1,
-                    Some(cluster_id),
-                    Some(backend_id)
-                );
+                publish_availability(&backend, Some(cluster_id), None);
                 push_event(Event {
                     kind: EventKind::HealthCheckHealthy as i32,
                     cluster_id: Some(cluster_id.to_owned()),
@@ -778,7 +799,7 @@ impl HealthChecker {
             // the check has passed `healthy_threshold` times in a row since the
             // mark. The un-mark also restarts its retry policy.
             let was_marked = backend.is_marked_down();
-            if backend.clear_mark_on_health_check(config.healthy_threshold, Instant::now()) {
+            if backend.clear_mark_on_health_check(config.healthy_threshold, now) {
                 debug_assert!(
                     was_marked && !backend.is_marked_down(),
                     "only a marked backend is reinstated, and it leaves the mark behind"
@@ -794,8 +815,7 @@ impl HealthChecker {
                 publish_passive_outcome(
                     PassiveTransition::Up.into(),
                     Some(cluster_id),
-                    backend_id,
-                    address,
+                    &backend,
                     None,
                 );
             }
@@ -840,12 +860,7 @@ impl HealthChecker {
                     cluster_id
                 );
                 incr!(names::health_check::DOWN);
-                gauge!(
-                    names::backend::AVAILABLE,
-                    0,
-                    Some(cluster_id),
-                    Some(backend_id)
-                );
+                publish_availability(&backend, Some(cluster_id), None);
                 push_event(Event {
                     kind: EventKind::HealthCheckUnhealthy as i32,
                     cluster_id: Some(cluster_id.to_owned()),
@@ -857,10 +872,8 @@ impl HealthChecker {
             count!(names::health_check::FAILURE, 1);
         }
 
-        // Emit the healthy-backend gauge on every result update for clusters
-        // with at least one configured backend, including `healthy == 0`. The
-        // gauge is the only documented signal that lets dashboards detect
-        // universal-outage / fail-open. Previously it was gated on
+        // Emit the healthy-backend gauge on every result update, including
+        // `healthy == 0`. Previously it was gated on
         // `healthy > 0 && healthy * 2 <= total`, so when all backends went
         // unhealthy the gauge retained its last non-zero value and operators
         // could not see fail-open in dashboards.
@@ -868,35 +881,15 @@ impl HealthChecker {
         // The "critically low" warning (≤50% healthy) keeps its original
         // condition — only the gauge emission is unconditional.
         drop(backend);
-        let total = backend_list.backends.len();
-        let healthy = backend_list
-            .backends
-            .iter()
-            .filter(|b| b.borrow().health.is_healthy())
-            .count();
-        // Gauge pairing: the healthy count is a subset of the total, so the
-        // emitted gauge can never exceed the cluster size (it is a usize, but
-        // a gauge above `total` would be an accounting bug, not rounding).
-        debug_assert!(
-            healthy <= total,
-            "healthy backend count ({healthy}) must not exceed total ({total})"
-        );
-        if total > 0 {
-            gauge!(
-                names::health_check::HEALTHY_BACKENDS,
+        let (healthy, total) = backend_list.publish_healthy_backends(cluster_id);
+        if healthy > 0 && healthy * 2 <= total {
+            warn!(
+                "{} cluster {} has only {}/{} healthy backends",
+                log_context!(),
+                cluster_id,
                 healthy,
-                Some(cluster_id),
-                None
+                total
             );
-            if healthy > 0 && healthy * 2 <= total {
-                warn!(
-                    "{} cluster {} has only {}/{} healthy backends",
-                    log_context!(),
-                    cluster_id,
-                    healthy,
-                    total
-                );
-            }
         }
         // Re-evaluate per-cluster availability so an `Available -> AllDown`
         // or `AllDown -> Available` transition driven purely by health-check
@@ -913,6 +906,67 @@ impl HealthChecker {
         backend_map.record_cluster_availability(cluster_id);
     }
 
+    /// Answer a protected health-check order through [`ProtectedWorker`], then
+    /// finish what an abort leaves to the prober. `None` when `request_type` is
+    /// no such order.
+    ///
+    /// The handler restores the `ConfigState` and the `BackendMap`, and resets
+    /// the backends the aborted configuration marked DOWN when it restores no
+    /// configuration at all, but it cannot reach the probes. An abort that
+    /// leaves a cluster without a health check leaves it without a prober too,
+    /// and the probes the aborted configuration launched (the poll that ends
+    /// the loop turn of the commit launches the first at once) are still in
+    /// flight: their verdicts would be recorded by
+    /// `Self::record_check_result`, which never consults the configurations,
+    /// and nothing could ever mark such a backend UP again. They are dropped
+    /// here, as [`Self::stop_checking`] does for every other removal of a
+    /// health check. A cluster that still has a configuration after the abort
+    /// keeps its prober, and the probes of the version it replaced drain as for
+    /// any change of policy.
+    pub fn handle_protected_order(
+        &mut self,
+        request_id: &str,
+        request_type: &mut RequestType,
+        protected: &mut ProtectedWorker,
+        state: &mut ConfigState,
+        backends: &mut BackendMap,
+    ) -> Option<WorkerResponse> {
+        let aborted = match request_type {
+            RequestType::ProtectedHealthCheckOrder(order)
+                if order.phase == ProtectedHealthCheckPhase::ProtectedHealthCheckAbort as i32 =>
+            {
+                Some(order.cluster_id.to_owned())
+            }
+            _ => None,
+        };
+        let response = protected.handle(request_id, request_type, state, backends);
+        if let Some(cluster_id) = aborted
+            && !backends
+                .health_check_configs
+                .contains_key(cluster_id.as_str())
+        {
+            self.remove_cluster(&cluster_id);
+        }
+        response
+    }
+
+    /// Stop health checking `cluster_id`: drop its in-flight probes, then
+    /// forget its configuration and reset every backend it marked DOWN, since
+    /// no probe will ever mark them UP again (#1811). Dropping the probes first
+    /// keeps one already in flight from marking a backend DOWN after the reset.
+    pub fn stop_checking(
+        &mut self,
+        cluster_id: &str,
+        protected: &mut ProtectedWorker,
+        backends: &mut BackendMap,
+    ) {
+        protected.forget_cluster(cluster_id);
+        self.remove_cluster(cluster_id);
+        backends.set_health_check_config(cluster_id, None);
+    }
+
+    /// Drop the probes in flight for `cluster_id`, and forget when it was last
+    /// probed.
     pub fn remove_cluster(&mut self, cluster_id: &str) {
         self.last_check_time.remove(cluster_id);
         self.in_flight
@@ -950,17 +1004,22 @@ fn try_parse_status_line(buf: &[u8], config: &HealthCheckConfig) -> Option<bool>
     let mut head = buf;
     loop {
         let line_end = find_subslice(head, b"\r\n")?;
-        let status_line = std::str::from_utf8(&head[..line_end]).ok()?;
+        let status_line = &head[..line_end];
         // The status line is the prefix before the first CRLF, so it can
         // never be longer than the buffer it was sliced from.
         debug_assert!(
             status_line.len() < head.len(),
             "status line must be a strict prefix ending before the CRLF"
         );
+        // The reason phrase means nothing to a probe, but one in Latin-1 makes
+        // the proxy refuse the response, unless it is built to accept it.
+        if !cfg!(feature = "tolerant-http1-parser") && std::str::from_utf8(status_line).is_err() {
+            return None;
+        }
 
-        let (_, rest) = status_line.split_once(' ')?;
-        let status_str = rest.split(' ').next()?;
-        let status_code: u32 = status_str.parse().unwrap_or(0);
+        let status = status_line.split(|byte| *byte == b' ').nth(1)?;
+        let status = std::str::from_utf8(status).ok();
+        let status_code: u32 = status.and_then(|text| text.parse().ok()).unwrap_or(0);
         if !is_interim_status(status_code) {
             return Some(is_status_healthy(status_code, config));
         }
@@ -1013,20 +1072,12 @@ fn probe_address(address: SocketAddr, port: Option<u32>) -> SocketAddr {
 }
 
 /// Outcome of a connect-only probe on a readiness event: `Some(true)` once
-/// the handshake completed, `Some(false)` when the socket reports an error
-/// (refused, unreachable, reset), `None` while the connect is still in
-/// progress — mio may report writability before it completes, which
-/// `peer_addr` answers with `NotConnected`.
-fn tcp_connect_outcome(stream: &TcpStream) -> Option<bool> {
-    match stream.take_error() {
-        Ok(None) => {}
-        Ok(Some(_)) | Err(_) => return Some(false),
-    }
-    // `socket2` rather than std's `peer_addr`, which refuses the AF_UNIX
-    // address of a `unix_path` backend (`backends::connect_backend`).
-    match socket2::SockRef::from(stream).peer_addr() {
-        Ok(_) => Some(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotConnected => None,
+/// the backend accepted the connection, `Some(false)` when it failed (refused,
+/// unreachable, reset), `None` while the connect is still in progress.
+fn tcp_connect_outcome<T: Transport>(stream: &T) -> Option<bool> {
+    match stream.connect_outcome() {
+        Ok(true) => Some(true),
+        Ok(false) => None,
         Err(_) => Some(false),
     }
 }
@@ -1109,7 +1160,7 @@ fn build_h1_probe_bytes(
 ///
 /// HPACK encoding is delegated to `crate::protocol::mux::hpack::Encoder` —
 /// the same encoder the H2 mux uses for live traffic
-/// (`crates/lib/src/protocol/mux/converter.rs`). The probe inherits whatever
+/// (`crates/kawa/src/protocol/h2/converter.rs`). The probe inherits whatever
 /// static/dynamic-table behaviour the encoder picks. The connection
 /// preface comes from `serializer::H2_PRI` so the probe and the live
 /// mux stay in lockstep.
@@ -1405,10 +1456,16 @@ fn decode_status_from_block(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use mio::net::TcpStream;
     use sozu_command::proto::command::HttpStatusRange;
 
     use super::*;
     use crate::backends::{Backend, HealthState};
+
+    /// The checker of a worker.
+    type HealthChecker = super::HealthChecker<mio::Registry>;
 
     /// An HTTP-mode config judging statuses by `expected_status` and
     /// `accepted_statuses` (given as `(start, end)` pairs).
@@ -1652,6 +1709,43 @@ mod tests {
         );
     }
 
+    /// The proxy refuses a response whose reason phrase is in Latin-1, unless
+    /// it is built with `tolerant-http1-parser`. A probe does the same: it
+    /// would else mark DOWN a backend that the proxy serves. Run this test with
+    /// that feature too.
+    ///
+    /// To SEE THIS RED: with the feature, read the whole line as UTF-8; without
+    /// it, do not.
+    #[test]
+    fn a_reason_phrase_in_latin_1_is_judged_as_the_proxy_does() {
+        let config = status_config(0, &[]);
+        let is_read = cfg!(feature = "tolerant-http1-parser");
+        let final_status = b"HTTP/1.1 200 Succ\xe8s\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(final_status, &config),
+            is_read.then_some(true)
+        );
+        let refused = b"HTTP/1.1 500 \xc9chec\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(refused, &config),
+            is_read.then_some(false)
+        );
+        let interim = b"HTTP/1.1 103 \xc0 suivre\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(interim, &config),
+            is_read.then_some(true)
+        );
+        // In UTF-8, it never hides the status.
+        let utf_8 = "HTTP/1.1 200 Succès\r\n\r\n".as_bytes();
+        assert_eq!(try_parse_status_line(utf_8, &config), Some(true));
+        // The status itself is never in Latin-1.
+        let garbage = b"HTTP/1.1 2\xb20 OK\r\n\r\n";
+        assert_eq!(
+            try_parse_status_line(garbage, &config),
+            is_read.then_some(false)
+        );
+    }
+
     #[test]
     fn test_try_parse_status_line() {
         let config = HealthCheckConfig {
@@ -1739,7 +1833,14 @@ mod tests {
 
         let mut config = h2c_config(0);
         config.unhealthy_threshold = 1;
-        HealthChecker::record_check_result(&backends, CLUSTER, &stale, false, &config);
+        HealthChecker::record_check_result(
+            &backends,
+            CLUSTER,
+            &stale,
+            false,
+            &config,
+            Instant::now(),
+        );
         assert!(
             is_healthy_by_id(&backends, CLUSTER, BACKEND, address),
             "a late result from the removed incarnation must not mark its replacement DOWN"
@@ -1747,7 +1848,14 @@ mod tests {
 
         // Positive control: a result for the replacement does apply.
         let current = Rc::downgrade(&backends.borrow().backends[CLUSTER].backends[0]);
-        HealthChecker::record_check_result(&backends, CLUSTER, &current, false, &config);
+        HealthChecker::record_check_result(
+            &backends,
+            CLUSTER,
+            &current,
+            false,
+            &config,
+            Instant::now(),
+        );
         assert!(
             !is_healthy_by_id(&backends, CLUSTER, BACKEND, address),
             "a result for the live incarnation must mark it DOWN"
@@ -1772,7 +1880,7 @@ mod tests {
         let backends = Rc::new(RefCell::new(backend_map));
         let mut checker = HealthChecker::new();
 
-        checker.initiate_checks(&backends, poll.registry());
+        checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(
             checker.in_flight.len(),
             1,
@@ -1792,7 +1900,7 @@ mod tests {
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
         checker.last_check_time.clear();
-        checker.initiate_checks(&backends, poll.registry());
+        checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(
             checker.in_flight.len(),
             2,
@@ -1832,7 +1940,7 @@ mod tests {
         let backends = Rc::new(RefCell::new(backend_map));
         let mut checker = HealthChecker::new();
 
-        checker.initiate_checks(&backends, poll.registry());
+        checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
         assert_eq!(checker.in_flight.len(), 1);
         assert_eq!(
@@ -1890,7 +1998,7 @@ mod tests {
                     checker.ready(event.token());
                 }
             }
-            checker.progress_checks(backends, poll.registry());
+            checker.progress_checks(backends, poll.registry(), Instant::now());
         }
         true
     }
@@ -1922,7 +2030,7 @@ mod tests {
         let backends = Rc::new(RefCell::new(backend_map));
         let mut checker = HealthChecker::new();
 
-        checker.initiate_checks(&backends, poll.registry());
+        checker.initiate_checks(&backends, poll.registry(), Instant::now());
         assert_eq!(checker.in_flight.len(), 1, "one probe is launched");
 
         // The probe writes its request, then reads: nothing has been
@@ -2057,6 +2165,66 @@ mod tests {
         );
     }
 
+    /// A status that ends within the 4096 bytes that a probe reads is judged,
+    /// however the response is cut into packets.
+    #[test]
+    fn probe_judges_a_status_that_ends_at_the_limit_however_it_is_cut() {
+        const CLUSTER: &str = "cut-response-cluster";
+        let status = "HTTP/1.1 200 OK\r\n";
+        let rest = format!("Content-Length: 300\r\n\r\n{}", "y".repeat(300));
+        for (end, health) in [(3842, (1, 0)), (4096, (1, 0)), (4097, (0, 1))] {
+            let interim = "HTTP/1.1 103 Early Hints\r\nX-Pad: ";
+            let pad = "x".repeat(end - interim.len() - 4 - status.len());
+            let response = format!("{interim}{pad}\r\n\r\n{status}{rest}");
+            assert_eq!(&response[end - status.len()..end], status);
+
+            let whole = probe_answered_by_one_burst(false, response.as_bytes());
+            assert_eq!(whole, (0, health), "a status that ends at byte {end}");
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut poll = mio::Poll::new().unwrap();
+            let mut events = mio::Events::with_capacity(16);
+            let mut backend_map = BackendMap::new();
+            backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+            let config = HealthCheckConfig {
+                timeout: 30,
+                ..h2c_config(0)
+            };
+            let configs = &mut backend_map.health_check_configs;
+            configs.insert(CLUSTER.into(), config);
+            let backends = Rc::new(RefCell::new(backend_map));
+            let mut checker = HealthChecker::new();
+            checker.initiate_checks(&backends, poll.registry(), Instant::now());
+            let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
+
+            // The first byte comes alone: every later read starts one byte further
+            // than when they all come together.
+            let (first, rest) = response.as_bytes().split_at(1);
+            for (part, left) in [(first, 1), (rest, 0)] {
+                accepted.write_all(part).unwrap();
+                let is_read = pump_probes(
+                    &mut checker,
+                    &backends,
+                    &mut poll,
+                    &mut events,
+                    Instant::now() + Duration::from_secs(5),
+                    |checker| {
+                        let mut read = checker.in_flight.iter().map(|check| &check.response_buf);
+                        checker.in_flight_len() == left && read.all(|read| *read == first)
+                    },
+                );
+                assert!(is_read, "{} bytes of a response", part.len());
+            }
+            let cut = backends.borrow().backends[CLUSTER].backends[0]
+                .borrow()
+                .health
+                .to_owned();
+            let cut = (cut.consecutive_successes, cut.consecutive_failures);
+            assert_eq!(cut, health, "a status that ends at byte {end}, cut");
+        }
+    }
+
     /// A `unix_path` backend whose cluster sets no probe `port` is probed
     /// through its UNIX socket, with the exact incarnation retained; its
     /// identity `address` is never dialed.
@@ -2086,7 +2254,7 @@ mod tests {
         let backends = Rc::new(RefCell::new(backend_map));
         let mut checker = HealthChecker::new();
 
-        checker.initiate_checks(&backends, poll.registry());
+        checker.initiate_checks(&backends, poll.registry(), Instant::now());
 
         assert_eq!(checker.in_flight.len(), 1);
         assert_eq!(
@@ -2125,7 +2293,14 @@ mod tests {
 
         let mut config = h2c_config(0);
         config.unhealthy_threshold = 1;
-        HealthChecker::record_check_result(&backends, CLUSTER, &probed, false, &config);
+        HealthChecker::record_check_result(
+            &backends,
+            CLUSTER,
+            &probed,
+            false,
+            &config,
+            Instant::now(),
+        );
         assert_eq!(
             (
                 is_healthy_by_id(&backends, CLUSTER, "a", address),

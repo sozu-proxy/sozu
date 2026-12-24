@@ -32,7 +32,10 @@ use sozu_command::proto::command::{
     filtered_metrics, response_content::ContentType,
 };
 
-use crate::metrics::{MetricError, MetricValue, Subscriber};
+use crate::{
+    clock,
+    metrics::{MetricError, MetricValue, Subscriber},
+};
 
 /// metrics as stored in the local drain
 #[derive(Debug, Clone)]
@@ -482,7 +485,7 @@ impl LocalDrain {
     pub fn new(prefix: String) -> Self {
         LocalDrain {
             prefix,
-            created: Instant::now(),
+            created: clock::now(),
             proxy_metrics: MetricsMap::new(),
             cluster_metrics: BTreeMap::new(),
             removed_clusters: HashSet::new(),

@@ -16,8 +16,8 @@
 //! relocation bug fails as loudly as a panic does.
 
 use kawa::{
-    h1, AsBuffer, Block, BlockConverter, Buffer, Chunk, ChunkHeader, Kawa, Kind, OutBlock, Pair,
-    SliceBuffer, StatusLine, Store,
+    h1, AsBuffer, Block, BlockConverter, Buffer, Chunk, ChunkHeader, Flags, Kawa, Kind, OutBlock,
+    Pair, SliceBuffer, StatusLine, Store,
 };
 
 /// The H1 converter, stopped after `blocks` blocks or `body` bytes of body, whichever comes
@@ -59,6 +59,33 @@ impl<T: AsBuffer> BlockConverter<T> for Stalling {
     }
 }
 
+/// The H1 converter, except that it takes the trailers all at once, when their end is there: the
+/// way of an HTTP/2 converter, which writes them as one header block.
+#[derive(Default)]
+struct WholeTrailers {
+    is_past_body: bool,
+}
+
+impl<T: AsBuffer> BlockConverter<T> for WholeTrailers {
+    fn call(&mut self, block: Block, kawa: &mut Kawa<T>) -> bool {
+        self.is_past_body |= matches!(block, Block::Flags(Flags { end_body: true, .. }));
+        let is_whole = kawa.blocks.iter().any(|block| {
+            matches!(
+                block,
+                Block::Flags(Flags {
+                    end_header: true,
+                    ..
+                })
+            )
+        });
+        if self.is_past_body && matches!(block, Block::Header(_)) && !is_whole {
+            kawa.blocks.push_front(block);
+            return false;
+        }
+        h1::BlockConverter.call(block, kawa)
+    }
+}
+
 /// A body that spells its own offsets: bytes `4k` to `4k + 3` are `k`, big-endian. A run moved
 /// by any distance differs from what belongs there, and tells where it came from.
 fn body(len: usize) -> Vec<u8> {
@@ -92,6 +119,16 @@ fn response(body_len: usize) -> Vec<u8> {
     message.extend_from_slice(b"X-After: the last field\r\n");
     message.extend_from_slice(format!("Content-Length: {body_len}\r\n\r\n").as_bytes());
     message.extend_from_slice(&body(body_len));
+    message
+}
+
+/// A chunked response: `len` bytes of body in one chunk, then `trailers`.
+fn chunked_response(len: usize, trailers: &str) -> Vec<u8> {
+    let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    message.extend_from_slice(format!("{len:04x}\r\n").as_bytes());
+    message.extend_from_slice(&body(len));
+    message.extend_from_slice(b"\r\n0\r\n");
+    message.extend_from_slice(trailers.as_bytes());
     message
 }
 
@@ -406,6 +443,89 @@ fn the_buffer_is_not_released_under_a_queued_block() {
     kawa.prepare(&mut h1::BlockConverter);
     sent.extend_from_slice(&write(&mut kawa, usize::MAX));
     assert!(sent == expected, "the serialized request changed");
+}
+
+/// The Buffer ends in the middle of the trailers, and the converter waits for their end. All that
+/// could leave has left, so no other write makes room for that end: the last one has to.
+///
+/// The short trailers follow a body longer than half of the Buffer, which `consume` shifts once
+/// it knows that the trailers it holds start behind that body. The long ones follow a shorter
+/// body.
+///
+/// TO SEE THIS RED: in `Kawa::consume`, remove the call to `make_room`, and the long trailers have
+/// no room. In `Kawa::leftmost_ref`, return `storage.start` when `out` is empty and `blocks` is
+/// not, and neither have.
+#[test]
+fn trailers_cut_by_the_end_of_the_buffer_get_room() {
+    const CAPACITY: usize = 1_024;
+    for first in [1, 600] {
+        let trailers = format!("X-First: {}\r\nX-Second: two\r\n\r\n", "1".repeat(first));
+        for cut in 0..trailers.len() {
+            let framing = chunked_response(0, "").len();
+            let message = chunked_response(CAPACITY - framing - cut, &trailers);
+
+            let mut backing = vec![0u8; CAPACITY];
+            let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut backing)));
+            let mut converter = WholeTrailers::default();
+            let mut fed = 0;
+            feed(&mut kawa, &message, &mut fed, usize::MAX);
+            assert_eq!(fed, message.len() - trailers.len() + cut);
+            assert!(kawa.storage.is_full());
+
+            kawa.prepare(&mut converter);
+            let mut sent = write(&mut kawa, usize::MAX);
+            assert!(
+                !kawa.storage.is_full(),
+                "no room for what follows the first {cut} bytes of the trailers"
+            );
+
+            feed(&mut kawa, &message, &mut fed, usize::MAX);
+            kawa.prepare(&mut converter);
+            sent.extend_from_slice(&write(&mut kawa, usize::MAX));
+            assert!(kawa.is_terminated() && kawa.is_completed());
+            assert!(sent == message, "the response changed");
+        }
+    }
+}
+
+/// `consume` cannot see everything coming: the Buffer had room left when the last of the body
+/// left, and the trailers fill it before their end. A caller that makes room before it reads
+/// gets that end.
+///
+/// TO SEE THIS RED: make `Kawa::make_room` do nothing.
+#[test]
+fn trailers_that_fill_the_buffer_after_the_last_write_get_room() {
+    const CAPACITY: usize = 1_024;
+    let trailers = format!("X-First: 1\r\nX-Second: {}\r\n\r\n", "2".repeat(800));
+    let message = chunked_response(300, &trailers);
+    let mut made_room = 0;
+    for piece in 1..=CAPACITY {
+        let mut backing = vec![0u8; CAPACITY];
+        let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut backing)));
+        let mut converter = WholeTrailers::default();
+        let mut fed = 0;
+        let mut sent = Vec::new();
+        while fed < message.len() {
+            let was_full = kawa.storage.is_full();
+            kawa.make_room();
+            made_room += usize::from(was_full && !kawa.storage.is_full());
+            assert!(
+                feed(&mut kawa, &message, &mut fed, piece) > 0,
+                "no room for what follows the first {fed} bytes, read {piece} at a time"
+            );
+            if kawa.is_main_phase() {
+                kawa.prepare(&mut converter);
+            }
+            // There is no write when there is nothing to write.
+            if !kawa.out.is_empty() {
+                sent.extend_from_slice(&write(&mut kawa, usize::MAX));
+            }
+        }
+        assert!(kawa.is_terminated() && kawa.is_completed());
+        assert!(sent == message, "the response changed");
+    }
+    // The case must reach what it is about.
+    assert!(made_room > 0, "the trailers never filled the Buffer");
 }
 
 /// `Kawa::push_left` is what follows a `Buffer::shift`, whoever shifts: every Store that reads

@@ -5,11 +5,7 @@
 //! the rest of the byte stream begins. Used when Sōzu sits between two
 //! PROXY-aware peers and must preserve the original client identity.
 
-use std::{
-    cell::RefCell,
-    io::{ErrorKind, Write},
-    rc::Rc,
-};
+use std::{cell::RefCell, io::ErrorKind, rc::Rc};
 
 use mio::{Token, net::TcpStream};
 use nom::{Err, Offset};
@@ -22,11 +18,15 @@ use crate::{
     pool::Checkout,
     protocol::{
         pipe::{Pipe, WebSocketContext},
-        proxy_protocol::{expect::V2_FIXED_HEADER_LEN, header::ProxyAddr, parser::parse_v2_header},
+        proxy_protocol::{
+            header::ProxyAddr,
+            parser::{declared_len, parse_v2_header},
+        },
     },
     socket::{SocketHandler, SocketResult},
     sozu_command::ready::Ready,
     tcp::TcpListener,
+    transport::Transport,
 };
 
 /// Module-level prefix used on every log line emitted from this module when
@@ -64,15 +64,17 @@ macro_rules! log_context {
     }};
 }
 
-pub struct RelayProxyProtocol<Front: SocketHandler> {
+/// `S` is the connection of a TCP session, the same on both sides. See
+/// [`Transport`].
+pub struct RelayProxyProtocol<S: Transport> {
     cursor_header: usize,
     pub backend_readiness: Readiness,
     pub backend_token: Option<Token>,
-    pub backend: Option<TcpStream>,
+    pub backend: Option<S>,
     pub frontend_buffer: Checkout,
     pub frontend_readiness: Readiness,
     pub frontend_token: Token,
-    pub frontend: Front,
+    pub frontend: S,
     pub header_size: Option<usize>,
     pub request_id: Ulid,
     /// Parsed PROXY-v2 address pair captured from the inbound header.
@@ -85,15 +87,25 @@ pub struct RelayProxyProtocol<Front: SocketHandler> {
     pub addresses: Option<ProxyAddr>,
 }
 
-impl<Front: SocketHandler> RelayProxyProtocol<Front> {
+impl<S: SocketHandler> RelayProxyProtocol<S> {
+    pub fn front_socket(&self) -> &TcpStream {
+        self.frontend.socket_ref()
+    }
+
+    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
+        self.frontend.socket_mut()
+    }
+}
+
+impl<S: Transport> RelayProxyProtocol<S> {
     /// Instantiate a new RelayProxyProtocol SessionState with:
     /// - frontend_interest: READABLE | HUP | ERROR
     /// - frontend_event: EMPTY
     pub fn new(
-        frontend: Front,
+        frontend: S,
         frontend_token: Token,
         request_id: Ulid,
-        backend: Option<TcpStream>,
+        backend: Option<S>,
         front_buf: Checkout,
     ) -> Self {
         RelayProxyProtocol {
@@ -192,21 +204,16 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
                     // timer; reject it as `ExpectProxyProtocol::readable`
                     // does (`crates/lib/src/protocol/proxy_protocol/expect.rs`).
                     // Below that, bytes are still missing: keep reading.
-                    if data_len >= V2_FIXED_HEADER_LEN {
-                        let declared_total = V2_FIXED_HEADER_LEN
-                            + usize::from(u16::from_be_bytes([
-                                self.frontend_buffer.data()[V2_FIXED_HEADER_LEN - 2],
-                                self.frontend_buffer.data()[V2_FIXED_HEADER_LEN - 1],
-                            ]));
-                        if data_len >= declared_total {
-                            error!(
-                                "{} proxy protocol header is incomplete at its declared length ({} bytes), closing the connection",
-                                log_context!(self),
-                                declared_total
-                            );
-                            incr!(names::proxy_protocol::ERRORS);
-                            return SessionResult::Close;
-                        }
+                    if let Some(declared_total) = declared_len(self.frontend_buffer.data())
+                        && data_len >= declared_total
+                    {
+                        error!(
+                            "{} proxy protocol header is incomplete at its declared length ({} bytes), closing the connection",
+                            log_context!(self),
+                            declared_total
+                        );
+                        incr!(names::proxy_protocol::ERRORS);
+                        return SessionResult::Close;
                     }
                     return SessionResult::Continue;
                 }
@@ -298,7 +305,7 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
                 );
                 let offered = remaining.min(buffered.len());
 
-                match socket.write(&buffered[..offered]) {
+                match socket.raw_write(&buffered[..offered]) {
                     Ok(0) => {
                         // A zero-length write moves no byte: `cursor_header`
                         // would not advance, the `cursor_header >= header_size`
@@ -323,7 +330,7 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
                         // unsent header tail.
                         debug_assert!(
                             sz <= offered,
-                            "socket.write cannot send more than the bytes it was offered"
+                            "raw_write cannot send more than the bytes it was offered"
                         );
                         let cursor_before = self.cursor_header;
                         self.cursor_header += sz;
@@ -401,23 +408,15 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
         SessionResult::Continue
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
-    }
-
-    pub fn back_socket(&self) -> Option<&TcpStream> {
+    pub fn back_socket(&self) -> Option<&S> {
         self.backend.as_ref()
     }
 
-    pub fn back_socket_mut(&mut self) -> Option<&mut TcpStream> {
+    pub fn back_socket_mut(&mut self) -> Option<&mut S> {
         self.backend.as_mut()
     }
 
-    pub fn set_back_socket(&mut self, socket: TcpStream) {
+    pub fn set_back_socket(&mut self, socket: S) {
         self.backend = Some(socket);
     }
 
@@ -433,7 +432,7 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
         mut self,
         back_buf: Checkout,
         listener: Rc<RefCell<TcpListener>>,
-    ) -> Pipe<Front, TcpListener> {
+    ) -> Pipe<S, TcpListener, S> {
         let backend_socket = self.backend.take().unwrap();
         // Same rationale as `ExpectProxyProtocol::into_pipe`: prefer the
         // PROXY-v2 source over the TCP `peer_addr`. In Relay mode the
@@ -448,7 +447,7 @@ impl<Front: SocketHandler> RelayProxyProtocol<Front> {
             .addresses
             .as_ref()
             .and_then(|pa| pa.source())
-            .or_else(|| self.front_socket().peer_addr().ok());
+            .or_else(|| self.frontend.peer_addr());
 
         let mut pipe = Pipe::new(
             back_buf,
@@ -514,6 +513,7 @@ mod relay_test {
     use crate::{
         pool::Pool,
         protocol::proxy_protocol::header::{Command, HeaderV2},
+        transport::MemoryTransport,
     };
 
     /// Address pair the upfront middleware encapsulates. Under
@@ -840,7 +840,7 @@ mod relay_test {
 
     /// The wedge. `readable` used to `consume(sz)` everything it had just read
     /// -- the header included -- leaving `back_writable` looping on
-    /// `socket.write(&[])`, which a connected non-blocking socket answers
+    /// `socket.raw_write(&[])`, which a connected non-blocking socket answers
     /// `Ok(0)` forever: `cursor_header += 0` never reaches `header_size`, the
     /// only other exit is the `Err` arm, and the worker spins at 100% CPU with
     /// its event loop starved. `MAX_LOOP_ITERATIONS` bounds the OUTER dispatch
@@ -851,7 +851,7 @@ mod relay_test {
     /// alone now stops the wedge -- that redundancy is the point. In `readable`
     /// re-add `self.frontend_buffer.consume(sz);` immediately after
     /// `self.header_size = Some(read_sz);`, AND delete the `Ok(0)` arm from
-    /// `back_writable`'s `match socket.write(..)`. That is the original defect
+    /// `back_writable`'s `match socket.raw_write(..)`. That is the original defect
     /// exactly, and `back_writable` then never returns, failing this test on
     /// its 5s deadline. Re-adding the `consume` on its own leaves this test
     /// GREEN: the empty-buffer write lands in the `Ok(0)` arm, which yields --
@@ -862,6 +862,50 @@ mod relay_test {
             run_relay_pass(wire_header(), false, Duration::from_secs(5)).is_some(),
             "back_writable did not return within 5s: this is the remote-triggerable worker wedge"
         );
+    }
+
+    /// No socket is needed to relay a header: cut every three bytes on its way in
+    /// and every five on its way out, it reaches the backend whole and once, and
+    /// the payload behind it stays for the pipe.
+    #[test]
+    fn a_header_relayed_in_memory_leaves_the_payload_for_the_pipe() {
+        setup_test_logger!();
+        let mut pool = Pool::with_capacity(1, 1, 16_384);
+        let mut relay = RelayProxyProtocol::new(
+            MemoryTransport::default(),
+            Token(0),
+            Ulid::generate(),
+            Some(MemoryTransport::default()),
+            pool.checkout().expect("the pool must hand out a buffer"),
+        );
+        let mut metrics = SessionMetrics::new(None);
+
+        let header = wire_header();
+        let payload = b"payload";
+        for arrived in [&header[..], payload].concat().chunks(3) {
+            relay.frontend.arrived.extend(arrived);
+            relay.frontend_readiness.event.insert(Ready::READABLE);
+            assert_eq!(relay.readable(&mut metrics), SessionResult::Continue);
+        }
+        assert_eq!(
+            relay.addresses.as_ref().and_then(ProxyAddr::source),
+            Some(header_src())
+        );
+
+        let mut writes = 0;
+        loop {
+            relay.back_socket_mut().expect("a backend").room = 5;
+            relay.backend_readiness.event.insert(Ready::WRITABLE);
+            let result = relay.back_writable(&mut metrics);
+            writes += 1;
+            if result == SessionResult::Upgrade {
+                break;
+            }
+            assert_eq!(result, SessionResult::Continue);
+            assert!(writes <= header.len(), "the header never ends");
+        }
+        assert_eq!(relay.back_socket().expect("a backend").sent, header);
+        assert_eq!(relay.frontend_buffer.data(), payload);
     }
 
     /// The correctness half. A `RelayHeader` cluster exists precisely so the
@@ -947,7 +991,7 @@ mod relay_test {
     /// `expect.rs::readable` does the same on a zero-length read.
     ///
     /// To SEE THIS RED: delete the `Ok(0)` arm from `back_writable`'s
-    /// `match socket.write(..)`, folding it back into `Ok(sz)`.
+    /// `match socket.raw_write(..)`, folding it back into `Ok(sz)`.
     /// `cursor_header += 0` then never reaches `header_size` and this test
     /// fails on its 5s deadline.
     #[test]

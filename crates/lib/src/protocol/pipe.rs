@@ -20,12 +20,15 @@ use sozu_command::{
 };
 
 use crate::metrics::names;
+// By its module, not by name: with `SocketHandler` in scope too, a method the
+// two traits share would be ambiguous on a concrete socket.
+use crate::transport;
 use crate::{
     L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics, SessionResult, StateResult,
     backends::Backend,
     pool::Checkout,
     protocol::{SessionState, http::parser::Method, mux::drain_tls_close_notify},
-    socket::{SocketHandler, SocketResult, TransportProtocol, stats::socket_rtt},
+    socket::{SocketHandler, SocketResult, TransportProtocol},
     sozu_command::ready::Ready,
     timer::TimeoutContainer,
 };
@@ -87,7 +90,12 @@ pub enum WebSocketContext {
     Tcp,
 }
 
-pub struct Pipe<Front: SocketHandler, L: ListenerHandler> {
+/// `Front` and `Back` are the two connections, see [`transport::Transport`].
+pub struct Pipe<
+    Front: transport::Transport,
+    L: ListenerHandler,
+    Back: transport::Transport = TcpStream,
+> {
     backend_buffer: Checkout,
     backend_id: Option<String>,
     /// Routed cluster lifetime inherited from an HTTP request or TCP session
@@ -100,7 +108,7 @@ pub struct Pipe<Front: SocketHandler, L: ListenerHandler> {
     /// `getpeername(2)` once per session.
     backend_address: Option<SocketAddr>,
     pub backend_readiness: Readiness,
-    backend_socket: Option<TcpStream>,
+    backend_socket: Option<Back>,
     backend_status: ConnectionStatus,
     backend_token: Option<Token>,
     pub backend: Option<Rc<RefCell<Backend>>>,
@@ -142,13 +150,26 @@ pub struct Pipe<Front: SocketHandler, L: ListenerHandler> {
     tags_key: Option<String>,
     /// Kernel-pipe pair used for zero-copy `splice(2)` forwarding on
     /// `Protocol::TCP` listeners. Allocated lazily in `new()` and
-    /// `None` for WebSocket-after-upgrade paths or when allocation
+    /// `None` for WebSocket-after-upgrade paths, for a frontend without a
+    /// descriptor ([`transport::Transport::descriptor`]) or when allocation
     /// failed (caller falls back to the buffered path).
     #[cfg(all(target_os = "linux", feature = "splice"))]
     splice_pipe: Option<SplicePipe>,
 }
 
-impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
+impl<Front: SocketHandler, L: ListenerHandler, Back: transport::Transport> Pipe<Front, L, Back> {
+    pub fn front_socket(&self) -> &TcpStream {
+        self.frontend.socket_ref()
+    }
+
+    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
+        self.frontend.socket_mut()
+    }
+}
+
+impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport>
+    Pipe<Front, L, Back>
+{
     /// Instantiate a new Pipe SessionState with:
     ///
     /// - frontend_interest: READABLE | WRITABLE | HUP | ERROR
@@ -161,7 +182,7 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
     pub fn new(
         backend_buffer: Checkout,
         backend_id: Option<String>,
-        backend_socket: Option<TcpStream>,
+        backend_socket: Option<Back>,
         backend: Option<Rc<RefCell<Backend>>>,
         container_backend_timeout: Option<TimeoutContainer>,
         container_frontend_timeout: Option<TimeoutContainer>,
@@ -175,7 +196,7 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
         request_id: Ulid,
         session_address: Option<SocketAddr>,
         websocket_context: WebSocketContext,
-    ) -> Pipe<Front, L> {
+    ) -> Self {
         let frontend_status = ConnectionStatus::Normal;
         let backend_status = if backend_socket.is_none() {
             ConnectionStatus::Closed
@@ -184,6 +205,12 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
         };
 
         let backend_address = backend.as_ref().map(|backend| backend.borrow().address);
+        #[cfg(all(target_os = "linux", feature = "splice"))]
+        let splice_pipe = if protocol == Protocol::TCP && frontend.descriptor().is_some() {
+            SplicePipe::new()
+        } else {
+            None
+        };
         let mut session = Pipe {
             backend_buffer,
             backend_id,
@@ -221,11 +248,7 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
             tls_alpn: None,
             tags_key: None,
             #[cfg(all(target_os = "linux", feature = "splice"))]
-            splice_pipe: if protocol == Protocol::TCP {
-                SplicePipe::new()
-            } else {
-                None
-            },
+            splice_pipe,
         };
 
         session.arm_inherited_buffer_writes();
@@ -285,29 +308,27 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
         self.tls_alpn = alpn;
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
     /// The frontend socket handler itself, for what only it knows how to
     /// record: `FrontRustls::readiness_delivered` (`crates/lib/src/https.rs`).
     pub fn front_socket_handler_mut(&mut self) -> &mut Front {
         &mut self.frontend
     }
 
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
+    /// The frontend connection, for a session that knows no more about it than a
+    /// pipe does. See [`Self::front_socket`] for the socket under it.
+    pub fn front_transport(&self) -> &Front {
+        &self.frontend
     }
 
-    pub fn back_socket(&self) -> Option<&TcpStream> {
+    pub fn back_socket(&self) -> Option<&Back> {
         self.backend_socket.as_ref()
     }
 
-    pub fn back_socket_mut(&mut self) -> Option<&mut TcpStream> {
+    pub fn back_socket_mut(&mut self) -> Option<&mut Back> {
         self.backend_socket.as_mut()
     }
 
-    pub fn set_back_socket(&mut self, socket: TcpStream) {
+    pub fn set_back_socket(&mut self, socket: Back) {
         self.backend_socket = Some(socket);
         self.backend_status = ConnectionStatus::Normal;
     }
@@ -361,8 +382,7 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
     }
 
     pub fn get_session_address(&self) -> Option<SocketAddr> {
-        self.session_address
-            .or_else(|| self.frontend.socket_ref().peer_addr().ok())
+        self.session_address.or_else(|| self.frontend.peer_addr())
     }
 
     /// The address recorded when the backend was chosen, without a
@@ -410,8 +430,8 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
             protocol: self.protocol_string(),
             endpoint,
             tags: listener.get_tags(tags_key),
-            client_rtt: socket_rtt(self.front_socket()),
-            server_rtt: self.backend_socket.as_ref().and_then(socket_rtt),
+            client_rtt: self.frontend.rtt(),
+            server_rtt: self.backend_socket.as_ref().and_then(transport::Transport::rtt),
             service_time: metrics.service_time(),
             response_time: metrics.backend_response_time(),
             request_time: metrics.request_time(),
@@ -1286,7 +1306,10 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
         let pending_before = self.splice_in_pending();
         let bin_before = metrics.bin;
         let pipe_write_end = self.splice_pipe.as_ref().unwrap().in_pipe[1];
-        let (sz, res) = splice::splice_in(self.frontend.socket_ref(), pipe_write_end, capacity);
+        let (sz, res) = match self.frontend.descriptor() {
+            Some(f) => splice::splice_in(f, pipe_write_end, capacity),
+            None => return SessionResult::Continue,
+        };
         // `splice_in` is asked for at most `capacity` bytes, so the kernel can
         // never report moving more than that in one call. We deliberately do
         // NOT assert `in_pipe_pending <= capacity`: a kernel pipe buffers well
@@ -1422,8 +1445,10 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
             }
 
             let pipe_read_end = self.splice_pipe.as_ref().unwrap().out_pipe[0];
-            let (current_sz, current_res) =
-                splice::splice_out(pipe_read_end, self.frontend.socket_ref(), pending);
+            let (current_sz, current_res) = match self.frontend.descriptor() {
+                Some(f) => splice::splice_out(pipe_read_end, f, pending),
+                None => break,
+            };
             // `splice_out` was asked for `pending` bytes and can drain no more
             // than the pipe holds; draining more than `pending` would underflow
             // `out_pipe_pending` below.
@@ -1547,7 +1572,9 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
             }
 
             let pipe_read_end = self.splice_pipe.as_ref().unwrap().in_pipe[0];
-            let (current_sz, current_res) = match self.backend_socket.as_ref() {
+            let backend = self.backend_socket.as_ref();
+            let (current_sz, current_res) = match backend.and_then(transport::Transport::descriptor)
+            {
                 Some(b) => splice::splice_out(pipe_read_end, b, pending),
                 None => break,
             };
@@ -1643,7 +1670,8 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
         let pending_before = self.splice_out_pending();
         let backend_bin_before = metrics.backend_bin;
         let pipe_write_end = self.splice_pipe.as_ref().unwrap().out_pipe[1];
-        let (size, remaining) = match self.backend_socket.as_ref() {
+        let backend = self.backend_socket.as_ref();
+        let (size, remaining) = match backend.and_then(transport::Transport::descriptor) {
             Some(b) => splice::splice_in(b, pipe_write_end, capacity),
             None => return SessionResult::Continue,
         };
@@ -1776,7 +1804,9 @@ impl<Front: SocketHandler, L: ListenerHandler> Pipe<Front, L> {
     }
 }
 
-impl<Front: SocketHandler, L: ListenerHandler> SessionState for Pipe<Front, L> {
+impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport> SessionState
+    for Pipe<Front, L, Back>
+{
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
@@ -1981,12 +2011,7 @@ impl<Front: SocketHandler, L: ListenerHandler> SessionState for Pipe<Front, L> {
 
     fn print_state(&self, context: &str) {
         error!(
-            "\
-{} {} Session(Pipe)
-\tFrontend:
-\t\ttoken: {:?}\treadiness: {:?}
-\tBackend:
-\t\ttoken: {:?}\treadiness: {:?}",
+            "{} {} Session(Pipe) frontend: token: {:?}, readiness: {:?}, backend: token: {:?}, readiness: {:?}",
             log_context!(self),
             context,
             self.frontend_token,
@@ -2001,6 +2026,15 @@ impl<Front: SocketHandler, L: ListenerHandler> SessionState for Pipe<Front, L> {
         self.cluster_id.as_deref().is_some_and(|cluster_id| {
             target.matches(cluster_id, self.backend_id.as_deref(), self.backend_address)
         })
+    }
+
+    /// One buffer per direction, for as long as the pipe lives.
+    fn pool_buffers(&self) -> usize {
+        2
+    }
+
+    fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
+        0
     }
 }
 
@@ -2164,6 +2198,86 @@ mod tests {
         );
 
         drop(backend_peer);
+    }
+
+    /// A pipe needs no socket on either side. It moves every byte once and in
+    /// order between two connections held in memory, whatever the size of what
+    /// arrives and of the room there is, and it closes when both have ended. They
+    /// have no descriptor, so a build with `splice` goes through the buffers here
+    /// too.
+    #[test]
+    fn a_pipe_relays_between_connections_held_in_memory() {
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let address = "127.0.0.1:0".parse().expect("test address");
+        let mut pipe = Pipe::new(
+            pool.checkout().expect("backend buffer"),
+            None,
+            Some(transport::MemoryTransport::default()),
+            None,
+            None,
+            None,
+            None,
+            pool.checkout().expect("frontend buffer"),
+            Token(0),
+            transport::MemoryTransport::default(),
+            Rc::new(RefCell::new(TestListener { address })),
+            Protocol::TCP,
+            Ulid::generate(),
+            Ulid::generate(),
+            None,
+            WebSocketContext::Tcp,
+        );
+        pipe.set_back_token(Token(1));
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+
+        let request = b"the client speaks, three bytes at a time";
+        for arrived in request.chunks(3) {
+            pipe.frontend.arrived.extend(arrived);
+            pipe.frontend_readiness.event.insert(Ready::READABLE);
+            assert_eq!(pipe.readable(&mut metrics), SessionResult::Continue);
+            while pipe.frontend_buffer.available_data() > 0 {
+                pipe.back_socket_mut().expect("a backend").room += 2;
+                pipe.backend_readiness.event.insert(Ready::WRITABLE);
+                assert_eq!(pipe.backend_writable(&mut metrics), SessionResult::Continue);
+            }
+        }
+        assert_eq!(pipe.back_socket().expect("a backend").sent, request);
+
+        let response = b"the backend answers, five bytes at a time";
+        for arrived in response.chunks(5) {
+            let backend = pipe.back_socket_mut().expect("a backend");
+            backend.arrived.extend(arrived);
+            pipe.backend_readiness.event.insert(Ready::READABLE);
+            assert_eq!(pipe.backend_readable(&mut metrics), SessionResult::Continue);
+            while pipe.backend_buffer.available_data() > 0 {
+                pipe.frontend.room += 2;
+                pipe.frontend_readiness.event.insert(Ready::WRITABLE);
+                assert_eq!(pipe.writable(&mut metrics), SessionResult::Continue);
+            }
+        }
+        assert_eq!(pipe.frontend.sent, response);
+        assert_eq!(
+            (metrics.bin, metrics.backend_bout),
+            (request.len(), request.len())
+        );
+        assert_eq!(
+            (metrics.backend_bin, metrics.bout),
+            (response.len(), response.len())
+        );
+
+        pipe.back_socket_mut().expect("a backend").ended = true;
+        pipe.backend_readiness
+            .event
+            .insert(Ready::READABLE | Ready::HUP);
+        pipe.frontend.ended = true;
+        pipe.frontend_readiness
+            .event
+            .insert(Ready::READABLE | Ready::HUP);
+        let ends = [
+            pipe.backend_readable(&mut metrics),
+            pipe.readable(&mut metrics),
+        ];
+        assert!(ends.contains(&SessionResult::Close), "{ends:?}");
     }
 
     #[test]
@@ -3602,9 +3716,17 @@ mod tests {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("Pipe::ready never asks the proxy")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+            unreachable!("Pipe::ready never asks the proxy")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut crate::socket::SessionTcpStream,
             _token: Token,
             _interest: mio::Interest,
         ) -> Result<(), std::io::Error> {
@@ -3938,6 +4060,7 @@ mod tests {
                     session_ulid: Ulid::generate(),
                     configured_peer: None,
                     recv_memory: crate::socket::RecvMemory::default(),
+                    bytes_sent: 0,
                 },
                 listener,
                 Protocol::HTTPS,

@@ -94,7 +94,7 @@ pub struct Batch {
     /// limit to the size of a batch, (in bytes)
     #[serde(rename = "max-size")]
     pub max_size: u64,
-    /// maximum time to wait before sending a batch, when no new request is incoming
+    /// maximum time that a request waits in a batch before it is sent, (in seconds)
     #[serde(rename = "max-wait-time")]
     pub max_wait_time: u64,
 }

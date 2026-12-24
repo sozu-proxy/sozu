@@ -32,7 +32,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::SocketAddr,
     os::unix::io::{AsRawFd, RawFd},
     rc::Rc,
@@ -55,6 +55,7 @@ use crate::{
     CachedTags, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
     SessionIsToBeClosed,
     backends::BackendMap,
+    clock,
     pool::Pool,
     protocol::udp::{
         CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
@@ -66,7 +67,8 @@ use crate::{
 };
 
 mod health;
-pub use health::UdpHealthChecker;
+use health::unusable_values;
+pub use health::{UdpHealthChecker, UdpHealthSettings, UdpProbeNetwork};
 
 /// Per-session log envelope (tag `UDP`). The colored output uses the unified
 /// scheme: bold bright-white protocol label, light-grey keyword, gray keys and
@@ -561,7 +563,35 @@ pub struct UdpProxy {
     /// Endpoint-bound active health prober (TCP probe + hysteresis +
     /// fail-open). Driven from the server event loop via
     /// [`UdpProxy::health_poll`] / [`UdpProxy::health_ready`].
-    health: UdpHealthChecker,
+    health: UdpHealthChecker<Registry>,
+}
+
+/// The datagrams of the UDP probes, on the sockets the flows use
+/// ([`udp_connect`]) and watched by the event loop. The connections of their
+/// companion TCP probes are those of every other health check: see
+/// `Network for Registry` in `crates/lib/src/backends.rs`.
+impl UdpProbeNetwork for Registry {
+    type Datagram = UdpSocket;
+
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
+        udp_connect(address).map_err(io::Error::other)
+    }
+
+    fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
+        self.register(socket, token, Interest::READABLE)
+    }
+
+    fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
+        self.deregister(socket)
+    }
+
+    fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
+        socket.send(payload)
+    }
+
+    fn recv(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<usize> {
+        socket.recv(buffer)
+    }
 }
 
 impl UdpProxy {
@@ -614,7 +644,11 @@ impl UdpProxy {
     /// cluster, and silently skipped health probing whenever the worker was
     /// out of descriptors (`EMFILE`).
     pub fn health_poll(&mut self) {
-        self.health.poll(&self.backends, &self.registry);
+        // The clock is read only when there is something to give it to.
+        if !self.health.is_idle() {
+            self.health
+                .poll(&self.backends, &self.registry, clock::now());
+        }
     }
 
     /// Record mio readiness for a UDP health-probe socket.
@@ -705,7 +739,7 @@ impl UdpProxy {
         self.listeners.remove(&token);
         self.cluster_for_listener.remove(&token);
         if let Some(session) = self.listener_sessions.remove(&token) {
-            session.borrow_mut().close_all_flows(Instant::now());
+            session.borrow_mut().close_all_flows(clock::now());
         }
         self.managers.remove(&token);
         self.fronts
@@ -747,7 +781,7 @@ impl UdpProxy {
                 };
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(cfg)),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -764,7 +798,7 @@ impl UdpProxy {
                 true
             }
         });
-        let now = Instant::now();
+        let now = clock::now();
         for token in removed_tokens {
             self.cluster_for_listener.remove(&token);
             // Drive per-flow teardown THROUGH the manager (emits FlowEvicted +
@@ -949,7 +983,7 @@ impl UdpProxy {
         // `close_all` also resets its flow table, keeping manager and shell
         // consistent for a later reactivate).
         if let Some(session) = self.listener_sessions.remove(&token) {
-            session.borrow_mut().close_all_flows(Instant::now());
+            session.borrow_mut().close_all_flows(clock::now());
         }
         Ok((token, taken))
     }
@@ -1034,7 +1068,7 @@ impl UdpProxy {
             .map(|(t, _)| *t)
             && let Some(mgr) = self.managers.get(&token)
         {
-            let now = Instant::now();
+            let now = clock::now();
             let (cfg, max_flows, max_rx) = {
                 let l = listener.borrow();
                 (
@@ -1113,7 +1147,7 @@ impl UdpProxy {
                 };
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(cfg)),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -1135,7 +1169,7 @@ impl UdpProxy {
             if let Some(mgr) = self.managers.get(&token) {
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig::default())),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -1201,11 +1235,22 @@ impl UdpProxy {
 
         // 1b. Health settings from the cluster's `udp.health` block, if any.
         // Mode HEALTH_OFF / no health block disables probing for this cluster.
-        self.health.set_cluster(
-            &cluster.cluster_id,
-            udp_health_settings(cluster),
-            &self.registry,
-        );
+        let settings = udp_health_settings(cluster);
+        let config = cluster.udp.as_ref().and_then(|udp| udp.health.as_ref());
+        if let Some(config) = config.filter(|_| settings.is_some()) {
+            for (key, value, instead) in unusable_values(config) {
+                warn!(
+                    "{} cluster {}: udp.health.{} = {} cannot be used, the probes use {} instead",
+                    log_module_context!(),
+                    cluster.cluster_id,
+                    key,
+                    value,
+                    instead
+                );
+            }
+        }
+        self.health
+            .set_cluster(&cluster.cluster_id, settings, &self.registry);
 
         // 1c. Cache the UDP knobs so a frontend added in EITHER order picks them
         // up via `cluster_config_for`. An `AddCluster` without a `udp` block
@@ -1231,7 +1276,7 @@ impl UdpProxy {
         // `cluster_config_for` now folds the cached knobs in, so the rebuild is
         // identical regardless of whether the frontend or the cluster came
         // first.
-        let now = Instant::now();
+        let now = clock::now();
         let tokens: Vec<Token> = self
             .cluster_for_listener
             .iter()
@@ -1285,7 +1330,7 @@ impl UdpProxy {
                     if let Some(mgr) = self.managers.get(&token) {
                         mgr.borrow_mut().handle_input(
                             ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig::default())),
-                            Instant::now(),
+                            clock::now(),
                         );
                     }
                 }
@@ -1307,7 +1352,7 @@ impl UdpProxy {
                 // teardown on soft-stop is the right graceful behavior (a stray
                 // in-flight reply may be lost, which is acceptable for a
                 // best-effort datagram proxy).
-                let now = Instant::now();
+                let now = clock::now();
                 for mgr in self.managers.values() {
                     mgr.borrow_mut()
                         .handle_input(ManagerInput::Config(ConfigEvent::Drain), now);
@@ -1329,7 +1374,7 @@ impl UdpProxy {
             }
             RequestType::HardStop(_) => {
                 info!("{} {} hard shutdown", log_module_context!(), message.id);
-                let now = Instant::now();
+                let now = clock::now();
                 // Drive teardown through each manager (FlowEvicted + CloseFlow
                 // per flow) so the active-flows gauge balances to zero before the
                 // managers are dropped below.
@@ -1398,7 +1443,7 @@ fn apply_udp_knobs(cfg: &mut ClusterConfig, udp: &sozu_command::proto::command::
 /// (`BackendMap::set_udp_health_prober`, `crates/lib/src/backends.rs`), so the reset
 /// of a cluster's backends that follows the loss of its HTTP/TCP health check
 /// leaves alone the `Backend.health` this prober writes.
-pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<health::UdpHealthSettings> {
+pub fn udp_health_settings(cluster: &Cluster) -> Option<UdpHealthSettings> {
     cluster.udp.as_ref().and_then(|udp| {
         udp.health.as_ref().and_then(|h| {
             let mode = h
@@ -1406,10 +1451,8 @@ pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<health::UdpHealth
                 .and_then(|m| sozu_command::proto::command::UdpHealthMode::try_from(m).ok());
             match mode {
                 Some(sozu_command::proto::command::UdpHealthMode::HealthOff) => None,
-                // TCP_PROBE (default when a health block is present) and
-                // UDP_PROBE both schedule the TCP-probe state machine; the
-                // app UDP-probe payload rides along for the secondary check.
-                _ => Some(health::UdpHealthSettings::from_proto(h)),
+                // A health block without a mode asks for a probe too.
+                _ => Some(UdpHealthSettings::from_proto(h)),
             }
         })
     })
@@ -1876,7 +1919,7 @@ impl UdpListenerSession {
             Some(&upstream_token),
             "flow_to_upstream must map the flow back to its upstream token"
         );
-        self.flow_started.insert(flow, Instant::now());
+        self.flow_started.insert(flow, clock::now());
         // The client source for this flow is the one currently in flight.
         let client = self.in_flight_client.unwrap_or(self.address);
         self.flow_endpoints.insert(flow, (client, Some(backend)));
@@ -2207,7 +2250,7 @@ impl UdpListenerSession {
             );
         }
         if let Some(started) = self.flow_started.remove(&flow) {
-            let duration = started.elapsed();
+            let duration = clock::now() - started;
             time!(names::udp::FLOW_DURATION, duration.as_millis());
         }
         let (client, backend) = self
@@ -2328,7 +2371,7 @@ impl ProxySession for UdpListenerSession {
         if !events.is_readable() {
             return;
         }
-        let now = Instant::now();
+        let now = clock::now();
         if token == self.listener_token {
             self.ingest_client(now);
         } else if self.upstream_to_flow.contains_key(&token) {
@@ -2344,7 +2387,7 @@ impl ProxySession for UdpListenerSession {
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
-        self.timeout_at(token, Instant::now())
+        self.timeout_at(token, clock::now())
     }
 
     fn close(&mut self) {
@@ -2354,7 +2397,7 @@ impl ProxySession for UdpListenerSession {
         // proxy-driven `close_all_flows`. In the common path
         // (`close_all_flows` already ran) the manager has no live flows, so this
         // is a cheap no-op. Also cancels the residual idle timer.
-        self.close_all_flows(Instant::now());
+        self.close_all_flows(clock::now());
         // Any leftover egress queues / shell maps are dropped here (the per-flow
         // ones were already freed by the manager-driven close above; this only
         // resets the client-return queue, which is not flow-state).
@@ -2378,7 +2421,7 @@ impl ProxySession for UdpListenerSession {
         // returns `now`) so the `zombie_check` (which has no listener-protocol
         // exclusion) never reaps a quiet UDP listener. Per-flow idle reaping is
         // handled by the manager's timer wheel, not the zombie sweep.
-        Instant::now()
+        clock::now()
     }
 
     fn print_session(&self) {

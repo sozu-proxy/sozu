@@ -305,19 +305,72 @@ stream there, and moved only by the backend connection. `Stream::split` and
                                    kawa.out ──write──▶ Socket
 ```
 
-- **Inbound**: `parser.rs` (nom) decodes binary frames. `pkawa.rs` decodes HPACK headers
-  into Kawa blocks. DATA payloads are zero-copy slices into the stream's storage buffer.
-- **Outbound**: `converter.rs` (`H2BlockConverter`) encodes Kawa blocks into H2 frames.
-  HPACK encoding uses the in-tree sans-io `hpack::Encoder`. Large header blocks are automatically split
+- **Inbound**: `kawa::h2::parser` (nom) decodes binary frames. `kawa::h2::headers` decodes HPACK
+  headers into Kawa blocks, called by `pkawa.rs`. DATA payloads are zero-copy slices into the stream's storage buffer.
+- **Outbound**: `kawa::h2::converter::H2BlockConverter` encodes Kawa blocks into H2 frames.
+  HPACK encoding uses `kawa::h2::hpack::Encoder`. Large header blocks are automatically split
   into HEADERS + CONTINUATION frames respecting `max_frame_size`.
 
 #### Module layout
+
+The wire format, with no state of the connection, is in `kawa`:
+
+```
+crates/kawa/src/protocol/h2/
+├── body.rs                  DATA payload → Kawa blocks, content-length check
+├── converter.rs             Kawa → H2 frame converter (H2BlockConverter), HPACK
+│                            encoding, HEADERS/CONTINUATION split
+├── header_block.rs          Owned accumulator for an in-progress HEADERS +
+│                            CONTINUATION field block
+├── headers.rs               Field block → Kawa message: HPACK decoding, pseudo-header
+│                            validation, trailers, RFC 9218 priority header parsing
+├── hpack/                   Sans-io RFC 7541 codec: decoder, encoder, dynamic table,
+│                            Huffman state machine computed at compile time
+├── parser.rs                H2 binary frame parser (nom), wire format constants
+├── serializer.rs            H2 frame header and control-frame serializer: SETTINGS,
+│                            PING, GOAWAY, RST_STREAM, WINDOW_UPDATE
+├── settings.rs              The settings of one side and their defaults
+└── transmit.rs              Vectored gather/confirm of one message's queued blocks,
+                             walk over the frames they hold
+```
+
+So are the edits of an HTTP/1.1 message that RFC 9110 §7.6.1 and §7.8 ask of an
+intermediary, which `HttpContext` (`crates/lib/src/protocol/kawa_h1/editor.rs`) runs:
+
+```
+crates/kawa/src/protocol/h1/
+├── connection.rs            Connection and the fields it nominates, Upgrade, h2c strip
+├── converter.rs             Kawa → HTTP/1.1 bytes
+├── framing.rs               What HTTP/1.1 cannot carry behind a head or a sized body,
+│                            and whether a close ends a body or truncates it
+├── parser/                  HTTP/1.1 bytes → Kawa blocks
+└── trailers.rs              Fields a parse added to the trailer section
+```
+
+The rest of `kawa` serves both versions:
+
+```
+crates/kawa/src/protocol/
+├── edit.rs                  Header lines removed, set and appended in a parsed head
+├── field.rs                 Names, tokens and comma-separated lists of fields
+├── method.rs                Method, and whether a request may be sent twice
+├── path.rs                  The paths a server may read in a request target
+├── response.rs              Interim or final response, statuses without content
+└── target.rs                Origin form of an absolute target, whether a path can
+                             be looked up
+```
+
+The router looks a request up under each reading of `path.rs`
+(`crates/lib/src/router/canonical_path.rs`).
+
+The multiplexer that uses the HTTP/2 part is in `sozu-lib`:
 
 ```
 crates/lib/src/protocol/mux/
 ├── mod.rs                   Mux session state (SessionState impl), shared Context,
 │                            ready() loop, backend dial and registration
-├── h1.rs                    ConnectionH1: the one active H1 stream, wired into Context
+├── h1.rs                    ConnectionH1: the one active H1 stream, wired into Context,
+│                            and H1Shell, which owns its socket
 ├── h2.rs                    ConnectionH2: RFC 9113 frame dispatch, settings and
 │                            connection state, edge-trigger discipline
 ├── h2_close.rs              Whether a connection may close or must keep draining
@@ -328,26 +381,19 @@ crates/lib/src/protocol/mux/
 │                            flood, MadeYouReset, PING/SETTINGS/empty-DATA rates
 ├── h2_flow_control.rs       Connection-level (stream 0) send window, receive
 │                            accounting, queued WINDOW_UPDATEs
-├── h2_header_reassembly.rs  Owned accumulator for an in-progress HEADERS +
-│                            CONTINUATION field block
 ├── h2_scheduler.rs          RFC 9218 priorities: which stream writes next, and
 │                            whether it may interleave
 ├── h2_stream_table.rs       Wire StreamId → GlobalStreamId map, RST dedupe,
 │                            per-stream liveness and stall caches
-├── h2_transmit.rs           Vectored gather/confirm of one stream's pending output
 ├── h2_write_pass.rs         Owned state and phase of one write_streams pass
-├── hpack/                   Sans-io RFC 7541 codec: decoder, encoder, dynamic table,
-│                            Huffman state machine computed at compile time
 ├── hpack_state.rs           Connection HPACK codec pair (RFC 7541) and its reusable
 │                            scratch buffers
-├── parser.rs                H2 binary frame parser (nom), wire format constants
-├── serializer.rs            H2 frame header and control-frame serializer
-│                            (cookie-factory): SETTINGS, PING, GOAWAY, RST_STREAM,
-│                            WINDOW_UPDATE
-├── converter.rs             Kawa → H2 frame converter (H2BlockConverter), HPACK
-│                            encoding, HEADERS/CONTINUATION split
-├── pkawa.rs                 H2 → Kawa converter, HPACK decoding, pseudo-header
-│                            validation, RFC 9218 priority header parsing
+├── parser.rs                The frame parser of kawa, with the MUX-PARSER log lines
+├── converter.rs             The converter of kawa, with its metric events and the
+│                            MUX-CONV log lines
+├── pkawa.rs                 The field block decoder of kawa, with the limits of the
+│                            listener, the trailer elisions, the rejection metrics
+│                            and the MUX-PKAWA log lines
 ├── connection.rs            Connection enum dispatching H1/H2, plus the two
 │                            Endpoint adaptors
 ├── router.rs                Backend connection map, reuse strategy, and
@@ -389,7 +435,7 @@ system calls and allocations is in `doc/lifetime_of_a_session.md`, and how those
   `GlobalStreamId`. Each `ConnectionH2` maps its H2 stream IDs to global IDs via
   `BTreeMap<StreamId, GlobalStreamId>`. This allows H2 frontend and H2 backend to reference
   the same stream without shared ownership.
-- **HPACK safety**: Decode callbacks (`pkawa.rs`) use fallible `write_all()` calls and
+- **HPACK safety**: Decode callbacks (`kawa::h2::headers`) use fallible `write_all()` calls and
   validate headers per RFC 9113 §8.2 (no uppercase, no connection-specific headers,
   pseudo-header ordering). Invalid headers trigger a stream reset, not a connection error.
 - **GoAway drain**: When a GoAway frame is received, the connection enters `draining` mode.

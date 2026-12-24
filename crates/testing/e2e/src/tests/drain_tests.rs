@@ -202,7 +202,7 @@ fn gauge_reaches(worker: &mut Worker, name: &str, expected: u64) -> bool {
 }
 
 /// `true` once the worker's event loop has returned, within `budget`.
-fn stops_within(worker: &Worker, budget: Duration) -> bool {
+pub(super) fn stops_within(worker: &Worker, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while !worker.server_job.is_finished() {
         if Instant::now() >= deadline {
@@ -216,7 +216,7 @@ fn stops_within(worker: &Worker, budget: Duration) -> bool {
 
 /// Join `worker`. One still running, which only a failed run leaves, is hard
 /// stopped first, so a failure does not hold the suite for a whole drain.
-fn reap(mut worker: Worker) -> bool {
+pub(super) fn reap(mut worker: Worker) -> bool {
     if !worker.server_job.is_finished() {
         worker.hard_stop();
     }

@@ -30,7 +30,26 @@ They are several configurable caps that trigger the sending of a batch:
 
 - a maximum number of requests per file
 - a maximum file size (should be under Sōzu's buffer size)
-- an maximum time to wait for new incoming requests before sending a batch
+- a maximum time to wait for new incoming requests before sending a batch,
+  in seconds
+
+### Acknowledging messages
+
+The connector acknowledges the messages of a batch once Sōzu has loaded it. The
+broker keeps the others and sends them again when the connector starts, so a
+batch survives a stop of the connector, and a Sōzu that restarts or cannot be
+reached at that moment. A failed batch stops the connector with an error:
+let your service manager restart it (`Restart=on-failure` with systemd).
+
+- When workers refuse some requests of a batch, Sōzu has applied the others and
+  would refuse the same ones again. The messages are acknowledged, and the
+  connector still stops with the error that Sōzu answered.
+- A request larger than what Sōzu reads in a state file
+  (`max_command_buffer_size`, and at least 200 000 bytes) would block every
+  message after it. It is logged and left out of the batch.
+- A Sōzu that restarts without the state it had (no `saved_state`, or
+  `automatic_state_save` off) does not get the batches of before its restart
+  again: the broker forgot them.
 
 ### Prometheus metrics
 

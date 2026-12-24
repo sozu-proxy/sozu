@@ -11,7 +11,7 @@ use std::{
 use mio::Token;
 use slab::Slab;
 
-use crate::server::TIMER;
+use crate::{clock, server::TIMER};
 
 // Conversion utilities
 mod convert {
@@ -96,7 +96,7 @@ pub struct TimeoutContainer {
     /// from "the wheel rounded down" needs the absolute instant the wheel
     /// itself does not keep. That is the whole purpose of this field: it is
     /// the mirror of what the wheel holds, not a second clock, and it is
-    /// stamped with [`Instant::now`] at exactly the sites that touch the
+    /// stamped with [`clock::now`] at exactly the sites that touch the
     /// wheel, so it cannot drift from the entry it describes.
     ///
     /// It is deliberately cleared by [`Self::triggered`]: the expiry that made
@@ -112,7 +112,7 @@ pub struct TimeoutContainer {
 /// from a configuration value, and a session that never times out is a far
 /// better outcome than a worker that aborts.
 fn deadline_from(duration: Duration) -> Instant {
-    let now = Instant::now();
+    let now = clock::now();
     now.checked_add(duration).unwrap_or(now)
 }
 
@@ -181,7 +181,7 @@ impl TimeoutContainer {
             TIMER.with(|timer| timer.borrow_mut().cancel_timeout(&timeout));
         }
 
-        let delay = deadline.saturating_duration_since(Instant::now());
+        let delay = deadline.saturating_duration_since(clock::now());
         let timeout = TIMER.with(|timer| timer.borrow_mut().set_timeout(delay, token));
 
         self.timeout = Some(timeout);
@@ -343,7 +343,7 @@ impl Builder {
 
     /// Build a `Timer` with the parameters set on this `Builder`.
     pub fn build<T>(self) -> Timer<T> {
-        self.build_at(Instant::now())
+        self.build_at(clock::now())
     }
 
     /// [`Self::build`], with tick 0 at `start` instead of the current instant:
@@ -397,7 +397,7 @@ impl<T> Timer<T> {
     ///
     /// When the timeout occurs, the given state becomes available via `poll`.
     pub fn set_timeout(&mut self, delay_from_now: Duration, state: T) -> Timeout {
-        self.set_timeout_from(Instant::now(), delay_from_now, state)
+        self.set_timeout_from(clock::now(), delay_from_now, state)
     }
 
     /// [`Self::set_timeout`], counting `delay_from_now` from the caller's
@@ -466,7 +466,7 @@ impl<T> Timer<T> {
         timeout: &Timeout,
         delay_from_now: Duration,
     ) -> Option<Timeout> {
-        self.reset_timeout_from(Instant::now(), timeout, delay_from_now)
+        self.reset_timeout_from(clock::now(), timeout, delay_from_now)
     }
 
     /// [`Self::reset_timeout`], counting `delay_from_now` from the caller's
@@ -509,7 +509,7 @@ impl<T> Timer<T> {
     /// The return value holds the state associated with the first expired
     /// timer, if any.
     pub fn poll(&mut self) -> Option<T> {
-        self.poll_at(Instant::now())
+        self.poll_at(clock::now())
     }
 
     /// [`Self::poll`] as of `now` rather than the current instant, so a test
@@ -1105,6 +1105,28 @@ mod test {
         assert!(container.deadline().is_some(), "re-armed after triggered");
         container.cancel();
         assert_eq!(container.deadline(), None, "cancel releases the deadline");
+    }
+
+    /// A simulation of an hour of idleness must not last an hour: the wheel of
+    /// a worker and the deadlines it holds follow the clock the simulation moves.
+    #[test]
+    fn the_wheel_of_a_worker_follows_its_clock() {
+        let token = Token(7);
+        let hour = Duration::from_secs(3600);
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::UNIX_EPOCH);
+        let mut wheel: Timer<Token> = Timer::default();
+
+        let mut container = TimeoutContainer::new_empty(hour);
+        container.set(token);
+        assert_eq!(container.deadline(), Some(clock::now() + hour));
+        container.cancel();
+
+        wheel.set_timeout(hour, token);
+        assert_eq!(wheel.poll(), None, "no time has passed");
+        clock.advance(hour - Duration::from_secs(1));
+        assert_eq!(wheel.poll(), None, "a second is missing");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(wheel.poll(), Some(token));
     }
 
     const TICK: u64 = 100;

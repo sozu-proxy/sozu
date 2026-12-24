@@ -161,15 +161,19 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         }
         RequestType::RemoveListener(remove) => {
             let proxy = ListenerType::try_from(remove.proxy).ok()?;
-            format!("listener:{proxy:?}:{}", remove.listener_key())
+            listener_rollback_key(proxy, &remove.listener_key())
         }
         RequestType::DeactivateListener(deactivate) => {
             let proxy = ListenerType::try_from(deactivate.proxy).ok()?;
-            format!("listener:{proxy:?}:{}", deactivate.listener_key())
+            listener_rollback_key(proxy, &deactivate.listener_key())
         }
         _ => return None,
     };
     Some(key)
+}
+
+fn listener_rollback_key(proxy: ListenerType, key: &ListenerKey) -> String {
+    format!("listener:{proxy:?}:{key}")
 }
 
 /// Why a UDP cluster and a backend with a `unix_path` never meet in the state.
@@ -819,6 +823,69 @@ impl ConfigState {
             .into_iter()
             .flat_map(|address| self.certificate_add_requests_for_address(address))
             .collect()
+    }
+
+    /// The listener that `request` changes, under the name that [`rollback_key`]
+    /// gives to the inverse of its addition, once this state has accepted it. `None`
+    /// for an order on another kind of object.
+    ///
+    /// Such an order can have no inverse: the activation of a listener that listens
+    /// already, a patch, a removal. Once a worker has applied it, the listener is
+    /// there, or is gone, whatever became of the older orders.
+    pub fn changed_listener(&self, request: &RequestType) -> Option<String> {
+        let (proxy, key) = match request {
+            RequestType::ActivateListener(activate) => (
+                ListenerType::try_from(activate.proxy).ok()?,
+                activate.listener_key(),
+            ),
+            RequestType::DeactivateListener(deactivate) => (
+                ListenerType::try_from(deactivate.proxy).ok()?,
+                deactivate.listener_key(),
+            ),
+            RequestType::RemoveListener(remove) => (
+                ListenerType::try_from(remove.proxy).ok()?,
+                remove.listener_key(),
+            ),
+            RequestType::UpdateHttpListener(patch) => (
+                ListenerType::Http,
+                listener_key_for_update(
+                    &self.http_listeners,
+                    patch.address.into(),
+                    ObjectKind::HttpListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateHttpsListener(patch)
+            | RequestType::UpdateHttpsListenerWithClientAuth(patch) => (
+                ListenerType::Https,
+                listener_key_for_update(
+                    &self.https_listeners,
+                    patch.address.into(),
+                    ObjectKind::HttpsListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateTcpListener(patch) => (
+                ListenerType::Tcp,
+                listener_key_for_update(
+                    &self.tcp_listeners,
+                    patch.address.into(),
+                    ObjectKind::TcpListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateUdpListener(patch) => (
+                ListenerType::Udp,
+                listener_key_for_update(
+                    &self.udp_listeners,
+                    patch.address.into(),
+                    ObjectKind::UdpListener,
+                )
+                .ok()?,
+            ),
+            _ => return None,
+        };
+        Some(listener_rollback_key(proxy, &key))
     }
 
     /// Capture the compensating request that restores this exact state if
@@ -2923,11 +2990,23 @@ impl ConfigState {
         }
 
         let mut metadata = self.take_certificate_metadata_for_state_change(replace_address);
+        // Nothing new: the certificate keeps its place, as it does in the
+        // resolver of a worker, which compares the effective expirations
+        // (`CertificateResolver::replace_certificate`, `crates/lib/src/tls.rs`).
+        // An override that says what the certificate says is recorded all the
+        // same, so that `diff` reaches the state it was asked for.
         let new_material_already_stored = stored_material_matches
             && metadata
                 .entries
-                .get(&new_fingerprint)
-                .is_some_and(|stored| stored.expired_at == replace.new_expired_at);
+                .get_mut(&new_fingerprint)
+                .is_some_and(|stored| {
+                    let expires_the_same =
+                        new_certificate.expires_the_same(stored.expired_at, replace.new_expired_at);
+                    if expires_the_same {
+                        stored.expired_at = replace.new_expired_at;
+                    }
+                    expires_the_same
+                });
 
         let certificates =
             self.certificates
@@ -3222,6 +3301,10 @@ impl ConfigState {
             )),
             "remove_tcp_frontend must leave no frontend matching the removed (address, sni, alpn)"
         );
+        // A cluster that lost its last frontend is one that never had any.
+        if after == 0 {
+            self.tcp_fronts.remove(front_to_remove.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3378,6 +3461,10 @@ impl ConfigState {
             !udp_frontends.iter().any(matches_removal),
             "remove_udp_frontend must leave no frontend matching the removed (address, tags)"
         );
+        // A cluster that lost its last frontend is one that never had any.
+        if after == 0 {
+            self.udp_fronts.remove(front_to_remove.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3606,6 +3693,10 @@ impl ConfigState {
                 .any(|b| b.backend_id == backend.backend_id && b.address == remove_address),
             "remove_backend must leave no backend matching (backend_id, address)"
         );
+        // A cluster that lost its last backend is one that never had any.
+        if after == 0 {
+            self.backends.remove(backend.cluster_id.as_str());
+        }
         Ok(())
     }
 
@@ -3715,7 +3806,8 @@ impl ConfigState {
         // empty `ConfigState` must reconstruct `self`'s maps exactly. This is
         // the property SaveState/LoadState and worker bootstrap depend on. We
         // compare the business maps only (not `request_counts`, which is
-        // bookkeeping mutated by `dispatch`).
+        // bookkeeping mutated by `dispatch`), without their empty lists
+        // (`non_empty`).
         #[cfg(debug_assertions)]
         {
             let mut replayed = ConfigState::new();
@@ -3727,13 +3819,15 @@ impl ConfigState {
             }
             debug_assert!(
                 replayed.clusters == self.clusters
-                    && replayed.backends == self.backends
+                    && non_empty(&replayed.backends) == non_empty(&self.backends)
                     && replayed.http_listeners == self.http_listeners
                     && replayed.https_listeners == self.https_listeners
                     && replayed.tcp_listeners == self.tcp_listeners
+                    && replayed.udp_listeners == self.udp_listeners
                     && replayed.http_fronts == self.http_fronts
                     && replayed.https_fronts == self.https_fronts
-                    && replayed.tcp_fronts == self.tcp_fronts
+                    && non_empty(&replayed.tcp_fronts) == non_empty(&self.tcp_fronts)
+                    && non_empty(&replayed.udp_fronts) == non_empty(&self.udp_fronts)
                     && replayed.certificates == self.certificates
                     && replayed.certificate_metadata == self.normalized_certificate_metadata(),
                 "replaying generate_requests into a fresh state must reproduce self"
@@ -4688,10 +4782,9 @@ impl ConfigState {
         // `dispatch`'s own invariant sweep runs on every step.
         //
         // Deliberate normalizations. Empty buckets: `backends`/`tcp_fronts` are
-        // compared after dropping them. `remove_backend`/`remove_tcp_frontend`
-        // leave an empty `Vec` under a cluster key, whereas `other` may have no
-        // key at all. An empty bucket emits no requests and is semantically
-        // equivalent to an absent one, so we normalize it away before comparing.
+        // compared after dropping them (`non_empty`). An empty bucket emits no
+        // requests and is semantically equivalent to an absent one, so we
+        // normalize it away before comparing.
         #[cfg(debug_assertions)]
         {
             let mut replayed = self.clone();
@@ -4702,12 +4795,6 @@ impl ConfigState {
                     "every request emitted by diff must replay cleanly onto self"
                 );
             }
-            let nonempty = |m: &BTreeMap<ClusterId, Vec<Backend>>| {
-                m.iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            };
             // TCP diff equality is set equality of complete `TcpFrontend` records, so a
             // pure permutation of one bucket emits no orders. Project each non-empty
             // bucket to a set of full records for this postcondition only; storage and
@@ -4725,7 +4812,7 @@ impl ConfigState {
             };
             debug_assert!(
                 replayed.clusters == other.clusters
-                    && nonempty(&replayed.backends) == nonempty(&other.backends)
+                    && non_empty(&replayed.backends) == non_empty(&other.backends)
                     && replayed.http_fronts == other.http_fronts
                     && replayed.https_fronts == other.https_fronts
                     && nonempty_tcp(&replayed.tcp_fronts) == nonempty_tcp(&other.tcp_fronts)
@@ -4754,10 +4841,14 @@ impl ConfigState {
             .map(|cluster_id| {
                 let mut hasher = DefaultHasher::new();
                 self.clusters.get(cluster_id).hash(&mut hasher);
-                if let Some(backends) = self.backends.get(cluster_id) {
+                // The state of an older main process can hold an empty list
+                // (`non_empty`), which the workers it starts do not have.
+                let backends = self.backends.get(cluster_id);
+                if let Some(backends) = backends.filter(|list| !list.is_empty()) {
                     backends.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
-                if let Some(tcp_fronts) = self.tcp_fronts.get(cluster_id) {
+                let tcp_fronts = self.tcp_fronts.get(cluster_id);
+                if let Some(tcp_fronts) = tcp_fronts.filter(|list| !list.is_empty()) {
                     tcp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
                 (cluster_id.to_owned(), hasher)
@@ -5407,12 +5498,13 @@ fn front_order_group(front: &HttpFrontend) -> String {
 }
 
 /// `hostname` spelled the way the worker's routing trie keys it: its literal
-/// labels ASCII-lowercased, because the router matches them
-/// case-insensitively, and its regex labels (`/…/`) verbatim, because the trie
-/// tells two regex segments apart by their source (`tree_hostname_to_ascii`,
-/// `crates/lib/src/router/mod.rs`; `TrieNode::insert_recursive`,
-/// `crates/lib/src/router/pattern_trie.rs`). A hostname without a regex label, or
-/// outside that grammar, which the trie refuses, is ASCII-lowercased whole.
+/// labels in ASCII ([`ascii_labels`]), because the router takes all the
+/// spellings of a name for one, and its regex labels (`/…/`) verbatim, because
+/// the trie tells two regex segments apart by their source
+/// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`;
+/// `TrieNode::insert_recursive`, `crates/lib/src/router/pattern_trie.rs`). A
+/// hostname without a regex label, or outside that grammar, which the trie
+/// refuses, is converted whole.
 ///
 /// A trailing dot is kept, although the trie keys `x.example.net.` under
 /// `x.example.net` (`tree_rule_key`, `crates/lib/src/router/mod.rs`): the two
@@ -5422,28 +5514,41 @@ fn front_order_group(front: &HttpFrontend) -> String {
 /// answer between them.
 fn trie_hostname(hostname: &str) -> String {
     if !hostname.contains('/') {
-        return hostname.to_ascii_lowercase();
+        return ascii_labels(hostname);
     }
     match trie_labels(hostname) {
         Some(labels) => labels
-            .iter()
-            .map(|(label, _)| label.as_str())
+            .into_iter()
+            .map(|(label, regex)| match regex {
+                true => label.to_owned(),
+                false => ascii_labels(label),
+            })
             .collect::<Vec<_>>()
             .join("."),
-        None => hostname.to_ascii_lowercase(),
+        None => ascii_labels(hostname),
     }
+}
+
+/// Literal `labels` as IDNA spells them in ASCII, which is how the router keys
+/// them: `xn--bcher-kva.test` for `bücher.test` and for `BÜCHER。test`. An ASCII
+/// name only loses its case. The router refuses a name that IDNA refuses, so
+/// what this one becomes orders nothing.
+fn ascii_labels(labels: &str) -> String {
+    if labels.is_ascii() {
+        return labels.to_ascii_lowercase();
+    }
+    idna::domain_to_ascii(labels).unwrap_or_else(|_| labels.to_ascii_lowercase())
 }
 
 /// The labels of `hostname`, left to right, each with whether it is a regex
 /// label, split as `tree_hostname_to_ascii` (`crates/lib/src/router/mod.rs`) splits
 /// them: a regex label runs from a `/` that starts a label to the next `/`, and
-/// may hold a `.`. A literal label is ASCII-lowercased, a regex label kept
-/// verbatim. `None` when `hostname` is not of that grammar: an empty
+/// may hold a `.`. `None` when `hostname` is not of that grammar: an empty
 /// hostname, a trailing `.`, an unclosed `/`, or a regex label followed by
 /// anything but a `.`.
-fn trie_labels(hostname: &str) -> Option<Vec<(String, bool)>> {
+fn trie_labels(hostname: &str) -> Option<Vec<(&str, bool)>> {
     let bytes = hostname.as_bytes();
-    let mut labels: Vec<(String, bool)> = Vec::new();
+    let mut labels: Vec<(&str, bool)> = Vec::new();
     let mut index = 0;
     loop {
         if index >= bytes.len() {
@@ -5459,12 +5564,7 @@ fn trie_labels(hostname: &str) -> Option<Vec<(String, bool)>> {
         };
         // `index` and `end` sit on an ASCII `/` or `.`, or at an end of the
         // string, so both are character boundaries.
-        let label = &hostname[index..end];
-        labels.push(if regex {
-            (label.to_owned(), true)
-        } else {
-            (label.to_ascii_lowercase(), false)
-        });
+        labels.push((&hostname[index..end], regex));
         index = end;
         if index == bytes.len() {
             break;
@@ -5501,17 +5601,17 @@ fn regex_segments(front: &HttpFrontend) -> Vec<String> {
     if front.position != RulePosition::Tree || !front.hostname.contains('/') {
         return Vec::new();
     }
-    let Some(labels) = trie_labels(&front.hostname) else {
+    let hostname = trie_hostname(&front.hostname);
+    // IDNA turns the last full stop of a name into the dot of its absolute
+    // form, which the trie does not hold.
+    let Some(labels) = trie_labels(hostname.strip_suffix('.').unwrap_or(&hostname)) else {
         return Vec::new();
     };
     let segments: Vec<String> = (0..labels.len())
         .rev()
         .filter(|start| labels[*start].1)
         .map(|start| {
-            let suffix: Vec<&str> = labels[start..]
-                .iter()
-                .map(|(label, _)| label.as_str())
-                .collect();
+            let suffix: Vec<&str> = labels[start..].iter().map(|(label, _)| *label).collect();
             format!("{};{}", front.address, suffix.join("."))
         })
         .collect();
@@ -5558,6 +5658,19 @@ fn is_zero(value: &u64) -> bool {
 /// trie 1, `POST` 2), the rank of the trie group ([`trie_group_ranks`]), and
 /// the arrival number.
 type ReplayRank = (u8, usize, Option<u64>);
+
+/// The lists of `buckets` that hold something. Up to 2.3, the removal of the last
+/// backend or frontend of a cluster left an empty one, and a hot upgrade hands it
+/// over. It stands for nothing: no request rebuilds it.
+#[cfg(debug_assertions)]
+fn non_empty<'a, T: 'a>(
+    buckets: impl IntoIterator<Item = (&'a ClusterId, &'a Vec<T>)>,
+) -> BTreeMap<&'a ClusterId, &'a Vec<T>> {
+    buckets
+        .into_iter()
+        .filter(|(_, bucket)| !bucket.is_empty())
+        .collect()
+}
 
 /// `fronts` at `address`, or at every address when `None`, in the order a
 /// worker must receive them, ranked by `(list, group, arrival)`:
@@ -6864,6 +6977,102 @@ mod tests {
             vec![fingerprint_b, fingerprint_c],
             "an already-stored replacement keeps B in place while removing A"
         );
+    }
+
+    /// Three certificates that expire on the date written in the first one,
+    /// which needs no override to say so.
+    fn certificates_expiring_together(
+        address: SocketAddress,
+        first_has_an_override: bool,
+    ) -> (ConfigState, i64) {
+        let (certificate_a, certificate_b) = distinct_test_certificates();
+        let pem = crate::certificate::parse_pem(certificate_a.certificate.as_bytes()).expect("PEM");
+        let written = crate::certificate::parse_x509(&pem.contents)
+            .expect("X.509")
+            .validity()
+            .not_after
+            .timestamp();
+        let mut state = ConfigState::new();
+        for (certificate, expired_at) in [
+            (certificate_a, first_has_an_override.then_some(written)),
+            (certificate_b, Some(written)),
+            (third_test_certificate(), Some(written)),
+        ] {
+            state
+                .add_certificate(&AddCertificate {
+                    address,
+                    certificate,
+                    expired_at,
+                })
+                .expect("initial certificate");
+        }
+        (state, written)
+    }
+
+    /// Among certificates that expire at the same time, the last one added is
+    /// served, so the main process and its workers must agree on when a
+    /// replacement moves one. A worker compares the expirations in effect:
+    /// writing down the date the certificate carries, or erasing it, moves
+    /// nothing.
+    #[test]
+    fn replacing_with_the_same_effective_expiration_keeps_the_certificate_in_place() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let (certificate_a, _) = distinct_test_certificates();
+        let (mut state, written) = certificates_expiring_together(address, false);
+        let [a, b, c] = ordered_fingerprints(&state, address)
+            .try_into()
+            .expect("three certificates");
+        let replace_by_a = |state: &mut ConfigState, old: &Fingerprint, new_expired_at| {
+            state
+                .replace_certificate(&ReplaceCertificate {
+                    address,
+                    new_certificate: certificate_a.to_owned(),
+                    old_fingerprint: old.to_string(),
+                    new_expired_at,
+                })
+                .expect("replace by A");
+            assert!(
+                ordered_saved_certificates(state).contains(&(a.to_owned(), new_expired_at)),
+                "the override is recorded, whether it moves A or not"
+            );
+            ordered_fingerprints(state, address)
+        };
+
+        for new_expired_at in [Some(written), None] {
+            assert_eq!(
+                replace_by_a(&mut state, &a, new_expired_at),
+                [a.to_owned(), b.to_owned(), c.to_owned()],
+                "A replaced by itself keeps its place with {new_expired_at:?}"
+            );
+        }
+        assert_eq!(
+            replace_by_a(&mut state, &b, Some(written)),
+            [a.to_owned(), c.to_owned()],
+            "A keeps its place when it replaces another certificate"
+        );
+        assert_eq!(
+            replace_by_a(&mut state, &a, Some(written + 1)),
+            [c.to_owned(), a.to_owned()],
+            "A with another expiration is the last one added"
+        );
+    }
+
+    /// The override of a certificate is part of the state `diff` must reach,
+    /// even when it repeats the date the certificate carries.
+    #[test]
+    fn diff_reaches_an_override_that_changes_no_expiration() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let (without, _) = certificates_expiring_together(address, false);
+        let (with, _) = certificates_expiring_together(address, true);
+
+        for (from, to) in [(&without, &with), (&with, &without)] {
+            let requests = from.diff(to);
+            assert_eq!(requests.len(), 1, "one replacement: {requests:?}");
+            assert_eq!(
+                replay_diff(from, &requests).certificate_metadata,
+                to.certificate_metadata
+            );
+        }
     }
 
     #[test]
@@ -8933,6 +9142,89 @@ mod tests {
         assert_eq!(state.backends.get("cluster_1").unwrap().len(), 9);
     }
 
+    /// `sozu cluster list` compares the hashes of the workers, and a worker started
+    /// after the removals never saw the objects.
+    ///
+    /// TO SEE THIS RED: delete one of the three `if after == 0` that end
+    /// [`ConfigState::remove_backend`], [`ConfigState::remove_tcp_frontend`] and
+    /// [`ConfigState::remove_udp_frontend`]. The second removal then finds the list
+    /// that the first one left.
+    #[test]
+    fn a_cluster_that_lost_its_objects_is_one_that_never_had_any() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 1026);
+        let cluster_id = "cluster_1".to_owned();
+        let backend_id = "cluster_1-0".to_owned();
+        let tcp_front = RequestTcpFrontend {
+            cluster_id: cluster_id.to_owned(),
+            address,
+            ..Default::default()
+        };
+        let udp_front = RequestUdpFrontend {
+            cluster_id: cluster_id.to_owned(),
+            address,
+            ..Default::default()
+        };
+        let mut untouched = ConfigState::new();
+        add_tcp_test_cluster(&mut untouched, &cluster_id);
+        let mut state = untouched.clone();
+        for order in [
+            RequestType::AddBackend(AddBackend {
+                cluster_id: cluster_id.to_owned(),
+                backend_id: backend_id.to_owned(),
+                address,
+                ..Default::default()
+            }),
+            RequestType::AddTcpFrontend(tcp_front.to_owned()),
+            RequestType::AddUdpFrontend(udp_front.to_owned()),
+        ] {
+            state.dispatch(&order.into()).expect("a valid order");
+        }
+        assert_ne!(state.hash_state(), untouched.hash_state());
+
+        for order in [
+            RequestType::RemoveBackend(RemoveBackend {
+                cluster_id: cluster_id.to_owned(),
+                backend_id,
+                address,
+            }),
+            RequestType::RemoveTcpFrontend(tcp_front),
+            RequestType::RemoveUdpFrontend(udp_front),
+        ] {
+            let order = order.into();
+            state.dispatch(&order).expect("a valid order");
+            let again = state.dispatch(&order);
+            assert!(
+                matches!(again, Err(StateError::NotFound { .. })),
+                "{order:?} found something: {again:?}"
+            );
+        }
+
+        assert_eq!(state.hash_state(), untouched.hash_state());
+        let requests = |state: &ConfigState| state.produce_initial_state().requests;
+        assert_eq!(requests(&state), requests(&untouched));
+        assert!(state.backends.is_empty() && state.tcp_fronts.is_empty());
+        assert!(state.udp_fronts.is_empty());
+    }
+
+    /// Up to 2.3 the removals left an empty list, which a hot upgrade hands over.
+    ///
+    /// TO SEE THIS RED: delete one of the two `filter` calls of
+    /// [`ConfigState::hash_state`], or compare the lists of
+    /// [`ConfigState::generate_requests`] without `non_empty`.
+    #[test]
+    fn the_empty_lists_of_an_older_state_stand_for_nothing() {
+        let mut state = ConfigState::new();
+        add_tcp_test_cluster(&mut state, "cluster_1");
+        let untouched = state.clone();
+        let cluster_id: ClusterId = "cluster_1".into();
+        state.backends.insert(cluster_id.to_owned(), Vec::new());
+        state.tcp_fronts.insert(cluster_id.to_owned(), Vec::new());
+        state.udp_fronts.insert(cluster_id, Vec::new());
+
+        assert_eq!(state.hash_state(), untouched.hash_state());
+        assert_eq!(state.produce_initial_state().requests.len(), 1);
+    }
+
     #[test]
     fn remove_backends_randomly() {
         let mut state: ConfigState = Default::default();
@@ -10836,6 +11128,84 @@ mod tests {
                 [&upper, &open, &lower].map(|front| replayed_route(https, front)),
                 "the segments are created in the order they entered the trie"
             );
+        }
+    }
+
+    /// The router takes `bücher.test` and `xn--bcher-kva.test` for one hostname
+    /// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`), whose path
+    /// rules answer by the order they were added in. The replay kept each
+    /// spelling apart, sorted by key: an open `REGEX /.*` on the second, added
+    /// before a protected `EQUALS /admin` on the first, came after it, and
+    /// answered `/admin` on every worker built from the state.
+    ///
+    /// To SEE THIS RED: in `ascii_labels`, ASCII-lowercase every hostname.
+    #[test]
+    fn the_spellings_of_one_hostname_are_replayed_in_the_order_they_were_added() {
+        for (open, protected) in [
+            ("xn--bcher-kva.test", "bücher.test"),
+            ("xn--bcher-kva.test.", "BÜCHER.test."),
+            // IDNA maps this full stop to a dot.
+            ("example。test", "example.test"),
+            ("/app[0-9]+/.xn--bcher-kva.test", "/app[0-9]+/.bücher.test"),
+        ] {
+            let open = ordered_front(open, PathRule::regex("/.*"), RulePosition::Tree);
+            let protected =
+                ordered_front(protected, PathRule::equals("/admin"), RulePosition::Tree);
+            let added = [open.to_string(), protected.to_string()];
+            assert!(added[0] > added[1], "the pair is in the order of its keys");
+            let mut state = state_with_cluster();
+            for front in [open, protected] {
+                dispatch_ok(&mut state, RequestType::AddHttpFrontend(front));
+            }
+            assert_eq!(replayed_routes(&state), added);
+        }
+    }
+
+    /// Hostnames cross one regex segment of the trie whatever the spelling of
+    /// their other labels. The segment therefore keeps its place when its
+    /// oldest hostname leaves and another spelling stays.
+    ///
+    /// To SEE THIS RED: in `regex_segments`, split `front.hostname` as it is
+    /// written. The segment that stays is then the youngest of its node.
+    #[test]
+    fn the_spellings_of_one_hostname_share_their_regex_segments() {
+        for (oldest, younger, respelled) in [
+            (
+                "/[a-z0-9]+/.bücher.test",
+                "/app[0-9]+/.xn--bcher-kva.test",
+                "/[a-z0-9]+/.xn--bcher-kva.test",
+            ),
+            // IDNA maps this full stop to a dot, which ends the hostname, or
+            // starts a regex label.
+            (
+                "/[a-z0-9]+/.example.test。",
+                "/app[0-9]+/.example.test",
+                "/[a-z0-9]+/.example.test",
+            ),
+            (
+                "foo。/[a-z0-9]+/.example.test",
+                "/app[0-9]+/.example.test",
+                "/[a-z0-9]+/.example.test",
+            ),
+        ] {
+            for https in [false, true] {
+                let front =
+                    |hostname| regex_test_front(https, hostname, PathRule::prefix("/admin"));
+                let mut state = state_with_cluster();
+                for request in [
+                    add_front(https, &front(oldest)),
+                    add_front(https, &front(younger)),
+                    add_front(https, &front(respelled)),
+                    remove_front(https, &front(oldest)),
+                ] {
+                    dispatch_ok(&mut state, request);
+                }
+                assert_eq!(
+                    replayed_routes(&state),
+                    [respelled, younger].map(|hostname| replayed_route(https, &front(hostname))),
+                    "the segment of {oldest} outlives it"
+                );
+            }
         }
     }
 
@@ -15262,8 +15632,9 @@ mod tests {
     /// other frontend in the bucket alone. This is the mirror
     /// `remove_tcp_frontend` has always had for its own (address, sni, alpn)
     /// key, and it is what makes `RemoveUdpFrontend` a true inverse of
-    /// `AddUdpFrontend` for `compute_rollback` (`crates/bin/src/command/requests.rs`,
-    /// `a_udp_frontend_add_inverts_to_its_exact_removal`).
+    /// `AddUdpFrontend` for `compute_rollback` (`crates/bin/src/command/rollback.rs`,
+    /// pinned by `a_udp_frontend_add_inverts_to_its_exact_removal` in
+    /// `crates/bin/src/command/requests.rs`).
     ///
     /// The tags are part of the key in BOTH directions, so a remove carrying
     /// no tags does not clear a tagged frontend — the observable semantics
@@ -16300,6 +16671,108 @@ mod tests {
         // Anything else is not an inverse the main process stacks.
         assert_eq!(key(RequestType::Logging("info".to_owned())), None);
         assert_eq!(rollback_key(&Request::default()), None);
+    }
+
+    /// Every order that changes a listener names it as the inverse of its add does,
+    /// so that the undo of the add waits for them. A patch gives an address without
+    /// the interface: the state knows which listener it is.
+    ///
+    /// TO SEE THIS RED: delete one arm of [`ConfigState::changed_listener`], or
+    /// build the key of a patch from its address alone.
+    #[test]
+    fn the_orders_on_a_listener_name_it_as_the_undo_of_its_add_does() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let interface = Some("wg0".to_owned());
+        let https_patch = || UpdateHttpsListenerConfig {
+            address,
+            ..Default::default()
+        };
+        let listeners = [
+            (
+                ListenerType::Http,
+                RequestType::AddHttpListener(HttpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+            (
+                ListenerType::Https,
+                RequestType::AddHttpsListener(HttpsListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![
+                    RequestType::UpdateHttpsListener(https_patch()),
+                    RequestType::UpdateHttpsListenerWithClientAuth(https_patch()),
+                ],
+            ),
+            (
+                ListenerType::Tcp,
+                RequestType::AddTcpListener(TcpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+            (
+                ListenerType::Udp,
+                RequestType::AddUdpListener(UdpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+        ];
+
+        let mut state = ConfigState::default();
+        let mut undone = HashSet::new();
+        for (proxy, add, patches) in listeners {
+            let proxy = proxy.into();
+            state.dispatch(&add.to_owned().into()).expect("a listener");
+            let undo = rollback_request(&add).and_then(|inverse| rollback_key(&inverse));
+            assert!(undo.is_some(), "{add:?}");
+
+            let mut orders = patches;
+            orders.push(RequestType::ActivateListener(ActivateListener {
+                address,
+                proxy,
+                from_scm: false,
+                interface: interface.to_owned(),
+            }));
+            orders.push(RequestType::DeactivateListener(DeactivateListener {
+                address,
+                proxy,
+                to_scm: false,
+                interface: interface.to_owned(),
+            }));
+            orders.push(RequestType::RemoveListener(RemoveListener {
+                address,
+                proxy,
+                interface: interface.to_owned(),
+            }));
+            for order in orders {
+                assert_eq!(state.changed_listener(&order), undo, "{order:?}");
+            }
+            assert_eq!(state.changed_listener(&add), None, "an add has an inverse");
+            undone.insert(undo);
+        }
+        assert_eq!(undone.len(), 4, "one listener per type");
+        let other = RequestType::RemoveCluster("cluster_1".to_owned());
+        assert_eq!(state.changed_listener(&other), None);
     }
 
     /// A frontend removal takes the position of the frontend the state holds

@@ -472,6 +472,62 @@ Transfer-Encoding: identity\r\n\r\n";
     }
 }
 
+#[test]
+fn transfer_encoding_of_a_response_skips_empty_elements() {
+    // RFC 9110 §5.6.1: a recipient ignores the empty elements of a list. So
+    // the final coding of "chunked," is chunked, and an empty line behind a
+    // "chunked" one changes nothing. Such a response was read until the close:
+    // the lines of its chunks were taken for its body. A sender writes no
+    // empty element, so those behind the final coding are not forwarded.
+    for (lines, forwarded, body_size) in [
+        ("chunked,", &["chunked"][..], BodySize::Chunked),
+        ("chunked ,\t,", &["chunked"], BodySize::Chunked),
+        ("gzip, chunked, ,", &["gzip, chunked"], BodySize::Chunked),
+        ("chunked|", &["chunked"], BodySize::Chunked),
+        ("chunked|, ,|", &["chunked"], BodySize::Chunked),
+        ("gzip,||chunked,", &["gzip", "chunked"], BodySize::Chunked),
+        // Before the final coding, they are forwarded as they came.
+        (",a,,chunked", &[",a,,chunked"], BodySize::Chunked),
+        // Another final coding, or none at all, still leaves the body to the
+        // close.
+        ("chunked, gzip,", &["chunked, gzip"], BodySize::Empty),
+        ("chunked|gzip|", &["chunked", "gzip"], BodySize::Empty),
+        ("", &[], BodySize::Empty),
+        (",", &[], BodySize::Empty),
+    ] {
+        let field = |value: &&str| format!("Transfer-Encoding: {value}\r\n");
+        let sent: String = lines.split('|').map(|value| field(&value)).collect();
+        let kept: String = forwarded.iter().map(field).collect();
+        let body = "2\r\nok\r\n0\r\n\r\n";
+
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{sent}\r\n{body}");
+        let mut buffer = vec![0; 4096];
+        let mut res = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut buffer[..])));
+        res.storage.write_all(response.as_bytes()).expect("write");
+        h1::parse(&mut res, &mut h1::NoCallbacks);
+        assert_eq!(res.body_size, body_size, "{lines:?}");
+        assert_eq!(
+            res.is_terminated(),
+            body_size == BodySize::Chunked,
+            "{lines:?}"
+        );
+        res.prepare(&mut h1::BlockConverter);
+        let written: Vec<u8> = res
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        let expected = format!("HTTP/1.1 200 OK\r\n{kept}\r\n{body}");
+        assert_eq!(from_utf8(&written), Ok(&expected[..]), "{lines:?}");
+
+        // A request is refused unless its last line ends with chunked itself.
+        let request = format!("POST / HTTP/1.1\r\nHost: a\r\n{sent}\r\n{body}");
+        let phase = phase_after(Kind::Request, request.as_bytes());
+        let is_refused = is_error_in(phase, ParsingPhaseMarker::Headers);
+        assert_eq!(is_refused, !lines.ends_with("chunked"), "{lines:?}");
+    }
+}
+
 /// The end-of-headers flags block the parser pushes right after
 /// `ParserCallbacks::on_headers`, which converters read to know whether the
 /// message ended with its headers.
@@ -749,6 +805,63 @@ fn field_name_is_not_empty() {
 }
 
 #[test]
+fn field_name_is_ascii_with_or_without_tolerant_parsing() {
+    // RFC 9110 §5.1: a field name is a token, and a token is ASCII. With
+    // `tolerant-parsing`, a name could hold the bytes 0xA0 to 0xFF, as a
+    // value can, and the line was forwarded as received. Python's
+    // `http.server` ends the head at such a line: with `X\xE9: 1` before
+    // `Content-Length`, it read the body as one more request (CWE-444).
+    // The same parsers read the fields of a request, of a response and of a
+    // trailer section.
+    const HEADS: &[(Kind, &[u8], ParsingPhaseMarker)] = &[
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Response,
+            b"HTTP/1.1 200 OK\r\n",
+            ParsingPhaseMarker::Headers,
+        ),
+        (
+            Kind::Request,
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            ParsingPhaseMarker::Trailers,
+        ),
+    ];
+    for byte in 0x80..=0xFF {
+        for (kind, head, marker) in HEADS {
+            for (before, after) in [("", ""), ("", "x"), ("Content-Length", ""), ("x", "x")] {
+                let name = [before.as_bytes(), &[byte], after.as_bytes()].concat();
+                let message = [head, &name[..], b": 0\r\n\r\n"].concat();
+                let phase = phase_after(*kind, &message);
+                assert!(
+                    is_error_in(phase, *marker),
+                    "{} must be refused in {marker:?}, got {phase:?}",
+                    message.escape_ascii()
+                );
+                let (phase, _) = phase_after_each_byte(*kind, &message);
+                assert!(
+                    is_error_in(phase, *marker),
+                    "{} must be refused byte by byte, got {phase:?}",
+                    message.escape_ascii()
+                );
+            }
+
+            // In a value, the feature decides as before.
+            let message = [head, &b"x: "[..], &[byte], b"\r\n\r\n"].concat();
+            assert_eq!(
+                is_error_in(phase_after(*kind, &message), *marker),
+                byte < 0xA0 || cfg!(not(feature = "tolerant-parsing")),
+                "{}",
+                message.escape_ascii()
+            );
+        }
+    }
+}
+
+#[test]
 fn more_than_one_host_line_is_refused() {
     // RFC 9112 §3.2: a server MUST respond with 400 to a request that holds
     // more than one Host field line. Every Host line is elided and the first
@@ -807,6 +920,112 @@ fn more_than_one_host_line_is_refused() {
         ),
         ParsingPhase::Terminated
     );
+}
+
+#[test]
+fn a_request_without_host_is_written_without_host() {
+    // The parser accepts a request that names no authority: HTTP/1.0 asks for
+    // none, and an HTTP/1.1 one is for the caller to refuse. The converter used
+    // to write it anyway, and panicked on the Store that was not there.
+    for (request, expected) in [
+        (
+            &b"GET / HTTP/1.0\r\n\r\n"[..],
+            &b"GET / HTTP/1.0\r\n\r\n"[..],
+        ),
+        (
+            b"POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nok",
+            b"POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nok",
+        ),
+        // an empty Host names an authority that is empty: it is written
+        (
+            b"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        ),
+        // the target alone names the authority
+        (
+            b"GET http://a.example/ HTTP/1.1\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        ),
+    ] {
+        let mut buffer = vec![0; 4096];
+        let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+        req.storage.write_all(request).expect("write");
+        h1::parse(&mut req, &mut h1::NoCallbacks);
+        assert!(req.is_terminated(), "{:?}", from_utf8(request));
+        req.prepare(&mut h1::BlockConverter);
+        let written: Vec<u8> = req
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        assert_eq!(from_utf8(&written), from_utf8(expected));
+    }
+}
+
+#[test]
+fn a_status_code_is_three_digits() {
+    // RFC 9112 §4. `u16::from_str` also accepts a leading '+', so `+20` used to
+    // be the code 20, and was forwarded as it came.
+    for status in ["+20", "-20", "20 ", " 20", "2 0", "0x5", "2e2", "2\u{b2}"] {
+        let response = format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            phase_after(Kind::Response, response.as_bytes()).marker(),
+            ParsingPhaseMarker::Error,
+            "{status:?}"
+        );
+    }
+    for (status, expected) in [("200", 200), ("099", 99), ("000", 0), ("999", 999)] {
+        let response = format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n");
+        let mut buffer = vec![0; 4096];
+        let mut res = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut buffer[..])));
+        res.storage.write_all(response.as_bytes()).expect("write");
+        h1::parse(&mut res, &mut h1::NoCallbacks);
+        assert!(res.is_terminated(), "{status:?}");
+        assert!(
+            matches!(res.detached.status_line, StatusLine::Response { code, .. } if code == expected),
+            "{status:?}: {:?}",
+            res.detached.status_line
+        );
+    }
+}
+
+#[test]
+fn a_cookie_line_goes_with_its_last_crumb() {
+    // A proxy elides the crumbs that are its own. The line used to stay when
+    // they were the only ones, as a `Cookie: ` with nothing behind it.
+    fn written_without(elided: &[&str]) -> String {
+        const REQUEST: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1; b=2\r\nVia: c\r\nCookie: d=4\r\n\r\n";
+        let mut buffer = vec![0; 4096];
+        let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+        req.storage.write_all(REQUEST).expect("write");
+        h1::parse(&mut req, &mut h1::NoCallbacks);
+        for crumb in &mut req.detached.jar {
+            let key = from_utf8(crumb.key.data(req.storage.buffer())).expect("ASCII");
+            if elided.contains(&key) {
+                crumb.elide();
+            }
+        }
+        req.prepare(&mut h1::BlockConverter);
+        let written = req
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        String::from_utf8(written).expect("ASCII")
+    }
+    for (elided, cookies) in [
+        (&[][..], "Cookie: a=1; b=2; d=4\r\n"),
+        (&["a"][..], "Cookie: b=2; d=4\r\n"),
+        (&["b", "d"][..], "Cookie: a=1\r\n"),
+        (&["a", "b", "d"][..], ""),
+    ] {
+        assert_eq!(
+            written_without(elided),
+            format!("GET / HTTP/1.1\r\nHost: a\r\n{cookies}Via: c\r\n\r\n"),
+            "without {elided:?}"
+        );
+    }
 }
 
 #[test]
@@ -908,4 +1127,66 @@ fn consume_alloc_store_with_index() {
 #[test]
 fn consume_shared_store_with_index() {
     consume_owned_store_with_index(|data| Store::Shared(std::rc::Rc::from(data), 0));
+}
+
+/// Header lines are read in order, elided ones left out, trailers included,
+/// and a name is found in any case, the first of its lines answering.
+#[test]
+fn header_lines_are_the_ones_a_converter_writes() {
+    const REQUEST: &[u8] = b"\
+GET / HTTP/1.1\r\n\
+Host: a.test\r\n\
+Cookie: a=1\r\n\
+X-A: 1\r\n\
+X-Empty:\r\n\
+x-a: 2\r\n\
+Transfer-Encoding: chunked\r\n\r\n\
+0\r\nX-Trailer: 3\r\n\r\n";
+
+    let mut buffer = vec![0; 4096];
+    let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+    req.storage.write_all(REQUEST).expect("write");
+    h1::parse(&mut req, &mut h1::NoCallbacks);
+    assert!(req.is_terminated());
+    let lines = |req: &Kawa<SliceBuffer>| {
+        req.header_lines()
+            .map(|(key, value)| {
+                format!("{}={}", from_utf8(key).unwrap(), from_utf8(value).unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(&req),
+        [
+            "X-A=1",
+            "X-Empty=",
+            "x-a=2",
+            "Transfer-Encoding=chunked",
+            "X-Trailer=3"
+        ]
+    );
+    assert_eq!(req.header(b"x-A"), Some(&b"1"[..]));
+    assert_eq!(req.header(b"x-empty"), Some(&b""[..]));
+    assert_eq!(req.header(b"host"), None, "it is in the status line");
+    assert_eq!(req.header(b"cookie"), None, "it is in the jar");
+
+    // A line whose value has no bytes at all is still a line.
+    for block in &mut req.blocks {
+        if let Block::Header(header) = block {
+            if header.is_elided() {
+                continue;
+            }
+            if header.key.data(req.storage.buffer()) == b"X-A" {
+                header.elide();
+            } else {
+                header.val = Store::Empty;
+            }
+        }
+    }
+    assert_eq!(
+        req.header(b"X-A"),
+        Some(&b""[..]),
+        "the second line answers"
+    );
+    assert_eq!(lines(&req).len(), 4);
 }

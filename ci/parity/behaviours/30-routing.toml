@@ -41,6 +41,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A label that is not ASCII matches its ASCII spelling at every position, beside a regex too"
+tests = []
+gap = "The initial state did not beside a regex, in a `PRE` or `POST` rule. `a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "A host with an empty first label reaches no wildcard and no regex"
 tests = [
   "sozu_lib::router::tests::a_host_with_an_empty_leftmost_label_*",
@@ -104,6 +109,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex"
+tests = []
+gap = "The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "Adding or removing a rule touches that rule only, and a refused rule is never stored"
 tests = [
   "sozu_lib::router::tests::add_*",
@@ -113,6 +123,16 @@ tests = [
   "sozu_e2e::tests::frontend_removal_tests::*",
   "sozu_e2e::tests::remove_cluster_tests::*",
 ]
+
+[[behaviour]]
+name = "After any series of orders, a request gets the answer that the rules left in place give"
+tests = []
+gap = "Each test of the initial state plays a few orders. The simulation `router_walk` plays random series of them since, with refusals, restarts and upgrades."
+
+[[behaviour]]
+name = "The tree refuses a malformed host name whatever it holds"
+tests = []
+gap = "The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it."
 
 [[behaviour]]
 name = "A tree lookup allocates nothing but its result"

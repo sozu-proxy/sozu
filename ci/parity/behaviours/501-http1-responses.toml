@@ -1,0 +1,110 @@
+family = "HTTP/1, reading responses"
+note = "What a backend may answer, interim responses included."
+
+[[behaviour]]
+name = "A response without a length is read until the backend closes the connection"
+tests = [
+  "edge_cases::response_without_length_is_close_delimited",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_framed_request_and_an_unframed_response_keep_their_bodies",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+
+[[behaviour]]
+name = "A response whose last transfer coding is not chunked is read until the backend closes the connection"
+tests = [
+  "edge_cases::transfer_encoding_response_non_chunked_final_is_not_an_error",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+
+[[behaviour]]
+name = "A 1xx, 204 or 304 response ends after its headers"
+tests = [
+  "edge_cases::response_without_length_is_close_delimited",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+
+[[behaviour]]
+name = "A response to HEAD without a length ends after its headers"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+
+[[behaviour]]
+name = "A backend response with a header line that has no name is answered 502 and none of it reaches the client"
+tests = [
+  "edge_cases::field_name_is_not_empty",
+  "sozu_e2e::tests::h1_security_tests::test_h1_empty_field_name_in_response",
+]
+
+[[behaviour]]
+name = "A backend that closes in the middle of its response head is answered 502 without any byte of that head"
+tests = [
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_cut_by_a_backend_close_never_reaches_the_client",
+]
+
+[[behaviour]]
+name = "A response head that arrives in several backend writes is forwarded whole once complete"
+tests = [
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_split_101_head_to_an_upgrade_request_is_released_whole",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_split_final_head_behind_an_interim_response_is_released_whole",
+]
+
+[[behaviour]]
+name = "No byte of a refused 101 head that arrives in pieces reaches the client, which reads a clean 502"
+tests = [
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_across_two_backend_writes_never_reaches_the_client",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_behind_an_interim_response_never_reaches_the_client",
+]
+
+[[behaviour]]
+name = "A 100 Continue from the backend reaches an HTTP/1.1 client before the final response"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_100_continue_no_double_decrement",
+  "sozu_e2e::tests::tests::test_http_behaviors",
+]
+
+[[behaviour]]
+name = "An interim 103 from the backend reaches an HTTP/1.1 client before the final response"
+tests = [
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_behind_an_interim_response_never_reaches_the_client",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_split_final_head_behind_an_interim_response_is_released_whole",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_an_unsolicited_101_after_an_interim_response_is_answered_502",
+  "sozu_e2e::tests::tests::test_h1_interim_103_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_http_behaviors",
+]
+
+[[behaviour]]
+name = "An HTTP/1.0 backend response reaches an HTTP/1.1 client as HTTP/1.1"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close",
+]
+
+[[behaviour]]
+name = "An interim response with another status than 100, 101 and 103, even an unassigned one such as 150, reaches an HTTP/1.1 client before the final response"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_interim_102_before_final",
+  "sozu_e2e::tests::tests::test_h1_interim_150_before_final",
+  "sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write",
+]
+
+[[behaviour]]
+name = "Interim responses that a backend writes together with the final one are each forwarded to an HTTP/1.1 client, in order, before the final response"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_interim_103_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write",
+]
+
+[[behaviour]]
+name = "A request with Expect: 100-continue gets the final response of a backend that sends no 100 Continue first"
+tests = ["sozu_e2e::tests::tests::test_http_behaviors"]
+
+[[behaviour]]
+name = "A response to HEAD that carries a Content-Length ends after its headers, and the next request on the connection is answered too"
+tests = ["sozu_e2e::tests::tests::test_head"]

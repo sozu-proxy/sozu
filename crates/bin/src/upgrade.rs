@@ -17,12 +17,13 @@ use std::{
         },
     },
     process::{Command, Stdio},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
 
 use libc::pid_t;
-use mio::net::UnixStream;
+use mio::{Token, net::UnixStream};
 use nix::{
     errno::Errno,
     unistd::{ForkResult, Pid, fork, getppid},
@@ -38,7 +39,8 @@ use sozu_command_lib::{
 
 use crate::{
     command::{
-        server::{CommandHub, HubError, ServerError},
+        server::{CommandHub, HubError, PausedCommandHub, ServerError},
+        system::{Kernel, System},
         upgrade::{
             LegacyUpgradeData, UPGRADE_PROTOCOL_V2, UPGRADE_PROTOCOL_V3, UpgradeData,
             UpgradeHandshake, UpgradeStage,
@@ -113,6 +115,8 @@ pub enum UpgradeError {
     HandleSigterm(ServerError),
     #[error("could not setup the logger: {0}")]
     SetupLogging(LogError),
+    #[error("could not reset SIGCHLD: {0}")]
+    ResetSigchld(Errno),
     #[error("could not start the main-upgrade protocol probe: {0}")]
     ProbeSpawn(IoError),
     #[error("main-upgrade candidate rejected protocol v3 with status {0}")]
@@ -285,6 +289,21 @@ impl UpgradePayload {
             snapshot,
             protected: encoded,
         })
+    }
+
+    /// The reverse of [`Self::encode`]. An error never echoes the snapshot: only
+    /// the category and the place of what is wrong with it.
+    pub fn decode(&self) -> Result<(UpgradeData, ProtectedTransfer), UpgradeError> {
+        let upgrade_data = serde_json::from_slice(&self.snapshot).map_err(|error| {
+            UpgradeError::MalformedSnapshot {
+                category: error.classify(),
+                line: error.line(),
+                column: error.column(),
+            }
+        })?;
+        let protected =
+            ProtectedTransfer::decode(&self.protected).map_err(UpgradeError::TransferProtected)?;
+        Ok((upgrade_data, protected))
     }
 }
 
@@ -512,15 +531,11 @@ pub(crate) fn receive_upgrade_transfer(
         }
     }
 
-    // The snapshot is never echoed in an error: only its category and place.
-    let upgrade_data: UpgradeData =
-        serde_json::from_slice(&snapshot).map_err(|error| UpgradeError::MalformedSnapshot {
-            category: error.classify(),
-            line: error.line(),
-            column: error.column(),
-        })?;
-    let protected =
-        ProtectedTransfer::decode(&protected_bytes).map_err(UpgradeError::TransferProtected)?;
+    let (upgrade_data, protected) = UpgradePayload {
+        snapshot,
+        protected: protected_bytes,
+    }
+    .decode()?;
     Ok(ReceivedTransfer {
         upgrade_data,
         protected,
@@ -892,143 +907,35 @@ fn begin_v3_main_process(
     )
 }
 
-/// Everything after the snapshot is read: prepare the replacement Hub, answer
-/// PREPARED, wait for COMMIT, activate. `deadline` is the absolute handoff
-/// deadline of protocol 3; protocol 2 waits one `worker_timeout` for COMMIT.
+/// Everything after the snapshot is read: set up the logs and the metrics of
+/// this process, prepare it, take over from the old main, and run. `deadline` is
+/// the absolute handoff deadline of protocol 3; protocol 2 waits one
+/// `worker_timeout` for COMMIT.
 fn prepare_and_activate_main(
-    mut fork_confirmation_channel: Channel<UpgradeHandshake, UpgradeHandshake>,
+    confirmation: Channel<UpgradeHandshake, UpgradeHandshake>,
     upgrade_data: UpgradeData,
     protected: Option<ProtectedTransfer>,
     exit_handles: Vec<OwnedFd>,
     protocol: u16,
     deadline: Option<Instant>,
 ) -> Result<(), UpgradeError> {
-    let config = upgrade_data.snapshot().config.clone();
-    let upgrade_client_token = mio::Token(upgrade_data.snapshot().upgrade_client_token);
-    let upgrade_counts = upgrade_data.counts();
-    let worker_exit_handle_count = exit_handles.len() as u64;
+    let config = &upgrade_data.snapshot().config;
 
     logging::print_line(format_args!("Setting up logging"));
 
-    setup_logging_with_config(&config, "MAIN").map_err(UpgradeError::SetupLogging)?;
-    util::setup_metrics(&config).map_err(UpgradeError::SetupMetrics)?;
+    setup_logging_with_config(config, "MAIN").map_err(UpgradeError::SetupLogging)?;
+    util::setup_metrics(config).map_err(UpgradeError::SetupMetrics)?;
 
-    let mut paused_hub =
-        CommandHub::prepare_from_upgrade_data(upgrade_data, protected, exit_handles)
-            .inspect_err(|error| {
-                if matches!(error, HubError::MissingWorkerExitHandles) {
-                    // An older sender sees EOF and can reap us before the
-                    // binary entry point has a chance to report the error.
-                    logging::eprint_line(format_args!("{error}"));
-                }
-            })
-            .map_err(UpgradeError::CreateHub)?;
-
-    // Every fallible preparation runs here, before PREPARED, where a failure
-    // still makes the old main roll back and keep serving. After COMMIT the
-    // old main is irreversibly fenced and exits whatever this process does,
-    // and its workers return from their event loops once their command
-    // channels close: a failure there would stop the whole proxy. None of
-    // these steps touches state shared with the old main. `FD_CLOEXEC` is a
-    // flag of this process's descriptor table, the SIGTERM self-pipe is
-    // private (and `exec` reset the old main's handler), and checking the pid
-    // file neither creates nor rewrites it before the publish step below.
-    paused_hub
-        .enable_cloexec_after_upgrade()
-        .map_err(UpgradeError::EnableCloexec)?;
-    paused_hub
-        .handle_sigterm()
-        .map_err(UpgradeError::HandleSigterm)?;
-    let pid_file = util::open_pid_file(&config).map_err(UpgradeError::WritePidFile)?;
-
-    fork_confirmation_channel
-        .write_message(&UpgradeHandshake::prepared(
-            upgrade_counts,
-            protocol,
-            worker_exit_handle_count,
-        ))
-        .map_err(|channel_err| UpgradeError::SendConfirmation {
-            result: "prepared".to_string(),
-            channel_err,
-        })?;
-
-    let handoff_timeout = match deadline {
-        None => Duration::from_secs(config.worker_timeout.max(1) as u64),
-        Some(deadline) => deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or(UpgradeError::TransferDeadline)?,
-    };
-    match fork_confirmation_channel.read_message_blocking_timeout(Some(handoff_timeout)) {
-        Ok(message)
-            if message.stage() == UpgradeStage::Commit
-                && message.protocol == u32::from(protocol) => {}
-        Ok(message) => return Err(UpgradeError::UnexpectedPreCommit(message.stage())),
-        Err(channel_err) => {
-            return Err(UpgradeError::SendConfirmation {
-                result: "waiting for commit".to_string(),
-                channel_err,
-            });
-        }
-    }
-
-    // COMMIT. From here on this process is the only main left: it publishes
-    // and runs. Activation is the one step that can still fail, because
-    // restoring each worker's SCM socket changes the blocking mode of a file
-    // description shared with the old main and so cannot happen earlier.
-    // Every other failure below is logged and must not stop the loop.
-    let mut command_hub = paused_hub.activate().map_err(UpgradeError::CreateHub)?;
-
-    if let Some((path, file)) = pid_file
-        && let Err(error) = util::publish_pid_file(&path, file)
-    {
-        error!(
-            "could not publish the new main pid after the upgrade committed, keeping the proxy running: {}",
-            error
-        );
-    }
-
-    // #228: the old main told systemd that this process is the main process
-    // (`hand_main_pid_to_replacement`, `crates/bin/src/command/upgrade.rs`) before
-    // it sent the COMMIT read above. Under `NotifyAccess=main` systemd takes
-    // notifications from the main PID only, so it takes this `READY=1`, which
-    // ends the reload window the old main opened with `RELOADING=1` before
-    // forking. `MAINPID=` is repeated here for an old main that predates the
-    // hand-over: systemd then refuses both, keeps the unit `reloading`, and
-    // learns the new main PID from `PIDFile=` once the old main exits. No-op
-    // when `$NOTIFY_SOCKET` is unset.
-    let new_pid = std::process::id();
-    if let Err(e) = sd_notify::main_pid(new_pid) {
-        warn!("could not notify systemd MAINPID={}: {}", new_pid, e);
-    }
-    match sd_notify::notify(sd_notify::STATE_READY) {
-        Ok(true) => debug!(
-            "notified systemd post-upgrade: MAINPID={}, READY=1",
-            new_pid
-        ),
-        Ok(false) => {}
-        Err(e) => warn!("could not notify systemd READY=1: {}", e),
-    }
-
-    if let Err(error) = command_hub.complete_main_upgrade(upgrade_client_token, new_pid) {
-        error!(
-            "could not answer the client that started the main upgrade, keeping the proxy running: {}",
-            error
-        );
-    }
-
-    // The old main stops whether or not this acknowledgement reaches it.
-    if let Err(error) = fork_confirmation_channel
-        .write_message(&UpgradeHandshake::new(UpgradeStage::Activated, protocol))
-    {
-        error!(
-            "could not acknowledge activation to the old main, keeping the proxy running: {}",
-            error
-        );
-    }
-    // The handshake channel was inherited without `FD_CLOEXEC`: close it, or
-    // every worker this main forks inherits it.
-    drop(fork_confirmation_channel);
+    let mut command_hub = PreparedMain::prepare(
+        Rc::new(Kernel::default()),
+        confirmation,
+        upgrade_data,
+        protected,
+        exit_handles,
+        protocol,
+        deadline,
+    )?
+    .take_over()?;
 
     info!("starting new main loop");
 
@@ -1043,6 +950,175 @@ fn prepare_and_activate_main(
 
     info!("main process stopped");
     Ok(())
+}
+
+/// A replacement main process that holds everything the old one handed over,
+/// and has answered PREPARED. The old main still serves: it sends COMMIT, or it
+/// kills this process.
+pub struct PreparedMain {
+    system: Rc<dyn System>,
+    hub: PausedCommandHub,
+    confirmation: Channel<UpgradeHandshake, UpgradeHandshake>,
+    protocol: u16,
+    /// The client that asked for the upgrade.
+    client: Token,
+    /// The end of the wait for COMMIT.
+    deadline: Instant,
+    pid_file: Option<(String, Option<File>)>,
+}
+
+impl PreparedMain {
+    /// Restore the command Hub from what the old main sent, and answer PREPARED.
+    ///
+    /// Every fallible preparation runs here, before PREPARED, where a failure
+    /// still makes the old main roll back and keep serving. After COMMIT the
+    /// old main is irreversibly fenced and exits whatever this process does,
+    /// and its workers return from their event loops once their command
+    /// channels close: a failure there would stop the whole proxy. None of
+    /// these steps touches state shared with the old main. `FD_CLOEXEC` is a
+    /// flag of this process's descriptor table, the SIGTERM self-pipe is
+    /// private (and `exec` reset the old main's handler), and checking the pid
+    /// file neither creates nor rewrites it before [`Self::take_over`]
+    /// publishes it.
+    pub fn prepare(
+        system: Rc<dyn System>,
+        mut confirmation: Channel<UpgradeHandshake, UpgradeHandshake>,
+        upgrade_data: UpgradeData,
+        protected: Option<ProtectedTransfer>,
+        exit_handles: Vec<OwnedFd>,
+        protocol: u16,
+        deadline: Option<Instant>,
+    ) -> Result<Self, UpgradeError> {
+        let config = upgrade_data.snapshot().config.clone();
+        let client = Token(upgrade_data.snapshot().upgrade_client_token);
+        let counts = upgrade_data.counts();
+        let worker_exit_handle_count = exit_handles.len() as u64;
+
+        let mut hub = CommandHub::prepare_with_system(
+            Rc::clone(&system),
+            upgrade_data,
+            protected,
+            exit_handles,
+        )
+        .inspect_err(|error| {
+            if matches!(error, HubError::MissingWorkerExitHandles) {
+                // An older sender sees EOF and can reap us before the
+                // binary entry point has a chance to report the error.
+                logging::eprint_line(format_args!("{error}"));
+            }
+        })
+        .map_err(UpgradeError::CreateHub)?;
+
+        hub.enable_cloexec_after_upgrade()
+            .map_err(UpgradeError::EnableCloexec)?;
+        hub.handle_sigterm().map_err(UpgradeError::HandleSigterm)?;
+        let pid_file = util::open_pid_file(&config).map_err(UpgradeError::WritePidFile)?;
+
+        confirmation
+            .write_message(&UpgradeHandshake::prepared(
+                counts,
+                protocol,
+                worker_exit_handle_count,
+            ))
+            .map_err(|channel_err| UpgradeError::SendConfirmation {
+                result: "prepared".to_string(),
+                channel_err,
+            })?;
+        let deadline = deadline.unwrap_or_else(|| {
+            system.now() + Duration::from_secs(u64::from(config.worker_timeout.max(1)))
+        });
+
+        Ok(Self {
+            system,
+            hub,
+            confirmation,
+            protocol,
+            client,
+            deadline,
+            pid_file,
+        })
+    }
+
+    /// Wait for COMMIT, become the main process, answer the client that asked
+    /// for the upgrade and tell the old main. The Hub is ready to run.
+    pub fn take_over(mut self) -> Result<CommandHub, UpgradeError> {
+        let timeout = self
+            .deadline
+            .checked_duration_since(self.system.now())
+            .filter(|left| !left.is_zero())
+            .ok_or(UpgradeError::TransferDeadline)?;
+        match self.system.read_handshake(&mut self.confirmation, timeout) {
+            Ok(message)
+                if message.stage() == UpgradeStage::Commit
+                    && message.protocol == u32::from(self.protocol) => {}
+            Ok(message) => return Err(UpgradeError::UnexpectedPreCommit(message.stage())),
+            Err(channel_err) => {
+                return Err(UpgradeError::SendConfirmation {
+                    result: "waiting for commit".to_string(),
+                    channel_err,
+                });
+            }
+        }
+
+        // COMMIT. From here on this process is the only main left: it publishes
+        // and runs. Activation is the one step that can still fail, because
+        // restoring each worker's SCM socket changes the blocking mode of a file
+        // description shared with the old main and so cannot happen earlier.
+        // Every other failure below is logged and must not stop the loop.
+        let mut command_hub = self.hub.activate().map_err(UpgradeError::CreateHub)?;
+
+        if let Some((path, file)) = self.pid_file
+            && let Err(error) = util::publish_pid_file(&path, file)
+        {
+            error!(
+                "could not publish the new main pid after the upgrade committed, keeping the proxy running: {}",
+                error
+            );
+        }
+
+        // #228: the old main told systemd that this process is the main process
+        // (`hand_main_pid_to_replacement`, `crates/bin/src/command/upgrade.rs`) before
+        // it sent the COMMIT read above. Under `NotifyAccess=main` systemd takes
+        // notifications from the main PID only, so it takes this `READY=1`, which
+        // ends the reload window the old main opened with `RELOADING=1` before
+        // forking. `MAINPID=` is repeated here for an old main that predates the
+        // hand-over: systemd then refuses both, keeps the unit `reloading`, and
+        // learns the new main PID from `PIDFile=` once the old main exits. No-op
+        // when `$NOTIFY_SOCKET` is unset.
+        let new_pid = std::process::id();
+        if let Err(e) = sd_notify::main_pid(new_pid) {
+            warn!("could not notify systemd MAINPID={}: {}", new_pid, e);
+        }
+        match sd_notify::notify(sd_notify::STATE_READY) {
+            Ok(true) => debug!(
+                "notified systemd post-upgrade: MAINPID={}, READY=1",
+                new_pid
+            ),
+            Ok(false) => {}
+            Err(e) => warn!("could not notify systemd READY=1: {}", e),
+        }
+
+        if let Err(error) = command_hub.complete_main_upgrade(self.client, new_pid) {
+            error!(
+                "could not answer the client that started the main upgrade, keeping the proxy running: {}",
+                error
+            );
+        }
+
+        // The old main stops whether or not this acknowledgement reaches it.
+        if let Err(error) = self.confirmation.write_message(&UpgradeHandshake::new(
+            UpgradeStage::Activated,
+            self.protocol,
+        )) {
+            error!(
+                "could not acknowledge activation to the old main, keeping the proxy running: {}",
+                error
+            );
+        }
+        // The handshake channel was inherited without `FD_CLOEXEC`. It closes
+        // here, or every worker this main forks would inherit it.
+        Ok(command_hub)
+    }
 }
 
 fn begin_legacy_main_process(

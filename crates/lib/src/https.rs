@@ -61,19 +61,20 @@ use crate::{
     ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
     SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
+    clock,
     crypto::{PROVIDER_FEATURE, cipher_suite_by_name, default_provider, kx_group_by_name},
     pool::Pool,
     protocol::{
         Pipe, SessionState,
         http::answers::HttpAnswers,
         http::parser::{Method, hostname_and_port},
-        mux::{self, Mux, MuxTls},
+        mux::{self, MuxTls},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
         rustls::TlsHandshake,
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{FrontRustls, RecvMemory, server_bind},
+    socket::{FrontRustls, RecvMemory, SessionTcpStream, server_bind},
     timer::TimeoutContainer,
     tls::MutexCertificateResolver,
 };
@@ -372,7 +373,7 @@ impl HttpsSession {
             Some(peer)
         };
 
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
         let container_frontend_timeout = TimeoutContainer::new(configured_request_timeout, token);
 
         let state = if expect_proxy {
@@ -419,14 +420,14 @@ impl HttpsSession {
             configured_frontend_timeout,
             frontend_token: token,
             has_been_closed: false,
-            last_event: Instant::now(),
+            last_event: clock::now(),
             listener,
             metrics,
             peer_address,
             pool,
             proxy,
             public_address,
-            silence: FrontendSilence::new(Instant::now()),
+            silence: FrontendSilence::new(clock::now()),
             state,
         }
     }
@@ -698,7 +699,7 @@ impl HttpsSession {
         let recv_memory =
             RecvMemory::after_handshake(!handshake.frontend_readiness.event.is_readable());
 
-        let session_ulid = rusty_ulid::Ulid::generate();
+        let session_ulid = clock::ulid();
         let front_stream = FrontRustls {
             stream: handshake.stream,
             session: handshake.session,
@@ -715,11 +716,8 @@ impl HttpsSession {
             // two halves of the session agree by construction.
             configured_peer: self.peer_address,
             recv_memory,
+            bytes_sent: 0,
         };
-        let router = mux::Router::new(
-            self.configured_backend_timeout,
-            self.configured_connect_timeout,
-        );
         let mut context = mux::Context::new(
             session_ulid,
             self.pool.clone(),
@@ -837,33 +835,23 @@ impl HttpsSession {
         context.tls_version = tls_version_label;
         context.tls_cipher = tls_cipher_label;
         context.tls_alpn = alpn_label;
-        let mut frontend = match alpn {
+        let setup = mux::MuxSetup {
+            frontend_token: self.frontend_token,
+            context,
+            timeout: handshake.container_frontend_timeout,
+            backends: Rc::clone(&self.proxy.borrow().backends),
+            configured_frontend_timeout: self.configured_frontend_timeout,
+            configured_backend_timeout: self.configured_backend_timeout,
+            configured_connect_timeout: self.configured_connect_timeout,
+        };
+        let mut mux = match alpn {
             AlpnProtocol::Http11 => {
                 incr!(names::http::ALPN_HTTP11);
-                context.create_stream(handshake.request_id, 1 << 16)?;
-                mux::Connection::new_h1_server(
-                    session_ulid,
-                    front_stream,
-                    handshake.container_frontend_timeout.duration(),
-                )
+                setup.http1(front_stream, handshake.request_id)?
             }
             AlpnProtocol::H2 => {
                 incr!(names::http::ALPN_H2);
-                let flood_config = self.listener.borrow().get_h2_flood_config();
-                let connection_config = self.listener.borrow().get_h2_connection_config();
-                let stream_idle_timeout = self.listener.borrow().get_h2_stream_idle_timeout();
-                let graceful_shutdown_deadline =
-                    self.listener.borrow().get_h2_graceful_shutdown_deadline();
-                mux::Connection::new_h2_server(
-                    session_ulid,
-                    front_stream,
-                    &mut *context.buffers,
-                    handshake.container_frontend_timeout.duration(),
-                    flood_config,
-                    connection_config,
-                    stream_idle_timeout,
-                    graceful_shutdown_deadline,
-                )?
+                setup.http2(front_stream)?
             }
         };
         // Arm the upgraded connection. With TLS 1.3 + NewSessionTicket, the
@@ -877,22 +865,22 @@ impl HttpsSession {
         // reading the preface to writing SETTINGS, causing a deadlock with
         // clients (like hyper) that wait for the server's SETTINGS before
         // proceeding.
-        frontend.readiness_mut().event.insert(frontend_events);
+        let events = &mut mux.frontend.readiness_mut().event;
+        events.insert(frontend_events);
 
         // Post-handoff: the mux frontend MUST be armed for WRITABLE, and for
         // READABLE whenever a read is due without a new edge, or the H2
         // preface→SETTINGS exchange deadlocks (see the comment above). This is
         // the structural guarantee the insert just made — assert it survived.
         debug_assert!(
-            frontend.readiness_mut().event.is_writable()
-                && (!frontend_events.is_readable() || frontend.readiness_mut().event.is_readable()),
+            events.is_writable() && (!frontend_events.is_readable() || events.is_readable()),
             "post-handshake mux frontend must be armed for WRITABLE, and READABLE when due"
         );
         // The two crate halves of the H2/H1 session reference streams by a shared
         // ulid; the handshake-derived ulid must thread through both the connection
         // and its context unchanged, otherwise per-stream lookups cross sessions.
         debug_assert_eq!(
-            context.session_ulid, session_ulid,
+            mux.context.session_ulid, session_ulid,
             "mux context and connection must share the handshake-derived session ulid"
         );
 
@@ -904,23 +892,7 @@ impl HttpsSession {
         // the same session out twice.
         gauge_add!(names::protocol::TLS_HANDSHAKE, -1);
         gauge_add!(names::protocol::HTTPS, 1);
-        Some(HttpsStateMachine::Mux(Mux {
-            configured_frontend_timeout: self.configured_frontend_timeout,
-            frontend_token: self.frontend_token,
-            frontend,
-            context,
-            router,
-            session_ulid,
-            // Carry the already-armed handshake entry into the adapter rather
-            // than dropping it and arming a fresh one: the session's request
-            // timeout started when the socket was accepted.
-            timeouts: mux::MuxTimeouts::new(handshake.container_frontend_timeout),
-            backend_registry: mux::BackendRegistry::default(),
-            // Read once, at the upgrade: the proxy is not borrowed while a
-            // session runs, and `HttpsProxy::backends` is never reassigned,
-            // so this is the map the session would have reached on every dial.
-            backends: Rc::clone(&self.proxy.borrow().backends),
-        }))
+        Some(HttpsStateMachine::Mux(mux))
     }
 
     fn upgrade_mux(&self, mut mux: MuxTls) -> Option<HttpsStateMachine> {
@@ -956,8 +928,10 @@ impl HttpsSession {
         // used to inherit from `ConnectionH1`.
         let mut container_frontend_timeout = mux.timeouts.frontend;
         let (frontend_readiness, frontend_socket) = match mux.frontend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                readiness, socket, ..
+            mux::Connection::H1(mux::H1Shell {
+                core: mux::ConnectionH1 { readiness, .. },
+                socket,
+                ..
             }) => (readiness, socket),
             mux::Connection::H2(_) => {
                 error!(
@@ -989,9 +963,14 @@ impl HttpsSession {
             .remove(&back_token)
             .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
         let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                position: mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
-                readiness,
+            mux::Connection::H1(mux::H1Shell {
+                core:
+                    mux::ConnectionH1 {
+                        position:
+                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
+                        readiness,
+                        ..
+                    },
                 socket,
                 ..
             }) => (cluster_id, backend, readiness, socket),
@@ -1300,7 +1279,7 @@ impl ProxySession for HttpsSession {
             token,
             super::ready_to_string(events)
         );
-        self.last_event = Instant::now();
+        self.last_event = clock::now();
         self.metrics.wait_start();
         if token == self.frontend_token {
             self.silence.observe(events);
@@ -1403,6 +1382,14 @@ impl ProxySession for HttpsSession {
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
     }
+
+    fn pool_buffers(&self) -> usize {
+        self.state.pool_buffers()
+    }
+
+    fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        self.state.buffers_to_serve(http2_backends)
+    }
 }
 
 pub type HostName = String;
@@ -1498,7 +1485,7 @@ impl L7ListenerHandler for HttpsListener {
         method: &Method,
         headers: &dyn RequestHeaders,
     ) -> Result<RouteResult, FrontendFromRequestError> {
-        let start = Instant::now();
+        let start = clock::now();
         let (remaining_input, (hostname, _)) = match hostname_and_port(host.as_bytes()) {
             Ok(tuple) => tuple,
             Err(parse_error) => {
@@ -1539,7 +1526,7 @@ impl L7ListenerHandler for HttpsListener {
                 }
             })?;
 
-        let now = Instant::now();
+        let now = clock::now();
 
         if let Some(cluster) = route.cluster_id.as_deref() {
             time!(
@@ -2716,6 +2703,7 @@ impl HttpsProxy {
             for certificate in retained_certificates {
                 if let Err(error) = self.add_certificate(certificate) {
                     self.listeners.remove(&token);
+                    self.publish_min_expiration_gauge();
                     return Err(error);
                 }
             }
@@ -2741,6 +2729,7 @@ impl HttpsProxy {
         }
         self.listeners
             .retain(|_, listener| !listener.borrow().is(&remove_address));
+        self.publish_min_expiration_gauge();
 
         if self.listeners.len() == len {
             info!(
@@ -3199,6 +3188,7 @@ impl HttpsProxy {
                 .add_certificate(&add_certificate)
                 .map_err(ProxyError::AddCertificate)?;
         }
+        self.publish_min_expiration_gauge();
 
         Ok(None)
     }
@@ -3237,6 +3227,7 @@ impl HttpsProxy {
                 result = Err(error);
             }
         }
+        self.publish_min_expiration_gauge();
         result
     }
 
@@ -3269,7 +3260,40 @@ impl HttpsProxy {
                 result = Err(error);
             }
         }
+        self.publish_min_expiration_gauge();
         result
+    }
+
+    /// Publish when the first certificate of this worker expires, whichever
+    /// listener holds it. To be called when a certificate or a listener comes or
+    /// goes, never on the hot TLS handshake path.
+    ///
+    /// There is one reading for all of them: per-SNI granularity would explode
+    /// statsd key cardinality (a listener can easily hold tens of thousands of
+    /// names on a public endpoint) and the `gauge!` macro has no label support.
+    /// Dashboards alert on this as the "next cert to rotate" deadline; operators
+    /// query per-cert detail through the command API. `x509` timestamps are
+    /// signed but `set_gauge` takes a `usize`, so we clamp already-expired certs
+    /// to 0 (which is still a "panic now" signal to any alerting rule).
+    fn publish_min_expiration_gauge(&self) {
+        let of_each_listener = self.listeners.values().filter_map(|listener| {
+            let listener = listener.borrow();
+            let resolver = listener.resolver.0.lock().ok()?;
+            resolver.soonest_expiration()
+        });
+        let Some(soonest) = of_each_listener.min() else {
+            // SECURITY: no certificate is not "every cert just expired"; it is
+            // typical at process boot, before the first `AddCertificate` request
+            // lands. Writing 0 here pages SOC tooling on every restart with the
+            // same alert as a real expired-cert event. Skip the emit so the
+            // gauge reflects the last known good state instead of being
+            // clobbered to 0.
+            return;
+        };
+        gauge!(
+            names::tls::CERT_MIN_EXPIRES_AT_SECONDS,
+            soonest.max(0) as usize
+        );
     }
 }
 
@@ -3548,13 +3572,22 @@ impl L7Proxy for HttpsProxy {
         ListenerType::Https
     }
 
+    fn dial(
+        &self,
+        session: Ulid,
+        address: StdSocketAddr,
+        unix_path: Option<&str>,
+    ) -> Result<SessionTcpStream, std::io::Error> {
+        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    }
+
     fn register_socket(
         &self,
-        socket: &mut MioTcpStream,
+        socket: &mut SessionTcpStream,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(socket, token, interest)
+        self.registry.register(&mut socket.stream, token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {
@@ -5527,6 +5560,7 @@ mod tests {
 #[cfg(test)]
 mod listener_sibling_tests {
     use sozu_command::{
+        certificate::calculate_fingerprint,
         config::ListenerBuilder,
         proto::command::{
             CertificateAndKey, HstsConfig, PathRule, RequestHttpFrontend, SocketAddress,
@@ -5534,7 +5568,10 @@ mod listener_sibling_tests {
     };
 
     use super::*;
-    use crate::testing::{ServerParts, prebuild_server, provide_port};
+    use crate::{
+        metrics::METRICS,
+        testing::{ServerParts, prebuild_server, provide_port},
+    };
 
     fn proxy() -> HttpsProxy {
         let ServerParts {
@@ -5635,6 +5672,92 @@ mod listener_sibling_tests {
         assert!(!routes(&proxy, 0));
         assert!(!routes(&proxy, 1));
     }
+
+    /// What `tls.cert.min_expires_at_seconds` says. `METRICS` is local to the
+    /// thread, and each test has its own.
+    fn soonest_expiration() -> Option<u64> {
+        use sozu_command::proto::command::filtered_metrics::Inner;
+        let gauges = METRICS.with(|metrics| metrics.borrow_mut().dump_local_proxy_metrics());
+        let gauge = gauges.get(names::tls::CERT_MIN_EXPIRES_AT_SECONDS)?;
+        match gauge.inner {
+            Some(Inner::Gauge(value)) => Some(value),
+            _ => panic!("not a gauge: {gauge:?}"),
+        }
+    }
+
+    /// Each listener has its own certificates, and one gauge warns about the
+    /// first of them all to expire: neither a change on another listener nor a
+    /// listener that is gone may hide it.
+    #[test]
+    fn the_expiration_gauge_covers_the_certificates_of_every_listener() {
+        let mut proxy = proxy();
+        let [one, other] = [0, 1].map(|token| {
+            let address = SocketAddress::new_v4(0, 0, 0, 0, provide_port());
+            add(&mut proxy, address, None, token);
+            address
+        });
+        let expiring = |address, expired_at| AddCertificate {
+            expired_at: Some(expired_at),
+            ..certificate(address)
+        };
+        let fingerprint =
+            calculate_fingerprint(certificate(one).certificate.certificate.as_bytes())
+                .map(hex::encode)
+                .expect("a certificate");
+
+        proxy
+            .add_certificate(expiring(one, 1_000))
+            .expect("add a certificate");
+        assert_eq!(soonest_expiration(), Some(1_000));
+        proxy
+            .add_certificate(expiring(other, 2_000))
+            .expect("add a certificate to the other listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(1_000),
+            "the certificate of the first listener still expires first"
+        );
+
+        proxy
+            .replace_certificate(ReplaceCertificate {
+                address: one,
+                new_certificate: certificate(one).certificate,
+                old_fingerprint: fingerprint.to_owned(),
+                new_expired_at: Some(3_000),
+            })
+            .expect("replace the certificate of the first listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(2_000),
+            "the certificate of the other listener now expires first"
+        );
+
+        proxy
+            .remove_listener(RemoveListener {
+                address: other,
+                proxy: ListenerType::Https.into(),
+                ..Default::default()
+            })
+            .expect("remove the other listener");
+        assert_eq!(
+            soonest_expiration(),
+            Some(3_000),
+            "a listener takes its certificates away with it"
+        );
+
+        proxy
+            .remove_certificate(RemoveCertificate {
+                address: one,
+                fingerprint,
+            })
+            .expect("remove the last certificate");
+        assert_eq!(
+            soonest_expiration(),
+            Some(3_000),
+            "no certificate is not a certificate that expired"
+        );
+    }
+
     fn hsts(max_age: u32) -> HstsConfig {
         HstsConfig {
             enabled: Some(true),
