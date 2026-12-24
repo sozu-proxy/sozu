@@ -18,24 +18,13 @@ Three public bodies of work shape the doctrine and are cited throughout:
 - **Apple FoundationDB's deterministic simulator** — single-threaded seeded
   simulation, `buggify` fault injection, nightly seed swarms, and exact replay
   of a failing seed. <https://apple.github.io/foundationdb/testing.html>
-- **`moonpool-sim`** — a deterministic-simulation engine that brings the
-  FoundationDB approach (seeded RNG, virtual clock, in-process network) to Rust.
-  Sōzu uses it for the UDP core simulation, hosted in the **`crates/testing/sim/` (`sozu-sim`)**
-  crate (`crates/testing/sim/tests/udp_simulation.rs`): the workload runs as an `async` moonpool
-  task that draws from moonpool's RNG, advances its virtual clock, and steps the
-  **synchronous** sans-io `UdpManager` between awaits, so `crates/lib/` stays async-free
-  (moonpool/tokio are `crates/testing/sim/` dev-dependencies only). The engine requires
-  `--cfg tokio_unstable` (it seeds tokio's runtime RNG via `RngSeed` for scheduler
-  determinism), but **scoped to the sim build only**: the moonpool dev-deps sit
-  under `[target.'cfg(tokio_unstable)'.dev-dependencies]` and the test is
-  `#![cfg(tokio_unstable)]`-gated, so a plain `cargo test --workspace` builds
-  `sozu-sim` as an empty 0-test binary and the flag never touches the rest of the
-  workspace; run it with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
-  This **replaced** the earlier handmade direct-seeded loop (formerly
-  `crates/lib/tests/udp_simulation.rs`); the in-source `check_invariants()` sweep
-  (`manager.rs`/`flow.rs`) and the `fuzz_udp_flow` target remain the
-  harness-independent safety net and are exercised on every debug build.
-  <https://crates.io/crates/moonpool-sim>
+- **moonpool** — deterministic simulation for Rust in the FoundationDB style.
+  `moonpool-sim` runs `async` workloads on a virtual clock with a seeded RNG;
+  `moonpool-walk` takes a random walk over a plain state machine. Both are
+  dependencies of the **`crates/testing/sim/` (`sozu-sim`)** crate alone, where
+  every simulation of Sōzu lives: they step the **synchronous** cores of the
+  other crates, so `crates/lib/` stays async-free. See §5.
+  <https://crates.io/crates/moonpool-sim>, <https://crates.io/crates/moonpool-walk>
 
 ---
 
@@ -88,13 +77,8 @@ catching.
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
 | **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target on every push/PR); `#[ignore]`-style runtime skip when prereqs absent | yes (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
-| **Deterministic simulation** | `crates/testing/sim/tests/h2_simulation.rs` (`sozu-sim`, moonpool-sim) — the byte-in / byte-out H2 core (`ConnectionH2`) driven over two in-memory byte queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) C4 | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, modest sweep); widened via `SOZU_H2_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `crates/testing/sim/tests/udp_simulation.rs` (`sozu-sim`, moonpool-sim) | `RUSTFLAGS="--cfg tokio_unstable"` (scoped to the sim — cfg-gated, off by default) | per-PR `udp-simulation` job (modest sweep, seeds `0..n`) + nightly deep swarm from a fresh seed base each run; widened via env knobs | yes |
-| **Deterministic simulation** | `crates/testing/sim/tests/backend_selection_sim.rs` (`sozu-sim`, moonpool-sim) — HTTP backend selection through `Router::backend_from_request` and a selector the harness owns over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | same `--cfg tokio_unstable` gating as below | per-PR `udp-simulation` job (same job, added step, 64 seeds) + nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (8192 seeds); widened via `SOZU_BACKEND_SELECTION_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `crates/testing/sim/tests/tcp_preread_sim.rs` (`sozu-sim`, moonpool-sim) — TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, added step, modest sweep) + nightly `tcp-preread-simulation-sweep` job in `simulation-sweep.yml` (deep swarm); widened via `SOZU_TCP_PREREAD_SIM_*` env knobs | yes |
-| **Deterministic simulation** | `crates/testing/sim/tests/metrics_lease_sim.rs` (`sozu-sim`, moonpool-sim) — metrics cardinality-lease core (`Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) | same `--cfg tokio_unstable` gating as above | nightly `simulation-sweeps` matrix in `simulation-sweep.yml` (4096 seeds); no per-PR job; widened via `SOZU_METRICS_LEASE_SIM_*` env knobs | nightly only (see this section's closing note) |
-| **Deterministic simulation** | `crates/testing/sim/tests/mutable_commands_simulation.rs` (`sozu-sim`, moonpool-sim) — all 30 persisted `ConfigState` mutation verbs, refusal atomicity, direct map invariants, and diff replay | same `--cfg tokio_unstable` gating as above | per-PR `udp-simulation` job (same job, dedicated bounded 16 × 100 step) + nightly `simulation-sweeps` matrix (64 consecutive 16-seed campaigns); replay via `SOZU_MUTABLE_COMMANDS_SIM_*` | yes |
-| **Regression guards** | `crates/lib/tests/log_layout.rs` | nothing | runs in `cargo test -p sozu-lib`; build-time `cargo:warning=` echo from `crates/lib/build.rs` | yes |
+| **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `cargo test -p sozu-sim`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
+| **Regression guards** | `crates/lib/tests/log_layout.rs`, and `crates/lib/tests/sans_io.rs`: no other file of `crates/lib/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-lib`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/lib/build.rs` | yes |
 
 Notes:
 
@@ -103,9 +87,8 @@ Notes:
   omits it from builds without the feature instead of emitting an empty 0-test
   executable. `crates/bin/tests/sozu_top_e2e.rs` is `#![cfg(feature = "tui")]` and its
   target in `crates/bin/Cargo.toml` requires `tui`. A gate on a non-feature `cfg`
-  (`target_os = "linux"` in `crates/bin/tests/*`, `tokio_unstable` in `crates/testing/sim/tests/*`)
-  has no manifest equivalent and still builds an empty executable where it is
-  off.
+  (`target_os = "linux"` in `crates/bin/tests/*`) has no manifest equivalent and
+  still builds an empty executable where it is off.
 - The e2e suite includes H1/H2/TLS/TCP/UDP coverage plus targeted security and
   feature suites; see `crates/testing/e2e/src/tests/mod.rs` for the full module list
   (`h2_tests`, `h2_security_*`, `mux_tests`, `tls_tests`, `tcp_tests`,
@@ -116,22 +99,15 @@ Notes:
   a `decided`/`deadline` latch, a `check_invariants()` sweep run at both ends of
   `handle_input`, and one unit test per reachable `RejectReason` variant. See
   `crates/lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full lifecycle.
-- `crates/testing/sim/tests/h2_simulation.rs` runs per-PR as a step of the `udp-simulation`
-  job, beside the UDP and TCP-preread sweeps, and nightly in the
-  `simulation-sweeps` matrix of `simulation-sweep.yml` (8192 seeds), with the
-  metrics-lease, backend-selection and mutable-command sweeps.
-- `crates/testing/sim/tests/metrics_lease_sim.rs` runs nightly only, in that matrix. A
-  per-PR `metrics-lease-simulation` step beside the others in `udp-simulation`
-  is still proposed, not added: run it by hand with the command in "Targeted
-  runs" when a change touches `sozu_lib::metrics::Aggregator`.
 - **Per-PR sweeps are fixed, nightly sweeps explore.** Every per-PR sweep runs
   seeds `0..n`, so a PR's verdict depends on its code alone and a red seed
   there is one the PR moved into that range. The nightly workflow's
   `seed-base` job draws a fresh random base each run, prints it in the run
   summary, and every nightly sweep starts there (`SOZU_SIM_SEED_BASE`), so each
-  night runs seeds no earlier run has tried. A failing seed from either
-  replays with its harness's `SOZU_*_SIM_SEED`; a dispatch with `seed_base`
-  set reruns a past night's whole campaign.
+  night runs seeds no earlier run has tried. A dispatch with `seed_base` set
+  reruns a past night's whole campaign. A night that fails on `main` opens one
+  issue per failing harness, or comments on the one already open, with the
+  command that replays the seed.
 - **TCP frontend diff equality.** Equality is semantic set equality of
   complete `TcpFrontend` records (cluster, address, tags, SNI and ALPN), so a
   pure permutation of one cluster's frontends emits no orders from
@@ -312,15 +288,14 @@ cargo build --all-features --locked
 cargo +nightly fmt --all -- --check        # nightly REQUIRED (rustfmt.toml uses `ignore = [...]`)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 cargo clippy --all-targets --locked -- -D warnings
+cargo clippy -p sozu-sim --all-targets --locked -- -D warnings  # outside default-members
 cargo test --workspace --exclude kawa --locked  # unit + simulation + regression guards + e2e
 ```
 
 ### Targeted runs
 
 ```bash
-# Unit + lib-level tests (includes the log-layout guard; the UDP,
-# TCP-preread, and metrics-lease deterministic simulations moved to the
-# sozu-sim crate — see the targeted `-p sozu-sim` invocations below):
+# Unit + lib-level tests, the regression guards of §8 included:
 cargo test -p sozu-lib --locked
 
 # A single test module / filter:
@@ -337,24 +312,9 @@ cargo test -p sozu-e2e --lib tests::tcp_tests::test_tcp_proxy_half_close_starts_
 cargo test -p sozu-e2e --lib tests::metrics_lifecycle_tests::test_old_tcp_session_metrics_do_not_decrement_same_identity_replacement --no-default-features --features crypto-ring -- --exact --nocapture
 cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_old_flow_until_idle_then_reopens --no-default-features --features crypto-ring -- --exact --nocapture
 
-# Deterministic UDP simulation (moonpool-sim, sozu-sim crate): cfg-gated, so the
-# flag is REQUIRED — without it the crate compiles to an empty 0-test binary:
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test udp_simulation
-
-# Deterministic TCP SNI-preread simulation (same crate, same cfg gating):
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test tcp_preread_sim
-
-# Deterministic metrics cardinality-lease simulation (same crate, same cfg gating):
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test metrics_lease_sim
-
-# Deterministic H2-core simulation (same crate, same cfg gating):
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test h2_simulation
-
-# Deterministic backend-selection simulation (same crate, same cfg gating):
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test backend_selection_sim
-
-# Persisted mutable-command simulation (same crate, same cfg gating):
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test mutable_commands_simulation
+# Deterministic simulations (§5): every harness, then one of them.
+cargo test -p sozu-sim
+cargo test -p sozu-sim --test udp_simulation
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -373,145 +333,33 @@ its normal timeout, request/response cap, listener shutdown or explicit drain.
 
 ### Simulation sweep + single-seed replay
 
-The UDP simulator reads four env knobs (`crates/testing/sim/tests/udp_simulation.rs`,
-`doc/udp_simulation.md`):
+Each harness of §5 has a `*_seed_sweep` test, which runs the campaign its source
+declares unless the environment says otherwise. `<KNOB>` is the harness's own,
+from the table of §5; the last two variables are shared by all of them.
 
 | env var | effect |
 |---|---|
-| `SOZU_UDP_SIM_SEED` | run that ONE seed verbosely (decimal or `0x`-hex) — the replay path |
-| `SOZU_UDP_SIM_SEEDS` | sweep `n` seeds instead of the default 256 |
-| `SOZU_SIM_SEED_BASE` | start the sweep at that seed (decimal or `0x`-hex), rounded down to a multiple of four so the campaign keeps one inclusive seed per four; default `0`, the historical `0..n` range. Shared by every `sozu-sim` harness, sweep only (a replay names its seed) |
-| `SOZU_UDP_SIM_STEPS` | run `n` steps per seed instead of the default `3000` |
-| `SOZU_SIM_SWARM` | `0` pins every seed to the inclusive all-features configuration; default `1` draws a per-seed swarm subset. Shared by BOTH simulators — see §5 "Swarm configurations" |
+| `SOZU_<KNOB>_SIM_SEED` | run that ONE seed (decimal or `0x`-hex) and print what it does: the replay path |
+| `SOZU_<KNOB>_SIM_SEEDS` | how many seeds the sweep runs |
+| `SOZU_<KNOB>_SIM_STEPS` | how many steps each seed takes |
+| `SOZU_SIM_SEED_BASE` | start the sweep at that seed, rounded down to a multiple of four so the campaign keeps one inclusive seed per four; default `0`, the historical `0..n` range. Sweep only: a replay names its seed |
+| `SOZU_SIM_SWARM` | `0` pins every seed to the inclusive all-features configuration; default `1` draws a per-seed swarm subset, see §5 "Swarm configurations" |
+
+A sweep prints the range it runs, and a seed that fails comes with the command
+that runs it again alone:
+
+```text
+== udp_simulation: 3000 steps for each of 1024 seeds from 0x5eed0000 ==
+== udp_simulation failed, replay it with: SOZU_UDP_SIM_SEED=0x5eed01a7 SOZU_UDP_SIM_STEPS=3000 cargo test -p sozu-sim --test udp_simulation seed_sweep -- --nocapture
+```
 
 ```bash
-# Reproduce a CI failure exactly (the panic prints the failing seed + step):
-RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test udp_simulation
-
-# Widen / deepen the sweep (FoundationDB nightly seed-swarm analog):
-RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000 \
-  cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
-
 # Hunt in seeds no sweep has run yet: a local campaign, like the per-PR one,
 # starts at seed 0 by default, so re-running it only re-proves seeds already
 # proven (the nightly sweep draws its own base each run).
-RUSTFLAGS="--cfg tokio_unstable" SOZU_SIM_SEED_BASE=0x5eed0000 SOZU_UDP_SIM_SEEDS=1024 \
-  cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
+SOZU_SIM_SEED_BASE=0x5eed0000 SOZU_UDP_SIM_SEEDS=1024 \
+  cargo test -p sozu-sim --test udp_simulation seed_sweep -- --nocapture
 ```
-
-Every sweep prints the range it ran (`== UDP sim sweep: 1024 seeds from 0x5eed0000 ==`),
-and a failing seed found from any base replays with the harness's own
-`SOZU_*_SIM_SEED`, like any other. `SOZU_SIM_SEED_BASE` matters most for the
-mutable-command simulator, whose campaign is capped at 16 seeds: it is the only
-way that harness reaches a seed past 15.
-
-The TCP SNI-preread simulator (`crates/testing/sim/tests/tcp_preread_sim.rs`) mirrors the
-same replay/sweep contract under its own env-var namespace
-(`SOZU_TCP_PREREAD_SIM_SEED` / `_SEEDS` / `_STEPS`, default 256 seeds × 48
-connections per seed):
-
-```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_TCP_PREREAD_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test tcp_preread_sim
-```
-
-The metrics cardinality-lease simulator (`crates/testing/sim/tests/metrics_lease_sim.rs`,
-`sozu_lib::metrics::Aggregator`'s `lease_apply`/`lease_clear`/`lease_tick`
-plus the `remove_cluster`/`add_cluster`/`remove_backend` tombstone) mirrors
-the same contract under `SOZU_METRICS_LEASE_SIM_SEED` / `_SEEDS` / `_STEPS`
-(default 256 seeds × 1200 steps):
-
-```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_METRICS_LEASE_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test metrics_lease_sim
-```
-
-The persisted mutable-command simulator
-(`crates/testing/sim/tests/mutable_commands_simulation.rs`) starts every run with fixed
-accepted cases for all 30 `ConfigState` mutation verbs, including the two
-client-auth HTTPS compatibility verbs. It independently checks stored cluster,
-backend, listener, frontend, certificate and health-check content; rejected
-orders must preserve every business map. It then replays `ConfigState::diff`
-from an empty state after every operation. Empty backend/TCP/UDP buckets are
-normalised because no persisted order represents an empty bucket.
-
-The default campaign is deliberately bounded to 16 seeds × 100 generated
-operations. `SOZU_MUTABLE_COMMANDS_SIM_SEED` replays one seed and prints its
-trace; `_SEEDS` and `_STEPS` may reduce or widen a run only up to those same
-caps. This model does not instantiate a worker, sockets, TLS providers or the
-operating system, and it does not prove main-to-worker fan-out, mixed worker
-acknowledgements or an unknown transport outcome. Those claims require the
-process-level E2E suites.
-
-```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_MUTABLE_COMMANDS_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test mutable_commands_simulation -- --nocapture
-```
-
-The H2-core simulator (`crates/testing/sim/tests/h2_simulation.rs`, `ConnectionH2` driven
-byte-in / byte-out over two in-memory queues) mirrors the same contract under `SOZU_H2_SIM_SEED` / `_SEEDS` / `_STEPS` (default 256 seeds ×
-400 client actions):
-
-```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_H2_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test h2_simulation
-```
-
-Beyond the seed sweep it carries five named properties that a unit test cannot
-state: byte-identical replay of one seed plus divergence across seeds; the
-request ULID the core mints being a pure function of the seed; the
-stream-idle deadline holding through every millisecond of `crate::timer`'s
-documented `(delay_ms + tick_ms/2) mod tick_ms` earliness window (see
-`duration_to_tick` in `crates/lib/src/timer.rs`) and retiring the stream only strictly
-past it; the concurrent-stream ceiling under one-octet reads and one-octet
-writes; and per-stream inbound flow-control credit matching, exactly, the octets
-the peer spent on that stream while frame headers straddle reads.
-
-A **sixth property is deliberately absent, and its absence is the record.** The
-connection-level one — that the receive window Sōzu advertised is never
-overcommitted — was carried first and is **false against today's code**. Sōzu
-advertises a connection-level receive window (RFC 9113 §6.9.2's fixed 65535
-octets, plus every stream-0 `WINDOW_UPDATE` it sends, which is how
-`h2_initial_connection_window` reaches the peer) and enforces nothing against
-it: `H2FlowControl::window` is the **send** window, peer-granted credit for our
-own writes, and `H2FlowControl::account_received_bytes` is a counter whose only
-job is deciding when to hand credit back, so nothing can go negative and no
-connection-level `FLOW_CONTROL_ERROR` is ever raised. Measured while this
-harness was written: **106496 octets of DATA accepted against an advertised
-98303**, with no GOAWAY
-([sozu-proxy/sozu#1488](https://github.com/sozu-proxy/sozu/issues/1488)).
-Back-pressure comes from the buffer pool instead, which refuses one stream with
-`RST_STREAM(REFUSED_STREAM)` rather than failing the connection. The property
-was **rewritten** into the per-stream credit attribution above
-(`h2_inbound_credit_is_attributed_to_the_stream_that_spent_it`) rather than
-loosened until it passed, because an assertion weak enough to go green would
-certify the gap as intended behaviour — the same reasoning §8's regression
-guards apply to a test that is relaxed instead of fixed. **So do not add a
-connection-level flow-control property asserting what the code does today.** The
-original goes back in, in its original form, once enforcement lands: #1488's
-decision was to document the gap rather than close it, and the full statement of
-what the advertised value does and does not mean lives in
-`crates/lib/src/protocol/mux/h2_flow_control.rs`'s module doc and in
-`doc/h2_mux_internals.md`.
-
-The request-id property is deliberately a SECOND test rather than a widening of
-the replay one, and the split is the lesson worth carrying to a fifth simulator.
-The replay trace excludes `Ulid`-shaped values by contract, so it stayed green
-while `ConnectionH2::create_stream` still called `Ulid::generate()` — a wall-clock
-read and a random draw that `rusty_ulid` performs inside its own crate, invisible
-to every `Instant::now` / `SystemTime::now` / `rand` sweep of `crates/lib/src/protocol/mux/`.
-A trace that omits a value cannot testify about it. When a core's observable
-surface is split into more than one digest, each one needs its own guard, and a
-digest's exclusions are part of its contract rather than an implementation detail
-(issue [#1338](https://github.com/sozu-proxy/sozu/issues/1338), Q8). Its module doc records
-three behaviours measured while it was written that it records rather than
-asserts, each with the reproduction: two are open
-([sozu-proxy/sozu#1488](https://github.com/sozu-proxy/sozu/issues/1488),
-[#1489](https://github.com/sozu-proxy/sozu/issues/1489)) and the third — a short
-read past the 24-octet preface closing a conforming connection — was fixed in
-`fa0b93a4` ([#1487](https://github.com/sozu-proxy/sozu/issues/1487)). Read it
-before extending the file.
 
 ### Fuzzing
 
@@ -611,10 +459,54 @@ stale expiry is defeated by deadline revalidation in
 
 ## 5. Deterministic simulation
 
-`crates/testing/sim/tests/udp_simulation.rs` (the `sozu-sim` crate) is a VOPR/FoundationDB-style
-deterministic simulation of the sans-io UDP core, driven by the
-[`moonpool-sim`](https://crates.io/crates/moonpool-sim) engine. The full design is
-in `doc/udp_simulation.md`; the essentials:
+Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
+
+| Harness | `<KNOB>` | What it drives | Seeds × steps |
+|---|---|---|---|
+| `udp_simulation` | `UDP` | the UDP load-balancing core, `UdpManager` (`doc/udp_simulation.md`) | 256 × 3000 |
+| `tcp_preread_sim` | `TCP_PREREAD` | the TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | 256 × 48 connections |
+| `h2_simulation` | `H2` | the HTTP/2 core, `ConnectionH2`, bytes in and bytes out over two in-memory queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) | 256 × 400 client actions |
+| `metrics_lease_sim` | `METRICS_LEASE` | the metrics cardinality lease of `Aggregator` and the tombstones of removed clusters and backends | 256 × 1200 |
+| `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
+| `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
+
+What they share is the library of the crate, `crates/testing/sim/src/`: the
+variables of §3, the swarm draw, the registry of known seeds, and the verdict. A
+campaign fails when a seed fails, and also when no seed reached a state that the
+harness marks as one it must build.
+
+`mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
+does not prove main-to-worker fan-out, mixed worker acknowledgements or an
+unknown transport outcome: those claims require the process-level e2e suites.
+
+Beyond its sweep, `h2_simulation` carries five properties that a unit test cannot
+state: byte-identical replay of one seed plus divergence across seeds; the
+request ULID the core mints being a pure function of the seed; the stream-idle
+deadline holding through every millisecond of `crate::timer`'s documented
+`(delay_ms + tick_ms/2) mod tick_ms` earliness window (see `duration_to_tick` in
+`crates/lib/src/timer.rs`) and retiring the stream only strictly past it; the
+concurrent-stream ceiling under one-octet reads and one-octet writes; and
+per-stream inbound flow-control credit matching, exactly, the octets the peer
+spent on that stream while frame headers straddle reads.
+
+### Two engines
+
+- **`moonpool-walk`** for a pure state machine: no network, no `async`, and a
+  time that is only an argument. The harness implements `Model`: a list of
+  weighted actions, how each one changes both the core and its model, and what
+  must hold after every step. The rest (the seed, the swarm, the log, the
+  replay) is the engine's. `Steps`, in the tests of
+  `crates/testing/sim/src/campaign.rs`, is the smallest example.
+- **`moonpool-sim`** as soon as the code under test needs a network, a clock
+  that moves by itself or `async` code. The harness implements `Workload`.
+  `udp_simulation.rs`, below, is the example.
+
+### Worked example: the UDP simulation
+
+`crates/testing/sim/tests/udp_simulation.rs` is a VOPR/FoundationDB-style
+deterministic simulation of the sans-io UDP core, driven by
+[`moonpool-sim`](https://crates.io/crates/moonpool-sim). The full design is in
+`doc/udp_simulation.md`; the essentials:
 
 **How it works.** The harness is a moonpool `Workload` run across many seeded
 iterations. moonpool supplies the seeded RNG (`ctx.random()`), the virtual clock
@@ -645,21 +537,17 @@ primitive: with low per-call probability it injects an *extra* adversarial event
 (a backend set emptied then refilled, a reconfig burst, a `max_flows` shrink to
 a tiny value, a giant clock jump). It runs only under simulation, never in production.
 
-**Replay ergonomics.** A failing seed is surfaced in moonpool's `SimulationReport`
-(and the panicking invariant prints the seed + step). Reproduce a run verbosely
-with `RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=<seed> cargo test -p
-sozu-sim`; widen with `SOZU_UDP_SIM_SEEDS` / `SOZU_UDP_SIM_STEPS`. (Seed *values*
-are moonpool's own — not portable from the former handmade harness.) A separate
-`udp_simulation_is_deterministic` test asserts the same seed yields a bit-identical
-tally, guarding against a hidden nondeterministic dependency leaking into outputs.
-The engine needs `--cfg tokio_unstable` (tokio `RngSeed` scheduler determinism),
-so the test is `#![cfg(tokio_unstable)]`-gated and its deps sit under
-`[target.'cfg(tokio_unstable)'.dev-dependencies]` — the flag is scoped to the
-`sozu-sim` build, and `cargo test --workspace` builds it as an empty 0-test binary.
+**Replay.** The invariant that panics prints the seed and the step, and the sweep
+prints the command that replays them (§3). Seed *values* are moonpool's own: they
+are not portable from one of its versions to the next. A separate
+`udp_simulation_is_deterministic` test asserts that the same seed yields a
+bit-identical tally, guarding against a hidden nondeterministic dependency
+leaking into outputs.
 
 ### Swarm configurations (Groce et al., ISSTA 2012)
 
-Both simulators run **swarm testing**
+Every harness but `backend_selection_sim` and `mutable_commands_simulation` runs
+**swarm testing**
 ([Groce et al., ISSTA 2012](https://users.cs.utah.edu/~regehr/papers/swarm12.pdf)):
 instead of every seed exercising the single all-features workload grammar, each
 seed draws a random **configuration** — a subset of the generator features —
@@ -706,7 +594,8 @@ remaining weights over the survivors, and repair an all-off or all-on draw to
 a non-empty proper subset. Every sweep — the per-PR job (64 UDP / 512 TCP
 seeds) and the nightly deep swarm — therefore reserves exactly one inclusive
 run in each four-seed cohort; shorter final cohorts start with their inclusive
-run.
+run. `moonpool-walk` draws its own: each action is on for one seed in two, and no
+seed is set apart for the full grammar.
 
 **Replay contract.** The drawn configuration is printed as one canonical
 `swarm-config sim=... seed=... mode=... features=[...] total_weight=...` line
@@ -714,7 +603,7 @@ before the workload runs, byte-identical across replays of the same seed (the
 `*_swarm_config_is_stable_across_draws` tests assert the stability). A failing
 seed replayed with `SOZU_UDP_SIM_SEED` / `SOZU_TCP_PREREAD_SIM_SEED` /
 `SOZU_METRICS_LEASE_SIM_SEED` therefore always shows its configuration.
-`SOZU_SIM_SWARM=0` (shared by all three simulators) disables the draw
+`SOZU_SIM_SWARM=0` (shared by every simulator) disables the draw
 entirely — zero extra RNG consumption, byte-identical to the pre-swarm
 grammar — so a swarm campaign and an all-features campaign of identical seed
 count can be compared directly. The pinned `*_replays_known_seed` smoke tests
@@ -731,25 +620,53 @@ thirteen `LeaseApplyOutcome`/`LeaseClearOutcome`/tick/tombstone classes,
 including `TableFull`, `TtlOutOfRange`, and the exact-boundary expiry) follows
 the same merged-tally placement.
 
-### Recipe: adding a simulator over another sans-io core
+### Seeds that failed once
 
-The pattern generalizes to any pure state machine. To add one:
+`crates/testing/sim/seeds/known-failing.toml` keeps them, each with the bug it
+found; its header says what an entry holds. A sweep runs those of its harness
+before its own campaign, on every PR and every night, and they must pass: the PR
+that fixes a bug adds the entry, unless every PR already runs that seed. It does
+not replace the regression test of that bug. A seed is only a schedule, and it
+draws another one as soon as its workload or moonpool changes: remove an entry
+once it no longer replays what it found.
+
+### Code that can be simulated stays so
+
+A file that reads the clock or names `mio` cannot be simulated.
+`crates/lib/tests/sans_io.rs` lists the 33 files of `crates/lib/src/` that did
+when it was written, tests set aside, and fails for any other. A new file takes
+its time as an argument (`now: Instant`) and leaves the sockets to its caller. The
+lists only shrink: the test also asks to remove a file that no longer needs its
+entry.
+
+### Recipe: adding a simulator over another core
 
 1. **Make the core sans-io.** Inject the clock (`now: Instant`) and any hash seed
    at construction; remove `Instant::now()` and `rand` from the datapath.
 2. **Pack it with assertions** plus a `check_invariants()` full sweep at the end
    of every public mutating entry point (§4).
-3. **Write a moonpool `Workload`** in the `sozu-sim` crate (`crates/testing/sim/tests/`): take the
-   clock + RNG from `SimContext` (`ctx.time()` / `ctx.random()`), step the
-   synchronous core between awaits, bias a weighted action grammar toward the
-   adversarial transitions (reconfig, cap changes, teardown), and fold observable
-   outputs into a shadow model. Drive seeds via `SimulationBuilder::set_iterations`
-   / `set_debug_seeds`.
-4. **Add `buggify_with_prob!`** for low-probability extra adversarial events.
-5. **Wire the `SOZU_*_SIM_SEED / _SEEDS / _STEPS` replay knobs**, gate the test on
-   `#![cfg(tokio_unstable)]`, and put the moonpool dev-deps under
-   `[target.'cfg(tokio_unstable)'.dev-dependencies]` so the flag stays scoped to
-   the sim crate.
+3. **Write the harness**, one file in `crates/testing/sim/tests/`, with the engine
+   that fits (see "Two engines"). Bias a weighted action grammar toward the
+   adversarial transitions (reconfig, cap changes, teardown), step the core, and
+   fold its outputs into a simpler model.
+4. **Declare a `Campaign`** and call its `sweep` or its `walk` from one test named
+   `*_seed_sweep`. The variables of §3, the known seeds and the replay command
+   come with it.
+5. **Add its line to the matrix of `.github/workflows/simulation-sweep.yml`**, with
+   the seeds and steps of a night: a unit test of `sozu-sim` fails until it is
+   there. The PR job needs nothing: it runs every harness.
+
+What the PR must show before a harness is merged:
+
+- **It finds a real bug.** Revert a merged fix, or plant one, and say which seed
+  found it. A harness that has never failed proves nothing.
+- **It drives production code**, against a model simpler than that code.
+- **It is deterministic.** A test runs one seed twice and compares everything the
+  two runs did.
+- **It proves what it explores.** Mark each rare state with
+  `moonpool_sim::assert_sometimes!` or `moonpool_walk::sometimes!`: the campaign
+  fails when none of its seeds reaches it.
+- **Production pays nothing for it**: no dependency, no `async`, no clock read.
 
 `crates/testing/sim/tests/metrics_lease_sim.rs` (the metrics cardinality-lease core,
 `Aggregator::lease_apply`/`lease_clear`/`lease_tick` plus the cluster/backend
@@ -761,7 +678,7 @@ project has already paid for and expects not to repeat — a leaked host-clock
 read reading as vacuously deterministic under virtual time, a pinned seed
 that silently keeps drawing fresh ones, a shadow model that never inspects
 the core's actual output, and chaos that is on by default but rarely fires —
-read it before adding a fifth simulator.
+read it before adding another simulator.
 
 The H2 mux (`crates/lib/src/protocol/mux/`) is no longer a stated direction:
 `crates/testing/sim/tests/h2_simulation.rs` drives `ConnectionH2` under the same recipe, and it
@@ -831,8 +748,7 @@ driving selection from a simulator:
    both read the wall clock would still agree with each other.
 
 Replay one seed and print its trace with
-`SOZU_BACKEND_SELECTION_SIM_SEED=<seed>`; `_SEEDS` (default and minimum 64) and
-`_STEPS` (default 400) widen the sweep.
+`SOZU_BACKEND_SELECTION_SIM_SEED=<seed>`; `_SEEDS` and `_STEPS` widen the sweep.
 
 ---
 
@@ -1227,7 +1143,11 @@ cannot rot. The model is `crates/lib/tests/log_layout.rs`:
   for incremental cleanup. The list is currently empty; new sites must use the
   canonical envelope rather than join the allowlist.
 
-`crates/bin/tests/package_recipes.rs` is a second one, on the packaging: it reads the
+`crates/lib/tests/sans_io.rs` is a second one: a file of `crates/lib/src/` that reads
+the clock or names `mio` must be on its list, which only shrinks (§5, "Code that can
+be simulated stays so").
+
+`crates/bin/tests/package_recipes.rs` is a third one, on the packaging: it reads the
 recipes (`os-build/linux-rpm/sozu.spec`, `os-build/archlinux/PKGBUILD`,
 `Dockerfile`, `.github/workflows/release.yml`) and fails when one installs a
 private key of the fixture directories (`crates/lib/assets/`, `crates/command/assets/`,

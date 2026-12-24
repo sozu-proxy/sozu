@@ -1,0 +1,17 @@
+# Seeds that failed once, each with the bug it found.
+#
+# The sweep of a harness runs its seeds from here before its own campaign, on
+# every pull request and every night, and they must pass: an entry is added by
+# the pull request that fixes the bug, unless the campaign of every pull request
+# already runs that seed. It does not replace the regression test of that bug. A
+# seed is only a schedule, and it draws another one as soon as its workload or
+# moonpool changes: remove an entry once it no longer replays what it found.
+#
+# [[seed]]
+# harness = "udp_simulation"    # `tests/<harness>.rs`
+# seed = "0x5eedc0de"           # decimal or `0x`-hex, as a string
+# steps = 3000                  # the steps the failing run took
+# moonpool = "0.9.0"            # the version of moonpool-sim it failed with
+# commit = "0123abc"            # a commit where it fails
+# issue = "https://github.com/sozu-proxy/sozu/issues/1"
+# note = "what it found, in one line"

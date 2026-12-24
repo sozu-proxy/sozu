@@ -35,13 +35,15 @@ members = [
 # `sozu-lib` alone chooses its features. For the same reason a `--workspace`
 # command takes `--exclude kawa`, or it builds and tests a `sozu` with the
 # tolerant parser, and `kawa` is tested with `-p kawa`.
+#
+# `sozu-sim` is NOT here: nothing links it, its harnesses run thousands of
+# seeds, and they have a CI job of their own. Run them with `-p sozu-sim`.
 default-members = [
   "crates/lib",
   "crates/command",
   "crates/bin",
   "crates/poule",
   "crates/testing/e2e",
-  "crates/testing/sim",
 ]
 resolver = "2" # consistent with rust edition 2024, see https://doc.rust-lang.org/cargo/reference/resolver.html#features
 
@@ -85,6 +87,7 @@ mime = "^0.3.18"
 mio = "^1.2.6"
 mongodb = { version = "^3.11.0", default-features = false }
 moonpool-sim = "^0.9.0"
+moonpool-walk = "^0.9.0"
 mysql_async = { version = "^0.37.1", default-features = false }
 nix = "^0.32.0"
 nom = "^8.0.0"
@@ -93,6 +96,7 @@ paw = "^1.0.0"
 pool = "^0.1.4"
 poule = { version = "^2.3.8", path = "crates/poule" }
 prettytable-rs = { version = "^0.10.0", default-features = false }
+proc-macro2 = "^1.0.107"
 prometheus = "^0.14.0"
 prost = "^0.14.6"
 prost-build = "^0.14.6"

@@ -424,7 +424,7 @@ What is counted, under which labels, for how long, and how it leaves the process
 | Rows disappear with their cluster or backend, and a late event does not bring them back<br><sub>`sozu_lib::metrics::local_drain::tests::*remove*`</sub><br><sub>`sozu_lib::metrics::local_drain::tests::*tombstone*`</sub><br><sub>`sozu_lib::metrics::network_drain::tests::*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*`</sub> | 14 | 15 |  |  |
 | A session of a removed cluster never counts for the cluster that took its name<br><sub>`sozu_lib::metrics::tests::*incarnation*`</sub><br><sub>`sozu_lib::metrics::tests::*implicit*`</sub><br><sub>`sozu_lib::metrics::tests::*capture*`</sub><br><sub>`sozu_e2e::tests::metrics_lifecycle_tests::*old_*`</sub><br><sub>`external_session_metrics_literal::*`</sub> | 11 | 5 |  |  |
 | The level of detail follows the configuration, raised for a while by a lease<br><sub>`sozu_lib::metrics::tests::*`</sub> | 34 |  |  |  |
-| Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub><br><sub>**Gap:** No pull request runs `metrics_lease_sim`: only the nightly sweep does.</sub> |  |  | 5 |  |
+| Leases keep their invariants under random clients and clocks (simulation)<br><sub>`crates/testing/sim/tests/metrics_lease_sim.rs::*`</sub> |  |  | 5 |  |
 | The collector receives whole lines, after an outage too<br><sub>`sozu_lib::metrics::writer::tests::*`</sub> | 6 |  |  |  |
 | Every key the code emits is one of the declared names<br><sub>`metric_names::*`</sub> | 1 |  |  |  |
 

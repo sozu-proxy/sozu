@@ -11,17 +11,14 @@ so that **same seed → identical run**, and every failure reproduces from its s
 It replaced an earlier handmade synchronous harness; the action grammar, shadow
 model, invariants, and replay knobs below carried over essentially unchanged.
 
-> **moonpool engine, scoped flag.** The harness runs as an `async` moonpool
-> `Workload` that draws from moonpool's seeded RNG, advances moonpool's virtual
-> clock, and steps the **synchronous** `UdpManager` between awaits — so `crates/lib/`
-> stays async-free (moonpool/tokio are `crates/testing/sim/` dev-dependencies only). moonpool
-> needs `--cfg tokio_unstable` (it seeds tokio's runtime RNG via `RngSeed` for
-> scheduler determinism); that flag is **scoped to the `sozu-sim` build only** —
-> the moonpool dev-deps sit under `[target.'cfg(tokio_unstable)'.dev-dependencies]`
-> and the test is `#![cfg(tokio_unstable)]`-gated, so a plain `cargo test --workspace`
-> builds it as an empty 0-test binary and the flag never touches the rest of the
-> workspace. Run it with
-> `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test udp_simulation`.
+> **moonpool engine.** The harness runs as an `async` moonpool `Workload` that
+> draws from moonpool's seeded RNG, advances moonpool's virtual clock, and steps
+> the **synchronous** `UdpManager` between awaits. `crates/lib/` stays async-free:
+> only `sozu-sim`, which no published crate depends on, links moonpool and tokio.
+
+This page describes that harness. The others, the variables they share, the seeds
+kept from past failures and the recipe for one more are in `doc/testing.md`, §3
+and §5.
 
 ## Why deterministic simulation fits here
 
@@ -148,39 +145,30 @@ for want of a full table.
 The per-PR `udp-simulation` CI job runs a modest seeded sweep of seeds `0..n`;
 the nightly `simulation-sweep` workflow goes deep, from a fresh seed base each
 run (printed in the run summary), so it explores seeds no earlier run tried.
-Locally the `--cfg tokio_unstable` flag is **required** — without it the
-`sozu-sim` crate compiles to an empty 0-test binary:
 
 ```bash
-RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test udp_simulation
+cargo test -p sozu-sim --test udp_simulation
 ```
 
 Replay a single CI failure verbosely (seed accepts decimal or `0x`-hex):
 
 ```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=0xdeadbeef \
-  cargo test -p sozu-sim --test udp_simulation
+SOZU_UDP_SIM_SEED=0xdeadbeef cargo test -p sozu-sim --test udp_simulation seed_sweep -- --nocapture
 ```
 
 Widen / deepen the sweep (FoundationDB nightly seed-sweep analog):
 
 ```bash
-RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000 \
-  cargo test -p sozu-sim --test udp_simulation udp_simulation_seed_sweep -- --nocapture
+SOZU_UDP_SIM_SEEDS=1024 SOZU_UDP_SIM_STEPS=5000 \
+  cargo test -p sozu-sim --test udp_simulation seed_sweep -- --nocapture
 ```
 
-| env var               | effect                                                |
-|-----------------------|-------------------------------------------------------|
-| `SOZU_UDP_SIM_SEED`   | run that ONE seed with verbose tracing (replay)       |
-| `SOZU_UDP_SIM_SEEDS`  | sweep `n` seeds instead of the default                |
-| `SOZU_SIM_SEED_BASE`  | start the sweep at that seed, rounded down to a multiple of four (default `0`; shared by every `sozu-sim` harness) |
-| `SOZU_UDP_SIM_STEPS`  | run `n` steps per seed instead of the default         |
-| `SOZU_SIM_SWARM`      | `0` pins every seed to the full grammar; default `1` draws per-seed swarm subsets (shared with the TCP preread sim) |
+`doc/testing.md`, *Simulation sweep + single-seed replay*, describes every
+variable; the `<KNOB>` of this harness is `UDP`.
 
-A failing seed is surfaced in moonpool's `SimulationReport` (and the panicking
-invariant prints the seed + step), so the run reproduces via the
-`SOZU_UDP_SIM_SEED` command above. Seed *values* are moonpool's own (not portable
-from the former handmade harness).
+A failing seed ends the campaign with the command that runs it again alone, and
+the panicking invariant prints the seed + step. Seed *values* are moonpool's own
+(not portable from the former handmade harness).
 
 [vopr]: https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/internals/vopr.md
 [fdb]: https://apple.github.io/foundationdb/testing.html
