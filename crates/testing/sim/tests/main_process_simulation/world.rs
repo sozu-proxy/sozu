@@ -237,7 +237,7 @@ impl World {
         let first = self.unsettled.tasks.keys().next();
         self.next_task = *first.expect("the workers are awaited");
         self.learn_tasks(0);
-        self.ask_workers(0);
+        self.ask_workers(0, &BTreeSet::new());
         self.collect();
     }
 
@@ -334,9 +334,9 @@ impl World {
             if gives_up {
                 self.main_gives_up();
             }
-            self.main_reads(successor);
+            let unread = self.main_reads(successor);
             self.learn_tasks(first);
-            self.ask_workers(first);
+            self.ask_workers(first, &unread);
             self.check_stop();
             self.check_routes();
             self.check_count();
@@ -392,8 +392,8 @@ impl World {
 
     /// The main process reads what the last wait reported: all that its workers and
     /// its clients wrote before. The new one, if a client asked for it, sees what
-    /// comes after this order.
-    fn main_reads(&mut self, successor: Option<Token>) {
+    /// comes after this order. Returns the workers that it has not looked at.
+    fn main_reads(&mut self, successor: Option<Token>) -> BTreeSet<u32> {
         let mut reported = self.machine.reported.take();
         if let Some(client) = successor {
             let last = reported.iter().position(|token| *token == client);
@@ -442,6 +442,7 @@ impl World {
             });
             self.main_reads_client(client, successor == Some(token), &mut now);
         }
+        unread
     }
 
     /// The workers among `reported` that the main process had already killed at the time
@@ -637,8 +638,9 @@ impl World {
     }
 
     /// The main process sends the orders from the index `first` on to every worker
-    /// that has not left. What it waits for from the others will never come.
-    fn ask_workers(&mut self, first: usize) {
+    /// that has not left. The others will never answer: it knows that once it has looked
+    /// at them, which it has not for those of `unread`.
+    fn ask_workers(&mut self, first: usize, unread: &BTreeSet<u32>) {
         let mut workers = self.machine.workers.borrow_mut();
         let mut open = BTreeSet::new();
         let unsettled = &self.unsettled;
@@ -648,7 +650,7 @@ impl World {
             // It listens to a channel until it has seen its end, or knows that the
             // process has ended.
             let is_gone = has_left && !unsettled.unproven_exits.contains(&session.id);
-            if !session.channel.interest.is_empty() && !is_gone {
+            if !session.channel.interest.is_empty() && (!is_gone || unread.contains(&number)) {
                 open.insert(number);
             }
             let worker = workers.get_mut(&number).expect("a worker");
