@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use sozu_command_lib::{
@@ -15,7 +15,7 @@ use sozu_command_lib::{
         request::RequestType,
     },
 };
-use tracing::{Level, trace};
+use tracing::{Level, trace, warn};
 
 use crate::svc::certificates::{self, Metadata};
 
@@ -46,6 +46,25 @@ pub fn remove(https_listener: SocketAddr, fingerprint: &Fingerprint) -> RequestT
         address: https_listener.into(),
         fingerprint: fingerprint.to_string(),
     })
+}
+
+/// The certificate of the directory `path`. Its TLS versions are sent with it
+/// and do nothing. The warning is given here because the directory is read
+/// again at each interval, and its certificate is sent only when it changed.
+fn certificate_to_send(
+    pki: &HashMap<PathBuf, CertificateAndKey>,
+    path: &Path,
+) -> Result<CertificateAndKey, Error> {
+    let certificate = pki
+        .get(path)
+        .ok_or_else(|| Error::NoPKIAt(path.to_owned()))?;
+    if !certificate.versions.is_empty() {
+        warn!(
+            path = path.join("options.json").display().to_string(),
+            "The TLS versions of a certificate have no effect, those of the HTTPS listener apply"
+        );
+    }
+    Ok(certificate.to_owned())
 }
 
 #[tracing::instrument(skip_all)]
@@ -80,10 +99,7 @@ pub fn create(
 
         let request_type = RequestType::AddCertificate(AddCertificate {
             address: https_listener.into(),
-            certificate: pki
-                .get(&added)
-                .ok_or_else(|| Error::NoPKIAt(added.to_owned()))?
-                .to_owned(),
+            certificate: certificate_to_send(pki, &added)?,
             expired_at: None,
         });
 
@@ -101,10 +117,7 @@ pub fn create(
             .get(&modified)
             .ok_or_else(|| Error::NoMetadataFor(modified.to_owned()))?;
 
-        let certificate = pki
-            .get(&modified)
-            .ok_or_else(|| Error::NoPKIAt(modified.to_owned()))?
-            .to_owned();
+        let certificate = certificate_to_send(pki, &modified)?;
 
         if tracing::enabled!(Level::TRACE) {
             trace!(

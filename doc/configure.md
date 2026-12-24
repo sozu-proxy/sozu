@@ -541,10 +541,20 @@ it on a new listener. Each connection served as HTTP/2 this way increments
 > for build instructions.
 
 ```toml
-# supported TLS versions. Possible values are "SSL_V2", "SSL_V3",
-# "TLS_V12", "TLS_V13". Defaults to "TLS_V12" and "TLS_V13"
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default
 tls_versions = ["TLS_V12", "TLS_V13"]
 ```
+
+The TLS versions hold for every frontend of the listener: Sōzu opens a TLS
+session with them before it reads the name the client asks for. The key loads
+on a frontend but has no effect there, like `--tls-versions` on `sozu
+certificate add` and `sozu certificate replace`, and Sōzu warns of both. To
+accept other versions for some hostnames, give them a listener on another
+address.
+
+The names of older versions (`SSL_V2`, `SSL_V3`, `TLS_V10`, `TLS_V11`) load,
+but Sōzu does not implement them: the workers log `unsupported TLS version` for
+each and leave it out, and a listener left without any version is refused.
 
 #### HSTS — HTTP Strict Transport Security (RFC 6797)
 
@@ -869,7 +879,7 @@ every client it covers is rejected until a reload brings a current one.
 # Sets the cipher suites the listener accepts. The order is not a preference:
 # the listener takes the first suite of the client's list that this one holds
 # and that fits the negotiated TLS version and the certificate's key type.
-# If omitted, the following default list is used (written in ANSSI's order):
+# If omitted or empty, the following default list is used (written in ANSSI's order):
 cipher_list = [
     # TLS 1.3 cipher suites
     "TLS13_AES_256_GCM_SHA384",
@@ -884,6 +894,18 @@ cipher_list = [
     "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
 ]
 ```
+
+`cipher_list` holds the suites of both TLS versions, by their rustls name. The
+default list holds every name Sōzu knows. The workers log an error for another
+name, such as `TLS_AES_256_GCM_SHA384` for `TLS13_AES_256_GCM_SHA384`, and skip
+it; a listener left without any suite is refused. A list without a `TLS13_…`
+name turns TLS 1.3 off.
+
+`cipher_suites` has no effect: it dates from OpenSSL, which takes the TLS 1.3
+suites apart from the others. The key still loads, with a warning, and `sozu
+listener list` shows its value as `cipher suites (unused)`: move its names to
+`cipher_list`. The signature algorithms are those of the crypto provider, and no
+key chooses them.
 
 #### HTTP/2 support and ALPN protocols
 
@@ -5605,9 +5627,8 @@ unchanged, but the main process has already recorded the patch.
 > sozu listener https add --address 0.0.0.0:8443 [...]
 > ```
 >
-> Bind-only fields: `address`, `tls_versions`, `cipher_list`, `cipher_suites`,
-> `signature_algorithms`, `groups_list`, `certificate`, `certificate_chain`,
-> `key`, `send_tls13_tickets`, `active`.
+> Bind-only fields: `address`, `tls_versions`, `cipher_list`, `groups_list`,
+> `certificate`, `certificate_chain`, `key`, `send_tls13_tickets`, `active`.
 
 ### Updatable fields
 

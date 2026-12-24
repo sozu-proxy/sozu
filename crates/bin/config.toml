@@ -568,8 +568,9 @@ address = "0.0.0.0:8443"
 # client_ca_certificates = ["/etc/sozu/client-ca.pem"]
 # client_ca_crls = ["/etc/sozu/client-ca.crl.pem"]
 
-# Supported TLS versions. Possible values are "SSL_V2", "SSL_V3", "TLSv1", "TLS_V11", "TLS_V12", "TLS_V13".
-# Defaults to `["TLS_V12", "TLS_V13"]`. Besides, `rustls` tls provider only support "TLS_V12" and "TLS_V13" values.
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default. They
+# hold for every frontend of the listener. The names of older versions load, but the
+# workers log an error and leave them out.
 tls_versions = ["TLS_V12", "TLS_V13"]
 
 # TLS ciphers considered as secure can be retrieved on the ANSSI document located here:
@@ -907,7 +908,7 @@ load_balancing = "ROUND_ROBIN"
 # http2 = true
 frontends = [
     { address = "0.0.0.0:8080", hostname = "lolcatho.st", tags = { key = "value" }, path = "/api" },
-    # HTTPS frontends also have an optional `tls_versions` key like the HTTPS listeners
+    # the TLS versions are those of the listener: `tls_versions` on a frontend has no effect
     { address = "0.0.0.0:8443", hostname = "lolcatho.st", tags = { key = "value" }, certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" },
     # catch-all: answers every request no other frontend matched, see "Catch-all hostname" in doc/configure.md
     # { address = "0.0.0.0:8080", hostname = "*", position = "POST" },

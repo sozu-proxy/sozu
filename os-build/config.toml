@@ -277,8 +277,9 @@ address = "0.0.0.0:443"
 # this option is incompatible with public_address
 # expect_proxy = false
 
-# Supported TLS versions. Possible values are "SSL_V2", "SSL_V3", "TLSv1", "TLS_V11", "TLS_V12", "TLS_V13".
-# Defaults to `["TLS_V12", "TLS_V13"]`. Besides, `rustls` tls provider only support "TLS_V12" and "TLS_V13" values.
+# TLS versions the listener accepts: "TLS_V12", "TLS_V13" or both, the default. They
+# hold for every frontend of the listener. The names of older versions load, but the
+# workers log an error and leave them out.
 tls_versions = ["TLS_V12", "TLS_V13"]
 
 # TLS ciphers considered as secure can be retrieved on the ANSSI document located here:

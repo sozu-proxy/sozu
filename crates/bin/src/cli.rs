@@ -2398,7 +2398,7 @@ Use the --json option to get a much more verbose result, with certificate conten
         chain: String,
         #[clap(long = "key", help = "path to the key")]
         key: String,
-        #[clap(long = "tls-versions", help = "accepted TLS versions for this certificate",
+        #[clap(long = "tls-versions", help = "has no effect: the TLS versions are those of the HTTPS listener, see 'listener https add --tls-versions'",
                 value_parser = parse_tls_versions)]
         tls_versions: Vec<TlsVersion>,
     },
@@ -2444,7 +2444,7 @@ Use the --json option to get a much more verbose result, with certificate conten
             help = "old certificate fingerprint"
         )]
         old_fingerprint: Option<String>,
-        #[clap(long = "tls-versions", help = "accepted TLS versions for this certificate",
+        #[clap(long = "tls-versions", help = "has no effect: the TLS versions are those of the HTTPS listener, see 'listener https add --tls-versions'",
                 value_parser = parse_tls_versions)]
         tls_versions: Vec<TlsVersion>,
     },

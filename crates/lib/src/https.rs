@@ -4212,6 +4212,94 @@ mod tests {
         assert_eq!(listener.get_forwarded_headers(), ForwardedHeaders::None);
     }
 
+    /// `cipher_list` and the versions of the listener are the whole TLS
+    /// policy. `cipher_suites` changes no suite, for TLS 1.3 either, and the
+    /// versions of a certificate do not keep a client of another version away:
+    /// `doc/configure.md` says so, and the loader warns of both.
+    ///
+    /// TO SEE THIS RED: build the suites from `cipher_suites` in
+    /// `HttpsListener::create_rustls_context`. The versions of a certificate
+    /// have no reader to break.
+    #[test]
+    fn the_listener_alone_chooses_the_suites_and_the_versions() {
+        use rustls::CipherSuite;
+
+        use crate::socket::rustls_read_tests::{AcceptAnyServerCertificate, TEST_SNI, pump_tls};
+
+        let mut builder = ListenerBuilder::new_https(SocketAddress::new_v4(127, 0, 0, 1, 1044));
+        builder.cipher_list = Some(
+            [
+                "TLS13_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            ]
+            .map(ToOwned::to_owned)
+            .to_vec(),
+        );
+        builder.cipher_suites = Some(vec!["TLS13_AES_256_GCM_SHA384".to_owned()]);
+        let cfg = builder.to_tls(None).expect("an HTTPS listener config");
+
+        let resolver = Arc::new(MutexCertificateResolver::default());
+        resolver
+            .0
+            .lock()
+            .expect("the test resolver lock must be available")
+            .add_certificate(&AddCertificate {
+                address: SocketAddress::new_v4(127, 0, 0, 1, 1044),
+                certificate: sozu_command::proto::command::CertificateAndKey {
+                    certificate: include_str!("../assets/certificate.pem").to_owned(),
+                    key: include_str!("../assets/key.pem").to_owned(),
+                    versions: vec![TlsVersion::TlsV13 as i32],
+                    names: vec![TEST_SNI.to_owned()],
+                    ..Default::default()
+                },
+                expired_at: None,
+            })
+            .expect("the test certificate must load into the resolver");
+        let server_config = HttpsListener::create_rustls_context(&cfg, resolver)
+            .expect("the listener's rustls context must build");
+        assert_eq!(
+            server_config
+                .crypto_provider()
+                .cipher_suites
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>(),
+            [
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            ],
+            "the suites are those of cipher_list"
+        );
+
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("the test client speaks TLS 1.2")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate))
+                .with_no_client_auth();
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config))
+            .expect("the test server session must initialize");
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            rustls::pki_types::ServerName::try_from(TEST_SNI)
+                .expect("the test SNI must be a valid DNS name"),
+        )
+        .expect("the test client session must initialize");
+        for _ in 0..4 {
+            pump_tls(&mut client, &mut server);
+            pump_tls(&mut server, &mut client);
+        }
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_2)
+        );
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "a certificate marked for TLS 1.3 serves a TLS 1.2 client"
+        );
+    }
+
     /// Build the rustls context of a listener configured with `groups_list`
     /// as the main process (`validate_config`) and then a worker
     /// (`create_rustls_context`) do, two builds on one thread, and return the

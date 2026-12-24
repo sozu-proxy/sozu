@@ -9,6 +9,7 @@ use sozu_command_lib::{
         ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES, ListenerBuilder,
         parse_http_status_range, validate_health_check_config, validate_health_check_header_values,
     },
+    logging::eprint_line,
     proto::command::{
         ActivateListener, AddBackend, AddCertificate, AlpnProtocols, CloseSessions, Cluster,
         CountRequests, CustomHttpAnswers, DeactivateListener, ForwardedHeaders, FrontendFilters,
@@ -178,6 +179,17 @@ fn read_header_values(
                 .map_err(|source| CtlError::ReadHeaderValue { name, source })
         })
         .collect()
+}
+
+/// Say that `--tls-versions` does nothing on a certificate. The versions are
+/// sent all the same: a worker counts them when it compares two certificates.
+fn warn_of_certificate_versions(versions: &[TlsVersion]) {
+    if !versions.is_empty() {
+        eprint_line(format_args!(
+            "warning: --tls-versions has no effect on a certificate, the TLS versions are those \
+             of the HTTPS listener"
+        ));
+    }
 }
 
 impl CommandManager {
@@ -1777,6 +1789,7 @@ impl CommandManager {
         key_path: &str,
         versions: Vec<TlsVersion>,
     ) -> Result<(), CtlError> {
+        warn_of_certificate_versions(&versions);
         let new_certificate = load_full_certificate(
             certificate_path,
             certificate_chain_path,
@@ -1823,6 +1836,7 @@ impl CommandManager {
             }
         };
 
+        warn_of_certificate_versions(&versions);
         let new_certificate = load_full_certificate(
             new_certificate_path,
             new_certificate_chain_path,

@@ -1174,7 +1174,12 @@ pub struct ListenerBuilder {
     /// listener-level `answers` map at the matching status.
     pub answer_429: Option<String>,
     pub tls_versions: Option<Vec<TlsVersion>>,
+    /// The suites of every TLS version, by their rustls name:
+    /// [`DEFAULT_CIPHER_LIST`] when it is absent or empty.
     pub cipher_list: Option<Vec<String>>,
+    /// Has no effect, and [`ListenerBuilder::to_tls`] says so when it is set.
+    /// It listed the TLS 1.3 suites when Sōzu used OpenSSL, which takes them
+    /// apart from the others.
     pub cipher_suites: Option<Vec<String>>,
     pub groups_list: Option<Vec<String>>,
     pub expect_proxy: Option<bool>,
@@ -1556,6 +1561,7 @@ impl ListenerBuilder {
         self
     }
 
+    /// Has no effect on the suites: see [`ListenerBuilder::cipher_suites`].
     pub fn with_cipher_suites(&mut self, cipher_suites: Option<Vec<String>>) -> &mut Self {
         self.cipher_suites = cipher_suites;
         self
@@ -1971,6 +1977,13 @@ impl ListenerBuilder {
 
         let cipher_list = self.cipher_list.clone().unwrap_or(default_cipher_list);
 
+        if self.cipher_suites.is_some() {
+            warn!(
+                "HTTPS listener {}: cipher_suites has no effect, cipher_list alone chooses the \
+                 suites of TLS 1.2 and TLS 1.3: name them there",
+                self.address
+            );
+        }
         let cipher_suites = self
             .cipher_suites
             .clone()
@@ -2662,6 +2675,9 @@ pub struct FileClusterFrontendConfig {
     pub certificate: Option<String>,
     pub key: Option<String>,
     pub certificate_chain: Option<String>,
+    /// Has no effect, and the load says so when it holds a version. The TLS
+    /// versions are those of the listener: a TLS session is opened with them,
+    /// before the name the client asks for is read.
     #[serde(default)]
     pub tls_versions: Vec<TlsVersion>,
     /// `PRE`, `POST` or `TREE`; absent means `TREE`, see
@@ -2913,6 +2929,14 @@ impl FileClusterFrontendConfig {
             ));
         }
 
+        if !self.tls_versions.is_empty() {
+            warn!(
+                "TCP frontend {}: tls_versions has no effect, the client and the backend \
+                 choose the TLS version of a TCP connection",
+                self.address
+            );
+        }
+
         // `hostname` maps to the TCP frontend's `sni` (sozu-proxy/sozu#1279):
         // an SNI-scoped frontend reads the same TOML key HTTP frontends use
         // for their routing hostname, validated for the TCP-specific
@@ -2977,6 +3001,14 @@ impl FileClusterFrontendConfig {
                 )));
             }
         };
+
+        if !self.tls_versions.is_empty() {
+            warn!(
+                "frontend {}/{} on {}: tls_versions has no effect on a frontend, the TLS \
+                 versions are those of its HTTPS listener: set tls_versions there",
+                _cluster_id, hostname, self.address
+            );
+        }
 
         let key_opt = match self.key.as_ref() {
             None => None,
@@ -14045,5 +14077,71 @@ backends = []
         ] {
             assert!(matches!(refused, Err(ConfigError::SaveStatePath(_))));
         }
+    }
+
+    /// The TLS settings that load and do nothing are said to, once each, with
+    /// the listener or the frontend that holds them. They change nothing to
+    /// the listener, and a file without them says nothing.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` of `cipher_suites` and the two of
+    /// `tls_versions`. Measured: no warning, where three are expected.
+    #[test]
+    fn a_tls_setting_without_effect_is_told() {
+        let load = |suites: &str, versions: &str| {
+            let (config, warnings) = collect_warnings(|| {
+                build_toml(&format!(
+                    r#"
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+{suites}
+
+[clusters.app]
+protocol = "http"
+backends = []
+[[clusters.app.frontends]]
+address = "127.0.0.1:8443"
+hostname = "app.test"
+certificate = "../lib/assets/certificate.pem"
+key = "../lib/assets/key.pem"
+{versions}
+
+[clusters.relay]
+protocol = "tcp"
+backends = []
+[[clusters.relay.frontends]]
+address = "127.0.0.1:9443"
+{versions}
+"#
+                ))
+            });
+            (config.expect("the file loads"), warnings)
+        };
+
+        let (plain, warnings) = load("", "");
+        assert_eq!(warnings, Vec::<String>::new());
+
+        let (config, mut warnings) = load(
+            r#"cipher_suites = ["TLS13_AES_256_GCM_SHA384"]"#,
+            r#"tls_versions = ["TLS_V13"]"#,
+        );
+        // the clusters come in the order of a `HashMap`
+        warnings.sort();
+        let expected = [
+            "HTTPS listener 127.0.0.1:8443: cipher_suites has no effect",
+            "TCP frontend 127.0.0.1:9443: tls_versions has no effect",
+            "frontend app/app.test on 127.0.0.1:8443: tls_versions has no effect",
+        ];
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for (warning, expected) in warnings.iter().zip(expected) {
+            assert!(warning.starts_with(expected), "{warning}");
+        }
+
+        let [listener] = config.https_listeners.as_slice() else {
+            panic!("one HTTPS listener: {:?}", config.https_listeners);
+        };
+        assert_eq!(listener.cipher_list, plain.https_listeners[0].cipher_list);
+        assert_eq!(listener.cipher_list, DEFAULT_CIPHER_LIST);
+        assert_eq!(listener.versions, plain.https_listeners[0].versions);
     }
 }

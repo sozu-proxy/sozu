@@ -1503,9 +1503,12 @@ impl Display for HttpsListenerConfig {
         }
         table.add_row(row!["versions", tls_versions]);
         table.add_row(row!["cipher list", list_string_vec(&self.cipher_list),]);
-        table.add_row(row!["cipher suites", list_string_vec(&self.cipher_suites),]);
         table.add_row(row![
-            "signature algorithms",
+            "cipher suites (unused)",
+            list_string_vec(&self.cipher_suites),
+        ]);
+        table.add_row(row![
+            "signature algorithms (unused)",
             list_string_vec(&self.signature_algorithms),
         ]);
         table.add_row(row!["groups list", list_string_vec(&self.groups_list),]);

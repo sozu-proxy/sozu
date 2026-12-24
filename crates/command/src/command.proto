@@ -519,10 +519,9 @@ message UpdateHttpListenerConfig {
 // Partial-update patch for a running HTTPS listener.
 // Only fields that are `Some` in the patch will be applied;
 // absent fields preserve their current value on the listener.
-// Bind-only fields (tls_versions, cipher_list, cipher_suites,
-// signature_algorithms, groups_list, certificate, certificate_chain, key,
-// send_tls13_tickets, interface, active) are intentionally absent — use
-// RemoveListener + AddHttpsListener to change them.
+// Bind-only fields (tls_versions, cipher_list, groups_list, certificate,
+// certificate_chain, key, send_tls13_tickets, interface, active) are
+// intentionally absent — use RemoveListener + AddHttpsListener to change them.
 // `interface` is bind-only too, and not even a selector here: `address`
 // names the listener, and the main process refuses the patch when several
 // listeners share that address on different interfaces.
@@ -926,8 +925,11 @@ message HttpsListenerConfig {
     required bool active = 11 [default = false];
     // TLS versions
     repeated TlsVersion versions = 12;
+    // the suites of every TLS version, by their rustls name
     repeated string cipher_list = 13;
+    // not read by the workers: cipher_list holds the suites of TLS 1.3 too
     repeated string cipher_suites = 14;
+    // not read by the workers: the crypto provider chooses them
     repeated string signature_algorithms = 15;
     repeated string groups_list = 16;
     optional string certificate = 17;
@@ -1609,6 +1611,8 @@ message CertificateAndKey {
     required string certificate = 1;
     repeated string certificate_chain = 2;
     required string key = 3;
+    // not applied: the TLS versions are those of the HTTPS listener. They still
+    // count when a worker compares two certificates.
     repeated TlsVersion versions = 4;
     // a list of domain names. Override certificate names
     // if empty, the names of the certificate will be used

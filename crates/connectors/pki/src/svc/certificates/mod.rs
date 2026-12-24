@@ -238,3 +238,111 @@ pub async fn metadata(
 
     Ok(Metadata::new(path, fingerprint, names, chain_fingerprints))
 }
+
+// -------------------------------------------------------------------------------------
+// Tests
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+
+    use sozu_command_lib::proto::command::request::RequestType;
+
+    use super::*;
+
+    /// What the connector logs when it finds a certificate whose `options.json`,
+    /// if any, holds `options`, what it logs at the next interval, when nothing
+    /// changed, and the versions of the certificate it sends.
+    async fn log_of_two_lookups(options: Option<&str>) -> (String, String, Vec<i32>) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("the captured lines")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("a directory");
+        let app = directory.path().join("app");
+        fs::create_dir(&app).expect("the directory of the certificate");
+        let certificate = include_str!("../../../../../lib/assets/local-certificate.pem");
+        let key = include_str!("../../../../../lib/assets/local-key.pem");
+        fs::write(app.join("app.crt"), certificate).expect("the certificate");
+        fs::write(app.join("app.key"), key).expect("the key");
+        if let Some(options) = options {
+            fs::write(app.join("options.json"), options).expect("the options");
+        }
+
+        let lines = Lines::default();
+        let writer = lines.to_owned();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.to_owned())
+            .finish();
+        let _logged = tracing::subscriber::set_default(subscriber);
+        let listener = "127.0.0.1:8443".parse().expect("an address");
+        let mut known = HashMap::new();
+        let mut versions = Vec::new();
+        let mut logs = Vec::new();
+        for _ in 0..2 {
+            let pki = find(&directory.path().to_owned())
+                .await
+                .expect("the pki is read");
+            let on_disk = metadata(app.to_owned(), &pki[&app])
+                .await
+                .expect("the metadata of the certificate");
+            let on_disk = HashMap::from([(app.to_owned(), on_disk)]);
+            for (_, request) in
+                message::create(listener, &known, &on_disk, &pki).expect("the requests")
+            {
+                let RequestType::AddCertificate(add) = request else {
+                    panic!("the certificate is new, got {request:?}");
+                };
+                versions.extend(add.certificate.versions);
+            }
+            known = on_disk;
+            let logged = std::mem::take(&mut *lines.0.lock().expect("the captured lines"));
+            logs.push(String::from_utf8(logged).expect("text"));
+        }
+        let [first, second] = logs.try_into().expect("two lookups");
+        (first, second, versions)
+    }
+
+    /// The versions of `options.json` go to Sōzu, which does not apply them:
+    /// the connector says so when it sends the certificate. It reads the file
+    /// again at each interval, and does not repeat itself.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` of `certificate_to_send`, or give it in
+    /// `read`. Measured: no line at all, and one more line in the second lookup.
+    #[tokio::test]
+    async fn the_versions_of_the_options_file_are_said_to_have_no_effect() {
+        let (lines, next_lines, versions) = log_of_two_lookups(Some("[5]")).await;
+        assert_eq!(versions, [5]);
+        let told: Vec<_> = lines
+            .lines()
+            .filter(|line| line.contains("have no effect"))
+            .collect();
+        assert_eq!(told.len(), 1, "{lines}");
+        assert!(
+            told[0].contains("WARN") && told[0].contains("app/options.json"),
+            "the line names the file: {lines}"
+        );
+        assert!(!next_lines.contains("have no effect"), "{next_lines}");
+
+        for options in [None, Some("[]")] {
+            let (lines, _, versions) = log_of_two_lookups(options).await;
+            assert!(versions.is_empty());
+            assert!(!lines.contains("have no effect"), "{options:?}: {lines}");
+        }
+    }
+}

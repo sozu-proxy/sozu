@@ -3287,7 +3287,7 @@ pub(crate) mod rustls_read_tests {
     }
 
     /// Move every pending TLS byte from `from` to `to`, in memory.
-    fn pump_tls<A, B>(
+    pub(crate) fn pump_tls<A, B>(
         from: &mut rustls::ConnectionCommon<A>,
         to: &mut rustls::ConnectionCommon<B>,
     ) {

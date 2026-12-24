@@ -40,6 +40,10 @@ removes the ones deleted from the directory in the meantime. Until that check,
 HTTPS clients are served the default certificate of Sōzu. To avoid it, have
 Sōzu save its state (`saved_state` and `automatic_state_save`).
 
+An `options.json` beside a certificate, a list of TLS versions, has no effect:
+the TLS versions are those of the HTTPS listener (`tls_versions` in the
+configuration of Sōzu). The connector warns of it when it sends the certificate.
+
 ## Usage
 
 Once you have installed the `sozu-pki-connector` and followed the configuration indication,
