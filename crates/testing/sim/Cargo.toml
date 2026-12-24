@@ -23,18 +23,22 @@ mio = { workspace = true, features = ["os-poll", "net"] }
 moonpool-sim = { workspace = true }
 # moonpool-walk draws random sequences of actions for a core that has no I/O.
 moonpool-walk = { workspace = true }
+# The client of `src/tls.rs`, with the session that it gives to the proxy, and the
+# `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
+rustls = { workspace = true }
 # Read `seeds/known-failing.toml`.
 serde = { workspace = true, features = ["derive"] }
+# The table of the sessions of a worker, which `src/event_loop.rs` and
+# `tests/admission_walk.rs` build.
+slab = { workspace = true }
 # The readiness words that `src/net.rs` gives, and for the harnesses the proto types
 # (QueryMetricsOptions, ResponseContent, ClusterMetrics, ...) and MetricDetailLevel
 # that tests/metrics_lease_sim.rs reads from sozu-lib's metrics::Aggregator.
 sozu-command-lib = { workspace = true }
 # The cores under test, and the `Network` and `Transport` that `src/net.rs`
-# implements. A provider so that sozu-lib resolves one and compiles: only
-# `tests/certificate_walk.rs` touches TLS. It is the workspace default,
-# `crypto-aws-lc-rs`, so a `--workspace` build, which unifies this dependency's
-# features with the other members', links one rustls provider instead of adding
-# ring to aws-lc-rs.
+# implements. The TLS provider is the workspace default, `crypto-aws-lc-rs`, so a
+# `--workspace` build, which unifies this dependency's features with the
+# other members', links one rustls provider instead of adding ring to aws-lc-rs.
 sozu-lib = { workspace = true, features = ["crypto-aws-lc-rs"] }
 toml = { workspace = true }
 
@@ -55,11 +59,6 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"
 # `sozu-lib` already depends on both, and this crate is `publish = false`.
 rand = { workspace = true }
 rusty_ulid = { workspace = true }
-# The `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
-rustls = { workspace = true }
-# The table of the sessions of a worker, which `tests/tcp_session_walk.rs` and
-# `tests/admission_walk.rs` build.
-slab = { workspace = true }
 # The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
 # jemalloc nor a second rustls provider: the harnesses share one build.
 sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }

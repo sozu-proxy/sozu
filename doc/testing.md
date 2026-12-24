@@ -502,12 +502,14 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `health_check_walk` | `HEALTH_CHECK` | the two health checkers of a worker, `HealthChecker` and `UdpHealthChecker`, probing simulated backends while their configuration changes | 256 × 600 |
 | `tcp_session_walk` | `TCP_SESSION` | whole TCP sessions and the proxy that holds them, `TcpProxy`: the ClientHello preread, the PROXY protocol, the backends they call and `Pipe` | 1000 × 400 |
 | `admission_walk` | `ADMISSION` | which connections a worker serves, keeps waiting or refuses, and which sessions it closes for them, `Admission` and `SessionManager` | 256 × 600 |
+| `websocket_pipe_walk` | `WEBSOCKET_PIPE` | WebSocket sessions, in the clear and behind TLS: `Mux`, which lets an upgrade pass, `Pipe`, which takes its connections over, and `FrontRustls` | 1000 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
 of Unix sockets held in memory, `Socket`, which its tests compare with a real
-pair, and the simulated network. A campaign fails when a seed fails, and also when
-no seed reached a state that the harness marks as one it must build.
+pair, the simulated network, the event loop of a worker over it, and the TLS of a
+client. A campaign fails when a seed fails, and also when no seed reached a state
+that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
@@ -569,10 +571,15 @@ draws, from `SOZU_SIM_SEED_BASE`.
 The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
 the harness before each call of the proxy.
 
-`tcp_session_walk.rs` is the example. It serves the events as `Server::run` does, then
-asks two questions that hold for any session. Did each peer get what the other one
-sent? And once no event is left, does every session that stays wait for something that
-only a peer can do?
+`tcp_session_walk.rs` is the example. `EventLoop` (`crates/testing/sim/src/event_loop.rs`)
+serves the events as `Server::run` does, with the functions of `sozu_lib::turn`, and
+the harness asks two questions that hold for any session. Did each peer get what the
+other one sent? And once no event is left, does every session that stays wait for
+something that only a peer can do?
+
+`websocket_pipe_walk.rs` asks the same behind TLS. `TlsClient`
+(`crates/testing/sim/src/tls.rs`) is the client of such a connection. It counts the
+bytes of each record, since the proxy can read none before the whole record is there.
 
 ### Worked example: the UDP simulation
 

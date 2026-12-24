@@ -39,9 +39,9 @@
 //! # How it is driven
 //!
 //! A step of the walk is a step of one peer, of the clock, or of the event loop,
-//! which takes the events of the simulated kernel and serves them as
-//! `Server::run` (`crates/lib/src/server.rs`) does. The peers also move while a
-//! session works, between two of its system calls.
+//! which takes the events of the simulated kernel and serves them as a worker does
+//! ([`EventLoop`]). The peers also move while a session works, between two of its
+//! system calls.
 
 use std::{
     cell::RefCell,
@@ -51,11 +51,10 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     rc::Rc,
-    time::{Duration, Instant, SystemTime},
+    time::Duration,
 };
 
 use moonpool_walk::{Cx, Model, Phase as Stage, Rng, Walk, sometimes};
-use slab::Slab;
 use sozu_command_lib::{
     proto::command::{
         Cluster, LoadBalancingAlgorithms, ProxyProtocolConfig, RequestTcpFrontend,
@@ -64,17 +63,18 @@ use sozu_command_lib::{
     ready::Ready,
 };
 use sozu_lib::{
-    Protocol, ProxySession, Token,
+    Protocol, Token,
     backends::{Backend, BackendMap},
-    clock::GivenClock,
+    clock,
     metrics::{METRICS, names},
     pool::Pool,
-    server::{ListenToken, SessionManager, TIMER},
+    server::ListenToken,
     tcp::TcpProxy,
-    timer,
+    turn::SharedSession,
 };
 use sozu_sim::{
     Campaign, Speech,
+    event_loop::{self, Cause, EventLoop},
     net::{ConnectionId, ConnectionView, Ending, Phase, SimNetwork},
 };
 
@@ -478,14 +478,6 @@ enum Step {
     Reset,
 }
 
-/// Why the worker calls a session.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Cause {
-    Event(Token, Ready),
-    Timer(Token),
-    Kill,
-}
-
 /// What the walk knows of an open session.
 #[derive(Debug)]
 struct Session {
@@ -520,7 +512,6 @@ struct Worker {
     world: Rc<RefCell<World>>,
     services: Rc<Vec<Service>>,
     proxy: Rc<RefCell<TcpProxy<SimNetwork>>>,
-    sessions: Rc<RefCell<SessionManager>>,
     pool: Rc<RefCell<Pool>>,
     live: BTreeMap<usize, Session>,
     /// The peers of the sessions that closed in this turn.
@@ -538,11 +529,8 @@ struct Worker {
     /// The chance, in percent, that the event loop turns right after a step.
     prompt: u64,
 
-    start: Instant,
-    now: Duration,
-    poll_at: Option<Instant>,
-    /// Last, so that everything above is dropped under it.
-    clock: GivenClock,
+    /// Last, so that everything above is dropped under its clock.
+    event_loop: Rc<EventLoop>,
 }
 
 const RETRIED: &str = "a session calls another backend after a connect that failed";
@@ -556,7 +544,6 @@ const REFUSED: &str = "a session closes on what a client sent first";
 const IDLE: &str = "a session closes because nothing moves";
 const UNANSWERED: &str = "a session closes because a backend does not answer";
 const LATE_HELLO: &str = "a session closes because a header or a ClientHello is late";
-const REUSED: &str = "an event is dropped because its session closed in the same turn";
 const CUT: &str = "the last bytes for a peer are lost, because it still sends";
 
 impl Worker {
@@ -564,8 +551,8 @@ impl Worker {
         self.network.connection(self.world.borrow().peers[who].id)
     }
 
-    fn session(&self, token: Token) -> Option<Rc<RefCell<dyn ProxySession>>> {
-        self.sessions.borrow().slab.get(token.0).cloned()
+    fn now(&self) -> Duration {
+        self.event_loop.now()
     }
 
     fn flush(&mut self, cx: &mut Cx<'_, Self>) {
@@ -642,54 +629,29 @@ impl Worker {
         );
         self.world.borrow_mut().serving = None;
         assert!(opened.is_ok(), "client {who} gets no session: {opened:?}");
-        self.sessions.borrow_mut().incr();
+        self.event_loop.opened();
         let token = self.view(who).token.expect("the proxy watches its client");
         self.live.insert(
             who,
             Session {
                 token,
-                opened: self.now,
-                heard: self.now,
-                served: self.now,
+                opened: self.now(),
+                heard: self.now(),
+                served: self.now(),
                 dials: Vec::new(),
-                dialed: self.now,
+                dialed: self.now(),
                 up: false,
                 verdicts: 0,
             },
         );
-        self.poll_at = TIMER.with_borrow(timer::Timer::next_poll_date);
         self.flush(cx);
     }
 
     /// One turn of the event loop. The answer says whether there was an event.
     fn turn(&mut self, cx: &mut Cx<'_, Self>) -> bool {
-        let events = self.network.epoll_wait();
-        self.sessions.borrow_mut().slab.begin_turn();
-        let some = !events.is_empty();
-        for (token, ready) in events {
-            // A session that closes a socket gives its token back, and the next
-            // socket may take it: the event is for the first one.
-            if !self.sessions.borrow().slab.was_polled(token) {
-                sometimes!(true, REUSED);
-                continue;
-            }
-            let session = self.session(token);
-            let session = session.expect("the slab holds the sessions that it polled");
-            self.serve(Cause::Event(token, ready), &session, cx);
-        }
+        let event_loop = Rc::clone(&self.event_loop);
+        let some = event_loop.turn(|cause, session| self.serve(cause, session, cx));
         self.bury();
-        if self
-            .poll_at
-            .is_some_and(|date| date <= self.start + self.now)
-        {
-            while let Some(token) = TIMER.with_borrow_mut(timer::Timer::poll) {
-                let owner = self.session(token);
-                let owner = owner.unwrap_or_else(|| panic!("the timer of {token:?} outlived it"));
-                self.serve(Cause::Timer(token), &owner, cx);
-            }
-            self.bury();
-        }
-        self.poll_at = TIMER.with_borrow(timer::Timer::next_poll_date);
         self.check_missed_timeouts();
         some
     }
@@ -705,12 +667,7 @@ impl Worker {
     }
 
     /// Call a session as the worker does, and judge what it did.
-    fn serve(
-        &mut self,
-        cause: Cause,
-        session: &Rc<RefCell<dyn ProxySession>>,
-        cx: &mut Cx<'_, Self>,
-    ) {
+    fn serve(&mut self, cause: Cause, session: &SharedSession, cx: &mut Cx<'_, Self>) {
         let front = session.borrow().frontend_token();
         let (client, _) = self
             .live
@@ -724,36 +681,15 @@ impl Worker {
             let mut world = self.world.borrow_mut();
             (world.serving, world.calls) = (Some(client), 0);
         }
-        let over = match cause {
-            Cause::Event(token, ready) => {
-                session.borrow_mut().update_readiness(token, ready);
-                session.borrow_mut().ready(Rc::clone(session))
-            }
-            Cause::Timer(token) => {
-                let over = session.borrow_mut().timeout(token);
-                assert!(
-                    over,
-                    "client {client}: the timer of {token:?} is an old one"
-                );
-                over
-            }
-            Cause::Kill => true,
-        };
-        if over {
-            self.close(session);
-        }
+        let over = self.event_loop.call(cause, session);
+        assert!(
+            over || !matches!(cause, Cause::Timer(_)),
+            "client {client}: a timer that is due does not end its session"
+        );
         self.world.borrow_mut().discover(&self.network);
         self.world.borrow_mut().serving = None;
         self.flush(cx);
         self.judge(client, cause, over, &before, cx);
-    }
-
-    /// `Server::kill_session` (`crates/lib/src/server.rs`).
-    fn close(&self, session: &Rc<RefCell<dyn ProxySession>>) {
-        let token = session.borrow().frontend_token();
-        self.sessions.borrow_mut().slab.remove(token.0);
-        session.borrow_mut().close();
-        self.sessions.borrow_mut().decr();
     }
 
     fn before(&self, client: usize) -> Before {
@@ -778,7 +714,6 @@ impl Worker {
         before: &Before,
         cx: &mut Cx<'_, Self>,
     ) {
-        let now = self.start + self.now;
         let services = Rc::clone(&self.services);
         let world = self.world.borrow();
         let Client {
@@ -802,7 +737,7 @@ impl Worker {
                 .collect::<Vec<usize>>(),
         );
         if matches!(cause, Cause::Event(..)) {
-            session.served = self.now;
+            session.served = self.now();
         }
         // A ClientHello is judged before the session forwards bytes.
         if service.hello && !before.up {
@@ -830,7 +765,7 @@ impl Worker {
                 charge = Some((back.peer, certain));
             } else if is_event(token) {
                 session.up = true;
-                session.heard = self.now;
+                session.heard = self.now();
             }
         }
 
@@ -875,7 +810,7 @@ impl Worker {
             "client {client} is sent to two backends"
         );
         if let Some(dial) = new_dials.first() {
-            session.dialed = self.now;
+            session.dialed = self.now();
             session.up = false;
             assert!(
                 valid && front.read >= prelude,
@@ -906,7 +841,7 @@ impl Worker {
         let back = session.dials.last().map(|dial| view(*dial));
         let read = front.read + back.as_ref().map_or(0, |back| back.read);
         if read != before.read {
-            session.heard = self.now;
+            session.heard = self.now();
         }
 
         // Its end.
@@ -921,13 +856,15 @@ impl Worker {
         let can_call = service
             .backends
             .iter()
-            .any(|backend| backend.borrow().can_open(now));
+            .any(|backend| backend.borrow().can_open(clock::now()));
         let refused = charge.is_some_and(|(_, certain)| certain);
         let hello_deadline = session.opened + self.hello_timeout;
-        let hello_is_late = service.hello && session.dials.is_empty() && self.now >= hello_deadline;
+        let hello_is_late =
+            service.hello && session.dials.is_empty() && self.now() >= hello_deadline;
         let peer = &world.peers[client];
         let because = match cause {
             Cause::Kill => "the worker was told to",
+            Cause::Resume => unreachable!("a TCP session leaves no work for the next turn"),
             Cause::Timer(token) => {
                 let (deadline, because) = if token != session.token {
                     match before.up {
@@ -940,9 +877,9 @@ impl Worker {
                     (session.heard + self.front_timeout, IDLE)
                 };
                 assert!(
-                    deadline < self.now + TICK,
+                    deadline < self.now() + TICK,
                     "client {client} times out at {:?}, and it had until {deadline:?}",
-                    self.now
+                    self.now()
                 );
                 sometimes!(because == IDLE, IDLE);
                 sometimes!(because == UNANSWERED, UNANSWERED);
@@ -1146,9 +1083,9 @@ impl Worker {
             };
             let deadline = front.min(back) + TICK;
             assert!(
-                self.now < deadline,
+                self.now() < deadline,
                 "client {client} is still there at {:?}, and had until {deadline:?}",
-                self.now
+                self.now()
             );
         }
     }
@@ -1190,12 +1127,6 @@ impl Worker {
             "sessions, by the gauges of their states"
         );
         assert_eq!(gauge(names::backend::CONNECTIONS), up, "connected backends");
-    }
-
-    fn pass(&mut self, time: Duration, cx: &mut Cx<'_, Self>) {
-        self.now += time;
-        self.clock.advance(time);
-        cx.record(Event::Now(self.now));
     }
 }
 
@@ -1284,16 +1215,12 @@ impl Model for Worker {
 
     fn new(cx: &mut Cx<'_, Self>) -> Self {
         let rng = cx.rng();
-        let start = Instant::now();
-        let clock = GivenClock::new(start, SystemTime::UNIX_EPOCH);
-        TIMER.set(timer::Builder::default().build_at(start));
-        METRICS.with_borrow_mut(|metrics| metrics.clear_local());
-
         let sizes = [16, 64, 300, 300, 5_000];
         let mut size = || *rng.pick(&sizes).expect("not empty");
         let network = SimNetwork::new(size(), size());
         let buffer = *rng.pick(&[128, 128, 600, 4_096]).expect("not empty");
-        let sessions = SessionManager::new(Slab::with_capacity(100), 100, 0, 0, 0, 32, 64);
+        let event_loop = EventLoop::new(&network);
+        let sessions = Rc::clone(&event_loop.sessions);
         let pool = Rc::new(RefCell::new(Pool::with_capacity(1, 2 * SESSIONS, buffer)));
         let backends = Rc::new(RefCell::new(BackendMap::with_seed(rng.next_u64())));
         let mut proxy = TcpProxy::new(
@@ -1367,7 +1294,7 @@ impl Model for Worker {
             for host in 1..=1 + rng.below(3) as u8 {
                 let address = (Ipv4Addr::new(10, 0, index as u8, host), 80).into();
                 let id = format!("backend-{index}-{host}");
-                let backend = Backend::new_at(&id, address, None, None, None, start);
+                let backend = Backend::new_at(&id, address, None, None, None, clock::now());
                 backends.add_backend(&cluster, backend);
             }
             services.push(Service {
@@ -1430,7 +1357,6 @@ impl Model for Worker {
             world,
             services,
             proxy: Rc::new(RefCell::new(proxy)),
-            sessions,
             pool,
             live: BTreeMap::new(),
             closed: Vec::new(),
@@ -1443,10 +1369,7 @@ impl Model for Worker {
             connect_timeout,
             hello_timeout,
             prompt,
-            start,
-            now: Duration::ZERO,
-            poll_at: None,
-            clock,
+            event_loop,
         }
     }
 
@@ -1506,7 +1429,7 @@ impl Model for Worker {
             Action::Kill => {
                 if let Some(index) = cx.rng().index(self.live.len()) {
                     let token = self.live.values().nth(index).expect("in range").token;
-                    let session = self.session(token).expect("an open session");
+                    let session = self.event_loop.session(token).expect("an open session");
                     self.serve(Cause::Kill, &session, cx);
                     drop(session);
                     self.bury();
@@ -1516,17 +1439,8 @@ impl Model for Worker {
                 self.turn(cx);
             }
             Action::Wait => {
-                // The wheel answers with the end of time when no timer is armed.
-                let next = self.poll_at.map_or(Duration::ZERO, |date| {
-                    let next = date.saturating_duration_since(self.start + self.now);
-                    next.min(Duration::from_secs(60))
-                });
-                let time = match cx.rng().below(4) {
-                    0 => Duration::from_millis(cx.rng().below(3_000)),
-                    1 => next + Duration::from_millis(cx.rng().below(3_000)),
-                    _ => next,
-                };
-                self.pass(time, cx);
+                self.event_loop.sleep(cx.rng());
+                cx.record(Event::Now(self.now()));
                 self.turn(cx);
             }
             Action::Rest => self.rest(cx),
@@ -1558,7 +1472,7 @@ impl Model for Worker {
         assert_eq!(held(false), live, "clients that the proxy holds");
         assert_eq!(self.pool.borrow().inner.used(), 2 * live, "buffers in use");
         let world = self.world.borrow();
-        let sessions = self.sessions.borrow();
+        let sessions = self.event_loop.sessions.borrow();
         assert_eq!(sessions.nb_connections, live, "sessions that are counted");
         assert_eq!(
             sessions.slab.len(),
@@ -1610,20 +1524,29 @@ impl Model for Worker {
 
     fn finish(&mut self) {
         self.check_gauges();
-        let far = self.start + self.now + Duration::from_secs(3_600);
-        let left = TIMER.with_borrow_mut(|timer| timer.poll_at(far));
-        assert_eq!(left, None, "a timer outlived every session");
+        self.event_loop.check_timers();
     }
 
     fn sometimes_sites() -> &'static [&'static str] {
         &[
-            RETRIED, EXHAUSTED, LIMITED, NOBODY, DRAINED, RESPONDED, BLOCKED, REFUSED, IDLE,
-            UNANSWERED, LATE_HELLO, REUSED, CUT,
+            RETRIED,
+            EXHAUSTED,
+            LIMITED,
+            NOBODY,
+            DRAINED,
+            RESPONDED,
+            BLOCKED,
+            REFUSED,
+            IDLE,
+            UNANSWERED,
+            LATE_HELLO,
+            CUT,
+            event_loop::DROPPED,
         ]
     }
 
     fn describe(&self) -> String {
-        let mut state = format!("at {:?}", self.now);
+        let mut state = format!("at {:?}", self.now());
         let world = self.world.borrow();
         for (client, session) in &self.live {
             write!(state, "\nclient {client}: {session:?}").expect("a string takes it");
