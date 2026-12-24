@@ -1731,7 +1731,12 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                         stream.back.clear();
                         stream.back.storage.clear();
                         stream.front.clear();
-                        // do not stream.front.storage.clear() because of H1 pipelining
+                        // The storage is not cleared: the next request may be
+                        // in it already (H1 pipelining). It only lets go of
+                        // this one, which is still there when no backend took
+                        // it whole: the bytes of the requests that Sōzu
+                        // answers itself would fill it one after the other.
+                        stream.front.consume(0);
                         // The next request has not been encoded for any
                         // backend yet (sozu-proxy/sozu#1632).
                         stream.front_bound_to_backend = false;
@@ -1795,6 +1800,14 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 let answers = answers_rc.borrow();
                                 set_default_answer(stream, &mut self.readiness, 400, &answers);
                             } else if is_main {
+                                // As in `readable`: the client is not read
+                                // while a request that is whole is in flight.
+                                // With the buffer full, that read would park
+                                // until a backend makes room, and the next
+                                // request may need the bytes it left unread.
+                                if stream.front.is_terminated() {
+                                    self.readiness.interest.remove(Ready::READABLE);
+                                }
                                 self.requests += 1;
                                 incr!(names::http::REQUESTS);
                                 gauge_add!(names::http::ACTIVE_REQUESTS, 1);

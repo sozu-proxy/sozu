@@ -250,9 +250,12 @@ impl<T: AsBuffer> Kawa<T> {
         self.blocks.is_empty() && self.out.is_empty()
     }
 
-    /// Completely reset the Kawa state and storage.
+    /// Completely reset the Kawa state, for the next message.
+    ///
+    /// The storage is kept, because it may already hold the start of that message. It also keeps
+    /// the bytes of the message dropped here, until the next call to [`Kawa::consume`], if only
+    /// with 0.
     pub fn clear(&mut self) {
-        // self.storage.clear();
         self.blocks.clear();
         self.out.clear();
         self.detached.jar.clear();

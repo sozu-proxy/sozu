@@ -2685,6 +2685,24 @@ e2e `test_h1_early_response_mid_content_length_upload`,
 `a_408_to_a_silent_client_closes_without_lingering` and
 `a_silent_client_is_closed_at_the_linger_deadline`.
 
+**The keep-alive reset makes room for the next request.** `front.storage` is
+kept, because the next request may already be in it, but it lets go of the one
+that was answered: `stream.front.consume(0)`, after `stream.front.clear()`,
+releases what was parsed. A request that a backend took has released its bytes
+already. One that Sōzu answered itself has not, and with an answer template
+that keeps the connection these bytes used to add up until the buffer was full
+and the next request was answered 408 at the frontend timeout. The branch then
+parses what the storage holds. When that is a whole request, it drops the
+READABLE interest, as `ConnectionH1::readable` does for a request it read: a
+read during the exchange would find a full buffer and park
+(`ConnectionH1::parked_on_buffer_pressure`), and only a write to a backend ends
+that (`Connection::try_resume_reading`, `connection.rs`), while the head that
+comes next goes to no backend before it is whole. Pinned by
+`test_answers_go_on_past_the_size_of_the_buffer`
+(`crates/testing/e2e/src/tests/frontend_answer_tests.rs`) and
+`test_h1_large_head_behind_pipelined_requests_is_answered`
+(`crates/testing/e2e/src/tests/mux_tests.rs`).
+
 **An H2 trailer block on a `Content-Length`-framed message is dropped towards
 an H1 peer only.** HTTP/1.1 carries a trailer section only with chunked coding
 (RFC 9112 §7.1), a length-framed message ends with its last body byte (§6.3),

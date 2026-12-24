@@ -24,6 +24,9 @@
 //! 6. [`test_answer_to_head_has_no_body`] — a HEAD request is answered with
 //!    the head alone, over HTTP/1.1 on a connection that then answers a GET,
 //!    and over HTTP/2.
+//! 7. [`test_answers_go_on_past_the_size_of_the_buffer`] — HTTP/1.1, with a
+//!    template that keeps the connection open: a connection carries more
+//!    requests than the buffer holds, one at a time or all at once.
 
 use std::{
     collections::BTreeMap,
@@ -819,4 +822,72 @@ fn test_answer_to_head_has_no_body() {
             "{protocol}"
         );
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// 7. One connection, more requests than its buffer holds
+// ═════════════════════════════════════════════════════════════════════
+
+/// Sozu writes none of the requests it answers itself, and their bytes used to
+/// stay in the buffer of the connection. Once 16 393 of them had come, the
+/// next request could not be read whole and was answered 408 at the frontend
+/// timeout.
+///
+/// TO SEE THIS RED, drop `stream.front.consume(0)` from the keep-alive arm of
+/// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`).
+fn try_answers_go_on_past_the_size_of_the_buffer() -> State {
+    const REQUESTS: usize = 40;
+    // No `Connection: close`, so the connection is kept.
+    const ANSWER: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 8\r\n\r\nanswered";
+    let answers = BTreeMap::from([("500".to_owned(), ANSWER.to_owned())]);
+    let (worker, backend, front_address) =
+        setup_http("ANSWER-KEEP-ALIVE", false, answers, BTreeMap::new());
+    let fill = format!("X-Fill: {}\r\n", "f".repeat(1_000));
+    let request = h1_request("GET", "/broken", &fill, "");
+
+    let mut failures = Vec::new();
+    for at_once in [1, REQUESTS] {
+        let mut stream = TcpStream::connect(front_address).expect("connect to the HTTP frontend");
+        stream
+            .set_read_timeout(Some(EXCHANGE_DEADLINE))
+            .expect("set read timeout");
+        for sent in (0..REQUESTS).step_by(at_once) {
+            stream
+                .write_all(&request.repeat(at_once))
+                .expect("send the requests");
+            let expected = ANSWER.repeat(at_once);
+            let mut received = vec![0; expected.len()];
+            let read = stream.read_exact(&mut received);
+            if read.is_err() || received != expected.as_bytes() {
+                failures.push(format!(
+                    "{at_once} at once, after {sent} of them: {read:?}, {:?}",
+                    String::from_utf8_lossy(&received)
+                ));
+                break;
+            }
+        }
+    }
+
+    let (requests_received, stopped) = teardown(worker, backend);
+    if failures.is_empty() && requests_received == 0 && stopped {
+        State::Success
+    } else {
+        eprintln!(
+            "requests_received={requests_received} stopped={stopped}\n{}",
+            failures.join("\n")
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_answers_go_on_past_the_size_of_the_buffer() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "answer frontend: a connection carries more requests than its buffer holds",
+            try_answers_go_on_past_the_size_of_the_buffer
+        ),
+        State::Success
+    );
 }

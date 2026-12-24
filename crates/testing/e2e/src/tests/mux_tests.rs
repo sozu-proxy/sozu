@@ -3258,6 +3258,99 @@ fn test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response() {
     );
 }
 
+/// Requests sent at once on one connection, the last one with a head that
+/// fills sozu's buffer alone. It is whole only once the others have left the
+/// buffer.
+///
+/// With two of them in front, sozu used to look for more to read while it
+/// answered the second one. It found the buffer full, and stopped reading
+/// until a backend took something from it. A head goes to a backend only once
+/// it is whole, so the rest of the last one was never read, and the client got
+/// a 408 at the frontend timeout.
+///
+/// TO SEE THIS RED, keep the READABLE interest of a pipelined request that is
+/// whole in the keep-alive arm of `ConnectionH1::writable`
+/// (`crates/lib/src/protocol/mux/h1.rs`).
+fn try_h1_large_head_behind_pipelined_requests_is_answered(in_front: usize) -> State {
+    let name = "H1-PIPELINED-LARGE-HEAD";
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let buffer_size = config.buffer_size as usize;
+    let (mut worker, mut backends) =
+        setup_sync_test(name, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+    backend.set_response(http_ok_response("pong"));
+
+    let start = "GET /last HTTP/1.1\r\nHost: localhost\r\nX-Fill: ";
+    let end = "\r\nX-Last: value\r\n\r\n";
+    let fill = "f".repeat(buffer_size - start.len() - end.len());
+    let mut requests = vec!["GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(); in_front];
+    requests.push(format!("{start}{fill}{end}"));
+
+    let mut stream = raw_connect(front_address);
+    stream
+        .write_all(requests.concat().as_bytes())
+        .expect("write the requests");
+    let mut answered = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    if backend.accept(0) {
+        for request in &requests {
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && Instant::now() < deadline {
+                head += &backend.receive(0).unwrap_or_default();
+            }
+            let (request_line, _) = request.split_once("\r\n").expect("a request line");
+            if !head.starts_with(request_line) {
+                println!("{name}: {request_line} did not reach the backend: {head:.60}");
+                break;
+            }
+            // The bytes that were moved in the buffer are the ones sent.
+            answered += usize::from(
+                !request.contains(&fill)
+                    || (head.contains(&format!("\r\nX-Fill: {fill}\r\n"))
+                        && head.contains("\r\nX-Last: value\r\n")),
+            );
+            backend.send(0);
+        }
+    }
+    let mut received = String::new();
+    while received.matches("pong").count() < answered && Instant::now() < deadline {
+        let mut buffer = [0u8; BUFFER_SIZE];
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => received += &String::from_utf8_lossy(&buffer[..n]),
+            Err(_) => {}
+        }
+    }
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if answered == requests.len()
+        && received.matches("HTTP/1.1 200 OK\r\n").count() == requests.len()
+        && stopped
+    {
+        State::Success
+    } else {
+        println!("{name}: in_front={in_front} answered={answered} received={received:?}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_large_head_behind_pipelined_requests_is_answered() {
+    for in_front in [0, 1, 2, 3] {
+        assert_eq!(
+            repeat_until_error_or(
+                2,
+                "H1: a request whose head fills the buffer is answered behind others",
+                || try_h1_large_head_behind_pipelined_requests_is_answered(in_front),
+            ),
+            State::Success,
+            "in_front={in_front}"
+        );
+    }
+}
+
 /// Non-regression: a `Content-Length` and a chunked response from a
 /// keep-alive backend leave the client connection reusable, and a client's
 /// own `Connection: close` still closes it.
