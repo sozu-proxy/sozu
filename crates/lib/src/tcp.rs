@@ -36,6 +36,7 @@ use crate::{
         Backend, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
     },
+    clock,
     load_balancing::affinity_key_from_ip,
     pool::{Checkout, Pool},
     protocol::mux::router::cluster_reads_affinity_key,
@@ -217,7 +218,7 @@ impl TcpSession {
         let mut frontend_buffer_session = None;
         let mut backend_buffer_session = None;
 
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
 
         let container_frontend_timeout =
             TimeoutContainer::new(configured_frontend_timeout, frontend_token);
@@ -228,7 +229,7 @@ impl TcpSession {
 
         let silence = match proxy_protocol {
             Some(ProxyProtocolConfig::RelayHeader | ProxyProtocolConfig::ExpectHeader) => {
-                FrontendSilence::new(Instant::now())
+                FrontendSilence::new(clock::now())
             }
             Some(ProxyProtocolConfig::SendHeader) | None => FrontendSilence::never(),
         };
@@ -320,7 +321,7 @@ impl TcpSession {
             frontend_buffer: frontend_buffer_session,
             frontend_token,
             has_been_closed: false,
-            last_event: Instant::now(),
+            last_event: clock::now(),
             listener,
             metrics,
             proxy,
@@ -360,7 +361,7 @@ impl TcpSession {
     ) -> TcpSession {
         // The address `accept(2)` returned with `socket`.
         let frontend_address = Some(peer);
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
 
         // Armed with the SHORT preread timeout directly (not the listener's
         // configured front_timeout) -- `upgrade_sni_preread` restores the
@@ -409,13 +410,13 @@ impl TcpSession {
             frontend_buffer: None,
             frontend_token,
             has_been_closed: false,
-            last_event: Instant::now(),
+            last_event: clock::now(),
             listener,
             metrics,
             proxy,
             request_id,
             // A ClientHello must come first: silent until it does.
-            silence: FrontendSilence::new(Instant::now()),
+            silence: FrontendSilence::new(clock::now()),
             state,
             cluster_ip_tracked: false,
             routed_sni: None,
@@ -817,7 +818,7 @@ impl TcpSession {
         error!("{} {}", log_context!(self), reason);
         time!(
             names::tcp::sni_preread::DURATION,
-            preread.started_at().elapsed().as_millis() as i64
+            (clock::now() - preread.started_at()).as_millis() as i64
         );
         None
     }
@@ -864,7 +865,7 @@ impl TcpSession {
         gauge_add!(names::tcp::sni_preread::ACTIVE, -1);
         time!(
             names::tcp::sni_preread::DURATION,
-            preread.started_at().elapsed().as_millis() as i64
+            (clock::now() - preread.started_at()).as_millis() as i64
         );
 
         // `TcpSession::readable` normally captured this route (and its
@@ -1168,7 +1169,7 @@ impl TcpSession {
 
             if let Some(backend) = self.backend.as_ref() {
                 let mut backend = backend.borrow_mut();
-                let now = Instant::now();
+                let now = clock::now();
 
                 if let BackendConnectionStatus::Connecting(start) = last {
                     backend.set_connection_time(now - start, now);
@@ -1231,7 +1232,7 @@ impl TcpSession {
         if observe == ObserveMode::Connect {
             return;
         }
-        let now = Instant::now();
+        let now = clock::now();
         let outcome = if self.backend_socket_error {
             // The TCP proxy is not simulated: it keeps the wall clock and the
             // thread-local generator at its own edge (#1684).
@@ -1285,7 +1286,7 @@ impl TcpSession {
             let backend = &mut *backend.borrow_mut();
             // The TCP proxy is not simulated: it keeps the wall clock and the
             // thread-local generator at its own edge (#1684).
-            let outcome = backend.record_connect_failure(Instant::now(), &mut rand::rng());
+            let outcome = backend.record_connect_failure(clock::now(), &mut rand::rng());
             incr!(
                 names::backend::CONNECTIONS_ERROR,
                 self.cluster_id.as_deref(),
@@ -2031,7 +2032,7 @@ impl TcpSession {
             let proxy = self.proxy.borrow();
             let mut backends = proxy.backends.borrow_mut();
             backends
-                .backend_from_cluster_id(&proxy.registry, &cluster_id, affinity_key, Instant::now())
+                .backend_from_cluster_id(&proxy.registry, &cluster_id, affinity_key, clock::now())
                 .map_err(BackendConnectionError::Backend)?
         };
 
@@ -2052,7 +2053,7 @@ impl TcpSession {
         // UP/DOWN transitions), and `remove_backend` releases the connection
         // `Backend::try_connect` counted on it.
         self.backend = Some(Rc::clone(&backend));
-        self.backend_connected = BackendConnectionStatus::Connecting(Instant::now());
+        self.backend_connected = BackendConnectionStatus::Connecting(clock::now());
 
         let back_token = {
             let proxy = self.proxy.borrow();
@@ -2153,7 +2154,7 @@ impl ProxySession for TcpSession {
                 if let TcpStateMachine::SniPreread(preread) = &self.state {
                     time!(
                         names::tcp::sni_preread::DURATION,
-                        preread.started_at().elapsed().as_millis() as i64
+                        (clock::now() - preread.started_at()).as_millis() as i64
                     );
                 }
             }
@@ -2298,7 +2299,7 @@ impl ProxySession for TcpSession {
             super::ready_to_string(events)
         );
 
-        self.last_event = Instant::now();
+        self.last_event = clock::now();
         self.metrics.wait_start();
 
         if self.frontend_token == token {

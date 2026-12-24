@@ -1389,7 +1389,7 @@ loop (`doc/lifetime_of_a_session.md` §3.3).
 There are four timer surfaces, fired by the proxy's central timer wheel and
 funneled into `Mux::timeout` (`mod.rs`). Their `duration` is configured per
 listener. All four are evaluated against the per-pass clock snapshot of §7.5,
-not against a fresh `Instant::now()`. The wheel can hand an entry over up to a
+not against a fresh `clock::now()`. The wheel can hand an entry over up to a
 full tick minus a millisecond BEFORE its deadline, so `Mux::timeout`
 re-validates every delivery and puts an early one back — §7.6.
 
@@ -1672,7 +1672,9 @@ read the same `ConnectionH2.now` — see §7.5.
 ### 7.5 Clock sampling — one snapshot per pass
 
 Every deadline above is evaluated against a snapshot, not against a fresh
-`Instant::now()`. **`Mux` is the only clock sampler in the mux.** It writes
+`clock::now()`. **`Mux` is the only clock sampler in the mux.** The clock is the
+worker's, `crates/lib/src/clock.rs`: the system's, unless a simulation gives the
+time to its thread. `Mux` writes
 `Context.now` (the `Context::now` field, `mod.rs`) at three points:
 
 - once per **outer** `Mux::ready` pass (the top of `Mux::ready_inner`'s outer
@@ -1746,9 +1748,9 @@ when the pass started, where before the change a long pass could halve the
 counters under the burst. The window BOUNDARY still carries the same one-pass
 error in either direction as every other deadline.
 
-Two clocks are deliberately left alone. `SessionMetrics` stays on the real
-clock — metrics want true elapsed time, not a quantised one. `TimeoutContainer`
-and the thread-local timer wheel stay on the real clock too: they are the
+Two readers deliberately do not take the snapshot. `SessionMetrics` reads the
+worker's clock at each call — metrics want true elapsed time, not a quantised
+one. `TimeoutContainer` and the thread-local timer wheel do too: they are the
 embedder's timer, they live in the `Mux` adapter (§7.7), and no core touches
 them. A core's `timeout_deadline` is stamped from the pass snapshot like every
 other deadline here.
@@ -1806,7 +1808,7 @@ of its own connection.
 The wheel behind all four surfaces above is duration-based and rounds a
 requested delay to the NEAREST tick (`timer.rs` `duration_to_tick`:
 `(elapsed_ms + tick_ms / 2) / tick_ms`), then `poll` recomputes `current_tick`
-from the real clock and fires everything whose tick has come. An entry armed
+from the worker's clock and fires everything whose tick has come. An entry armed
 for deadline `D` lands in tick `round(D / tick)` and is delivered by the first
 poll at or after `tick * round(D / tick) - tick/2`, and the delivery CONSUMES
 the slab entry either way. Every consumer must read a wakeup as "my entry is
@@ -3501,42 +3503,27 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     / `test_converter_yields_before_trailing_flags_without_end_stream` /
     `test_converter_yields_before_chunk_block`; end-to-end guard
     `test_h2_incremental_round_robin_closes_every_stream`.
-20. **Only `Mux` samples the clock.** No code under `ConnectionH2` calls
-    `Instant::now()` or `.elapsed()`; every time-based decision reads
-    `ConnectionH2.now`, and `H2FloodDetector` takes `now` as a parameter (§7.5).
-    The one sanctioned exception is `ConnectionH2::new`, which takes a single
-    sample because a connection is constructed at accept / backend-connect time,
-    outside any pass — it seeds `now`, `refuse_window_start` and the flood
-    detector's `window_start` from that one value. The reviewer check is
-    `grep -nE 'Instant::now|SystemTime::now|\.elapsed\(\)' crates/lib/src/protocol/mux/h2.rs`.
-    Every hit must be inside `#[cfg(test)] mod tests` (`h2.rs`) or
-    that one constructor — there is no third carve-out any more.
-    `h2_flood_detector.rs` (extracted from `h2.rs`; not covered by the
-    `h2.rs`-scoped grep above) used to hold exactly that third exception —
-    `impl Default for H2FloodDetector` sampled the clock for test convenience,
-    documented here as test-only. The extraction removed it outright rather
-    than moving it: every former `H2FloodDetector::default()` call site now
-    reads `H2FloodDetector::new(H2FloodConfig::default(), Instant::now())`,
-    pushing the same sample to the call site instead of hiding it behind a
-    second constructor, and `h2_flood_detector.rs`'s own
-    `#[cfg(test)] mod tests` is where its clock reads live now — the same
-    "hits confined to `mod tests` or one constructor" shape this invariant
-    already required of `h2.rs`. The exact form matters:
-    parentheses are dropped after `now` so a bare function reference matches —
-    `.or_insert_with(Instant::now)` is a real clock read that
-    `grep 'Instant::now()'` does NOT find, and it was one of the 21 sites this
-    changeset converted. `SystemTime` is included because it is a clock too,
-    and `-n` rather than `-c` because the criterion is about WHERE each hit
-    lives, which a bare count cannot show. One missed call site leaves a dual
-    clock, which is invisible in production because both clocks are correct.
+20. **Only `Mux` samples the clock.** No code under `ConnectionH1` or
+    `ConnectionH2` reads one; every time-based decision reads
+    `ConnectionH2.now` or is given a `now`, and `H2FloodDetector` takes `now` as
+    a parameter (§7.5). A connection is constructed at accept / backend-connect
+    time, outside any pass, so its constructor is given the time too:
+    `ConnectionH2::new` seeds `now`, `refuse_window_start` and the flood
+    detector's `window_start` from that one value.
+    `no_other_file_reads_the_clock` and `only_the_clock_reads_the_system_s`
+    (`crates/lib/tests/sans_io.rs`) hold it: they fail when `h1.rs`, `h2.rs` or
+    `h2_flood_detector.rs` reads the worker's clock or the system's outside
+    their test modules. One missed call site would leave a dual clock, which is
+    invisible in production because both clocks are correct.
 
-    **A grep over these three spellings cannot see a clock reached through a
+    **A search for the usual spellings cannot see a clock reached through a
     dependency.** `ConnectionH2::create_stream` called `Ulid::generate()` for
     the request id, and `rusty_ulid` 2.0.1 defines that as
     `Ulid::from_timestamp_with_rng(unix_epoch_ms(), &mut rand::rng())` — a
-    wall-clock read AND a random draw, both one crate away. All three greps
+    wall-clock read AND a random draw, both one crate away. Every search
     returned zero hits for that line throughout, and the invariant above read
-    as satisfied while the reach was live. It now calls
+    as satisfied while the reach was live (`sans_io.rs` names `Ulid::generate`
+    since). It now calls
     `Context::next_request_id`, which composes the same ULID from
     `Context::now_wall_ms` (the wall-clock sibling of `Context::now`,
     refreshed by `Mux` at the same three sampling points) and
@@ -3544,7 +3531,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     the OS-backed `rand::rng()`). The general rule this leaves behind: a
     reference sweep for an ambient reach must enumerate what each EXTERNAL
     call does, not only match the spellings a local reach would use — the
-    second half of the criterion the grep alone cannot express. Pinned by
+    second half of the criterion a search alone cannot express. Pinned by
     `h2_request_ids_are_a_pure_function_of_the_seed`
     (`crates/testing/sim/tests/h2_simulation.rs`), which is red the moment the call site goes
     back to `Ulid::generate()`.
@@ -3555,7 +3542,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     sampling point that sets one and not the other lets a request id carry the
     timestamp of an older pass — correct-looking, monotone, and wrong.
 
-    A grep alone is a weak guard, so the property is also pinned by tests that
+    A list of files is a weak guard, so the property is also pinned by tests that
     advance the snapshot WITHOUT advancing the real clock and observe the
     decision move:
     `graceful_shutdown_deadline_is_evaluated_against_the_connection_snapshot`,
@@ -4500,7 +4487,7 @@ source-IP) gate and a reused backend copy no identifier: the cluster id is a
 direction and flight (a short read stops it, `update_readiness_after_read`),
 one `writev(2)` per direction and write pass (`h2_transmit::gather`, and
 `h2_transmit::gather_after` behind the H2 output queue), and one access-log
-record rendered into the logger's reused buffer. `Instant::now()` is sampled
+record rendered into the logger's reused buffer. The clock is sampled
 once per `Mux` pass through the vDSO (§7.5). Returning an H1 backend connection
 to the keep-alive pool costs no system call when its response ended on a short
 read; one `recv(MSG_PEEK)` is paid only for a connection that has an input edge

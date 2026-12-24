@@ -27,7 +27,10 @@ use sozu_command::proto::command::{
     FilteredMetrics, MetricsConfiguration, QueryMetricsOptions, ResponseContent,
 };
 
-use crate::metrics::{local_drain::LocalDrain, network_drain::NetworkDrain};
+use crate::{
+    clock,
+    metrics::{local_drain::LocalDrain, network_drain::NetworkDrain},
+};
 
 /// Filter `(cluster_id, backend_id)` labels at emission time according to the
 /// configured [`MetricDetailLevel`]. Each level is a SUPERSET of the previous
@@ -537,7 +540,7 @@ impl Aggregator {
             configured: default_detail,
             effective: default_detail,
             leases: HashMap::new(),
-            last_lease_tick: Instant::now(),
+            last_lease_tick: clock::now(),
             cluster_incarnations: HashMap::new(),
             last_cluster_incarnation: 0,
         }
@@ -615,11 +618,9 @@ impl Aggregator {
     ///
     /// `now` is parameterised exactly like [`Self::lease_tick`] so the whole
     /// lease lifecycle (apply, tick) is driven off one caller-supplied clock
-    /// reading instead of `Instant::now()` on the datapath — the same
+    /// reading instead of a clock read on the datapath — the same
     /// sans-io shape as `UdpManager::handle_input` — letting a deterministic
-    /// simulation drive `lease_apply` under a virtual clock. `SessionMetrics`
-    /// and the timer wheel elsewhere in this module intentionally keep the
-    /// real clock and are out of scope for this parameterisation.
+    /// simulation drive `lease_apply` under a virtual clock.
     pub fn lease_apply(
         &mut self,
         client_id: String,

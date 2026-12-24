@@ -968,16 +968,11 @@ pub struct ConnectionH2 {
     /// Clock snapshot for the pass currently executing — this connection's
     /// mirror of [`Context::now`](super::Context::now).
     ///
-    /// Every time-based decision in this module reads this field. The only
-    /// code below [`Mux`](super::Mux) that samples the real clock is
-    /// [`Self::new`], which takes one sample to seed this field,
-    /// `refuse_window_start` and the flood detector's window — a connection
-    /// is constructed outside any pass, so there is no snapshot to inherit.
-    /// `h2_flood_detector::H2FloodDetector` carries no clock-sampling
-    /// exception of its own any more: its former test-only `impl Default`
-    /// was removed in the same changeset that extracted it, so
-    /// [`Self::new`] is the sole place under `ConnectionH2` that reads
-    /// the system clock.
+    /// Every time-based decision in this module reads this field, and nothing
+    /// in it reads a clock (`crates/lib/tests/sans_io.rs`). A connection is
+    /// constructed outside any pass, so there is no snapshot to inherit:
+    /// [`Self::new`] is given the time, and seeds this field,
+    /// `refuse_window_start` and the flood detector's window with it.
     ///
     /// Assigned from `context.now` at each public entry point
     /// ([`H2Shell::readable`], [`H2Shell::writable`],
@@ -2060,14 +2055,9 @@ impl ConnectionH2 {
         timeout_duration: std::time::Duration,
         expect_read: Option<(H2StreamId, usize)>,
         readiness_interest: sozu_command::ready::Ready,
+        now: Instant,
     ) -> Option<Self> {
         let buffer = buffers.checkout()?;
-        // The one clock sample this module takes outside `Mux`'s sampling
-        // points. A connection is constructed at accept / backend-connect
-        // time, outside any `ready()` pass, so there is no snapshot to
-        // inherit; everything downstream of here reads `self.now`, which
-        // `Mux` refreshes from its next pass onward.
-        let now = Instant::now();
         let local_settings = H2Settings {
             settings_max_concurrent_streams: connection_config.max_concurrent_streams,
             ..H2Settings::default()
@@ -9424,6 +9414,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
         timeout_duration: std::time::Duration,
         expect_read: Option<(H2StreamId, usize)>,
         readiness_interest: sozu_command::ready::Ready,
+        now: Instant,
     ) -> Option<Self> {
         let core = ConnectionH2::new(
             session_ulid,
@@ -9437,6 +9428,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             timeout_duration,
             expect_read,
             readiness_interest,
+            now,
         )?;
         Some(H2Shell {
             core,
@@ -11161,6 +11153,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
     }
 
@@ -11238,6 +11231,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -11638,6 +11632,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;
@@ -13102,6 +13097,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -13881,6 +13877,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("pool");
         connection.core.state = H2State::Header;
@@ -14055,6 +14052,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -15958,6 +15956,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         (connection, peer)
@@ -16852,6 +16851,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -18319,6 +18319,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection")
     }
@@ -18486,6 +18487,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -19436,6 +19438,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -20124,6 +20127,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             expect_read,
             interest,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;
@@ -21524,6 +21528,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = H2State::Header;
@@ -21654,6 +21659,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         let mut context = test_context(&pool);
@@ -24359,6 +24365,7 @@ pub(super) mod tests {
             Duration::from_secs(30),
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         connection.core.state = state;

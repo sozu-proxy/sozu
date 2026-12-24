@@ -32,7 +32,6 @@ use rustls::{
     pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
-use rusty_ulid::Ulid;
 use socket2::SockRef;
 use sozu_command::{
     certificate::Fingerprint,
@@ -61,6 +60,7 @@ use crate::{
     ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
     SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
+    clock,
     crypto::{PROVIDER_FEATURE, cipher_suite_by_name, default_provider, kx_group_by_name},
     pool::Pool,
     protocol::{
@@ -372,7 +372,7 @@ impl HttpsSession {
             Some(peer)
         };
 
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
         let container_frontend_timeout = TimeoutContainer::new(configured_request_timeout, token);
 
         let state = if expect_proxy {
@@ -419,14 +419,14 @@ impl HttpsSession {
             configured_frontend_timeout,
             frontend_token: token,
             has_been_closed: false,
-            last_event: Instant::now(),
+            last_event: clock::now(),
             listener,
             metrics,
             peer_address,
             pool,
             proxy,
             public_address,
-            silence: FrontendSilence::new(Instant::now()),
+            silence: FrontendSilence::new(clock::now()),
             state,
         }
     }
@@ -698,7 +698,7 @@ impl HttpsSession {
         let recv_memory =
             RecvMemory::after_handshake(!handshake.frontend_readiness.event.is_readable());
 
-        let session_ulid = rusty_ulid::Ulid::generate();
+        let session_ulid = clock::ulid();
         let front_stream = FrontRustls {
             stream: handshake.stream,
             session: handshake.session,
@@ -1308,7 +1308,7 @@ impl ProxySession for HttpsSession {
             token,
             super::ready_to_string(events)
         );
-        self.last_event = Instant::now();
+        self.last_event = clock::now();
         self.metrics.wait_start();
         if token == self.frontend_token {
             self.silence.observe(events);
@@ -1514,7 +1514,7 @@ impl L7ListenerHandler for HttpsListener {
         method: &Method,
         headers: &dyn RequestHeaders,
     ) -> Result<RouteResult, FrontendFromRequestError> {
-        let start = Instant::now();
+        let start = clock::now();
         let (remaining_input, (hostname, _)) = match hostname_and_port(host.as_bytes()) {
             Ok(tuple) => tuple,
             Err(parse_error) => {
@@ -1555,7 +1555,7 @@ impl L7ListenerHandler for HttpsListener {
                 }
             })?;
 
-        let now = Instant::now();
+        let now = clock::now();
 
         if let Some(cluster) = route.cluster_id.as_deref() {
             time!(

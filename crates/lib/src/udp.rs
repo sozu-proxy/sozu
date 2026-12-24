@@ -55,6 +55,7 @@ use crate::{
     CachedTags, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
     SessionIsToBeClosed,
     backends::BackendMap,
+    clock,
     pool::Pool,
     protocol::udp::{
         CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
@@ -645,7 +646,7 @@ impl UdpProxy {
         // The clock is read only when there is something to give it to.
         if !self.health.is_idle() {
             self.health
-                .poll(&self.backends, &self.registry, Instant::now());
+                .poll(&self.backends, &self.registry, clock::now());
         }
     }
 
@@ -737,7 +738,7 @@ impl UdpProxy {
         self.listeners.remove(&token);
         self.cluster_for_listener.remove(&token);
         if let Some(session) = self.listener_sessions.remove(&token) {
-            session.borrow_mut().close_all_flows(Instant::now());
+            session.borrow_mut().close_all_flows(clock::now());
         }
         self.managers.remove(&token);
         self.fronts
@@ -779,7 +780,7 @@ impl UdpProxy {
                 };
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(cfg)),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -796,7 +797,7 @@ impl UdpProxy {
                 true
             }
         });
-        let now = Instant::now();
+        let now = clock::now();
         for token in removed_tokens {
             self.cluster_for_listener.remove(&token);
             // Drive per-flow teardown THROUGH the manager (emits FlowEvicted +
@@ -981,7 +982,7 @@ impl UdpProxy {
         // `close_all` also resets its flow table, keeping manager and shell
         // consistent for a later reactivate).
         if let Some(session) = self.listener_sessions.remove(&token) {
-            session.borrow_mut().close_all_flows(Instant::now());
+            session.borrow_mut().close_all_flows(clock::now());
         }
         Ok((token, taken))
     }
@@ -1066,7 +1067,7 @@ impl UdpProxy {
             .map(|(t, _)| *t)
             && let Some(mgr) = self.managers.get(&token)
         {
-            let now = Instant::now();
+            let now = clock::now();
             let (cfg, max_flows, max_rx) = {
                 let l = listener.borrow();
                 (
@@ -1145,7 +1146,7 @@ impl UdpProxy {
                 };
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(cfg)),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -1167,7 +1168,7 @@ impl UdpProxy {
             if let Some(mgr) = self.managers.get(&token) {
                 mgr.borrow_mut().handle_input(
                     ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig::default())),
-                    Instant::now(),
+                    clock::now(),
                 );
             }
         }
@@ -1263,7 +1264,7 @@ impl UdpProxy {
         // `cluster_config_for` now folds the cached knobs in, so the rebuild is
         // identical regardless of whether the frontend or the cluster came
         // first.
-        let now = Instant::now();
+        let now = clock::now();
         let tokens: Vec<Token> = self
             .cluster_for_listener
             .iter()
@@ -1317,7 +1318,7 @@ impl UdpProxy {
                     if let Some(mgr) = self.managers.get(&token) {
                         mgr.borrow_mut().handle_input(
                             ManagerInput::Config(ConfigEvent::SetCluster(ClusterConfig::default())),
-                            Instant::now(),
+                            clock::now(),
                         );
                     }
                 }
@@ -1339,7 +1340,7 @@ impl UdpProxy {
                 // teardown on soft-stop is the right graceful behavior (a stray
                 // in-flight reply may be lost, which is acceptable for a
                 // best-effort datagram proxy).
-                let now = Instant::now();
+                let now = clock::now();
                 for mgr in self.managers.values() {
                     mgr.borrow_mut()
                         .handle_input(ManagerInput::Config(ConfigEvent::Drain), now);
@@ -1361,7 +1362,7 @@ impl UdpProxy {
             }
             RequestType::HardStop(_) => {
                 info!("{} {} hard shutdown", log_module_context!(), message.id);
-                let now = Instant::now();
+                let now = clock::now();
                 // Drive teardown through each manager (FlowEvicted + CloseFlow
                 // per flow) so the active-flows gauge balances to zero before the
                 // managers are dropped below.
@@ -1908,7 +1909,7 @@ impl UdpListenerSession {
             Some(&upstream_token),
             "flow_to_upstream must map the flow back to its upstream token"
         );
-        self.flow_started.insert(flow, Instant::now());
+        self.flow_started.insert(flow, clock::now());
         // The client source for this flow is the one currently in flight.
         let client = self.in_flight_client.unwrap_or(self.address);
         self.flow_endpoints.insert(flow, (client, Some(backend)));
@@ -2239,7 +2240,7 @@ impl UdpListenerSession {
             );
         }
         if let Some(started) = self.flow_started.remove(&flow) {
-            let duration = started.elapsed();
+            let duration = clock::now() - started;
             time!(names::udp::FLOW_DURATION, duration.as_millis());
         }
         let (client, backend) = self
@@ -2360,7 +2361,7 @@ impl ProxySession for UdpListenerSession {
         if !events.is_readable() {
             return;
         }
-        let now = Instant::now();
+        let now = clock::now();
         if token == self.listener_token {
             self.ingest_client(now);
         } else if self.upstream_to_flow.contains_key(&token) {
@@ -2376,7 +2377,7 @@ impl ProxySession for UdpListenerSession {
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
-        self.timeout_at(token, Instant::now())
+        self.timeout_at(token, clock::now())
     }
 
     fn close(&mut self) {
@@ -2386,7 +2387,7 @@ impl ProxySession for UdpListenerSession {
         // proxy-driven `close_all_flows`. In the common path
         // (`close_all_flows` already ran) the manager has no live flows, so this
         // is a cheap no-op. Also cancels the residual idle timer.
-        self.close_all_flows(Instant::now());
+        self.close_all_flows(clock::now());
         // Any leftover egress queues / shell maps are dropped here (the per-flow
         // ones were already freed by the manager-driven close above; this only
         // resets the client-return queue, which is not flow-state).
@@ -2410,7 +2411,7 @@ impl ProxySession for UdpListenerSession {
         // returns `now`) so the `zombie_check` (which has no listener-protocol
         // exclusion) never reaps a quiet UDP listener. Per-flow idle reaping is
         // handled by the manager's timer wheel, not the zombie sweep.
-        Instant::now()
+        clock::now()
     }
 
     fn print_session(&self) {

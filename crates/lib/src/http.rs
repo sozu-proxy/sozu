@@ -13,7 +13,6 @@ use mio::{
     Interest, Registry, Token,
     net::{TcpListener as MioTcpListener, TcpStream},
 };
-use rusty_ulid::Ulid;
 use socket2::SockRef;
 use sozu_command::{
     listener_key::ListenerKey,
@@ -38,6 +37,7 @@ use crate::{
     ListenerError, ListenerHandler, Protocol, ProxyConfiguration, ProxyError, ProxySession,
     SessionIsToBeClosed, SessionMetrics, SessionResult, StateMachineBuilder, StateResult,
     backends::BackendMap,
+    clock,
     pool::Pool,
     protocol::{
         Pipe, SessionState,
@@ -151,7 +151,7 @@ impl HttpSession {
         token: Token,
         wait_time: Duration,
     ) -> Result<Self, AcceptError> {
-        let request_id = Ulid::generate();
+        let request_id = clock::ulid();
         let container_frontend_timeout = TimeoutContainer::new(configured_request_timeout, token);
 
         let state = if expect_proxy {
@@ -186,7 +186,7 @@ impl HttpSession {
             // the other branch ignores it: the session address comes from the
             // PROXY header at `upgrade_expect`.
             let session_address = Some(peer);
-            let session_ulid = rusty_ulid::Ulid::generate();
+            let session_ulid = clock::ulid();
             let sock = crate::socket::SessionTcpStream::new(sock, session_ulid, session_address);
 
             let frontend = mux::Connection::new_h1_server(
@@ -258,8 +258,8 @@ impl HttpSession {
             frontend_token: token,
             has_been_closed: false,
             h2c_prior_knowledge,
-            silence: FrontendSilence::new(Instant::now()),
-            last_event: Instant::now(),
+            silence: FrontendSilence::new(clock::now()),
+            last_event: clock::now(),
             listener,
             metrics,
             pool,
@@ -415,7 +415,7 @@ impl HttpSession {
                 Some(HttpStateMachine::Sniff(sniff))
             }
             Some((Some(public_address), Some(session_address))) => {
-                let session_ulid = rusty_ulid::Ulid::generate();
+                let session_ulid = clock::ulid();
                 let frontend = mux::Connection::new_h1_server(
                     session_ulid,
                     crate::socket::SessionTcpStream::new(
@@ -520,7 +520,7 @@ impl HttpSession {
             return None;
         }
 
-        let session_ulid = rusty_ulid::Ulid::generate();
+        let session_ulid = clock::ulid();
         let front_stream = crate::socket::SessionTcpStream::new(
             sniff.frontend,
             session_ulid,
@@ -925,7 +925,7 @@ impl ProxySession for HttpSession {
             token,
             super::ready_to_string(events)
         );
-        self.last_event = Instant::now();
+        self.last_event = clock::now();
         self.metrics.wait_start();
         if token == self.frontend_token {
             self.silence.observe(events);
@@ -1154,7 +1154,7 @@ impl L7ListenerHandler for HttpListener {
         method: &Method,
         headers: &dyn RequestHeaders,
     ) -> Result<RouteResult, FrontendFromRequestError> {
-        let start = Instant::now();
+        let start = clock::now();
         let (remaining_input, (hostname, _)) = match hostname_and_port(host.as_bytes()) {
             Ok(tuple) => tuple,
             Err(parse_error) => {
@@ -1200,7 +1200,7 @@ impl L7ListenerHandler for HttpListener {
                 }
             })?;
 
-        let now = Instant::now();
+        let now = clock::now();
 
         if let Some(cluster) = route.cluster_id.as_deref() {
             time!(

@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5173-5186
+```rust crates/lib/src/protocol/mux/h2.rs:5163-5176
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5224-5230
+```rust crates/lib/src/protocol/mux/h2.rs:5214-5220
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -810,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3860-3861
+```rust crates/lib/src/protocol/mux/h2.rs:3850-3851
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1183,7 +1183,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9730-9734
+```rust crates/lib/src/protocol/mux/h2.rs:9722-9726
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1372,7 +1372,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9912-9916
+```rust crates/lib/src/protocol/mux/h2.rs:9904-9908
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1872,7 +1872,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9222
+```rust crates/lib/src/protocol/mux/h2.rs:9212
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2120,7 +2120,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7736-7738
+```rust crates/lib/src/protocol/mux/h2.rs:7726-7728
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2128,7 +2128,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7750-7756
+```rust crates/lib/src/protocol/mux/h2.rs:7740-7746
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

@@ -54,7 +54,7 @@ whether or not a UDP cluster existed
 ([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). Loop time is observable
 through the `epoll_time` and `event_loop_time` metrics
 (`names::event_loop`, `crates/lib/src/metrics/names.rs`). Clocks are read through the
-vDSO and cost no system call: the mux samples `Instant::now()` once per pass
+vDSO and cost no system call: the mux samples the clock once per pass
 (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.5).
 
 ### 2.2 Edge-triggered readiness and short reads

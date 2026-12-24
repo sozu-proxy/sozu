@@ -23,7 +23,7 @@ use std::{
     net::{Shutdown, SocketAddr},
     rc::{Rc, Weak},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use kawa::response::{holds_bytes_behind_interim_head, holds_whole_response};
@@ -168,6 +168,7 @@ use crate::{
         Backend, BackendError, BackendMap, PassiveError, PassiveOutcome, PassiveTransition,
         publish_passive_outcome,
     },
+    clock,
     http::HttpListener,
     https::HttpsListener,
     pool::{Checkout, Pool},
@@ -1242,7 +1243,7 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// and [`Mux::shutting_down`]. Every time-based decision in the H2 core
     /// reads this snapshot — mirrored into
     /// `h2::ConnectionH2::now` at each public entry point — instead of
-    /// calling [`Instant::now`] itself, so one pass sees one consistent
+    /// reading the clock itself, so one pass sees one consistent
     /// "now". Every deadline armed or evaluated inside a pass is therefore
     /// accurate to within that pass — **in either direction**. The error is
     /// not one-sided: an arm site runs at an arbitrary depth into its pass
@@ -1264,10 +1265,10 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// one-pass error in either direction as every other deadline.
     ///
     /// Note that [`crate::SessionMetrics`] and [`crate::timer::TimeoutContainer`]
-    /// deliberately stay on the real clock: metrics want true elapsed time,
-    /// and the timeout containers are the embedder's timer, held by the [`Mux`]
-    /// adapter in [`Mux::timeouts`] and never touched by a core — which
-    /// publishes a deadline stamped from this snapshot instead.
+    /// deliberately read [`crate::clock`] rather than this snapshot: metrics
+    /// want true elapsed time, and the timeout containers are the embedder's
+    /// timer, held by the [`Mux`] adapter in [`Mux::timeouts`] and never touched
+    /// by a core — which publishes a deadline stamped from this snapshot instead.
     pub now: Instant,
     /// Wall-clock sibling of [`Self::now`]: Unix milliseconds for the pass
     /// currently executing.
@@ -1352,18 +1353,6 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     pub(super) loop_budget_yielded: bool,
 }
 
-/// Unix milliseconds for the wall clock, saturating to 0 before the epoch.
-///
-/// The single host wall-clock reach behind [`Context::now_wall_ms`]. Kept as
-/// one function so the three [`Mux`] refresh sites and [`Context::new`] cannot
-/// drift apart on the unit or on the pre-epoch case.
-fn unix_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
     pub fn new(
         session_ulid: Ulid,
@@ -1394,8 +1383,8 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             tls_version: None,
             tls_cipher: None,
             tls_alpn: None,
-            now: Instant::now(),
-            now_wall_ms: unix_epoch_ms(),
+            now: clock::now(),
+            now_wall_ms: clock::unix_millis(),
             request_id_rng: StdRng::from_rng(&mut rand::rng()),
             backend_deltas: Vec::new(),
             client_bytes_out: 0,
@@ -2515,7 +2504,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         let taken = self.frontend.bytes_sent();
         let (deadline, taken_when_armed) = self.timeouts.frontend_mark;
         debug_assert!(
-            deadline.is_none_or(|deadline| deadline <= Instant::now()),
+            deadline.is_none_or(|deadline| deadline <= clock::now()),
             "the client still has time: the count is not the one of the deadline that passed"
         );
         debug_assert!(
@@ -3592,13 +3581,10 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             }
         }
 
-        let start = Instant::now();
-        self.context.debug.push(DebugEvent::ReadyTimestamp(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as usize,
-        ));
+        let start = clock::now();
+        self.context
+            .debug
+            .push(DebugEvent::ReadyTimestamp(clock::unix_millis() as usize));
         trace!("{} {:?}", log_context!(self), start);
         // Set once the inner loop has spent its budget and waits for the
         // client. The outer loop then re-enters the inner one at most once
@@ -3613,7 +3599,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             // below — flood and back-pressure windows, the SETTINGS-ACK
             // deadline, per-stream liveness and flow-control-stall deadlines
             // — reads `context.now` (mirrored into `ConnectionH2::now` at
-            // each entry point) rather than calling `Instant::now()` itself.
+            // each entry point) rather than reading the clock itself.
             //
             // Sampled per OUTER iteration so the inner loop DELIBERATELY
             // shares one instant: that is the property the snapshot exists
@@ -3626,8 +3612,8 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             // iteration of one `ready()` call rather than reset per pass.
             // `start` above stays a separate sample so the trace reports the
             // true entry instant.
-            self.context.now = Instant::now();
-            self.context.now_wall_ms = unix_epoch_ms();
+            self.context.now = clock::now();
+            self.context.now_wall_ms = clock::unix_millis();
             self.context.debug.push(DebugEvent::LoopStart);
             loop {
                 self.context.debug.push(DebugEvent::LoopIteration(counter));
@@ -3759,8 +3745,10 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 // Successful connection: resets the failure
                                 // counter, and the passive count too under
                                 // `observe = connect`.
-                                backend_borrow
-                                    .set_connection_time(start.elapsed(), self.context.now);
+                                backend_borrow.set_connection_time(
+                                    clock::now().saturating_duration_since(*start),
+                                    self.context.now,
+                                );
                                 let transition =
                                     backend_borrow.record_connect_success(self.context.now);
                                 drop(backend_borrow);
@@ -4641,8 +4629,8 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         trace!("{} MuxState::timeout({:?})", log_context!(self), token);
         // `timeout` runs outside `ready()`, so it is its own sampling point.
         // `cancel_timed_out_streams` below reaps on this snapshot.
-        self.context.now = Instant::now();
-        self.context.now_wall_ms = unix_epoch_ms();
+        self.context.now = clock::now();
+        self.context.now_wall_ms = clock::unix_millis();
         // Consume the wheel entry and re-validate it BEFORE the per-token
         // branches, so both of them share one gate. See
         // `Mux::consume_timer_entry`.
@@ -5253,9 +5241,9 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         // draining session propagates the snapshot of its last `ready()` pass
         // forever, so the graceful-shutdown budget never expires. Pinned by
         // `shutting_down_refreshes_the_snapshot_so_the_drain_budget_expires`.
-        let now = Instant::now();
+        let now = clock::now();
         self.context.now = now;
-        self.context.now_wall_ms = unix_epoch_ms();
+        self.context.now_wall_ms = clock::unix_millis();
         // RFC 9113 §6.8: initiate graceful shutdown with double-GOAWAY pattern.
         // Only send the initial GOAWAY once. The final GOAWAY (with the real
         // last_stream_id) is handled by finalize_write() when all streams drain.
@@ -5740,6 +5728,7 @@ mod tests {
             Duration::from_secs(10),
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         // The final GOAWAY is out: the next writable pass closes.
@@ -5851,6 +5840,7 @@ mod tests {
             Duration::from_secs(10),
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         // The real entry point: `goaway` queues the final GOAWAY, records
@@ -5994,6 +5984,7 @@ mod tests {
             Duration::from_secs(10),
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         let queued = h2.core.goaway(if graceful {
@@ -6271,6 +6262,7 @@ mod tests {
             Duration::from_secs(30),
             None,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -6360,6 +6352,7 @@ mod tests {
             Duration::from_secs(30),
             None,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -6547,6 +6540,7 @@ mod tests {
             Duration::from_secs(30),
             None,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -6626,6 +6620,7 @@ mod tests {
             Duration::from_secs(30),
             None,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         // Already draining, budget armed now: nothing but the stream below
@@ -8045,6 +8040,7 @@ mod tests {
             Duration::from_secs(30),
             None,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
 
@@ -9098,6 +9094,7 @@ mod tests {
                 STAGED_FRONT_TIMEOUT,
                 Some((h2::H2StreamId::Zero, 9)),
                 Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+                Instant::now(),
             )
             .expect("a pool with free buffers must yield an H2 connection");
             h2.core.state = H2State::Header;
@@ -9490,6 +9487,7 @@ mod tests {
             STAGED_FRONT_TIMEOUT,
             Some((h2::H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
@@ -9614,6 +9612,7 @@ mod tests {
             STAGED_BACK_TIMEOUT,
             Some((h2::H2StreamId::Zero, 9)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;

@@ -47,21 +47,17 @@
 //!
 //! A simulator over a core that still reads the host clock is *vacuously*
 //! deterministic — trap #1 of the four [`metrics_lease_sim.rs`] names. The
-//! premise here is that the H2 core takes **no** clock sample on the paths this
-//! harness drives, and it is a measured fact rather than an assumption: against
-//! `f0a45568`, the only `Instant::now()` in `h2.rs` outside a `#[cfg(test)]`
-//! module is the one in `ConnectionH2::new`, documented there as "the one clock
-//! sample this module takes outside `Mux`'s sampling points". Every other
-//! time-based decision reads `ConnectionH2::now`, mirrored from
-//! [`Context::now`] at each public entry point — which this harness sets from
-//! moonpool's virtual clock before every call. The same holds for
-//! `h2_drain.rs`, `h2_stream_table.rs` and `h2_flood_detector.rs`: their
-//! `Instant::now()` hits are all inside their own `mod tests`.
+//! premise here is that the H2 core takes **no** clock sample, and a test holds
+//! it: `h2.rs` is in neither of the clock lists of `crates/lib/tests/sans_io.rs`,
+//! no more than `h2_drain.rs`, `h2_stream_table.rs` and `h2_flood_detector.rs`.
+//! `ConnectionH2::new` is given the time, and every later decision reads
+//! `ConnectionH2::now`, mirrored from [`Context::now`] at each public entry
+//! point — which this harness sets from moonpool's virtual clock before every
+//! call.
 //!
-//! The one construction-time sample is neutralised by pinning it: the harness
-//! captures `Connection::poll_timeout()` immediately after construction and
-//! reports every later deadline as a delta from it, so the absolute base never
-//! enters the trace.
+//! The absolute base never enters the trace: the harness captures
+//! `ConnectionH2::poll_timeout` immediately after construction and reports every
+//! later deadline as a delta from it.
 //!
 //! # What this simulator establishes that a unit test cannot
 //!
@@ -148,14 +144,12 @@
 //!
 //! # Why the adapter's half of the timer is out of scope
 //!
-//! `Mux` — the `SessionState` adapter that owns the `TimeoutContainer` — samples
-//! `Instant::now()` in `ready_inner` and `timeout_inner`, and `crate::timer`'s
-//! `Timer::poll` derives its target tick from `Instant::now()` too
-//! (`Timer::poll_to`, the injectable form, is private). Driving `Mux::timeout`
-//! from here would be a host-clock read wearing a virtual clock's clothes —
-//! exactly the vacuous-determinism trap. The adapter's re-validation is already
-//! covered by `mux/mod.rs`'s own tests; what is NOT covered anywhere else, and
-//! is what property 2 adds, is the core-side half under a clock the test owns.
+//! `Mux` — the `SessionState` adapter that owns the `TimeoutContainer` — reads
+//! the worker's clock (`sozu_lib::clock`) in `ready_inner` and `timeout_inner`,
+//! and `crate::timer`'s `Timer::poll` derives its target tick from it too. This
+//! harness has no `Mux`: it drives the core, and gives it the time. The adapter's
+//! re-validation is already covered by `mux/mod.rs`'s own tests; what property 2
+//! adds is the core-side half under a clock the test owns.
 //!
 //! # Scenario grammar
 //!
@@ -745,8 +739,8 @@ struct H2Harness {
     context: Context<SimListener>,
     endpoint: SimEndpointState,
     /// Deadline published at construction, before any pass. Every deadline in
-    /// the trace is rendered relative to it, so the one construction-time
-    /// `Instant::now()` inside `ConnectionH2::new` never reaches the trace.
+    /// the trace is rendered relative to it, so the instant the harness starts
+    /// at never reaches the trace.
     deadline_base: Option<Instant>,
     /// Instant the connection was accepted at; every `t` in the trace is
     /// relative to it.
@@ -795,15 +789,10 @@ const PINNED_REQUEST_ID_SEED: u64 = 0x5E_ED_1D;
 
 impl H2Harness {
     /// `clock_base` is the instant the simulated connection is considered to
-    /// have been accepted at. It is not decoration: `ConnectionH2::new` takes
-    /// the one wall-clock sample the core still makes outside `Mux`'s sampling
-    /// points, and stamps the connection deadline with it. Left alone, every
-    /// deadline this harness reports would carry the microseconds between that
-    /// read and the harness's own — enough to flip a millisecond boundary and
-    /// fork the trace between two runs of the same seed. Re-arming through the
-    /// public `Connection::set_timeout_duration` at `clock_base` replaces that
-    /// anchor with one the harness owns, which is what makes the determinism
-    /// guard a real check rather than a coin toss.
+    /// have been accepted at. `ConnectionH2::new` stamps the connection deadline
+    /// with it, so no deadline this harness reports carries a read of the host
+    /// clock, which is what makes the determinism guard a real check rather than
+    /// a coin toss.
     /// `request_id_seed` seeds `Context::request_id_rng`, the entropy half of
     /// the request ULID. `Context::new` seeds that field from the host RNG,
     /// which is the right default for a proxy and the wrong one for a
@@ -876,7 +865,7 @@ impl H2Harness {
         // the peer address it used to take one `peer_addr()` call to learn is
         // now a plain argument — a fixed one here, so no ephemeral port can
         // reach a trace.
-        let mut connection = ConnectionH2::new(
+        let connection = ConnectionH2::new(
             0u128.into(),
             Some(SIM_PEER_ADDRESS.parse().expect("fixed peer address parses")),
             Position::Server,
@@ -891,14 +880,14 @@ impl H2Harness {
             timeouts.connection,
             Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            clock_base,
         )
         .expect("the buffer pool must yield the H2 connection buffer");
-        connection.set_timeout_duration(timeouts.connection, clock_base);
         let deadline_base = connection.poll_timeout();
         debug_assert_eq!(
             deadline_base,
             clock_base.checked_add(timeouts.connection),
-            "re-arming must put the deadline exactly one timeout past the injected base"
+            "a new connection's deadline must be exactly one timeout past the injected base"
         );
         H2Harness {
             connection,

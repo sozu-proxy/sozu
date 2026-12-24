@@ -76,30 +76,10 @@
 //!   streams with `REFUSED_STREAM` (RFC 9113 §8.7) and keeps serving the open
 //!   ones. It reads the counters above and moves none of them.
 //!
-//! ## Clock: the last self-sampling exception is gone
+//! ## Clock
 //!
-//! Before this extraction, `impl Default for H2FloodDetector` called
-//! `Instant::now()` — documented as test-only (LIFECYCLE.md invariant 20) and
-//! verified so here too: the sole production constructor is
-//! `ConnectionH2::new`, which calls `H2FloodDetector::new(flood_config, now)`
-//! with its own single accept-time sample, and `Default` was reachable from
-//! nowhere else (`grep -rn 'H2FloodDetector::default\|H2FloodDetector::new'`
-//! outside `h2.rs`/`h2_flood_detector.rs` returns nothing; every `default()`
-//! call site was inside `h2.rs`'s `#[cfg(test)] mod tests`, `h2.rs:6946`
-//! onward at the pre-extraction revision).
-//!
-//! A test can pass a clock as easily as inherit one, and every test that used
-//! `H2FloodDetector::default()` only needed *a* instant, never a specific
-//! one — so this extraction removes `impl Default` entirely rather than
-//! moving it. Every former `H2FloodDetector::default()` call site below now
-//! reads `H2FloodDetector::new(H2FloodConfig::default(), Instant::now())`,
-//! and the old test comparing default-constructed vs. explicitly-constructed
-//! detectors — whose entire premise was comparing `default()` against
-//! `new()` — is deleted along with it, rather than adapted, because there is
-//! no longer a second constructor for it to compare against. This closes
-//! LIFECYCLE.md invariant 20's one
-//! remaining exception: the only code under `ConnectionH2` that ever samples
-//! the clock is now `ConnectionH2::new` itself.
+//! The detector reads none. Its one constructor and every check take `now`,
+//! which `ConnectionH2` gives from its snapshot (LIFECYCLE.md invariant 20).
 //!
 //! ## Determinism — there is none to fix, because there is no collection
 //!

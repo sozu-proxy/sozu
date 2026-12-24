@@ -32,7 +32,7 @@ use rusty_ulid::Ulid;
 
 use super::{AlpnMatcher, Input, Output, PrereadConfig, SniPrereadCore};
 use crate::{
-    Readiness, SessionMetrics, SessionResult,
+    Readiness, SessionMetrics, SessionResult, clock,
     metrics::names,
     pool::Checkout,
     socket::{SocketHandler, SocketResult},
@@ -145,7 +145,7 @@ impl<S: Transport> SniPreread<S> {
             effective_max_bytes,
             core: SniPrereadCore::new(),
             outcome: None,
-            started_at: Instant::now(),
+            started_at: clock::now(),
         }
     }
 
@@ -259,7 +259,7 @@ impl<S: Transport> SniPreread<S> {
                 cfg,
                 Input::Bytes {
                     buf: self.frontend_buffer.data(),
-                    now: Instant::now(),
+                    now: clock::now(),
                 },
             );
             return self.handle_output(output);
@@ -281,12 +281,9 @@ impl<S: Transport> SniPreread<S> {
     /// deadline land in the same tick -- the core's `decided` latch makes
     /// that safe either way).
     pub fn on_timeout(&mut self, cfg: &PrereadConfig<'_>) {
-        let output = self.core.handle_input(
-            cfg,
-            Input::Timeout {
-                now: Instant::now(),
-            },
-        );
+        let output = self
+            .core
+            .handle_input(cfg, Input::Timeout { now: clock::now() });
         // The frontend timeout always closes the session regardless; this
         // call exists purely for its metric/log side effect.
         let _ = self.handle_output(output);

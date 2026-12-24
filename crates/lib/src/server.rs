@@ -43,6 +43,7 @@ use crate::{
     AcceptError, DrainedSession, Protocol, ProxyConfiguration, ProxySession, SessionIsToBeClosed,
     SessionTarget, SoftStopDrain,
     backends::{Backend, BackendMap, PassiveDetection},
+    clock,
     features::FEATURES,
     health_check::HealthChecker,
     http, https,
@@ -2202,11 +2203,11 @@ impl Server {
             https,
             last_sessions_len: 0, // to be reset on server run
             last_shutting_down_message: None,
-            last_zombie_check: Instant::now(), // to be reset on server run
-            loop_start: Instant::now(),        // to be reset on server run
-            started_at: Instant::now(),        // captured once, never reset
-            last_saturation_tick: Instant::now(), // 1Hz saturation ticker anchor
-            max_poll_errors: 10000,            // TODO: make it configurable?
+            last_zombie_check: clock::now(), // to be reset on server run
+            loop_start: clock::now(),        // to be reset on server run
+            started_at: clock::now(),        // captured once, never reset
+            last_saturation_tick: clock::now(), // 1Hz saturation ticker anchor
+            max_poll_errors: 10000,          // TODO: make it configurable?
             pool,
             poll_timeout: Some(Duration::from_millis(1000)), // TODO: make it configurable?
             poll,
@@ -2397,8 +2398,8 @@ impl Server {
         let mut events = Events::with_capacity(1024); // TODO: make event capacity configurable?
         self.last_sessions_len = self.sessions.borrow().slab.len();
 
-        self.last_zombie_check = Instant::now();
-        self.loop_start = Instant::now();
+        self.last_zombie_check = clock::now();
+        self.loop_start = clock::now();
 
         loop {
             self.check_for_poll_errors();
@@ -2422,7 +2423,7 @@ impl Server {
             // of running another budget before any other descriptor is read.
             let yielded = std::mem::take(&mut self.yielded_sessions);
 
-            let after_epoll = Instant::now();
+            let after_epoll = clock::now();
             time!(
                 names::event_loop::EPOLL_TIME,
                 (after_epoll - self.loop_start).as_millis()
@@ -2509,7 +2510,7 @@ impl Server {
             self.resume_yielded_sessions(yielded);
 
             if let Some(t) = self.should_poll_at.as_ref()
-                && *t <= Instant::now()
+                && *t <= clock::now()
             {
                 while let Some(t) = TIMER.with(|timer| timer.borrow_mut().poll()) {
                     //info!("polled for timeout: {:?}", t);
@@ -2525,7 +2526,7 @@ impl Server {
             // The clock is read only for a worker that has a health check.
             if !self.health_checker.is_idle(&self.backends) {
                 self.health_checker
-                    .poll(&self.backends, self.poll.registry(), Instant::now());
+                    .poll(&self.backends, self.poll.registry(), clock::now());
             }
             // Drive the UDP endpoint health prober (TCP-probe + hysteresis +
             // fail-open). Non-blocking; no-op when no UDP cluster has health
@@ -2598,7 +2599,7 @@ impl Server {
             // gauge collapses that duration. Sampled here rather than via a
             // dedicated mio timer because the run loop ticks at least once
             // per `poll_timeout` (1s by default), which is granular enough.
-            let now = Instant::now();
+            let now = clock::now();
             if now.duration_since(self.last_saturation_tick) >= ACCEPT_SATURATION_TICK {
                 if !self.sessions.borrow().can_accept {
                     incr!(names::accept_queue::SATURATED_SECONDS);
@@ -2610,7 +2611,7 @@ impl Server {
             // lock-step.
             gauge!(
                 names::process::UPTIME_SECONDS,
-                self.started_at.elapsed().as_secs() as usize
+                (clock::now() - self.started_at).as_secs() as usize
             );
             // `server.live` flips to 0 once a graceful shutdown is requested,
             // matching Envoy's `server.live` semantics. L4 health checks
@@ -2647,7 +2648,7 @@ impl Server {
     }
 
     fn reset_loop_time_and_get_timeout(&mut self) -> Option<Duration> {
-        let now = Instant::now();
+        let now = clock::now();
         time!(
             names::event_loop::EVENT_LOOP_TIME,
             (now - self.loop_start).as_millis()
@@ -2742,7 +2743,7 @@ impl Server {
                         self.cancel_listener_handoff("SoftStop order");
                         // A repeated `SoftStop` does not push the drain
                         // deadlines back: they count from the first one.
-                        self.soft_stop_at.get_or_insert_with(Instant::now);
+                        self.soft_stop_at.get_or_insert_with(clock::now);
                         self.shutting_down = Some(request.id.clone());
                         self.last_sessions_len = self.sessions.borrow().slab.len();
                         self.notify(request);
@@ -2781,7 +2782,7 @@ impl Server {
 
     /// Scans all sessions that have been inactive for longer than the configured interval
     fn zombie_check(&mut self) {
-        let now = Instant::now();
+        let now = clock::now();
         if now - self.last_zombie_check < self.zombie_check_interval {
             return;
         }
@@ -2811,7 +2812,7 @@ impl Server {
             }
         }
 
-        // Listen/system sessions report `Instant::now()` as their last event,
+        // Listen/system sessions report the current time as their last event,
         // so `now - last_event` is ~0 and never exceeds the interval: a
         // listener can never be collected as a zombie. Assert the set is free
         // of listen protocols before we reap it.
@@ -2913,7 +2914,7 @@ impl Server {
             self.shutting_down.is_some(),
             "shut_down_sessions runs only during a soft stop"
         );
-        let now = Instant::now();
+        let now = clock::now();
         // Set when the `SoftStop` arrived; a pass driven without one (a unit
         // test) starts the clock here.
         let soft_stop_at = *self.soft_stop_at.get_or_insert(now);
@@ -2989,7 +2990,7 @@ impl Server {
         let new_sessions_count = self.sessions.borrow().slab.len();
 
         if new_sessions_count < sessions_count {
-            let now = Instant::now();
+            let now = clock::now();
             if let Some(last) = self.last_shutting_down_message
                 && (now - last) > Duration::from_secs(5)
             {
@@ -3265,7 +3266,7 @@ impl Server {
         // (`SetMetricDetail` arm) so the whole lease lifecycle for this
         // `notify` call is anchored to one clock read, and a query never
         // reports a lease the janitor is already due to retire.
-        let now = std::time::Instant::now();
+        let now = clock::now();
         tick_metric_detail_leases(now);
         match &message.content.request_type {
             Some(RequestType::ConfigureMetrics(configuration)) => {
@@ -5558,7 +5559,7 @@ impl Server {
                         sock,
                         token,
                         accepted_protocol,
-                        Instant::now(),
+                        clock::now(),
                         peer,
                     ));
                     // One accepted socket enqueues exactly one entry.
@@ -5594,7 +5595,7 @@ impl Server {
                     // ever running for a listener whose clients are all
                     // queued in the backlog.
                     self.accept_retry_at
-                        .get_or_insert(Instant::now() + ACCEPT_RETRY_DELAY);
+                        .get_or_insert(clock::now() + ACCEPT_RETRY_DELAY);
                     debug_assert!(
                         self.accept_ready.contains(&token) && self.accept_retry_at.is_some(),
                         "a failed accept(2) must leave the listener armed and the retry paused"
@@ -5621,7 +5622,7 @@ impl Server {
     pub fn create_sessions(&mut self) {
         self.admission_deferred = false;
         while let Some((sock, token, protocol, timestamp, peer)) = self.accept_queue.pop_back() {
-            let wait_time = Instant::now() - timestamp;
+            let wait_time = clock::now() - timestamp;
             time!(names::accept_queue::WAIT_TIME, wait_time.as_millis());
             if wait_time > self.accept_queue_timeout {
                 incr!(names::accept_queue::TIMEOUT);
@@ -6038,7 +6039,7 @@ impl Server {
         // arms no timer; a readiness event reaching `ready()` is not delayed
         // by it.
         if let Some(retry_at) = self.accept_retry_at {
-            if Instant::now() < retry_at {
+            if clock::now() < retry_at {
                 return;
             }
             self.accept_retry_at = None;
@@ -6185,7 +6186,7 @@ impl Server {
             self.gate_look_at = None;
             return;
         }
-        let now = Instant::now();
+        let now = clock::now();
         if self.gate_look_at.is_some_and(|look_at| now < look_at) {
             return;
         }
@@ -6637,7 +6638,7 @@ pub struct ListenSession {
 
 impl ProxySession for ListenSession {
     fn last_event(&self) -> Instant {
-        Instant::now()
+        clock::now()
     }
 
     fn print_session(&self) {}
@@ -7674,7 +7675,7 @@ mod accept_ready_tests {
     /// pause a failure that persists is retried on every turn of the loop,
     /// with two `error!` lines each.
     ///
-    /// To SEE THIS RED: make the `Instant::now() < retry_at` test in
+    /// To SEE THIS RED: make the `clock::now() < retry_at` test in
     /// `handle_remaining_readiness` never hold (`&& false`) — the first
     /// assertion fails with "a pass inside the retry pause must not accept".
     #[test]

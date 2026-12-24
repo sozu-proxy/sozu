@@ -22,7 +22,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    PeakEWMA,
+    PeakEWMA, clock,
     load_balancing::{
         Candidates, LeastLoaded, LoadBalancingAlgorithm, Maglev, PowerOfTwo, Random, Rendezvous,
         RequestUnit, RoundRobin, ShuffleSharding, count_sibling_step, hrw_score,
@@ -526,7 +526,7 @@ impl Backend {
             sticky_id,
             load_balancing_parameters,
             backup,
-            Instant::now(),
+            clock::now(),
         )
     }
 
@@ -1511,7 +1511,7 @@ impl BackendMap {
             return;
         }
         if let Some(backend_list) = self.backends.get(cluster_id) {
-            let now = Instant::now();
+            let now = clock::now();
             for backend in &backend_list.backends {
                 let mut backend = backend.borrow_mut();
                 let was_healthy = backend.health.is_healthy();

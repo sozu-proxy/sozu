@@ -6,7 +6,6 @@ use std::{
     fmt::{self, Debug, Write},
     rc::Rc,
     str::from_utf8,
-    time::Instant,
 };
 
 use kawa::path::{Decoding, Reading, Stage, is_stable};
@@ -24,6 +23,7 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
+    clock,
     protocol::{http::editor::HeaderEditMode, http::parser::Method},
     router::pattern_trie::{InlineTrieMatches, InsertResult, TrieNode, TrieSubMatch},
     sozu_command::logging::ansi_palette,
@@ -1611,11 +1611,11 @@ impl HeaderRule {
         match &self.matcher {
             HeaderMatch::Exact(expected) => value == expected.as_slice(),
             HeaderMatch::Regex(regex) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(value);
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
-                    start.elapsed().as_millis()
+                    (clock::now() - start).as_millis()
                 );
                 is_a_match
             }
@@ -2141,9 +2141,9 @@ impl DomainRule {
             }
             DomainRule::Exact(s) => split_absolute_form(s).0.as_bytes() == hostname,
             DomainRule::Regex(r) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = r.is_match(hostname);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()
@@ -2402,9 +2402,9 @@ impl PathRule {
         match self {
             PathRule::Prefix(prefix) => match_prefix(prefix.as_bytes(), path),
             PathRule::Regex(regex) => {
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(path);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()
@@ -2418,9 +2418,9 @@ impl PathRule {
             }
             PathRule::RegexPath(regex) => {
                 let (path_only, _) = split_query(path);
-                let start = Instant::now();
+                let start = clock::now();
                 let is_a_match = regex.is_match(path_only);
-                let now = Instant::now();
+                let now = clock::now();
                 time!(
                     names::event_loop::REGEX_MATCHING_TIME,
                     (now - start).as_millis()

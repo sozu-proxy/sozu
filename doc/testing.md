@@ -689,6 +689,12 @@ its time as an argument (`now: Instant`) and leaves the sockets to its caller. T
 lists only shrink: the test also asks to remove a file that no longer needs its
 entry.
 
+What drives a core, or measures what it did, has no caller to give it the time:
+`Mux`, `SessionMetrics`, the timer wheel. It reads `sozu_lib::clock`, one clock
+per worker thread. In production it is the system's. A harness holds a
+`clock::GivenClock` for the length of a run and moves it with `advance`, so all of
+them see the same instant. `sans_io.rs` lists these files too.
+
 ### Recipe: adding a simulator over another core
 
 1. **Make the core sans-io.** Inject the clock (`now: Instant`) and any hash seed
@@ -1094,7 +1100,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   `crates/testing/e2e/COVERAGE.md > Out of e2e reach by construction`.
 - **A clock refactor is not wire-falsifiable; the behaviour it drives is.**
   Changing *which* clock a deadline reads — e.g. the H2 core sampling
-  `Context::now` once per `Mux::ready` pass instead of calling `Instant::now()`
+  `Context::now` once per `Mux::ready` pass instead of reading the clock
   per frame — produces the same elapsed time to within an event-loop pass, so
   every e2e test stays green by construction. Do not write one and claim it
   guards the refactor; inject an instant in a unit test instead. What a wire

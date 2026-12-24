@@ -341,6 +341,7 @@ pub mod util;
 pub mod metrics;
 
 pub mod backends;
+pub mod clock;
 pub mod crypto;
 pub mod features;
 pub mod health_check;
@@ -2012,14 +2013,14 @@ pub struct SessionMetrics {
 impl SessionMetrics {
     pub fn new(wait_time: Option<Duration>) -> SessionMetrics {
         SessionMetrics {
-            start: Some(Instant::now()),
-            start_wall: Some(SystemTime::now()),
+            start: Some(clock::now()),
+            start_wall: Some(clock::system_time()),
             service_time: Duration::from_secs(0),
             wait_time: wait_time.unwrap_or_else(|| Duration::from_secs(0)),
             bin: 0,
             bout: 0,
             service_start: None,
-            wait_start: Instant::now(),
+            wait_start: clock::now(),
             backend_id: None,
             backend_start: None,
             backend_connected: None,
@@ -2050,7 +2051,7 @@ impl SessionMetrics {
         let now = if self.start.is_none() {
             self.mark_request_start()
         } else {
-            Instant::now()
+            clock::now()
         };
         self.service_start = Some(now);
         self.wait_time += now - self.wait_start;
@@ -2058,19 +2059,19 @@ impl SessionMetrics {
 
     pub fn service_stop(&mut self) {
         if let Some(start) = self.service_start.take() {
-            let duration = Instant::now() - start;
+            let duration = clock::now() - start;
             self.service_time += duration;
         }
     }
 
     pub fn wait_start(&mut self) {
-        self.wait_start = Instant::now();
+        self.wait_start = clock::now();
     }
 
     pub fn service_time(&self) -> Duration {
         match self.service_start {
             Some(start) => {
-                let last_duration = Instant::now() - start;
+                let last_duration = clock::now() - start;
                 self.service_time + last_duration
             }
             None => self.service_time,
@@ -2083,16 +2084,16 @@ impl SessionMetrics {
     /// Returns the monotonic instant so callers that need it (e.g.
     /// `service_start`) can reuse it without a second syscall.
     pub fn mark_request_start(&mut self) -> Instant {
-        let now = Instant::now();
+        let now = clock::now();
         self.start = Some(now);
-        self.start_wall = Some(SystemTime::now());
+        self.start_wall = Some(clock::system_time());
         now
     }
 
     /// time elapsed since the beginning of the session
     pub fn request_time(&self) -> Duration {
         match self.start {
-            Some(start) => Instant::now() - start,
+            Some(start) => clock::now() - start,
             None => Duration::from_secs(0),
         }
     }
@@ -2108,11 +2109,11 @@ impl SessionMetrics {
     }
 
     pub fn backend_start(&mut self) {
-        self.backend_start = Some(Instant::now());
+        self.backend_start = Some(clock::now());
     }
 
     pub fn backend_connected(&mut self) {
-        self.backend_connected = Some(Instant::now());
+        self.backend_connected = Some(clock::now());
     }
 
     /// The backend's response headers have just finished parsing. Called from
@@ -2130,17 +2131,17 @@ impl SessionMetrics {
     /// floor the metric at ~0ms for every `Expect: 100-continue` client,
     /// hiding the upstream think time the metric exists to expose.
     pub fn backend_headers_received(&mut self) {
-        self.backend_headers_received = Some(Instant::now());
+        self.backend_headers_received = Some(clock::now());
     }
 
     pub fn backend_stop(&mut self) {
-        self.backend_stop = Some(Instant::now());
+        self.backend_stop = Some(clock::now());
     }
 
     pub fn backend_response_time(&self) -> Option<Duration> {
         match (self.backend_connected, self.backend_stop) {
             (Some(start), Some(end)) => Some(end - start),
-            (Some(start), None) => Some(Instant::now() - start),
+            (Some(start), None) => Some(clock::now() - start),
             _ => None,
         }
     }
@@ -2160,7 +2161,7 @@ impl SessionMetrics {
     /// [`Self::backend_response_time`] carries for its `backend_stop`-is-None
     /// case. That fallback serves a live read of a response still streaming;
     /// a time-to-first-header-byte has no in-flight meaning, because no header
-    /// byte has arrived. Returning `Instant::now() - connected` anyway would
+    /// byte has arrived. Returning `clock::now() - connected` anyway would
     /// publish a value that grows with the wait and then freezes wherever the
     /// session ended — indistinguishable, on a dashboard, from a slow backend
     /// that did answer. `None` is the honest answer, and it is also what keeps
@@ -2753,6 +2754,49 @@ mod log_redaction_tests {
 }
 
 #[cfg(test)]
+mod session_metrics_tests {
+    use super::*;
+
+    /// Every duration a session reports comes from the clock of its worker, so a
+    /// simulation that moves that clock knows each of them exactly.
+    #[test]
+    fn a_session_is_measured_on_the_clock_of_its_worker() {
+        let ms = Duration::from_millis;
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let clock = clock::GivenClock::new(Instant::now(), date);
+
+        let mut metrics = SessionMetrics::new(Some(ms(1)));
+        clock.advance(ms(2));
+        metrics.service_start();
+        clock.advance(ms(4));
+        metrics.backend_start();
+        clock.advance(ms(8));
+        metrics.backend_connected();
+        metrics.service_stop();
+        metrics.wait_start();
+        clock.advance(ms(16));
+        metrics.service_start();
+        metrics.backend_headers_received();
+        clock.advance(ms(32));
+
+        assert_eq!(metrics.wait_time, ms(1 + 2 + 16));
+        assert_eq!(metrics.service_time(), ms(4 + 8 + 32));
+        assert_eq!(metrics.request_time(), ms(2 + 4 + 8 + 16 + 32));
+        assert_eq!(metrics.backend_connection_time(), Some(ms(8)));
+        assert_eq!(metrics.backend_header_time(), Some(ms(16)));
+        assert_eq!(metrics.backend_response_time(), Some(ms(16 + 32)));
+        metrics.backend_stop();
+        clock.advance(ms(64));
+        assert_eq!(metrics.backend_response_time(), Some(ms(16 + 32)));
+        assert_eq!(metrics.start_wall_ns(), Some(1_000_000_000));
+
+        metrics.reset();
+        metrics.mark_request_start();
+        assert_eq!(metrics.start_wall_ns(), Some(1_126_000_000));
+    }
+}
+
+#[cfg(test)]
 mod backend_header_time_tests {
     use super::*;
 
@@ -2764,12 +2808,12 @@ mod backend_header_time_tests {
     ///
     /// This is the whole of the `None`-fallback decision, in its only
     /// observable shape: `backend_response_time` deliberately answers
-    /// `Instant::now() - connected` when `backend_stop` is absent, and
+    /// `clock::now() - connected` when `backend_stop` is absent, and
     /// `backend_header_time` deliberately does not. Without the distinction a
     /// TCP session would publish a header time that is really its whole
     /// lifetime, under a key whose name promises a time to first header byte.
     ///
-    /// To SEE THIS RED: add `(Some(connected), None) => Some(Instant::now() -
+    /// To SEE THIS RED: add `(Some(connected), None) => Some(clock::now() -
     /// connected),` to the match in `SessionMetrics::backend_header_time`,
     /// mirroring the arm `SessionMetrics::backend_response_time` carries.
     #[test]

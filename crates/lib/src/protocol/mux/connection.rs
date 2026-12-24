@@ -34,7 +34,7 @@ use super::{
     h2_flood_detector, memoized_rtt,
 };
 use crate::metrics::names;
-use crate::{L7ListenerHandler, ListenerHandler, Readiness, socket::SocketHandler};
+use crate::{L7ListenerHandler, ListenerHandler, Readiness, clock, socket::SocketHandler};
 
 /// Module-level prefix used on every log line emitted from this module.
 /// Produces a bold bright-white `MUX-CONN` label (uniform across every
@@ -95,7 +95,7 @@ impl<Front: SocketHandler> Connection<Front> {
             Position::Server,
             timeout_duration,
             Ready::READABLE | Ready::HUP | Ready::ERROR,
-            Instant::now(),
+            clock::now(),
         ))
     }
     pub fn new_h1_client(
@@ -105,7 +105,7 @@ impl<Front: SocketHandler> Connection<Front> {
         backend: BackendId,
         timeout_duration: Duration,
     ) -> Connection<Front> {
-        let now = Instant::now();
+        let now = clock::now();
         Connection::H1(H1Shell::new(
             session_ulid,
             front_stream,
@@ -139,6 +139,7 @@ impl<Front: SocketHandler> Connection<Front> {
             timeout_duration,
             Some((H2StreamId::Zero, h2::CLIENT_PREFACE_SIZE)),
             Ready::READABLE | Ready::HUP | Ready::ERROR,
+            clock::now(),
         )?))
     }
 
@@ -165,14 +166,11 @@ impl<Front: SocketHandler> Connection<Front> {
         if test_hooks::take_forced_h2_client_failure(backend.address) {
             return None;
         }
+        let now = clock::now();
         Some(Connection::H2(H2Shell::new(
             session_ulid,
             front_stream,
-            Position::Client(
-                cluster_id,
-                backend,
-                BackendStatus::Connecting(Instant::now()),
-            ),
+            Position::Client(cluster_id, backend, BackendStatus::Connecting(now)),
             buffers,
             flood_config,
             connection_config,
@@ -181,6 +179,7 @@ impl<Front: SocketHandler> Connection<Front> {
             timeout_duration,
             None,
             Ready::WRITABLE | Ready::HUP | Ready::ERROR,
+            now,
         )?))
     }
 

@@ -7,6 +7,10 @@
 //! these tests fail when another file joins them, and when a listed file no
 //! longer belongs.
 //!
+//! The clock is `sozu_lib::clock`, which a simulator can hold. What drives a core
+//! or measures what it did asks it the time; the core itself takes a `now:
+//! Instant`. Only `clock.rs` reads the system's clock, or takes it over.
+//!
 //! Test code is not counted, in a `#[cfg(test)]` item or in a `tests.rs`.
 
 use std::{collections::BTreeSet, fs, path::Path};
@@ -16,6 +20,7 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 /// The files that read the clock. The others are given a `now`.
 const READ_THE_CLOCK: [&str; 17] = [
     "backends.rs",
+    "clock.rs",
     "http.rs",
     "https.rs",
     "lib.rs",
@@ -23,7 +28,6 @@ const READ_THE_CLOCK: [&str; 17] = [
     "metrics/mod.rs",
     "metrics/network_drain.rs",
     "protocol/mux/connection.rs",
-    "protocol/mux/h2.rs",
     "protocol/mux/mod.rs",
     "protocol/rustls.rs",
     "protocol/tcp_preread/shell.rs",
@@ -67,14 +71,19 @@ const NAME_MIO: [&str; 29] = [
     "udp.rs",
 ];
 
-/// What reads the clock, as [`production_code`] writes it. `Ulid::generate`
-/// reads the wall clock, and a random generator with it.
-const CLOCK: [&str; 4] = [
+/// What reads the clock, as [`production_code`] writes it: the one of `sozu_lib`,
+/// then the system's. `Ulid::generate` reads the date, and a random generator with
+/// it.
+const CLOCK: [&str; 5] = [
+    " clock : : ",
     " Instant : : now ",
     " SystemTime : : now ",
     " . elapsed ( ",
     " Ulid : : generate ",
 ];
+
+/// What takes the clock of a thread over, for a simulation or a test.
+const GIVEN_CLOCK: [&str; 1] = [" GivenClock "];
 
 const MIO: [&str; 1] = [" mio "];
 
@@ -84,6 +93,25 @@ fn no_other_file_reads_the_clock() {
         &READ_THE_CLOCK,
         &CLOCK,
         "take a `now: Instant` from the caller instead of reading the clock",
+    );
+}
+
+#[test]
+fn only_the_clock_reads_the_system_s() {
+    check(
+        &["clock.rs"],
+        &CLOCK[1..],
+        "ask `clock` the time, or take a `now: Instant` from the caller",
+    );
+}
+
+/// A worker whose clock stood still would hold its sessions forever.
+#[test]
+fn no_production_code_takes_the_clock_over() {
+    check(
+        &["clock.rs"],
+        &GIVEN_CLOCK,
+        "only a simulation or a test may hold the clock of a worker",
     );
 }
 
