@@ -100,6 +100,7 @@ mod router_absolute_form_host_tests;
 mod router_empty_label_tests;
 mod router_hostname_tests;
 mod router_path_rule_tests;
+mod session_end_tests;
 mod shuffle_sharding_tests;
 mod silent_connection_tests;
 mod slow_request_tests;

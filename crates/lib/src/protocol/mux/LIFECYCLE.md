@@ -390,7 +390,16 @@ from `Mux::ready`. Termination may be triggered by:
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either
-  (`ConnectionH2::holds_stream_output`, `h2.rs`). A full hang-up
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). Once the EOF is read
+  (`ConnectionH2::input_ended`), later edges come from the output, and the
+  READABLE that comes with them is no input any more: taken for some, it kept
+  the session, and the last octets of an answer, until a timeout. Pinned by
+  `an_edge_behind_the_end_of_a_client_brings_no_input` (`mod.rs`). A timeout
+  can end the last exchange of such a client, and no event follows to close the
+  session on: `Mux::needs_ready_pass` asks for the pass that does. Pinned by
+  `a_timeout_that_answers_a_half_closed_client_asks_for_the_pass_that_closes`
+  (`mod.rs`) and `test_a_504_ends_the_connection_of_a_half_closed_client`
+  (`crates/testing/e2e/src/tests/session_end_tests.rs`). A full hang-up
   (`Mux::client_is_gone`) is never in flight, nor does the close then wait for
   a flush: ERROR, or WRITE_CLOSED (mio's
   `is_write_closed`, `EPOLLHUP` or `EPOLLERR`, which a half-close never

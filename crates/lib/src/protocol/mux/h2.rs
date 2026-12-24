@@ -1030,6 +1030,9 @@ pub struct ConnectionH2 {
     /// connection closes after its final GOAWAY. See
     /// [`super::shared::Linger`].
     pub(super) linger: Linger,
+    /// Whether a read met the end of the peer's stream: nothing is left to read,
+    /// though epoll says READABLE again with every later edge of the socket.
+    pub(super) input_ended: bool,
     /// Whether the final GOAWAY this connection queued carried `NO_ERROR`.
     /// Selects the lingering close's bounds ([`Self::linger_budget`]): one
     /// that answers a protocol error or a flood lingers only briefly.
@@ -1893,10 +1896,9 @@ impl ConnectionH2 {
     /// What waits for a window cannot, once the client's end of input was
     /// read: no WINDOW_UPDATE follows it.
     fn holds_stream_output(&self, streams: &[Stream]) -> bool {
-        let input_ended = self.readiness.event.is_hup() && !self.readiness.event.is_readable();
         any_stream_id_matches(self.stream_table.streams(), |gid| {
             streams.get(gid).is_some_and(|stream| {
-                has_pending_back(stream) && !(input_ended && self.waits_for_window(stream))
+                has_pending_back(stream) && !(self.input_ended && self.waits_for_window(stream))
             })
         })
     }
@@ -2142,6 +2144,7 @@ impl ConnectionH2 {
             timeout_deadline: now.checked_add(timeout_duration),
             linger_timeout: timeout_duration,
             linger: Linger::Off,
+            input_ended: false,
             graceful_goaway: false,
             flow_control: h2_flow_control::H2FlowControl::new(DEFAULT_INITIAL_WINDOW_SIZE as i32),
             pending_table_size_update: None,
@@ -2962,6 +2965,7 @@ impl ConnectionH2 {
                 let event = self.position.bytes_in_event(size);
                 self.metric_events.push(event);
                 self.bytes.zero_bytes_read += size;
+                self.input_ended |= matches!(status, SocketResult::Closed | SocketResult::Error);
                 if update_readiness_after_read(size, status, &mut self.readiness) {
                     if matches!(self.position, Position::Server)
                         && self.drain.draining()

@@ -591,13 +591,14 @@ impl<Front: transport::Transport> Connection<Front> {
     /// a read is due, or the read stopped on buffer pressure with the rest
     /// still in the kernel. An H1 connection parks with its READABLE event
     /// cleared (`ConnectionH1::poll_read_target`), an H2 one with its READABLE
-    /// interest cleared and the event kept (`ConnectionH2::try_resume_reading`).
+    /// interest cleared and the event kept (`ConnectionH2::try_resume_reading`),
+    /// which says nothing any more once the end of the client's stream is read.
     pub(super) fn has_unread_input(&self) -> bool {
         match self {
             Connection::H1(c) => {
                 c.core.readiness.filter_interest().is_readable() || c.core.parked_on_buffer_pressure
             }
-            Connection::H2(_) => self.readiness().event.is_readable(),
+            Connection::H2(c) => c.core.readiness.event.is_readable() && !c.core.input_ended,
         }
     }
 

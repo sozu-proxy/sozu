@@ -491,6 +491,12 @@
 
 - An HTTP/2 client that is in the middle of a DATA frame when its worker stops gets the final GOAWAY in every case. When Sōzu was dropping that frame, because the request was answered or cancelled, it closed the connection without waiting for the rest: the client did not learn which of its requests it could send again.
 
+<!-- changelog-slot:last-answer-of-a-half-closed-client -->
+
+### Fixed
+
+- The connection of a client that has ended its side closes behind the last answer it waits for. When that answer was the 504 of a backend that says nothing, or when an HTTP/2 client had been slow to take the end of it, Sōzu kept the connection and its buffers until `front_timeout`, 60 s by default.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
