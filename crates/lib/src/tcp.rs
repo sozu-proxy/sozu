@@ -4264,7 +4264,7 @@ mod sni_routing_tests {
     use crate::{
         retry::RetryPolicy,
         testing::{ServerParts, prebuild_server, provide_port},
-        transport::MemoryTransport,
+        transport::{MemoryNetwork, MemoryTransport},
     };
 
     fn test_listener() -> TcpListener {
@@ -6935,30 +6935,6 @@ mod sni_routing_tests {
             "dropping the session closes the backend socket's only descriptor, \
              which must take it out of the epoll set"
         );
-    }
-
-    /// A network without a kernel: every dial succeeds, and the test moves the
-    /// bytes.
-    struct MemoryNetwork;
-
-    impl Network for MemoryNetwork {
-        type Stream = MemoryTransport;
-
-        fn dial(&self, address: SocketAddr, _: Option<&str>) -> std::io::Result<MemoryTransport> {
-            Ok(MemoryTransport {
-                room: 64,
-                peer: Some(address),
-                ..Default::default()
-            })
-        }
-
-        fn register(&self, _: &mut MemoryTransport, _: Token, _: Interest) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        fn deregister(&self, _: &mut MemoryTransport) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     /// A session of the cluster `memory`, on a [`MemoryNetwork`]. The test raises the

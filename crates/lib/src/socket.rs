@@ -18,7 +18,10 @@ use rusty_ulid::Ulid;
 use socket2::{Domain, Protocol, Socket, Type};
 use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette, ready::Ready};
 
-use crate::{metrics::names, transport::Network};
+use crate::{
+    metrics::names,
+    transport::{HttpStream, HttpsStream},
+};
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerBindError {
@@ -634,6 +637,30 @@ impl From<SessionTcpStream> for TcpStream {
     }
 }
 
+impl AsRef<TcpStream> for SessionTcpStream {
+    fn as_ref(&self) -> &TcpStream {
+        &self.stream
+    }
+}
+
+impl AsMut<TcpStream> for SessionTcpStream {
+    fn as_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+}
+
+impl HttpStream for TcpStream {
+    type Named = SessionTcpStream;
+
+    fn named(self, session: Ulid, peer: Option<SocketAddr>) -> SessionTcpStream {
+        SessionTcpStream::new(self, session, peer)
+    }
+}
+
+impl HttpsStream for TcpStream {
+    type Secured = FrontRustls;
+}
+
 impl SessionTcpStream {
     pub fn new(stream: TcpStream, session_ulid: Ulid, configured_peer: Option<SocketAddr>) -> Self {
         Self {
@@ -642,21 +669,6 @@ impl SessionTcpStream {
             configured_peer,
             bytes_sent: 0,
         }
-    }
-
-    /// Start to connect to a backend on `network`, on behalf of the session
-    /// `session_ulid`. The connection keeps `address`, so that SOCKET log lines
-    /// fired on ECONNREFUSED (or any failed async `connect()`) can still render
-    /// `peer=<backend>`: `getpeername(2)` returns ENOTCONN in that state, exactly
-    /// when the operator needs to know which backend it is.
-    pub fn dial(
-        network: &impl Network<Stream = TcpStream>,
-        session_ulid: Ulid,
-        address: SocketAddr,
-        unix_path: Option<&str>,
-    ) -> std::io::Result<Self> {
-        let stream = network.dial(address, unix_path)?;
-        Ok(Self::new(stream, session_ulid, Some(address)))
     }
 }
 
@@ -782,6 +794,18 @@ pub struct FrontRustls<S = TcpStream> {
     /// Bytes of TLS records the kernel has taken since the mux drives this
     /// connection (wrapping). See [`SocketHandler::bytes_sent`].
     pub bytes_sent: usize,
+}
+
+impl<S> AsRef<Self> for FrontRustls<S> {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl<S> AsMut<Self> for FrontRustls<S> {
+    fn as_mut(&mut self) -> &mut Self {
+        self
+    }
 }
 
 impl<S> FrontRustls<S> {
@@ -1599,6 +1623,41 @@ impl<S: Read + Write> FrontRustls<S> {
             (buffered_size, SocketResult::Continue, fault)
         }
     }
+
+    /// [`SocketHandler::socket_write_then_close`] over any stream: queue `buf` and
+    /// the `close_notify` behind it, then flush both with one `write_tls`, which
+    /// hands every pending record to one `write_vectored`
+    /// (`rustls-0.23.45/src/vecbuf.rs`, `ChunkVecBuffer::write_to`). The caller logs
+    /// the fault.
+    ///
+    /// The plaintext must be queued first: rustls encrypts it into the send
+    /// buffer at once (the handshake is over on every connection the mux
+    /// drives), and the alert queued after it is the next record on the wire,
+    /// so the peer reads the bytes and then the close. The other order would
+    /// end the peer's reading before the bytes.
+    ///
+    /// When rustls does not take all of `buf` (its send buffer is full) the
+    /// alert is not queued, as the trait requires, and the caller's next call
+    /// carries the rest. A write error falls back to [`Self::write_plaintext`],
+    /// which reports it.
+    pub fn write_plaintext_then_close(
+        &mut self,
+        buf: &[u8],
+    ) -> (usize, SocketResult, Option<RustlsWriteFault>) {
+        if self.peer_reset {
+            return (0, SocketResult::Closed, None);
+        }
+        match self.session.writer().write(buf) {
+            Ok(absorbed) => {
+                if absorbed == buf.len() {
+                    self.session.send_close_notify();
+                }
+                let (_flushed, status, fault) = self.write_plaintext(&[]);
+                (absorbed, status, fault)
+            }
+            Err(_) => self.write_plaintext(buf),
+        }
+    }
 }
 
 impl FrontRustls {
@@ -1680,34 +1739,12 @@ impl SocketHandler for FrontRustls {
         self.session.send_close_notify();
     }
 
-    /// Queue `buf` and the `close_notify` behind it, then flush both with one
-    /// `write_tls`, which hands every pending record to one `write_vectored`
-    /// (`rustls-0.23.45/src/vecbuf.rs`, `ChunkVecBuffer::write_to`).
-    ///
-    /// The plaintext must be queued first: rustls encrypts it into the send
-    /// buffer at once (the handshake is over on every connection the mux
-    /// drives), and the alert queued after it is the next record on the wire,
-    /// so the peer reads the bytes and then the close. The other order would
-    /// end the peer's reading before the bytes.
-    ///
-    /// When rustls does not take all of `buf` (its send buffer is full) the
-    /// alert is not queued, as the trait requires, and the caller's next call
-    /// carries the rest. A write error falls back to [`Self::socket_write`],
-    /// which reports it with the socket context.
     fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
-        if self.peer_reset {
-            return (0, SocketResult::Closed);
+        let (size, result, fault) = self.write_plaintext_then_close(buf);
+        if let Some(fault) = fault {
+            self.log_write_fault("socket_write", fault);
         }
-        match self.session.writer().write(buf) {
-            Ok(absorbed) => {
-                if absorbed == buf.len() {
-                    self.session.send_close_notify();
-                }
-                let (_flushed, status) = self.socket_write(&[]);
-                (absorbed, status)
-            }
-            Err(_) => self.socket_write(buf),
-        }
+        (size, result)
     }
 
     fn socket_wants_write(&self) -> bool {

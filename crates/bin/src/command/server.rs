@@ -624,6 +624,9 @@ impl CommandHub {
         #[cfg(debug_assertions)]
         self.server.rollbacks.check_invariants();
         self.finish_stop();
+        if self.server.run_state == ServerState::Stopping {
+            self.end_orders_in_flight();
+        }
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
         // of them names it, so a task that ended however it ended frees it.
@@ -711,14 +714,15 @@ impl CommandHub {
         }
         if stop_main {
             self.server.run_state = ServerState::Stopping;
-            self.answer_orders_in_flight();
         }
     }
 
-    /// The main process ends before some orders do, and no longer reads what the
-    /// workers say of them: tell the clients that wait for one.
-    fn answer_orders_in_flight(&mut self) {
-        for task in self.server.task_table.live() {
+    /// The main process ends, and no longer reads what the workers say of the orders
+    /// that are still in flight. Tell the clients that wait for one, and end it as if its
+    /// time were over: the audit trail is owed its last line. An order left in the table
+    /// could reach its deadline while the clients read, and answer its own again.
+    fn end_orders_in_flight(&mut self) {
+        for (task_id, task) in self.server.task_table.take_orders() {
             let waiting = task.job.client_token();
             if let Some(client) = waiting.and_then(|token| self.clients.get_mut(&token)) {
                 let response = Response {
@@ -728,7 +732,16 @@ impl CommandHub {
                 };
                 client.queue_response(response, 1);
             }
+            task.job.on_finish(&mut self.server, &mut None, true);
+            self.server.task_table.retire_routes_of(task_id);
         }
+        debug_assert!(
+            self.server
+                .task_table
+                .live()
+                .all(|task| task.job.client_token().is_none()),
+            "an order that ends with the main process must not start another one"
+        );
     }
 
     /// Launch the workers, then load the configuration and the saved state:

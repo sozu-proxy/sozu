@@ -893,17 +893,13 @@ macro_rules! StateMachineBuilder {
 
         $crate::branch!{
             if $($trait)? == SessionState {
-                impl $state_name {
-                    _fn_impl!{front_socket(&, self) -> &mio::net::TcpStream}
-                }
-
-                impl SessionState for $state_name {
-                    _fn_impl!{ready(&mut, self, session: Rc<RefCell<dyn ProxySession>>, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) -> SessionResult}
+                impl $(<$stream: $bound>)? SessionState $(<$stream::Named>)? for $state_name $(<$stream>)? {
+                    _fn_impl!{ready(&mut, self, session: Rc<RefCell<dyn ProxySession>>, proxy: Rc<RefCell<dyn L7Proxy $(<$stream::Named>)?>>, metrics: &mut SessionMetrics) -> SessionResult}
                     _fn_impl!{update_readiness(&mut, self, token: Token, events: Ready)}
                     _fn_impl!{timeout(&mut, self, token: Token, metrics: &mut SessionMetrics) -> StateResult}
                     _fn_impl!{cancel_timeouts(&mut, self)}
                     _fn_impl!{print_state(&, self, context: &str) | marker => error!("{} Session(FailedUpgrade({:?}))", context, marker)}
-                    _fn_impl!{close(&mut, self, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) | _ => {}}
+                    _fn_impl!{close(&mut, self, proxy: Rc<RefCell<dyn L7Proxy $(<$stream::Named>)?>>, metrics: &mut SessionMetrics) | _ => {}}
                     _fn_impl!{shutting_down(&mut, self) -> SessionIsToBeClosed | _ => true}
                     _fn_impl!{targets(&, self, target: &$crate::SessionTarget) -> bool | _ => false}
                     _fn_impl!{pool_buffers(&, self) -> usize | _ => 0}

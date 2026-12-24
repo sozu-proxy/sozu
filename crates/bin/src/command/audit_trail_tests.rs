@@ -8,6 +8,7 @@ use std::{
     io::Write as _,
     os::{fd::AsRawFd, unix::net::UnixStream as StdUnixStream},
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -32,8 +33,8 @@ use sozu_command_lib::{
 use sozu_lib::metrics::METRICS;
 
 use super::{
-    requests::load_static_config,
-    server::CommandHub,
+    requests::{begin_stop, load_static_config},
+    server::{CommandHub, ServerState},
     tasks::{TaskRestoreTiming, TaskSnapshot},
 };
 
@@ -581,6 +582,42 @@ fn a_reload_is_on_the_trail_from_its_start_to_its_end() {
     rig.answer(ResponseStatus::Failure);
     rig.end();
     assert_eq!(rig.lines(), Vec::<Value>::new());
+}
+
+/// The main process leaves once its workers had the time to stop. An order that came
+/// after the stop is still in flight then, and the trail says how it ended all the same,
+/// as when its own time is over: the first line alone says `ok` of an order that no worker
+/// is known to have taken, and a state load has no line but its last.
+///
+/// TO SEE THIS RED: do not call `GatheringTask::on_finish` in
+/// `CommandHub::end_orders_in_flight` (`crates/bin/src/command/server.rs`).
+#[test]
+fn the_trail_of_an_order_has_its_end_when_the_main_process_stops_before() {
+    const TICK: Duration = Duration::from_millis(1);
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let orders = [
+        load_state(dir.path()),
+        RequestType::ReloadConfiguration(configuration(dir.path(), ONE_CLUSTER)),
+        add_cluster("new"),
+        set_metric_detail(),
+    ];
+    let without_event = orders_without_event().map(|(order, _)| order);
+    for order in orders.into_iter().chain(without_event) {
+        let mut rig = Rig::new();
+        let client = rig.connect();
+        assert!(begin_stop(&mut rig.hub.server, None, true));
+        let time_to_stop = Duration::from_secs(rig.hub.config.worker_timeout.into());
+        let stopped_at = Instant::now() + time_to_stop + TICK;
+        // The order comes after the stop, so its time ends later.
+        thread::sleep(TICK);
+        rig.send(&client, order.to_owned());
+        rig.hub.finish_ready_tasks(stopped_at);
+        assert_eq!(rig.hub.run_state, ServerState::Stopping);
+
+        let (expected, _) = trail_of(&order, None, true);
+        assert_eq!(outcomes(&rig.lines()), outcomes(&expected));
+    }
 }
 
 /// A file that the main process does not take leaves one line, which says

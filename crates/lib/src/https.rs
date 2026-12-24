@@ -74,9 +74,10 @@ use crate::{
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{FrontRustls, RecvMemory, SessionTcpStream, server_bind},
+    socket::{FrontRustls, RecvMemory, server_bind},
     timer::TimeoutContainer,
     tls::MutexCertificateResolver,
+    transport::{HttpStream, HttpsStream, Named, Network, Secured},
 };
 
 StateMachineBuilder! {
@@ -86,11 +87,27 @@ StateMachineBuilder! {
     /// - TLS handshake
     /// - HTTP or HTTP2 (via Mux)
     /// - WebSocket (passthrough), only from HTTP/1.1
-    enum HttpsStateMachine impl SessionState {
-        Expect(ExpectProxyProtocol<MioTcpStream>, ServerConnection),
-        Handshake(TlsHandshake),
-        Mux(MuxTls),
-        WebSocket(Pipe<FrontRustls, HttpsListener>),
+    ///
+    /// The connections of a session are of the same type `S`.
+    enum HttpsStateMachine<S: HttpsStream> impl SessionState {
+        Expect(ExpectProxyProtocol<S>, ServerConnection),
+        Handshake(TlsHandshake<S>),
+        Mux(MuxTls<S>),
+        WebSocket(Pipe<S::Secured, HttpsListener, S>),
+    }
+}
+
+impl<S: HttpsStream> HttpsStateMachine<S> {
+    fn front_socket(&mut self) -> &mut S {
+        match self {
+            HttpsStateMachine::Expect(expect, _) => &mut expect.frontend,
+            HttpsStateMachine::Handshake(handshake) => &mut handshake.stream,
+            HttpsStateMachine::Mux(mux) => &mut mux.frontend.socket_handler_mut().as_mut().stream,
+            HttpsStateMachine::WebSocket(pipe) => {
+                &mut pipe.front_socket_handler_mut().as_mut().stream
+            }
+            HttpsStateMachine::FailedUpgrade(_) => unreachable!(),
+        }
     }
 }
 
@@ -314,7 +331,9 @@ fn certificate_summary_domain(key: &[u8]) -> String {
     }
 }
 
-pub struct HttpsSession {
+/// The session of an HTTPS client, on the network `N`: the sockets of the kernel in a
+/// worker.
+pub struct HttpsSession<N: Network<Stream: HttpsStream> = Registry> {
     configured_backend_timeout: Duration,
     configured_connect_timeout: Duration,
     configured_frontend_timeout: Duration,
@@ -325,16 +344,16 @@ pub struct HttpsSession {
     metrics: SessionMetrics,
     peer_address: Option<StdSocketAddr>,
     pool: Weak<RefCell<Pool>>,
-    proxy: Rc<RefCell<HttpsProxy>>,
+    proxy: Rc<RefCell<HttpsProxy<N>>>,
     public_address: StdSocketAddr,
     /// Whether the client has sent anything yet. A TLS client speaks first
     /// (PROXY header or ClientHello), so the session is silent from accept
     /// until its frontend first turns readable.
     silence: FrontendSilence,
-    state: HttpsStateMachine,
+    state: HttpsStateMachine<N::Stream>,
 }
 
-impl HttpsSession {
+impl<N: Network<Stream: HttpsStream> + 'static> HttpsSession<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         configured_backend_timeout: Duration,
@@ -344,14 +363,14 @@ impl HttpsSession {
         expect_proxy: bool,
         listener: Rc<RefCell<HttpsListener>>,
         pool: Weak<RefCell<Pool>>,
-        proxy: Rc<RefCell<HttpsProxy>>,
+        proxy: Rc<RefCell<HttpsProxy<N>>>,
         public_address: StdSocketAddr,
         rustls_details: ServerConnection,
-        sock: MioTcpStream,
+        sock: N::Stream,
         peer: StdSocketAddr,
         token: Token,
         wait_time: Duration,
-    ) -> HttpsSession {
+    ) -> HttpsSession<N> {
         // Timeouts are wired from the listener config and feed `TimeoutContainer`s
         // that arm the event loop. A zero request timeout would arm a deadline that
         // fires on the very next tick, so reaching this constructor with one signals
@@ -506,9 +525,9 @@ impl HttpsSession {
 
     fn upgrade_expect(
         &mut self,
-        mut expect: ExpectProxyProtocol<MioTcpStream>,
+        mut expect: ExpectProxyProtocol<N::Stream>,
         ssl: ServerConnection,
-    ) -> Option<HttpsStateMachine> {
+    ) -> Option<HttpsStateMachine<N::Stream>> {
         if let Some(ref addresses) = expect.addresses
             && let (Some(public_address), Some(session_address)) =
                 (addresses.destination(), addresses.source())
@@ -566,7 +585,10 @@ impl HttpsSession {
         None
     }
 
-    fn upgrade_handshake(&mut self, handshake: TlsHandshake) -> Option<HttpsStateMachine> {
+    fn upgrade_handshake(
+        &mut self,
+        handshake: TlsHandshake<N::Stream>,
+    ) -> Option<HttpsStateMachine<N::Stream>> {
         // Capture the SNI as an owned, already-lowercased String so it outlives
         // the `handshake.session` move below. Lowercasing here once avoids
         // doing it on every route decision (RFC 9110 §4.2.3 says hostnames are
@@ -847,11 +869,11 @@ impl HttpsSession {
         let mut mux = match alpn {
             AlpnProtocol::Http11 => {
                 incr!(names::http::ALPN_HTTP11);
-                setup.http1(front_stream, handshake.request_id)?
+                setup.http1(front_stream.into(), handshake.request_id)?
             }
             AlpnProtocol::H2 => {
                 incr!(names::http::ALPN_H2);
-                setup.http2(front_stream)?
+                setup.http2(front_stream.into())?
             }
         };
         // Arm the upgraded connection. With TLS 1.3 + NewSessionTicket, the
@@ -895,9 +917,9 @@ impl HttpsSession {
         Some(HttpsStateMachine::Mux(mux))
     }
 
-    fn upgrade_mux(&self, mux: MuxTls) -> Option<HttpsStateMachine> {
+    fn upgrade_mux(&self, mux: MuxTls<N::Stream>) -> Option<HttpsStateMachine<N::Stream>> {
         debug!("{} mux switching to wss", log_context!(self));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = self.proxy.clone();
+        let proxy: Rc<RefCell<dyn L7Proxy<Named<N>>>> = self.proxy.clone();
         let pipe = match Pipe::from_mux(mux, Protocol::HTTPS, &proxy) {
             Ok(pipe) => pipe,
             Err(error) => {
@@ -919,8 +941,8 @@ impl HttpsSession {
 
     fn upgrade_websocket(
         &self,
-        wss: Pipe<FrontRustls, HttpsListener>,
-    ) -> Option<HttpsStateMachine> {
+        wss: Pipe<Secured<N>, HttpsListener, N::Stream>,
+    ) -> Option<HttpsStateMachine<N::Stream>> {
         // what do we do here?
         error!(
             "{} upgrade called on WSS, this should not happen",
@@ -980,7 +1002,7 @@ impl HttpsSession {
     }
 }
 
-impl ProxySession for HttpsSession {
+impl<N: Network<Stream: HttpsStream> + 'static> ProxySession for HttpsSession<N> {
     fn close(&mut self) {
         if self.has_been_closed {
             return;
@@ -1044,8 +1066,12 @@ impl ProxySession for HttpsSession {
             HttpsStateMachine::Mux(mux) => {
                 mux.frontend_peer_closed()
                     || match &mux.frontend {
-                        mux::Connection::H1(connection) => connection.socket.peer_disconnected,
-                        mux::Connection::H2(connection) => connection.socket.peer_disconnected,
+                        mux::Connection::H1(connection) => {
+                            connection.socket.as_ref().peer_disconnected
+                        }
+                        mux::Connection::H2(connection) => {
+                            connection.socket.as_ref().peer_disconnected
+                        }
                     }
             }
             _ => false,
@@ -1140,10 +1166,12 @@ impl ProxySession for HttpsSession {
                 HttpsStateMachine::Mux(mux) => mux
                     .frontend
                     .socket_handler_mut()
+                    .as_mut()
                     .readiness_delivered(events),
-                HttpsStateMachine::WebSocket(pipe) => {
-                    pipe.front_socket_handler_mut().readiness_delivered(events)
-                }
+                HttpsStateMachine::WebSocket(pipe) => pipe
+                    .front_socket_handler_mut()
+                    .as_mut()
+                    .readiness_delivered(events),
                 // No `FrontRustls` yet, or none any more.
                 HttpsStateMachine::Expect(..)
                 | HttpsStateMachine::Handshake(_)
@@ -2427,22 +2455,24 @@ impl HttpsListener {
     }
 }
 
-pub struct HttpsProxy {
+/// The HTTPS listeners of a worker, their clusters and what a session shares with the
+/// others, on the network `N`: the sockets of the kernel for a worker.
+pub struct HttpsProxy<N: Network = Registry> {
     listeners: HashMap<Token, Rc<RefCell<HttpsListener>>>,
     clusters: HashMap<ClusterId, Cluster>,
     backends: Rc<RefCell<BackendMap>>,
     pool: Rc<RefCell<Pool>>,
-    registry: Registry,
+    registry: N,
     sessions: Rc<RefCell<SessionManager>>,
 }
 
-impl HttpsProxy {
+impl<N: Network> HttpsProxy<N> {
     pub fn new(
-        registry: Registry,
+        registry: N,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
         backends: Rc<RefCell<BackendMap>>,
-    ) -> HttpsProxy {
+    ) -> HttpsProxy<N> {
         HttpsProxy {
             listeners: HashMap::new(),
             clusters: HashMap::new(),
@@ -2561,81 +2591,6 @@ impl HttpsProxy {
         }
 
         Ok(token)
-    }
-
-    pub fn remove_listener(
-        &mut self,
-        remove: RemoveListener,
-    ) -> Result<Option<ResponseContent>, ProxyError> {
-        let len = self.listeners.len();
-
-        let remove_address = remove.listener_key();
-        // Close the sockets first: a session still holding the listener
-        // object would keep an open socket alive past the map entry.
-        for listener in self.listeners.values() {
-            let mut listener = listener.borrow_mut();
-            if listener.is(&remove_address) {
-                listener.close_sockets(&self.registry);
-            }
-        }
-        self.listeners
-            .retain(|_, listener| !listener.borrow().is(&remove_address));
-        self.publish_min_expiration_gauge();
-
-        if self.listeners.len() == len {
-            info!(
-                "{} no HTTPS listener to remove at address {}",
-                log_module_context!(),
-                remove_address
-            )
-        }
-        Ok(None)
-    }
-
-    pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
-        let listeners = std::mem::take(&mut self.listeners);
-        let mut socket_errors = vec![];
-        for l in listeners.values() {
-            if let Some(mut sock) = l.borrow_mut().listener.take() {
-                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
-                if let Err(e) = self.registry.deregister(&mut sock) {
-                    let error = format!("socket {sock:?}: {e:?}");
-                    socket_errors.push(error);
-                }
-            }
-        }
-
-        if !socket_errors.is_empty() {
-            return Err(ProxyError::SoftStop {
-                proxy_protocol: "HTTPS".to_string(),
-                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
-            });
-        }
-
-        Ok(())
-    }
-
-    pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
-        let mut listeners = std::mem::take(&mut self.listeners);
-        let mut socket_errors = vec![];
-        for (_, l) in listeners.drain() {
-            if let Some(mut sock) = l.borrow_mut().listener.take() {
-                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
-                if let Err(e) = self.registry.deregister(&mut sock) {
-                    let error = format!("socket {sock:?}: {e:?}");
-                    socket_errors.push(error);
-                }
-            }
-        }
-
-        if !socket_errors.is_empty() {
-            return Err(ProxyError::HardStop {
-                proxy_protocol: "HTTPS".to_string(),
-                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
-            });
-        }
-
-        Ok(())
     }
 
     pub fn query_all_certificates(&mut self) -> Result<Option<ResponseContent>, ProxyError> {
@@ -2764,26 +2719,6 @@ impl HttpsProxy {
             Some(listener) if listener.borrow().active => InheritedSocketFate::Refused,
             Some(_) => InheritedSocketFate::Adopted,
         }
-    }
-
-    pub fn activate_listener(
-        &mut self,
-        addr: &ListenerKey,
-        tcp_listener: Option<MioTcpListener>,
-    ) -> Result<Token, ProxyError> {
-        let listener = self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(addr))
-            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
-
-        listener
-            .borrow_mut()
-            .activate(&self.registry, tcp_listener)
-            .map_err(|listener_error| ProxyError::ListenerActivation {
-                address: addr.address,
-                listener_error,
-            })
     }
 
     /// The slab token reserved for the listener at `address`, if this proxy
@@ -3148,17 +3083,111 @@ impl HttpsProxy {
     }
 }
 
-impl ProxyConfiguration for HttpsProxy {
-    fn accept(&mut self, token: ListenToken) -> Result<(MioTcpStream, StdSocketAddr), AcceptError> {
-        match self.listeners.get(&Token(token.0)) {
-            Some(listener) => listener.borrow_mut().accept(),
-            None => Err(AcceptError::NoListenSocket),
+/// What opens and closes the sockets that a listener accepts on.
+impl HttpsProxy {
+    pub fn remove_listener(
+        &mut self,
+        remove: RemoveListener,
+    ) -> Result<Option<ResponseContent>, ProxyError> {
+        let len = self.listeners.len();
+
+        let remove_address = remove.listener_key();
+        // Close the sockets first: a session still holding the listener
+        // object would keep an open socket alive past the map entry.
+        for listener in self.listeners.values() {
+            let mut listener = listener.borrow_mut();
+            if listener.is(&remove_address) {
+                listener.close_sockets(&self.registry);
+            }
         }
+        self.listeners
+            .retain(|_, listener| !listener.borrow().is(&remove_address));
+        self.publish_min_expiration_gauge();
+
+        if self.listeners.len() == len {
+            info!(
+                "{} no HTTPS listener to remove at address {}",
+                log_module_context!(),
+                remove_address
+            )
+        }
+        Ok(None)
     }
 
-    fn create_session(
+    pub fn activate_listener(
         &mut self,
-        mut frontend_sock: MioTcpStream,
+        addr: &ListenerKey,
+        tcp_listener: Option<MioTcpListener>,
+    ) -> Result<Token, ProxyError> {
+        let listener = self
+            .listeners
+            .values()
+            .find(|listener| listener.borrow().is(addr))
+            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
+
+        listener
+            .borrow_mut()
+            .activate(&self.registry, tcp_listener)
+            .map_err(|listener_error| ProxyError::ListenerActivation {
+                address: addr.address,
+                listener_error,
+            })
+    }
+
+    pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
+        let listeners = std::mem::take(&mut self.listeners);
+        let mut socket_errors = vec![];
+        for l in listeners.values() {
+            if let Some(mut sock) = l.borrow_mut().listener.take() {
+                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
+                if let Err(e) = self.registry.deregister(&mut sock) {
+                    let error = format!("socket {sock:?}: {e:?}");
+                    socket_errors.push(error);
+                }
+            }
+        }
+
+        if !socket_errors.is_empty() {
+            return Err(ProxyError::SoftStop {
+                proxy_protocol: "HTTPS".to_string(),
+                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
+            });
+        }
+
+        Ok(())
+    }
+
+    pub fn hard_stop(&mut self) -> Result<(), ProxyError> {
+        let mut listeners = std::mem::take(&mut self.listeners);
+        let mut socket_errors = vec![];
+        for (_, l) in listeners.drain() {
+            if let Some(mut sock) = l.borrow_mut().listener.take() {
+                debug!("{} deregistering socket {:?}", log_module_context!(), sock);
+                if let Err(e) = self.registry.deregister(&mut sock) {
+                    let error = format!("socket {sock:?}: {e:?}");
+                    socket_errors.push(error);
+                }
+            }
+        }
+
+        if !socket_errors.is_empty() {
+            return Err(ProxyError::HardStop {
+                proxy_protocol: "HTTPS".to_string(),
+                error: format!("Error deregistering listen sockets: {socket_errors:?}"),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl<N: Network<Stream: HttpsStream> + 'static> HttpsProxy<N> {
+    /// Start the session of `frontend_sock`, which the listener behind `token` accepted
+    /// from `peer`. See [`ProxyConfiguration::create_session`], which only takes a socket
+    /// of the kernel.
+    pub fn open_session(
+        &mut self,
+        mut frontend_sock: N::Stream,
         peer: StdSocketAddr,
         token: ListenToken,
         wait_time: Duration,
@@ -3243,6 +3272,26 @@ impl ProxyConfiguration for HttpsProxy {
         entry.insert(session);
 
         Ok(())
+    }
+}
+
+impl ProxyConfiguration for HttpsProxy {
+    fn accept(&mut self, token: ListenToken) -> Result<(MioTcpStream, StdSocketAddr), AcceptError> {
+        match self.listeners.get(&Token(token.0)) {
+            Some(listener) => listener.borrow_mut().accept(),
+            None => Err(AcceptError::NoListenSocket),
+        }
+    }
+
+    fn create_session(
+        &mut self,
+        frontend_sock: MioTcpStream,
+        peer: StdSocketAddr,
+        token: ListenToken,
+        wait_time: Duration,
+        proxy: Rc<RefCell<Self>>,
+    ) -> Result<(), AcceptError> {
+        self.open_session(frontend_sock, peer, token, wait_time, proxy)
     }
 
     fn notify(&mut self, request: WorkerRequest) -> WorkerResponse {
@@ -3418,7 +3467,8 @@ impl ProxyConfiguration for HttpsProxy {
         }
     }
 }
-impl L7Proxy for HttpsProxy {
+
+impl<N: Network<Stream: HttpsStream> + 'static> L7Proxy<Named<N>> for HttpsProxy<N> {
     fn kind(&self) -> ListenerType {
         ListenerType::Https
     }
@@ -3428,17 +3478,18 @@ impl L7Proxy for HttpsProxy {
         session: Ulid,
         address: StdSocketAddr,
         unix_path: Option<&str>,
-    ) -> Result<SessionTcpStream, std::io::Error> {
-        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    ) -> Result<Named<N>, std::io::Error> {
+        let stream = self.registry.dial(address, unix_path)?;
+        Ok(stream.named(session, Some(address)))
     }
 
     fn register_socket(
         &self,
-        socket: &mut SessionTcpStream,
+        socket: &mut Named<N>,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(&mut socket.stream, token, interest)
+        self.registry.register(socket.as_mut(), token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {
