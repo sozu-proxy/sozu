@@ -4968,7 +4968,7 @@ impl GatheringTask for WorkerTask {
             "responses log must hold at least one entry per accounted ok/err"
         );
 
-        let mut messages = worker_answers(&self.gatherer.responses);
+        let messages = worker_answers(&self.gatherer.responses);
 
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
@@ -5062,14 +5062,8 @@ impl GatheringTask for WorkerTask {
         }
         undo_on_carriers(server, undone);
 
-        if timed_out {
-            let silent = expected.saturating_sub(ok + errors);
-            messages.push(format!(
-                "{silent} of {expected} workers did not answer in time"
-            ));
-        }
         if errors > 0 || timed_out {
-            client.finish_failure(messages.join(", "));
+            client.finish_failure(failure_of(messages, &self.gatherer, timed_out));
         } else {
             client.finish_ok("Successfully applied request to all workers");
         }
@@ -5099,6 +5093,19 @@ fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
             },
         )
         .collect()
+}
+
+/// What the client of an order is told when it is not a success: `answers`, and how
+/// many workers did not answer in time.
+fn failure_of(mut answers: Vec<String>, gatherer: &DefaultGatherer, timed_out: bool) -> String {
+    if timed_out {
+        let expected = gatherer.expected_responses;
+        let silent = expected.saturating_sub(gatherer.ok + gatherer.errors);
+        answers.push(format!(
+            "{silent} of {expected} workers did not answer in time"
+        ));
+    }
+    answers.join(", ")
 }
 
 /// The main process state no longer holds the orders of `undone`, which nobody
@@ -5262,7 +5269,7 @@ fn clone_entry(entry: &AuditEntry) -> AuditEntry {
 // request out to every worker via the standard scatter path. Workers
 // that pre-date this verb return `WorkerResponse::error("unknown
 // request type")` which folds into the standard fan-out error tally
-// (`extras.fanout.workers_err`); operators see "succeeded with errors"
+// (`extras.fanout.workers_err`); operators see a failure that names them
 // rather than a dedicated capability-skip list. Production keeps
 // master + workers in sync via `UpgradeMain`, so the mixed-version
 // state is transient.
@@ -5549,6 +5556,7 @@ impl GatheringTask for SetMetricDetailTask {
         // completion path; reuses `metric_detail_audit` for the
         // `lease_id` / `metric_detail_reason` columns and folds the
         // fan-out summary on top.
+        let messages = worker_answers(&self.gatherer.responses);
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
         // INVARIANT: the per-worker status map holds only successfully-ACK'd
@@ -5561,16 +5569,6 @@ impl GatheringTask for SetMetricDetailTask {
         );
         if let Some(author) = author_of(self.author, client) {
             let mut extras = self.metric_detail_audit.into_extras();
-            // Same column-boundary sanitisation as `worker_answers`.
-            // `SetMetricDetail` is itself the operator-controlled verb most
-            // likely to be probed for SIEM column smuggling, so this site is
-            // the higher-leverage of the two reason-join paths.
-            let messages: Vec<_> = self
-                .gatherer
-                .responses
-                .iter()
-                .map(|(id, response)| format!("{id}: {}", sanitize_for_audit_kv(&response.message)))
-                .collect();
             let elapsed_ms = elapsed_ms(server, self.started_at);
             let result = extras.complete(elapsed_ms, &self.gatherer, timed_out, &messages);
             audit_emit_inline(
@@ -5585,14 +5583,19 @@ impl GatheringTask for SetMetricDetailTask {
             );
         }
 
-        client.finish_ok_with_content(
-            ContentType::MetricDetailStatus(status).into(),
-            if errors > 0 || timed_out {
-                "SetMetricDetail completed with worker errors"
-            } else {
-                "Successfully applied SetMetricDetail to all workers"
-            },
-        );
+        // The client learns which workers have the detail in both cases: a lease
+        // that some of them refused still has to be renewed, or cleared, on the
+        // others.
+        let content = ContentType::MetricDetailStatus(status).into();
+        if errors > 0 || timed_out {
+            let message = failure_of(messages, &self.gatherer, timed_out);
+            client.finish_failure_with_content(content, message);
+        } else {
+            client.finish_ok_with_content(
+                content,
+                "Successfully applied SetMetricDetail to all workers",
+            );
+        }
     }
 }
 

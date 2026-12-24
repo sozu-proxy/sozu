@@ -24,10 +24,11 @@
 //!
 //! The sessions of the main process are the real ones, driven as
 //! `CommandHub::run` does (`crates/bin/src/command/server.rs`), through hot
-//! upgrades that commit or abort. Their peer drives a real [`Channel`] as its
-//! own program does: a worker (`Server::run`, `crates/lib/src/server.rs`), a
-//! client over tokio (`Connection`, `crates/client/src/channel.rs`), or the
-//! command line, whose calls block.
+//! upgrades that commit or abort. `main_process_simulation.rs` holds the real
+//! loop. Their peer drives a real [`Channel`] as its own program does: a worker
+//! (`Server::run`, `crates/lib/src/server.rs`), a client over tokio
+//! (`Connection`, `crates/client/src/channel.rs`), or the command line, whose
+//! calls block.
 //!
 //! A connection follows the other within a seed, each with its own kernel and
 //! its own buffers. These are small, so that a few messages fill them.

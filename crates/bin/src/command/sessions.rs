@@ -696,6 +696,20 @@ impl<Stream: ChannelStream> MessageClient for ClientSession<Stream> {
         })
     }
 
+    fn finish_failure_with_content<T: Into<String>>(
+        &mut self,
+        content: ResponseContent,
+        message: T,
+    ) {
+        let message = message.into();
+        error!("{}", message);
+        self.send(Response {
+            status: ResponseStatus::Failure.into(),
+            message,
+            content: Some(content),
+        })
+    }
+
     fn return_processing<S: Into<String>>(&mut self, message: S) {
         let message = message.into();
         debug!("{}", message);
@@ -742,6 +756,17 @@ impl MessageClient for OptionalClient<'_> {
         match self {
             None => error!("{}", message.into()),
             Some(client) => client.finish_failure(message),
+        }
+    }
+
+    fn finish_failure_with_content<T: Into<String>>(
+        &mut self,
+        content: ResponseContent,
+        message: T,
+    ) {
+        match self {
+            None => error!("{}", message.into()),
+            Some(client) => client.finish_failure_with_content(content, message),
         }
     }
 
@@ -1031,6 +1056,16 @@ impl<S: ChannelStream> WorkerSession<S> {
         let socket = self.listener_scm_socket()?;
         socket.set_blocking(false)?;
         socket.receive_listener_batch()
+    }
+
+    /// Whether it still takes orders although it may have handed all its listening
+    /// sockets over: it did not say so in time, and nobody asked it to listen again.
+    pub(crate) fn may_be_deaf(&self) -> bool {
+        self.is_active()
+            && matches!(
+                self.listener_handoff_recovery,
+                Some(ListenerHandoffRecovery::ReceiveLegacy(_))
+            )
     }
 
     /// Drain only after a command reply orders all outstanding SCM sends.

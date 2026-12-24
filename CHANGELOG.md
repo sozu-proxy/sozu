@@ -187,6 +187,30 @@
 
 - `sozu state load` undoes a removal that no worker accepted, as Sōzu does for a removal that a client sends. A file saved by Sōzu holds no removal, but one that another tool writes may. The frontend that such a file removed was missing from the configuration of the main process while the workers still served it. When older orders on the same frontend had got no answer either, their undo did not know of the removal: it could put the frontend back although the workers had dropped it, or leave it on a worker that had started in the meantime.
 
+<!-- changelog-slot:hash-of-udp-frontends -->
+
+### Fixed
+
+- `sozu cluster list` marks a cluster as desynchronized when a worker has other UDP frontends for it than the main process. The hashes that it compares left these frontends out, so a difference stayed hidden. A worker that still runs an older version leaves them out: until it is upgraded too, every cluster with a UDP frontend is marked.
+
+<!-- changelog-slot:refused-metric-detail -->
+
+### Fixed
+
+- `SetMetricDetail`, the request by which `sozu top` leases more detailed metrics from the workers, is answered by a failure when a worker refused it or did not answer in time. It was a success, whose message alone said `completed with worker errors`. The failure says what each worker answered, and still tells which ones took the lease. `sozu top` keeps the lease on these, as before, and its status bar now says what the others answered.
+
+<!-- changelog-slot:worker-that-cannot-start -->
+
+### Fixed
+
+- A worker that cannot start, because the memory for its buffers is missing for example, is launched again after a pause: one second, then twice as long each time, up to 30 seconds. The main process launched another one at once, tens of times per second: it kept a core busy and filled the log. The pause ends as soon as a worker is ready. A worker that ends after it was ready is still replaced at once.
+
+<!-- changelog-slot:worker-frozen-during-its-upgrade -->
+
+### Fixed
+
+- A worker that is frozen while `sozu upgrade --worker` waits for its listening sockets, for longer than two `worker_timeout`, serves again once it wakes up. It gave these sockets away when it came to the order, after the main process had given the upgrade up: it then stayed `RUNNING` and accepted no connection any more, until someone asked for its upgrade again. The main process now has it listen again as soon as it answers, and the failure of the upgrade says what to expect.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

@@ -62,6 +62,14 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    count of workers to spawn is zero, so `poll` is not given a zero timeout,
    and it blocks for at most the time left. A launch that succeeds ends the
    delay.
+
+   A worker that ends, or is fenced, before it was ready holds the next launch
+   back too (`Server::pace_failed_start`), because what ended it most likely ends
+   the next one: one second the first time, then twice as long each time, up to
+   `SPAWN_RETRY_MAX_INTERVAL` (thirty seconds). The workers that were launched
+   together make one pause. The first worker that is ready ends it
+   (`Server::mark_worker_ready`), and the count starts again. A worker that ends
+   after it was ready is replaced at once.
 5. Enters the master event loop via `CommandHub::run`
    (`crates/bin/src/command/server.rs`).
 
@@ -814,6 +822,16 @@ before reading the SCM endpoint. If the barrier itself fails, the endpoint
 stays marked and an explicit worker upgrade retry can reconcile it. The
 supervisor does not issue another `ReturnListenSockets` while the previous
 return is unresolved.
+
+A worker that answered neither in time still runs, and gives its listening
+sockets away when it comes to the order (`WorkerSession::may_be_deaf`). The
+client is told that this worker may accept no new connection. As soon as the
+worker answers anything, `recover_listeners`
+(`crates/bin/src/command/upgrade.rs`) sends the barrier again, then closes what
+the SCM endpoint holds and has the worker listen again, as after any other failed
+upgrade. This recovery has no client: its outcome goes to the log. It counts as
+an upgrade of the worker, so another one is refused until it is over. A
+supervisor that is told to stop leaves such a worker as it is.
 
 After a successful legacy acknowledgment or ordered `Status` reply, the
 supervisor receives exactly one legacy frame and requires the complete protocol

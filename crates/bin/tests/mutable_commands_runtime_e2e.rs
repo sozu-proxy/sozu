@@ -1672,6 +1672,50 @@ fn zero_ack_timeout_rolls_back_main_state_and_worker_upgrade_reconciles_a_late_s
     assert!(!saved_has_http_frontend(&mut instance, &frontend));
 }
 
+/// A worker that hands its listening sockets over once its upgrade was given up has
+/// none left. It listens again without anyone asking for it.
+#[test]
+#[ignore = "process-level: freezes the only worker for longer than its upgrade waits for it"]
+fn a_worker_that_wakes_up_after_its_upgrade_was_given_up_serves_again() {
+    let (mut instance, _backend, listener_address, frontend) =
+        start_http_without_frontend(1, "late-handoff", "late-handoff");
+    send_ok(&mut instance, RequestType::AddHttpFrontend(frontend));
+    assert_http_backend(listener_address, "late-handoff\n", "before the upgrade");
+    let workers = worker_records(&mut instance);
+    let (worker_id, pid) = workers[0];
+
+    instance.main.stop_worker(pid);
+    let response = send_raw(
+        &mut instance.control,
+        RequestType::UpgradeWorker(worker_id),
+        COMMAND_TIMEOUT,
+    );
+    assert_failure("UpgradeWorker of a frozen worker", &response);
+    assert!(
+        response
+            .message
+            .contains("may accept no new connection until it answers"),
+        "the client must know what the worker may do: {response:?}"
+    );
+    instance.main.resume_worker();
+
+    wait_until("the worker to serve again", Duration::from_secs(10), || {
+        (http_body(listener_address, HTTP_HOST).as_deref() == Some("late-handoff\n")).then_some(())
+    });
+    assert_eq!(
+        worker_records(&mut instance),
+        workers,
+        "nobody asked for another worker"
+    );
+    // Nothing is in doubt any more, which a replacement of the main process requires.
+    instance.upgrade_main();
+    assert_http_backend(
+        listener_address,
+        "late-handoff\n",
+        "after the replacement of the main process",
+    );
+}
+
 #[test]
 #[ignore = "process-level: sends a patch rejected by the production listener-template validator"]
 fn rejected_active_http_listener_update_preserves_state_and_routing() {

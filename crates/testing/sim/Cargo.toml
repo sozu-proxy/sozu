@@ -44,7 +44,8 @@ toml = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-# `src/net/linux.rs` compares the simulated sockets with real ones.
+# `src/net/linux.rs` compares the simulated sockets with real ones, and
+# `tests/main_process_simulation.rs` gives the errors and the descriptors of Linux.
 libc = { workspace = true }
 socket2 = { workspace = true }
 # What `tests/client_sim.rs` drives: the client with its pool, over a stream of
@@ -72,6 +73,9 @@ poule = { workspace = true }
 # parses and converts what `tests/kawa_{h1,h2,hpack}_walk.rs` write. With the
 # features that `sozu-lib` picks: Cargo builds it once for both.
 kawa = { workspace = true, features = ["rc-alloc"] }
+# The processes of `tests/main_process_simulation.rs`: their pids, the statuses
+# they end with, the errors of the calls that start and kill them.
+nix = { workspace = true, features = ["process", "signal"] }
 # The errors of the frame parser that `tests/kawa_h2_walk.rs` drives.
 nom = { workspace = true }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.

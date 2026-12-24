@@ -4851,6 +4851,10 @@ impl ConfigState {
                 if let Some(tcp_fronts) = tcp_fronts.filter(|list| !list.is_empty()) {
                     tcp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
                 }
+                let udp_fronts = self.udp_fronts.get(cluster_id);
+                if let Some(udp_fronts) = udp_fronts.filter(|list| !list.is_empty()) {
+                    udp_fronts.iter().collect::<BTreeSet<_>>().hash(&mut hasher)
+                }
                 (cluster_id.to_owned(), hasher)
             })
             .collect();
@@ -9206,9 +9210,46 @@ mod tests {
         assert!(state.udp_fronts.is_empty());
     }
 
+    /// `sozu cluster list` compares the workers with the main process by these
+    /// hashes, and the order in which a cluster got its frontends is no difference.
+    ///
+    /// TO SEE THIS RED: leave the UDP frontends out of
+    /// [`ConfigState::hash_state`], or hash their list as it is.
+    #[test]
+    fn the_hash_of_a_cluster_covers_its_udp_frontends() {
+        let front = |port, owner: Option<&str>| RequestUdpFrontend {
+            cluster_id: "cluster_1".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, port),
+            tags: owner
+                .map(|owner| ("owner".to_owned(), owner.to_owned()))
+                .into_iter()
+                .collect(),
+        };
+        let hashes = |fronts: &[RequestUdpFrontend]| {
+            let mut state = ConfigState::new();
+            add_tcp_test_cluster(&mut state, "cluster_1");
+            for front in fronts {
+                let order = RequestType::AddUdpFrontend(front.to_owned());
+                state.dispatch(&order.into()).expect("a valid order");
+            }
+            state.hash_state()
+        };
+        let (dns, ntp) = (front(53, None), front(123, None));
+
+        assert_ne!(hashes(&[]), hashes(std::slice::from_ref(&dns)));
+        assert_ne!(
+            hashes(std::slice::from_ref(&dns)),
+            hashes(&[front(53, Some("infra"))])
+        );
+        assert_eq!(
+            hashes(&[dns.to_owned(), ntp.to_owned()]),
+            hashes(&[ntp, dns])
+        );
+    }
+
     /// Up to 2.3 the removals left an empty list, which a hot upgrade hands over.
     ///
-    /// TO SEE THIS RED: delete one of the two `filter` calls of
+    /// TO SEE THIS RED: delete one of the `filter` calls of
     /// [`ConfigState::hash_state`], or compare the lists of
     /// [`ConfigState::generate_requests`] without `non_empty`.
     #[test]

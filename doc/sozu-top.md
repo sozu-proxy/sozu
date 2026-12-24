@@ -104,7 +104,8 @@ in the EVENTS pane. Override with `--detail process|frontend|cluster|
 backend` or `--lease-ttl-seconds N`. Workers that pre-date the verb
 (e.g. inherited from a prior master across an `UpgradeMain`) reply
 with the standard `unknown request type` error; the remaining workers
-still apply the lease normally. Production deployments keep master
+still apply the lease normally, and the status bar says what the others
+answered. Production deployments keep master
 and workers in sync via the upgrade path, so this mixed-version state
 is transient.
 

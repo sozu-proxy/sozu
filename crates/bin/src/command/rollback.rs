@@ -112,11 +112,11 @@ use crate::command::{
 /// on `ConfigState`. That no-op property is NOT the one `worker_request`'s
 /// `state_hash_before` check already asserted: `ConfigState::hash_state`
 /// folds only `self.clusters`, `self.backends`, `self.tcp_fronts`,
-/// `self.http_fronts` and `self.https_fronts` — never `self.certificates` —
-/// so that check could not see a certificate-map corruption before this fix
-/// and still cannot see one after it. Nothing in either debug or release
-/// builds covered `self.certificates` before this changeset; that is
-/// precisely why #1404 could ship and sit there undetected.
+/// `self.udp_fronts`, `self.http_fronts` and `self.https_fronts` — never
+/// `self.certificates` — so that check could not see a certificate-map
+/// corruption before this fix and still cannot see one after it. Nothing in
+/// either debug or release builds covered `self.certificates` before this
+/// changeset; that is precisely why #1404 could ship and sit there undetected.
 /// `ConfigState::check_invariants` (the OTHER debug-only postcondition,
 /// run inside `dispatch` itself) gained the missing coverage in the same
 /// changeset instead: every `self.certificates[address]` bucket must be
@@ -513,8 +513,7 @@ impl RollbackLedger {
         );
     }
 
-    /// The orders still holding a claim, for the tests.
-    #[cfg(test)]
+    /// How many orders still hold a claim.
     pub(crate) fn live_tickets(&self) -> usize {
         self.keys.len()
     }
@@ -1177,10 +1176,11 @@ mod order_tests {
         config::Config,
         proto::command::{
             ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
-            HttpListenerConfig, ListenerType, RedirectPolicy, RequestHttpFrontend,
-            RequestTcpFrontend, RequestUdpFrontend, Response, ResponseStatus, RunState,
-            SocketAddress, UpdateHttpListenerConfig, WorkerRequest, WorkerResponse,
-            request::RequestType,
+            HttpListenerConfig, ListenerType, MetricDetail, MetricDetailStatus, RedirectPolicy,
+            RequestHttpFrontend, RequestTcpFrontend, RequestUdpFrontend, Response, ResponseContent,
+            ResponseStatus, RunState, SetMetricDetail, SocketAddress, UpdateHttpListenerConfig,
+            WorkerMetricDetailStatus, WorkerRequest, WorkerResponse, request::RequestType,
+            response_content::ContentType,
         },
         ready::Ready,
         state::ConfigState,
@@ -1189,7 +1189,9 @@ mod order_tests {
 
     use super::{tests::frontend, *};
     use crate::command::{
-        requests::{begin_stop, load_state, load_static_config, worker_request},
+        requests::{
+            begin_stop, load_state, load_static_config, set_metric_detail_request, worker_request,
+        },
         server::{CommandHub, PausedCommandHub, tests::read_gauge},
         sessions::extract_messages,
         system::{
@@ -1338,11 +1340,22 @@ mod order_tests {
         /// The worker launched in position `worker` gives `status` to every order
         /// it received since the last call.
         fn answer(&mut self, worker: usize, status: ResponseStatus) {
+            self.answer_with(worker, status, None);
+        }
+
+        /// The same, with `content` in each answer.
+        fn answer_with(
+            &mut self,
+            worker: usize,
+            status: ResponseStatus,
+            content: Option<ResponseContent>,
+        ) {
             let id = u32::try_from(worker).expect("workers are numbered from zero");
             for order in self.received(worker) {
                 let answer = WorkerResponse {
                     id: order.id,
                     status: status.into(),
+                    content: content.to_owned(),
                     ..WorkerResponse::default()
                 };
                 self.hub.handle_worker_response(id, answer);
@@ -1461,6 +1474,64 @@ mod order_tests {
             answer.message,
             "0: OK, 1: , 2 of 4 workers did not answer in time"
         );
+    }
+
+    /// Each worker holds its own lease on the detail of the metrics, and may refuse one
+    /// that the others take. The client is told so, and which ones hold it: it still
+    /// has to renew the lease there. The answer used to be a success.
+    ///
+    /// TO SEE THIS RED: call `finish_ok_with_content` whatever the workers answered in
+    /// `SetMetricDetailTask::on_finish` (`crates/bin/src/command/requests.rs`), or
+    /// `finish_failure`, which forgets the content.
+    #[test]
+    fn a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders() {
+        let taken = WorkerMetricDetailStatus {
+            configured: MetricDetail::DetailCluster.into(),
+            effective: MetricDetail::DetailBackend.into(),
+            previous_effective: MetricDetail::DetailCluster.into(),
+            active_lease_count: 1,
+        };
+        let outcome_of = |verdicts: &[Option<ResponseStatus>]| {
+            let mut main = Supervised::with_workers(verdicts.len());
+            let (server, client) = main
+                .hub
+                .get_client_mut(&main.client)
+                .expect("the client is connected");
+            let lease = SetMetricDetail {
+                client_id: "top:1:cafe".to_owned(),
+                detail: Some(MetricDetail::DetailBackend.into()),
+                ..SetMetricDetail::default()
+            };
+            set_metric_detail_request(server, client, lease);
+            for (worker, verdict) in verdicts.iter().enumerate() {
+                let content = ContentType::WorkerMetricDetailStatus(taken).into();
+                match verdict {
+                    Some(ResponseStatus::Ok) => {
+                        main.answer_with(worker, ResponseStatus::Ok, Some(content));
+                    }
+                    Some(status) => main.answer(worker, *status),
+                    None => main.wait(TIMEOUT + TICK),
+                }
+            }
+            let answer = main.last_answer();
+            let content = answer.content.to_owned();
+            let Some(ContentType::MetricDetailStatus(MetricDetailStatus { workers, .. })) =
+                content.and_then(|content| content.content_type)
+            else {
+                panic!("{answer:?} does not say who holds the lease");
+            };
+            assert!(workers.values().all(|holder| *holder == taken));
+            let holders: Vec<_> = workers.into_keys().collect();
+            (answer.status(), answer.message, holders.join(" "))
+        };
+        let (ok, failure) = (ResponseStatus::Ok, ResponseStatus::Failure);
+
+        let (status, _, holders) = outcome_of(&[Some(ok), Some(ok)]);
+        assert_eq!((status, holders.as_str()), (ok, "0 1"));
+
+        let (status, message, holders) = outcome_of(&[Some(ok), Some(failure), None]);
+        assert_eq!((status, holders.as_str()), (failure, "0"));
+        assert_eq!(message, "0: OK, 1: , 1 of 3 workers did not answer in time");
     }
 
     /// A worker hangs. It answers neither the hard stop nor an order that a client sends
