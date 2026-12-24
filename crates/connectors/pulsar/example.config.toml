@@ -32,16 +32,19 @@ topic = "persistent://tenant/namespace/topic"
 # the connector applies to Sōzu. Mutually exclusive with `tls-trust-certs`.
 # tls-allow-insecure-connection = false
 
+# How to try again an operation that the broker does not answer or refuses for a
+# time, and how to connect again to a broker that was lost.
 [pulsar.retry]
-# Duration between considering that a connection has timeout is milliseconds
+# Longest that an operation may take, in milliseconds
 timeout = 30_000
 # Duration to keep alive a connection in milliseconds
 keep-alive = 600_000
-# Minimum duration of a backoff retry in milliseconds
+# Wait before the first retry, in milliseconds. It doubles at each retry.
 min-backoff-duration = 100
-# Maximum duration of a backoff retry in milliseconds
+# Longest wait between two retries, in milliseconds
 max-backoff-duration = 600_000
-# Maximum number of retries
+# Maximum number of retries. The connector then stops with an error. With 0 it
+# stops as soon as the broker is lost.
 max-retries = 15
 
 [sentry]

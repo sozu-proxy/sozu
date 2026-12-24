@@ -51,6 +51,26 @@ let your service manager restart it (`Restart=on-failure` with systemd).
   `automatic_state_save` off) does not get the batches of before its restart
   again: the broker forgot them.
 
+### Losing the broker
+
+When the connection to the broker is lost, the connector logs an error, keeps
+running and connects again, as `[pulsar.retry]` says: it waits
+`min-backoff-duration` before the first attempt, twice as long before each of
+the next ones up to `max-backoff-duration`, and gives up after `max-retries`
+attempts. With the values of `example.config.toml` it gives up within the hour.
+Meanwhile the messages already received still go to Sōzu, and those it could
+not acknowledge come again once it is connected.
+
+The connector also follows a topic that the cluster moves to another broker.
+While a connection is down, it asks the broker of `url` every `max-wait-time`
+which one serves the topic, so that it does not wait for a broker that is gone
+for good.
+
+When it gives up, or at once with `max-retries = 0`, the connector stops with an
+error and exit code 1, so that the service manager restarts it
+(`Restart=on-failure` with systemd). It exits with code 0 after SIGTERM or
+SIGINT, or once it has read a terminated topic to its end.
+
 ### Prometheus metrics
 
 Accessible on the `/metrics` path, they offer insights on the requests transmitted to Sōzu,

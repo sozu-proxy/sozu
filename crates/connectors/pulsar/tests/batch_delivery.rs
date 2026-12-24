@@ -5,7 +5,7 @@
 //! others again to the next consumer of the subscription. The connector must
 //! therefore acknowledge a batch once Sōzu has loaded it, and not before: these
 //! tests stop it at each step in between, start it again and look at what
-//! reaches Sōzu.
+//! reaches Sōzu. They also take the broker away from it.
 //!
 //! The fake broker keeps what a real one keeps for a subscription, the messages
 //! and which of them are acknowledged, and answers the few commands a consumer
@@ -13,18 +13,25 @@
 //! each `LoadState` before it answers.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, VecDeque},
-    fs,
+    fs, io,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use magnetar::proto::{
-    encode_command, encode_payload,
-    pb::{self, BaseCommand, base_command::Type, command_ack::AckType},
+use magnetar::{
+    proto::{
+        encode_command, encode_payload,
+        pb::{self, BaseCommand, base_command::Type, command_ack::AckType},
+    },
+    runtime_tokio::ClientError,
 };
 use prost::{Message, bytes::BytesMut};
 use sozu_command_lib::{
@@ -64,6 +71,8 @@ struct Topic {
     sent: usize,
     /// The last consumer that subscribed, and the connection it reads
     consumer: Option<(u64, Arc<AsyncMutex<OwnedWriteHalf>>)>,
+    /// The address of the broker that serves the topic
+    owner: String,
 }
 
 impl Topic {
@@ -97,20 +106,41 @@ impl Topic {
 struct Broker {
     url: String,
     topic: Arc<Mutex<Topic>>,
+    /// Every connection accepted so far
+    connections: Arc<Mutex<Vec<Arc<AsyncMutex<OwnedWriteHalf>>>>>,
+    /// Whether the broker is gone: it closes every connection it accepts
+    gone: Arc<AtomicBool>,
+    /// Whether a broker that is gone leaves the connections open, without an
+    /// answer
+    silent: Arc<AtomicBool>,
+    /// Whether the broker answers an acknowledgement without keeping it
+    forgetful: Arc<AtomicBool>,
 }
 
 impl Broker {
     async fn start(messages: Vec<Vec<u8>>) -> Self {
+        let broker = Self::start_serving(Arc::new(Mutex::new(Topic {
+            messages,
+            ..Topic::default()
+        })))
+        .await;
+        broker.topic.lock().expect("the topic").owner = broker.url.to_owned();
+        broker
+    }
+
+    /// Start a broker of the cluster that stores `topic`.
+    async fn start_serving(topic: Arc<Mutex<Topic>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("to bind a fake broker");
         let address = listener.local_addr().expect("the bound address");
         let broker = Self {
             url: format!("pulsar://{address}"),
-            topic: Arc::new(Mutex::new(Topic {
-                messages,
-                ..Topic::default()
-            })),
+            topic,
+            connections: Arc::default(),
+            gone: Arc::default(),
+            silent: Arc::default(),
+            forgetful: Arc::default(),
         };
 
         let accepting = broker.to_owned();
@@ -122,6 +152,56 @@ impl Broker {
         });
 
         broker
+    }
+
+    /// Close every connection and refuse the ones that follow, as a broker that
+    /// stops does.
+    async fn stop(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        let connections = std::mem::take(&mut *self.connections.lock().expect("the connections"));
+        for connection in connections {
+            let _ = connection.lock().await.shutdown().await;
+        }
+    }
+
+    /// [`Broker::stop`], for a broker that does not even refuse a connection.
+    async fn stop_answering(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+        self.stop().await;
+    }
+
+    /// Come back after [`Broker::stop`], with the topic as it was left.
+    fn restart(&self) {
+        self.forgetful.store(false, Ordering::SeqCst);
+        self.gone.store(false, Ordering::SeqCst);
+    }
+
+    /// Add a message to the topic while no consumer reads it.
+    fn store(&self, message: Vec<u8>) {
+        self.topic.lock().expect("the topic").messages.push(message);
+    }
+
+    /// Hand the topic over to `other`: the consumer is told to leave this
+    /// broker, which keeps the connection, and a lookup names the other one.
+    async fn hand_over(&self, other: &Broker) {
+        let mut out = BytesMut::new();
+        let connection = {
+            let mut topic = self.topic.lock().expect("the topic");
+            topic.owner = other.url.to_owned();
+            let (consumer_id, connection) = topic.consumer.take().expect("a consumer");
+            let command = BaseCommand {
+                r#type: Type::CloseConsumer as i32,
+                close_consumer: Some(pb::CommandCloseConsumer {
+                    consumer_id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            encode_command(&mut out, &command).expect("to encode a command");
+            connection
+        };
+        let mut connection = connection.lock().await;
+        connection.write_all(&out).await.expect("to send a command");
     }
 
     fn sent(&self) -> usize {
@@ -148,11 +228,27 @@ impl Broker {
         connection.write_all(&out).await.expect("to send a message");
     }
 
-    /// Answer the commands of one connection until the client closes it.
+    /// Answer the commands of one connection until the client closes it, or the
+    /// broker stops.
     async fn serve(&self, stream: TcpStream) {
+        if self.gone.load(Ordering::SeqCst) {
+            if self.silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            return;
+        }
         let (mut reader, writer) = stream.into_split();
         let writer = Arc::new(AsyncMutex::new(writer));
+        self.connections
+            .lock()
+            .expect("the connections")
+            .push(writer.to_owned());
         while let Some(command) = read_command(&mut reader).await {
+            // What a broker had not read yet when it stopped is lost.
+            let connections = self.connections.lock().expect("the connections").to_owned();
+            if !connections.iter().any(|open| Arc::ptr_eq(open, &writer)) {
+                return;
+            }
             let answer = self.answer(command, &writer);
             if writer.lock().await.write_all(&answer).await.is_err() {
                 return;
@@ -165,6 +261,7 @@ impl Broker {
         command: BaseCommand,
         connection: &Arc<AsyncMutex<OwnedWriteHalf>>,
     ) -> BytesMut {
+        let owner = self.topic.lock().expect("the topic").owner.to_owned();
         let mut out = BytesMut::new();
         let mut reply = |kind: Type, fill: &dyn Fn(&mut BaseCommand)| {
             let mut reply = BaseCommand {
@@ -198,11 +295,21 @@ impl Broker {
             reply(Type::LookupResponse, &|reply| {
                 use pb::command_lookup_topic_response::LookupType;
                 reply.lookup_topic_response = Some(pb::CommandLookupTopicResponse {
-                    broker_service_url: Some(self.url.to_owned()),
+                    broker_service_url: Some(owner.to_owned()),
                     response: Some(LookupType::Connect as i32),
                     request_id: request.request_id,
                     authoritative: Some(true),
                     ..Default::default()
+                });
+            });
+        } else if let Some(request) = &command.subscribe
+            && owner != self.url
+        {
+            reply(Type::Error, &|reply| {
+                reply.error = Some(pb::CommandError {
+                    request_id: request.request_id,
+                    error: pb::ServerError::ServiceNotReady as i32,
+                    message: String::from("the topic is served by another broker"),
                 });
             });
         } else if let Some(request) = command.subscribe {
@@ -257,6 +364,9 @@ impl Broker {
     }
 
     fn acknowledge(&self, ack: &pb::CommandAck) {
+        if self.forgetful.load(Ordering::SeqCst) {
+            return;
+        }
         let mut topic = self.topic.lock().expect("the topic");
         for id in &ack.message_id {
             if ack.ack_type == AckType::Cumulative as i32 {
@@ -397,6 +507,17 @@ async fn run(
     max_requests: u64,
     max_wait_time: u64,
 ) -> Result<(), messaging::Error> {
+    run_with_retries(broker, sozu, max_requests, max_wait_time, 1).await
+}
+
+/// [`run`], trying a broker `max_retries` times again.
+async fn run_with_retries(
+    broker: &Broker,
+    sozu: &FakeSozu,
+    max_requests: u64,
+    max_wait_time: u64,
+    max_retries: u32,
+) -> Result<(), messaging::Error> {
     let sozu_config: Config =
         sozu_client::config::try_from(&sozu.configuration()).expect("a configuration of Sōzu");
     let config = ConnectorConfiguration {
@@ -410,7 +531,7 @@ async fn run(
                 keep_alive: 60_000,
                 min_backoff_duration: 10,
                 max_backoff_duration: 100,
-                max_retries: 1,
+                max_retries,
             },
             tls_trust_certs: None,
             tls_allow_insecure_connection: false,
@@ -438,18 +559,25 @@ async fn run_until(
     max_wait_time: u64,
     done: impl Fn() -> bool,
 ) {
-    let wait = async {
-        while !done() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    };
+    let wait = wait_for(done);
 
     tokio::select! {
         outcome = run(broker, sozu, max_requests, max_wait_time) => {
             panic!("the connector must keep consuming, it ended with {outcome:?}")
         }
-        waited = timeout(DEADLINE, wait) => waited.expect("the connector to get there in time"),
+        () = wait => {}
     }
+}
+
+async fn wait_for(done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(DEADLINE, wait)
+        .await
+        .expect("the connector to get there in time");
 }
 
 /// [`run`], for a connector that stops on its own because of a batch.
@@ -465,6 +593,63 @@ async fn run_until_refused(broker: &Broker, sozu: &FakeSozu) {
         ),
         "the connector must stop on the batch, got {outcome:?}"
     );
+}
+
+fn assert_lost(outcome: &Result<(), messaging::Error>) {
+    assert!(
+        matches!(
+            outcome,
+            Err(messaging::Error::Connect(ConnectorError::Consume(
+                ClientError::Closed
+            )))
+        ),
+        "the connector must report the lost broker, got {outcome:?}"
+    );
+}
+
+thread_local! {
+    /// What the connector of the running test logs: each test has its thread.
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Log;
+
+impl io::Write for Log {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        LOG.with_borrow_mut(|log| log.extend(buffer));
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keep the errors logged by every test from now on.
+///
+/// `tracing` remembers for the whole process whether a line is wanted, so that
+/// a subscriber of one test would miss the lines that another test, which has
+/// none, reaches first.
+fn capture_errors() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(|| Log)
+                .finish(),
+        )
+        .expect("no other subscriber in this process");
+    });
+}
+
+fn count_lines(text: &str) -> usize {
+    LOG.with_borrow(|log| {
+        String::from_utf8_lossy(log)
+            .lines()
+            .filter(|line| line.contains(text))
+            .count()
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -612,4 +797,188 @@ async fn requests_wait_for_each_deadline() {
     }
 
     assert_eq!(sozu.batches(), [vec!["a"], vec!["b", "c"]]);
+}
+
+/// The connector ended as if it had nothing left to do, with an exit code that
+/// a service manager takes for a success. Sōzu then received nothing any more.
+#[tokio::test]
+async fn a_lost_broker_ends_the_connector_with_an_error() {
+    let broker = Broker::start(["a", "b"].map(add_cluster).to_vec()).await;
+    let sozu = FakeSozu::start(&[]);
+
+    let (outcome, ()) = tokio::join!(
+        timeout(DEADLINE, run_with_retries(&broker, &sozu, 100, 3_600, 0)),
+        async {
+            wait_for(|| broker.sent() == 2).await;
+            broker.stop().await;
+        }
+    );
+
+    assert_lost(&outcome.expect("the connector to stop in time"));
+    assert_eq!(
+        sozu.batches(),
+        [["a", "b"]],
+        "Sōzu must get what the connector had received"
+    );
+}
+
+#[tokio::test]
+async fn a_broker_that_comes_back_is_consumed_again() {
+    let broker = Broker::start(["a", "b"].map(add_cluster).to_vec()).await;
+    let sozu = FakeSozu::start(&[]);
+
+    tokio::select! {
+        outcome = run_with_retries(&broker, &sozu, 100, 1, 1_000) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = async {
+            wait_for(|| broker.acknowledged().len() == 2).await;
+            // The broker stops before it stored the acknowledgement of "c", and
+            // sends it again.
+            broker.forgetful.store(true, Ordering::SeqCst);
+            broker.publish(add_cluster("c")).await;
+            wait_for(|| sozu.batches().concat().contains(&String::from("c"))).await;
+            broker.stop().await;
+            broker.store(add_cluster("d"));
+            broker.restart();
+            wait_for(|| broker.acknowledged().len() == 4).await;
+        } => {}
+    }
+
+    assert_eq!(
+        sozu.batches().concat(),
+        ["a", "b", "c", "c", "d"],
+        "the connector must go on from the last message acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn a_broker_that_stays_lost_ends_the_connector_with_an_error() {
+    let broker = Broker::start(vec![add_cluster("a")]).await;
+    let sozu = FakeSozu::start(&[]);
+    capture_errors();
+
+    // More than two seconds of attempts, that is at least two deadlines.
+    let (outcome, ()) = tokio::join!(
+        timeout(DEADLINE, run_with_retries(&broker, &sozu, 100, 1, 30)),
+        async {
+            wait_for(|| broker.acknowledged().len() == 1).await;
+            broker.stop().await;
+        }
+    );
+
+    assert_lost(&outcome.expect("the connector to stop in time"));
+    assert_eq!(
+        count_lines("Lost the connection to the pulsar broker"),
+        1,
+        "an operator must be told, once"
+    );
+}
+
+/// A cluster moves a topic from one of its brokers to another, to balance their
+/// load for instance, and the first one keeps the connection open.
+#[tokio::test]
+async fn a_topic_that_moves_to_another_broker_is_followed() {
+    let first = Broker::start(vec![add_cluster("a")]).await;
+    let second = Broker::start_serving(first.topic.to_owned()).await;
+    let sozu = FakeSozu::start(&[]);
+
+    tokio::select! {
+        outcome = run_with_retries(&first, &sozu, 100, 1, 1_000) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = async {
+            wait_for(|| first.acknowledged().len() == 1).await;
+            first.hand_over(&second).await;
+            first.store(add_cluster("b"));
+            wait_for(|| first.acknowledged().len() == 2).await;
+        } => {}
+    }
+
+    assert_eq!(sozu.batches(), [["a"], ["b"]]);
+}
+
+/// A cluster gives the topics of a broker that is gone to the others.
+/// `magnetar` only opens the lost connection to the same address again, so that
+/// the connector waited for this broker until its attempts were used up.
+#[tokio::test]
+async fn a_topic_whose_broker_is_gone_for_good_is_followed() {
+    let first = Broker::start(vec![add_cluster("a")]).await;
+    let second = Broker::start_serving(first.topic.to_owned()).await;
+    first.topic.lock().expect("the topic").owner = second.url.to_owned();
+    let sozu = FakeSozu::start(&[]);
+
+    tokio::select! {
+        outcome = run_with_retries(&first, &sozu, 100, 1, 1_000) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = async {
+            wait_for(|| first.acknowledged().len() == 1).await;
+            second.stop().await;
+            first.topic.lock().expect("the topic").owner = first.url.to_owned();
+            first.store(add_cluster("b"));
+            wait_for(|| first.acknowledged().len() == 2).await;
+        } => {}
+    }
+
+    assert_eq!(sozu.batches(), [["a"], ["b"]]);
+}
+
+/// The connector looks the topic up through the broker of `url`, even while
+/// another one serves it. With that connection given up, the connector waited
+/// for ever once the topic had moved, without a line in the log.
+#[tokio::test]
+async fn a_topic_that_moves_after_the_broker_of_the_url_was_lost_is_followed() {
+    let first = Broker::start(vec![add_cluster("a")]).await;
+    let second = Broker::start_serving(first.topic.to_owned()).await;
+    first.topic.lock().expect("the topic").owner = second.url.to_owned();
+    let sozu = FakeSozu::start(&[]);
+
+    tokio::select! {
+        outcome = run_with_retries(&first, &sozu, 100, 1, 1) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = async {
+            wait_for(|| first.acknowledged().len() == 1).await;
+            first.stop().await;
+            // More than the one attempt that the connector may make.
+            sleep(Duration::from_secs(1)).await;
+            first.restart();
+            second.hand_over(&first).await;
+            first.store(add_cluster("b"));
+            wait_for(|| first.acknowledged().len() == 2).await;
+        } => {}
+    }
+
+    assert_eq!(sozu.batches(), [["a"], ["b"]]);
+}
+
+/// The broker of `url` is out of reach and the topic has another one: to look
+/// for the first must not keep the connector from reading the second.
+#[tokio::test]
+async fn a_topic_is_read_while_the_broker_of_the_url_is_looked_for() {
+    let first = Broker::start(vec![add_cluster("0")]).await;
+    let second = Broker::start_serving(first.topic.to_owned()).await;
+    first.topic.lock().expect("the topic").owner = second.url.to_owned();
+    let sozu = FakeSozu::start(&[]);
+
+    tokio::select! {
+        outcome = run_with_retries(&first, &sozu, 100, 1, 1) => {
+            panic!("the connector must keep consuming, it ended with {outcome:?}")
+        }
+        () = async {
+            wait_for(|| first.acknowledged().len() == 1).await;
+            first.stop_answering().await;
+            // One second for each, and five if an attempt has to end before.
+            let each_in_turn = async {
+                for received in 1..=6 {
+                    second.publish(add_cluster(&received.to_string())).await;
+                    wait_for(|| first.acknowledged().len() == received + 1).await;
+                }
+            };
+            timeout(DEADLINE, each_in_turn).await.expect("no wait for the first broker");
+        } => {}
+    }
+
+    assert_eq!(sozu.batches().concat(), ["0", "1", "2", "3", "4", "5", "6"]);
 }
