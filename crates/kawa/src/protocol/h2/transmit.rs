@@ -870,6 +870,24 @@ mod tests {
             );
         }
 
+        /// A store may hold nothing. The walk goes past its slice as past any
+        /// other, once, wherever it stands.
+        #[test]
+        fn an_empty_slice_is_passed() {
+            let data = frame(0, 0, b"abcdef");
+            let rst = frame(3, 0, &8u32.to_be_bytes());
+            let (head, rest) = data.split_at(4);
+            let (header, payload) = rest.split_at(5);
+            let blocks: [&[u8]; 8] = [b"", head, b"", header, b"", payload, b"", &rst];
+            let total = data.len() + rst.len();
+            for written in 0..=total {
+                let expected = tail(&[&data, &rst], written);
+                assert_eq!(tail(&blocks, written), expected, "{written} octets left");
+            }
+            let slices: Vec<IoSlice> = blocks.iter().map(|block| IoSlice::new(block)).collect();
+            assert_eq!(frame_tail_walk(&slices, total - 1), (1, blocks.len()));
+        }
+
         #[test]
         fn an_end_headers_headers_frame_closes_its_block() {
             let headers = frame(1, 0x4 | 0x1, b"hpack");

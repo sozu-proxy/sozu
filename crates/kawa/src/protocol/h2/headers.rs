@@ -3947,6 +3947,32 @@ mod tests {
         assert_eq!(too_large.code(), H2Error::EnhanceYourCalm);
     }
 
+    /// The trailers behind the one that passed a limit are only decoded, for the
+    /// HPACK table: the error tells where the block passed it.
+    #[test]
+    fn a_limit_is_told_where_the_trailers_passed_it() {
+        let too_many = FieldBlockError::TooManyFields { count: 5, max: 4 };
+        let too_large = FieldBlockError::ListTooLarge { size: 99, max: 66 };
+        for (max_fields, max_list_size, expected) in
+            [(4, usize::MAX, too_many), (usize::MAX, 66, too_large)]
+        {
+            // `x: ` weighs 1 + 0 + 32 bytes.
+            let (report, status) = decode_trailers(
+                &mut Decoder::new(),
+                &mut kawa_past_headers(Kind::Request),
+                &encode([(&b"x"[..], &b""[..]); 9]),
+                true,
+                FieldBlockLimits {
+                    max_list_size,
+                    max_fields,
+                },
+                |_, _| false,
+            );
+            assert_eq!(status, Err(expected));
+            assert_eq!(report.rejected.len(), 1);
+        }
+    }
+
     /// A block that does not decode is an error of the connection, in a head
     /// and in trailers.
     #[test]
