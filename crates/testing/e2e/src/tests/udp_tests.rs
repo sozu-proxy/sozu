@@ -22,7 +22,8 @@ use sozu_command_lib::{
     proto::command::{
         ActivateListener, Cluster, DeactivateListener, ListenerType, LoadBalancingAlgorithms,
         QueryMetricsOptions, RemoveListener, RequestUdpFrontend, ResponseStatus, UdpAffinityKey,
-        UdpClusterConfig, filtered_metrics, request::RequestType, response_content::ContentType,
+        UdpClusterConfig, UpdateUdpListenerConfig, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -756,6 +757,75 @@ fn test_udp_proxy_protocol_to_backend() {
             5,
             "UDP PPv2: backend sees a v2 DGRAM header naming the real client and the listener",
             try_udp_proxy_protocol_to_backend,
+        ),
+        State::Success,
+    );
+}
+
+/// `public_address` on a UDP listener is the destination its backends read in
+/// the PROXY v2 header, set here with `UpdateUdpListener` as an operator does
+/// with `sozu listener udp update`. The bound address stays the destination
+/// until then, and the client address does not change.
+fn try_udp_public_address_is_announced_to_the_backend() -> State {
+    let cluster = Cluster {
+        udp: Some(UdpClusterConfig {
+            send_proxy_protocol: Some(true),
+            ..Default::default()
+        }),
+        ..udp_cluster(CLUSTER, LoadBalancingAlgorithms::RoundRobin)
+    };
+    let (mut worker, backends, front) = setup_udp_test("UDP-PUBLIC-ADDRESS", cluster, 1);
+    let backend = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let public: SocketAddr = "203.0.113.10:53".parse().expect("a socket address");
+
+    let before = UdpClient::new("BEFORE", front);
+    let before_replied = before.round_trip(b"before", RT).is_some();
+
+    worker.send_proxy_request_type(RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+        address: front.into(),
+        public_address: Some(public.into()),
+        ..Default::default()
+    }));
+    worker.read_to_last();
+
+    let after = UdpClient::new("AFTER", front);
+    let after_replied = after.round_trip(b"after", RT).is_some();
+
+    let observed: Vec<_> = backend
+        .observed()
+        .into_iter()
+        .map(|d| {
+            (
+                d.payload,
+                d.proxy_protocol_client,
+                d.proxy_protocol_destination,
+            )
+        })
+        .collect();
+    let expected = [
+        (b"before".to_vec(), Some(before.local_addr()), Some(front)),
+        (b"after".to_vec(), Some(after.local_addr()), Some(public)),
+    ];
+
+    backend.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("PPv2 public_address: observed={observed:?} expected={expected:?}");
+    if before_replied && after_replied && observed == expected && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_udp_public_address_is_announced_to_the_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "UDP PPv2: the public_address of the listener is the destination the backend reads",
+            try_udp_public_address_is_announced_to_the_backend,
         ),
         State::Success,
     );

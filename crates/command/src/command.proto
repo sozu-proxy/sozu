@@ -423,6 +423,8 @@ message UpdateHttpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
     optional string sticky_name = 4;
@@ -528,6 +530,8 @@ message UpdateHttpsListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
     optional string sticky_name = 4;
@@ -670,6 +674,9 @@ message UpdateTcpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
     // client inactive time, in seconds
@@ -699,6 +706,9 @@ message UpdateUdpListenerConfig {
     // identifies the listener to patch (required — used as key)
     required SocketAddress address = 1;
 
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster with `UdpClusterConfig.send_proxy_protocol`
     optional SocketAddress public_address = 2;
     // client flow idle time, in seconds
     optional uint32 front_timeout = 3;
@@ -713,6 +723,8 @@ message UpdateUdpListenerConfig {
 // details of an HTTP listener
 message HttpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 5 [default = false];
     required string sticky_name = 6;
@@ -895,6 +907,8 @@ message HttpListenerConfig {
 // details of an HTTPS listener
 message HttpsListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 5 [default = false];
     required string sticky_name = 6;
@@ -1101,6 +1115,9 @@ message HttpsListenerConfig {
 // details of an TCP listener
 message TcpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 3 [default = false];
     // client inactive time, in seconds
@@ -1145,6 +1162,9 @@ message TcpListenerConfig {
 // details of a UDP listener
 message UdpListenerConfig {
     required SocketAddress address = 1;
+    // the address clients reach, when it differs from `address`: announced to
+    // the backends as the destination in the PROXY protocol header, for a
+    // cluster with `UdpClusterConfig.send_proxy_protocol`
     optional SocketAddress public_address = 2;
     // client flow idle time, in seconds
     required uint32 front_timeout = 3 [default = 30];

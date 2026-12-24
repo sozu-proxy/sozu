@@ -8,8 +8,9 @@
 //!
 //! This builds the header for an upstream datagram with the **real (pre-NAT)
 //! client address** as the PPv2 source and the **address the client contacted**
-//! (the listener's bound address) as the PPv2 destination, as the spec defines
-//! it and as the TCP serializer does with the accepted socket's local address.
+//! (the listener's `public_address`, otherwise its bound address) as the PPv2
+//! destination, as the spec defines it and as the TCP serializer does with the
+//! accepted socket's local address.
 //! The backend the datagram is forwarded to never appears in the header. The
 //! header is a cheap prefix the core prepends in place to the owned payload
 //! [`Vec<u8>`].
@@ -44,8 +45,10 @@ const PP2_FAM_INET6_DGRAM: u8 = 0x22;
 /// contacted. `destination` is never the backend.
 ///
 /// When the two addresses are mixed-family (one v4, one v6 — which the UDP
-/// datapath never produces, since a datagram's source and the socket it arrived
-/// on share a family) this falls back to an `AF_UNSPEC` / `UNSPEC` header with a
+/// datapath never produces: a datagram's source and the socket it arrived on
+/// share a family, and `announced_destination`
+/// (`crates/lib/src/protocol/proxy_protocol/header.rs`) leaves out a
+/// `public_address` of the other one) this falls back to an `AF_UNSPEC` / `UNSPEC` header with a
 /// zero-length address block, exactly as the TCP serializer does. The backend
 /// must then treat the connection as un-proxied, per the spec's UNSPEC rule.
 pub fn dgram_header(client: SocketAddr, destination: SocketAddr) -> Vec<u8> {

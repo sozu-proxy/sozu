@@ -685,6 +685,12 @@
 
 - A request whose client goes on sending behind the response, such as the rest of a refused upload, is logged once. It was logged a second time as `session close` when the connection ended, and its status counted twice in the `http.status.*` metrics.
 
+<!-- changelog-slot:tcp-udp-settings -->
+
+### Fixed
+
+- `public_address` on a TCP or UDP listener reaches the backends. The key was accepted, listed and patchable, and nothing read it: with `send_proxy` (TCP) or `send_proxy_protocol` (UDP), the PROXY v2 header named the local address, which is a private one behind a NAT and `0.0.0.0` on a UDP listener bound to every address. The header now carries `public_address` as its destination. If the key is already set on such a listener, the destination its backends read changes with this release. An address of the other IP family than the client is not announced, because one header holds addresses of a single family: the local address stays. HTTP and HTTPS listeners are unchanged: they announce the key in `Forwarded` (`by=`) and `X-Forwarded-Port`. The documentation and `--help` said that the key also appears in the logs, which was never the case.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

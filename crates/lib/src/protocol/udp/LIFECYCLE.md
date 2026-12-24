@@ -61,7 +61,7 @@ The two halves talk over a narrow message contract in `mod.rs`:
 
 - **`ManagerInput<'a>`** (`mod.rs`) — what the shell feeds in:
   `ClientDatagram { src, dst, payload, backends }` (`mod.rs`; `dst` is the
-  address the datagram arrived on, the PPv2 destination; `backends` is the
+  address announced as the PPv2 destination, §8; `backends` is the
   `BackendSource` view the core selects from, lent for this datagram only),
   `BackendDatagram { flow, payload }` (`mod.rs`, already tagged with the owning
   flow) and `Config(ConfigEvent)` (`mod.rs`). Inputs **borrow** the recv buffer.
@@ -484,26 +484,37 @@ version+command byte (offset 12) is `0x21` and the family+transport byte
 the **real (pre-NAT) client** as the PPv2 source and the **address the client
 contacted** as the destination, as the spec defines it and as the TCP serializer
 does (`SendProxyProtocol::back_writable` in
-`crates/lib/src/protocol/proxy_protocol/send.rs` uses the accepted socket's
-`local_addr()`). The backend the datagram is forwarded to never appears in the
-header. `prepend_dgram_header` (`proxy_protocol.rs`) splices it in front of the
-owned payload. Mixed-family (a v4/v6 mismatch the datapath never produces, since
-a datagram's source and the socket it arrived on share a family) falls back to an
-`AF_UNSPEC` zero-length block per the spec (the mixed-family arm of `dgram_header`).
+`crates/lib/src/protocol/proxy_protocol/send.rs`). The backend the datagram is
+forwarded to never appears in the header. `prepend_dgram_header`
+(`proxy_protocol.rs`) splices it in front of the owned payload. A mixed-family
+pair falls back to an `AF_UNSPEC` zero-length block per the spec (the mixed-family
+arm of `dgram_header`), which costs the backend the client address. The datapath
+never produces one: a datagram's source and the socket it arrived on share a
+family, and `announced_destination` keeps that family when it answers the
+listener's `public_address`.
 
 The destination reaches the core per datagram, as `ManagerInput::ClientDatagram`'s
 `dst` (`mod.rs`), and `UdpManager::forward_admission_datagram` and
 `UdpManager::forward_on_existing_flow` (`manager.rs`) pass it to
-`prepend_dgram_header`, so both modes below carry it. The shell fills it from
-`UdpListener::local_address` (`crates/lib/src/udp.rs`), the bound address read once
-from `local_addr()` when `UdpListener::activate` registers the socket.
+`prepend_dgram_header`, so both modes below carry it. The shell
+(`UdpListenerSession::ingest_client`, `crates/lib/src/udp.rs`) fills it with
+`announced_destination`
+(`crates/lib/src/protocol/proxy_protocol/header.rs`), which the TCP `send` state
+shares: the listener's `public_address` when it is set and of the client's family,
+otherwise `UdpListener::local_address`, the bound address read once from
+`local_addr()` when `UdpListener::activate` registers the socket. An IPv4
+`public_address` is announced to the IPv4 clients of a dual-stack `[::]` socket in
+its IPv4-mapped form, as their own address is. It is computed for each datagram, so
+a patched `public_address` reaches the flows already open when
+`proxy_protocol_every_datagram` is set, and new flows only when it is not.
 
 **Wildcard binds.** A listener bound to `0.0.0.0` or `::` has no single address
 the client contacted, and Sōzu does not read the datagram's real destination
 from the packet (`IP_PKTINFO` / `IPV6_RECVPKTINFO` ancillary data on
-`recvmsg(2)`). On such a listener the PPv2 destination is the bound address as
-it is: the right port, an unspecified IP (`0.0.0.0` / `::`). Bind the listener to
-the address clients reach when the backend needs the destination IP. The
+`recvmsg(2)`). Without a `public_address`, the PPv2 destination of such a listener
+is the bound address as it is: the right port, an unspecified IP (`0.0.0.0` /
+`::`). Set `public_address`, or bind the listener to the address clients reach,
+when the backend needs the destination IP. The
 return path has the matching limitation: `send_to` on a wildcard socket lets the
 kernel choose the reply's source address.
 

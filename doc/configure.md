@@ -180,8 +180,14 @@ protocol = "http"
 address = "0.0.0.0:8080"
 # address = "[::]:8080"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
-# public_address = "1.2.3.4:80
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance). HTTP and HTTPS listeners announce it to
+# the backends in `Forwarded` (`by=`), and its port in `X-Forwarded-Port`. TCP and
+# UDP listeners announce it as the destination of the PROXY protocol header they
+# send (see "Configuring Sōzu to send a PROXY Protocol header"). It appears in no
+# log. Unset, HTTP, HTTPS and UDP listeners announce the listening address, and TCP
+# listeners the local address of the client's connection.
+# public_address = "1.2.3.4:80"
 
 # Configures the client socket to receive a PROXY protocol header
 # (TCP listeners only — not supported on UDP listeners)
@@ -1460,6 +1466,9 @@ exactly one worker per listener (see [Limitations](#udp-limitations) below).
 [[listeners]]
 protocol       = "udp"
 address        = "0.0.0.0:53"
+# the address clients reach, announced to the backends of a cluster with
+# `send_proxy_protocol` as the destination of the PROXY v2 header. Unset, the
+# header carries the address the listener is bound to, here 0.0.0.0:53.
 # public_address = "203.0.113.10:53"
 
 # client / upstream flow idle timeout, in seconds. A flow is reaped once it has
@@ -2568,7 +2577,7 @@ The `[clusters.<id>.udp]` block:
 | `affinity_key`                  | `SOURCE_IP`  | Backend affinity key for hash LBs. `SOURCE_IP` pins every port from one client to one backend; `SOURCE_IP_PORT` keys on the full source 2-tuple. It only selects the backend: a flow is always one client source IP and port, with its own upstream socket, and replies return to that source. |
 | `responses`                     | `0`          | Expected replies per flow. A DNS flow sets `responses = 1` so the flow closes immediately after its single reply; `0` = unlimited (syslog-style fire-and-forget). |
 | `requests`                      | `0`          | Maximum client datagrams per flow before teardown. `0` = unlimited.                                                                           |
-| `send_proxy_protocol`           | `false`      | Prepend a PROXY protocol **v2** header to the backend, carrying the real client `SocketAddr` as source and the listener address the client contacted as destination (on a listener bound to `0.0.0.0` or `::`, that wildcard address with the listener port: the datagram's real destination IP is not read). By default it is sent on the **first** datagram of the flow only. Backend PPv2-over-UDP parse support is not guaranteed by the spec — verify per backend. |
+| `send_proxy_protocol`           | `false`      | Prepend a PROXY protocol **v2** header to the backend, carrying the real client `SocketAddr` as source and the listener address the client contacted as destination: the listener's `public_address` when it is set, otherwise the address it is bound to (on `0.0.0.0` or `::`, that wildcard address with the listener port: the datagram's real destination IP is not read). A `public_address` of the other IP family than the client is not announced, because one header cannot carry both families. By default it is sent on the **first** datagram of the flow only. Backend PPv2-over-UDP parse support is not guaranteed by the spec — verify per backend. |
 | `proxy_protocol_every_datagram` | `false`      | When `true`, prepend the PPv2 header to **every** datagram instead of the first only. Useful when a flow may be re-created after idle eviction and the backend needs the client context on each datagram. |
 
 Per-source flow limits (opt-in): each client source IP and port is its own
@@ -5574,7 +5583,7 @@ immediately after the patch is acknowledged.
 
 | Field                                     | Type            | Mutability class     | Default                 | Notes                                                                                                                                                        |
 | ----------------------------------------- | --------------- | -------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Source address reported to backends / logs                                                                                                                   |
+| `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Address announced to the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`; unset, the listening address                                       |
 | `expect_proxy`                            | `bool`          | session-at-accept    | `false`                 | Enable PROXY protocol v2 on new sessions                                                                                                                     |
 | `proxy_protocol_trusted_sources`          | `string[]`      | session-at-accept    | `[]` (any peer)         | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` (see "Restricting who may send a PROXY protocol header") |
 | `sticky_name`                             | `string`        | session-at-accept    | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
@@ -5627,7 +5636,7 @@ The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change
 
 | Field             | Type            | Mutability class  | Default | Notes |
 | ----------------- | --------------- | ----------------- | ------- | ----- |
-| `public_address`  | `SocketAddr`    | session-at-accept | —       |       |
+| `public_address`  | `SocketAddr`    | session-at-accept | —       | Destination announced to the backends in the PROXY v2 header of a cluster with `send_proxy`; unset, the address the client connected to. On a listener that reads the ClientHello for SNI, the value is read once the backend is connected |
 | `expect_proxy`    | `bool`          | session-at-accept | `false` |       |
 | `proxy_protocol_trusted_sources` | `string[]` | session-at-accept | `[]` (any peer) | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` |
 | `front_timeout`   | `u32` (seconds) | session-at-accept | `60`    |       |
@@ -5643,7 +5652,7 @@ captured value. `address` and `active` are bind-only — change them with
 
 | Field                  | Type            | Mutability class | Default | Notes                                                                 |
 | ---------------------- | --------------- | ---------------- | ------- | --------------------------------------------------------------------- |
-| `public_address`       | `SocketAddr`    | flow-at-admit    | —       | Source address reported to backends / logs                            |
+| `public_address`       | `SocketAddr`    | flow-at-admit    | —       | Destination announced to the backends in the PROXY v2 header of a cluster with `send_proxy_protocol`; unset, the bound address. With `proxy_protocol_every_datagram`, the next datagram of an open flow already carries the new value |
 | `front_timeout`        | `u32` (seconds) | flow-at-admit    | `30`    | Client flow idle timeout                                              |
 | `back_timeout`         | `u32` (seconds) | flow-at-admit    | `30`    | Upstream flow idle timeout                                            |
 | `max_rx_datagram_size` | `u32` (bytes)   | flow-at-admit    | `1500`  | Clamped to the effective `buffer_size`                                |
@@ -7328,6 +7337,18 @@ frontends = [
 
 NOTE: Only for TCP clusters (HTTP and HTTPS proxies will use the forwarding
 headers).
+
+The header carries the address of the client as source. Its destination is the
+`public_address` of the listener when the key is set, otherwise the local address
+of the client's connection. Behind a NAT or a load balancer the local address is
+a private one, so set `public_address` when the backend needs the address the
+client reached. One header holds addresses of a single IP family: for a client of
+the other family than `public_address`, the local address is announced. For an
+IPv4 client that a listener bound to `[::]` accepted, an IPv4 `public_address` is
+written in its IPv4-mapped form, as the client address is.
+
+UDP clusters have the same rule, with their own key: see `send_proxy_protocol` in
+the settings of UDP clusters.
 
 ### Configuring Sōzu to _relay_ a PROXY Protocol header to an upstream
 

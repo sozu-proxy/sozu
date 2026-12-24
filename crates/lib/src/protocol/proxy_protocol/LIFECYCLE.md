@@ -299,7 +299,10 @@ for it. See §4, rule 7.
 - Used when the front-end accepted a non-PROXY connection but the
   downstream backend expects PROXY-v2. Sōzu synthesises a header from the
   TCP peer pair that the frontend connection answers
-  (`Transport::peer_addr` / `Transport::local_addr`).
+  (`Transport::peer_addr` / `Transport::local_addr`). When the listener has a
+  `public_address`, `announced_destination` (`header.rs`) puts it in place of
+  the local address, unless it is of the other family than the client: a mixed
+  pair can only be written as `AF_UNSPEC`, without any address.
 - Entry point: `SendProxyProtocol::back_writable` (`send.rs`). On first call it builds the
   header lazily. Its drain loop
   writes until the cursor reaches `header.len()` and returns

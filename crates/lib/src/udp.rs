@@ -57,9 +57,12 @@ use crate::{
     backends::BackendMap,
     clock,
     pool::Pool,
-    protocol::udp::{
-        CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
-        Output, UdpManager,
+    protocol::{
+        proxy_protocol::header::announced_destination,
+        udp::{
+            CloseReason, ClusterConfig, ConfigEvent, DropReason, FlowId, ManagerInput, MetricEvent,
+            Output, UdpManager,
+        },
     },
     server::{SessionManager, TIMER},
     socket::{udp_bind, udp_connect},
@@ -305,8 +308,10 @@ pub struct UdpListener {
     /// The address the registered socket is actually bound to, read once from
     /// `local_addr()` when [`activate`](Self::activate) registers it, so the
     /// receive path does not pay a `getsockname` per datagram. It is the PPv2
-    /// destination of every datagram this listener forwards: the address the
-    /// client contacted, as `SendProxyProtocol::back_writable`
+    /// destination of the datagrams this listener forwards when it has no
+    /// `public_address` that the client's family allows
+    /// ([`announced_destination`]): the address the client contacted, as
+    /// `SendProxyProtocol::back_writable`
     /// (`crates/lib/src/protocol/proxy_protocol/send.rs`) names it for TCP. It differs
     /// from `address` only for an ephemeral port (`:0`) or an inherited socket.
     /// A wildcard bind (`0.0.0.0` / `::`) leaves an unspecified IP here: the
@@ -363,14 +368,18 @@ impl ListenerHandler for UdpListener {
     }
 
     fn public_address(&self) -> SocketAddr {
-        self.config
-            .public_address
-            .map(|addr| addr.into())
-            .unwrap_or(self.address)
+        self.configured_public_address()
+            .unwrap_or(self.local_address)
     }
 }
 
 impl UdpListener {
+    /// The `public_address` of this listener, if it has one: the address that
+    /// clients reach.
+    fn configured_public_address(&self) -> Option<SocketAddr> {
+        self.config.public_address.map(Into::into)
+    }
+
     /// This listener's identity: its address, plus the network interface its
     /// socket is bound to when it has one.
     pub fn key(&self) -> ListenerKey {
@@ -1661,9 +1670,14 @@ impl UdpListenerSession {
                 let Some(socket) = listener.socket.as_ref() else {
                     return;
                 };
-                socket
-                    .recv_from(&mut self.recv_buf)
-                    .map(|(len, src)| (len, src, listener.local_address))
+                socket.recv_from(&mut self.recv_buf).map(|(len, src)| {
+                    let dst = announced_destination(
+                        src,
+                        listener.configured_public_address(),
+                        listener.local_address,
+                    );
+                    (len, src, dst)
+                })
             };
             match result {
                 Ok((len, src, dst)) => {
@@ -3485,6 +3499,132 @@ mod tests {
             &buffer[..length],
             payload,
             "the client must receive the reply addressed to its flow"
+        );
+    }
+
+    /// Route the listener of `proxy` to `cluster` as the control plane does
+    /// (`AddCluster`, `AddUdpFrontend`).
+    fn route_to(proxy: &mut UdpProxy, session: &Rc<RefCell<UdpListenerSession>>, cluster: Cluster) {
+        proxy.apply_cluster(&cluster);
+        proxy
+            .add_udp_front(RequestUdpFrontend {
+                cluster_id: cluster.cluster_id,
+                address: session.borrow().address.into(),
+                ..Default::default()
+            })
+            .expect("could not add the test UDP frontend");
+    }
+
+    /// Bind a loopback backend and add it to `cluster` under `backend_id`.
+    fn add_loopback_backend(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        cluster: &str,
+        backend_id: &str,
+    ) -> std::net::UdpSocket {
+        let backend = loopback_client();
+        let address = backend.local_addr().expect("the backend has an address");
+        session.borrow().backends.borrow_mut().add_backend(
+            cluster,
+            crate::backends::Backend::new(backend_id, address, None, None, None),
+        );
+        backend
+    }
+
+    /// The two addresses, `(source, destination)`, of the PROXY protocol
+    /// header in front of a datagram that `client` sends through the listener.
+    fn announced_through(
+        session: &Rc<RefCell<UdpListenerSession>>,
+        client: &std::net::UdpSocket,
+        backend: &std::net::UdpSocket,
+    ) -> (SocketAddr, SocketAddr) {
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        client
+            .send_to(b"query", listener_address)
+            .expect("the client must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+        let mut buffer = [0u8; 128];
+        let (length, _) = backend
+            .recv_from(&mut buffer)
+            .expect("the backend must receive the datagram the listener forwarded");
+        let (payload, header) =
+            crate::protocol::proxy_protocol::parser::parse_v2_header(&buffer[..length])
+                .expect("the datagram begins with a PROXY protocol v2 header");
+        assert_eq!(payload, b"query", "the payload follows the header");
+        (
+            header.addr.source().expect("an announced source"),
+            header.addr.destination().expect("an announced destination"),
+        )
+    }
+
+    /// The PROXY protocol header of a datagram names the `public_address` of
+    /// the listener as the address the client contacted, the bound address
+    /// while the listener has none, and a patch reaches the next flow.
+    ///
+    /// To SEE THIS RED: in `UdpListenerSession::ingest_client`, pass
+    /// `listener.local_address` to the manager as it is.
+    #[test]
+    fn a_public_address_is_the_destination_announced_to_the_backend() {
+        const CLUSTER: &str = "udp-public-address";
+        let (mut proxy, session) = loopback_listener_session();
+        let listener_address = session.borrow().address;
+        route_to(
+            &mut proxy,
+            &session,
+            Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                udp: Some(sozu_command::proto::command::UdpClusterConfig {
+                    send_proxy_protocol: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let backend = add_loopback_backend(&session, CLUSTER, "backend-1");
+        let mut patch = |public_address: &str| {
+            let public_address: SocketAddr = public_address.parse().unwrap();
+            proxy
+                .update_listener(UpdateUdpListenerConfig {
+                    address: listener_address.into(),
+                    public_address: Some(public_address.into()),
+                    ..Default::default()
+                })
+                .expect("could not patch the test UDP listener");
+            public_address
+        };
+
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, listener_address),
+            "without a public address the bound one is announced"
+        );
+
+        let public_address = patch("203.0.113.10:53");
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, public_address)
+        );
+        assert_eq!(
+            session.borrow().listener.borrow().public_address(),
+            public_address
+        );
+
+        // A header has one address family: the other one would cost the
+        // backend the client address.
+        patch("[2001:db8::a]:53");
+        let client = loopback_client();
+        let source = client.local_addr().unwrap();
+        assert_eq!(
+            announced_through(&session, &client, &backend),
+            (source, listener_address)
         );
     }
 

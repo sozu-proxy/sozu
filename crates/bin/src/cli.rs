@@ -1362,7 +1362,7 @@ pub enum HttpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -1486,7 +1486,7 @@ pub enum HttpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
@@ -1703,7 +1703,7 @@ pub enum HttpsListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -1829,7 +1829,7 @@ pub enum HttpsListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: announced to the backends in Forwarded (by=) and X-Forwarded-Port"
         )]
         public_address: Option<SocketAddr>,
         #[clap(long = "sticky-name", help = "sticky session cookie name")]
@@ -2103,7 +2103,7 @@ pub enum TcpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2186,7 +2186,7 @@ pub enum TcpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2251,7 +2251,7 @@ pub enum UdpListenerCmd {
         interface: Option<String>,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(
@@ -2327,7 +2327,7 @@ pub enum UdpListenerCmd {
         address: SocketAddr,
         #[clap(
             long = "public-address",
-            help = "a different IP than the one the socket sees, for logs and forwarded headers"
+            help = "the address clients reach, when it differs from the listening address: the destination announced to the backends in a PROXY protocol header"
         )]
         public_address: Option<SocketAddr>,
         #[clap(

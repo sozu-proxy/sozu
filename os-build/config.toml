@@ -191,7 +191,9 @@ protocol = "http"
 # listening address
 address = "0.0.0.0:80"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance): it is announced to the backends in
+# `Forwarded` (`by=`), and its port in `X-Forwarded-Port`
 # this option is incompatible with expect_proxy
 # public_address = "1.2.3.4:80"
 
@@ -234,7 +236,9 @@ protocol = "https"
 # listening address
 address = "0.0.0.0:443"
 
-# specify a different IP than the one the socket sees, for logs and forwarded headers
+# the address clients reach, when it differs from the listening address (behind a
+# NAT or a load balancer, for instance): it is announced to the backends in
+# `Forwarded` (`by=`), and its port in `X-Forwarded-Port`
 # this option is incompatible with expect_proxy
 # public_address = "1.2.3.4:80"
 

@@ -22,7 +22,8 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, ListenerType, ProxyProtocolConfig, QueryMetricsOptions, ResponseStatus,
-        filtered_metrics, request::RequestType, response_content::ContentType,
+        UpdateTcpListenerConfig, filtered_metrics, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -1918,6 +1919,86 @@ fn test_tcp_expect_proxy_zero_bytes_keeps_the_worker_alive() {
             3,
             "TCP expect-header: a client that sends zero bytes does not kill the worker",
             try_tcp_expect_proxy_zero_bytes_keeps_the_worker_alive,
+        ),
+        State::Success,
+    );
+}
+
+// =========================================================================
+// `public_address` of a TCP listener in front of a `send_proxy` cluster
+// =========================================================================
+
+/// Open one session through `front_address` and return the address of its
+/// client with the first `expected_len` bytes the backend read.
+fn session_through_send_header(
+    listener: &std::net::TcpListener,
+    front_address: SocketAddr,
+    payload: &[u8],
+    expected_len: usize,
+) -> (SocketAddr, Vec<u8>) {
+    let mut client = raw_connect(front_address);
+    client.write_all(payload).expect("write the request");
+    let (mut stream, _) = listener.accept().expect("backend accept failed");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set backend read timeout");
+    let received =
+        super::h2_utils::read_at_least(&mut stream, expected_len, Duration::from_secs(2));
+    (client.local_addr().expect("client local address"), received)
+}
+
+/// The backend of a `send_proxy` cluster reads the `public_address` of the
+/// listener as the destination of the PROXY v2 header, once
+/// `UpdateTcpListener` has set it, and the address the client connected to
+/// before that.
+fn try_tcp_public_address_is_announced_to_the_backend() -> State {
+    const PAYLOAD: &[u8] = b"behind-a-nat";
+    let (mut worker, front_address, back_address) = setup_tcp_proxy_mode_cluster_test(
+        "TCP-PUBLIC-ADDRESS",
+        Some(ProxyProtocolConfig::SendHeader),
+    );
+    let listener = bind_std_listener(back_address, "tcp public_address backend");
+    let public: SocketAddr = "203.0.113.10:853".parse().expect("a socket address");
+    let expected_len = pp_v2_proxy_ipv4(0, 0).len() + PAYLOAD.len();
+
+    let (client, before) =
+        session_through_send_header(&listener, front_address, PAYLOAD, expected_len);
+    let mut expected_before = pp_v2_proxy_ipv4(client.port(), front_address.port());
+    expected_before.extend_from_slice(PAYLOAD);
+
+    worker.send_proxy_request_type(RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+        address: front_address.into(),
+        public_address: Some(public.into()),
+        ..Default::default()
+    }));
+    worker.read_to_last();
+
+    let (client, after) =
+        session_through_send_header(&listener, front_address, PAYLOAD, expected_len);
+    let mut expected_after = pp_v2_proxy_ipv4(client.port(), public.port());
+    // The destination address follows the 16 bytes of the preamble and the 4
+    // bytes of the source address.
+    expected_after[20..24].copy_from_slice(&[203, 0, 113, 10]);
+    expected_after.extend_from_slice(PAYLOAD);
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("TCP public_address: before={before:?} after={after:?} stopped={stopped}");
+    if before == expected_before && after == expected_after && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_tcp_public_address_is_announced_to_the_backend() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "TCP send_proxy: the public_address of the listener is the destination the backend reads",
+            try_tcp_public_address_is_announced_to_the_backend,
         ),
         State::Success,
     );

@@ -140,11 +140,12 @@ pub enum ManagerInput<'a> {
     ClientDatagram {
         /// Real (pre-NAT) client source address.
         src: SocketAddr,
-        /// The local address the datagram arrived on: the address the client
-        /// contacted, which the PPv2 header names as its destination. The shell
-        /// passes the listener socket's bound address; on a wildcard bind
-        /// (`0.0.0.0` / `::`) that address carries an unspecified IP, because the
-        /// datagram's real destination is not read from the packet.
+        /// The address the client contacted, which the PPv2 header names as its
+        /// destination. The shell passes the listener's `public_address` when it
+        /// has one of the client's family, otherwise the address its socket is
+        /// bound to; on a wildcard bind (`0.0.0.0` / `::`) the latter carries an
+        /// unspecified IP, because the datagram's real destination is not read
+        /// from the packet.
         dst: SocketAddr,
         /// Borrowed datagram bytes.
         payload: &'a [u8],
