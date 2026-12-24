@@ -2909,7 +2909,7 @@ was it encoded for an H2 upstream?
 
 | Request state | Upstream answered | Action |
 |---|---|---|
-| untouched (`!front.consumed`, `!front_bound_to_backend`) | no | `Reconnect` — re-link and dial another backend with the front kawa as the first routing left it (not routed again) |
+| untouched (`!front.consumed`, `!front_bound_to_backend`), a replay whose dial failed included | no | `Reconnect` — re-link and dial another backend with the front kawa as the first routing left it (not routed again) |
 | encoded for an H2 backend, unsent (`!front.consumed`, `front_bound_to_backend`) | no | `SendDefault(502)` — its frames belong to that connection |
 | written, replayable | no | `ReplayOnFreshBackend` — re-link and re-serialize the captured bytes |
 | written, not replayable | no | `SendDefault(502)` |
@@ -3049,7 +3049,20 @@ replayed bytes (`prepare` appends; `queue_upstream_replay` prepends) as a
 second partial copy of the request. A replay whose `cluster_id` did not
 survive, and one whose cluster switched to `http2` between attempts, are both
 refused through `BackendConnectionError::ReplayRefused` and answered 502 —
-what the stream would have received before the replay existed.
+what the stream would have received before the replay existed. The second
+refusal reads `front.out`, not `front.consumed`: HTTP/1.1 bytes are there
+whether the replay comes straight from its stale upstream or from a dial that
+failed (`a_replay_is_refused_when_its_cluster_became_http2`, `router.rs`).
+
+`Router::plan_connect` then clears `front.consumed`: no byte of the new attempt
+has left, and what a replay sends is whole again in `front.out`. A replay whose
+dial is refused or times out is therefore linked to the next backend
+(`Reconnect`), within the same attempt budget as any request that no backend
+took. The flag used to stay set through that dial, and the first backend that
+refused the replay answered it 502 while others could serve it. Pinned by
+`a_replay_whose_dial_is_refused_goes_to_the_next_backend` (`router.rs`) and
+`test_a_replayed_request_survives_refused_backends_{h1,h2}`
+(`backend_failover_tests.rs`).
 
 It skips it on a `Reconnect` too, and for a reason that does not need a drained
 kawa: the front kawa of an untouched request is intact, but it is the one

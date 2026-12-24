@@ -6373,6 +6373,11 @@ at most `n` increments for one client request, of which at most `n - 1`
 replays are actually written to a backend: the last increment is immediately
 followed by the exhausted-budget `503`.
 
+When the backend chosen for the retry refuses the connection, or does not
+accept it within `connect_timeout`, the request goes on to the next backend
+within the same budget, like any request that no backend took. That failure is
+counted by `backend.connections.error`, not by `backend.retry.stale_upstream`.
+
 **Reading the counter.** It says "an upstream went away before answering", not
 "the pool held a closed socket". If its rate tracks the request rate, check the
 backends' own error rate and restart/OOM history first. Backends dying

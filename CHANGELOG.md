@@ -365,6 +365,12 @@
 
 - A `GET`, or any other idempotent request, that two backends in a row failed to answer could wait for its response until a timeout. The first of them closed the connection that Sōzu had kept open and was about to send the request on, and the second one took the request on a new connection, then closed it without an answer. Sōzu keeps a copy of the request it sends on a kept connection, to send it again when that connection turns out to be closed; the copy of the first attempt, empty, was still there, and Sōzu sent it to a third backend: nothing at all. The client gets its `502` at once, as for any request lost on a new connection.
 
+<!-- changelog-slot:replay-next-backend -->
+
+### Fixed
+
+- An idempotent request that Sōzu sends again goes on to the next backend when the first one it tries refuses the connection or does not accept it in time. Sōzu sends a request again when the backend closes, without an answer, a connection that was kept open between two requests. If the backend chosen next could not be reached, the client got a `502` while the cluster had other backends to serve it, which is what happens when a cluster restarts one backend after the other. Such a request now has the attempts that `max_connection_attempts` gives to any other.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
