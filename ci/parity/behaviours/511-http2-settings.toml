@@ -1,0 +1,58 @@
+family = "HTTP/2, settings"
+note = "What each side announces, and when it applies."
+
+[[behaviour]]
+name = "HTTP/2 connection settings left unset take their defaults, and the ones that are set replace them"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_defaults",
+  "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_overrides",
+  "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_from_optional_uses_defaults",
+]
+
+[[behaviour]]
+name = "A configured maximum of concurrent streams below one, or stream shrink ratio below two, is raised to that minimum"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_concurrent_streams",
+  "sozu_lib::protocol::mux::h2::tests::test_h2_connection_config_clamp_shrink_ratio",
+]
+
+[[behaviour]]
+name = "A SETTINGS frame is read as its list of settings, in order"
+tests = ["sozu_lib::protocol::mux::parser::tests::test_parse_settings_frame_with_values"]
+
+[[behaviour]]
+name = "SETTINGS a client sends in the middle of a connection are acknowledged, and the connection goes on serving requests"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_settings_change_mid_connection"]
+
+[[behaviour]]
+name = "A SETTINGS acknowledgement is accepted when empty, and ends the connection with GOAWAY(FRAME_SIZE_ERROR) when it carries a payload"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_settings_ack_with_payload_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_ack_empty_accepted",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_ack_with_payload_rejected",
+]
+
+[[behaviour]]
+name = "A SETTINGS frame whose payload is not a multiple of six octets ends the connection with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_invalid_settings_frame_length",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_payload_not_multiple_of_6_rejected",
+]
+
+[[behaviour]]
+name = "A SETTINGS frame may hold 64 entries, and one more ends the connection with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::e2e_h2_flood_settings_entries_cap",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_frame_at_cap_accepted",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_frame_over_cap_rejected",
+]
+
+[[behaviour]]
+name = "A SETTINGS entry with an unknown identifier is ignored, and counts as a glitch"
+tests = []
+gap = "No test sends an identifier Sōzu does not know to a connection."
+
+[[behaviour]]
+name = "The header table size a peer asks for is capped at the configured h2_max_header_table_size"
+tests = []
+gap = "Tests only read the configured value back; none sends a larger SETTINGS_HEADER_TABLE_SIZE to a connection."

@@ -1,0 +1,354 @@
+family = "HTTP/2, reading headers"
+note = "Pseudo-headers, field names and values, and the size of a header list."
+
+[[behaviour]]
+name = "A header block split over HEADERS and CONTINUATION frames is decoded as one block, wherever it is split"
+tests = [
+  "h2_simulation::h2_hpack_dynamic_table_stays_in_step_under_fragmentation",
+  "sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_dynamic_table_reuse",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::append_extends_in_order",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::begin_seeds_and_marks_in_progress",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::finish_returns_bytes_and_resets_to_idle",
+  "sozu_lib::protocol::mux::hpack::tests::a_block_split_at_any_boundary",
+]
+
+[[behaviour]]
+name = "A HEADERS frame with an empty fragment still waits for its CONTINUATION frames"
+tests = [
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::begin_with_an_empty_fragment_still_marks_in_progress",
+]
+
+[[behaviour]]
+name = "A request header block split over CONTINUATION frames is decoded intact, whatever frames Sōzu sends meanwhile and even if the client half-closes"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_continuation_frame_split_by_tcp_segmentation_survives_a_hup_while_draining",
+  "sozu_lib::protocol::mux::h2::tests::a_legitimate_continuation_survives_a_graceful_goaway",
+  "sozu_lib::protocol::mux::h2::tests::a_legitimate_continuation_survives_a_hup_while_draining",
+  "sozu_lib::protocol::mux::h2::tests::a_legitimate_continuation_survives_an_unrelated_window_update_flush",
+  "sozu_lib::protocol::mux::h2::tests::reassembly_property::qc_h2_header_reassembly_survives_interleaved_control_frame_flushes",
+]
+
+[[behaviour]]
+name = "A header block that is complete leaves no byte behind for the next one"
+tests = [
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::begin_after_finish_starts_a_fresh_block",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::finish_returns_bytes_and_resets_to_idle",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::idle_by_default",
+]
+
+[[behaviour]]
+name = "The request that follows a stream reset for depending on itself is decoded from its own bytes only"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_priority_self_dependency_reset_does_not_leak_the_reassembly_accumulator",
+]
+
+[[behaviour]]
+name = "The CONTINUATION frames of a refused request are discarded with it, and the connection stays up"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_continuation_of_a_refused_header_block_is_discarded_with_it",
+]
+
+[[behaviour]]
+name = "A debug build stops when two header blocks are mixed, or when a fragment belongs to none"
+tests = [
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::append_while_idle_panics_in_debug",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::begin_while_in_progress_panics_in_debug",
+  "sozu_lib::protocol::mux::h2_header_reassembly::tests::finish_while_idle_panics_in_debug",
+]
+
+[[behaviour]]
+name = "An ordinary HTTP/2 request within the header limits is accepted"
+tests = [
+  "sozu_e2e::tests::tests::test_h2_headers",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_legit_request_within_caps_accepted",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_valid",
+]
+
+[[behaviour]]
+name = "A request with several kilobytes of custom headers is served by an HTTP/1.1 backend"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_to_h1_large_headers"]
+
+[[behaviour]]
+name = "A header block that expands past the field-count limit is refused with ENHANCE_YOUR_CALM"
+tests = ["sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_header_field_bomb"]
+
+[[behaviour]]
+name = "A request whose decoded header list exceeds the size limit is refused and never served"
+tests = [
+  "sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_header_list_at_the_limit",
+  "sozu_e2e::tests::h2_security_tests::test_h2_hpack_bomb",
+]
+
+[[behaviour]]
+name = "A field name with an upper-case letter is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_uppercase_header_name",
+  "sozu_lib::protocol::mux::pkawa::tests::test_has_uppercase_ascii",
+  "sozu_lib::protocol::mux::pkawa::tests::test_has_uppercase_ascii_mixed_with_numbers",
+  "sozu_lib::protocol::mux::pkawa::tests::test_has_uppercase_ascii_non_ascii_bytes",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_single_uppercase",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_uppercase_name",
+]
+
+[[behaviour]]
+name = "An empty field name is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_zero_length_header_name",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_empty_name",
+]
+
+[[behaviour]]
+name = "A field name that holds a space, a colon or another byte not allowed in a token is refused"
+tests = []
+gap = "Tests of refused HTTP/2 field names only use upper-case letters and an empty name."
+
+[[behaviour]]
+name = "A connection-specific field (connection, keep-alive, proxy-connection, transfer-encoding, upgrade) in an HTTP/2 message is refused, whatever its case"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_cl_te_conflict",
+  "sozu_e2e::tests::h2_security_tests::test_h2_connection_specific_headers",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_connection_specific_header_mixed_case",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_connection_specific_header_positive",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_connection_specific",
+]
+
+[[behaviour]]
+name = "A field whose name only resembles a connection-specific one is accepted"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_connection_specific_header_negative",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_connection_specific_header_partial_match",
+]
+
+[[behaviour]]
+name = "A TE field with the value trailers is accepted, whatever its case"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_te_header_filtering",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_te_trailers_ok",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_te_value_trailers_ok",
+]
+
+[[behaviour]]
+name = "A TE field with another value than trailers is refused"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_te_other_invalid",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_te_value_other_rejected",
+]
+
+[[behaviour]]
+name = "A field value, Host included, that holds a CR, an LF, a NUL or another control character is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_header_value_crlf_rejected",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_host_crlf_rejected",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_crlf_in_regular_header_value",
+  "sozu_lib::protocol::mux::pkawa::tests::test_has_invalid_value_byte_ctl_and_del",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_rejects_ctl_in_value",
+]
+
+[[behaviour]]
+name = "Tabs, spaces and non-ASCII bytes inside a field value are accepted"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_has_invalid_value_byte_permits_tab_sp_vchar",
+  "sozu_lib::protocol::mux::pkawa::tests::test_is_invalid_h2_header_rejects_ctl_in_value",
+]
+
+[[behaviour]]
+name = "Whitespace around a request field value is removed before it is forwarded, and whitespace inside it is kept"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_padded_header_value_is_stored_and_forwarded_trimmed",
+  "sozu_lib::protocol::mux::pkawa::tests::test_trim_ows",
+  "sozu_lib::protocol::mux::pkawa::tests::test_trim_ows_preserves_internal_whitespace",
+  "sozu_lib::protocol::mux::pkawa::tests::test_trim_ows_single_char",
+]
+
+[[behaviour]]
+name = "Whitespace around a field value of an HTTP/2 backend's response is removed before it is forwarded"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_padded_response_header_value_is_stored_trimmed"]
+
+[[behaviour]]
+name = "A field value made of whitespace alone is kept as an empty value"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_whitespace_only_header_value_is_stored_empty"]
+
+[[behaviour]]
+name = "A Content-Length, TE or Host value with whitespace around it is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::padded_values_refused_before_trimming_stay_refused",
+]
+
+[[behaviour]]
+name = "A request that lacks a mandatory pseudo-header is refused"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_missing_pseudo_headers"]
+
+[[behaviour]]
+name = "A pseudo-header sent twice is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_duplicate_pseudo_headers",
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason",
+  "sozu_lib::protocol::mux::pkawa::tests::test_store_pseudo_header_rejects_duplicate",
+]
+
+[[behaviour]]
+name = "A pseudo-header that follows a regular field is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_pseudo_headers_after_regular",
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason",
+  "sozu_lib::protocol::mux::pkawa::tests::test_store_pseudo_header_rejects_after_regular_headers",
+]
+
+[[behaviour]]
+name = "An unknown request pseudo-header, such as the :protocol of an extended CONNECT, is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason",
+]
+
+[[behaviour]]
+name = "An empty pseudo-header is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_path_syntax_enforced",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_empty_path",
+  "sozu_lib::protocol::mux::pkawa::tests::test_store_pseudo_header_rejects_empty_value",
+]
+
+[[behaviour]]
+name = "A pseudo-header value that holds a CR, an LF, a NUL or another control character is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_authority_injection_crlf",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_crlf_in_path_and_authority",
+  "sozu_lib::protocol::mux::pkawa::tests::test_store_pseudo_header_rejects_ctl_in_value",
+]
+
+[[behaviour]]
+name = "A tab inside a pseudo-header value is refused, although it is allowed in a regular field value"
+tests = []
+gap = "No test puts a tab in a pseudo-header value."
+
+[[behaviour]]
+name = "A :method that holds a printable byte not allowed in a token, such as a space, is refused"
+tests = []
+gap = "The only :method with a forbidden byte in the tests holds a control character."
+
+[[behaviour]]
+name = "A request scheme other than http and https is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_invalid_scheme_rejected",
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_bad_scheme",
+]
+
+[[behaviour]]
+name = "A request path that does not start with a slash is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_path_syntax_enforced",
+  "sozu_e2e::tests::h2_security_tests::test_h2_desync_path_no_leading_slash",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_non_origin_form_path",
+]
+
+[[behaviour]]
+name = "The asterisk path is accepted for OPTIONS and refused for another method"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_path_syntax_enforced",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_accepts_options_asterisk",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_non_origin_form_path",
+]
+
+[[behaviour]]
+name = "A request path that holds a fragment is reset with PROTOCOL_ERROR, and the connection stays open"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_desync_path_with_fragment",
+  "sozu_e2e::tests::h2_stream_slot_tests::test_h2_malformed_requests_release_their_stream_slots",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_space_and_fragment_in_path",
+]
+
+[[behaviour]]
+name = "A request path that holds a space is reset with PROTOCOL_ERROR before routing, so it never bypasses a protected frontend"
+tests = [
+  "sozu_e2e::tests::h2_path_space_tests::test_h2_space_in_path_is_refused_before_routing",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_space_and_fragment_in_path",
+]
+
+[[behaviour]]
+name = "A CONNECT request is reset with PROTOCOL_ERROR, whatever its pseudo-headers and its case, counted, and never forwarded"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_connect_refused",
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers",
+]
+
+[[behaviour]]
+name = "A method that only resembles CONNECT is accepted and forwarded as sent"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_method_that_is_not_connect_is_still_accepted"]
+
+[[behaviour]]
+name = "A Host field that names the same origin as :authority, letter case aside, is accepted and reaches an HTTP/1.1 backend as a single Host line"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_host_authority_match_deduplicated",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_host_matches_authority_is_deduplicated",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_host_with_port_matches_authority",
+  "sozu_lib::protocol::mux::pkawa::tests::test_strip_port_and_host_authority_match",
+]
+
+[[behaviour]]
+name = "A Host field that names another origin than :authority is refused with PROTOCOL_ERROR before any backend connection"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_host_authority_mismatch_rejected",
+  "sozu_e2e::tests::h2_security_tests::test_h2_desync_authority_host_conflict",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_host_mismatch_rejected",
+  "sozu_lib::protocol::mux::pkawa::tests::test_strip_port_and_host_authority_match",
+]
+
+[[behaviour]]
+name = "Host fields that disagree with each other are refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_multiple_disagreeing_host_rejected",
+]
+
+[[behaviour]]
+name = "Two identical Host fields are refused with PROTOCOL_ERROR"
+tests = []
+gap = "The only test with two Host fields gives them different values."
+
+[[behaviour]]
+name = "The cookie fields of an HTTP/2 request are gathered in order and reach an HTTP/1.1 backend as one Cookie line joined with semicolons"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_cookie_concatenation",
+  "sozu_e2e::tests::h2_security_tests::test_h2_cookie_splitting",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookies_stored_in_jar",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_multiple_cookie_headers_merged_in_jar",
+]
+
+[[behaviour]]
+name = "A cookie is split at its first equals sign, and one without a value or without an equals sign is kept"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookie_empty_value",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookie_value_with_equals",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_cookie_without_equals",
+]
+
+[[behaviour]]
+name = "A cookie whose name or value holds a control character is refused"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_cookie_value_nul_rejected",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_ctl_in_cookie_key",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_ctl_in_cookie_value",
+]
+
+[[behaviour]]
+name = "A response without a status is refused"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_missing_status"]
+
+[[behaviour]]
+name = "A response status that is not exactly three digits is refused"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_bad_status",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_empty_status",
+]
+
+[[behaviour]]
+name = "A response from an HTTP/2 backend that carries an unknown pseudo-header, or a request one such as :path, is refused"
+tests = []
+gap = "The only pseudo-header the tests of backend responses get wrong is :status."
+
+[[behaviour]]
+name = "The test suite reads the status of an HTTP/2 response from its decoded :status field, never from look-alike bytes"
+tests = [
+  "sozu_e2e::tests::h2_security_sni::h2_status_checks_decode_the_status_field_not_any_matching_bytes",
+  "sozu_e2e::tests::h2_security_tests::h2_400_terms_decode_the_status_field_not_the_0x8d_byte",
+]

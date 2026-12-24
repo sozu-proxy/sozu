@@ -1,0 +1,209 @@
+family = "HTTP/1, reused connections"
+note = "Several requests on a connection, towards clients and backends."
+
+[[behaviour]]
+name = "Framed responses from a keep-alive backend keep the client connection open for its next requests"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_framed_keep_alive_responses_keep_the_client",
+  "sozu_e2e::tests::mux_tests::test_keepalive_then_hup",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_keepalive_hup",
+  "sozu_e2e::tests::tests::test_async",
+  "sozu_e2e::tests::tests::test_keep_alive",
+  "sozu_e2e::tests::tests::test_keep_alive_rotates_request_id",
+  "sozu_e2e::tests::tests::test_sync",
+]
+
+[[behaviour]]
+name = "The next request on a client connection starts with an id of its own and nothing left from the previous request or response"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_clears_request_response_state",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state",
+]
+
+[[behaviour]]
+name = "The addresses, protocol and TLS details of a client connection are kept for every request on it, so each access log carries them"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_connection_state",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_reset_preserves_tls_metadata",
+]
+
+[[behaviour]]
+name = "A request pipelined behind a close-delimited response is never processed, so nothing follows that body"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response",
+]
+
+[[behaviour]]
+name = "A response with a length, or with no body by definition, keeps its backend connection, and a close-delimited one does not"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not",
+]
+
+[[behaviour]]
+name = "An HTTP/1.0 response with a length and keep-alive keeps its backend connection, and no close is announced to the client"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_keep_alive_response_is_forwarded_as_http11",
+]
+
+[[behaviour]]
+name = "A non-persistent HTTP/1.0 response is forwarded with a single Connection: close, then its backend and client connections close"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_non_persistent_http10_response_announces_only_the_close",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_response_without_keep_alive_is_forwarded_as_http11_with_close",
+]
+
+[[behaviour]]
+name = "A chunked HTTP/1.0 response closes its backend connection, even with keep-alive"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_chunked_http10_response_closes_the_backend",
+]
+
+[[behaviour]]
+name = "A 100 from an HTTP/1.0 backend does not decide whether the connection is kept; the final response does"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_http10_100_leaves_persistence_to_the_final_response",
+]
+
+[[behaviour]]
+name = "A backend connection that answered before receiving the whole request carries no further request"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_early_response_mid_chunked_upload",
+  "sozu_e2e::tests::h1_security_tests::test_h1_early_response_mid_content_length_upload",
+  "sozu_lib::protocol::mux::h1::tests::a_backend_that_answered_before_the_whole_request_is_not_pooled",
+]
+
+[[behaviour]]
+name = "A backend connection that carried bytes past the end of its response is closed instead of reused"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_backend_that_writes_past_its_response_is_not_reused",
+  "sozu_lib::protocol::mux::h1::tests::a_backend_that_sent_bytes_past_its_response_is_not_pooled",
+  "sozu_lib::protocol::mux::h1::tests::the_probe_reads_a_unix_domain_backend_socket_like_a_tcp_one",
+]
+
+[[behaviour]]
+name = "A backend connection holding part of a rejected request is disconnected, not reused"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_request_error_after_a_linked_response_started_ends_the_backend_stream",
+  "sozu_lib::protocol::mux::h1::tests::a_request_error_answered_400_after_linking_ends_the_backend_stream",
+]
+
+[[behaviour]]
+name = "An idle kept backend connection on which bytes or an EOF arrive is closed, and the next request opens a new one"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
+  "sozu_lib::protocol::mux::h1::tests::a_pooled_connection_reports_what_its_backend_sent_while_idle",
+  "sozu_lib::protocol::mux::h1::tests::the_probe_reads_a_unix_domain_backend_socket_like_a_tcp_one",
+  "sozu_lib::protocol::mux::tests::an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them",
+]
+
+[[behaviour]]
+name = "A request is never placed on an idle HTTP/1.1 backend connection that has unread input"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_pooled_connection_with_unexamined_input_is_never_reused",
+]
+
+[[behaviour]]
+name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/1.1 request"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted",
+]
+
+[[behaviour]]
+name = "Bytes an idle HTTP/1.1 backend sends out of turn never answer the next HTTP/2 stream"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
+]
+
+[[behaviour]]
+name = "A request sent on a kept-alive HTTP/1.1 backend connection counts as in flight until it ends"
+tests = ["sozu_lib::protocol::mux::h2::tests::invariant_14_an_h1_keep_alive_reuse_is_charged"]
+
+[[behaviour]]
+name = "A request sent on a kept backend connection that had already closed is sent again on a new one, not answered 502"
+tests = [
+  "sozu_e2e::tests::tests::test_issue_806",
+  "sozu_lib::protocol::mux::tests::a_stale_pooled_upstream_that_never_answered_is_replayed_not_502",
+]
+
+[[behaviour]]
+name = "A request is not sent again once a byte of its response was received"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_buffered_response_byte_forecloses_the_replay",
+  "sozu_lib::protocol::mux::tests::a_forwarded_response_byte_forecloses_the_replay",
+]
+
+[[behaviour]]
+name = "A request with a non-idempotent or unknown method is never sent again"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_non_idempotent_request_is_never_replayed_on_a_stale_upstream",
+  "sozu_lib::protocol::mux::tests::an_unknown_method_is_never_replayed_on_a_stale_upstream",
+]
+
+[[behaviour]]
+name = "A request sent on a newly opened backend connection is never sent again"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_request_written_to_a_freshly_dialled_upstream_is_not_replayed",
+]
+
+[[behaviour]]
+name = "A request sent again reaches the new backend whole, once and in order"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_replay_is_queued_ahead_of_the_unwritten_tail",
+  "sozu_lib::protocol::mux::tests::queueing_a_replay_moves_the_captured_bytes_into_the_front_buffer",
+]
+
+[[behaviour]]
+name = "A request that reuses a kept connection is held for replay only when its method is idempotent"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_non_idempotent_request_is_never_charged_to_the_capture_budget",
+]
+
+[[behaviour]]
+name = "Beyond the limit of requests held for replay, a request is still forwarded, and is answered 502 if its reused connection fails"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::past_the_ceiling_a_pooled_request_is_armed_with_no_buffer_and_still_completes",
+]
+
+[[behaviour]]
+name = "A request held for replay gives its place back once it is replayed or its stream ends"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_stream_dropped_with_a_capture_armed_releases_its_charge",
+  "sozu_lib::protocol::mux::stream::tests::queueing_a_replay_releases_the_capture_charge",
+]
+
+[[behaviour]]
+name = "A request sent again is answered 502 when its cluster switched to HTTP/2 between the attempts, or when its routing did not survive the first one"
+tests = []
+gap = "No test reaches the ReplayRefused error of the router."
+
+[[behaviour]]
+name = "Several clients that each send a hundred requests on a kept-alive connection get an answer to every one"
+tests = [
+  "sozu_e2e::tests::tests::test_async",
+  "sozu_e2e::tests::tests::test_sync",
+]
+
+[[behaviour]]
+name = "Requests pipelined on one HTTP/1.1 connection are all answered"
+tests = ["sozu_e2e::tests::tests::test_h1_pipelining"]
+
+[[behaviour]]
+name = "After interim responses and a final one, the same client and backend connections serve the next request"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_interim_102_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_interim_102_before_final",
+  "sozu_e2e::tests::tests::test_h1_interim_103_and_final_in_one_write",
+  "sozu_e2e::tests::tests::test_h1_interim_150_before_final",
+  "sozu_e2e::tests::tests::test_h1_several_interims_and_final_in_one_write",
+]
+
+[[behaviour]]
+name = "When the client asks to close, the backend connection is closed with the client connection, even if the backend would keep it"
+tests = ["sozu_e2e::tests::tests::test_keep_alive"]

@@ -1,0 +1,117 @@
+family = "HTTP/2, trailers"
+note = "The header block that ends a message."
+
+[[behaviour]]
+name = "Ordinary request trailers, such as grpc-status, are kept"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::handle_trailer_keeps_grpc_status"]
+
+[[behaviour]]
+name = "The client-attribution fields (X-Forwarded-*, Forwarded, X-Real-IP, X-Request-Id) are dropped from request trailers"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_drops_each_spoof_header_individually",
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_elides_spoof_vector_headers",
+]
+
+[[behaviour]]
+name = "The fields that trailers may not carry (framing, routing, authentication, content) are dropped from request trailers and never reach the backend, while the other trailers do"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_trailer_forbidden_fields_dropped_h1_backend",
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_trailer_forbidden_fields_dropped_h2_backend",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_forbidden_request_fields",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_te_trailers",
+]
+
+[[behaviour]]
+name = "Response trailers keep the fields that are dropped from request trailers"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_keeps_forbidden_names_in_responses",
+]
+
+[[behaviour]]
+name = "A connection-specific field in request trailers is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_still_refuses_connection_specific_fields",
+]
+
+[[behaviour]]
+name = "A trailer value that holds a control character is refused"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_rejects_ctl_in_value"]
+
+[[behaviour]]
+name = "Whitespace around a trailer value is removed, in requests and in responses"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_padded_trailer_value_is_stored_trimmed"]
+
+[[behaviour]]
+name = "A pseudo-header in request trailers never takes the worker down"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_pseudo_header_in_trailer"]
+
+[[behaviour]]
+name = "A pseudo-header in request trailers resets the stream with PROTOCOL_ERROR"
+tests = []
+gap = "The only test that sends one (test_h2_pseudo_header_in_trailer) accepts any answer and only checks that the worker survives."
+
+[[behaviour]]
+name = "Request trailers without END_STREAM reset only their stream, with PROTOCOL_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_trailers_without_end_stream_reset_only_that_stream",
+]
+
+[[behaviour]]
+name = "A dropped trailer still counts against the maximum number of fields, and going over it is refused with ENHANCE_YOUR_CALM"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elided_fields_count_against_the_bound",
+]
+
+[[behaviour]]
+name = "A trailer block that decodes to more than 8 KiB is refused with ENHANCE_YOUR_CALM"
+tests = []
+gap = "The only limit the trailer tests exceed is the number of fields."
+
+[[behaviour]]
+name = "The trailers of a chunked HTTP/2 message reach an HTTP/1.1 peer after the last chunk of its body"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_request_trailers_follow_last_chunk_h1_backend",
+  "sozu_e2e::tests::h2_security_tests::test_h2_trailer_forwarding",
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_follows_the_last_chunk_on_h1",
+]
+
+[[behaviour]]
+name = "A chunked body sent to an HTTP/1.1 peer is ended even when all its trailers were dropped"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_with_every_field_elided_ends_the_chunked_body_on_h1",
+]
+
+[[behaviour]]
+name = "The trailers of a message with a Content-Length are filtered like any others"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_filters_and_keeps_a_length_framed_block",
+]
+
+[[behaviour]]
+name = "The trailers of a request with a Content-Length are dropped towards an HTTP/1.1 backend, whose connection stays usable"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_length_framed_request_trailers_keep_h1_backend_framing",
+]
+
+[[behaviour]]
+name = "The trailers of a message with a Content-Length reach an HTTP/2 peer after the body, in a HEADERS frame that ends the stream"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::a_length_framed_trailer_block_reaches_an_h2_peer",
+]
+
+[[behaviour]]
+name = "HTTP/1.1 trailers that arrive in several reads reach an HTTP/2 peer whole"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::h1_trailers_split_across_reads_are_encoded_whole",
+]
+
+[[behaviour]]
+name = "A chunked response cut inside its trailers ends with RST_STREAM, and its unfinished trailers are never sent"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_chunked_response_closed_inside_its_trailers_ends_with_a_reset",
+]
+
+[[behaviour]]
+name = "An HTTP/2 request that carries X-Real-IP in its trailers is answered, without a reset or a GOAWAY, on a listener that removes this field"
+tests = ["sozu_e2e::tests::tests::test_x_real_ip_elide_h2_trailer"]

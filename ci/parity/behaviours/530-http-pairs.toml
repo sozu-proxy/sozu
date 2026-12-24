@@ -1,0 +1,126 @@
+family = "HTTP, every pair of protocols"
+note = "The same exchange with HTTP/1 or HTTP/2 on either side."
+
+[[behaviour]]
+name = "An HTTP/2 client is served by an HTTP/1.1 backend"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_basic_request_response",
+  "sozu_e2e::tests::tests::test_h2_basic_request",
+  "sozu_e2e::tests::tests::test_h2_headers",
+  "sozu_e2e::tests::tests::test_h2_multiple_streams",
+]
+
+[[behaviour]]
+name = "An HTTP/1.1 client over TLS is served by a backend that accepts both HTTP/1.1 and HTTP/2"
+tests = ["sozu_e2e::tests::h2_tests::test_h1_frontend_h2_backend"]
+
+[[behaviour]]
+name = "HTTP/2 DATA relayed as an HTTP/1.1 chunk announces its length in lowercase hexadecimal"
+tests = ["sozu_lib::protocol::mux::h2::tests::test_hex_chunk_length_formatting"]
+
+[[behaviour]]
+name = "An HTTP/2 backend receives the rewritten host and the path of an HTTP/1.1 absolute-form request"
+tests = [
+  "sozu_lib::protocol::mux::router::request_target_rewrite_tests::an_h2_backend_receives_the_rewritten_authority_and_the_path",
+]
+
+[[behaviour]]
+name = "Missing or wrong Basic credentials are answered 401 for every HTTP/1.1 and HTTP/2 frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h2_h2",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_basic_auth_h1_h1",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_basic_auth_h2_h1",
+]
+
+[[behaviour]]
+name = "Correct Basic credentials reach the backend for every HTTP/1.1 and HTTP/2 frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::basic_auth::test_h2_h2",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_basic_auth_h1_h1",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_basic_auth_h2_h1",
+]
+
+[[behaviour]]
+name = "A cluster's own 503 page is served when its backend refuses connections, for every frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::custom_503_template::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::custom_503_template::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::custom_503_template::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::custom_503_template::test_h2_h2",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_per_cluster_503_template",
+]
+
+[[behaviour]]
+name = "A frontend with the PERMANENT redirect policy answers 301 with an https Location on the request's host, without a reachable backend, for every frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent::test_h2_h2",
+]
+
+[[behaviour]]
+name = "A frontend with the FOUND redirect policy answers 302 with an https Location on the request's host, without a reachable backend, for every frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_found::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_found::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_found::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_found::test_h2_h2",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_redirect_found_h1_emits_302",
+]
+
+[[behaviour]]
+name = "A frontend with the PERMANENT_REDIRECT policy answers 308 with an https Location on the request's host, without a reachable backend, for every frontend and backend pair"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent_redirect::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent_redirect::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent_redirect::test_h2_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::redirect_permanent_redirect::test_h2_h2",
+  "sozu_e2e::tests::redirect_rewrite_auth_tests::test_redirect_permanent_redirect_h1_emits_308",
+]
+
+[[behaviour]]
+name = "With elide and send X-Real-IP, an HTTP/2 backend receives the peer address in place of the client's X-Real-IP"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::x_real_ip_elide_send::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::x_real_ip_elide_send::test_h2_h2",
+]
+
+[[behaviour]]
+name = "With elide and send X-Real-IP, a request to an HTTP/1.1 backend is forwarded and answered 200"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::x_real_ip_elide_send::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::x_real_ip_elide_send::test_h2_h1",
+]
+
+[[behaviour]]
+name = "With forwarded_headers rfc7239, an HTTP/2 backend receives the client's Forwarded chain extended once and no X-Forwarded header"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::forwarded_headers_rfc7239::test_h1_h2",
+  "sozu_e2e::tests::protocol_pair_matrix::forwarded_headers_rfc7239::test_h2_h2",
+]
+
+[[behaviour]]
+name = "With forwarded_headers rfc7239, a request to an HTTP/1.1 backend is forwarded and answered 200"
+tests = [
+  "sozu_e2e::tests::protocol_pair_matrix::forwarded_headers_rfc7239::test_h1_h1",
+  "sozu_e2e::tests::protocol_pair_matrix::forwarded_headers_rfc7239::test_h2_h1",
+]
+
+[[behaviour]]
+name = "An HTTP/1.1 client is served by an HTTP/2 backend"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_to_h2_basic_request",
+  "sozu_e2e::tests::tests::test_h1_to_h2_keep_alive_requests",
+  "sozu_e2e::tests::tests::test_h1_to_h2_keep_alive_requests_small_backend_window",
+]
+
+[[behaviour]]
+name = "An HTTP/2 backend receives the method, the path and the host of an HTTP/1.1 request"
+tests = ["sozu_e2e::tests::redirect_rewrite_auth_tests::test_h1_to_h2_backend_smoke"]

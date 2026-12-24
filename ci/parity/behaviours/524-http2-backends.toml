@@ -1,0 +1,201 @@
+family = "HTTP/2, backend connections"
+note = "Connections Sōzu opens in HTTP/2, and shares."
+
+[[behaviour]]
+name = "A request of an HTTP/2 client is served by an HTTP/2 backend"
+tests = [
+  "sozu_e2e::tests::h2_security_session::e2e_session_stream_id_exhaustion_graceful",
+  "sozu_e2e::tests::tests::test_h2_to_h2_basic_request",
+  "sozu_e2e::tests::tests::test_h2_to_h2_multiple_streams",
+]
+
+[[behaviour]]
+name = "The connection preface is the first thing a backend reads, even when the stream ended before the connect completed"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_the_preface_leaves_the_preface_first",
+]
+
+[[behaviour]]
+name = "A backend connection reads the backend's SETTINGS as soon as its own preface is sent"
+tests = ["sozu_lib::protocol::mux::h2::tests::a_backend_connection_reads_once_its_preface_is_out"]
+
+[[behaviour]]
+name = "A request assigned during a backend handshake is sent after the SETTINGS ACK"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_request_linked_during_the_handshake_goes_out_after_the_settings",
+]
+
+[[behaviour]]
+name = "Ending or adding a stream during a backend handshake keeps the shared connection alive"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_during_the_handshake_keeps_the_connection",
+]
+
+[[behaviour]]
+name = "An HTTP/2 backend connection at its stream limit gets no further stream, even while it is being opened"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_full_pooled_h2_connection_is_not_reused_connected_or_connecting",
+]
+
+[[behaviour]]
+name = "A request takes the least loaded of several open HTTP/2 connections to its cluster"
+tests = []
+gap = "The router tests only stage connections with equal stream counts, or a single full one."
+
+[[behaviour]]
+name = "An HTTP/2 backend connection that runs out of stream ids is drained and gets no further request"
+tests = []
+gap = "The test hook that sets the last stream id has no caller, and the e2e test named for it only sends one request."
+
+[[behaviour]]
+name = "A request whose HTTP/2 backend connection cannot be created fails without reaching the backend, and the worker still stops cleanly"
+tests = ["sozu_e2e::tests::h2_security_session::e2e_session_router_connect_failure_no_leak"]
+
+[[behaviour]]
+name = "Requests sent one after another on a client connection are all answered by the same HTTP/1.1 backend"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_backend_connection_reuse_multiple"]
+
+[[behaviour]]
+name = "A request sent after the backend closed its connection behind the previous response is served on a new one"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_backend_goaway_reconnect"]
+
+[[behaviour]]
+name = "A request not yet encoded for an HTTP/2 backend that refuses it with GOAWAY is sent on another connection"
+tests = []
+gap = "The unit tests cover requests already encoded, and the e2e test runs over HTTP/1.1 and accepts any outcome."
+
+[[behaviour]]
+name = "A request already encoded for a backend that refuses it with GOAWAY is answered 503, not retried"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_backend_is_refused_on_goaway_not_relinked",
+  "sozu_lib::protocol::mux::h2::tests::an_h1_client_behind_a_goaway_refusing_its_encoded_request_gets_a_response",
+]
+
+[[behaviour]]
+name = "A request already sent to an HTTP/2 backend that refuses it with GOAWAY is reset with REFUSED_STREAM, not sent again"
+tests = []
+gap = "No test makes a backend send GOAWAY below a request it has already received whole or in part."
+
+[[behaviour]]
+name = "A request already encoded for a backend whose connection is lost is answered 502, never sent to another"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_a_lost_backend_is_answered_not_relinked",
+  "sozu_lib::protocol::mux::stream::tests::a_request_encoded_for_an_h2_backend_is_not_reconnected",
+]
+
+[[behaviour]]
+name = "The frames encoded for one backend connection are never sent on another"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_request_encoded_for_one_backend_never_reaches_another",
+]
+
+[[behaviour]]
+name = "A stream the backend never saw is forgotten without an RST_STREAM"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_its_headers_left_is_not_reset",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_before_the_preface_leaves_the_preface_first",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_ended_with_its_headers_parked_is_not_reset",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_reaped_before_its_headers_left_is_not_reset",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_whose_request_failed_before_its_headers_left_is_not_reset",
+]
+
+[[behaviour]]
+name = "A backend stream answered before its whole request was sent is cancelled with one RST_STREAM(CANCEL)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_answered_before_its_request_was_written_is_cancelled",
+]
+
+[[behaviour]]
+name = "A request cancelled in the middle of a backend DATA frame sends its RST_STREAM(CANCEL) first and the connection reads on"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::end_stream_on_a_backend_mid_data_payload_sends_its_rst_before_reading_on",
+]
+
+[[behaviour]]
+name = "A response header block that arrives for a cancelled request does not close the shared backend connection"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_response_continuation_of_a_cancelled_stream_keeps_the_backend_connection",
+  "sozu_lib::protocol::mux::h2::tests::a_response_headers_block_of_a_cancelled_stream_keeps_the_backend_connection",
+]
+
+[[behaviour]]
+name = "A stream reset on the backend side still lets the client side answer and log the request"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_backend_stream_reset_leaves_the_frontend_slot_to_the_frontend",
+]
+
+[[behaviour]]
+name = "A response body that an HTTP/2 backend sends after a pause behind its headers is forwarded to the client without a stall"
+tests = [
+  "sozu_e2e::tests::h2_priority_rearm_tests::test_h2_backend_silent_headers_data_peer_signal",
+]
+
+[[behaviour]]
+name = "The late answer of an HTTP/2 backend to a timed out request never reaches another request"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_late_h2_backend_answer_never_reaches_the_request_that_reused_the_slot",
+]
+
+[[behaviour]]
+name = "The timeout of an idle HTTP/2 backend connection does not touch the requests on other backends"
+tests = [
+  "sozu_lib::protocol::mux::tests::an_idle_h2_backend_deadline_does_not_close_a_session_with_a_live_stream",
+  "sozu_lib::protocol::mux::tests::an_idle_h2_backend_timeout_leaves_the_streams_of_other_backends_alone",
+]
+
+[[behaviour]]
+name = "A backend request counts as in flight from the start of its stream until its end, however the stream ends"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::invariant_14_a_backend_provoked_stream_reset_releases_its_charge",
+  "sozu_lib::protocol::mux::h2::tests::invariant_14_a_timed_out_stream_releases_its_charge",
+  "sozu_lib::protocol::mux::h2::tests::invariant_14_an_inbound_goaway_releases_every_retired_charge",
+  "sozu_lib::protocol::mux::h2::tests::invariant_14_an_inbound_rst_stream_releases_its_charge",
+  "sozu_lib::protocol::mux::h2::tests::invariant_14_start_and_end_stream_balance",
+]
+
+[[behaviour]]
+name = "A stream refused by a full backend connection never counts as in flight"
+tests = ["sozu_lib::protocol::mux::h2::tests::invariant_14_a_refused_start_stream_charges_nothing"]
+
+[[behaviour]]
+name = "The client's request ends within seconds, without hanging, when the backend disconnects in the middle of its response, however many times in a row"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_backend_disconnect_clean_error",
+  "sozu_e2e::tests::h2_tests::test_h2_backend_disconnect_no_linked_leak",
+]
+
+[[behaviour]]
+name = "A backend that closes short of the content-length it announced leaves the worker able to serve"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_content_length_mismatch",
+  "sozu_e2e::tests::h2_tests::test_h2_rst_stream_on_backend_disconnect",
+]
+
+[[behaviour]]
+name = "A backend that answers and closes before reading a whole upload leaves the worker able to serve"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_backend_early_response"]
+
+[[behaviour]]
+name = "A backend that closes with many requests in flight leaves the worker able to serve"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_upstream_close_with_many_streams"]
+
+[[behaviour]]
+name = "Two backends of one session that fail at once leave the worker able to serve"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_dual_backend_failure_no_gauge_underflow"]
+
+[[behaviour]]
+name = "The worker survives an HTTP/1.1 backend that answers with HTTP/2 frames (SETTINGS, GOAWAY, or a flood of PING, SETTINGS or WINDOW_UPDATE)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_goaway_retry_succeeds",
+  "sozu_e2e::tests::h2_tests::test_h2_settings_ack_timeout",
+  "sozu_e2e::tests::h2_tests::test_h2_upstream_ping_flood_detection",
+  "sozu_e2e::tests::h2_tests::test_h2_upstream_settings_flood_detection",
+  "sozu_e2e::tests::h2_tests::test_h2_upstream_window_update_flood",
+]
+
+[[behaviour]]
+name = "The successive requests of a kept-alive HTTP/1.1 connection, large uploads included, are all served over one HTTP/2 backend connection"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_to_h2_keep_alive_requests",
+  "sozu_e2e::tests::tests::test_h1_to_h2_keep_alive_requests_small_backend_window",
+]

@@ -1,0 +1,243 @@
+family = "HTTP/2, streams"
+note = "How a stream opens, ends and gives its slot back."
+
+[[behaviour]]
+name = "One HTTP/2 connection serves successive requests, each on a new stream"
+tests = [
+  "sozu_e2e::tests::h2_hpack_tests::test_h2_hpack_dynamic_table_reuse",
+  "sozu_e2e::tests::h2_security_tests::test_h2_connection_reuse_sequential",
+  "sozu_e2e::tests::h2_security_tests::test_h2_half_closed_stream_response",
+]
+
+[[behaviour]]
+name = "Concurrent streams of one connection are all answered"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_50_concurrent_streams_no_crosstalk",
+  "sozu_e2e::tests::h2_tests::test_h2_backend_max_concurrent_respected",
+  "sozu_e2e::tests::h2_tests::test_h2_concurrent_large_transfers",
+  "sozu_e2e::tests::h2_tests::test_h2_concurrent_streams",
+  "sozu_e2e::tests::tests::test_h2_multiple_streams",
+  "sozu_e2e::tests::tests::test_h2_to_h2_multiple_streams",
+]
+
+[[behaviour]]
+name = "Streams past the advertised concurrent-stream limit are refused with RST_STREAM(REFUSED_STREAM), without a GOAWAY"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_exceed_max_concurrent_refused",
+  "sozu_e2e::tests::h2_tests::test_h2_max_concurrent_streams_rst_not_goaway",
+]
+
+[[behaviour]]
+name = "Completed streams free their place: further batches of concurrent requests are served on the same connection"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_concurrent_large_transfers",
+  "sozu_e2e::tests::h2_tests::test_h2_stream_limit_recovery_after_close",
+]
+
+[[behaviour]]
+name = "A new connection has no stream, and an opened one is known by its id with its idle timer started"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::initial_state",
+  "sozu_lib::protocol::mux::h2_stream_table::tests::register_maps_wire_id_and_arms_activity",
+]
+
+[[behaviour]]
+name = "Stream ids only increase and never collide between the two ends: odd on the client side, even on the server side"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_client_first_allocation",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_client_sequence_is_odd_and_monotonic",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_client_server_parities_disjoint",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_server_is_even",
+]
+
+[[behaviour]]
+name = "A connection uses stream ids up to 2^31-1 and then opens no more stream, without a panic"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_client_exhausted_returns_none",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_client_final_slot_allocates",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_never_exceeds_stream_id_max",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_saturates_near_u32_max",
+  "sozu_lib::protocol::mux::h2::tests::test_next_stream_id_server_exhausted_returns_none",
+]
+
+[[behaviour]]
+name = "The highest stream id the peer opened never goes back"
+tests = ["sozu_lib::protocol::mux::h2_stream_table::tests::observe_peer_stream_id_is_monotonic"]
+
+[[behaviour]]
+name = "A request on an even stream id ends the connection with a GOAWAY"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_headers_on_even_stream_id"]
+
+[[behaviour]]
+name = "A request on a stream id lower than an earlier one closes the connection"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_stream_id_regression"]
+
+[[behaviour]]
+name = "A request on a stream id below one already refused ends the connection with GOAWAY(PROTOCOL_ERROR)"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::headers_below_a_refused_stream_id_is_a_protocol_error",
+]
+
+[[behaviour]]
+name = "A request on the id of a stream the client has reset is refused"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_stream_id_reuse_after_goaway"]
+
+[[behaviour]]
+name = "DATA on a stream that was never opened is refused"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_data_on_idle_stream"]
+
+[[behaviour]]
+name = "DATA after the end of a request resets only that stream, with STREAM_CLOSED"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_data_on_half_closed_remote_stream_resets_only_that_stream",
+]
+
+[[behaviour]]
+name = "Frames a client still sends on a stream Sōzu reset are ignored, and the other streams complete"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_frames_after_our_rst_stream_are_ignored",
+  "sozu_lib::protocol::mux::h2::tests::frames_on_a_client_stream_sozu_reset_are_ignored",
+]
+
+[[behaviour]]
+name = "Frames a backend still sends on a stream Sōzu reset are ignored, and the connection stays up"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_trailer_after_the_reset_of_a_204_carrying_data_is_ignored",
+  "sozu_lib::protocol::mux::h2::tests::data_on_a_tracked_backend_stream_sozu_reset_is_ignored",
+  "sozu_lib::protocol::mux::h2::tests::frames_on_a_backend_stream_sozu_reset_are_ignored",
+]
+
+[[behaviour]]
+name = "DATA and trailers a client still sends on a refused stream are ignored, without another reset, a GOAWAY or a penalty"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_drain_with_a_refused_upload_carrying_trailers_ends_with_no_error",
+  "sozu_lib::protocol::mux::h2::tests::data_on_a_refused_stream_is_ignored_and_credited",
+  "sozu_lib::protocol::mux::h2::tests::trailers_on_a_refused_stream_are_ignored",
+]
+
+[[behaviour]]
+name = "A stream Sōzu reset or refused is still known as reset once it is gone, for a bounded number of streams"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::refused_streams_share_the_recently_reset_bound",
+  "sozu_lib::protocol::mux::h2_stream_table::tests::was_reset_locally_survives_removal_within_the_bound",
+]
+
+[[behaviour]]
+name = "The late frames tolerated on reset streams are tolerated for a bounded number of streams"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::refused_streams_share_the_recently_reset_bound",
+  "sozu_lib::protocol::mux::h2_stream_table::tests::reset_stream_allowances_stay_bounded",
+]
+
+[[behaviour]]
+name = "A refused stream whose header block is still arriving leaves the connection open and idle"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_discarded_field_block_still_in_flight_does_not_spin_the_loop_to_its_limit",
+]
+
+[[behaviour]]
+name = "A request the client cancels before its response does not disturb the other streams of its connection"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_rst_stream_per_stream_independence"]
+
+[[behaviour]]
+name = "New streams opened right after others were cancelled in the middle of their response never take the worker down"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_stranded_expect_write_peer_rst_survives_cancellation",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_stranded_expect_write_survives_cancellation",
+]
+
+[[behaviour]]
+name = "A stream reset for a malformed request gives its slot and buffers back, so the worker goes on serving this connection and new ones"
+tests = [
+  "sozu_e2e::tests::h2_stream_slot_tests::test_h2_malformed_requests_release_their_stream_slots",
+  "sozu_lib::protocol::mux::h2::tests::peer_provoked_reset_recycles_stream_slot",
+  "sozu_lib::protocol::mux::h2::tests::reset_of_an_unlinked_stream_recycles_its_slot",
+]
+
+[[behaviour]]
+name = "A stream reset for a content-length mismatch gives its slot and buffers back, so the worker goes on serving this connection and new ones"
+tests = [
+  "sozu_e2e::tests::h2_stream_slot_tests::test_h2_content_length_resets_release_their_stream_slots",
+  "sozu_lib::protocol::mux::h2::tests::content_length_reset_recycles_stream_slot",
+]
+
+[[behaviour]]
+name = "Streams the client cancelled give their buffers back at once while its connection stays open, so new clients are served"
+tests = [
+  "sozu_e2e::tests::h2_stream_slot_tests::test_h2_streams_the_client_cancelled_give_their_buffers_back",
+  "sozu_lib::protocol::mux::tests::a_session_hands_back_the_slots_of_the_streams_its_client_cancelled",
+]
+
+[[behaviour]]
+name = "Streams answered by a timeout give their buffers back at once"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_timeout_hands_back_the_slots_of_the_streams_it_answered",
+]
+
+[[behaviour]]
+name = "A connection ended by an oversized header block leaves no stream slot behind"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::an_oversized_header_block_ends_the_connection_without_refusing_its_stream",
+]
+
+[[behaviour]]
+name = "A stream answered before its request ended is released as soon as the client ends that request, with DATA or trailers"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_client_end_of_stream_after_a_complete_answer_recycles_the_stream",
+  "sozu_lib::protocol::mux::h2::tests::a_client_trailer_after_a_complete_answer_recycles_the_stream",
+]
+
+[[behaviour]]
+name = "A stream whose response ended in error before its request was complete is released once the client ends that request"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_response_ended_in_error_before_the_request_is_complete_recycles_its_slot",
+]
+
+[[behaviour]]
+name = "The end of a stream removes all its connection held for it, and nothing held for other streams"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::remove_evicts_every_cache_and_invalidates_matching_expect",
+  "sozu_lib::protocol::mux::h2_stream_table::tests::remove_on_absent_stream_reports_not_present_but_still_evicts_caches",
+  "sozu_lib::protocol::mux::h2_stream_table::tests::remove_only_invalidates_expect_referencing_the_removed_gid",
+]
+
+[[behaviour]]
+name = "A session keeps every stream slot that one of its connections still refers to"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::slots_named_is_one_past_the_highest_slot_the_table_names",
+  "sozu_lib::protocol::mux::tests::a_recycled_slot_a_stream_table_still_names_is_never_released",
+]
+
+[[behaviour]]
+name = "Giving back the buffers of ended streams never touches a stream still open"
+tests = [
+  "sozu_lib::protocol::mux::tests::releasing_idle_slots_never_moves_or_drops_an_open_stream",
+]
+
+[[behaviour]]
+name = "The streams of a connection are retried, resized and closed in ascending stream order"
+tests = [
+  "sozu_lib::protocol::mux::h2_stream_table::tests::streams_iterates_in_ascending_stream_id_order_whatever_the_insertion_order",
+]
+
+[[behaviour]]
+name = "A configuration reload applies to the next request of an open connection, not to the one in progress"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_listener_reload_between_two_streams_moves_only_the_second",
+]
+
+[[behaviour]]
+name = "A client that disconnects in the middle of an upload leaves the worker able to serve new connections"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_client_disconnect_mid_upload"]
+
+[[behaviour]]
+name = "A client that hangs up once its response is complete does not make the event loop spin"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_frontend_hangup_does_not_spin"]
+
+[[behaviour]]
+name = "However its frames are split and interleaved, a connection never has more open streams than configured, and those past the limit are refused with REFUSED_STREAM"
+tests = [
+  "h2_simulation::h2_concurrent_stream_ceiling_holds_under_adversarial_interleaving",
+  "h2_simulation::h2_simulation_replays_known_seed",
+  "h2_simulation::h2_simulation_seed_sweep",
+]

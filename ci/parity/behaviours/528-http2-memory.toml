@@ -1,0 +1,140 @@
+family = "HTTP/2, memory"
+note = "Buffers, copies and allocations."
+
+[[behaviour]]
+name = "A connection is refused when there is no memory for its header compression buffers"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_source_that_refuses_scratch_refuses_the_connection",
+]
+
+[[behaviour]]
+name = "When the buffer pool is exhausted or gone, a new buffer is refused without a panic or a wait"
+tests = [
+  "sozu_lib::protocol::mux::buffer_source::tests::a_pool_source_refuses_once_its_pool_is_exhausted",
+  "sozu_lib::protocol::mux::buffer_source::tests::a_pool_source_refuses_once_its_pool_is_gone",
+]
+
+[[behaviour]]
+name = "Reading stops while a full buffer of output waits for the peer and resumes once that output is sent or dropped"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_full_output_queue_stops_reading_until_it_drains",
+  "sozu_lib::protocol::mux::h2::tests::clearing_the_output_releases_the_read_cap",
+]
+
+[[behaviour]]
+name = "The ids of refused streams do not pile up in memory"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::refused_streams_keep_rst_sent_bounded_and_trip_the_glitch_budget",
+]
+
+[[behaviour]]
+name = "The queue of control frames stays bounded in memory and gives back a large allocation once it is sent"
+tests = [
+  "sozu_lib::protocol::mux::h2_output::tests::a_drained_queue_gives_back_a_large_allocation",
+  "sozu_lib::protocol::mux::h2_output::tests::a_queue_that_never_drains_stays_bounded",
+]
+
+[[behaviour]]
+name = "Sōzu's first HTTP/2 frames on a connection are queued without an allocation"
+tests = ["sozu_lib::protocol::mux::h2_output::tests::a_server_preface_stays_inline"]
+
+[[behaviour]]
+name = "A write pass on a warm connection allocates nothing"
+tests = ["sozu_lib::protocol::mux::h2::tests::a_warm_write_pass_allocates_nothing"]
+
+[[behaviour]]
+name = "The list that orders the streams of a write pass is reused, and shrunk once it is oversized"
+tests = [
+  "sozu_lib::protocol::mux::h2_scheduler::tests::end_pass_returns_the_order_buffer_for_reuse",
+  "sozu_lib::protocol::mux::h2_scheduler::tests::reclaim_idle_buffer_shrinks_an_oversized_order_buffer",
+]
+
+[[behaviour]]
+name = "Looking through the queued frames of a stream allocates nothing"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::holds_header_frame_finds_a_block_behind_other_frames",
+  "sozu_lib::protocol::mux::h2_transmit::tests::queued_data_payload_counts_only_data_payload_octets",
+]
+
+[[behaviour]]
+name = "The work done after a partial write grows linearly with the queued output, even for thousands of tiny frames"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::the_walk_is_linear_in_the_slices",
+]
+
+[[behaviour]]
+name = "No reference to a stream's buffer outlives the write it was made for"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::confirm_leaves_no_descriptor_for_the_next_round",
+]
+
+[[behaviour]]
+name = "Once a connection is warm, decoding or encoding a header block allocates nothing, Huffman strings included"
+tests = [
+  "sozu_lib::protocol::mux::hpack::tests::a_steady_state_block_allocates_nothing",
+  "sozu_lib::protocol::mux::hpack::tests::huffman_decoding_allocates_nothing",
+]
+
+[[behaviour]]
+name = "Decoded header names and values are handed over by reference, without a copy"
+tests = ["sozu_lib::protocol::mux::hpack::tests::the_callback_always_borrows"]
+
+[[behaviour]]
+name = "Routing a request to a kept backend connection allocates nothing"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_request_on_a_reused_backend_connection_allocates_nothing",
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_routed_request_on_a_reused_backend_connection_copies_no_cluster_id",
+]
+
+[[behaviour]]
+name = "The cluster id of a request is shared from the route to the backend connection, never copied"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_dial_moves_the_planned_cluster_id_into_the_backend_connection",
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::a_routed_request_on_a_reused_backend_connection_copies_no_cluster_id",
+]
+
+[[behaviour]]
+name = "Naming a backend the session already knows, on a request or a new connection, allocates nothing"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selector_tests::stamping_a_dialled_backend_allocates_nothing",
+  "sozu_lib::protocol::mux::tests::a_redial_of_an_interned_backend_allocates_nothing",
+]
+
+[[behaviour]]
+name = "The first backend connection of a session, its stream and its timer are stored without an allocation"
+tests = [
+  "sozu_lib::protocol::mux::router::backend_selection_order_tests::the_first_backend_connection_of_a_session_allocates_nothing",
+  "sozu_lib::protocol::mux::tests::a_new_backend_entry_in_the_reverse_index_is_sized_for_one_stream",
+  "sozu_lib::protocol::mux::tests::a_session_holds_its_frontend_and_first_backend_wheel_handles_without_allocating",
+]
+
+[[behaviour]]
+name = "The first request and the first backend of a session take room for one entry, not more"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_parsed_h1_request_queues_its_link_in_a_queue_sized_for_one",
+  "sozu_lib::protocol::mux::tests::the_first_interned_backend_sizes_the_registry_for_one",
+]
+
+[[behaviour]]
+name = "The memory a session takes for more streams on one backend, or for closed backends, is allocated once and reused"
+tests = [
+  "sozu_lib::protocol::mux::tests::a_second_stream_on_one_backend_spills_the_reverse_index_entry_once",
+  "sozu_lib::protocol::mux::tests::successive_dead_backends_reuse_one_dead_backend_list",
+]
+
+[[behaviour]]
+name = "Closing a session makes no extra system call to stop watching its backend sockets"
+tests = ["sozu_lib::protocol::mux::tests::close_leaves_backend_sockets_to_their_last_close"]
+
+[[behaviour]]
+name = "A session allocates nothing for its debug history until an event is recorded"
+tests = ["sozu_lib::protocol::mux::debug::tests::creating_a_debug_history_allocates_nothing"]
+
+[[behaviour]]
+name = "A request that arrives when the buffer pool is empty is refused alone with REFUSED_STREAM: its connection and the stream already open go on"
+tests = ["h2_simulation::h2_pool_exhaustion_mid_request_refuses_the_stream_not_the_connection"]
+
+[[behaviour]]
+name = "A release build records no debug history for a session, and allocates nothing for it"
+tests = ["crates/lib/src/protocol/mux/debug.rs::release_history_records_nothing"]
+gap = "This test only compiles without debug assertions, and no pull request tests a release build."
