@@ -1638,7 +1638,8 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - Action: on an established connection, for each stream linked to that backend, either send 504, or forcefully
   terminate, or keep draining — see the backend-token branch of `Mux::timeout_inner`. The
   timeout is re-armed there if the session stays alive to avoid the "immortal zombie"
-  state.
+  state. A backend that waits for its client is not late: a response already
+  received, or the tunnel behind a 101 (§7.7), is left to the frontend timeout.
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -1702,9 +1703,10 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    backend protocol error), after that iteration's check, and no socket
    event would bring the loop back to close the connection and answer the
    client. A dead backend the check keeps for the bytes it still has to
-   deliver (`Connection::has_buffer_pressure`) is not work: it waits for the
-   client to drain the stream buffer, which `Connection::try_resume_reading`
-   signals. Counting its HUP spun the loop to the budget whenever a slow
+   deliver, or for the tunnel behind a 101 (`Connection::has_buffer_pressure`),
+   is not work: it waits for the client to drain the stream buffer, which
+   `Connection::try_resume_reading` signals, or to take that 101 (§7.7).
+   Counting its HUP spun the loop to the budget whenever a slow
    client downloaded a response its backend had already sent whole and
    closed ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). Reaching
    the budget is a bug: `Mux::wait_for_client_at_loop_limit` increments
@@ -2006,6 +2008,26 @@ Without the check, a backend answering 101 to a plain request captured every
 later request of the client connection, whatever its cluster.
 `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests,
 §2.5 the h2c strip.
+
+The upgrade starts with the last byte of the 101, and over TLS with the last of
+its records. The client may have no room for them yet. Until it has, the backend
+is the other end of a tunnel to come (`kawa::response::holds_protocol_switch`)
+and nothing takes it away: not its own close, which may follow what it says
+behind its 101 (`Connection::has_buffer_pressure`), and neither its timeout nor
+the client's (`Mux::timeout_inner`). The client's bounds the wait. Let go, that
+backend left the client with a whole 101 and nobody behind it, and what it had
+said was lost.
+
+A timer can write that last byte too, since the kernel announces the room of a
+socket once a third of its buffer is free and takes bytes well before that.
+`Mux::timeout_inner` then answers `StateResult::Upgrade`, as `Mux::ready_inner`
+does. The session begins its `Pipe` there (`HttpSession::timeout`,
+`HttpsSession::timeout`) and asks to run at once (`ProxySession::needs_ready_pass`),
+because no event announces again what the peers already sent. Pinned by `the_backend_of_a_101_is_kept_until_the_client_has_it`
+and `a_timer_that_ends_a_101_hands_over_what_came_behind_it`
+(`crates/lib/src/protocol/mux/mod.rs`), by `a_timer_that_ends_a_101_begins_the_tunnel`
+(`crates/lib/src/http.rs`, and its twin in `crates/lib/src/https.rs`), and by the
+simulation `crates/testing/sim/tests/websocket_pipe_walk.rs`.
 
 A backend may answer its 101 before it took the whole request. The client uses the
 new protocol once its request is sent, so the end of that request goes through the
@@ -2659,7 +2681,8 @@ An H1 backend is not read ahead: kawa parses nothing past the interim head, so
 what the backend sent behind it, which may be the whole response, waits in the
 buffer (`kawa::response::holds_bytes_behind_interim_head`). It keeps the backend from
 being closed when it hangs up (`Connection::has_buffer_pressure`) and from
-being timed out: the client is what the stream waits for. An interim head that
+being timed out: the client is what the stream waits for. A 101 keeps its backend
+too, with or without bytes behind it (§7.7). An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
 bytes may fill the buffer. Once the interim head has left, nothing else moves
 them, and no room is left to read what follows: `ConnectionH1::poll_read_target` calls

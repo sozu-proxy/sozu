@@ -26,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kawa::response::{holds_bytes_behind_interim_head, holds_whole_response};
+use kawa::response::{
+    holds_bytes_behind_interim_head, holds_protocol_switch, holds_whole_response,
+};
 use mio::{Interest, Token, net::TcpStream};
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
@@ -5045,6 +5047,8 @@ impl<
             }
             // Second pass: end streams that were linked to backends.
             // This is done separately to avoid borrow conflicts on context.streams.
+            // The backend of a `101` stays: it is the other end of the tunnel that
+            // starts once the client has that head.
             let linked_streams: Vec<(GlobalStreamId, Token)> = self
                 .context
                 .streams
@@ -5053,6 +5057,7 @@ impl<
                 .filter_map(|(id, stream)| {
                     if let StreamState::Linked(back_token) = stream.state
                         && !waiting_on_backend.contains(&id)
+                        && !holds_protocol_switch(&stream.back)
                     {
                         Some((id, back_token))
                     } else {
@@ -5158,16 +5163,16 @@ impl<
                 let settled = holds_whole_response(&self.context.streams[stream_id].back)
                     || self.context.streams[stream_id].back.is_error();
                 let stream = &self.context.streams[stream_id];
-                if !settled
-                    && (holds_bytes_behind_interim_head(&stream.back)
-                        || (stream.back.consumed
-                            && response_waits_on_client(stream, front_pending_write)))
-                {
+                let waits_on_client = holds_bytes_behind_interim_head(&stream.back)
+                    || (stream.back.consumed
+                        && response_waits_on_client(stream, front_pending_write));
+                if holds_protocol_switch(&stream.back) || (!settled && waits_on_client) {
                     // Sōzu holds response bytes the client has not taken, so
                     // it stopped reading this backend itself: the backend is
                     // not inactive, the client is slow. The frontend timeout
                     // bounds that; cutting here truncated a large download to
-                    // a client that paused longer than `back_timeout`.
+                    // a client that paused longer than `back_timeout`, and
+                    // left nobody behind the `101` of an upgrade.
                     trace!(
                         "{} backend timeout while stream {} waits on the client, deferring to front_timeout",
                         log_module_context!(),
@@ -5767,6 +5772,44 @@ pub(crate) mod test_support {
         fn get_answers(&self) -> &Rc<RefCell<HttpAnswers>> {
             &self.answers
         }
+    }
+
+    /// A backend agrees to an upgrade, and says `hello` at once.
+    pub(crate) const SWITCH: &[u8] =
+        b"HTTP/1.1 101 OK\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nhello";
+
+    /// Give the only stream of `mux` a backend that sent [`SWITCH`], whose head
+    /// the client began to take. The peer of that backend must outlive the
+    /// session.
+    pub(crate) fn hold_a_switch<Front, L>(mux: &mut Mux<Front, L>) -> std::net::TcpStream
+    where
+        Front: SocketHandler,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let back_timeout = Duration::from_secs(30);
+        let (mut backend, peer) = super::tests::test_backend_connection(mux, back_timeout);
+        let Connection::H1(h1) = &mut backend else {
+            unreachable!("new_h1_client builds an H1 connection")
+        };
+        h1.stream = Some(0);
+        super::tests::mark_connected(h1);
+        mux.router.backends.insert(Token(1), backend);
+        mux.context.link_stream(0, Token(1));
+
+        let stream = &mut mux.context.streams[0];
+        stream.context.upgrade_requested = true;
+        stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+        stream.back.clear();
+        stream.back.storage.space()[..SWITCH.len()].copy_from_slice(SWITCH);
+        stream.back.storage.fill(SWITCH.len());
+        kawa::h1::parse(&mut stream.back, &mut kawa::h1::NoCallbacks);
+        stream.back.consumed = true;
+        assert!(holds_protocol_switch(&stream.back));
+        mux.frontend
+            .readiness_mut()
+            .interest
+            .insert(Ready::WRITABLE);
+        peer
     }
 
     /// Whether the epoll instance behind `epoll` watches descriptor `fd`,
@@ -8931,7 +8974,7 @@ mod tests {
 
     /// Move a client connection built `Connecting` to `Connected`, as the
     /// WRITABLE edge of an established dial does in `Mux::ready_inner`.
-    fn mark_connected(h1: &mut H1Shell<SessionTcpStream>) {
+    pub(super) fn mark_connected(h1: &mut H1Shell<SessionTcpStream>) {
         let Position::Client(_, _, status) = &mut h1.position else {
             unreachable!("a backend connection is in client position")
         };
@@ -8998,10 +9041,14 @@ mod tests {
 
     /// An H1 backend connection on a live loopback socket, plus the peer the
     /// caller must keep alive.
-    fn test_backend_connection<Front: SocketHandler>(
-        mux: &mut Mux<Front, test_support::TestListener>,
+    pub(super) fn test_backend_connection<Front, L>(
+        mux: &mut Mux<Front, L>,
         duration: Duration,
-    ) -> (Connection<SessionTcpStream>, std::net::TcpStream) {
+    ) -> (Connection<SessionTcpStream>, std::net::TcpStream)
+    where
+        Front: SocketHandler,
+        L: ListenerHandler + L7ListenerHandler,
+    {
         let (backend_socket, backend_peer) = connected_socket();
         let backend_address = "127.0.0.1:2".parse().expect("backend address must parse");
         let backend = Rc::new(RefCell::new(Backend::new(
@@ -9639,6 +9686,123 @@ mod tests {
                 !survives_its_front_timeout(&mut mux),
                 "kept a client that takes nothing, {case}"
             );
+        }
+    }
+
+    /// An H1 session whose client has no room for the `101` it holds. That head
+    /// waits in the stream or, over TLS, behind the socket, which takes that much.
+    /// The peer sockets must outlive the session.
+    fn h1_mux_holding_a_switch(
+        pool: &Rc<RefCell<Pool>>,
+        tls: bool,
+    ) -> (
+        Mux<MeteredSocket, test_support::TestListener>,
+        [std::net::TcpStream; 2],
+    ) {
+        let (mut mux, client) = h1_mux_holding_a_page(pool, tls, false);
+        let backend = test_support::hold_a_switch(&mut mux);
+        let blocked = pass(&mut mux, Token(0), Ready::WRITABLE);
+        assert_eq!(blocked, SessionResult::Continue, "premise: it has no room");
+        assert_eq!(
+            mux.context.streams[0].back.is_completed(),
+            tls,
+            "premise: TLS takes the whole head, and the kernel does not"
+        );
+        (mux, [client, backend])
+    }
+
+    /// Give `mux` an event and let it run.
+    fn pass(
+        mux: &mut Mux<MeteredSocket, test_support::TestListener>,
+        token: Token,
+        event: Ready,
+    ) -> SessionResult {
+        mux.update_readiness(token, event);
+        mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        )
+    }
+
+    /// The backend of a `101` is the other end of the tunnel that begins once
+    /// the client has that head. A client slow to make room for it does not lose
+    /// that backend, whether the backend left in the meantime or a timer
+    /// elapsed: let go, the client got its `101` with nobody behind it, and what
+    /// the backend had said was lost.
+    ///
+    /// TO SEE THIS RED: drop `holds_protocol_switch` from
+    /// `Connection::has_buffer_pressure`, from the backend branch of
+    /// `Mux::timeout_inner`, or from the second pass of its frontend branch.
+    /// Each fails the case of its own.
+    #[test]
+    fn the_backend_of_a_101_is_kept_until_the_client_has_it() {
+        for tls in [false, true] {
+            for meanwhile in [
+                "the backend leaves",
+                "its timer elapses",
+                "the client's does",
+            ] {
+                let case = format!("{meanwhile}, tls: {tls}");
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+                let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+                match meanwhile {
+                    "the backend leaves" => assert_eq!(
+                        pass(&mut mux, Token(1), Ready::HUP),
+                        SessionResult::Continue,
+                        "{case}"
+                    ),
+                    "its timer elapses" => {
+                        let backend = mux.router.backends.get_mut(&Token(1));
+                        let backend = backend.expect("the backend is still there");
+                        park_backend_deadline(backend, Instant::now() - Duration::from_millis(1));
+                        mux.reschedule();
+                        let result = mux.timeout(Token(1), &mut SessionMetrics::new(None));
+                        assert_eq!(result, StateResult::Continue, "{case}");
+                    }
+                    _ => {
+                        front_timeout_elapsed(&mut mux);
+                        mux.frontend.socket_handler_mut().room = 1;
+                        assert!(survives_its_front_timeout(&mut mux), "{case}");
+                    }
+                }
+                assert_eq!(
+                    mux.context.streams[0].state,
+                    StreamState::Linked(Token(1)),
+                    "{case}"
+                );
+                assert!(mux.router.backends.contains_key(&Token(1)), "{case}");
+
+                mux.frontend.socket_handler_mut().room = 1_000;
+                assert_eq!(
+                    pass(&mut mux, Token(0), Ready::WRITABLE),
+                    SessionResult::Upgrade,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The kernel announces the room of a client once a third of its buffer is
+    /// free, so the last bytes of a `101` can leave with a timer. The tunnel
+    /// begins there as it does behind a WRITABLE event, with what the backend
+    /// already said.
+    ///
+    /// TO SEE THIS RED: answer `StateResult::CloseSession` for a
+    /// `MuxResult::Upgrade` in the write loop of `Mux::timeout_inner`.
+    #[test]
+    fn a_timer_that_ends_a_101_hands_over_what_came_behind_it() {
+        for tls in [false, true] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, _peers) = h1_mux_holding_a_switch(&pool, tls);
+            front_timeout_elapsed(&mut mux);
+            mux.frontend.socket_handler_mut().room = 1_000;
+
+            let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+            assert_eq!(result, StateResult::Upgrade, "tls: {tls}");
+            let stream = &mux.context.streams[0];
+            assert_eq!(stream.state, StreamState::Linked(Token(1)), "tls: {tls}");
+            assert_eq!(stream.back.storage.unparsed_data(), b"hello", "tls: {tls}");
         }
     }
 

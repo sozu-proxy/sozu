@@ -359,8 +359,8 @@ impl HttpSession {
             // The state stays FailedUpgrade, but the Session should be closed right after
             None => {
                 // On failure `take()` left a FailedUpgrade placeholder behind;
-                // the caller (`ready`) must close the session on the returned
-                // `true`, so we do not run the still-open invariant sweep here.
+                // the caller must close the session on the returned `true`, so we
+                // do not run the still-open invariant sweep here.
                 debug_assert!(
                     self.state.failed(),
                     "a failed upgrade must leave the session in FailedUpgrade"
@@ -681,12 +681,22 @@ impl ProxySession for HttpSession {
     }
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
-        let state_result = self.state.timeout(token, &mut self.metrics);
-        state_result == StateResult::CloseSession
+        match self.state.timeout(token, &mut self.metrics) {
+            // The last write of a timer can be the one that gives a client the end
+            // of its `101`.
+            StateResult::Upgrade => self.upgrade(),
+            state_result => state_result == StateResult::CloseSession,
+        }
     }
 
     fn needs_ready_pass(&self) -> bool {
-        matches!(&self.state, HttpStateMachine::Mux(mux) if mux.needs_ready_pass())
+        match &self.state {
+            HttpStateMachine::Mux(mux) => mux.needs_ready_pass(),
+            // A timer of a tunnel closes the session, so this one began with the
+            // timer: it has yet to look at what the mux left it.
+            HttpStateMachine::WebSocket(_) => true,
+            _ => false,
+        }
     }
 
     fn yielded(&mut self) -> bool {
@@ -2382,6 +2392,7 @@ mod tests {
         },
         response::{Backend, HttpFrontend},
     };
+    use crate::turn::{self, AfterRun};
 
     /// Regression for sozu-proxy/sozu#1418: `get_h2_flood_config` built
     /// `H2FloodConfig` with a raw struct literal, so `H2FloodConfig::new`'s
@@ -3212,6 +3223,72 @@ mod tests {
             .expect("the valid prefix alone must apply");
         assert_eq!(listener.config.front_timeout, 99);
         assert_eq!(listener.config.sozu_id_header.as_deref(), Some("X-Edge-Id"));
+    }
+
+    /// The kernel announces the room of a client once a third of its buffer is
+    /// free, so its last bytes of a `101` can leave with a timer. The tunnel begins
+    /// there, and relays at once what the backend already said: no event will
+    /// announce it again.
+    ///
+    /// To SEE THIS RED: in `HttpSession::timeout`, close on `CloseSession` and
+    /// ignore the rest, or take the tunnel out of `HttpSession::needs_ready_pass`.
+    #[test]
+    fn a_timer_that_ends_a_101_begins_the_tunnel() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let crate::testing::ServerParts {
+            registry,
+            sessions,
+            pool,
+            backends,
+            ..
+        } = crate::testing::prebuild_server(4, 16_384, false)
+            .expect("test server parts must build");
+        let address = SocketAddress::new_v4(127, 0, 0, 1, crate::testing::provide_port());
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test listener config must build");
+        let listener = HttpListener::new(config, Token(10)).expect("test listener must build");
+        let held_pool = Rc::downgrade(&pool);
+        let proxy = HttpProxy::new(registry, sessions, pool, Rc::clone(&backends));
+        let (front, mut client) = mux::test_support::connected_socket();
+        let front_timeout = Duration::from_secs(60);
+        let mut session = HttpSession::new(
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+            front_timeout,
+            Duration::from_secs(10),
+            false,
+            false,
+            Rc::new(RefCell::new(listener)),
+            held_pool,
+            Rc::new(RefCell::new(proxy)),
+            backends,
+            address.into(),
+            front,
+            address.into(),
+            Token(0),
+            Duration::ZERO,
+        )
+        .expect("test session must build");
+        let HttpStateMachine::Mux(mux) = &mut session.state else {
+            unreachable!("a session on a plain listener begins with its mux")
+        };
+        let _backend = mux::test_support::hold_a_switch(mux);
+
+        let session: turn::SharedSession = Rc::new(RefCell::new(session));
+        clock.advance(front_timeout + Duration::from_secs(1));
+        assert_eq!(turn::expire(&session, Token(0)), AfterRun::Run);
+        assert_eq!(turn::run(&session), AfterRun::Wait);
+
+        client
+            .set_nonblocking(false)
+            .and_then(|()| client.set_read_timeout(Some(Duration::from_secs(5))))
+            .expect("the client must wait for its bytes, and not for ever");
+        let mut received = vec![0; mux::test_support::SWITCH.len()];
+        client
+            .read_exact(&mut received)
+            .expect("the client must get its 101 and what the backend said");
+        assert_eq!(received, mux::test_support::SWITCH);
     }
 
     /// A closed session issues no `EPOLL_CTL_DEL` for its front socket: the

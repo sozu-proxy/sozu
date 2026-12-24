@@ -37,9 +37,8 @@
 //! # What it does not see
 //!
 //! The handshake of TLS, and what the multiplexer does with a request that is no upgrade:
-//! a client that gets another answer than 101 is only followed to its end. The same goes
-//! for a client whose upgrade is still going on when a timer elapses. A backend accepts at
-//! once.
+//! a client that gets another answer than 101 is only followed to its end. A backend
+//! accepts at once.
 
 use std::{
     cell::{Cell, RefCell},
@@ -72,7 +71,6 @@ use sozu_lib::{
     protocol::{
         Pipe, SessionState,
         mux::{self, Mux, MuxSetup},
-        pipe::UpgradeError,
     },
     retry::RetryPolicy,
     server::SessionManager,
@@ -764,8 +762,6 @@ struct Session {
     held_records: bool,
     /// Whether the client ended TLS, and the pipe was not told.
     missed_the_end: bool,
-    /// Whether a timer elapsed while the multiplexer had the session.
-    is_late: bool,
 }
 
 impl Session {
@@ -795,16 +791,8 @@ impl Session {
         backend.is_some_and(|who| world.peers[who].first != (0, 0))
     }
 
-    fn backend_left(&self) -> bool {
-        let proxy = self.proxy.borrow();
-        let world = proxy.world.borrow();
-        let backend = world.backend_of(self.client);
-        backend.is_some_and(|who| world.peers[who].is_over())
-    }
-
-    /// Give the connections to a pipe. The answer says whether the session is over, because
-    /// there is none for the backend any more.
-    fn upgrade(&mut self) -> bool {
+    /// Give the connections to a pipe.
+    fn upgrade(&mut self) {
         let State::Mux(mut mux) = std::mem::replace(&mut self.state, State::Between) else {
             unreachable!("only a multiplexer lets an upgrade pass");
         };
@@ -830,18 +818,13 @@ impl Session {
         };
         let pipe = match Pipe::from_mux(*mux, protocol, &proxy) {
             Ok(pipe) => pipe,
-            Err(UpgradeError::NotLinked) if self.is_late || self.backend_left() => {
-                sometimes!(true, LATE);
-                return true;
-            }
-            Err(error) => panic!("client {}: {error}", self.client),
+            Err(error) => panic!("client {} has its 101, and no pipe: {error}", self.client),
         };
         self.before = Some(before);
         self.state = State::Pipe(Box::new(pipe));
         let world = &self.proxy.borrow().world;
         let note = Event::Upgraded(self.client, before);
         world.borrow_mut().notes.push(note);
-        false
     }
 }
 
@@ -861,8 +844,7 @@ impl ProxySession for Session {
             match result {
                 SessionResult::Close => return true,
                 SessionResult::Continue => return false,
-                SessionResult::Upgrade if self.upgrade() => return true,
-                SessionResult::Upgrade => {}
+                SessionResult::Upgrade => self.upgrade(),
             }
         }
     }
@@ -912,20 +894,27 @@ impl ProxySession for Session {
     }
 
     fn timeout(&mut self, token: Token) -> bool {
+        let is_waiting = self.before.is_none() && self.passed().back_read >= RESPONSE.len();
+        sometimes!(is_waiting && token == self.token, SLOW_CLIENT);
+        sometimes!(is_waiting && token != self.token, SLOW_FOR_BACKEND);
         let metrics = &mut self.metrics;
         let result = match &mut self.state {
-            State::Mux(mux) => {
-                self.is_late = true;
-                mux.timeout(token, metrics)
-            }
+            State::Mux(mux) => mux.timeout(token, metrics),
             State::Pipe(pipe) => pipe.timeout(token, metrics),
             State::Between => unreachable!("no timer fires in the middle of an upgrade"),
         };
+        if result == StateResult::Upgrade {
+            self.upgrade();
+        }
         result == StateResult::CloseSession
     }
 
     fn needs_ready_pass(&self) -> bool {
-        matches!(&self.state, State::Mux(mux) if mux.has_pending_backend_failure())
+        match &self.state {
+            State::Mux(mux) => mux.needs_ready_pass(),
+            State::Pipe(_) => true,
+            State::Between => unreachable!("a timer does not stop in the middle of an upgrade"),
+        }
     }
 
     fn yielded(&mut self) -> bool {
@@ -1082,7 +1071,8 @@ const RESPONDED: &str = "a backend left, and the rest of what it sent was handed
 const BLOCKED: &str = "a session holds bytes for a peer without room";
 const SEALED: &str = "a session holds records, and nothing else, for a client without room";
 const MISSED_THE_END: &str = "a client ended TLS with its request, and its pipe does not know";
-const LATE: &str = "a client gets the end of its 101 once the multiplexer let its backend go";
+const SLOW_CLIENT: &str = "the timer of a client elapses, and its 101 is on its way";
+const SLOW_FOR_BACKEND: &str = "the timer of a backend elapses, and its 101 waits for the client";
 const IDLE: &str = "a session closes because nothing moves";
 const DAMAGED: &str = "a session closes on a record that it cannot open";
 const TOLD: &str = "a client is told the end of TLS";
@@ -1166,7 +1156,6 @@ impl Worker {
             before: None,
             held_records: false,
             missed_the_end: false,
-            is_late: false,
         }));
         let entry = self.proxy.borrow().add_session(session.clone());
         assert_eq!(entry, token, "the session gets the token that is watched");
@@ -1252,6 +1241,11 @@ impl Worker {
         cx.record(Event::Read { client, host });
     }
 
+    fn sleep(&self, cx: &mut Cx<'_, Self>) {
+        self.event_loop.sleep(cx.rng());
+        cx.record(Event::Now(self.now()));
+    }
+
     /// One turn of the event loop. The answer says whether there was an event.
     fn turn(&mut self, cx: &mut Cx<'_, Self>) -> bool {
         let event_loop = Rc::clone(&self.event_loop);
@@ -1270,6 +1264,10 @@ impl Worker {
         };
         for _ in 0..cx.rng().below(100) {
             let moved = self.world.borrow_mut().greet(client, &self.network);
+            // A peer that takes its time: a timer elapses in the middle of the upgrade.
+            if cx.rng().chance(1, 30) {
+                self.sleep(cx);
+            }
             let served = self.turn(cx);
             if !(moved || served) || !self.live.get(&client).is_some_and(waits) {
                 break;
@@ -1321,7 +1319,7 @@ impl Worker {
         }
         self.check_accounts(client, &live, was_pipe, over, cause);
         if over {
-            self.judge(client, &live, cause, cx);
+            self.judge(client, &live, was_pipe, cause, cx);
         } else {
             self.live.insert(client, live);
         }
@@ -1379,7 +1377,14 @@ impl Worker {
     }
 
     /// Compare the end of a session with what its peers did.
-    fn judge(&mut self, client: usize, live: &Live, cause: Cause, cx: &mut Cx<'_, Self>) {
+    fn judge(
+        &mut self,
+        client: usize,
+        live: &Live,
+        was_pipe: bool,
+        cause: Cause,
+        cx: &mut Cx<'_, Self>,
+    ) {
         let session = live.session.borrow();
         let Seen {
             holds_records,
@@ -1394,20 +1399,29 @@ impl Worker {
         let backend = world.backend_of(client).map(|who| &world.peers[who]);
         let backend_left = backend.is_some_and(Peer::is_over);
         let front = self.network.connection(peer.id);
-        let since = session.before.map(|before| session.passed().since(before));
+        let passed = session.passed();
+        let since = session.before.map(|before| passed.since(before));
+        let is_agreed = passed.back_read >= RESPONSE.len();
 
         let because = match (cause, since) {
             (Cause::Kill, _) => "the worker was told to",
-            (Cause::Timer(_), None) => "nobody finished the upgrade",
-            (_, None) => {
-                let is_answered = session.passed().front_written > 0;
+            (Cause::Timer(token), None) => {
                 assert!(
-                    peer.is_over() || peer.damaged || backend_left || is_answered,
-                    "client {client} is closed before its pipe began, and nobody left"
+                    token == session.token || !is_agreed,
+                    "client {client} is closed for the silence of a backend that agreed"
+                );
+                "nobody finished the upgrade"
+            }
+            (_, None) => {
+                let is_refused = backend_left || passed.front_written > 0;
+                assert!(
+                    peer.is_over() || peer.damaged || is_refused && !is_agreed,
+                    "client {client} is closed before its pipe began, and did not leave"
                 );
                 "a peer left during the upgrade"
             }
-            (Cause::Timer(token), Some(_)) => {
+            // A pipe that begins with a timer of the multiplexer has the whole of its own.
+            (Cause::Timer(token), Some(_)) if was_pipe => {
                 let timeout = match token == session.token {
                     true => self.front_timeout,
                     false => self.back_timeout,
@@ -1543,10 +1557,8 @@ impl Worker {
                     "{sleeps}, before its pipe began"
                 );
                 assert!(!peer.reset, "{sleeps}, and it reset the connection");
-                // A timer of the multiplexer that writes the end of a 101 forgets the
-                // upgrade: `StateResult::Upgrade` means nothing to an HTTP session.
                 assert!(
-                    !peer.is_upgraded() || session.is_late,
+                    !peer.is_upgraded(),
                     "{sleeps}, and it has its 101 and no pipe"
                 );
                 continue;
@@ -1841,8 +1853,7 @@ impl Model for Worker {
                 self.turn(cx);
             }
             Action::Wait => {
-                self.event_loop.sleep(cx.rng());
-                cx.record(Event::Now(self.now()));
+                self.sleep(cx);
                 self.turn(cx);
             }
             Action::Rest => self.rest(cx),
@@ -1932,7 +1943,8 @@ impl Model for Worker {
             BLOCKED,
             SEALED,
             MISSED_THE_END,
-            LATE,
+            SLOW_CLIENT,
+            SLOW_FOR_BACKEND,
             IDLE,
             DAMAGED,
             TOLD,
