@@ -753,9 +753,13 @@ model.
    queued datagram that then hits a hard send error (`ECONNREFUSED` from a
    pending ICMP error, say) is popped and counted as
    `udp.datagrams.dropped.send_error` by `WriteQueue::drain`, the same counter
-   the immediate send paths move for that error. A client-return queue whose
-   listener socket is handed off is discarded, not carried over, and counted
-   as `udp.datagrams.dropped.unknown_flow` (the SCM fd hand-off note in §11). Writable re-arm
+   the immediate send paths move for that error. A queue whose socket is gone is
+   discarded and each datagram in it counted as
+   `udp.datagrams.dropped.unknown_flow`: the upstream queue of a flow that closes
+   (`on_close_flow`), and the client-return queue of a listener that hands its
+   socket over (the SCM fd hand-off note in §11) or stops (`close_all_flows`). So is
+   a reply that finds no listener socket (`on_send_to_client`). Every loss on the way
+   out goes through `count_egress_drops` (`udp.rs`), once. Writable re-arm
    (`arm_upstream_writable` / `drain_upstream_queue`; client side
    `arm_client_writable` / `drain_client_queue`; all `udp.rs`) is the UDP analog
    of `signal_pending_write` on the edge-triggered loop.

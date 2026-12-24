@@ -212,6 +212,31 @@ enum SendOutcome {
     Dropped,
 }
 
+/// Why a datagram that the core had accepted was lost on its way out.
+#[derive(Clone, Copy, Debug)]
+enum EgressDrop {
+    /// The bounded write queue of its socket was full.
+    WriteQueueFull,
+    /// Its socket refused it with a hard error.
+    SendError,
+    /// The flow or the socket that had to carry it is gone.
+    SocketGone,
+}
+
+/// Count `datagrams` lost on their way out for `reason`. Every loss after the
+/// core has accepted a datagram goes through here, once.
+fn count_egress_drops(reason: EgressDrop, datagrams: usize) {
+    if datagrams == 0 {
+        return;
+    }
+    let counter = match reason {
+        EgressDrop::WriteQueueFull => names::udp::DROPPED_WQ_FULL,
+        EgressDrop::SendError => names::udp::DROPPED_SEND_ERROR,
+        EgressDrop::SocketGone => names::udp::DROPPED_UNKNOWN_FLOW,
+    };
+    count!(counter, datagrams as i64);
+}
+
 /// A bounded FIFO of datagrams awaiting a writable socket. The egress fast path
 /// (a `send`/`send_to` that succeeds immediately) never touches this; it is only
 /// engaged when the kernel send buffer is full (`WouldBlock`). On overflow the
@@ -246,9 +271,10 @@ impl WriteQueue {
         self.queue.len()
     }
 
-    /// Drop every queued datagram and return how many there were, so the
-    /// caller can count them. Used when the socket the queue was waiting on is
-    /// gone (see `UdpProxy::give_back_listeners`).
+    /// Drop every queued datagram because the socket the queue was waiting on
+    /// is gone, and return how many there were, for the caller to count
+    /// (`EgressDrop::SocketGone`).
+    #[must_use]
     fn discard(&mut self) -> usize {
         let discarded = self.queue.len();
         self.queue.clear();
@@ -290,7 +316,7 @@ impl WriteQueue {
                 }
                 SendOutcome::Dropped => {
                     self.queue.pop_front();
-                    incr!(names::udp::DROPPED_SEND_ERROR);
+                    count_egress_drops(EgressDrop::SendError, 1);
                 }
                 SendOutcome::WouldBlock => break,
             }
@@ -2022,13 +2048,13 @@ impl UdpListenerSession {
         let token = flow.and_then(|f| self.flow_to_upstream.get(&f).copied());
         let Some(token) = token else {
             // No resolved flow / upstream socket: this is not a queue-full drop.
-            incr!(names::udp::DROPPED_UNKNOWN_FLOW);
+            count_egress_drops(EgressDrop::SocketGone, 1);
             return;
         };
         let Some(socket) = self.upstream_sockets.get(&token) else {
             // Socket already gone (flow closed mid-drain): unknown-flow, not
             // queue-full.
-            incr!(names::udp::DROPPED_UNKNOWN_FLOW);
+            count_egress_drops(EgressDrop::SocketGone, 1);
             return;
         };
         // If a queue is already backed up for this flow, preserve FIFO order —
@@ -2039,7 +2065,7 @@ impl UdpListenerSession {
         {
             if !q.push(transmit.dst, transmit.payload) {
                 debug!("{} upstream write queue full, dropping", log_context!(self));
-                incr!(names::udp::DROPPED_WQ_FULL);
+                count_egress_drops(EgressDrop::WriteQueueFull, 1);
             }
             return;
         }
@@ -2056,13 +2082,13 @@ impl UdpListenerSession {
                     self.arm_upstream_writable(token);
                 } else {
                     debug!("{} upstream write queue full, dropping", log_context!(self));
-                    incr!(names::udp::DROPPED_WQ_FULL);
+                    count_egress_drops(EgressDrop::WriteQueueFull, 1);
                 }
             }
             Err(e) => {
                 debug!("{} upstream send error: {}", log_context!(self), e);
                 // Hard send error (e.g. ECONNREFUSED), not a queue-full drop.
-                incr!(names::udp::DROPPED_SEND_ERROR);
+                count_egress_drops(EgressDrop::SendError, 1);
             }
         }
     }
@@ -2109,6 +2135,7 @@ impl UdpListenerSession {
         let socket = self.upstream_sockets.get(&token);
         let Some(socket) = socket else {
             // Socket gone (flow closed mid-drain): discard the queue.
+            count_egress_drops(EgressDrop::SocketGone, queue.discard());
             return;
         };
         let emptied = queue.drain(|_dst, payload| match socket.send(payload) {
@@ -2130,13 +2157,16 @@ impl UdpListenerSession {
         if !self.client_write_queue.is_empty() {
             if !self.client_write_queue.push(transmit.dst, transmit.payload) {
                 debug!("{} client write queue full, dropping", log_context!(self));
-                incr!(names::udp::DROPPED_WQ_FULL);
+                count_egress_drops(EgressDrop::WriteQueueFull, 1);
             }
             return;
         }
         let send_result = {
             let listener = self.listener.borrow();
             let Some(socket) = listener.socket.as_ref() else {
+                // The listener handed its socket over and its flows went on
+                // (`UdpProxy::give_back_listeners`): the reply cannot leave.
+                count_egress_drops(EgressDrop::SocketGone, 1);
                 return;
             };
             socket.send_to(&transmit.payload, transmit.dst)
@@ -2150,13 +2180,13 @@ impl UdpListenerSession {
                     self.arm_client_writable();
                 } else {
                     debug!("{} client write queue full, dropping", log_context!(self));
-                    incr!(names::udp::DROPPED_WQ_FULL);
+                    count_egress_drops(EgressDrop::WriteQueueFull, 1);
                 }
             }
             Err(e) => {
                 debug!("{} client send_to error: {}", log_context!(self), e);
                 // Hard send_to error, not a queue-full drop.
-                incr!(names::udp::DROPPED_SEND_ERROR);
+                count_egress_drops(EgressDrop::SendError, 1);
             }
         }
     }
@@ -2204,21 +2234,19 @@ impl UdpListenerSession {
     }
 
     /// Drop the client-return queue because the listener socket it was waiting
-    /// on has left (`UdpProxy::give_back_listeners`), counting each datagram.
+    /// on has left (`UdpProxy::give_back_listeners`) or leaves with the
+    /// listener ([`close_all_flows`](Self::close_all_flows)), counting each
+    /// datagram.
     ///
     /// A queued reply is lost with its socket, as when `send_to` hits a hard
     /// error, and the counter is the one the egress paths already use for a
     /// socket that is gone (`udp.datagrams.dropped.unknown_flow`, see
     /// `UdpListenerSession::on_send_to_backend`), once per datagram. Only the
     /// reason counter moves, as for every shell-side egress drop. Nothing here
-    /// touches the registry: the socket has already been taken from the
-    /// listener and its caller deregisters it, so there is no WRITABLE
-    /// interest left to disarm.
+    /// touches the registry: the caller deregisters the socket, so there is no
+    /// WRITABLE interest left to disarm.
     fn discard_client_queue(&mut self) {
-        let discarded = self.client_write_queue.discard();
-        if discarded > 0 {
-            count!(names::udp::DROPPED_UNKNOWN_FLOW, discarded as i64);
-        }
+        count_egress_drops(EgressDrop::SocketGone, self.client_write_queue.discard());
         debug_assert!(
             self.client_write_queue.is_empty(),
             "a discarded client-return queue must be empty"
@@ -2228,25 +2256,19 @@ impl UdpListenerSession {
     /// Drain the client-return write queue on a listener writable event. Re-sends
     /// in FIFO order until `WouldBlock` or empty; on empty, drops WRITABLE.
     fn drain_client_queue(&mut self) {
-        let mut queue = std::mem::replace(&mut self.client_write_queue, WriteQueue::new(0));
-        let emptied = {
-            let listener = self.listener.borrow();
-            let Some(socket) = listener.socket.as_ref() else {
-                // Listener socket gone: discard the queue and restore an empty one.
-                self.client_write_queue = WriteQueue::new(CLIENT_WRITE_QUEUE_CAP);
-                return;
-            };
-            queue.drain(|dst, payload| match socket.send_to(payload, *dst) {
-                Ok(_) => SendOutcome::Sent,
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
-                Err(_) => SendOutcome::Dropped,
-            })
-        };
-        // Restore the (possibly still-backed-up) queue; preserve its capacity.
-        queue.cap = CLIENT_WRITE_QUEUE_CAP;
-        self.client_write_queue = queue;
-        if emptied {
-            self.disarm_client_writable();
+        let emptied = self.listener.borrow().socket.as_ref().map(|socket| {
+            self.client_write_queue
+                .drain(|dst, payload| match socket.send_to(payload, *dst) {
+                    Ok(_) => SendOutcome::Sent,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => SendOutcome::WouldBlock,
+                    Err(_) => SendOutcome::Dropped,
+                })
+        });
+        match emptied {
+            Some(true) => self.disarm_client_writable(),
+            Some(false) => {}
+            // The listener handed its socket over.
+            None => self.discard_client_queue(),
         }
     }
 
@@ -2305,8 +2327,12 @@ impl UdpListenerSession {
             }
             // Drop any queued (un-drained) forward datagrams with the socket so
             // the per-flow queue cannot leak; gauge correctness is preserved
-            // because the queue holds bytes, not flow-count state.
-            self.upstream_write_queues.remove(&token);
+            // because the queue holds bytes, not flow-count state. With
+            // `requests` a datagram can be queued by the drain that closes its
+            // flow, so this is a loss that ordinary traffic can meet.
+            if let Some(mut queue) = self.upstream_write_queues.remove(&token) {
+                count_egress_drops(EgressDrop::SocketGone, queue.discard());
+            }
             self.upstream_to_flow.remove(&token);
             self.sessions.borrow_mut().slab.try_remove(token.0);
             // On close, all per-flow maps drop the flow together: neither
@@ -2427,6 +2453,9 @@ impl UdpListenerSession {
                 let _ = timer.borrow_mut().cancel_timeout(&handle);
             });
         }
+        // Every caller takes the listener out of service with its socket, so
+        // no writable event will drain the replies that wait for it.
+        self.discard_client_queue();
     }
 }
 
@@ -2476,11 +2505,9 @@ impl ProxySession for UdpListenerSession {
         // (`close_all_flows` already ran) the manager has no live flows, so this
         // is a cheap no-op. Also cancels the residual idle timer.
         self.close_all_flows(clock::now());
-        // Any leftover egress queues / shell maps are dropped here (the per-flow
-        // ones were already freed by the manager-driven close above; this only
-        // resets the client-return queue, which is not flow-state).
+        // Any leftover shell maps are dropped here (the manager-driven close
+        // above already freed what each flow held, its egress queue included).
         self.upstream_write_queues.clear();
-        self.client_write_queue = WriteQueue::new(CLIENT_WRITE_QUEUE_CAP);
         self.upstream_to_flow.clear();
         self.flow_to_upstream.clear();
         // Deregister + drop the listener socket. Never shutdown(Both) — UDP has
@@ -4418,6 +4445,151 @@ mod tests {
             "a reply sent after the listener was re-activated never reached the client: \
              it waits behind a client-return queue no event will drain (received {received:?})"
         );
+    }
+
+    /// Hold back `datagrams` in the client-return queue, as a listener
+    /// `send_to` that answered `WouldBlock` leaves them.
+    fn hold_back_replies(session: &Rc<RefCell<UdpListenerSession>>, datagrams: usize) {
+        let client = SocketAddr::from(([127, 0, 0, 1], 41000));
+        for _ in 0..datagrams {
+            assert!(
+                session
+                    .borrow_mut()
+                    .client_write_queue
+                    .push(client, b"queued".to_vec()),
+                "precondition: the queue accepts the datagram"
+            );
+        }
+    }
+
+    /// A listener that hands its socket over keeps its flows, and their
+    /// backends go on answering. Each reply that arrives before the listener
+    /// is activated again is counted as lost, and so are those that a writable
+    /// event finds in the queue once the socket is gone.
+    ///
+    /// To SEE THIS RED: remove `count_egress_drops` from the branch of
+    /// `on_send_to_client` without a listener socket, then the call to
+    /// `discard_client_queue` in `drain_client_queue`.
+    #[test]
+    fn a_reply_is_counted_when_the_listener_socket_is_gone() {
+        let (mut proxy, session) = loopback_listener_session();
+        assert_eq!(
+            proxy.give_back_listeners().len(),
+            1,
+            "precondition: the listener hands its socket over"
+        );
+        let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+        let dropped = || proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before;
+
+        session
+            .borrow_mut()
+            .on_send_to_client(crate::protocol::udp::Transmit {
+                dst: SocketAddr::from(([127, 0, 0, 1], 41000)),
+                segment_size: None,
+                payload: b"reply".to_vec(),
+            });
+        assert_eq!(dropped(), 1, "the reply has no socket to leave by");
+
+        hold_back_replies(&session, 3);
+        session.borrow_mut().drain_client_queue();
+        assert_eq!(dropped(), 4, "the replies held back are lost with it");
+        assert!(session.borrow().client_write_queue.is_empty());
+    }
+
+    /// The replies that wait for the listener to become writable are lost when
+    /// the listener stops, whatever stops it, and each one is counted.
+    ///
+    /// To SEE THIS RED: remove the call to `discard_client_queue` in
+    /// `close_all_flows`.
+    #[test]
+    fn the_replies_held_back_are_counted_when_the_listener_stops() {
+        use sozu_command::proto::command::{HardStop, SoftStop};
+
+        type Stop = fn(&mut UdpProxy, &Rc<RefCell<UdpListenerSession>>);
+        let stops: [(&str, Stop); 5] = [
+            ("removed", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                assert!(proxy.remove_listener(&key));
+            }),
+            ("deactivated", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                proxy.give_back_listener(&key).expect("an active listener");
+            }),
+            ("stopped softly", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "soft-stop".to_owned(),
+                    content: RequestType::SoftStop(SoftStop {}).into(),
+                });
+            }),
+            ("stopped at once", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "hard-stop".to_owned(),
+                    content: RequestType::HardStop(HardStop {}).into(),
+                });
+            }),
+            ("closed", |_, session| session.borrow_mut().close()),
+        ];
+        for (how, stop) in stops {
+            let (mut proxy, session) = loopback_listener_session();
+            hold_back_replies(&session, 3);
+            let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+            stop(&mut proxy, &session);
+            assert_eq!(
+                proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before,
+                3,
+                "a listener {how}"
+            );
+            assert!(session.borrow().client_write_queue.is_empty());
+        }
+    }
+
+    /// The datagrams that wait for the upstream socket of a flow to become
+    /// writable are lost with the flow, and each one is counted. So are those
+    /// that a writable event finds without a socket.
+    ///
+    /// To SEE THIS RED: in `on_close_flow`, drop the queue without counting
+    /// it, then do the same in `drain_upstream_queue`.
+    #[test]
+    fn the_datagrams_held_back_are_counted_when_the_flow_closes() {
+        let (_proxy, session) = loopback_listener_session();
+        let backend = loopback_backend(&session, "udp-held-back", 4);
+        let backend_address = backend.local_addr().unwrap();
+        let hold_back = |token| {
+            let mut queue = WriteQueue::new(UPSTREAM_WRITE_QUEUE_CAP);
+            for _ in 0..2 {
+                assert!(queue.push(backend_address, b"queued".to_vec()));
+            }
+            session
+                .borrow_mut()
+                .upstream_write_queues
+                .insert(token, queue);
+        };
+        let before = proxy_count(names::udp::DROPPED_UNKNOWN_FLOW);
+        let dropped = || proxy_count(names::udp::DROPPED_UNKNOWN_FLOW) - before;
+
+        query_through(&session, &loopback_client(), &backend, b"query");
+        let (flow, token) = session
+            .borrow()
+            .flow_to_upstream
+            .iter()
+            .map(|(flow, token)| (*flow, *token))
+            .next()
+            .expect("one flow is open");
+        hold_back(token);
+        let now = Instant::now();
+        session
+            .borrow()
+            .manager
+            .borrow_mut()
+            .abort_flow(flow, now, CloseReason::Idle);
+        session.borrow_mut().drain_outputs(now);
+        assert_eq!(dropped(), 2, "the flow took two datagrams with it");
+
+        // The token of the closed flow has no socket any more.
+        hold_back(token);
+        session.borrow_mut().drain_upstream_queue(token);
+        assert_eq!(dropped(), 4, "there is no socket left to send them on");
+        assert!(session.borrow().upstream_write_queues.is_empty());
     }
 
     /// The datagrams a hand-off discards from the client-return queue are
