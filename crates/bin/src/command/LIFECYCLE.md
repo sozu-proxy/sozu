@@ -25,7 +25,10 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    `crates/bin/src/command/mod.rs`, one `#[cfg]` arm per target) — RLIMIT_NOFILE
    in particular must be high enough for the configured listener count plus
    per-worker per-session sockets.
-2. Initialises logging (`logging::setup_logging`).
+2. Initialises logging (`logging::setup_logging`), then logs the warnings the
+   loader had for the configuration. The file says where to log, so it is read
+   first (`Config::load_from_path_with_warnings`,
+   `crates/command/src/config.rs`).
 3. Constructs the `Server` (`crates/bin/src/command/server.rs`) and binds the
    unix command socket (`UnixListener` per the configured `command_socket`
    path, then `chmod` to `command_socket_mode`, `0o600` by default).

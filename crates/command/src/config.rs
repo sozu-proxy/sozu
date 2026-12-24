@@ -48,6 +48,7 @@
 //! 2. values defined globally in the TOML file, like timeouts or buffer size
 //! 3. if a variable has not been set in the TOML file, it will be set to a default defined here
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
     fs::{File, OpenOptions, create_dir_all, metadata},
@@ -77,6 +78,46 @@ use crate::{
     },
     trusted_sources::{TrustedSourceError, TrustedSources},
 };
+
+thread_local! {
+    /// The warnings of the load that runs on this thread, when its caller
+    /// asked for them: see [`Config::load_from_path_with_warnings`].
+    static KEPT_WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Hides the `warn!` of the crate in the rest of this file, so that every
+/// warning written here goes through [`keep_warning`] first: the file says
+/// which logger to start, so it is read before any logger can print them.
+macro_rules! warn {
+    ($($message:tt)+) => {
+        if !keep_warning(format_args!($($message)+)) {
+            $crate::warn!($($message)+);
+        }
+    };
+}
+
+/// Put `message` aside for the caller of the load, or return `false` when
+/// nobody asked for it: it then goes to the logger.
+fn keep_warning(message: fmt::Arguments) -> bool {
+    if KEPT_WARNINGS.with_borrow(Option::is_none) {
+        return false;
+    }
+    let message = message.to_string();
+    KEPT_WARNINGS.with_borrow_mut(|kept| kept.get_or_insert_default().push(message));
+    true
+}
+
+/// Run `load` and return the warnings it gave, instead of logging them.
+fn collect_warnings<T>(load: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let before = KEPT_WARNINGS.replace(Some(Vec::new()));
+    let loaded = load();
+    let kept = KEPT_WARNINGS.replace(before);
+    debug_assert!(
+        kept.is_some(),
+        "the warnings of a load stay kept until it ends"
+    );
+    (loaded, kept.unwrap_or_default())
+}
 
 /// Authoritative list of default cipher suites for all rustls-based TLS providers.
 ///
@@ -6688,6 +6729,14 @@ impl Config {
         config.saved_state = config.saved_state_path()?;
 
         Ok(config)
+    }
+
+    /// [`Config::load_from_path`], for a caller whose logger is not started:
+    /// the warnings about the file are returned instead of logged, because a
+    /// logger that is not started drops them. They come even with an error,
+    /// in the order of the load. The caller tells them once.
+    pub fn load_from_path_with_warnings(path: &str) -> (Result<Config, ConfigError>, Vec<String>) {
+        collect_warnings(|| Config::load_from_path(path))
     }
 
     /// Like [`Config::load_from_path`], but `host:port` backends are not
@@ -13804,5 +13853,62 @@ mod tests {
             DEFAULT_EVENTS_SOCKET_MAX_READERS
         );
         assert!(config.events_socket_allowed_uids.is_none());
+    }
+
+    /// Every warning of a load comes back to the caller, once and in the order
+    /// of the load: of the listeners, of the frontends, and of the file as a
+    /// whole. A load that ends with an error gives those it had. A load that
+    /// did not ask for them keeps none.
+    ///
+    /// TO SEE THIS RED: remove the `warn!` that `config.rs` defines after its
+    /// `use`. Measured: `left: []`.
+    #[test]
+    fn a_load_returns_its_warnings() {
+        const LISTENER: &str = r#"
+evict_on_queue_full = true
+max_connections = 50
+
+[[listeners]]
+protocol = "https"
+address = "127.0.0.1:8443"
+client_auth = "none"
+client_ca_certificates = ["/nowhere/ca.pem"]
+hsts = { enabled = true, max_age = 60 }
+"#;
+        const WRONG_CLUSTER: &str = r#"
+[clusters.app]
+protocol = "tcp"
+frontends = [{ address = "127.0.0.1:8443" }]
+backends = []
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |toml_content: &str| {
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, toml_content).expect("write config");
+            Config::load_from_path_with_warnings(path.to_str().expect("utf-8 path"))
+        };
+        let starts = |warnings: &[String]| -> Vec<String> {
+            warnings
+                .iter()
+                .map(|warning| warning.chars().take(38).collect())
+                .collect()
+        };
+        let client_auth = "HTTPS listener 127.0.0.1:8443: client_";
+        let hsts = "HSTS max_age = 60s on listener is belo";
+        let eviction = "evict_on_queue_full enabled with a cap";
+
+        let (loaded, warnings) = load(LISTENER);
+        loaded.expect("a file with warnings loads");
+        assert_eq!(starts(&warnings), [client_auth, hsts, eviction]);
+
+        // the second load starts from nothing
+        let (loaded, warnings) = load(&format!("{LISTENER}{WRONG_CLUSTER}"));
+        loaded.expect_err("a TCP frontend on an HTTPS listener is refused");
+        assert_eq!(starts(&warnings), [client_auth, hsts]);
+
+        assert!(
+            KEPT_WARNINGS.with_borrow(Option::is_none),
+            "a warning written after the load goes to the logger"
+        );
     }
 }

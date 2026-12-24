@@ -177,7 +177,15 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     let config = match args.cmd {
         SubCmd::Config {
             cmd: ConfigCmd::Check,
-        } => Config::load_from_path(config_path),
+        } => {
+            let (config, warnings) = Config::load_from_path_with_warnings(config_path);
+            // what the proxy logs at its start, on the standard error here:
+            // the standard output holds the verdict
+            for warning in &warnings {
+                eprint_line(format_args!("warning: {warning}"));
+            }
+            config
+        }
         _ => Config::load_from_path_for_control(config_path),
     }
     .map_err(CtlError::LoadConfig)?;

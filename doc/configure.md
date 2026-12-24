@@ -15,6 +15,13 @@ Sōzu configuration process involves 3 major sources of parameters:
 - The definition of the protocols like `https`, `http`, `tcp`.
 - The clusters sections under: `[clusters]`.
 
+A file can be valid and still hold something to look at, such as a key that
+has no effect or a limit that is easy to misread. Sōzu logs a warning for each
+when it starts, and when `sozu reload` makes it read a file. `sozu config
+check` writes the same warnings on its standard error, one per line after
+`warning: `, and still finds the file valid. The other `sozu` commands read the
+file to find the command socket and do not repeat them.
+
 ### Global parameters
 
 Parameters in the global section allow you to define the global settings shared
