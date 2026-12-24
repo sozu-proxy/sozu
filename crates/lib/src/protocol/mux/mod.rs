@@ -641,12 +641,11 @@ impl BackendRegistry {
     /// The single crate-visible way back from an id to an
     /// `Rc<RefCell<Backend>>`, so the perimeter Question 12 draws has one
     /// door rather than a `pub` slot every caller can walk through. Its only
-    /// callers are `upgrade_mux` in `crates/lib/src/http.rs` and `crates/lib/src/https.rs`,
-    /// which hand the live handle to the WebSocket `Pipe` that takes the
-    /// backend over.
+    /// caller is `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`), which gives
+    /// the live handle to the WebSocket `Pipe` that takes the backend over.
     ///
-    /// It sits here rather than on [`Mux`] because those callers have already
-    /// moved `Mux::frontend` out by the time they need it; a field access
+    /// It sits here rather than on [`Mux`] because that caller has already
+    /// moved `Mux::frontend` out by the time it needs it; a field access
     /// borrows disjointly where a `&self` method on `Mux` could not.
     ///
     /// `None` cannot happen for an id this session minted — the table never
@@ -3245,8 +3244,7 @@ impl<
     /// about to take apart, except `kept`, the one the upgrading stream is
     /// linked to.
     ///
-    /// `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`) and
-    /// `HttpsSession::upgrade_mux` (`crates/lib/src/https.rs`) consume the `Mux`
+    /// `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`) consumes the `Mux`
     /// without ever running `Mux::close`, so the connections the session
     /// still pools for other clusters would drop with their reservation and
     /// their backend gauges held. The kept connection moves

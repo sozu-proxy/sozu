@@ -24,10 +24,15 @@ use crate::metrics::names;
 // two traits share would be ambiguous on a concrete socket.
 use crate::transport;
 use crate::{
-    L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics, SessionResult, StateResult,
+    L7ListenerHandler, L7Proxy, ListenerHandler, Protocol, Readiness, SessionMetrics,
+    SessionResult, StateResult,
     backends::Backend,
     pool::Checkout,
-    protocol::{SessionState, http::parser::Method, mux::drain_tls_close_notify},
+    protocol::{
+        SessionState,
+        http::parser::Method,
+        mux::{self, Mux, drain_tls_close_notify},
+    },
     socket::{SocketHandler, SocketResult, TransportProtocol},
     sozu_command::ready::Ready,
     timer::TimeoutContainer,
@@ -88,6 +93,27 @@ pub enum WebSocketContext {
         reason: Option<String>,
     },
     Tcp,
+}
+
+/// Why an HTTP/1.1 session that switches protocols got no [`Pipe`]. The session closes.
+///
+/// [`Self::NotLinked`] comes with a client that is slow to read its `101`. When a
+/// timeout elapses meanwhile, or the backend leaves, the mux lets the backend go and
+/// still hands the rest of the `101` over. No peer can cause another one.
+#[derive(Debug, thiserror::Error)]
+pub enum UpgradeError {
+    #[error("upgrade_mux: no stream attached to the mux session, closing")]
+    NoStream,
+    #[error("only h1<->h1 connections can upgrade to websocket")]
+    NotHttp1,
+    #[error("upgrading stream should be linked to a backend")]
+    NotLinked,
+    #[error("upgrade_mux: backend for token {0:?} is missing (already disconnected?), closing")]
+    BackendMissing(Token),
+    #[error("the backend disconnected just after upgrade, abort")]
+    BackendGone,
+    #[error("upgrade_mux: backend {0:?} names a slot this session never minted, closing")]
+    UnknownBackend(String),
 }
 
 /// `Front` and `Back` are the two connections, see [`transport::Transport`].
@@ -257,6 +283,144 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         session
     }
 
+    /// Take over the two connections of an HTTP/1.1 session whose backend agreed to
+    /// switch protocols (`MuxResult::Upgrade`): their streams, their buffers, their
+    /// timeouts and the events that they still owe.
+    ///
+    /// `ws` and `wss` both start here, `protocol` says which. The mux is consumed
+    /// without `Mux::close`, so what `Mux::close` gives back is given back here, or
+    /// moves into the pipe, whose [`SessionState::close`] gives it back. The gauges of
+    /// the protocols stay with the caller.
+    pub fn from_mux<Dialed>(
+        mut mux: Mux<Front, L, Dialed>,
+        protocol: Protocol,
+        proxy: &Rc<RefCell<dyn L7Proxy<Dialed>>>,
+    ) -> Result<Self, UpgradeError>
+    where
+        Front: std::fmt::Debug,
+        L: L7ListenerHandler,
+        Dialed: transport::Transport + std::fmt::Debug + Into<Back>,
+    {
+        // Each backend connection that the mux still holds would drop with its
+        // `active_connections` reservation and its three backend gauges held.
+        // Release them now, while the mux is whole and before any error below, each
+        // of which ends the session. The connection of the upgrading stream is the
+        // one exception: it moves into the pipe, whose `close` releases it. An error
+        // below drops it unreleased, as no pipe takes it.
+        let kept = match mux.context.streams.last().map(|stream| &stream.state) {
+            Some(mux::StreamState::Linked(back_token)) => Some(*back_token),
+            _ => None,
+        };
+        mux.release_backend_connections_except(kept, proxy);
+
+        let stream = mux.context.streams.pop().ok_or(UpgradeError::NoStream)?;
+        // http.active_requests was already decremented by generate_access_log()
+        // in h1.rs before MuxResult::Upgrade was returned to the session.
+
+        // The cores own no wheel handle, the `Mux` adapter does. The pipe inherits
+        // the live entries of both connections.
+        let mut frontend_timeout = mux.timeouts.frontend;
+        let (frontend_readiness, frontend) = match mux.frontend {
+            mux::Connection::H1(mux::H1Shell {
+                core: mux::ConnectionH1 { readiness, .. },
+                socket,
+                ..
+            }) => (readiness, socket),
+            mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
+        };
+
+        let mux::StreamState::Linked(back_token) = stream.state else {
+            return Err(UpgradeError::NotLinked);
+        };
+        let backend = mux
+            .router
+            .backends
+            .remove(&back_token)
+            .ok_or(UpgradeError::BackendMissing(back_token))?;
+        let mut backend_timeout = mux
+            .timeouts
+            .backends
+            .remove(&back_token)
+            .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
+        let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
+            mux::Connection::H1(mux::H1Shell {
+                core:
+                    mux::ConnectionH1 {
+                        position:
+                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
+                        readiness,
+                        ..
+                    },
+                socket,
+                ..
+            }) => (cluster_id, backend, readiness, socket),
+            mux::Connection::H1(_) => return Err(UpgradeError::BackendGone),
+            mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
+        };
+
+        // The mux core carries an opaque `BackendId` (#1340, Q12) and the pipe owns
+        // the registry handle, so resolve it here, on the embedder's side of that
+        // perimeter, through the one accessor there is.
+        let backend = mux
+            .backend_registry
+            .handle(&backend_id)
+            .cloned()
+            .ok_or_else(|| UpgradeError::UnknownBackend(backend_id.backend_id.to_string()))?;
+
+        frontend_timeout.reset();
+        backend_timeout.reset();
+
+        let websocket_context = stream.context.websocket_context();
+        let mut pipe = Pipe::new(
+            stream.back.storage.buffer,
+            Some(backend_id.backend_id.to_string()),
+            Some(backend_socket.into()),
+            Some(backend),
+            Some(backend_timeout),
+            Some(frontend_timeout),
+            Some(cluster_id),
+            stream.front.storage.buffer,
+            mux.frontend_token,
+            frontend,
+            mux.context.listener,
+            protocol,
+            stream.context.session_id,
+            stream.context.id,
+            stream.context.session_address,
+            websocket_context,
+        );
+        pipe.set_cluster_metrics_incarnation(backend_id.metric_incarnation());
+        pipe.restore_readiness_events(frontend_readiness.event, backend_readiness.event);
+        pipe.set_back_token(back_token);
+        // What the handshake settled, for the access log of the tunnel: the four are
+        // `None` in the clear.
+        pipe.set_tls_metadata(
+            stream.context.tls_version,
+            stream.context.tls_cipher,
+            stream.context.tls_server_name,
+            stream.context.tls_alpn,
+        );
+
+        // A lost event would park the tunnel without a wake-up. One more can be there:
+        // the pipe arms the write of the bytes that it inherits.
+        debug_assert!(
+            pipe.frontend_readiness
+                .event
+                .contains(frontend_readiness.event)
+                && pipe
+                    .backend_readiness
+                    .event
+                    .contains(backend_readiness.event),
+            "a pipe must inherit every event of the mux"
+        );
+        debug_assert_eq!(
+            pipe.back_token(),
+            vec![back_token],
+            "a pipe must carry the token of the backend that the stream was linked to"
+        );
+        Ok(pipe)
+    }
+
     fn arm_inherited_buffer_writes(&mut self) {
         if self.backend_buffer.available_data() > 0 {
             self.frontend_readiness.arm_writable();
@@ -282,9 +446,9 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     /// Stamp connection-scoped TLS metadata onto the pipe for access-log
     /// emission. Two caller classes exist:
     ///
-    /// - the HTTPS→WSS upgrade path (`https.rs::upgrade_mux`), which stamps
-    ///   all four fields captured at handshake time from the prior mux
-    ///   `HttpContext` (version/cipher/SNI/ALPN);
+    /// - [`Self::from_mux`], which stamps all four fields captured at handshake
+    ///   time from the prior mux `HttpContext` (version/cipher/SNI/ALPN), all
+    ///   `None` for a `ws` session;
     /// - the TCP SNI-preread upgrade paths (`tcp.rs::upgrade_send` and
     ///   `tcp.rs::build_pipe_from_preread`), which stamp the routed SNI and
     ///   the offered-ALPN label with `version`/`cipher` deliberately `None`:
@@ -292,9 +456,8 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     ///   ClientHello in passthrough — so it never learns the negotiated
     ///   parameters.
     ///
-    /// Plain (non-SNI-routed) TCP, plain WS, and proxy-protocol paths never
-    /// call this, so their access logs continue to emit `None` for all TLS
-    /// fields.
+    /// Plain (non-SNI-routed) TCP and proxy-protocol paths never call this, so
+    /// their access logs continue to emit `None` for all TLS fields.
     pub fn set_tls_metadata(
         &mut self,
         version: Option<&'static str>,
@@ -1969,14 +2132,12 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     }
 
     fn close(&mut self, _proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
-        // Only a WebSocket pipe holds a `Backend` (`HttpSession::upgrade_mux`
-        // in `crates/lib/src/http.rs`, `HttpsSession::upgrade_mux` in
-        // `crates/lib/src/https.rs`); the TCP proxy passes `None` and releases its
-        // own connection. The upgrade moved the backend connection out of the
-        // mux's `router.backends`, where `Mux::close` would have released it,
-        // so this is the only place left to give back what the mux took for
-        // it: the `active_connections` reservation selection made, and the
-        // three gauges `Mux::attach_dialed` raised at dial. `take` lets a
+        // Only a WebSocket pipe holds a `Backend` (`Pipe::from_mux`); the TCP proxy
+        // passes `None` and releases its own connection. The upgrade moved the
+        // backend connection out of the mux's `router.backends`, where `Mux::close`
+        // would have released it, so this is the only place left to give back what
+        // the mux took for it: the `active_connections` reservation selection made,
+        // and the three gauges `Mux::attach_dialed` raised at dial. `take` lets a
         // second close release nothing.
         if let Some(backend) = self.backend.take() {
             {

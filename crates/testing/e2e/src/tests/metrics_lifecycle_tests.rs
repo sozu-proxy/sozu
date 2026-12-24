@@ -2065,9 +2065,10 @@ fn websocket_sessions_each_release_their_own_backend_connection() {
 // ── TLS twins of the two WebSocket accounting tests above ───────────────────
 //
 // The plain-HTTP tests reach `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`).
-// An HTTPS listener has its own copy of that hand-off, `HttpsSession::upgrade_mux`
+// An HTTPS listener has its own, `HttpsSession::upgrade_mux`
 // (`crates/lib/src/https.rs`), and its own pipe protocol (`protocol.wss`): the tests
-// below reach that one, through a TLS client that negotiates ALPN `http/1.1`.
+// below reach that one, through a TLS client that negotiates ALPN `http/1.1`. Both
+// hand the session over through `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`).
 
 /// [`setup_worker_with_cluster`] for an HTTPS listener: the same cluster,
 /// frontend and backend, plus the `localhost` certificate the listener needs
@@ -2221,7 +2222,7 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 /// TLS twin of `websocket_upgrade_releases_the_other_pooled_backend_connections`:
 /// one TLS connection sends a plain request to cluster A, whose backend
 /// connection the mux pools as keep-alive, then a WebSocket upgrade to cluster
-/// B. `HttpsSession::upgrade_mux` consumes the mux and moves cluster B's
+/// B. `Pipe::from_mux` consumes the mux and moves cluster B's
 /// backend connection into a `Pipe`; cluster A's pooled connection is dropped
 /// with the mux, so its accounting must be released first.
 ///
@@ -2244,14 +2245,13 @@ fn wait_for_tls_termination(client: &mut TlsClient) -> bool {
 /// end whatever the barriers did, so a failure says whether the proxy never
 /// reached the hand-off or reached it and kept the unit.
 ///
-/// TO SEE THIS RED: in `HttpsSession::upgrade_mux` (`crates/lib/src/https.rs`), delete
-/// the `mux.release_backend_connections_except(kept, &proxy);` statement. The
+/// TO SEE THIS RED: in `Pipe::from_mux` (`crates/lib/src/protocol/pipe.rs`), delete
+/// the `mux.release_backend_connections_except(kept, proxy);` statement. The
 /// connection to cluster A is still dropped (`pooled_connection_gone=true`),
 /// but its gauge never leaves 1: `gauge_after_upgrade` is `None` and
 /// `gauge_last_read` is `Some(1)`, and the assertion that fails is "the pooled
 /// connection to cluster A is closed, so its connections_per_backend unit must
-/// be released". The same deletion in `HttpSession::upgrade_mux`
-/// (`crates/lib/src/http.rs`) leaves this test green: only the plain-HTTP twin sees it.
+/// be released". The plain-HTTP twin fails too: both upgrades share that function.
 #[test]
 fn websocket_upgrade_over_tls_releases_the_other_pooled_backend_connections() {
     const UPGRADE_RESPONSE: &str =

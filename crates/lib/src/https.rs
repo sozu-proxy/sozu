@@ -895,180 +895,20 @@ impl HttpsSession {
         Some(HttpsStateMachine::Mux(mux))
     }
 
-    fn upgrade_mux(&self, mut mux: MuxTls) -> Option<HttpsStateMachine> {
+    fn upgrade_mux(&self, mux: MuxTls) -> Option<HttpsStateMachine> {
         debug!("{} mux switching to wss", log_context!(self));
-        // `HttpsSession::upgrade_mux` consumes the mux instead of closing it, so
-        // `Mux::close` never releases the backend connections it holds: each
-        // would drop with its `active_connections` reservation and its three
-        // backend gauges held. Release them now, while the mux is whole and
-        // before any `return None` below, each of which ends the session.
-        // The upgrading stream's own connection is the one exception: it
-        // moves into the `Pipe`, whose `close` releases it. A `return None`
-        // below drops it unreleased, as no `Pipe` takes it.
-        let kept = match mux.context.streams.last().map(|stream| &stream.state) {
-            Some(mux::StreamState::Linked(back_token)) => Some(*back_token),
-            _ => None,
-        };
         let proxy: Rc<RefCell<dyn L7Proxy>> = self.proxy.clone();
-        mux.release_backend_connections_except(kept, &proxy);
-
-        let Some(stream) = mux.context.streams.pop() else {
-            error!(
-                "{} upgrade_mux: no stream attached to the TLS mux session, closing",
-                log_context!(self)
-            );
-            return None;
-        };
-        // http.active_requests was already decremented by generate_access_log()
-        // in h1.rs before MuxResult::Upgrade was returned to us.
-
-        // The cores no longer own a wheel handle; the `Mux` adapter does. Move
-        // the frontend's out of the adapter before dismantling the
-        // connection, so the WebSocket `Pipe` inherits the same live entry it
-        // used to inherit from `ConnectionH1`.
-        let mut container_frontend_timeout = mux.timeouts.frontend;
-        let (frontend_readiness, frontend_socket) = match mux.frontend {
-            mux::Connection::H1(mux::H1Shell {
-                core: mux::ConnectionH1 { readiness, .. },
-                socket,
-                ..
-            }) => (readiness, socket),
-            mux::Connection::H2(_) => {
-                error!(
-                    "{} only h1<->h1 connections can upgrade to websocket",
-                    log_context!(self)
-                );
+        let pipe = match Pipe::from_mux(mux, Protocol::HTTPS, &proxy) {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                error!("{} {}", log_context!(self), error);
                 return None;
             }
         };
-
-        let mux::StreamState::Linked(back_token) = stream.state else {
-            error!(
-                "{} upgrading stream should be linked to a backend",
-                log_context!(self)
-            );
-            return None;
-        };
-        let Some(backend) = mux.router.backends.remove(&back_token) else {
-            error!(
-                "{} upgrade_mux: backend for token {:?} is missing (already disconnected?), closing",
-                log_context!(self),
-                back_token
-            );
-            return None;
-        };
-        let mut container_backend_timeout = mux
-            .timeouts
-            .backends
-            .remove(&back_token)
-            .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
-        let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
-            mux::Connection::H1(mux::H1Shell {
-                core:
-                    mux::ConnectionH1 {
-                        position:
-                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
-                        readiness,
-                        ..
-                    },
-                socket,
-                ..
-            }) => (cluster_id, backend, readiness, socket),
-            mux::Connection::H1(_) => {
-                error!(
-                    "{} the backend disconnected just after upgrade, abort",
-                    log_context!(self)
-                );
-                return None;
-            }
-            mux::Connection::H2(_) => {
-                error!(
-                    "{} only h1<->h1 connections can upgrade to websocket",
-                    log_context!(self)
-                );
-                return None;
-            }
-        };
-
-        // The mux core carries an opaque `BackendId` (#1340, Q12); the
-        // WebSocket `Pipe` that takes this backend over still owns the
-        // registry handle, so resolve it here, on the embedder's side of that
-        // perimeter, through the one accessor there is.
-        let Some(backend) = mux.backend_registry.handle(&backend_id).cloned() else {
-            error!(
-                "{} upgrade_mux: backend {:?} names a slot this session never minted, closing",
-                log_context!(self),
-                backend_id.backend_id
-            );
-            return None;
-        };
-        let metric_incarnation = backend_id.metric_incarnation();
-        let backend_id = backend_id.backend_id.to_string();
-
-        let ws_context = stream.context.websocket_context();
-
-        container_frontend_timeout.reset();
-        container_backend_timeout.reset();
-
-        // Unwrap the `SessionTcpStream` that the mux put around every backend
-        // TCP socket — `Pipe::backend_socket` is typed `Option<TcpStream>`.
-        let backend_socket = backend_socket.stream;
-        let mut pipe = Pipe::new(
-            stream.back.storage.buffer,
-            Some(backend_id),
-            Some(backend_socket),
-            Some(backend),
-            Some(container_backend_timeout),
-            Some(container_frontend_timeout),
-            Some(cluster_id),
-            stream.front.storage.buffer,
-            self.frontend_token,
-            frontend_socket,
-            self.listener.clone(),
-            Protocol::HTTPS,
-            stream.context.session_id,
-            stream.context.id,
-            stream.context.session_address,
-            ws_context,
-        );
-        pipe.set_cluster_metrics_incarnation(metric_incarnation);
-
-        pipe.restore_readiness_events(frontend_readiness.event, backend_readiness.event);
-        pipe.set_back_token(back_token);
-        // The WSS pipe is a frontend↔backend bridge: it only exists because the
-        // upgrading stream was `Linked(back_token)` to a *connected* backend (the
-        // guard arms above already rejected `!Connected` and missing backends).
-        // So the back token must be set, and set to exactly the token we routed.
-        debug_assert!(
-            pipe.back_token().contains(&back_token),
-            "WSS pipe back token must be the connected backend token carried from the mux"
-        );
-        // Carry the connection-scoped TLS metadata captured at handshake time
-        // into the post-upgrade WSS pipe so its access log records the same
-        // version/cipher/sni/alpn the H1 request log already emitted. `clone`
-        // on the SNI is the only heap touch — the other three are
-        // `&'static str` borrows into the rustls label tables.
-        pipe.set_tls_metadata(
-            stream.context.tls_version,
-            stream.context.tls_cipher,
-            stream.context.tls_server_name.clone(),
-            stream.context.tls_alpn,
-        );
 
         // Gauge accounting for the Mux→WebSocket transition is a balanced
         // hand-off: exactly one HTTPS gauge leaves and one WSS gauge arrives, so
-        // the live-session total is conserved. The readiness events captured from
-        // the mux frontend/backend must survive the transfer into the pipe — a
-        // lost event would silently park the bridge with no epoll wake-up.
-        debug_assert_eq!(
-            pipe.frontend_readiness.event, frontend_readiness.event,
-            "WSS pipe must inherit the mux frontend readiness event verbatim"
-        );
-        debug_assert_eq!(
-            pipe.backend_readiness.event, backend_readiness.event,
-            "WSS pipe must inherit the mux backend readiness event verbatim"
-        );
-
+        // the live-session total is conserved.
         // http.active_requests was already decremented by generate_access_log()
         // in h1.rs when the 101 response was written (before MuxResult::Upgrade).
         gauge_add!(names::protocol::HTTPS, -1);

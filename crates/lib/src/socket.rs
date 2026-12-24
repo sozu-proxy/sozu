@@ -626,6 +626,14 @@ pub struct SessionTcpStream {
     bytes_sent: usize,
 }
 
+/// The socket alone, for a [`Pipe`](crate::protocol::Pipe), whose own log lines name
+/// the session.
+impl From<SessionTcpStream> for TcpStream {
+    fn from(socket: SessionTcpStream) -> Self {
+        socket.stream
+    }
+}
+
 impl SessionTcpStream {
     pub fn new(stream: TcpStream, session_ulid: Ulid, configured_peer: Option<SocketAddr>) -> Self {
         Self {

@@ -497,7 +497,7 @@ a field requires:
 The TLS metadata fields (`tls_version`, `tls_cipher`, `tls_sni`, `tls_alpn`)
 are sourced from the rustls handshake context in `crates/lib/src/https.rs` and
 plumbed via `mux::Context` into `HttpContext`. The pipe path picks them up
-via `Pipe::set_tls_metadata` called from `https.rs::upgrade_mux`.
+via `Pipe::set_tls_metadata`, called from `Pipe::from_mux`.
 
 ### The cost of one access-log line
 

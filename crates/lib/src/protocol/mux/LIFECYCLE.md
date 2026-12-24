@@ -1936,7 +1936,8 @@ and `Mux::debug_assert_timer_coherence` (the analogue of
 each handle is armed iff its core wants a timer, holds exactly the core's
 instant, and that no handle outlived its connection.
 
-The WebSocket upgrade (`http.rs` / `https.rs` `upgrade_mux`) takes the frontend
+The WebSocket upgrade (`Pipe::from_mux`, `crates/lib/src/protocol/pipe.rs`, for
+`ws` and `wss` alike) takes the frontend
 and backend handles out of `Mux.timeouts` and hands them to `Pipe`, which is why
 `sync_timeout` keeps each handle's `duration()` current through
 `TimeoutContainer::retune` — `Pipe` re-arms from it.
@@ -1969,11 +1970,11 @@ to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): 
 `backend.pool.size` and `connections_per_backend` gauges `attach_dialed` raised.
 Every other connection the session still pools for another cluster is released
 by `Mux::release_backend_connections_except` (`crates/lib/src/protocol/mux/mod.rs`),
-called first thing in `upgrade_mux` with the upgrading stream's backend token as
+called first thing in `Pipe::from_mux` with the upgrading stream's backend token as
 the one it skips: it runs `Mux::close_backend_connections` and drains the ledger,
 because the mux does not outlive the upgrade to drain it later. The skip is what
 keeps the pipe's connection from being released twice. The skip has one cost:
-a `return None` of `upgrade_mux` after the release (an H2 frontend or backend,
+an error of `Pipe::from_mux` after the release (an H2 frontend or backend,
 a backend no longer `Connected`, an unknown registry slot) drops the kept
 connection unreleased, since no `Pipe` takes it; none of these exits has a
 known trigger. Pinned by
