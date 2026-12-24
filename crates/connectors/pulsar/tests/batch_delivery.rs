@@ -758,6 +758,20 @@ async fn messages_left_out_of_a_batch_are_acknowledged() {
     assert_eq!(sozu.batches(), Vec::<Vec<String>>::new());
 }
 
+/// Such a message is lost for good, and the packaged unit logs errors only.
+#[tokio::test]
+async fn each_message_left_out_of_a_batch_is_an_error_in_the_log() {
+    capture_errors();
+    let order = Request::from(RequestType::HardStop(HardStop {})).encode_to_vec();
+    // The second is a request of a kind that this version does not know.
+    let broker = Broker::start(vec![b"not a request".to_vec(), Vec::new(), order]).await;
+    let sozu = FakeSozu::start(&[]);
+
+    run_until(&broker, &sozu, 100, 1, || broker.acknowledged().len() == 3).await;
+
+    assert_eq!(count_lines("skipping"), 3);
+}
+
 /// Sōzu reads a batch file through a buffer and stops at a record that does not
 /// fit in it, on every attempt.
 #[tokio::test]

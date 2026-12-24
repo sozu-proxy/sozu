@@ -556,7 +556,7 @@ impl PulsarConnector {
                     },
             }) => Request::from(request_type),
             Ok(_) => {
-                warn!("Received a request that do not have content, skipping...");
+                error!("Received a request that do not have content, skipping...");
                 return Ok(());
             }
             Err(err) => {
@@ -569,7 +569,7 @@ impl PulsarConnector {
         };
 
         if !is_batchable(&request) {
-            warn!(
+            error!(
                 request = request.short_name(),
                 "Received an order on running workers, which a batch of state cannot carry, skipping..."
             );
