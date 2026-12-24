@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9947-9951
+```rust crates/lib/src/protocol/mux/h2.rs:9953-9957
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10129-10133
+```rust crates/lib/src/protocol/mux/h2.rs:10135-10139
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1879,7 +1879,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9437
+```rust crates/lib/src/protocol/mux/h2.rs:9443
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2129,7 +2129,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7948-7950
+```rust crates/lib/src/protocol/mux/h2.rs:7954-7956
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2137,7 +2137,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7962-7968
+```rust crates/lib/src/protocol/mux/h2.rs:7968-7974
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

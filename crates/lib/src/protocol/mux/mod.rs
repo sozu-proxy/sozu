@@ -14038,6 +14038,22 @@ mod tests {
         h2_goaways(wire).len() == 2
     }
 
+    /// Sōzu answers the request of `slot` itself, as it does when no backend
+    /// can take it.
+    fn answer_with_a_page(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        slot: GlobalStreamId,
+    ) {
+        let stream = &mut mux.context.streams[slot];
+        let answers = stream.answers.clone();
+        set_default_answer(stream, mux.frontend.readiness_mut(), 503, &answers.borrow());
+        assert_eq!(
+            stream.state,
+            StreamState::Unlinked,
+            "premise: no backend has anything to do with it"
+        );
+    }
+
     /// The SETTINGS of a server come before anything else that it sends (RFC
     /// 9113 §3.4), and Sōzu sends its own once it has those of the client. A
     /// drain that comes before says goodbye to a client that was not greeted:
@@ -14144,6 +14160,38 @@ mod tests {
             "the client has the whole page: {:?}",
             h2_frames(&received)
         );
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// A drain does not wait for the rest of a request that Sōzu answered
+    /// itself, any more than for that of an upload its backend answered
+    /// ([`a_drain_refuses_the_rest_of_an_answered_upload_without_error`]). The
+    /// stream used to hold the session until its idle timeout, or until the
+    /// deadline of the drain.
+    ///
+    /// TO SEE THIS RED: in
+    /// `ConnectionH2::refuse_the_rest_of_answered_requests`, ask for the
+    /// request to be given to a backend whatever the state of the stream.
+    #[test]
+    fn a_drain_refuses_the_rest_of_a_request_that_sozu_answered() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/nowhere");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(&mut mux, &mut client, &upload, 1);
+        answer_with_a_page(&mut mux, slots[0]);
+
+        let mut received = Vec::new();
+        assert!(!mux.shutting_down(), "the page holds the session");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
         assert_eq!(h2_goaways(&received), drained_after(1));
     }
 

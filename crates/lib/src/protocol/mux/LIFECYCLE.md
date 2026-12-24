@@ -2491,7 +2491,12 @@ shutdown or listener reload. It:
    RST_STREAM(STREAM_CLOSED), an error for a request the client had the
    response to. Pinned by
    `a_drain_refuses_the_rest_of_an_answered_upload_without_error` and
-   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A stream whose
+   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A request that
+   Sōzu answered itself, or whose backend is gone, needs no backend to have what
+   was received of it (`StreamState::Unlinked`): it held the session until the
+   forced close. Pinned by
+   `a_drain_refuses_the_rest_of_a_request_that_sozu_answered` (`mod.rs`) and
+   `test_a_drain_refuses_the_rest_of_a_request_that_sozu_answered`. A stream whose
    response is still to come is left alone: the upload would be cut in the
    middle of the drain. Pinned by `test_a_drain_lets_a_slow_h2_upload_finish`.
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,

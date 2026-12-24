@@ -479,6 +479,12 @@
 
 - An HTTP/2 client whose flow-control window is full gets the whole of a page that Sōzu writes itself, such as a 404 or a 502, from a worker that is stopping. The connection closed behind the head of that page, while its body waited for a WINDOW_UPDATE.
 
+<!-- changelog-slot:rest-of-an-upload-that-sozu-answered -->
+
+### Fixed
+
+- A worker that is stopping no longer waits for the rest of an HTTP/2 upload that Sōzu has answered itself, with a 503 for example. The client kept sending it until `h2_graceful_shutdown_deadline_seconds`, 5 s by default, then its connection was cut. It now gets `RST_STREAM(NO_ERROR)`, as it already did when a backend had answered.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

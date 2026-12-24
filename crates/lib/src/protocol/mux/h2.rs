@@ -5718,9 +5718,10 @@ impl ConnectionH2 {
     /// ([`Self::try_recycle_server_stream`]), and what the client sent before
     /// it read it is ignored (§5.1).
     ///
-    /// For a drain, which does not wait for the rest of an upload the backend
-    /// took and answered. It does wait for the one a response still depends
-    /// on, and until the backend has all that was received so far.
+    /// For a drain, which does not wait for the rest of an upload that the
+    /// backend took and answered, or that Sōzu answered itself. It does wait for
+    /// the one a response still depends on, and until the backend has all that
+    /// was received so far.
     pub(super) fn refuse_the_rest_of_answered_requests(&mut self, streams: &[Stream]) {
         let answered: Vec<StreamId> = self
             .stream_table
@@ -5728,12 +5729,17 @@ impl ConnectionH2 {
             .iter()
             .filter(|&(&stream_id, &gid)| {
                 let stream = &streams[gid];
-                !stream.front_received_end_of_stream
-                    && matches!(stream.state, StreamState::Linked(_) | StreamState::Unlinked)
-                    && is_answered(stream)
-                    && stream.front.consumed
+                let given = stream.front.consumed
                     && stream.front.storage.is_empty()
-                    && stream.front.is_completed()
+                    && stream.front.is_completed();
+                let ends = match stream.state {
+                    StreamState::Linked(_) => given,
+                    // No backend takes any of it.
+                    StreamState::Unlinked => true,
+                    StreamState::Idle | StreamState::Link | StreamState::Recycle => false,
+                };
+                ends && !stream.front_received_end_of_stream
+                    && is_answered(stream)
                     && !self.stream_table.was_reset_locally(stream_id)
             })
             .map(|(&stream_id, _)| stream_id)
