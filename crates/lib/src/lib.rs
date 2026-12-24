@@ -535,7 +535,8 @@ pub trait ProxySession {
     /// takes these sessions, oldest first, before any other to make room for a new
     /// connection: they hold a connection slot, and a plain HTTP or TCP one
     /// two pool buffers, without having asked for anything
-    /// (sozu-proxy/sozu#1960).
+    /// (sozu-proxy/sozu#1960). With `evict_on_queue_full`, a few that were just
+    /// accepted keep their place.
     fn silent_since(&self) -> Option<Instant> {
         None
     }

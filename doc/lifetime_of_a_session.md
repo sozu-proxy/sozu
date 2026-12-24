@@ -443,7 +443,8 @@ it, lock a worker out
 ([#1960](https://github.com/sozu-proxy/sozu/issues/1960)). Only
 with `evict_on_queue_full` do the least recently active sessions that have
 spoken fill the rest of a round, and only once no silent session is left, not
-even one accepted during the current turn. A plain TCP pipe never counts as silent,
+even one accepted during the current turn, save the few new clients described
+below. A plain TCP pipe never counts as silent,
 since its backend may be the one that speaks first; a TCP session waiting for
 a PROXY header or for a ClientHello to preread does.
 
@@ -453,11 +454,25 @@ show its first bytes, and a burst of legitimate connections accepted in one
 pass would otherwise evict one another. When such sessions are left and no
 older silent one is, the connection goes back to the head of the queue
 (`Verdict::Defer`) and is decided on the next turn, still bounded by
-`accept_queue_timeout`; an active session is not evicted in their stead, even
-with `evict_on_queue_full`. The worker does not wait for that turn: after a
-deferral its next `epoll_wait` does not block
-(`Server::reset_loop_time_and_get_timeout`), since nothing else may wake it
-with its listeners parked behind the closed gate. A connection that eviction cannot make room for is
+`accept_queue_timeout`; an active session is not evicted in their stead, unless
+`evict_on_queue_full` is on and they are few enough to be spared, as below. The
+worker does not wait for that turn: after a deferral its next `epoll_wait` does
+not block (`Server::reset_loop_time_and_get_timeout`), since nothing else may
+wake it with its listeners parked behind the closed gate.
+
+With `evict_on_queue_full`, a client also has a moment to speak once its turn is
+over. On a worker full of busy sessions, the client accepted last is often the
+only silent one: every new connection closed the one before it, which had the
+time between two arrivals to send its request, and most new clients of an
+overloaded worker were turned away. A silent session accepted in the last 100 ms
+(`TIME_TO_SPEAK`, `crates/lib/src/admission/sessions.rs`) therefore keeps its
+place, and the least recently active session goes, wherever closing sessions
+that have spoken is enough to make the room. The worker does so for a tenth of
+the sessions it can hold (`SessionManager::newcomers_spared`). Past that, the
+oldest silent session goes first again: connections that never speak would
+otherwise push out, one by one, every session that has.
+
+A connection that eviction cannot make room for is
 dropped and counted once in `listener.connection_capped`. Once silent
 sessions made room, `SessionManager::reopen_accept_gate_after_eviction`
 reopens a gate the cap had closed, so the listeners keep being drained while

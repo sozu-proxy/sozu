@@ -13028,6 +13028,59 @@ mod silent_connection_tests {
         assert!(!closed_by_the_worker(&mut second));
     }
 
+    /// With `evict_on_queue_full`, the client a full worker accepted last is
+    /// not closed for the next one: it was accepted a moment ago, and the
+    /// sessions that have spoken can make the room. It was the only silent
+    /// session, so each newcomer closed the one before it, and most of the new
+    /// clients of an overloaded worker never had the time to send their request.
+    ///
+    /// To SEE THIS RED: have `Admission::make_room_for_a_session` spare no
+    /// newcomer (`0` for `SessionManager::newcomers_spared`).
+    #[test]
+    fn the_knob_gives_a_new_client_the_time_to_speak() {
+        // A worker of ten sessions spares one newcomer.
+        let (mut server, listen, address) = http_worker(10 * BUFFERS_PER_SESSION, 100, true);
+        let mut active: Vec<StdTcpStream> = (0..10)
+            .map(|_| {
+                let (mut client, token) = connect_new_session(&mut server, listen, address);
+                speak(&mut server, &mut client, token);
+                client
+            })
+            .collect();
+        next_turn(&mut server);
+        let evicted_before = local_count(names::sessions::EVICTED);
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+
+        let (mut newcomer, token) = {
+            let client = connect(&mut server, listen, address);
+            let sessions = server.sessions.borrow();
+            let (key, session) = sessions
+                .slab
+                .iter()
+                .find(|(_, session)| session.borrow().silent_since().is_some())
+                .expect("the new client has a session, the only silent one");
+            // The next turn starts one millisecond after it was accepted.
+            let accepted_at = session.borrow().silent_since();
+            server.loop_start = accepted_at.expect("it is silent") + Duration::from_millis(1);
+            (client, Token(key))
+        };
+        let _next = connect(&mut server, listen, address);
+
+        assert_eq!(local_count(names::sessions::EVICTED) - evicted_before, 2);
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT),
+            silent_before,
+            "the new client had one millisecond to speak"
+        );
+        assert!(!closed_by_the_worker(&mut newcomer));
+        speak(&mut server, &mut newcomer, token);
+        assert!(
+            active[..2].iter_mut().all(closed_by_the_worker),
+            "the least recently active sessions made room"
+        );
+        assert!(!closed_by_the_worker(&mut active[2]));
+    }
+
     /// The connection cap, not only the pool: silent sessions at
     /// `max_connections` make room too, and the gate `check_limits` closed is
     /// reopened, so later connections are taken from the listener's backlog

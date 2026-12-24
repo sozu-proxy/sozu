@@ -18,6 +18,12 @@
 //!    nothing first, oldest first, and one that has spoken only with
 //!    `evict_on_queue_full`, once no silent one can help. No session is closed
 //!    for a connection that is then refused, or left to wait.
+//!
+//!    With that setting, a connection does not cost a new client its session,
+//!    as long as closing sessions that have spoken makes the room: one accepted
+//!    in the last [`TIME_TO_SPEAK`], which may still speak. The worker does that
+//!    for one session in ten of what it can hold, and past that the oldest
+//!    silent one goes first again.
 //! 4. **The gate always opens again.** A connection that finds no room closes
 //!    the gate, and the next ones wait in the kernel. When nothing happens
 //!    outside any more, nobody is left waiting while there is room, or while
@@ -68,7 +74,7 @@ use sozu_lib::{
     AcceptError, Protocol, ProxySession, Token,
     admission::{
         ACCEPT_RETRY_DELAY, Admission, BUFFERS_PER_SESSION, Connection, Evictions, GATE_LOOK_DELAY,
-        ListenToken, SessionManager, Step, WorkerFacts,
+        ListenToken, SessionManager, Step, TIME_TO_SPEAK, WorkerFacts,
     },
     metrics::{METRICS, names},
     server::ListenSession,
@@ -87,6 +93,8 @@ const CAMPAIGN: Campaign = Campaign {
 
 const SILENT_EVICTED: &str = "a silent session makes room for a connection";
 const ACTIVE_EVICTED: &str = "a session that has spoken makes room for a connection";
+const NEW_CLIENT_KEPT: &str = "a new client keeps its session, and one that has spoken goes";
+const NEW_CLIENT_EVICTED: &str = "too many new clients have not spoken, and one of them goes";
 const SEVERAL_ROUNDS: &str = "a connection takes several rounds of evictions";
 const SPARED_BY_THE_POOL: &str = "an older silent session is spared, for it holds no buffer";
 const DEFERRED: &str = "a connection waits for the next turn";
@@ -638,6 +646,28 @@ impl Worker {
     /// Whether a poll had the time to show what the client sent.
     fn was_read(&self, session: &Session) -> bool {
         !session.silent || session.since < self.turn_start
+    }
+
+    /// Whether the client has not spoken, and was accepted too short a time ago
+    /// for that to mean anything.
+    fn is_new(&self, session: &Session) -> bool {
+        session.silent && self.turn_start.saturating_sub(session.since) < TIME_TO_SPEAK
+    }
+
+    /// The sessions the worker can hold, which its buffers may limit.
+    fn most_sessions(&self) -> usize {
+        let backed = self.settings.buffers / BUFFERS_PER_SESSION;
+        self.settings.max_connections.min(backed)
+    }
+
+    /// How many new clients keep their session when another connection comes:
+    /// none where sessions that have spoken may not be closed, or would not make
+    /// the room.
+    fn new_clients_kept(&self) -> usize {
+        let enough = self.settings.evict_on_queue_full
+            && !self.stopping
+            && self.has_room_without(|session| !session.silent);
+        if enough { self.most_sessions() / 10 } else { 0 }
     }
 
     /// Whether a client that waits is owed a session, now that nothing else
@@ -1541,7 +1571,8 @@ impl Worker {
     }
 
     /// A connection waits for the next turn when nothing else makes room than
-    /// silent sessions the worker has not had the time to read.
+    /// silent sessions the worker has not had the time to read, or when those are
+    /// more than the new clients it keeps.
     fn check_deferral(&self) {
         let now = |s: &Session| self.may_be_evicted(s) && self.was_read(s);
         assert!(
@@ -1554,9 +1585,14 @@ impl Worker {
             "a connection waits, and closing silent sessions makes room: {}",
             self.describe()
         );
+        // Buffers may be missing, and some sessions hold none.
+        let helps = |s: &Session| s.buffers() > 0 || self.free_buffers >= BUFFERS_PER_SESSION;
+        let unread = self.served().filter(|(_, s)| !self.was_read(s) && helps(s));
+        let (unread, kept) = (unread.count(), self.new_clients_kept());
         assert!(
-            self.served().any(|(_, s)| !self.was_read(s)),
-            "a connection waits for silent sessions just accepted, and there is none: {}",
+            unread > kept,
+            "a connection waits for one of {unread} silent sessions just accepted, and the \
+             worker keeps {kept} of them: {}",
             self.describe()
         );
     }
@@ -1690,12 +1726,8 @@ impl Worker {
             .collect();
         assert_eq!(victims.len(), tokens.len(), "{tokens:?} are not sessions");
         cx.record(Event::Evicted(victims.iter().copied().collect()));
-        let holds = self
-            .settings
-            .max_connections
-            .min(self.settings.buffers / BUFFERS_PER_SESSION);
         assert!(
-            victims.len() <= (holds / 100).max(1),
+            victims.len() <= (self.most_sessions() / 100).max(1),
             "{} sessions are evicted at once",
             victims.len()
         );
@@ -1741,6 +1773,18 @@ impl Worker {
             );
         }
         let spoke = spoken.iter().any(|session| is_victim(&session));
+        // A client that has spoken goes before all those that have not.
+        let kept = served.map_or_else(|| self.new_clients_kept(), |_| 0);
+        let left: Vec<_> = silent.iter().filter(is_spared).collect();
+        if silent.iter().filter(is_victim).any(|(_, s)| self.is_new(s)) {
+            assert!(
+                left.len() >= kept,
+                "a new client is evicted, with {} others that did not speak, and sessions that \
+                 have could make room",
+                left.len()
+            );
+            sometimes!(kept > 0, NEW_CLIENT_EVICTED);
+        }
         match served {
             None => {
                 sometimes!(!spoke, SILENT_EVICTED);
@@ -1765,11 +1809,13 @@ impl Worker {
                 self.settings.evict_on_queue_full,
                 "a session that has spoken is evicted without the setting"
             );
-            assert_eq!(
-                silent.iter().filter(is_spared).count(),
-                0,
-                "a session that has spoken is evicted while a silent one could be"
+            assert!(
+                left.len() <= kept && left.iter().all(|(_, s)| self.is_new(s)),
+                "a session that has spoken is evicted while {} silent ones could be, and the \
+                 worker keeps {kept} new clients",
+                left.len()
             );
+            sometimes!(!left.is_empty(), NEW_CLIENT_KEPT);
             let newest = spoken.iter().filter(is_victim).map(|(_, s)| s.last_event);
             let oldest = spoken.iter().filter(is_spared).map(|(_, s)| s.last_event);
             let (newest, oldest) = (newest.max(), oldest.min());
@@ -2466,6 +2512,8 @@ impl Model for Worker {
         &[
             SILENT_EVICTED,
             ACTIVE_EVICTED,
+            NEW_CLIENT_KEPT,
+            NEW_CLIENT_EVICTED,
             SEVERAL_ROUNDS,
             SPARED_BY_THE_POOL,
             DEFERRED,
