@@ -30,6 +30,11 @@ toml = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# What `tests/client_sim.rs` drives: the client with its pool, over a stream of
+# its own, on Tokio's clock, which `test-util` can pause.
+bb8 = { workspace = true }
+sozu-client = { workspace = true, features = ["unpooled"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"] }
 # The two sources a request ULID is built from. `tests/h2_simulation.rs`
 # supplies both so the ids the core mints are a pure function of the campaign
 # seed: `StdRng::seed_from_u64` replaces the OS-seeded `Context::request_id_rng`,

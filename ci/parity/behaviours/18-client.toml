@@ -44,6 +44,11 @@ tests = []
 gap = "No test of the initial state. `connection_lifecycle::test_a_batch_*` proves it since."
 
 [[behaviour]]
+name = "The client keeps its invariants under any answer, cut, caller and clock (simulation)"
+tests = []
+gap = "No test of the initial state. `client_sim::*` proves it since."
+
+[[behaviour]]
 name = "A refusal reaches the caller with the answer of Sōzu"
 tests = ["failure_response::*"]
 

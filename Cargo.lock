@@ -5758,6 +5758,7 @@ name = "sozu-sim"
 version = "2.3.8"
 dependencies = [
  "async-trait",
+ "bb8",
  "mio",
  "moonpool-sim",
  "moonpool-walk",
@@ -5767,9 +5768,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sozu",
+ "sozu-client",
  "sozu-command-lib",
  "sozu-lib",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

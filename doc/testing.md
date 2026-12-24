@@ -487,6 +487,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `udp_simulation` | `UDP` | the UDP load-balancing core, `UdpManager` (`doc/udp_simulation.md`) | 256 × 3000 |
 | `tcp_preread_sim` | `TCP_PREREAD` | the TCP SNI-preread core, [#1279](https://github.com/sozu-proxy/sozu/issues/1279) | 256 × 48 connections |
 | `h2_simulation` | `H2` | the HTTP/2 core, `ConnectionH2`, bytes in and bytes out over two in-memory queues, [#1359](https://github.com/sozu-proxy/sozu/issues/1359) | 256 × 400 client actions |
+| `client_sim` | `CLIENT` | `sozu-client`, pooled and unpooled, over an in-memory socket, against a Sōzu that answers late, badly or not at all | 256 × 60 |
 | `metrics_lease_sim` | `METRICS_LEASE` | the metrics cardinality lease of `Aggregator` and the tombstones of removed clusters and backends | 256 × 1200 |
 | `backend_selection_sim` | `BACKEND_SELECTION` | HTTP backend selection, `Router::backend_from_request` over a seeded `BackendMap`, [#1684](https://github.com/sozu-proxy/sozu/issues/1684) | 64 × 400 |
 | `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
@@ -525,6 +526,10 @@ spent on that stream while frame headers straddle reads.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
+
+Code that waits on Tokio's own clock, as `sozu-client` and its pool do, runs
+inside a `Workload` on a Tokio runtime whose clock is paused: `client_sim.rs` is
+the example.
 
 ### Worked example: the UDP simulation
 
@@ -588,6 +593,8 @@ paper's active-suppression and passive-competition mechanisms).
   (`ACTION_TABLE`). Each buggify arm is tied to its sibling feature (backend-set
   churn makes no sense in a configuration without `ChangeBackendSet`) and is
   skipped — never redrawn — when that feature is off.
+- `client_sim.rs`: what a caller does next (`Step`), or what Sōzu does with a
+  request (`Reply`). A seed draws one configuration of each.
 - `tcp_preread_sim.rs`: a scenario generator (`GENERATOR_TABLE`), plus the one
   genuinely orthogonal **fragmentation** axis (off → every delivery is
   one-shot, and the forced drip generator leaves the pool). The other
@@ -605,6 +612,7 @@ bug):
 |---|---|---|---|
 | UDP | `ClientDatagram` — the sole flow creator; without it every shadow-model invariant is vacuously green | `Drain`, `CloseAll`, `AbortFlow`, `SetMaxFlows` — each evicts flows, resets the manager, or sheds future admissions, repairing the very full-table state a capacity bug needs | `BackendResolved`, `BackendDatagram`, `AdvanceClock`, `ReconfigCluster`, `SetMaxRx` |
 | TCP preread | none — `SniPrereadCore` is fresh per connection, and the harness machinery (replay checks, coverage tally) is observation, not a feature | none — no state survives a connection, so nothing can suppress across connections; the swarm benefit here is pure passive competition | all 25 generators, plus the fragmentation axis |
+| Client | `Send` and `Answer` — without a request that gets its answer, no connection serves twice | `Restart`, `Silent`, `Cut`, `Close`, `AnswerThenClose`, `UnknownStatus`, `Garbage`, `Extra` — each ends a connection, and the one that replaces it holds nothing left over | `SendTooLarge`, `Hurry`, `Abandon`, `Rest`, `SpoilIdle`; `Burst`, `Late`, `LastMoment`, `Stall`, `Deaf` |
 | Metrics lease | `LeaseApply` — the sole lease creator; `RemoveCluster` — the sole tombstone armer; `EmitClusterMetric` — the sole resurrection prober; omitting any of the three makes an entire assertion class vacuously green | `LeaseClear`, `LeaseTick`, `AddCluster` — each shrinks the lease table or clears a tombstone, repairing the very full-table / still-tombstoned state a capacity or resurrection bug needs | `EmitBackendMetric`, `RemoveBackend`, `SetDetail`, `TableCapacityStress`, `BoundaryExpiry`, `RenewalAuthGate` |
 
 **Per-seed draw and campaign composition.** Campaigns run an explicit range of

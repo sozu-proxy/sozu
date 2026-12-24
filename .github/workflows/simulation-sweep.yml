@@ -117,6 +117,7 @@ jobs:
           - {harness: udp_simulation, knob: UDP, seeds: "${{ github.event.inputs.seeds || '1024' }}", steps: "${{ github.event.inputs.steps || '3000' }}"}
           - {harness: tcp_preread_sim, knob: TCP_PREREAD, seeds: "${{ github.event.inputs.tcp_preread_seeds || '4096' }}", steps: "${{ github.event.inputs.tcp_preread_steps || '256' }}"}
           - {harness: h2_simulation, knob: H2, seeds: 8192, steps: 400}
+          - {harness: client_sim, knob: CLIENT, seeds: 16384, steps: 60}
           - {harness: metrics_lease_sim, knob: METRICS_LEASE, seeds: 4096, steps: 1200}
           - {harness: backend_selection_sim, knob: BACKEND_SELECTION, seeds: 8192, steps: 400}
           - {harness: mutable_commands_simulation, knob: MUTABLE_COMMANDS, seeds: 1024, steps: 100}
