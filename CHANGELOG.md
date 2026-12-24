@@ -56,6 +56,12 @@
 
 - A response or a request whose HTTP/2 trailers came while its body still filled Sōzu's buffer was cut short. A peer that reads slowly, or an HTTP/2 one that keeps its window closed, leaves a body in that buffer; the trailers behind it had no room there, Sōzu took them for malformed ones and reset the stream (`PROTOCOL_ERROR`, `INVALID TRAILERS` in the logs). An HTTP/2 client got the start of the body and a reset, an HTTP/1.1 client a body without its end. A gRPC response to a slow client could meet it, since `grpc-status` is a trailer. Trailers are now kept apart when the buffer is full, within the 8 KiB they may take for a stream. Covered by `test_h2_response_trailers_behind_a_full_buffer_h2_client`, `test_h2_response_trailers_behind_a_full_buffer_h1_client` and `test_h2_request_trailers_behind_a_full_buffer`.
 
+<!-- changelog-slot:h2-trailers-without-a-field -->
+
+### Fixed
+
+- HTTP/2 trailers of which Sōzu leaves every field out no longer cost the whole connection. It leaves out what the head of a message must carry and what HTTP/2 has no use for, such as `trailer`, `connection` or a `te` that is not `trailers`. If the peer had changed its `SETTINGS_HEADER_TABLE_SIZE` since the last field block, what was left went out as a block that told the new size of the table and held no field. Some peers, another Sōzu among them, take that for a damaged block and close the connection with every request on it (`COMPRESSION_ERROR`). Such a message now ends with an empty `DATA` frame, as it did without that change, and the size goes out with the next field block. From 2.0.0 to 2.3.8.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed
