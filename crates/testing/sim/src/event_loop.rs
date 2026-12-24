@@ -16,7 +16,7 @@ use moonpool_walk::{Rng, sometimes};
 use slab::Slab;
 use sozu_command_lib::ready::Ready;
 use sozu_lib::{
-    Token,
+    Protocol, Token,
     clock::{self, GivenClock},
     metrics::METRICS,
     server::{SessionManager, TIMER},
@@ -40,6 +40,9 @@ pub enum Cause {
     Resume,
     /// The worker is told to close it.
     Kill,
+    /// The worker was told to stop once its sessions are done, and had been running for
+    /// that long.
+    Stop(Duration),
 }
 
 /// The worker of this thread: its sessions, its clock and its timers.
@@ -52,6 +55,8 @@ pub struct EventLoop {
     yielded: RefCell<SessionQueue>,
     /// The next deadline, as of the end of the last turn.
     poll_at: Cell<Option<Instant>>,
+    /// When the worker was told to stop, until its last session closed.
+    stops_since: Cell<Option<Duration>>,
     clock: GivenClock,
 }
 
@@ -68,6 +73,7 @@ impl EventLoop {
             network: network.clone(),
             yielded: RefCell::default(),
             poll_at: Cell::default(),
+            stops_since: Cell::default(),
             clock,
         })
     }
@@ -84,13 +90,43 @@ impl EventLoop {
 
     /// Count a session that was just accepted.
     pub fn opened(&self) {
+        assert_eq!(
+            self.stops_since(),
+            None,
+            "a worker that stops accepts nobody"
+        );
         self.sessions.borrow_mut().incr();
         self.look_at_timers();
     }
 
+    /// Tell the worker to stop once its sessions are done. The one that replaces it begins
+    /// when the last of them closed.
+    pub fn stop(&self) {
+        if self.stops_since().is_none() && !self.client_sessions().is_empty() {
+            self.stops_since.set(Some(self.now()));
+        }
+    }
+
+    /// When the worker that is stopping was told to.
+    pub fn stops_since(&self) -> Option<Duration> {
+        self.stops_since.get()
+    }
+
+    /// The tokens of the sessions that a client opened: one for each connection.
+    fn client_sessions(&self) -> Vec<Token> {
+        let is_client = |session: &SharedSession| {
+            let protocol = session.borrow().protocol();
+            matches!(protocol, Protocol::HTTP | Protocol::HTTPS | Protocol::TCP)
+        };
+        let sessions = self.sessions.borrow();
+        let clients = sessions.slab.iter().filter(|(_, held)| is_client(held));
+        clients.map(|(key, _)| Token(key)).collect()
+    }
+
     /// One turn: the events that wait, then the sessions that stopped with work left,
-    /// then the deadlines that elapsed. `serve` is given each session, for
-    /// [`Self::call`]. The answer says whether there was more than deadlines.
+    /// then the deadlines that elapsed, then what a worker that stops asks its sessions.
+    /// `serve` is given each session, for [`Self::call`]. The answer says whether the next
+    /// turn may have more to do.
     pub fn turn(&self, mut serve: impl FnMut(Cause, &SharedSession)) -> bool {
         let events = self.network.epoll_wait();
         self.sessions.borrow_mut().slab.begin_turn();
@@ -124,7 +160,23 @@ impl EventLoop {
             }
         }
         self.look_at_timers();
-        was_busy
+        if let Some(since) = self.stops_since() {
+            self.ask_to_end(since, serve);
+        }
+        was_busy || !self.network.is_quiet()
+    }
+
+    /// `Server::shut_down_sessions`, which asks a session once for each of its tokens.
+    fn ask_to_end(&self, since: Duration, mut serve: impl FnMut(Cause, &SharedSession)) {
+        for token in self.client_sessions() {
+            // The answer for another token may have closed it.
+            if let Some(session) = self.session(token) {
+                serve(Cause::Stop(since), &session);
+            }
+        }
+        if self.client_sessions().is_empty() {
+            self.stops_since.set(None);
+        }
     }
 
     fn look_at_timers(&self) {
@@ -141,6 +193,14 @@ impl EventLoop {
             Cause::Timer(token) => turn::expire(session, token),
             Cause::Resume => turn::run(session),
             Cause::Kill => AfterRun::Close,
+            Cause::Stop(since) => {
+                let since = self.start + since;
+                let verdict = session.borrow_mut().soft_stop_drain(since, clock::now());
+                match verdict.closes() {
+                    true => AfterRun::Close,
+                    false => AfterRun::Wait,
+                }
+            }
         };
         self.settle(session, after)
     }
@@ -172,7 +232,7 @@ impl EventLoop {
             clock::now(),
             self.poll_at.get(),
             Some(at_most),
-            false,
+            self.stops_since().is_some(),
             work_left,
         );
         let wait = wait.unwrap_or(at_most);

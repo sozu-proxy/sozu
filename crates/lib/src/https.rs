@@ -1086,6 +1086,11 @@ impl ProxySession for HttpsSession {
 
     fn timeout(&mut self, token: Token) -> SessionIsToBeClosed {
         let session_result = self.state.timeout(token, &mut self.metrics);
+        // The last write of a timer can be the one that gives a client the end of its
+        // `101`.
+        if session_result == StateResult::Upgrade {
+            return self.upgrade();
+        }
         if session_result == StateResult::CloseSession {
             debug!(
                 "{} HTTPS timeout requested close: token={:?}, marker={:?}",
@@ -1098,7 +1103,13 @@ impl ProxySession for HttpsSession {
     }
 
     fn needs_ready_pass(&self) -> bool {
-        matches!(&self.state, HttpsStateMachine::Mux(mux) if mux.needs_ready_pass())
+        match &self.state {
+            HttpsStateMachine::Mux(mux) => mux.needs_ready_pass(),
+            // A timer of a tunnel closes the session, so this one began with the
+            // timer: it has yet to look at what the mux left it.
+            HttpsStateMachine::WebSocket(_) => true,
+            _ => false,
+        }
     }
 
     fn yielded(&mut self) -> bool {
@@ -5256,6 +5267,59 @@ mod tests {
             "a frontend whose client is still there must keep its shutdown(SHUT_WR)"
         );
         assert!(saw_fin, "the client must observe the FIN");
+    }
+
+    /// The TLS twin of `a_timer_that_ends_a_101_begins_the_tunnel`
+    /// (`crates/lib/src/http.rs`): the last write of a timer gives the client the
+    /// end of its `101`, and the tunnel that begins there relays at once what the
+    /// backend already said.
+    ///
+    /// To SEE THIS RED: in `HttpsSession::timeout`, close on `CloseSession` and
+    /// ignore the rest, or take the tunnel out of
+    /// `HttpsSession::needs_ready_pass`.
+    #[test]
+    fn a_timer_that_ends_a_101_begins_the_tunnel() {
+        use std::io::Read;
+
+        use crate::{
+            protocol::mux::test_support::{SWITCH, hold_a_switch},
+            socket::rustls_read_tests::handshaken_pair,
+            turn::{self, AfterRun, SharedSession},
+        };
+
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let (mut session, mut socket) = https_mux_session_with_peer();
+        let HttpsStateMachine::Mux(mux) = &mut session.state else {
+            unreachable!("https_mux_session_with_peer returns a mux session")
+        };
+        let (server, mut client) = handshaken_pair();
+        mux.frontend.socket_handler_mut().session = server;
+        let _backend = hold_a_switch(mux);
+
+        let session: SharedSession = Rc::new(RefCell::new(session));
+        clock.advance(Duration::from_secs(61));
+        assert_eq!(turn::expire(&session, Token(0)), AfterRun::Run);
+        assert_eq!(turn::run(&session), AfterRun::Wait);
+
+        socket
+            .set_nonblocking(false)
+            .and_then(|()| socket.set_read_timeout(Some(Duration::from_secs(5))))
+            .expect("the client must wait for its bytes, and not for ever");
+        let mut received = Vec::new();
+        while received.len() < SWITCH.len() {
+            let read = client.read_tls(&mut socket);
+            assert!(
+                matches!(read, Ok(1..)),
+                "the client must get its 101 and what the backend said: {read:?} after {}",
+                String::from_utf8_lossy(&received)
+            );
+            client
+                .process_new_packets()
+                .expect("the records must be valid");
+            // `WouldBlock` ends it: the session does not close.
+            let _ = client.reader().read_to_end(&mut received);
+        }
+        assert_eq!(received, SWITCH);
     }
 
     /// The current process-local value of the gauge `name`, treating an

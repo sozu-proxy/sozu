@@ -53,7 +53,8 @@ pub fn expire(session: &SharedSession, token: Token) -> AfterRun {
     }
     // No socket event will come to trigger what the timeout left to `ready`: a
     // backend whose connect timed out must be counted as failed and its requests
-    // sent to another backend (sozu-proxy/sozu#1800).
+    // sent to another backend (sozu-proxy/sozu#1800), and a tunnel that begins there
+    // relays what both peers already said.
     match session.borrow().needs_ready_pass() {
         true => AfterRun::Run,
         false => AfterRun::Wait,

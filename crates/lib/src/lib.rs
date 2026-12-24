@@ -499,9 +499,11 @@ pub trait ProxySession {
     /// A backend whose connect timed out is one case: the timer is the only
     /// signal a blackholed dial ever produces, and failing it over to another
     /// backend (dialling, registering the new socket) needs the `ready` path
-    /// (sozu-proxy/sozu#1800). The other is an upload the timeout answered
+    /// (sozu-proxy/sozu#1800). Another is an upload the timeout answered
     /// while its full buffer kept an HTTP/2 connection from being read: the
-    /// frames behind it have been in the socket for long.
+    /// frames behind it have been in the socket for long. The last is a tunnel
+    /// that begins there, because the timer wrote the end of the `101` that its
+    /// client waited for: both peers may have spoken already.
     fn needs_ready_pass(&self) -> bool {
         false
     }

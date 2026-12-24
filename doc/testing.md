@@ -590,6 +590,9 @@ something that only a peer can do?
 (`crates/testing/sim/src/tls.rs`) is the client of such a connection. It counts the
 bytes of each record, since the proxy can read none before the whole record is there.
 
+Both also tell the worker to stop (`EventLoop::stop`) in the middle of a header, a
+connect, an upgrade or a tunnel.
+
 ### Worked example: the UDP simulation
 
 `crates/testing/sim/tests/udp_simulation.rs` is a VOPR/FoundationDB-style

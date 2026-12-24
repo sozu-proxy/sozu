@@ -175,6 +175,18 @@
 
 - A client could keep a worker busy with upgrade requests (`Upgrade: websocket`) that have a body, and a part of that body was lost. A backend may answer its `101` before it has taken the whole request. Sōzu then gave the tunnel only the bytes that it had not parsed yet: those it had parsed, and that the sockets of the backend had no room for, were lost without a word. When they filled the buffer of the session, the tunnel had neither a byte to write nor room to read, so the session turned 100,000 times for nothing, about 11 ms of the worker's time, then closed with `session loop limit reached` in the access log. On 2.3.8, 100 such requests a second with a body of 0.55 MB were enough for another client to wait 0.8 s for a page, and up to 3.3 s. No credentials are needed, only a route to a backend that answers `101` without reading the body, which a WebSocket server that ignores a body does. Every release from 0.15.0 to 2.3.8 is affected, over HTTP and HTTPS. From 2.0.0, a frontend that needs no WebSocket avoids the issue with a `headers` entry that removes the `Upgrade` header from its requests. The end of the request now goes through the tunnel first, ahead of the new protocol, as RFC 9110 asks. Covered by `test_upgrade_agreed_before_the_end_of_the_request_body` and `test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`.
 
+<!-- changelog-slot:websocket-late-101 -->
+
+### Fixed
+
+- A WebSocket (`ws` or `wss`) begins also when its client is slow to take the `101`. When the client had no room for all of it yet, Sōzu let the backend go if it left in the meantime, if its `back_timeout` elapsed, or if the `front_timeout` of the client did while it went on reading. The client then got a whole `101` with nobody behind it: its connection closed, and what the backend had said was lost. The simulation of a WebSocket session found it.
+
+<!-- changelog-slot:websocket-late-drain -->
+
+### Fixed
+
+- `drain_timeout_seconds` also applies to a WebSocket session whose upgrade is under way when the soft stop comes, as `doc/configure.md` says. When the backend sent its `101` after the soft stop, or when the client had no room for it yet, the client got the `101` and its connection closed at once. No release has the key.
+
 <!-- changelog-slot:orders-of-a-stopping-main -->
 
 ### Fixed

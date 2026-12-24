@@ -341,7 +341,9 @@ impl<Front: transport::Transport> Connection<Front> {
     /// Returns true if this connection could not read because its stream's
     /// kawa buffer was full, or could not parse what it read because an
     /// interim head waits for the client in front of it
-    /// (`kawa::response::holds_bytes_behind_interim_head`). Used to prevent the
+    /// (`kawa::response::holds_bytes_behind_interim_head`), or stopped reading
+    /// behind the `101` that the client has yet to take
+    /// (`kawa::response::holds_protocol_switch`). Used to prevent the
     /// dead-backend check from closing a backend that still has data in the
     /// OS socket buffer, or a response in the stream's.
     pub(super) fn has_buffer_pressure<L>(&self, context: &Context<L>) -> bool
@@ -360,7 +362,8 @@ impl<Front: transport::Transport> Connection<Front> {
                 };
                 kawa.storage.available_space() == 0
                     || (c.core.position.is_client()
-                        && kawa::response::holds_bytes_behind_interim_head(kawa))
+                        && (kawa::response::holds_bytes_behind_interim_head(kawa)
+                            || kawa::response::holds_protocol_switch(kawa)))
             }
             // H2 connections manage their own flow control via expect_read
             Connection::H2(_) => false,
@@ -379,7 +382,8 @@ impl<Front: transport::Transport> Connection<Front> {
     /// ([`Self::has_buffer_pressure`]) is not work: it waits for the client
     /// to drain the stream buffer, which [`Self::try_resume_reading`]
     /// signals with READABLE, or to take the interim head, whose clearing
-    /// signals it too. `HUP` and `ERROR` are always in a backend's
+    /// signals it too, or to take the `101`, which hands both connections to
+    /// a `Pipe`. `HUP` and `ERROR` are always in a backend's
     /// interest, and counting them there spun the loop to
     /// `MAX_LOOP_ITERATIONS` with nothing to progress (sozu-proxy/sozu#1819).
     pub(super) fn has_loop_work<L>(&self, context: &Context<L>) -> bool

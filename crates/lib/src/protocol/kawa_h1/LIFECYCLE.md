@@ -209,21 +209,21 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   The shutdown refuses a protocol upgrade: the `upgrade` option is dropped
   with every `Upgrade` field it nominates, so the backend answers in
   HTTP/1.1, which it always may (RFC 9110 §7.8), and the client retries
-  the upgrade on a new connection. Keeping it would not upgrade either:
-  `ConnectionH1::handle_write` tests `closing` before it handles a 101, so the
-  client would be switched to a connection that closes at once. Covered by
+  the upgrade on a new connection. Keeping it would begin a tunnel in a
+  worker that stops, which closes it at once or after what is left of the
+  listener's `drain_timeout_seconds`. An upgrade that was forwarded before
+  Sōzu shuts down goes through, under that same rule
+  (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.7). Covered by
   `a_shutting_down_request_announces_only_the_close` and
-  `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`), and
-  `a_drain_refuses_an_upgrade` for the 101 (unit, in `mux/h1.rs`). The
-  request-side shutdown branch is unreachable today, and the response-side
-  one is not reached by any known sequence: `Mux::shutting_down_inner`
-  (`crates/lib/src/protocol/mux/mod.rs`) sets `closing` only on an `Unlinked`,
-  non-quiesced stream, whose request and response heads were both already
-  edited, and it closes an idle keep-alive session instead of marking it.
-  Both branches are defensive, for a future caller that sets `closing`
-  before a head is parsed, and only unit tests cover them: measured on
-  2026-09-29 with a probe in both branches, the whole `sozu-e2e` suite
-  never reached them;
+  `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
+  request-side shutdown branch is unreachable today:
+  `Mux::shutting_down_inner` (`crates/lib/src/protocol/mux/mod.rs`) sets
+  `closing` on an `Unlinked`, non-quiesced stream and on the `Linked` one of
+  an HTTP/1.1 client, whose request heads were both already edited, and it
+  closes an idle keep-alive session instead of marking it. The branch is
+  defensive, for a future caller that sets `closing` before a request head is
+  parsed, and only unit tests cover it: measured on 2026-09-29 with a probe
+  there, the whole `sozu-e2e` suite never reached it;
 - `on_response_headers` (`editor.rs`) — captures `:status`, `:reason`,
   optionally rewrites `Set-Cookie` for sticky sessions. The reason is kept
   for the access log as the `'static` phrase RFC 9110 §15 registers for the

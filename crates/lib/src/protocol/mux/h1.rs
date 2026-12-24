@@ -1421,19 +1421,15 @@ impl ConnectionH1 {
                     // TLS close then waits for `close_notify` to be flushed,
                     // and `writable` runs again: that pass has a request
                     // already logged and counted, and only closes.
-                    let ended = stream.context.closing && self.close_notify_sent;
+                    //
                     // A drain marks the stream closing too, while its
                     // response is on its way (`Mux::shutting_down_inner`).
                     // That response ends as any other does, below: a client
-                    // still sending its request must not lose it to a reset.
-                    // Only a 101 closes here: it would hand the client to a
-                    // connection that is going away.
-                    let refused_upgrade = stream.context.closing
-                        && matches!(
-                            stream.back.detached.status_line,
-                            kawa::StatusLine::Response { code: 101, .. }
-                        );
-                    if ended || refused_upgrade {
+                    // still sending its request must not lose it to a reset,
+                    // and the tunnel that begins behind a 101 drains under
+                    // its own rule (`SoftStopDrain::for_pipe`,
+                    // `crates/lib/src/lib.rs`).
+                    if stream.context.closing && self.close_notify_sent {
                         return H1StepTarget::Close("closing-context");
                     }
                     let kawa = &mut stream.back;
@@ -5461,19 +5457,19 @@ mod tests {
         );
     }
 
-    /// A 101 that comes during a drain closes the connection instead of
-    /// handing it to a `Pipe`.
+    /// A 101 that comes during a drain begins its tunnel, which drains under
+    /// its own rule.
     ///
-    /// TO SEE THIS RED: drop `refused_upgrade` from
-    /// `ConnectionH1::handle_write`: the first pass answers `Upgrade`.
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, take the
+    /// `closing-context` exit whenever the stream is closing.
     #[test]
-    fn a_drain_refuses_an_upgrade() {
-        let passes = two_write_passes_of_a_drained_response(
+    fn a_drain_lets_an_upgrade_begin() {
+        let [pass, _] = two_write_passes_of_a_drained_response(
             b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
         );
         assert!(
-            matches!(passes, [MuxResult::Continue, MuxResult::CloseSession]),
-            "the client must not be handed to a connection that goes away: {passes:?}"
+            matches!(pass, MuxResult::Upgrade),
+            "the listener may leave that tunnel its time: {pass:?}"
         );
     }
 

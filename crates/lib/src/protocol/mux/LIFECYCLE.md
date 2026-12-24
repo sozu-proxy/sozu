@@ -1638,7 +1638,8 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - Action: on an established connection, for each stream linked to that backend, either send 504, or forcefully
   terminate, or keep draining — see the backend-token branch of `Mux::timeout_inner`. The
   timeout is re-armed there if the session stays alive to avoid the "immortal zombie"
-  state.
+  state. A backend that waits for its client is not late: a response already
+  received, or the tunnel behind a 101 (§7.7), is left to the frontend timeout.
 - Access-log discriminator: the "response not started" arm sets
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
@@ -1702,9 +1703,10 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
    backend protocol error), after that iteration's check, and no socket
    event would bring the loop back to close the connection and answer the
    client. A dead backend the check keeps for the bytes it still has to
-   deliver (`Connection::has_buffer_pressure`) is not work: it waits for the
-   client to drain the stream buffer, which `Connection::try_resume_reading`
-   signals. Counting its HUP spun the loop to the budget whenever a slow
+   deliver, or for the tunnel behind a 101 (`Connection::has_buffer_pressure`),
+   is not work: it waits for the client to drain the stream buffer, which
+   `Connection::try_resume_reading` signals, or to take that 101 (§7.7).
+   Counting its HUP spun the loop to the budget whenever a slow
    client downloaded a response its backend had already sent whole and
    closed ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)). Reaching
    the budget is a bug: `Mux::wait_for_client_at_loop_limit` increments
@@ -2006,6 +2008,41 @@ Without the check, a backend answering 101 to a plain request captured every
 later request of the client connection, whatever its cluster.
 `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.4 has the predicate and its tests,
 §2.5 the h2c strip.
+
+The upgrade starts with the last byte of the 101, and over TLS with the last of
+its records. The client may have no room for them yet. Until it has, the backend
+is the other end of a tunnel to come (`kawa::response::holds_protocol_switch`)
+and nothing takes it away: not its own close, which may follow what it says
+behind its 101 (`Connection::has_buffer_pressure`), and neither its timeout nor
+the client's (`Mux::timeout_inner`). The client's bounds the wait. Let go, that
+backend left the client with a whole 101 and nobody behind it, and what it had
+said was lost.
+
+A timer can write that last byte too, since the kernel announces the room of a
+socket once a third of its buffer is free and takes bytes well before that.
+`Mux::timeout_inner` then answers `StateResult::Upgrade`, as `Mux::ready_inner`
+does. The session begins its `Pipe` there (`HttpSession::timeout`,
+`HttpsSession::timeout`) and asks to run at once (`ProxySession::needs_ready_pass`),
+because no event announces again what the peers already sent. Pinned by
+`the_backend_of_a_101_is_kept_until_the_client_has_it` and
+`a_timer_that_ends_a_101_hands_over_what_came_behind_it`
+(`crates/lib/src/protocol/mux/mod.rs`), by `a_timer_that_ends_a_101_begins_the_tunnel`
+(`crates/lib/src/http.rs`, and its twin in `crates/lib/src/https.rs`), and by the
+simulation `crates/testing/sim/tests/websocket_pipe_walk.rs`.
+
+A drain, for a soft stop or for `sozu cluster close-sessions`, waits for that last
+byte as for the end of any response, and the tunnel begins there although the
+stream is marked closing: it ends under its own rule, at once or when the
+listener's `drain_timeout_seconds` elapse (`SoftStopDrain::for_pipe`,
+`crates/lib/src/lib.rs`). `ConnectionH1::handle_write` used to close behind the 101,
+so a client that asked for its upgrade just before the soft stop never got the
+time that the listener leaves it. The pass of the drain itself writes nothing of a
+101 that waits for room (`Mux::drive_frontend_shutdown_io`), because it cannot
+hand the tunnel over: the kernel refused that head, so it announces the room to
+`Mux::ready`. Pinned by `a_soft_stop_waits_for_the_tunnel_of_an_upgrade_under_way`
+(`crates/lib/src/protocol/mux/mod.rs`), by
+`test_drain_keeps_a_websocket_session_upgraded_after_the_soft_stop`
+(`crates/testing/e2e/src/tests/drain_tests.rs`) and by the same simulation.
 
 A backend may answer its 101 before it took the whole request. The client uses the
 new protocol once its request is sent, so the end of that request goes through the
@@ -2668,7 +2705,8 @@ An H1 backend is not read ahead: kawa parses nothing past the interim head, so
 what the backend sent behind it, which may be the whole response, waits in the
 buffer (`kawa::response::holds_bytes_behind_interim_head`). It keeps the backend from
 being closed when it hangs up (`Connection::has_buffer_pressure`) and from
-being timed out: the client is what the stream waits for. An interim head that
+being timed out: the client is what the stream waits for. A 101 keeps its backend
+too, with or without bytes behind it (§7.7). An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
 bytes may fill the buffer. Once the interim head has left, nothing else moves
 them, and no room is left to read what follows: `ConnectionH1::poll_read_target` calls
@@ -2787,8 +2825,8 @@ The response of a drained stream takes this branch, which keeps no connection
 then, and lingers when its request is incomplete. Taken for it, the exit closed
 at once, and the reset destroyed what an uploading client had not read of its
 response; it also left the request to `Mux::close`, which logged it as a
-`session close`. Only a 101 still takes it during a drain, since it cannot be
-handed to a `Pipe`. Each close for an
+`session close`. The 101 of a drained stream does not take it either: its tunnel
+begins (§7.7). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,
@@ -2797,7 +2835,7 @@ e2e `test_h1_early_response_mid_content_length_upload`,
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
 `a_drained_response_is_completed_once`,
-`a_drain_refuses_an_upgrade`,
+`a_drain_lets_an_upgrade_begin`,
 `a_drain_lingers_behind_an_early_response`,
 `a_lingering_close_half_closes_then_drains_to_the_client_eof`,
 `a_lingering_close_stops_at_its_byte_budget_and_its_deadline`,
