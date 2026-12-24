@@ -1065,6 +1065,11 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
         let error = match self.try_read_delimited_message() {
             Ok(Some(message)) => {
                 self.try_shrink_front_buf();
+                // The frame left room behind it. `readable()` drops READABLE when
+                // the buffer is full at its ceiling, with bytes still in the
+                // socket that an edge-triggered poller will not report again:
+                // whoever drains the channel must be able to read on.
+                self.interest.insert(Ready::READABLE);
                 return Ok(message);
             }
             Ok(None) => ChannelError::NothingRead,
@@ -3143,6 +3148,48 @@ mod tests {
                 "a refused change must not move the blocking flag"
             );
         }
+    }
+
+    /// A read that fills the buffer to its ceiling drops READABLE, with the end of
+    /// the second frame still in the socket. Decoding the first frame makes room, so
+    /// it must also let the channel read on: the poller reported these bytes once and
+    /// will not report them again.
+    ///
+    /// TO SEE THIS RED: remove `interest.insert` from the success arm of
+    /// `Channel::read_message_nonblocking`. The last `readable()` is then refused with
+    /// `Connection(None)`.
+    #[test]
+    fn a_message_read_out_of_a_full_buffer_lets_the_channel_read_on() {
+        let (mut reader, mut writer) =
+            Channel::<ProtobufMessage, ProtobufMessage>::generate_nonblocking(24, 24)
+                .expect("could not generate nonblocking channels");
+        let messages = [u32::MAX, u32::MAX - 1].map(|inner| ProtobufMessage { inner });
+        let mut wire = Vec::new();
+        for message in &messages {
+            writer
+                .write_delimited_message(message)
+                .expect("could not frame a message");
+            wire.extend_from_slice(writer.back_buf.data());
+            writer.back_buf.reset();
+        }
+        assert_eq!(wire.len(), 28, "two frames, more than the buffer can hold");
+        writer
+            .sock
+            .write_all(&wire)
+            .expect("could not write both frames at once");
+
+        reader.handle_events(Ready::READABLE);
+        assert_eq!(reader.readable().expect("could not fill the buffer"), 24);
+        assert!(!reader.interest.is_readable());
+        let first = reader.read_message().expect("the first frame is whole");
+        assert_eq!(first, messages[0]);
+
+        let read = reader
+            .readable()
+            .expect("the room left by the first message must be used");
+        assert_eq!(read, 4);
+        let second = reader.read_message().expect("the second frame is whole");
+        assert_eq!(second, messages[1]);
     }
 
     type Pipe = Rc<RefCell<VecDeque<u8>>>;

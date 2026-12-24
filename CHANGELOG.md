@@ -8,6 +8,12 @@
 
 - A client could make a worker close or refuse the connections of other clients, when that worker held very few long connections. The timer wheel holds the timeouts of a worker. When the next one to expire was cancelled or armed again at the last moment, and no other shared its slot, the wheel kept its date for up to 25.6 seconds. Meanwhile a busy worker moved the wheel one step on each turn of its event loop instead of following the clock, so a timeout could expire much too early, or several seconds late, and a quiet worker checked its timeouts only once a second. Expiring too early closed a TCP connection, a WebSocket or a TLS handshake, sometimes as soon as it was opened. If Sōzu was still connecting to a TCP backend, it also counted a failure against that backend and sent it nothing for at least a second: a cluster with a single backend refused every connection in the meantime. A client could cause this on purpose, by speaking on a connection just before its timeout, then opening short connections without pause. Ordinary traffic could cause it too. Every release from 0.13.0 to 2.3.8 has this wheel. WebSocket connections and TLS handshakes are concerned in all of them, TCP connections from 1.0.6, the failure counted against a TCP backend from 2.3.7. HTTP requests are concerned up to 2.2.1: from 2.3.0, their sessions check the date before they act on a timeout. No setting avoids the issue on an affected release, but none of our measurements shows it on a worker with ten long connections. The wheel now follows the clock. The simulation `timer_walk` found the defect and covers the fix.
 
+<!-- changelog-slot:stranded-worker-response -->
+
+### Fixed
+
+- The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+
 <!-- changelog-slot:kawa-api-cleanup -->
 
 ### Added

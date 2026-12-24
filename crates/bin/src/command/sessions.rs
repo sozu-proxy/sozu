@@ -519,13 +519,9 @@ impl ClientSession {
         self.read_again = request.is_some()
             && (self.channel.front_buf.available_data() > 0
                 || self.channel.readiness.is_readable());
-        if let Some(request) = request {
-            // A read at the capacity ceiling clears this interest. Decoding a
-            // frame permits another read using the same kernel readiness edge.
-            self.channel.interest.insert(Ready::READABLE);
-            ClientResult::NewRequest(request)
-        } else {
-            ClientResult::NothingToDo
+        match request {
+            Some(request) => ClientResult::NewRequest(request),
+            None => ClientResult::NothingToDo,
         }
     }
 }
@@ -2152,6 +2148,52 @@ mod tests {
             "no queued response, no hup, no error: had the drain stopped early \
              the session would never have been ticked again"
         );
+    }
+
+    /// Two responses written at once, for a read buffer whose ceiling holds one and a
+    /// half. The first read fills it and leaves the end of the second response in the
+    /// socket. The session must read it in the same tick: `wants_to_tick` does not
+    /// schedule a session that is merely readable, and the poller will not report again
+    /// bytes that it has already reported.
+    ///
+    /// TO SEE THIS RED: remove `interest.insert` from the success arm of
+    /// `Channel::read_message_nonblocking` (`crates/command/src/channel.rs`). Only the
+    /// first response is delivered.
+    #[test]
+    fn worker_session_delivers_the_response_cut_by_a_full_buffer() {
+        let (channel, mut peer): (
+            Channel<WorkerRequest, WorkerResponse>,
+            Channel<WorkerResponse, WorkerRequest>,
+        ) = Channel::generate_nonblocking(64, 64).expect("could not generate the channels");
+        let (scm, _scm_peer) = StdUnixStream::pair().expect("could not create the SCM socket");
+        let scm = ScmSocket::new(scm.as_raw_fd()).expect("could not wrap the SCM socket");
+        let mut worker = WorkerSession::new(channel, 17, 0, Token(91), scm);
+
+        let mut wire = Vec::new();
+        for id in ["one", "two"] {
+            let response = WorkerResponse::error(id, "x".repeat(26));
+            peer.write_delimited_message(&response)
+                .expect("could not frame a response");
+            wire.extend_from_slice(peer.back_buf.data());
+            peer.back_buf.reset();
+        }
+        assert!(
+            wire.len() > 64 && wire.len() / 2 > 32,
+            "the ceiling must cut the second response, and the first one must reach past \
+             the middle of the buffer: {} bytes",
+            wire.len()
+        );
+        std::io::Write::write_all(&mut peer.sock, &wire)
+            .expect("could not write both responses at once");
+
+        worker.update_readiness(Ready::READABLE | Ready::WRITABLE);
+        let WorkerResult::NewResponses(responses) = worker.ready() else {
+            panic!("the worker answered");
+        };
+        let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+        assert!(matches!(worker.ready(), WorkerResult::NothingToDo));
+        assert!(!wants_to_tick(&worker.channel));
     }
 
     fn worker_request(id: &str) -> WorkerRequest {
