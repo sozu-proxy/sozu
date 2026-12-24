@@ -2607,7 +2607,9 @@ impl<
     /// - input not read yet may hold a request, or the rest of one: the FIN
     ///   can arrive with the request itself (`Connection::has_unread_input`);
     /// - a stream whose request was received whole is answered, as far as the
-    ///   client left it a window to send in.
+    ///   client left it a window to send in;
+    /// - a page that Sōzu wrote for a request that it refused, or that was late,
+    ///   is on its way.
     ///
     /// Nothing else is: once the client's EOF is read, a request it left
     /// incomplete can never complete, no WINDOW_UPDATE can open a window it
@@ -2621,8 +2623,9 @@ impl<
         }
         self.frontend.has_unread_input()
             || self.context.streams.iter().any(|stream| {
+                let is_told = stream.state == StreamState::Unlinked && !stream.back.is_completed();
                 stream.state.is_open()
-                    && stream.front.is_terminated()
+                    && (stream.front.is_terminated() || is_told)
                     && !self.frontend.waits_for_window(stream)
             })
     }
@@ -10052,6 +10055,91 @@ mod tests {
             !mux.frontend.socket_handler_mut().socket_wants_write(),
             "the client has its close_notify"
         );
+    }
+
+    /// The page of a client that is late, or wrong, leaves whole however slow that
+    /// client is to take it. It may end its stream in the meantime, or go on with
+    /// something that no request can hold: either used to close the session in the
+    /// middle of the page.
+    ///
+    /// TO SEE THIS RED: drop `is_told` from `Mux::frontend_exchange_in_flight`, or the
+    /// arm on `answered` from the errors of `ConnectionH1::handle_read`.
+    #[test]
+    fn a_page_leaves_whole_whatever_its_client_does_meanwhile() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let page = |is_late: bool, meanwhile: &str| {
+            let case = format!("late: {is_late}, then {meanwhile}");
+            let (stream, mut client) = connected_socket();
+            let socket = MeteredSocket {
+                stream,
+                room: 10,
+                sent: 0,
+                tls: false,
+                held: 0,
+            };
+            let mut frontend =
+                Connection::new_h1_server(Ulid::generate(), socket, STAGED_FRONT_TIMEOUT);
+            let Connection::H1(h1) = &mut frontend else {
+                unreachable!("new_h1_server builds an H1 connection")
+            };
+            h1.stream = Some(0);
+            let mut mux = mux_over(&pool, frontend);
+            mux.context
+                .create_stream(Ulid::generate(), 1 << 16)
+                .expect("test context must create a stream");
+            let send =
+                |mux: &mut Mux<MeteredSocket, _>, client: &mut std::net::TcpStream, bytes| {
+                    client.write_all(bytes).expect("the client must send");
+                    test_support::wait_for_input(mux.frontend.socket());
+                    pass(mux, Token(0), Ready::READABLE | Ready::WRITABLE)
+                };
+
+            // Its page, of which it takes ten bytes.
+            if is_late {
+                let result = send(&mut mux, &mut client, b"GET / HTT");
+                assert_eq!(result, SessionResult::Continue, "{case}");
+                front_timeout_elapsed(&mut mux);
+                assert!(survives_its_front_timeout(&mut mux), "{case}");
+            } else {
+                let result = send(&mut mux, &mut client, b"\0 / HTTP/1.1\r\n\r\n");
+                assert_eq!(result, SessionResult::Continue, "{case}");
+            }
+            assert_eq!(mux.frontend.socket_handler_mut().sent, 10, "{case}");
+
+            let mut end = Ready::EMPTY;
+            match meanwhile {
+                "it ends its stream" => {
+                    client
+                        .shutdown(std::net::Shutdown::Write)
+                        .expect("the client must be able to half-close");
+                    test_support::wait_for_input(mux.frontend.socket());
+                    end = Ready::READABLE | Ready::HUP;
+                    let result = pass(&mut mux, Token(0), end);
+                    assert_eq!(result, SessionResult::Continue, "{case}");
+                }
+                "it goes on" => {
+                    let result = send(&mut mux, &mut client, b"\0\r\n\r\n");
+                    assert_eq!(result, SessionResult::Continue, "{case}");
+                }
+                _ => {}
+            }
+            mux.frontend.socket_handler_mut().room = usize::MAX;
+            pass(&mut mux, Token(0), Ready::WRITABLE | end);
+            mux.frontend.socket_handler_mut().sent
+        };
+        for is_late in [false, true] {
+            let whole = page(is_late, "nothing");
+            assert!(whole > 10, "premise: the client took a part of its page");
+            for meanwhile in ["it ends its stream", "it goes on"] {
+                assert_eq!(
+                    page(is_late, meanwhile),
+                    whole,
+                    "late: {is_late}, {meanwhile}"
+                );
+            }
+        }
     }
 
     /// The wheel may deliver a deadline early. The deadline stands, and so

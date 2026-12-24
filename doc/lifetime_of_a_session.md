@@ -917,12 +917,13 @@ byte written to the client since. A frontend HUP is not work the loop can progre
 iteration closes the session on one once no output is left to flush, except on
 a lingering frontend, which drains the client's last bytes to the EOF first
 ([#1774](https://github.com/sozu-proxy/sozu/issues/1774)). The HUP is also how
-a client's half-close arrives (`EPOLLRDHUP`): while input is still unread or a
-stream whose request was received whole is open
+a client's half-close arrives (`EPOLLRDHUP`): while input is still unread, a
+stream whose request was received whole is open, or a page that Sōzu wrote
+itself is on its way
 (`Mux::frontend_exchange_in_flight`), neither the entry check nor the in-loop
 check closes the session or queues `close_notify`, and the session closes once
-the response is complete. A request left incomplete at the client's EOF closes
-the session at once. So does an HTTP/2 response that waits for a window when
+the response is complete. A request left incomplete at the client's EOF, and not
+answered yet, closes the session at once. So does an HTTP/2 response that waits for a window when
 nothing else is in flight: no WINDOW_UPDATE follows the EOF
 (`ConnectionH2::waits_for_window`). A full hang-up closes it whatever is in
 flight or left to flush (`Mux::client_is_gone`). A

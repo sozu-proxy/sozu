@@ -382,11 +382,16 @@ from `Mux::ready`. Termination may be triggered by:
   HUP also stands for a client's half-close (`EPOLLRDHUP`, which
   `Ready::from(&Event)` in `crates/command/src/ready.rs` maps to HUP): while
   `Mux::frontend_exchange_in_flight` (`mod.rs`) holds — input is still
-  unread (`Connection::has_unread_input`), or a stream whose request was
-  received whole is open — the session serves the exchange and closes once
+  unread (`Connection::has_unread_input`), a stream whose request was
+  received whole is open, or a page that Sōzu wrote itself has not all left —
+  the session serves the exchange and closes once
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
-  incomplete at the client's EOF holds nothing. Nor does a response whose next
+  incomplete at the client's EOF holds nothing, but the page that answers it
+  already, a 400 or a 408, goes out whole. Pinned by
+  `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also
+  has the client go on with bytes that no request can hold
+  (`ConnectionH1::handle_read`). Nor does a response whose next
   octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
   `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
   and the close does not wait for them either

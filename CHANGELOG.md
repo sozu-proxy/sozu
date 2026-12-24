@@ -205,6 +205,12 @@
 
 - An idle HTTP/2 client over TLS leaves when its time is over. Sōzu heard the deadline, `request_timeout` before the first request and `front_timeout` behind it, but wrote its `close_notify` one timeout later and closed the connection one more timeout later. Each idle client kept its connection, and its place in `max_connections`, for three times what the listener gives: three minutes with the default `front_timeout`. HTTP/2 without TLS and HTTP/1.1 are not concerned.
 
+<!-- changelog-slot:page-cut-by-its-client -->
+
+### Fixed
+
+- A client that Sōzu answers itself, with a `400` or a `408`, gets the whole page. When the page did not fit at once in the socket of the client, it was cut if the client ended its stream while it read, or if it went on with something that is not HTTP.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

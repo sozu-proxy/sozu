@@ -874,6 +874,12 @@ impl ConnectionH1 {
                     );
                     endpoint.end_stream(token, stream_id, context);
                 }
+                // The timeout answered this request before its head was whole.
+                // What is wrong with the rest changes nothing: the page goes
+                // out, and the linger behind it drops what still comes.
+                Position::Server if answered => {
+                    return H1StepTarget::Done(MuxResult::Continue);
+                }
                 Position::Server if stream.back.consumed => {
                     // The response already started on the wire — a backend
                     // may answer early and stream its body while the client
