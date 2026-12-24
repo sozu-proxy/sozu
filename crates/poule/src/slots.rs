@@ -92,9 +92,9 @@ impl Slots {
         self.used.load(Ordering::Relaxed)
     }
 
-    /// Sets the capacity to `count` slots, for which `grow` gets the memory.
-    /// Nothing changes when `count` is more than the maximum, or when `grow`
-    /// fails.
+    /// Raises the capacity to `count` slots, for which `grow` gets the memory.
+    /// Nothing changes when there are already that many, when `count` is more
+    /// than the maximum, or when `grow` fails.
     pub fn grow_to(
         &self,
         count: usize,
@@ -104,13 +104,11 @@ impl Slots {
             return Err("cannot grow larger than the maximum number of entries");
         }
 
-        grow()?;
-        self.count.store(count, Ordering::Relaxed);
-        debug_assert!(
-            self.initialized() <= count,
-            "{} slots hold a value, but only {count} have memory",
-            self.initialized()
-        );
+        // Slots above a lower capacity would still hold values, lent or free.
+        if count > self.capacity() {
+            grow()?;
+            self.count.store(count, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -331,6 +329,16 @@ mod tests {
     /// Lends slots until there are none left.
     fn lend_all(slots: &Slots, table: &Table) -> Vec<usize> {
         std::iter::from_fn(|| slots.checkout(table, |_| ())).collect()
+    }
+
+    #[test]
+    fn a_growth_to_less_changes_nothing() {
+        let (slots, table) = three_lent();
+        for count in [4, 2, 0] {
+            let grown = slots.grow_to(count, || panic!("no memory is needed"));
+            assert_eq!((grown, slots.capacity()), (Ok(()), 4));
+        }
+        assert_eq!(lend_all(&slots, &table), [3]);
     }
 
     #[test]

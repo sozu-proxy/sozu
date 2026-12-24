@@ -169,6 +169,21 @@ pub fn test_refused_growth_changes_nothing() {
 }
 
 #[test]
+pub fn test_growing_to_less_changes_nothing() {
+    let mut pool: Pool<Dirty<i32>> = Pool::with_capacity(6);
+    pool.grow_to(5);
+    let vals: Vec<_> = (0..5).map_while(|i| pool.checkout(|| Dirty(i))).collect();
+    assert_eq!(vals.len(), 5);
+
+    pool.grow_to(2);
+    assert_eq!((pool.capacity(), pool.len(), pool.used()), (5, 5, 5));
+
+    drop(vals);
+    let vals: Vec<_> = (0..6).map_while(|i| pool.checkout(|| Dirty(i))).collect();
+    assert_eq!(vals.len(), pool.capacity());
+}
+
+#[test]
 pub fn test_value_outlives_pool() {
     let mut pool: Pool<Dirty<Vec<i32>>> = Pool::with_extra(2, 16);
     pool.grow_to(2);

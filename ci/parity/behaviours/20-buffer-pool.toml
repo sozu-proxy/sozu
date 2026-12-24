@@ -77,4 +77,4 @@ tests = [
 [[behaviour]]
 name = "Growing to a size smaller than the current one changes nothing"
 tests = []
-gap = "No test makes this call, and neither does Sōzu. The simulation of `poule` is to cover it."
+gap = "The initial state lowered the capacity below what was lent, and Sōzu never asks for it. `test_growing_to_less_changes_nothing` came with the fix."

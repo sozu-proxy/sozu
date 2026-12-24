@@ -74,7 +74,8 @@ impl<T: Reset> Pool<T> {
         }
     }
 
-    /// Raises the capacity of the pool to `count` values.
+    /// Raises the capacity of the pool to `count` values. It is never lowered:
+    /// nothing changes when the pool already has that many.
     ///
     /// # Panics
     ///

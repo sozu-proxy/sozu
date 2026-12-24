@@ -46,6 +46,12 @@
 
 - `os-build/archlinux/PKGBUILD` installs the default 404 and 503 pages from `crates/command/assets/custom_{404,503}.html`, as the RPM spec does. It named `404.html` and `503.html` in the assets of `sozu-lib`, which do not exist, so the packaging step failed.
 
+<!-- changelog-slot:poule-grow-to-less -->
+
+### Fixed
+
+- `poule::Pool::grow_to` does nothing when the pool is already larger. It lowered the capacity, even below the number of values that were lent: a debug build then panicked, and a release build lent more values than `capacity()` announced. Sōzu never asks for less than it has.
+
 <!-- changelog-slot:kawa-in-tree -->
 
 ### Changed
