@@ -30,6 +30,7 @@ use kawa::{
     ParsingPhaseMarker, StatusLine, Store,
     field::{compare_no_case, has_list_element},
     h1::NoCallbacks,
+    response::status_has_no_content,
 };
 use sozu_command::proto::command::CustomHttpAnswers;
 
@@ -313,9 +314,10 @@ impl Template {
         let buf = kawa.storage.buffer();
         // A 1xx, a 204 and a 304 have no content (RFC 9110 §15), and one that
         // follows their head would be read as the next response.
-        let body = match resolved_status {
-            100..=199 | 204 | 304 => &[],
-            _ => &buf[head_len..],
+        let body = if status_has_no_content(resolved_status) {
+            &[]
+        } else {
+            &buf[head_len..]
         };
         let body_blocks = [
             (!body.is_empty()).then(|| {

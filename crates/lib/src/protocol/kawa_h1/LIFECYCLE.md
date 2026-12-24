@@ -46,7 +46,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | Item | Consumed by |
 |---|---|
 | `editor::HttpContext` | `mux/stream.rs`, `mux/router.rs`, `mux/answers.rs`, `mux/h2.rs` |
-| `editor::HeaderEditMode`, `editor::HeaderEditSnapshot` | `mux/shared.rs`, `mux/router.rs`, `router/mod.rs` |
+| `editor::HeaderEditMode`, `editor::HeaderEditSnapshot`, both re-exported from `kawa::edit` | `mux/router.rs`, `router/mod.rs` |
 | `answers::HttpAnswers` | `crates/lib/src/http.rs`, `crates/lib/src/https.rs`, `mux/answers.rs` |
 | `answers::DefaultAnswerStream`, `answers::merge_legacy_into_map` | `mux/answers.rs`, `crates/lib/src/http.rs`, `crates/lib/src/https.rs` |
 | `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `router/mod.rs` |
@@ -68,7 +68,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `DefaultAnswer`       | `crates/lib/src/protocol/kawa_h1/mod.rs`             | Catalogue of synthesised replies (301/302/308/400/401/404/408/413/421/429/502/503/504/507) |
 | `GenericHttpStream`   | `crates/lib/src/protocol/kawa_h1/mod.rs`             | `kawa::Kawa<Checkout>` — the pooled-buffer parser stream            |
 | `HttpContext`         | `crates/lib/src/protocol/kawa_h1/editor.rs`          | Per-request mutable state used by Kawa parser callbacks             |
-| `HeaderEditMode` / `HeaderEditSnapshot` | `crates/lib/src/protocol/kawa_h1/editor.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
+| `HeaderEditMode` / `HeaderEditSnapshot` | `crates/kawa/src/protocol/edit.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
 | `Method`              | `crates/lib/src/protocol/kawa_h1/parser.rs`          | Owned-string-free method enum                                       |
 | `HttpAnswers`         | `crates/lib/src/protocol/kawa_h1/answers.rs`         | Listener + cluster template registry                                |
 | `DefaultAnswerStream` | `crates/lib/src/protocol/kawa_h1/answers.rs`         | `Kawa<SharedBuffer>` carrying a rendered default answer             |

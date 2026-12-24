@@ -98,6 +98,10 @@ use std::{
     time::Duration,
 };
 
+use kawa::{
+    edit::{insert_headers, remove_headers},
+    field::compare_no_case,
+};
 use mio::Token;
 use sozu_command::{
     logging::ansi_palette,
@@ -900,7 +904,7 @@ impl Router {
         // `EndStreamAction::ReplayOnFreshBackend` case. Re-running routing
         // against a front kawa whose blocks are drained cannot reproduce its
         // decisions: the request line and headers it rewrites are no longer in
-        // `front.blocks`, and `end_of_headers_index` has no anchor to place
+        // `front.blocks`, and `kawa::edit::insert_headers` has no anchor to place
         // injected headers at. Whatever the next `prepare` did emit would land
         // BEHIND the replayed bytes, because `Kawa::prepare` appends to `out`
         // while `Stream::queue_upstream_replay` prepends — a second, partial
@@ -2090,7 +2094,7 @@ fn apply_request_rewrites_and_headers(
     rewritten_path: Option<&str>,
     headers_request: &[HeaderEdit],
 ) {
-    use kawa::{Block, Pair, Store};
+    use kawa::{Pair, Store};
 
     if rewritten_host.is_none() && rewritten_path.is_none() && headers_request.is_empty() {
         return;
@@ -2154,15 +2158,15 @@ fn apply_request_rewrites_and_headers(
     // delete list (empty val) or the insert list (non-empty val). Two
     // passes was wasteful when an operator stacks many `--header` flags;
     // one pass keeps the allocation profile flat.
-    let host_lower = b"host";
-    let xfh_lower = b"x-forwarded-host";
+    const HOST: &[u8] = b"host";
+    const X_FORWARDED_HOST: &[u8] = b"x-forwarded-host";
     let rewriting_host = rewritten_host.is_some();
     // X-Forwarded-Host discloses the rewrite only in a mode that emits the
     // X-Forwarded-* family; `rfc7239` already elided a client one in
     // `HttpContext::on_request_headers`, and `none` leaves it as sent.
     let synthesises_xfh = rewriting_host && emits_x_forwarded(context.forwarded_headers);
-    let mut keys_to_drop: Vec<Vec<u8>> = Vec::with_capacity(headers_request.len() + 2);
-    let mut to_insert: Vec<Block> = Vec::with_capacity(headers_request.len() + 2);
+    let mut keys_to_drop: Vec<&[u8]> = Vec::with_capacity(headers_request.len() + 2);
+    let mut to_insert: Vec<Pair> = Vec::with_capacity(headers_request.len() + 2);
     // Track whether any operator-supplied edit names Host or
     // X-Forwarded-Host so the existing header blocks of that name are
     // dropped. A `Host` set-edit already moved into the authority above
@@ -2173,82 +2177,51 @@ fn apply_request_rewrites_and_headers(
     let mut operator_overrides_host = false;
     let mut operator_overrides_xfh = false;
     for edit in headers_request {
-        let key_is_host = edit.key.eq_ignore_ascii_case(host_lower);
-        let key_is_xfh = edit.key.eq_ignore_ascii_case(xfh_lower);
+        let key_is_host = edit.key.eq_ignore_ascii_case(HOST);
+        let key_is_xfh = edit.key.eq_ignore_ascii_case(X_FORWARDED_HOST);
         operator_overrides_host |= key_is_host;
         operator_overrides_xfh |= key_is_xfh;
         if edit.val.is_empty() {
-            keys_to_drop.push(edit.key.iter().map(u8::to_ascii_lowercase).collect());
+            keys_to_drop.push(&edit.key);
         } else if !key_is_host {
-            to_insert.push(Block::Header(Pair {
+            to_insert.push(Pair {
                 key: Store::from_slice(&edit.key),
                 val: Store::from_slice(&edit.val),
-            }));
+            });
         }
     }
     if rewriting_host || operator_overrides_host {
-        keys_to_drop.push(host_lower.to_vec());
+        keys_to_drop.push(HOST);
     }
     if synthesises_xfh || operator_overrides_xfh {
-        keys_to_drop.push(xfh_lower.to_vec());
+        keys_to_drop.push(X_FORWARDED_HOST);
     }
 
-    // ── delete pass on existing blocks ────────────────────────────────
-    let buf_ptr = kawa.storage.buffer();
+    // ── delete pass on existing headers ───────────────────────────────
     if !keys_to_drop.is_empty() {
-        // Read `key.data(buf_ptr)` only on non-elided headers — kawa's
-        // earlier passes (HPACK decoder, H1 header parser) tag suppressed
-        // headers with `Store::Empty` rather than removing them, and
-        // calling `.data()` on `Store::Empty` panics in
-        // `kawa-0.6.8/src/storage/repr.rs`. Pinning the guard explicitly
-        // until kawa changes its policy.
-        let buf = buf_ptr;
-        kawa.blocks.retain(|block| {
-            if let Block::Header(Pair { key, val: _ }) = block {
-                if matches!(key, Store::Empty) {
-                    return true;
-                }
-                let key_bytes = key.data(buf);
-                // Both `keys_to_drop` and `key_lower` are pre-lowercased,
-                // so a byte-equality compare is sufficient — a second
-                // ASCII-fold pass via `compare_no_case` would just burn
-                // cycles re-folding bytes that are already canonical.
-                let key_lower: Vec<u8> = key_bytes.iter().map(u8::to_ascii_lowercase).collect();
-                !keys_to_drop
-                    .iter()
-                    .any(|k| k.as_slice() == key_lower.as_slice())
-            } else {
-                true
-            }
+        remove_headers(kawa, |name| {
+            keys_to_drop.iter().any(|key| compare_no_case(key, name))
         });
     }
 
     // ── insertion before the end-of-headers flag ──────────────────────
     // Every header we add (X-Forwarded-Host, operator-supplied set/append
-    // edits) must land before `Block::Flags { end_header: true }` so the
-    // converter emits them as part of the request header block. A
-    // synthetic X-Forwarded-Host is prepended (it describes the rewrite,
-    // not an operator policy).
-    let end_header_idx = super::shared::end_of_headers_index(kawa);
-
+    // edits) must land in the header section so the converter emits them as
+    // part of the request header block. A synthetic X-Forwarded-Host comes
+    // first (it describes the rewrite, not an operator policy).
     if rewriting_host {
-        let mut synth: Vec<Block> = Vec::with_capacity(1);
         if synthesises_xfh && let Some(orig) = original_authority.as_deref() {
-            synth.push(Block::Header(Pair {
-                key: Store::Static(b"X-Forwarded-Host"),
-                val: Store::from_string(orig.to_owned()),
-            }));
+            to_insert.insert(
+                0,
+                Pair {
+                    key: Store::Static(b"X-Forwarded-Host"),
+                    val: Store::from_string(orig.to_owned()),
+                },
+            );
         }
         context.original_authority = original_authority;
-        synth.append(&mut to_insert);
-        to_insert = synth;
     }
-    if !to_insert.is_empty() {
-        let insert_at = end_header_idx.unwrap_or(kawa.blocks.len());
-        for (offset, block) in to_insert.into_iter().enumerate() {
-            kawa.blocks.insert(insert_at + offset, block);
-        }
-    }
+    insert_headers(kawa, to_insert);
 
     // An operator edit may add or delete `Upgrade` or `Connection`, or
     // replace the protocols `Upgrade` offers, so the fact

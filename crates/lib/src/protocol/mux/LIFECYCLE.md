@@ -2528,7 +2528,7 @@ pass as well, counting its status bucket each time. Pinned by
 
 **An interim head is a terminated message, not a response.**
 `kawa::Kawa::is_terminated` holds for a queued 1xx, so whoever asks whether the
-response is over asks `shared::holds_whole_response`, which excludes one:
+response is over asks `kawa::response::holds_whole_response`, which excludes one:
 
 - `ConnectionH1::end_stream` pools a backend connection only after the final
   response. Pooled behind an interim head, the connection still owed that
@@ -2549,13 +2549,13 @@ response is over asks `shared::holds_whole_response`, which excludes one:
 An H2 backend is read while the client holds an interim head back, since its
 connection carries other streams, so the final HEADERS can arrive first.
 `ConnectionH2::handle_header_state` does not take it for a trailer block, and
-`shared::reopen_behind_interim_head` makes room for it: behind the interim head
-when that one is already encoded for the client, in its place otherwise. A
+`kawa::response::reopen_behind_interim_head` makes room for it: behind the
+interim head when that one is already encoded for the client, in its place otherwise. A
 further interim head is dropped the same way rather than refused: its block is
 decoded all the same, which keeps the HPACK table of the connection in step. A
 `100 Continue` is the exception. A client may wait for it to send its body, so
 when what comes behind it is one more interim head, that one is dropped and the
-100 queued again (`shared::requeue_continue`). The bytes of a dropped head stay
+100 queued again (`kawa::response::requeue_continue`). The bytes of a dropped head stay
 in the buffer until the encoded one leaves, so a backend that sends many long
 ones behind a stalled client can still have its final head refused for lack of
 room. When that final head is refused behind one
@@ -2574,7 +2574,7 @@ END_STREAM nor RST_STREAM and the client waited for ever. `ConnectionH2::handle_
 
 An H1 backend is not read ahead: kawa parses nothing past the interim head, so
 what the backend sent behind it, which may be the whole response, waits in the
-buffer (`shared::holds_bytes_behind_interim_head`). It keeps the backend from
+buffer (`kawa::response::holds_bytes_behind_interim_head`). It keeps the backend from
 being closed when it hangs up (`Connection::has_buffer_pressure`) and from
 being timed out: the client is what the stream waits for. An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
@@ -2591,7 +2591,8 @@ calls `make_room` too, because `Connection::try_resume_reading`
 Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
 `a_continue_outlives_the_interim_heads_behind_it`,
-`bytes_behind_an_interim_head_are_held_until_it_leaves` (`shared.rs`),
+`bytes_behind_an_interim_head_are_held_until_it_leaves`
+(`crates/kawa/src/protocol/response.rs`),
 `a_frontend_timeout_does_not_take_an_interim_head_for_the_response` (`mod.rs`),
 `a_response_that_fails_on_a_parked_stream_is_reset` (`h2.rs`),
 `no_answer_is_written_inside_an_interim_head` (`stream.rs`),
@@ -2725,7 +2726,8 @@ and the framing cannot become chunked once the header section is sent.
 `pkawa::handle_trailer` validates, elides and queues the trailer block as for
 any message, so `H2BlockConverter` forwards it to an H2 peer as a HEADERS
 frame with END_STREAM. `ConnectionH1::writable` (`h1.rs`) calls
-`ConnectionH1::drop_length_framed_trailers` before its `kawa.prepare`: for a
+`ConnectionH1::drop_length_framed_trailers` before its `kawa.prepare`, which
+logs and counts what `kawa::h1::framing::drop_length_framed_trailers` does: for a
 `BodySize::Length` message whose queue ends with a trailer block (the
 `Header` blocks before a closing `Flags { end_header, end_stream }` that do
 not follow a header section's `StatusLine` or `Cookies`), it removes the
@@ -2758,7 +2760,8 @@ line. For a
 `Position::Server` pass whose `HttpContext` holds a HEAD method or a 204 or
 304 status (`ConnectionH1::response_has_no_body`), `ConnectionH1::writable`
 calls `ConnectionH1::drop_bodiless_response_framing` after
-`drop_length_framed_trailers` and before its `kawa.prepare`: every block
+`drop_length_framed_trailers` and before its `kawa.prepare`, which logs and counts what
+`kawa::h1::framing::drop_bodiless_response_framing` does: every block
 after the header section (the last queued `StatusLine` up to its first
 closing `Flags { end_header }`, or the whole queue once the head is written) loses
 its `Header` fields and its `Flags` lose `end_body`, `end_chunk` and

@@ -13,6 +13,7 @@ use crate::{
             crlf, parse_chunk_header, parse_header, parse_header_or_cookie, parse_request_line,
             parse_response_line, parse_single_crumb, parse_url,
         },
+        response::status_has_no_content,
     },
     storage::{
         AsBuffer, Block, BodySize, Chunk, ChunkHeader, Flags, Kawa, Kind, Pair, ParsingPhase,
@@ -225,9 +226,7 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
         // This class of status code indicates a provisional response,
         // consisting only of the Status-Line and optional headers, and is
         // terminated by an empty line.
-        StatusLine::Response { code, .. }
-            if *code == 204 || *code == 304 || (*code >= 100 && *code < 200) =>
-        {
+        StatusLine::Response { code, .. } if status_has_no_content(*code) => {
             kawa.body_size = BodySize::Length(0);
         }
         _ => {}

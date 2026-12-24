@@ -394,7 +394,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// Returns true if this connection could not read because its stream's
     /// kawa buffer was full, or could not parse what it read because an
     /// interim head waits for the client in front of it
-    /// (`shared::holds_bytes_behind_interim_head`). Used to prevent the
+    /// (`kawa::response::holds_bytes_behind_interim_head`). Used to prevent the
     /// dead-backend check from closing a backend that still has data in the
     /// OS socket buffer, or a response in the stream's.
     pub(super) fn has_buffer_pressure<L>(&self, context: &Context<L>) -> bool
@@ -413,7 +413,7 @@ impl<Front: SocketHandler> Connection<Front> {
                 };
                 kawa.storage.available_space() == 0
                     || (c.position.is_client()
-                        && super::shared::holds_bytes_behind_interim_head(kawa))
+                        && kawa::response::holds_bytes_behind_interim_head(kawa))
             }
             // H2 connections manage their own flow control via expect_read
             Connection::H2(_) => false,

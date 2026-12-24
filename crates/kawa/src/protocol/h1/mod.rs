@@ -1,5 +1,6 @@
 pub mod connection;
 pub mod converter;
+pub mod framing;
 pub mod parser;
 pub mod trailers;
 

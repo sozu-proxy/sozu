@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use kawa::{
+    edit::edit_response_head,
+    h1::framing,
+    response::{holds_interim_head, holds_whole_response},
+};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -498,54 +503,20 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
     /// Drop the trailer block of a Content-Length-framed message before it
     /// is written to this H1 peer, and return whether one was dropped.
     ///
-    /// HTTP/1.1 carries a trailer section only with chunked coding (RFC 9112
-    /// §7.1) and a length-framed message ends with its last body byte
-    /// (§6.3), while `pkawa::handle_trailer` queues an H2 trailer block for
-    /// every peer, so an H2 peer still receives it. A trailer block is the
-    /// run of `Header` blocks before a closing `Flags { end_header,
-    /// end_stream }` that does not follow the `StatusLine` or `Cookies` of a
-    /// header section. Its fields are removed and its closing flags lose
-    /// `end_header`, so kawa's H1 serializer writes nothing after the body
-    /// (RFC 9110 §6.5.1 lets a recipient discard trailers). An H2 trailer
-    /// block is queued whole, and kawa's H1 serializer drains every queued
-    /// block in one `prepare`, so the block is never split across passes.
+    /// `kawa::h1::framing::drop_length_framed_trailers` does it, and says why.
+    /// `pkawa::handle_trailer` queues an H2 trailer block for every peer, so an
+    /// H2 peer still receives it.
     fn drop_length_framed_trailers(kawa: &mut super::GenericHttpStream) -> bool {
-        if !matches!(kawa.body_size, kawa::BodySize::Length(_)) {
-            return false;
+        let dropped = framing::drop_length_framed_trailers(kawa);
+        if dropped {
+            warn!(
+                "{} trailers of a Content-Length-framed message dropped towards an H1 peer \
+                 (RFC 9112 §7.1); omit Content-Length to have them forwarded",
+                log_module_context!()
+            );
+            incr!(names::h2::TRAILERS_DROPPED_CONTENT_LENGTH);
         }
-        let Some(kawa::Block::Flags(kawa::Flags {
-            end_header: true,
-            end_stream: true,
-            ..
-        })) = kawa.blocks.back()
-        else {
-            return false;
-        };
-        let closing = kawa.blocks.len() - 1;
-        let first_field = kawa
-            .blocks
-            .range(..closing)
-            .rposition(|block| !matches!(block, kawa::Block::Header(_)))
-            .map_or(0, |before| before + 1);
-        if first_field > 0
-            && matches!(
-                kawa.blocks[first_field - 1],
-                kawa::Block::StatusLine | kawa::Block::Cookies
-            )
-        {
-            return false;
-        }
-        kawa.blocks.drain(first_field..closing);
-        if let Some(kawa::Block::Flags(flags)) = kawa.blocks.back_mut() {
-            flags.end_header = false;
-        }
-        warn!(
-            "{} trailers of a Content-Length-framed message dropped towards an H1 peer \
-             (RFC 9112 §7.1); omit Content-Length to have them forwarded",
-            log_module_context!()
-        );
-        incr!(names::h2::TRAILERS_DROPPED_CONTENT_LENGTH);
-        true
+        dropped
     }
 
     /// Whether the response on this stream has no body by definition: a
@@ -562,67 +533,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
     /// written to this H1 client, and return whether a trailer block was
     /// dropped.
     ///
-    /// An H1 client reads such a response as ending with its header section
-    /// (RFC 9112 §6.3 rule 1), so it carries neither a last chunk nor a
-    /// trailer section, and any byte written after the head is read as the
-    /// start of the next response on a keep-alive connection. The end of an
-    /// H2 backend stream, an empty DATA frame or a trailer HEADERS frame,
-    /// queues `Flags` that kawa's H1 serializer writes as `0\r\n` under
-    /// chunked framing, and as the trailer fields and an empty line;
-    /// `pkawa::handle_header` gives such a response no chunked framing, and
-    /// leaves it open until that end. Every block after the header section
-    /// is cleared here: its trailer fields are removed (RFC 9110
-    /// §6.5.1 lets a recipient discard trailers) and its `Flags` lose
-    /// `end_body`, `end_chunk` and `end_header`, so for a stream ended by a
-    /// trailer HEADERS frame or an empty DATA frame nothing is written after
-    /// the head. DATA carrying a payload on such a response never reaches
-    /// this queue: `ConnectionH2::handle_data_frame` resets the backend
-    /// stream of a 204 or a 304 and discards the payload of a response to
-    /// HEAD first (RFC 9110 §6.4.1). The header section is the last queued `StatusLine` (an
-    /// informational head queued before it is left whole) up to its first
-    /// closing `Flags { end_header }`; when it is no longer queued, kawa's
-    /// H1 serializer already wrote it whole, since it drains every queued
-    /// block in one `prepare`. `drop_length_framed_trailers` runs first and
-    /// keeps counting a `Content-Length`-framed trailer block.
+    /// `kawa::h1::framing::drop_bodiless_response_framing` does it, and says
+    /// why. `pkawa::handle_header` gives such a response of an H2 backend no
+    /// chunked framing, and leaves it open until the end of its stream. DATA
+    /// carrying a payload on it never reaches this queue:
+    /// `ConnectionH2::handle_data_frame` resets the backend stream of a 204 or
+    /// a 304 and discards the payload of a response to HEAD first (RFC 9110
+    /// §6.4.1). `drop_length_framed_trailers` runs before and keeps counting a
+    /// `Content-Length`-framed trailer block.
     fn drop_bodiless_response_framing(kawa: &mut super::GenericHttpStream) -> bool {
-        let after_head = match kawa
-            .blocks
-            .iter()
-            .rposition(|block| matches!(block, kawa::Block::StatusLine))
-        {
-            Some(status_line) => match kawa.blocks.range(status_line..).position(|block| {
-                matches!(
-                    block,
-                    kawa::Block::Flags(kawa::Flags {
-                        end_header: true,
-                        ..
-                    })
-                )
-            }) {
-                Some(closing) => status_line + closing + 1,
-                // The header section is not complete yet.
-                None => return false,
-            },
-            None => 0,
-        };
-        let mut dropped_trailers = false;
-        let mut index = after_head;
-        while index < kawa.blocks.len() {
-            match &mut kawa.blocks[index] {
-                kawa::Block::Header(_) => {
-                    kawa.blocks.remove(index);
-                    continue;
-                }
-                kawa::Block::Flags(flags) => {
-                    dropped_trailers |= flags.end_header && flags.end_stream;
-                    flags.end_body = false;
-                    flags.end_chunk = false;
-                    flags.end_header = false;
-                }
-                _ => {}
-            }
-            index += 1;
-        }
+        let dropped_trailers = framing::drop_bodiless_response_framing(kawa);
         if dropped_trailers {
             warn!(
                 "{} trailers of a response without a body dropped towards an H1 client \
@@ -639,36 +559,26 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
     /// reached by a socket error the read path does not turn into an end of
     /// message).
     ///
-    /// Only a body with neither `Content-Length` nor chunked coding
-    /// (`BodySize::Empty`) is delimited by the close (RFC 9112 §6.3 rule 8):
-    /// it is terminated by pushing END_STREAM flags.
-    ///
-    /// A `Content-Length` body still expecting bytes, or a chunked body the
-    /// backend closed before its terminating `0\r\n\r\n` (RFC 9112 §7.1), is
-    /// truncated: RFC 9112 §6.3 rule 5 makes it incomplete. It is demoted to
-    /// `ParsingPhase::Error`, so the H2 converter emits
-    /// RST_STREAM(InternalError) and the H1 frontend closes the connection,
-    /// rather than a silent end of message over a truncated body.
+    /// `kawa::h1::framing::end_at_close` tells a body that the close delimits
+    /// from a truncated one, which it demotes to `ParsingPhase::Error`: the H2
+    /// converter then emits RST_STREAM(InternalError) and the H1 frontend
+    /// closes the connection, rather than a silent end of message over a
+    /// truncated body.
     fn terminate_close_delimited(kawa: &mut super::GenericHttpStream, stream_id: GlobalStreamId) {
-        // Pre: we only synthesize an end-of-body for a response still in its
-        // body phase. A kawa already Terminated/Error must not be re-terminated
-        // (it would double-push an END_STREAM flag onto the converter).
+        // kawa moves a `Content-Length` body to Terminated once its last
+        // byte is parsed, so a `Length` body still in its body phase is
+        // missing bytes: `expects` counts them.
         debug_assert!(
-            !kawa.is_terminated(),
-            "terminate_close_delimited must not run on an already-terminated kawa"
+            !matches!(kawa.body_size, kawa::BodySize::Length(_)) || kawa.expects > 0,
+            "a Content-Length body still in its body phase must be missing bytes"
         );
-        debug_assert!(
-            kawa.is_main_phase(),
-            "terminate_close_delimited must only end a response in its body phase"
-        );
-        if kawa.body_size != kawa::BodySize::Empty {
-            // kawa moves a `Content-Length` body to Terminated once its last
-            // byte is parsed, so a `Length` body still in its body phase is
-            // missing bytes: `expects` counts them.
-            debug_assert!(
-                !matches!(kawa.body_size, kawa::BodySize::Length(_)) || kawa.expects > 0,
-                "a Content-Length body still in its body phase must be missing bytes"
+        if framing::end_at_close(kawa) {
+            debug!(
+                "{} H1 close-delimited EOF on stream {}: terminating body",
+                log_module_context!(),
+                stream_id
             );
+        } else {
             warn!(
                 "{} H1 backend closed before the end of a {:?} response on stream {}: emitting RST_STREAM",
                 log_module_context!(),
@@ -676,35 +586,12 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 stream_id
             );
             incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
-            kawa.parsing_phase
-                .error(kawa::ParsingErrorKind::Processing {
-                    message: "INTERNAL_ERROR",
-                });
-            // Post: a truncated body is demoted to Error so the converter
-            // emits RST_STREAM, never a silent END_STREAM.
-            debug_assert!(
-                kawa.is_error(),
-                "truncated response must end in the Error phase"
-            );
-            return;
         }
-        debug!(
-            "{} H1 close-delimited EOF on stream {}: terminating body",
-            log_module_context!(),
-            stream_id
-        );
-        kawa.push_block(kawa::Block::Flags(kawa::Flags {
-            end_body: true,
-            end_chunk: false,
-            end_header: false,
-            end_stream: true,
-        }));
-        kawa.parsing_phase = kawa::ParsingPhase::Terminated;
-        // Post: a close-delimited body is now Terminated so the converter
-        // emits DATA with END_STREAM on the last frame.
+        // Post: the converter ends the stream, with END_STREAM on the last
+        // frame of a whole body or with RST_STREAM.
         debug_assert!(
-            kawa.is_terminated(),
-            "close-delimited body must end in the Terminated phase"
+            kawa.is_terminated() || kawa.is_error(),
+            "a response whose backend closed has an end"
         );
     }
 
@@ -1327,7 +1214,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // header). On H2 the same multi-prepare-cycle pattern surfaces as a
         // `H2BlockConverter::finalize` "out buffer not empty" leak.
         if matches!(self.position, Position::Server) {
-            super::shared::edit_response_head(kawa, &mut parts.context.headers_response);
+            edit_response_head(kawa, &mut parts.context.headers_response);
         }
         Self::drop_length_framed_trailers(kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
@@ -1497,8 +1384,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     // is logged once, by the interim arm below if it closed
                     // the session first, by `Mux::close` otherwise.
                     if stream.context.closing
-                        && !(stream.linked_token().is_some()
-                            && super::shared::holds_interim_head(&stream.back))
+                        && !(stream.linked_token().is_some() && holds_interim_head(&stream.back))
                     {
                         return self.defer_close_for_tls_flush("closing-context");
                     }
@@ -2301,7 +2187,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 //   is still recorded, and `Self::probe_unsolicited_input`
                 //   asks the kernel what is behind it.
                 let exchange_complete = stream_context.keep_alive_backend
-                    && super::shared::holds_whole_response(&stream.back)
+                    && holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
                 let surplus_buffered = !stream.back.storage.unparsed_data().is_empty();

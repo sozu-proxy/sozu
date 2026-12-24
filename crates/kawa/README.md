@@ -45,6 +45,15 @@ let closes = request
     .any(|(_, value)| kawa::field::has_list_element(value, b"close"));
 ```
 
+## Editing a head and ending a response
+
+`kawa::edit` removes, sets and appends header lines in a parsed head, before `Kawa::prepare`.
+
+`kawa::response` tells an interim response (1xx) from the final one: `Kawa::is_terminated` holds for
+both, `holds_whole_response` for the final one only. `kawa::h1::framing::end_at_close` tells whether
+the close of a connection ends a response or truncates it, and the rest of that module leaves out what
+HTTP/1.1 cannot carry in a message received over HTTP/2.
+
 # Principles
 
 Consider the following HTTP/1.1 response stored in a `Buffer`:

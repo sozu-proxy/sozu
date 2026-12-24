@@ -1,0 +1,370 @@
+//! What HTTP/1.1 writes after a header section, when the message does not end
+//! there on its own terms.
+//!
+//! The blocks of a message say what the peer sent. HTTP/1.1 cannot always carry
+//! it: a message framed by its length has no trailers, and a response without
+//! content ends with its head (RFC 9112 §6.3). [`drop_length_framed_trailers`]
+//! and [`drop_bodiless_response_framing`] take out the blocks that
+//! [`crate::h1::BlockConverter`] would write all the same: call them just before
+//! [`Kawa::prepare`]. The other way around, [`end_at_close`] tells whether the
+//! close of a connection ends the message that was read from it.
+
+use crate::{AsBuffer, Block, BodySize, Flags, Kawa, ParsingErrorKind, ParsingPhase};
+
+/// Drop the trailer block of a message framed by `Content-Length`, before it is
+/// written over HTTP/1.1, and return whether one was dropped.
+///
+/// HTTP/1.1 carries a trailer section only with chunked coding (RFC 9112 §7.1)
+/// and a message framed by its length ends with the last byte of its body
+/// (§6.3), while one read over HTTP/2 can have both. A trailer block is the run
+/// of [`Block::Header`] before a closing [`Flags`] with `end_header` and
+/// `end_stream` that does not follow the [`Block::StatusLine`] or
+/// [`Block::Cookies`] of a header section. Its fields are removed and its
+/// closing flags lose `end_header`, so that nothing is written after the body
+/// (RFC 9110 §6.5.1 lets a recipient discard trailers). An HTTP/2 trailer block
+/// is queued whole, and the converter drains every queued block in one
+/// `prepare`, so the block is never split across passes.
+pub fn drop_length_framed_trailers<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
+    if !matches!(kawa.body_size, BodySize::Length(_)) {
+        return false;
+    }
+    let Some(Block::Flags(Flags {
+        end_header: true,
+        end_stream: true,
+        ..
+    })) = kawa.blocks.back()
+    else {
+        return false;
+    };
+    let closing = kawa.blocks.len() - 1;
+    let first_field = kawa
+        .blocks
+        .range(..closing)
+        .rposition(|block| !matches!(block, Block::Header(_)))
+        .map_or(0, |before| before + 1);
+    if first_field > 0
+        && matches!(
+            kawa.blocks[first_field - 1],
+            Block::StatusLine | Block::Cookies
+        )
+    {
+        return false;
+    }
+    kawa.blocks.drain(first_field..closing);
+    if let Some(Block::Flags(flags)) = kawa.blocks.back_mut() {
+        flags.end_header = false;
+    }
+    debug_assert!(
+        !matches!(kawa.blocks.back(), Some(Block::Header(_))),
+        "a dropped trailer block leaves none of its fields"
+    );
+    true
+}
+
+/// Take out what follows the head of a response that has no content by
+/// definition, before it is written over HTTP/1.1, and return whether a trailer
+/// block was dropped. The caller knows that the response has none: its status
+/// ([`crate::response::status_has_no_content`]) or the request says so.
+///
+/// An HTTP/1.1 client reads such a response as ending with its header section
+/// (RFC 9112 §6.3 rule 1), so it carries neither a last chunk nor a trailer
+/// section, and any byte written after the head is read as the start of the next
+/// response on a persistent connection. The end of an HTTP/2 stream, an empty
+/// DATA frame or a trailer HEADERS frame, queues [`Flags`] that the converter
+/// writes as `0\r\n` under chunked framing, and as the trailer fields and an
+/// empty line.
+///
+/// Every block after the header section is cleared: its trailer fields are
+/// removed (RFC 9110 §6.5.1 lets a recipient discard trailers) and its `Flags`
+/// lose `end_body`, `end_chunk` and `end_header`, so that nothing is written for
+/// them. A payload is not looked for: refuse or discard it where it is read. The
+/// header section is the last queued [`Block::StatusLine`] (an interim head
+/// queued before it is left whole) up to its first closing `Flags` with
+/// `end_header`; when it is no longer queued, it was already written whole, since
+/// the converter drains every queued block in one `prepare`.
+/// [`drop_length_framed_trailers`] goes first, or it finds no trailers left.
+pub fn drop_bodiless_response_framing<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
+    let after_head = match kawa
+        .blocks
+        .iter()
+        .rposition(|block| matches!(block, Block::StatusLine))
+    {
+        Some(status_line) => match kawa.blocks.range(status_line..).position(|block| {
+            matches!(
+                block,
+                Block::Flags(Flags {
+                    end_header: true,
+                    ..
+                })
+            )
+        }) {
+            Some(closing) => status_line + closing + 1,
+            // The header section is not complete yet.
+            None => return false,
+        },
+        None => 0,
+    };
+    let mut dropped_trailers = false;
+    let mut index = after_head;
+    while index < kawa.blocks.len() {
+        match &mut kawa.blocks[index] {
+            Block::Header(_) => {
+                kawa.blocks.remove(index);
+                continue;
+            }
+            Block::Flags(flags) => {
+                dropped_trailers |= flags.end_header && flags.end_stream;
+                flags.end_body = false;
+                flags.end_chunk = false;
+                flags.end_header = false;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    dropped_trailers
+}
+
+/// End the message in `kawa` where its connection closed, and return whether
+/// that is where it ends.
+///
+/// Only a body with neither `Content-Length` nor chunked coding
+/// ([`BodySize::Empty`]) is delimited by the close (RFC 9112 §6.3 rule 8): the
+/// message is terminated. Any other is truncated, a length still short of bytes
+/// or a chunked body without its last chunk and the empty line after it (§6.3
+/// rule 5, §7.1): it goes to [`ParsingPhase::Error`], never to a silent end.
+/// What was read of it stays queued.
+///
+/// Only for a message whose head was read and whose end was not: ending one
+/// twice would write its end twice.
+pub fn end_at_close<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
+    debug_assert!(
+        kawa.is_main_phase() && !kawa.is_terminated(),
+        "a close only ends a message in its body phase"
+    );
+    if kawa.body_size != BodySize::Empty {
+        kawa.parsing_phase.error(ParsingErrorKind::Processing {
+            message: "INTERNAL_ERROR",
+        });
+        debug_assert!(kawa.is_error(), "a truncated message ends in error");
+        return false;
+    }
+    kawa.push_block(Block::Flags(Flags {
+        end_body: true,
+        end_chunk: false,
+        end_header: false,
+        end_stream: true,
+    }));
+    kawa.parsing_phase = ParsingPhase::Terminated;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{h1, Buffer, Chunk, Kind, Pair, SliceBuffer, Store};
+
+    type Message<'a> = Kawa<SliceBuffer<'a>>;
+
+    fn make_kawa(kind: Kind, buf: &mut [u8]) -> Message<'_> {
+        Kawa::new(kind, Buffer::new(SliceBuffer(buf)))
+    }
+
+    /// Parse `wire` behind what `kawa` already holds.
+    fn parse_into(kawa: &mut Message, wire: &str) {
+        kawa.storage.space()[..wire.len()].copy_from_slice(wire.as_bytes());
+        kawa.storage.fill(wire.len());
+        h1::parse(kawa, &mut h1::NoCallbacks);
+        assert!(!kawa.is_error(), "{wire}");
+    }
+
+    /// What is written for `kawa`.
+    fn written(kawa: &mut Message) -> String {
+        kawa.prepare(&mut h1::BlockConverter);
+        let bytes: Vec<u8> = kawa
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.to_vec())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The trailer section that ends an HTTP/2 stream, as
+    /// [`crate::h2::headers::decode_trailers`] queues it.
+    fn push_trailers(kawa: &mut Message, fields: usize) {
+        for _ in 0..fields {
+            kawa.push_block(Block::Header(Pair {
+                key: Store::Static(b"x-sum"),
+                val: Store::Static(b"1"),
+            }));
+        }
+        kawa.push_block(Block::Flags(Flags {
+            end_body: false,
+            end_chunk: false,
+            end_header: true,
+            end_stream: true,
+        }));
+    }
+
+    const BODY: Block = Block::Chunk(Chunk {
+        data: Store::Static(b"hello"),
+    });
+
+    /// A trailer section goes, whatever its size, and whether or not the body
+    /// before it is still queued. Nothing is written in its place.
+    #[test]
+    fn a_length_framed_message_is_written_without_trailers() {
+        for kind in [Kind::Request, Kind::Response] {
+            for fields in [0, 1, 3] {
+                for body in ["hello", ""] {
+                    let mut buf = [0; 16];
+                    let mut kawa = make_kawa(kind, &mut buf);
+                    kawa.body_size = BodySize::Length(5);
+                    if !body.is_empty() {
+                        kawa.push_block(BODY);
+                    }
+                    push_trailers(&mut kawa, fields);
+                    assert!(drop_length_framed_trailers(&mut kawa));
+                    assert!(!drop_length_framed_trailers(&mut kawa), "once");
+                    assert_eq!(written(&mut kawa), body, "{kind:?} {fields}");
+                }
+            }
+        }
+    }
+
+    /// The fields that end a header section are not trailers, and trailers are
+    /// kept where chunked coding carries them.
+    #[test]
+    fn a_header_section_and_a_chunked_trailer_section_are_left_alone() {
+        for wire in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n",
+        ] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(Kind::Response, &mut buf);
+            parse_into(&mut kawa, wire);
+            assert!(kawa.is_terminated(), "{wire}");
+            assert!(!drop_length_framed_trailers(&mut kawa), "{wire}");
+            assert_eq!(written(&mut kawa), wire);
+        }
+        // A request whose last header line is its cookies, which are written
+        // where the parser put their block.
+        let wire = "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nCookie: a=1\r\n\r\n";
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(Kind::Request, &mut buf);
+        parse_into(&mut kawa, wire);
+        assert!(!drop_length_framed_trailers(&mut kawa));
+        assert_eq!(written(&mut kawa).len(), wire.len());
+        // An unfinished message has no trailer section yet.
+        let wire = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel";
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(Kind::Response, &mut buf);
+        parse_into(&mut kawa, wire);
+        assert!(!drop_length_framed_trailers(&mut kawa));
+        assert_eq!(written(&mut kawa), wire);
+    }
+
+    /// Whatever ends the stream of a response without content, its head is all
+    /// that is written, and only trailers are reported.
+    #[test]
+    fn a_response_without_content_is_written_as_its_head() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const EARLY_HINTS: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        for interim in ["", EARLY_HINTS] {
+            // The head is still queued, or it has left.
+            for sent in [false, true] {
+                for trailers in [None, Some(0), Some(2)] {
+                    let mut buf = [0; 256];
+                    let mut kawa = make_kawa(Kind::Response, &mut buf);
+                    if !interim.is_empty() {
+                        parse_into(&mut kawa, interim);
+                        kawa.parsing_phase = ParsingPhase::StatusLine;
+                    }
+                    parse_into(&mut kawa, HEAD);
+                    let mut expected = kawa.blocks.len();
+                    if sent {
+                        kawa.blocks.clear();
+                        expected = 0;
+                    }
+                    match trailers {
+                        Some(fields) => push_trailers(&mut kawa, fields),
+                        None => crate::h2::body::end_body(&mut kawa),
+                    }
+                    assert_eq!(
+                        drop_bodiless_response_framing(&mut kawa),
+                        trailers.is_some()
+                    );
+                    assert!(!drop_bodiless_response_framing(&mut kawa), "once");
+                    assert_eq!(kawa.blocks.len(), expected + 1, "the end of the stream");
+                    if sent {
+                        assert_eq!(written(&mut kawa), "");
+                    } else if interim.is_empty() {
+                        assert_eq!(written(&mut kawa), HEAD);
+                    } else {
+                        // Not written: a message holds one status line.
+                        let heads = kawa.blocks.iter().filter(|block| {
+                            matches!(
+                                block,
+                                Block::Flags(Flags {
+                                    end_header: true,
+                                    ..
+                                })
+                            )
+                        });
+                        assert_eq!(heads.count(), 2, "both heads are left whole");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A head received in part is not cut.
+    #[test]
+    fn an_unfinished_head_is_left_alone() {
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(Kind::Response, &mut buf);
+        parse_into(&mut kawa, "HTTP/1.1 200 OK\r\nX-A: 1\r\nX-B");
+        let queued = kawa.blocks.len();
+        assert!(!drop_bodiless_response_framing(&mut kawa));
+        assert_eq!(kawa.blocks.len(), queued);
+    }
+
+    /// Only a body without framing ends with the connection. What was read of
+    /// another stays queued, for a caller that wants to forward it.
+    #[test]
+    fn a_close_ends_a_body_without_framing_and_truncates_any_other() {
+        for (framing, body, whole) in [
+            ("", "", true),
+            ("", "hello", true),
+            ("Content-Length: 5\r\n", "", false),
+            ("Content-Length: 5\r\n", "hell", false),
+            ("Transfer-Encoding: chunked\r\n", "", false),
+            ("Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n", false),
+            ("Transfer-Encoding: chunked\r\n", "0\r\nX-A: 1\r\n", false),
+        ] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(Kind::Response, &mut buf);
+            let wire = format!("HTTP/1.1 200 OK\r\n{framing}\r\n{body}");
+            parse_into(&mut kawa, &wire);
+            let queued = kawa.blocks.len();
+            assert_eq!(end_at_close(&mut kawa), whole, "{wire}");
+            assert_eq!(kawa.is_terminated(), whole, "{wire}");
+            assert_eq!(kawa.is_error(), !whole, "{wire}");
+            assert_eq!(kawa.blocks.len(), queued + usize::from(whole), "{wire}");
+            if whole {
+                // The end that a DATA frame with END_STREAM queues as well.
+                assert!(matches!(
+                    kawa.blocks.back(),
+                    Some(Block::Flags(Flags {
+                        end_body: true,
+                        end_chunk: false,
+                        end_header: false,
+                        end_stream: true,
+                    }))
+                ));
+            }
+            assert_eq!(written(&mut kawa), wire);
+        }
+    }
+}

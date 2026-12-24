@@ -166,8 +166,8 @@ const TRAILER: &str = "trailer";
 ///
 /// A refused head leaves no block behind. An H1 frontend writes while an
 /// interim head is still queued in front of the refused one
-/// (`shared::reopen_behind_interim_head`,
-/// `crates/lib/src/protocol/mux/shared.rs`): the blocks left would reach a
+/// (`kawa::response::reopen_behind_interim_head`,
+/// `crates/kawa/src/protocol/response.rs`): the blocks left would reach a
 /// converter that has no way to write them.
 ///
 /// Sōzu sets up no tunnel and sends `SETTINGS_ENABLE_CONNECT_PROTOCOL` as 0, so

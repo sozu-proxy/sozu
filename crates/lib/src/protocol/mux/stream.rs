@@ -1381,7 +1381,7 @@ mod tests {
             kawa::h1::parse(back, &mut kawa::h1::NoCallbacks);
             back.prepare(&mut kawa::h1::BlockConverter);
             back.consume(taken);
-            assert!(shared::reopen_behind_interim_head(back));
+            assert!(kawa::response::reopen_behind_interim_head(back));
             assert_eq!(shared::end_stream_decision(&stream), expected, "{taken}");
         }
     }

@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use kawa::response::{holds_bytes_behind_interim_head, holds_whole_response};
 use mio::{Interest, Token, net::TcpStream};
 use rand::{SeedableRng, rngs::StdRng};
 use rusty_ulid::Ulid;
@@ -182,7 +183,6 @@ pub(crate) use crate::protocol::mux::answers::{
 };
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
-use crate::protocol::mux::shared::{holds_bytes_behind_interim_head, holds_whole_response};
 pub use crate::protocol::mux::{
     answers::terminate_default_answer,
     buffer_source::{BufferSource, PoolBufferSource},

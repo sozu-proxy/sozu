@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-message-endings -->
+
+### Added
+
+- `kawa::response` tells an interim response (1xx) from the final one, lists the statuses without content, and makes room for the final head behind an interim one. `kawa::edit` removes, sets and appends header lines in a parsed head. `kawa::h1::framing` leaves out the trailers and the last chunk that HTTP/1.1 cannot carry behind a sized body or a response without content, and tells whether the close of a connection ends a body or truncates it. The code was in `sozu-lib`, which still decides when to use it, logs and counts. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h1-connection -->
 
 ### Added

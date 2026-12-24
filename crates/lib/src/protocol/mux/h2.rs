@@ -27,6 +27,14 @@ const _: () = assert!(
 );
 
 use kawa::h2::header_block::HeaderBlockAccumulator;
+use kawa::{
+    edit::edit_response_head,
+    h1::framing,
+    response::{
+        awaits_final_head, holds_interim_head, holds_unencoded_continue,
+        reopen_behind_interim_head, requeue_continue, status_has_no_content,
+    },
+};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -49,8 +57,7 @@ use crate::{
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
             LINGER_MAX_BYTES, Linger, LingerRead, drain_discard, drain_tls_close_notify,
-            h2_end_stream_decision, holds_interim_head, holds_unencoded_continue,
-            reopen_behind_interim_head, requeue_continue,
+            h2_end_stream_decision,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -3649,10 +3656,7 @@ impl ConnectionH2 {
                         // production once the listener-default HSTS reaches a
                         // non-trivial share of frontends.
                         if matches!(self.position, super::Position::Server) {
-                            super::shared::edit_response_head(
-                                kawa,
-                                &mut parts.context.headers_response,
-                            );
+                            edit_response_head(kawa, &mut parts.context.headers_response);
                         }
                         // One converter for exactly this `prepare` call. It borrows
                         // the encoder out of `self.hpack`; keeping that borrow no
@@ -6783,7 +6787,7 @@ impl ConnectionH2 {
         use crate::protocol::kawa_h1::parser::Method;
         self.position.is_client()
             && (context.method == Some(Method::Head)
-                || matches!(context.status, Some(100..=199 | 204 | 304)))
+                || context.status.is_some_and(status_has_no_content))
     }
 
     /// What `handle_data_frame` does with the DATA payload of a backend
@@ -6848,7 +6852,7 @@ impl ConnectionH2 {
         let cl_exempt = self.content_length_exempt(&stream.context);
         let content = if !self.position.is_client() {
             BackendResponseContent::Forwarded
-        } else if super::shared::awaits_final_head(&stream.back) {
+        } else if awaits_final_head(&stream.back) {
             BackendResponseContent::Premature
         } else {
             Self::backend_response_content(&stream.context)
@@ -8740,53 +8744,38 @@ impl ConnectionH2 {
                         self.readiness.arm_writable();
                         context.debug.set_interesting(true);
                     }
-                    EndStreamAction::CloseDelimited
-                        if stream.back.body_size != kawa::BodySize::Empty =>
-                    {
-                        // A `Content-Length` body short of its length, or a chunked body cut before
-                        // its `0\r\n\r\n` or in its trailers, is truncated (RFC 9112 §6.3, §7.1,
-                        // sozu-proxy/sozu#1633): RST_STREAM, never END_STREAM, as does
-                        // `ConnectionH1::terminate_close_delimited`. The blocks not yet encoded go
-                        // with it, among them a trailer block still waiting for
-                        // its closing flags, which the converter would otherwise
-                        // wait on forever; none of them touched the HPACK table
-                        // (sozu-proxy/sozu#1627).
-                        warn!(
-                            "{} H1 backend closed a {:?} response mid-body on H2 stream {}: emitting RST_STREAM",
-                            log_context!(self),
-                            stream.back.body_size,
-                            stream_gid
-                        );
-                        incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
-                        stream.back.blocks.clear();
-                        stream
-                            .back
-                            .parsing_phase
-                            .error(kawa::ParsingErrorKind::Processing {
-                                message: "INTERNAL_ERROR",
-                            });
-                        stream.state = StreamState::Unlinked;
-                        self.readiness.arm_writable();
-                        context.debug.set_interesting(true);
-                        debug_assert!(
-                            stream.back.is_error() && stream.back.blocks.is_empty(),
-                            "a truncated response ends in Error with nothing left to encode"
-                        );
-                    }
                     EndStreamAction::CloseDelimited => {
-                        debug!(
-                            "{} CLOSE DELIMITED H2 STREAM {} {:?}",
-                            log_context!(self),
-                            stream_gid,
-                            stream
-                        );
-                        stream.back.push_block(kawa::Block::Flags(kawa::Flags {
-                            end_body: true,
-                            end_chunk: false,
-                            end_header: false,
-                            end_stream: true,
-                        }));
-                        stream.back.parsing_phase = kawa::ParsingPhase::Terminated;
+                        // Logged as the close found it, before its end is queued.
+                        if stream.back.body_size == kawa::BodySize::Empty {
+                            debug!(
+                                "{} CLOSE DELIMITED H2 STREAM {} {:?}",
+                                log_context!(self),
+                                stream_gid,
+                                stream
+                            );
+                        }
+                        if !framing::end_at_close(&mut stream.back) {
+                            // A `Content-Length` body short of its length, or a chunked body cut
+                            // before its `0\r\n\r\n` or in its trailers, is truncated
+                            // (sozu-proxy/sozu#1633): RST_STREAM, never END_STREAM, as does
+                            // `ConnectionH1::terminate_close_delimited`. The blocks not yet
+                            // encoded go with it, among them a trailer block still waiting for
+                            // its closing flags, which the converter would otherwise
+                            // wait on forever; none of them touched the HPACK table
+                            // (sozu-proxy/sozu#1627).
+                            warn!(
+                                "{} H1 backend closed a {:?} response mid-body on H2 stream {}: emitting RST_STREAM",
+                                log_context!(self),
+                                stream.back.body_size,
+                                stream_gid
+                            );
+                            incr!(names::h1::BACKEND_EOF_BEFORE_MESSAGE_COMPLETE);
+                            stream.back.blocks.clear();
+                            debug_assert!(
+                                stream.back.is_error() && stream.back.blocks.is_empty(),
+                                "a truncated response ends in Error with nothing left to encode"
+                            );
+                        }
                         stream.state = StreamState::Unlinked;
                         self.readiness.arm_writable();
                         context.debug.set_interesting(true);
@@ -15116,10 +15105,10 @@ pub(super) mod tests {
     /// Red on `d12c3299`, which deferred the trailer with no way out: the
     /// stream stayed open with its trailer queued forever, `stream 1 must end
     /// with RST_STREAM`, frames `[(1, 0), (0, 0)]`. TO SEE THIS RED now: in
-    /// `ConnectionH2::end_stream`, delete the `EndStreamAction::CloseDelimited`
-    /// arm guarded by `body_size != kawa::BodySize::Empty`. The truncated
-    /// response then ends silently: frames `[(1, 0), (0, 0), (0, 1)]`.
-    /// Verified 2026-09-27.
+    /// `ConnectionH2::end_stream`, end every response of the
+    /// `EndStreamAction::CloseDelimited` arm with `kawa::h2::body::end_body`. The
+    /// truncated response then ends silently: frames
+    /// `[(1, 0), (0, 0), (0, 1)]`. Verified 2026-12-24.
     #[test]
     fn a_chunked_response_closed_inside_its_trailers_ends_with_a_reset() {
         let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(usize::MAX);
@@ -15453,7 +15442,7 @@ pub(super) mod tests {
     //      prepare of an errored kawa with no window gate whatsoever, so
     //      without that set a second visit would put a duplicate RST on the
     //      wire regardless of the send window;
-    //   4. `edit_response_head` (`crates/lib/src/protocol/mux/shared.rs`) drains
+    //   4. `edit_response_head` (`crates/kawa/src/protocol/edit.rs`) drains
     //      the response-header edits, so a re-entry cannot apply them twice.
     //
     // The RFC 9218 §4 incremental yield is the one path that stops a prepare

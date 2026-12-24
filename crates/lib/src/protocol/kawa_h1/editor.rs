@@ -15,6 +15,12 @@ use std::{
     sync::Arc,
 };
 
+/// A header edit of a frontend, captured at routing time so that the emission
+/// boundary applies it without touching the `Rc<[HeaderEdit]>` slices of the
+/// routing layer. HSTS uses `HeaderEditMode::SetIfAbsent` to preserve the
+/// `Strict-Transport-Security` of a backend (RFC 6797 §6.1), and
+/// `HeaderEditMode::Set` with `force_replace_backend = true`.
+pub use kawa::edit::{HeaderEdit as HeaderEditSnapshot, HeaderEditMode};
 /// The names both frontends keep out of a request trailer section, beside
 /// [`TRAILER_SPOOF_VECTOR_HEADERS`]: [`HttpContext::filter_request_trailers`]
 /// elides them from an H1 chunked section, and `pkawa::handle_trailer`
@@ -895,55 +901,6 @@ pub struct HttpContext {
     /// clears it, keeping its capacity for the next request of the
     /// connection.
     pub(crate) upgrade_offer: Vec<u8>,
-}
-
-/// How `apply_response_header_edits` should interpret a per-edit value.
-///
-/// The implicit empty-`val` Append → delete encoding is still supported
-/// (so legacy operator-supplied `[[...frontends.headers]]` entries work
-/// unchanged); the explicit modes give typed policies finer control:
-///
-/// - `Append`: drop the legacy delete shortcut for empty `val`, and
-///   append every other entry before the end-of-headers flag.
-/// - `SetIfAbsent`: skip the insert when `kawa.blocks` already carries
-///   a non-elided header with the same name (case-insensitive). HSTS
-///   uses this by default to preserve a backend-supplied
-///   `Strict-Transport-Security` (RFC 6797 §6.1 single-header
-///   requirement).
-/// - `Set`: delete every existing header with the matching name, then
-///   insert the new entry. Use when the operator wants their typed
-///   policy to override any backend-supplied value (the
-///   `force_replace_backend = true` HSTS shape, for example).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum HeaderEditMode {
-    /// Append the header before the end-of-headers flag. Empty `val`
-    /// is interpreted as a delete (legacy behaviour preserved).
-    #[default]
-    Append,
-    /// Skip the insert if `kawa.blocks` already contains a non-elided
-    /// header whose name matches `key` case-insensitively. Otherwise
-    /// behave like `Append`.
-    SetIfAbsent,
-    /// Delete every existing header with the matching name, then
-    /// insert the new value. Equivalent to two operator-defined edits
-    /// (delete + append) but safer to express as one typed entry.
-    Set,
-}
-
-/// Owned snapshot of a per-frontend header edit, captured at routing
-/// time so the emission boundary can apply set/replace/delete without
-/// touching the routing layer's `Rc<[HeaderEdit]>` slices.
-///
-/// `mode` chooses between explicit Append/Delete/SetIfAbsent semantics.
-/// For backwards compatibility `mode = Append` paired with an empty
-/// `val` is still treated as a delete by `apply_response_header_edits`
-/// (HAProxy `del-header` parity), so callers that have not yet migrated
-/// to the explicit `HeaderEditMode::Delete` keep working unchanged.
-#[derive(Debug, Clone)]
-pub struct HeaderEditSnapshot {
-    pub key: Vec<u8>,
-    pub val: Vec<u8>,
-    pub mode: HeaderEditMode,
 }
 
 /// A ULID in its canonical 26-character Crockford base-32 form, rendered on

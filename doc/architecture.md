@@ -341,9 +341,15 @@ intermediary, which `HttpContext` (`crates/lib/src/protocol/kawa_h1/editor.rs`) 
 crates/kawa/src/protocol/h1/
 ├── connection.rs            Connection and the fields it nominates, Upgrade, h2c strip
 ├── converter.rs             Kawa → HTTP/1.1 bytes
+├── framing.rs               What HTTP/1.1 cannot carry behind a head or a sized body,
+│                            and whether a close ends a body or truncates it
 ├── parser/                  HTTP/1.1 bytes → Kawa blocks
 └── trailers.rs              Fields a parse added to the trailer section
 ```
+
+Two modules of `kawa` serve both versions: `crates/kawa/src/protocol/response.rs` tells an interim
+response from the final one and lists the statuses without content, and
+`crates/kawa/src/protocol/edit.rs` removes, sets and appends header lines in a parsed head.
 
 The multiplexer that uses the HTTP/2 part is in `sozu-lib`:
 
