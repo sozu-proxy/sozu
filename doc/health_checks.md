@@ -116,7 +116,8 @@ has already sent on each readiness event (the socket is edge-triggered, so
 bytes left unread would raise no further event) and buffers at most 4096 bytes
 of response before reaching its verdict, interim responses included: a backend
 that sends, say, a `103 Early Hints` with more than about 4 KB of headers
-before its final status fails the probe.
+before its final status fails the probe. A final status that ends within these
+4096 bytes is judged, however the response is cut into packets.
 
 Setting both a non-zero `expected_status` and `accepted_statuses` is refused
 when the configuration is loaded or sent, so one never silently overrides the

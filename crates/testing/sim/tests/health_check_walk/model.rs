@@ -18,7 +18,7 @@ use sozu_command_lib::proto::command::{
 use sozu_lib::metrics::names::{backend, cluster, health_check, udp};
 
 use crate::{
-    exchange::{LIMIT, Request, Truth, sent},
+    exchange::{LIMIT, Request, SEGMENT, Truth, sent},
     network::{Behaviour, Connection, Endpoint, Farewell},
     worker::{Choice, Held},
 };
@@ -48,6 +48,7 @@ pub const SITES: &[&str] = &[
     OUTLIVED,
     SLOW,
     LONG,
+    EDGE,
     GOODBYE,
     OVERLAP,
     SPREAD,
@@ -65,6 +66,7 @@ const REPLACED: &str = "a probe ends after its backend was replaced by a twin";
 const OUTLIVED: &str = "a probe ends after the check of its cluster was replaced";
 const SLOW: &str = "a probe runs out of time in the middle of an answer";
 const LONG: &str = "a probe passes on an answer that takes several reads";
+const EDGE: &str = "a probe passes, in several turns, on a status that ends close to its limit";
 const GOODBYE: &str = "a backend ends the connection of a probe, and has not closed it yet";
 const OVERLAP: &str = "a cycle begins while a probe of the last one still runs";
 const SPREAD: &str = "a cycle waits a little longer than the interval";
@@ -316,6 +318,8 @@ pub struct Probe {
     started: Duration,
     policy: Policy,
     errand: Errand,
+    /// How much of the answer it had read after its last turn.
+    seen: usize,
 }
 
 /// What must have become of a probe.
@@ -360,7 +364,7 @@ impl Probe {
                 }
             }
             Truth::GoAway { at } if at <= connection.arrived => Verdict::Failed,
-            _ if connection.farewell.is_some() || connection.arrived > LIMIT => Verdict::Failed,
+            _ if connection.farewell.is_some() || connection.arrived >= LIMIT => Verdict::Failed,
             Truth::Hopeless { at } if at <= connection.arrived => Verdict::Doomed,
             _ => Verdict::Running,
         }
@@ -602,7 +606,7 @@ impl Model {
             let verdict = probe.verdict(&connections[probe.connection], now);
             (probe, verdict)
         });
-        for (probe, verdict) in first_look.chain(looked).collect::<Vec<_>>() {
+        for (mut probe, verdict) in first_look.chain(looked).collect::<Vec<_>>() {
             let connection = &connections[probe.connection];
             probe.check_request(connection);
             let over = !connection.open;
@@ -617,12 +621,18 @@ impl Model {
             if over {
                 let passed = verdict == Verdict::Passed;
                 sometimes!(passed && connection.arrived > 512, LONG);
+                let end = match connection.truth {
+                    Truth::Status { at, .. } => at,
+                    _ => 0,
+                };
+                sometimes!(passed && probe.seen > 0 && end > LIMIT - SEGMENT, EDGE);
                 sometimes!(now > probe.deadline() && connection.arrived > 0, SLOW);
                 let goodbye = matches!(connection.truth, Truth::GoAway { .. });
                 sometimes!(goodbye && connection.farewell.is_none(), GOODBYE);
                 self.record(&probe, passed);
                 ended.push((probe, passed));
             } else {
+                probe.seen = connection.arrived;
                 self.probes.push(probe);
             }
         }
@@ -692,6 +702,7 @@ impl Model {
                     started: now,
                     policy,
                     errand,
+                    seen: 0,
                 });
             }
             cluster.cycles[prober as usize] = Some(now);

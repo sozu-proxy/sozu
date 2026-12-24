@@ -113,6 +113,9 @@ struct Plan {
     /// backend takes them, and then all of them do.
     rooms: VecDeque<usize>,
     reply: Option<Reply>,
+    /// The backend takes a break when this many packets are left to send: the
+    /// probe reads what it has, and its next reads start anywhere.
+    pause: usize,
     /// What the backend does once it has said everything.
     farewells: VecDeque<Farewell>,
     /// It leaves without even waiting for the request.
@@ -135,6 +138,7 @@ impl Plan {
                 .map(|_| 1 + rng.below(60) as usize)
                 .collect(),
             reply: None,
+            pause: rng.below(4) as usize,
             farewells: farewells.iter().copied().collect(),
             hasty: false,
         };
@@ -268,6 +272,11 @@ impl Connection {
                 self.packets = Some(answer.packets);
             }
             return true;
+        }
+        if self.plan.pause > 0 && self.packets.as_ref().map(VecDeque::len) == Some(self.plan.pause)
+        {
+            self.plan.pause = 0;
+            return false;
         }
         if let Some(packet) = self.packets.as_mut().and_then(VecDeque::pop_front) {
             let sent = network.send(id, &packet);

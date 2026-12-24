@@ -235,8 +235,8 @@ fn response(status: u32, late: bool, http2: bool, rng: &mut Rng) -> (Vec<u8>, Tr
         LIMIT + 1 + number(rng, 0..3) * number(rng, 0..1500)
     } else {
         match rng.below(8) {
-            0 => number(rng, end..LIMIT - SEGMENT),
-            1 => LIMIT - SEGMENT,
+            0 => number(rng, end..LIMIT + 1),
+            1 => LIMIT - number(rng, 0..SEGMENT),
             2 => 2 * SEGMENT + number(rng, 0..3) - 1,
             _ => end,
         }
@@ -266,10 +266,8 @@ fn response(status: u32, late: bool, http2: bool, rng: &mut Rng) -> (Vec<u8>, Tr
     (bytes, truth)
 }
 
-/// The probe reads by pieces of this size. An answer whose status ends less
-/// than that before [`LIMIT`] is left out: it depends on how its bytes fall into
-/// those pieces whether the probe takes it.
-const SEGMENT: usize = 256;
+/// The probe reads by pieces of this size.
+pub const SEGMENT: usize = 256;
 
 /// An interim response of `length` bytes.
 fn interim(length: usize) -> Vec<u8> {

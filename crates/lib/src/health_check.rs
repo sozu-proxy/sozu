@@ -627,13 +627,21 @@ impl<N: Network> HealthChecker<N> {
             // stay queued after a read: a single 256-byte read would leave the
             // rest of a burst unread with nothing to wake the probe again
             // before its timeout. Read until the queue is empty (`WouldBlock`),
-            // the peer closes, a verdict is reached or the response exceeds
+            // the peer closes, a verdict is reached or the response fills
             // `MAX_HEALTH_RESPONSE_SIZE`. Every iteration that does not leave
             // the loop appends at least one byte to a buffer capped at that
             // size, so the loop is bounded.
             let mut buf = [0u8; 256];
             loop {
-                match check.stream.raw_read(&mut buf) {
+                // No more than what is left before the limit: a read that went
+                // past it would refuse a status that ends before it.
+                let room = MAX_HEALTH_RESPONSE_SIZE - check.response_buf.len();
+                if room == 0 {
+                    completed.push((idx, false));
+                    break;
+                }
+                let room = room.min(buf.len());
+                match check.stream.raw_read(&mut buf[..room]) {
                     Ok(0) => {
                         let success =
                             parse_probe_response(&check.response_buf, &check.config, check.h2c)
@@ -642,20 +650,14 @@ impl<N: Network> HealthChecker<N> {
                         break;
                     }
                     Ok(n) => {
-                        // A successful read never reports more bytes than the
-                        // fixed-size stack buffer can hold.
+                        // A successful read never reports more bytes than it
+                        // was given room for.
                         debug_assert!(
-                            n <= buf.len(),
-                            "read reported {n} bytes into a {}-byte buffer",
-                            buf.len()
+                            n <= room,
+                            "read reported {n} bytes into a {room}-byte buffer"
                         );
-                        if check.response_buf.len() + n > MAX_HEALTH_RESPONSE_SIZE {
-                            completed.push((idx, false));
-                            break;
-                        }
                         check.response_buf.extend_from_slice(&buf[..n]);
-                        // The accumulator stays within the documented ceiling
-                        // once the over-limit guard above has run.
+                        // The accumulator stays within the documented ceiling.
                         debug_assert!(
                             check.response_buf.len() <= MAX_HEALTH_RESPONSE_SIZE,
                             "response buffer must stay within the max health response size"
@@ -2150,6 +2152,66 @@ mod tests {
             (1, 0),
             "a healthy response counts as one success"
         );
+    }
+
+    /// A status that ends within the 4096 bytes that a probe reads is judged,
+    /// however the response is cut into packets.
+    #[test]
+    fn probe_judges_a_status_that_ends_at_the_limit_however_it_is_cut() {
+        const CLUSTER: &str = "cut-response-cluster";
+        let status = "HTTP/1.1 200 OK\r\n";
+        let rest = format!("Content-Length: 300\r\n\r\n{}", "y".repeat(300));
+        for (end, health) in [(3842, (1, 0)), (4096, (1, 0)), (4097, (0, 1))] {
+            let interim = "HTTP/1.1 103 Early Hints\r\nX-Pad: ";
+            let pad = "x".repeat(end - interim.len() - 4 - status.len());
+            let response = format!("{interim}{pad}\r\n\r\n{status}{rest}");
+            assert_eq!(&response[end - status.len()..end], status);
+
+            let whole = probe_answered_by_one_burst(false, response.as_bytes());
+            assert_eq!(whole, (0, health), "a status that ends at byte {end}");
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut poll = mio::Poll::new().unwrap();
+            let mut events = mio::Events::with_capacity(16);
+            let mut backend_map = BackendMap::new();
+            backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+            let config = HealthCheckConfig {
+                timeout: 30,
+                ..h2c_config(0)
+            };
+            let configs = &mut backend_map.health_check_configs;
+            configs.insert(CLUSTER.into(), config);
+            let backends = Rc::new(RefCell::new(backend_map));
+            let mut checker = HealthChecker::new();
+            checker.initiate_checks(&backends, poll.registry(), Instant::now());
+            let (mut accepted, _) = listener.accept().expect("the probe dialed the listener");
+
+            // The first byte comes alone: every later read starts one byte further
+            // than when they all come together.
+            let (first, rest) = response.as_bytes().split_at(1);
+            for (part, left) in [(first, 1), (rest, 0)] {
+                accepted.write_all(part).unwrap();
+                let is_read = pump_probes(
+                    &mut checker,
+                    &backends,
+                    &mut poll,
+                    &mut events,
+                    Instant::now() + Duration::from_secs(5),
+                    |checker| {
+                        let mut read = checker.in_flight.iter().map(|check| &check.response_buf);
+                        checker.in_flight_len() == left && read.all(|read| *read == first)
+                    },
+                );
+                assert!(is_read, "{} bytes of a response", part.len());
+            }
+            let cut = backends.borrow().backends[CLUSTER].backends[0]
+                .borrow()
+                .health
+                .to_owned();
+            let cut = (cut.consecutive_successes, cut.consecutive_failures);
+            assert_eq!(cut, health, "a status that ends at byte {end}, cut");
+        }
     }
 
     /// A `unix_path` backend whose cluster sets no probe `port` is probed
