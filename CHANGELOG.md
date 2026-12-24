@@ -205,6 +205,12 @@
 
 - A client whose order is still in progress when Sōzu stops gets an answer. The main process ends without the answers that its workers still owe: to an order that reached the last worker as it exited, at the end of `sozu shutdown` for example, or to one that a frozen worker holds. It closed the connection of the client without a word. It now says that the order failed, because the main process stops before every worker answered.
 
+<!-- changelog-slot:audit-line-of-a-stop -->
+
+### Security
+
+- The audit trail says how an order ended even when Sōzu stops before its workers answer it. The main process does not wait for the orders that are still in flight when it stops: a worker that hangs, or one that exits as the order reaches it, leaves them without an answer, and their last line, their `config.<verb>` counter and their event were never written. A `sozu state load` or a protected health check left no trace at all, since that line is their only one, although workers may have applied it. Such an order now ends with the main process: `result=err`, with `error_code=worker_timeout`, or `worker_failure` for a protected health check. Releases 2.0.0 to 2.3.8 are concerned.
+
 <!-- changelog-slot:removals-of-a-state-file -->
 
 ### Fixed

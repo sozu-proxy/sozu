@@ -695,6 +695,15 @@ impl TaskTable {
         self.check_invariants();
     }
 
+    /// Take the orders of the clients, connected or not, out of the table, oldest first.
+    /// What the main process asked the workers for of its own accord stays in it.
+    pub(super) fn take_orders(&mut self) -> Vec<(TaskId, TaskContainer)> {
+        let is_order = |_: &TaskId, task: &mut TaskContainer| task.job.client_token().is_some();
+        let active = self.tasks.extract_if(.., is_order);
+        let queued = self.queued_tasks.extract_if(.., is_order);
+        active.chain(queued).collect()
+    }
+
     /// Whether a task queued since the last sweep waits for no answer: a finish
     /// callback can queue an order that no worker is left to receive. No answer
     /// and maybe no deadline would bring the event loop back to end it.

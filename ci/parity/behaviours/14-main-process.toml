@@ -101,6 +101,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The audit trail says how an order ended when the main process stops before its workers answer"
+tests = []
+gap = "The initial state wrote no last line for such an order, and a state load or a protected health check has no other. `the_trail_of_an_order_has_its_end_when_the_main_process_stops_before` and a case of `a_protected_change_is_on_the_audit_trail_without_its_values` came with the fix."
+
+[[behaviour]]
 name = "A client session survives a malformed or partial frame, and closes on an oversized one"
 tests = [
   "sozu::command::sessions::tests::client_session_*",

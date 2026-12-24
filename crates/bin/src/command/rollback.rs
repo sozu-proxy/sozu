@@ -1410,8 +1410,8 @@ mod order_tests {
             self.hub.finish_ready_tasks(self.system.now());
         }
 
-        /// The last answer the client got, which ends one of its orders.
-        fn last_answer(&mut self) -> Response {
+        /// Everything the client was told since the last call.
+        fn answers(&mut self) -> Vec<Response> {
             let (_, client) = self
                 .hub
                 .get_client_mut(&self.client)
@@ -1419,9 +1419,12 @@ mod order_tests {
             client.channel.handle_events(Ready::WRITABLE);
             client.channel.run().expect("the answers leave");
             self.peer.handle_events(Ready::READABLE);
-            let answer = extract_messages(&mut self.peer)
-                .pop()
-                .expect("the client was answered");
+            extract_messages(&mut self.peer)
+        }
+
+        /// The last answer the client got, which ends one of its orders.
+        fn last_answer(&mut self) -> Response {
+            let answer = self.answers().pop().expect("the client was answered");
             assert_ne!(answer.status, ResponseStatus::Processing as i32);
             answer
         }
@@ -1543,25 +1546,34 @@ mod order_tests {
 
     /// A worker hangs. It answers neither the hard stop nor an order that a client sends
     /// after it, and the main process ends when the time of the stop is over, before that
-    /// of the order. The client is told so before its connection closes.
+    /// of the order. The client is told so before its connection closes, and told once:
+    /// the time of the order can end while the main process waits for its clients to
+    /// read. An order that comes meanwhile ends in the same way.
     ///
-    /// TO SEE THIS RED: delete the call of `CommandHub::answer_orders_in_flight` in
-    /// `CommandHub::finish_stop` (`crates/bin/src/command/server.rs`). The last thing the
-    /// client hears is then that its order is in progress.
+    /// TO SEE THIS RED: delete the call of `CommandHub::end_orders_in_flight` in
+    /// `CommandHub::finish_ready_tasks` (`crates/bin/src/command/server.rs`). The last
+    /// thing the client hears is then that its order is in progress. Or leave the orders
+    /// in the table there: the first one is answered twice.
     #[test]
     fn an_order_in_flight_is_answered_when_the_main_process_stops() {
         let mut main = Supervised::with_workers(1);
         begin_stop(&mut main.hub.server, None, true);
         main.wait(TIMEOUT / 2);
-        main.order(add("a.example.com"));
-        main.wait(TIMEOUT / 2 + TICK);
-
-        let answer = main.last_answer();
-        assert_eq!(answer.status, ResponseStatus::Failure as i32);
-        assert_eq!(
-            answer.message,
-            "The main process stops before every worker answered"
-        );
+        for (hostname, time_left) in [
+            ("a.example.com", TIMEOUT / 2 + TICK),
+            ("b.example.com", TICK),
+        ] {
+            main.order(add(hostname));
+            main.wait(time_left);
+            let answer = main.last_answer();
+            assert_eq!(answer.status, ResponseStatus::Failure as i32);
+            assert_eq!(
+                answer.message,
+                "The main process stops before every worker answered"
+            );
+            main.wait(TIMEOUT);
+            assert_eq!(main.answers(), [], "it was answered");
+        }
         assert!(!main.hub.run(), "the main process stops for good");
     }
 
