@@ -15,7 +15,7 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    BACK_IN_PLACE, EXPIRED, HELD_BACK, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    BACK_IN_PLACE, EXPIRED, HELD_BACK, LEFT_UNANSWERED, MIXED, REFUSED_BY_ALL, SUPERSEDED,
     machine::{Event, Machine},
     objects::{Undo, are_alike, label, object, rules, subject, touched},
 };
@@ -184,6 +184,8 @@ pub struct Order {
     /// Those of [`History::entries`] that it is made of.
     pub entries: Range<usize>,
     pub tally: Option<Tally>,
+    /// The main process gives it to its workers as it starts: no client asked for it.
+    pub is_of_start: bool,
 }
 
 /// The orders since the last time that the main process was at rest, on top of the
@@ -260,6 +262,7 @@ impl History {
             since: now,
             entries,
             tally: None,
+            is_of_start: false,
         });
         self.orders.len() - 1
     }
@@ -308,8 +311,10 @@ impl History {
         under_way.filter_map(|order| order.deadline).min()
     }
 
-    /// The main process looks for what is over, at the time `now`, or ends all that is
-    /// left as it stops. Returns the orders that ended, in turn.
+    /// The main process looks for what is over, at the time `now`. When it stops, it ends
+    /// the orders of its clients that are left as if their time were over, so what nobody
+    /// acknowledged is undone, and leaves those of its start as they are. Returns the
+    /// orders that ended, in turn.
     pub fn conclude(&mut self, now: Duration, stops: bool, machine: &Machine) -> Vec<usize> {
         let mut ended = Vec::new();
         for index in 0..self.orders.len() {
@@ -321,9 +326,11 @@ impl History {
             let mut receptions = entries.iter().flat_map(|entry| entry.asked.values());
             let is_complete = receptions.all(|asked| asked.heard().is_some());
             let is_expired = order.deadline.is_some_and(|deadline| deadline < now);
-            if !is_complete && !is_expired && !stops {
+            let is_cut_short = stops && !order.is_of_start && !is_complete && !is_expired;
+            if !is_complete && !is_expired && !is_cut_short {
                 continue;
             }
+            sometimes!(is_cut_short, LEFT_UNANSWERED);
             sometimes!(!is_complete && is_expired, EXPIRED);
             let (mut asked, mut ok, mut errors) = (0, 0, 0);
             for entry in entries {
@@ -362,7 +369,7 @@ impl History {
                 errors,
                 undone,
                 is_complete,
-                is_cut_short: !is_complete && !is_expired,
+                is_cut_short,
             });
             ended.push(index);
         }

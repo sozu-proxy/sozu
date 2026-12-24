@@ -7,7 +7,7 @@ use std::{
     fmt,
     fs::File,
     hash::{Hash, Hasher},
-    io::Write,
+    io::{BufWriter, Write},
     net::SocketAddr,
 };
 
@@ -5320,27 +5320,29 @@ impl ConfigState {
     pub fn write_requests_to_file(&self, file: &mut File) -> Result<usize, StateError> {
         let mut counter = 0usize;
         let requests = self.generate_requests();
+        let mut writer = BufWriter::new(file);
 
         for request in requests {
             let message = WorkerRequest::new(format!("SAVE-{counter}"), request);
 
-            file.write_all(
-                &serde_json::to_string(&message)
-                    .map(|s| s.into_bytes())
-                    .unwrap_or_default(),
-            )
-            .map_err(StateError::FileError)?;
-
-            file.write_all(&b"\n\0"[..])
+            writer
+                .write_all(
+                    &serde_json::to_string(&message)
+                        .map(|s| s.into_bytes())
+                        .unwrap_or_default(),
+                )
                 .map_err(StateError::FileError)?;
 
-            if counter.is_multiple_of(1000) {
-                info!("writing {} commands to file", counter);
-                file.sync_all().map_err(StateError::FileError)?;
-            }
+            writer
+                .write_all(&b"\n\0"[..])
+                .map_err(StateError::FileError)?;
             counter += 1;
         }
-        file.sync_all().map_err(StateError::FileError)?;
+        writer.flush().map_err(StateError::FileError)?;
+        // Once, at the end: nobody reads the file before, and with
+        // `automatic_state_save` the main process serves no one while it waits for
+        // the disk.
+        writer.get_ref().sync_all().map_err(StateError::FileError)?;
 
         Ok(counter)
     }

@@ -471,6 +471,30 @@ counted in `config.load_skipped_invalid` and in the tally the client is sent.
 Replayed, one `HARD_STOP` or `SOFT_STOP` record stopped every worker of the
 instance, and at each start when the file was its `saved_state`.
 
+With `automatic_state_save`, the main process writes the file of `saved_state`
+itself (`crates/bin/src/command/state_save.rs`). `Server::mark_state_changed` is
+called where a change that a client asked for ends, after the revert of an order
+that no worker acknowledged: in `WorkerTask::on_finish`, unless the order is
+runtime-only, in `LoadStateTask::on_finish` and `LoadStaticConfigTask::on_finish`,
+at the end of a protected health check and of the protected part of a reload, and
+in `load_state_from` when the file cannot be read to its end, because the records
+before stay applied. What a cold start loads marks the state only once a client has
+changed something: until then, a record that the start refused stays in the file,
+and from then on, the file loses one that the start undoes. `CommandHub::turn` calls
+`Server::save_state_when_due` after the task sweep and bounds the wait of `poll` by
+what it returns. The first change is written at once, the next ones at most once a
+second, and a write that failed is tried again every ten seconds, with one error
+in the log. A main process that stops writes what still waits just before
+`CommandHub::turn` ends its loop. The snapshot of a main upgrade does not say
+whether a change waits, so `PausedCommandHub::activate` marks the state it takes
+over.
+
+An order still in flight is in `ConfigState`, so a write made for another change
+puts it in the file, as `SaveState` does. Its end marks the state again, also when
+the main process stops and ends the orders in flight itself
+(`CommandHub::end_orders_in_flight`): it undoes a change that no worker accepted,
+and then writes the file without it.
+
 `load_state` and `load_static_config` are the two BULK apply paths: they
 scatter hundreds of independent entries onto ONE `GatheringTask`. Both
 gather through `PerEntryGatherer` (`rollback.rs`), which keeps the

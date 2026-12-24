@@ -734,14 +734,19 @@ backend routing is not changed by it. In `health-check list`, the epoch (the
 third colon-separated field of a fingerprint) of such a header differs from the
 one of headers provided since the start.
 
-There are two ways to provide the values again, and they differ. An operator or
-controller can explicitly re-inject the exact ordered headers with
+There are two ways to provide the values again. An operator or controller can
+explicitly re-inject the exact ordered headers with
 `sozu cluster health-check set ... --header-file ...`; a value is applied
 together with the complete health check it belongs to, never because a name
 happens to match, and that creates the key and epoch the fingerprints are made
-under. The `value_file` intent of the configuration, on the other hand, only
-applies to a cluster the saved state leaves alone, as described above. Neither
-way writes a value to the saved state.
+under. When the configuration file declares the headers, `sozu reload` does it for
+every cluster of the file: at the start, their `value_file` only applies to a
+cluster the saved state leaves alone, as described above, and the reload that
+follows reads them again. Neither way writes a value to the saved state.
+
+With `automatic_state_save = true`, the saved state exists as soon as something
+changed, so this step belongs to every restart of an instance whose health checks
+send such headers.
 
 ### Upgrades and rollback
 

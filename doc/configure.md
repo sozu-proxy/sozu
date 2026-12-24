@@ -63,7 +63,7 @@ by the main process and workers (like the log level):
 | parameter                     | description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | possible values                           |
 | ----------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `saved_state`                 | path from which sozu tries to load its state at startup. A relative path starts from the directory of the configuration file. Sōzu creates the file, empty and readable by its owner only, if it is missing when it starts or when `sozu reload` reads the configuration file; the other `sozu` commands do not                                                                                                                                                                                                                                                                                                                                                                                                                            |                                           |
-| `automatic_state_save`        | if `saved_state` is set, persists state to it whenever a command changes routing. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `true`, `false`                           |
+| `automatic_state_save`        | if `true`, writes the state to the file of `saved_state` each time a client changes it, so that the next start has the change: see [Saving the state after each change](#saving-the-state-after-each-change). Refused at config-load without `saved_state`. Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `true`, `false`                           |
 | `log_level`                   | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `debug`, `trace`, `error`, `warn`, `info` |
 | `log_target`                  | possible values are                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `stdout, tcp or udp address`              |
 | `log_colored`                 | emit ANSI colour codes on the main log stream. Only honoured when `log_target` is `stdout` (tcp / udp / file sinks ignore this flag). Defaults to `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `true`, `false`                           |
@@ -124,6 +124,57 @@ max_buffers = 500
 buffer_size = 16393
 activate_listeners = true
 ```
+
+#### Saving the state after each change
+
+With `automatic_state_save = true`, the main process writes its state to the
+file of `saved_state` after each order that changes a listener, a cluster, a
+frontend, a backend, a certificate or a health check, whether it comes from the
+command line or from a connector, and after `sozu state load` and `sozu reload`.
+The main process that `sozu upgrade` starts writes it once too. An order that
+changes none of these, such as `sozu logging` or `sozu metrics enable`, is not
+saved, as with `sozu state save`.
+
+A change is written at once, and those of the following second are written
+together when it is over: a main process that is killed can lose the changes of
+its last second. One that stops (`sozu shutdown`, `SIGTERM`) writes them before
+it ends. An order that the workers have not answered yet may be in the file. When
+the main process undoes it because none of them accepted it, the file is written
+again without it. The main process answers no command while it writes: about 0.2
+seconds for 5,000 clusters, 10,000 backends and 20,000 HTTP frontends, and longer when
+the disk is slow. The traffic goes on.
+
+The file replaces the previous one and holds the whole state, with the objects of
+the configuration file. The next start loads the configuration file first, then the
+saved state:
+
+- a listener, a cluster, a frontend or a backend that you delete from the
+  configuration file is still there, until you remove it with the command line too;
+- a cluster of the configuration file that a client removed is back;
+- a cluster or a backend that both files hold takes the settings of the saved state.
+  When you change these settings in the configuration file, run `sozu reload`
+  before you restart Sōzu: the change is then in the saved state too, and otherwise
+  the restart ignores it;
+- a cluster whose health check has a header with a `value_file` is not probed: the
+  saved state holds the fingerprint of the value, never the value, and only the
+  process that made the fingerprint can check it. Run `sozu reload` after each
+  restart to give the values again. `health_check.missing_secret` counts the probes
+  that were not sent (see
+  [After a cold restart](health_checks.md#after-a-cold-restart));
+- a listener or a frontend that both files hold keeps the settings of the
+  configuration file, and the main process logs a warning for each one
+  (`skipping an entry the state refused`).
+
+It is written like the file of `sozu state save`. It holds the TLS private keys
+and the Basic-auth hashes, so its mode is `0600`. It is a new file, renamed over the
+previous one, so the account Sōzu runs as needs write access to its directory,
+and a `saved_state` that is a symbolic link is refused. When the main process cannot
+write it, it logs an error, keeps running, and tries again every 10 seconds.
+
+Nothing is written at the start. A record of the file that Sōzu refuses then is
+logged. It stays in the file, like one that no worker accepts, until the first change
+or the first `sozu upgrade`, which replaces the whole file: keep a copy of a file that
+you wrote yourself.
 
 #### CPU affinity of the workers
 
@@ -5953,10 +6004,11 @@ are provided again with a complete ordered match. A saved state is authoritative
 at startup, on reload and for `LoadState`, `RemoveCluster` included: for a
 cluster it adds, removes or rewrites, a foreign or stale epoch cannot activate a
 value by carrying the same cluster name, and the same-name `value_file` entry of
-the configuration cannot resurrect a removed health check. Re-injecting the
-exact ordered headers with `--header-file` is how the values come back; the saved
-state never contains them. A value never appears in the
-saved state, in a query response, in a log line or in `Debug` output.
+the configuration cannot resurrect a removed health check. The values come back
+with `sozu reload`, when the configuration file declares the headers, or with
+`--header-file` and the exact ordered headers; the saved state never contains
+them. A value never appears in the saved state, in a query response, in a log line
+or in `Debug` output.
 
 ##### Fail-open and fail-closed
 

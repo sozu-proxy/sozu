@@ -288,6 +288,10 @@ pub(crate) struct WorkerTaskSnapshot {
     /// `Server::rollbacks` for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_ticket: Option<RollbackTicket>,
+    /// Absent from the snapshot of a main process that did not save its state
+    /// after a change: the order then counts as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) runtime_only: bool,
 }
 
 #[cfg(test)]
@@ -355,6 +359,7 @@ impl RequestTaskSnapshot {
                     rollback,
                     author,
                     rollback_ticket,
+                    runtime_only,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
@@ -367,6 +372,7 @@ impl RequestTaskSnapshot {
                     clear_master_metrics_on_finish,
                     rollback,
                     rollback_ticket,
+                    runtime_only,
                 })
             }
             Self::SetMetricDetail {
@@ -1351,7 +1357,7 @@ const STATE_FILE_MODE: u32 = 0o600;
 
 /// Why `write_state_file` produced no file.
 #[derive(thiserror::Error, Debug)]
-enum SaveStateError {
+pub(crate) enum SaveStateError {
     #[error(
         "Refusing to save the state to {0}: it exists and is not a regular file (a symbolic link is not followed)"
     )]
@@ -1378,7 +1384,7 @@ enum SaveStateError {
 /// destination that exists must be a regular file: a symbolic link is not
 /// followed, and a device, a FIFO or a directory is refused instead of being
 /// replaced.
-fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize, SaveStateError> {
+pub(crate) fn write_state_file(state: &ConfigState, path: &Path) -> Result<usize, SaveStateError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(SaveStateError::NotARegularFile(path.to_owned()));
@@ -2616,6 +2622,7 @@ impl GatheringTask for LoadStaticConfigTask {
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
         let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
+        server.mark_state_changed(self.client_token.is_some());
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
         // counted error. Read only inside the post-loop assert (ungated, E0425).
@@ -3990,6 +3997,9 @@ struct WorkerTask {
     /// order without an inverse, and for a task restored by a main process
     /// upgrade, whose revert then runs on its own.
     rollback_ticket: Option<RollbackTicket>,
+    /// The order changes nothing that a saved state holds
+    /// (`RequestType::is_runtime_only`, `crates/command/src/request.rs`).
+    runtime_only: bool,
 }
 
 /// Carry the per-verb metadata needed to emit a completion-time audit
@@ -4905,6 +4915,10 @@ pub fn worker_request(
     // the orders were applied, and not in the order their deadlines expire.
     let rollback = undo.as_ref().map(|undo| undo.request.clone());
     let rollback_ticket = server.claim_rollback(&request, undo);
+    let runtime_only = request
+        .request_type
+        .as_ref()
+        .is_some_and(RequestType::is_runtime_only);
     server.scatter(
         request,
         Box::new(WorkerTask {
@@ -4918,6 +4932,7 @@ pub fn worker_request(
             clear_master_metrics_on_finish,
             rollback,
             rollback_ticket,
+            runtime_only,
         }),
         Timeout::Default,
         None,
@@ -4954,6 +4969,7 @@ impl GatheringTask for WorkerTask {
                 rollback: self.rollback.clone(),
                 author: self.author.clone(),
                 rollback_ticket: self.rollback_ticket,
+                runtime_only: self.runtime_only,
             })),
         )))
     }
@@ -5077,6 +5093,9 @@ impl GatheringTask for WorkerTask {
             }
         }
         undo_on_carriers(server, undone);
+        if !self.runtime_only {
+            server.mark_state_changed(true);
+        }
 
         if errors > 0 || timed_out {
             client.finish_failure(failure_of(messages, &self.gatherer, timed_out));
@@ -5173,6 +5192,8 @@ impl GatheringTask for UndoTask {
                 clear_master_metrics_on_finish: false,
                 rollback: None,
                 rollback_ticket: None,
+                // The state holds the revert already.
+                runtime_only: true,
             })),
         )))
     }
@@ -6023,6 +6044,9 @@ fn load_state_from(
                     },
                 );
             }
+            // The records before the one that cannot be read stay applied, and
+            // `LoadStateTask::on_finish` will not run.
+            server.mark_state_changed(client.is_some());
             client.finish_failure(message);
             server.cancel_task(task_id);
         }
@@ -6169,6 +6193,7 @@ impl GatheringTask for LoadStateTask {
         // frontend/backend gauges reflect the reverted state.
         let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
+        server.mark_state_changed(author.is_some());
         // A timeout is a failure, never a success: entries were left
         // unacknowledged, and the reverts above already assume as much.
         let failed = errors > 0 || timed_out;
@@ -10789,6 +10814,7 @@ mod upgrade_task_snapshot_tests {
                     clear_master_metrics_on_finish: false,
                     rollback: Some(Request::default()),
                     rollback_ticket: None,
+                    runtime_only: false,
                 }),
             ),
             (

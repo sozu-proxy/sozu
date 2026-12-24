@@ -546,3 +546,58 @@ fn the_events_tell_of_a_dead_worker_and_of_its_replacement() {
         "{of_workers:?}"
     );
 }
+
+impl Sozu {
+    /// The main process dies with its worker, and another one starts on the same
+    /// files.
+    fn crash_and_start(&mut self) {
+        let (_, worker) = self.worker();
+        self.process.kill().expect("kill the main process");
+        self.process.wait().expect("the main process is over");
+        // The worker may have left already, at the end of its command socket.
+        let _ = kill(Pid::from_raw(worker), Signal::SIGKILL);
+        self.process = Self::spawn(&self.config, &self.output);
+        self.request();
+    }
+
+    fn add_cluster(&self, id: &str) {
+        let add = ["cluster", "add", "--id", id];
+        self.cli_ok(&[&add[..], &["--load-balancing-policy", "round_robin"]].concat());
+    }
+}
+
+/// `automatic_state_save` keeps what a client changed: after the death of the main
+/// process once the file has it, and after a stop that follows the change at once.
+///
+/// TO SEE THIS RED: remove the call of `save_state_when_due` from
+/// `CommandHub::turn` (`crates/bin/src/command/server.rs`) for the death, and the one
+/// of `save_state_before_exit` for the stop.
+#[test]
+#[ignore = "spawns the sozu binary with a worker, and kills both"]
+fn what_a_client_changed_is_there_at_the_next_start() {
+    let mut sozu =
+        Sozu::start("saved_state = \"{directory}/state.json\"\nautomatic_state_save = true\n");
+    let file = sozu.config.with_file_name("state.json");
+    let holds = |id: &str| {
+        let state = std::fs::read_to_string(&file).expect("the state file");
+        state.contains(&format!("\"{id}\""))
+    };
+    assert!(!holds(CLUSTER), "no client changed anything yet");
+
+    sozu.add_cluster("added");
+    wait_until("saved cluster", || holds("added").then_some(()));
+    assert!(holds(CLUSTER), "the whole state is there");
+    sozu.crash_and_start();
+    let clusters = sozu.cli_ok(&["cluster", "list"]);
+    assert!(clusters.contains("added"), "{clusters}");
+
+    sozu.cli_ok(&["cluster", "remove", "--id", "added"]);
+    sozu.add_cluster("last");
+    sozu.cli_ok(&["shutdown"]);
+    sozu.wait_for_exit();
+    assert!(holds("last") && !holds("added"));
+    let log = std::fs::read_to_string(&sozu.output).expect("the log");
+    let mut lines = log.lines();
+    let line = lines.find(|line| line.contains("commands to file"));
+    assert_eq!(line, None, "each save writes a line");
+}

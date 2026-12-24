@@ -1164,7 +1164,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod order_tests {
+pub(super) mod order_tests {
     //! An order no worker acknowledged, from the client that sends it to the
     //! state it leaves: the main process, its command channels and its tasks are
     //! the real ones, on a scripted clock.
@@ -1219,18 +1219,18 @@ mod order_tests {
 
     /// A main process with one client, and workers that run and answer nothing
     /// but what a test makes them answer.
-    struct Supervised {
+    pub(in crate::command) struct Supervised {
         system: Rc<Scripted>,
-        hub: CommandHub,
-        client: Token,
+        pub(in crate::command) hub: CommandHub,
+        pub(in crate::command) client: Token,
         peer: Channel<Request, Response>,
-        files: tempfile::TempDir,
+        pub(in crate::command) files: tempfile::TempDir,
         /// The other end of each handle on a worker, open as long as it runs.
         processes: Vec<UnixStream>,
     }
 
     impl Supervised {
-        fn with_workers(count: usize) -> Self {
+        pub(in crate::command) fn with_workers(count: usize) -> Self {
             let (system, mut hub) = scripted_hub(Config {
                 worker_timeout: 10,
                 command_buffer_size: 4096,
@@ -1267,7 +1267,7 @@ mod order_tests {
         }
 
         /// The client sends `order`.
-        fn order(&mut self, order: RequestType) {
+        pub(in crate::command) fn order(&mut self, order: RequestType) {
             let (server, client) = self
                 .hub
                 .get_client_mut(&self.client)
@@ -1276,7 +1276,7 @@ mod order_tests {
         }
 
         /// The client loads a saved state that holds the objects `entries` add.
-        fn replay(&mut self, entries: &[RequestType]) {
+        pub(in crate::command) fn replay(&mut self, entries: &[RequestType]) {
             let saved = self.save(entries);
             self.load(&saved);
         }
@@ -1321,7 +1321,7 @@ mod order_tests {
         }
 
         /// The client reloads a configuration file whose content is `config`.
-        fn reload(&mut self, config: &str) {
+        pub(in crate::command) fn reload(&mut self, config: &str) {
             let path = self.files.path().join("sozu.toml");
             std::fs::write(&path, config).expect("the configuration file");
             let (server, client) = self
@@ -1334,7 +1334,7 @@ mod order_tests {
 
         /// The orders that the worker launched in position `worker` received since
         /// the last call.
-        fn received(&mut self, worker: usize) -> Vec<WorkerRequest> {
+        pub(in crate::command) fn received(&mut self, worker: usize) -> Vec<WorkerRequest> {
             for session in self.hub.workers.values_mut() {
                 session.update_readiness(Ready::WRITABLE);
                 session.ready();
@@ -1346,7 +1346,7 @@ mod order_tests {
 
         /// The worker launched in position `worker` gives `status` to every order
         /// it received since the last call.
-        fn answer(&mut self, worker: usize, status: ResponseStatus) {
+        pub(in crate::command) fn answer(&mut self, worker: usize, status: ResponseStatus) {
             self.answer_with(worker, status, None);
         }
 
@@ -1357,8 +1357,29 @@ mod order_tests {
             status: ResponseStatus,
             content: Option<ResponseContent>,
         ) {
+            let orders = self.received(worker);
+            self.answer_all(worker, orders, status, content);
+        }
+
+        /// The worker launched in position `worker` gives `status` to `orders`.
+        pub(in crate::command) fn answer_to(
+            &mut self,
+            worker: usize,
+            orders: Vec<WorkerRequest>,
+            status: ResponseStatus,
+        ) {
+            self.answer_all(worker, orders, status, None);
+        }
+
+        fn answer_all(
+            &mut self,
+            worker: usize,
+            orders: Vec<WorkerRequest>,
+            status: ResponseStatus,
+            content: Option<ResponseContent>,
+        ) {
             let id = u32::try_from(worker).expect("workers are numbered from zero");
-            for order in self.received(worker) {
+            for order in orders {
                 let answer = WorkerResponse {
                     id: order.id,
                     status: status.into(),
@@ -1371,7 +1392,7 @@ mod order_tests {
         }
 
         /// The next main process takes over what this one hands it.
-        fn upgraded(self) -> Self {
+        pub(in crate::command) fn upgraded(self) -> Self {
             self.upgraded_with(|_| {})
         }
 
@@ -1405,7 +1426,7 @@ mod order_tests {
         }
 
         /// The clock moves, and the tasks that are over end.
-        fn wait(&mut self, duration: Duration) {
+        pub(in crate::command) fn wait(&mut self, duration: Duration) {
             self.system.advance(duration);
             self.hub.finish_ready_tasks(self.system.now());
         }
@@ -1423,7 +1444,7 @@ mod order_tests {
         }
 
         /// The last answer the client got, which ends one of its orders.
-        fn last_answer(&mut self) -> Response {
+        pub(in crate::command) fn last_answer(&mut self) -> Response {
             let answer = self.answers().pop().expect("the client was answered");
             assert_ne!(answer.status, ResponseStatus::Processing as i32);
             answer

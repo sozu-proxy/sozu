@@ -78,6 +78,7 @@ use crate::{
             PausedWorkerSession, SessionSnapshotError, WorkerResult, WorkerSession,
             display_or_unknown, display_sanitized_kv_or_unknown, wants_to_tick,
         },
+        state_save::StateSave,
         system::{Kernel, System},
         tasks::{
             GatheringTask, Route, TaskContainer, TaskContainerSnapshot, TaskRestoreTiming,
@@ -492,6 +493,8 @@ impl PausedCommandHub {
         }
         self.server.restored_worker_tokens = self.restored_worker_tokens;
         self.server.update_counts();
+        // The old main process may have held a change that its file did not.
+        self.server.mark_state_changed(true);
         let mut hub = CommandHub {
             server: self.server,
             clients,
@@ -1922,6 +1925,9 @@ impl CommandHub {
         self.collect_unreferenced_restored_stopped_workers();
 
         let mut poll_timeout = self.next_poll_timeout(now);
+        if let Some(wait) = self.server.save_state_when_due(now) {
+            poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
+        }
         // No event tells that a metric that changed again within a second of its
         // last sending is due.
         if METRICS.with(|metrics| metrics.borrow_mut().send_and_flush()) {
@@ -1985,6 +1991,7 @@ impl CommandHub {
                 .retain(|_, s| !flush_expired && s.has_unflushed_responses());
             // when all ClientSession are closed, the CommandServer stops
             if self.clients.is_empty() {
+                self.server.save_state_before_exit();
                 return ControlFlow::Break(self.server.upgrading);
             }
             // Nothing wakes the loop for a stuck client: wake it when the
@@ -2493,6 +2500,9 @@ pub struct Server {
     /// How many pauses in a row followed a worker that was not ready when it ended:
     /// each one is longer. Never part of a snapshot either.
     failed_starts: u32,
+    /// The changes that `automatic_state_save` still has to write
+    /// (`crates/bin/src/command/state_save.rs`).
+    pub(super) state_save: StateSave,
 }
 
 /// What a main process still has to see through ([`Server::unsettled`]): the
@@ -2518,6 +2528,8 @@ pub struct Unsettled {
     /// soon as they answer.
     pub deaf_workers: BTreeSet<WorkerId>,
     pub is_stopping: bool,
+    /// The file of `automatic_state_save` does not hold the last changes.
+    pub state_to_save: bool,
 }
 
 impl Server {
@@ -2610,6 +2622,7 @@ impl Server {
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
             failed_starts: 0,
+            state_save: StateSave::default(),
         })
     }
 
@@ -2661,6 +2674,7 @@ impl Server {
                 .collect(),
             deaf_workers,
             is_stopping: self.pending_stop.is_some(),
+            state_to_save: self.state_save.is_pending(),
         }
     }
 
@@ -11670,6 +11684,7 @@ pub(super) mod tests {
                             rollback: None,
                             author: None,
                             rollback_ticket: None,
+                            runtime_only: true,
                         },
                     )),
                 )))

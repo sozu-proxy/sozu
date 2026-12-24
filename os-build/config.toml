@@ -6,9 +6,9 @@
 # a relative path starts from the directory of this file
 saved_state = "/var/lib/sozu/state.json"
 
-# save the configuration to the saved_state file every time we receive a
-# configuration message on the configuration socket
-# defaults to false, and will not work if the 'saved_state' option is not set
+# write the state to the saved_state file each time a client changes it, on the
+# command socket. The changes of the same second are written together.
+# defaults to false, and is refused if the 'saved_state' option is not set
 # automatic_state_save = false
 
 # logging verbosity. Possible values are "error", "warn", "info", "debug" and

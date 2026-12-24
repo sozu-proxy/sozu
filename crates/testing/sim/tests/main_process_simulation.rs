@@ -28,8 +28,11 @@
 //! 8. A new main process knows all that the old one had to see through. If it does
 //!    not take over, the old one goes on.
 //! 9. The main process stops once its workers have ended, and stays, and says so, when
-//!    it cannot tell that they have. No client is left without an answer.
-//! 10. A saved state holds the whole configuration.
+//!    it cannot tell that they have. No client is left without an answer: the orders
+//!    under way end as if their time were over.
+//! 10. A saved state holds the whole configuration. With `automatic_state_save`, so does
+//!     the file of `saved_state` once a client changed something and nothing moves any
+//!     more, and when the main process stops.
 //! 11. The audit trail says what each client asked for, then how it ended, once and in
 //!     the name of this client, even if it has left.
 //!
@@ -107,6 +110,9 @@ const MAIN_KEPT: &str = "the new main process is ready, and the old one stays";
 const MAIN_STOPPED: &str = "the main process stops after its workers";
 const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
 const LOADED: &str = "a saved state is loaded";
+const FOLLOWED: &str = "the file of the saved state follows the changes of the clients";
+const SAVED_LAST: &str = "the main process stops with a change that it has yet to save";
+const LEFT_UNANSWERED: &str = "the main process stops before the order of a client is over";
 const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
 const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
 const TWO_AT_ONCE: &str = "the main process reads the orders of two clients in one turn";
@@ -269,6 +275,9 @@ impl Model for World {
             MAIN_STOPPED,
             STOP_GIVEN_UP,
             LOADED,
+            FOLLOWED,
+            SAVED_LAST,
+            LEFT_UNANSWERED,
             LEASED_BY_SOME,
             NONE_STARTS,
         ]

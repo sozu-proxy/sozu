@@ -1,0 +1,469 @@
+//! `automatic_state_save`: write the state to the file of `saved_state` once a
+//! client changed it.
+//!
+//! An order marks the state when it ends, after the revert of a change that no
+//! worker accepted ([`Server::mark_state_changed`]). The next turn of the event
+//! loop writes the file, and the changes of the following [`SAVE_INTERVAL`] wait
+//! for one write: each write copies the whole state and is synced, so one per
+//! order would keep the main process busy for as long as a connector sends
+//! orders.
+//!
+//! What the main process loads when it starts is not a reason to write: a record
+//! that it refuses then stays in the file until a client changes something.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use crate::command::{
+    requests::{SaveStateError, write_state_file},
+    server::Server,
+};
+
+/// How long the changes that follow a write wait for the next one.
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long after a write that failed the next one is tried.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// What `automatic_state_save` still has to write. Never part of an upgrade
+/// snapshot: a new main process writes the state it takes over.
+#[derive(Debug, Default)]
+pub(crate) struct StateSave {
+    /// A client changed something: the file is to follow the state from now on, also
+    /// when the load of the start ends later and undoes some of its records.
+    following: bool,
+    /// The state changed since the last write that succeeded.
+    pending: bool,
+    /// No write before this instant.
+    not_before: Option<Instant>,
+    /// The last write failed, and the log says so already.
+    failing: bool,
+}
+
+impl StateSave {
+    // The simulator asks, through `Server::unsettled`. The binary compiles this
+    // module as its own, where nobody does.
+    #[allow(dead_code)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
+impl Server {
+    /// The orders that change the state ended, or this main process took the state of
+    /// another one over: with `automatic_state_save`, the file has to follow. Without
+    /// a client that `asked_for_it`, only if it already follows.
+    pub(crate) fn mark_state_changed(&mut self, asked_for_it: bool) {
+        if self.config.automatic_state_save && self.config.saved_state.is_some() {
+            self.state_save.following |= asked_for_it;
+            self.state_save.pending |= self.state_save.following;
+        }
+    }
+
+    /// Write the state if it changed and its time has come. Returns how long the
+    /// event loop may wait before it calls this again, `None` when nothing is
+    /// left to write.
+    pub(crate) fn save_state_when_due(&mut self, now: Instant) -> Option<Duration> {
+        if !self.state_save.pending {
+            return None;
+        }
+        let wait = self
+            .state_save
+            .not_before
+            .map_or(Duration::ZERO, |date| date.saturating_duration_since(now));
+        if !wait.is_zero() {
+            return Some(wait);
+        }
+        let result = self.save_pending_state();
+        // The time of the end of the write: a slow disk must not have the next
+        // write follow at once.
+        let interval = if result.is_ok() {
+            SAVE_INTERVAL
+        } else {
+            RETRY_INTERVAL
+        };
+        self.state_save.not_before = Some(self.now() + interval);
+        match result {
+            Ok(()) if self.state_save.failing => {
+                info!("The state is saved again after each change");
+                self.state_save.failing = false;
+            }
+            Ok(()) => {}
+            Err(error) if !self.state_save.failing => {
+                error!(
+                    "automatic_state_save: {}. The changes made since the last save are only in \
+                     memory. Trying again every {} seconds",
+                    error,
+                    RETRY_INTERVAL.as_secs()
+                );
+                self.state_save.failing = true;
+            }
+            Err(error) => debug!("automatic_state_save: {}", error),
+        }
+        self.state_save.pending.then_some(interval)
+    }
+
+    /// The main process ends: write what still waits, whatever the date.
+    pub(crate) fn save_state_before_exit(&mut self) {
+        if !self.state_save.pending {
+            return;
+        }
+        if let Err(error) = self.save_pending_state() {
+            error!(
+                "automatic_state_save: {}. The changes made since the last save are lost",
+                error
+            );
+        }
+    }
+
+    fn save_pending_state(&mut self) -> Result<(), SaveStateError> {
+        // A reload can turn the key off while a change waits.
+        if let Some(path) = self
+            .config
+            .saved_state
+            .as_deref()
+            .filter(|_| self.config.automatic_state_save)
+        {
+            let count = write_state_file(&self.state, Path::new(path))?;
+            debug!("saved {} records of the state to {}", count, path);
+        }
+        self.state_save.pending = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        ops::ControlFlow,
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    use sozu_command_lib::{
+        proto::command::{
+            Cluster, MetricsConfiguration, PathRule, RequestHttpFrontend, ResponseStatus,
+            SocketAddress, WorkerRequest, request::RequestType,
+        },
+        state::ConfigState,
+    };
+
+    use super::*;
+    use crate::command::{
+        requests::{begin_stop, load_state},
+        rollback::order_tests::Supervised,
+        server::ServerState,
+    };
+
+    /// How long the workers of a [`Supervised`] have to answer one order.
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn add(cluster_id: &str) -> RequestType {
+        RequestType::AddCluster(Cluster {
+            cluster_id: cluster_id.to_owned(),
+            ..Cluster::default()
+        })
+    }
+
+    /// The hostname is the name of the cluster, in `example.com`.
+    fn add_frontend(cluster_id: &str) -> RequestType {
+        RequestType::add_http_frontend(RequestHttpFrontend {
+            cluster_id: Some(cluster_id.to_owned()),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+            hostname: format!("{cluster_id}.example.com"),
+            path: PathRule::prefix("/".to_owned()),
+            ..RequestHttpFrontend::default()
+        })
+    }
+
+    /// A main process with one worker, `automatic_state_save`, and no file yet.
+    fn saving() -> (Supervised, PathBuf) {
+        let mut main = Supervised::with_workers(1);
+        let path = main.files.path().join("state.json");
+        main.hub.server.config.automatic_state_save = true;
+        main.hub.server.config.saved_state = Some(path.display().to_string());
+        (main, path)
+    }
+
+    /// What the event loop does between two waits: end the tasks that are over,
+    /// then save. Returns how long it may wait.
+    fn turn(main: &mut Supervised) -> Option<Duration> {
+        main.wait(Duration::ZERO);
+        let now = main.hub.server.now();
+        main.hub.server.save_state_when_due(now)
+    }
+
+    fn accepted(main: &mut Supervised, order: RequestType) {
+        main.order(order);
+        main.answer(0, ResponseStatus::Ok);
+    }
+
+    /// `order` as a state file holds it.
+    fn record(order: RequestType) -> String {
+        let record = WorkerRequest::new("SAVE-0".to_owned(), order.into());
+        serde_json::to_string(&record).expect("a record") + "\n\0"
+    }
+
+    /// The clusters, then the hostnames of the HTTP frontends, that a main process
+    /// starting with the file `path` would have.
+    fn saved(path: &Path) -> Vec<String> {
+        let mut state = ConfigState::new();
+        for record in fs::read_to_string(path).expect("the file").split('\0') {
+            if record.trim().is_empty() {
+                continue;
+            }
+            let record: WorkerRequest = serde_json::from_str(record).expect("a record");
+            state.dispatch(&record.content).expect("a change");
+        }
+        let clusters = state.clusters.keys().map(ToString::to_string);
+        let frontends = state.http_fronts.into_values().map(|front| front.hostname);
+        clusters.chain(frontends).collect()
+    }
+
+    /// The first change is in the file at the next turn of the event loop. Those
+    /// of the following second wait for its end, and take one write.
+    ///
+    /// TO SEE THIS RED: call [`Server::mark_state_changed`] nowhere, or return
+    /// `None` from [`Server::save_state_when_due`] while a change waits.
+    #[test]
+    fn a_change_is_saved_at_once_and_the_next_ones_together_a_second_later() {
+        let (mut main, path) = saving();
+        assert_eq!(turn(&mut main), None);
+        assert!(!path.exists(), "nothing changed yet");
+
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), None, "nothing is left to write");
+        assert_eq!(saved(&path), ["a"]);
+        let mode = fs::metadata(&path).expect("the file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        accepted(&mut main, add("b"));
+        accepted(&mut main, add("c"));
+        assert_eq!(turn(&mut main), Some(SAVE_INTERVAL));
+        assert_eq!(saved(&path), ["a"], "a second has not passed");
+        main.wait(SAVE_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["a", "b", "c"]);
+    }
+
+    /// An order that the workers have yet to answer may be in the file, as after
+    /// `sozu state save`. When they refuse it, or say nothing until its time is over,
+    /// the main process undoes it, and the file follows.
+    ///
+    /// TO SEE THIS RED: in `WorkerTask::on_finish`
+    /// (`crates/bin/src/command/requests.rs`), call
+    /// [`Server::mark_state_changed`] for the orders that succeed only.
+    #[test]
+    fn a_change_that_no_worker_accepted_does_not_stay_in_the_file() {
+        for refused in [true, false] {
+            let (mut main, path) = saving();
+            accepted(&mut main, add("kept"));
+            main.order(add_frontend("kept"));
+            assert_eq!(turn(&mut main), None);
+            assert_eq!(saved(&path), ["kept", "kept.example.com"]);
+
+            if refused {
+                main.answer(0, ResponseStatus::Failure);
+            }
+            main.wait(WORKER_TIMEOUT + SAVE_INTERVAL);
+            assert_eq!(turn(&mut main), None);
+            assert_eq!(saved(&path), ["kept"], "refused: {refused}");
+        }
+    }
+
+    /// The file follows a state file that a client loads, also one cut in the middle
+    /// of a record, of which the main process keeps what comes before, and a
+    /// configuration that the client reloads.
+    ///
+    /// TO SEE THIS RED: remove the call of [`Server::mark_state_changed`] from
+    /// `LoadStateTask::on_finish`, from `load_state_from` or from
+    /// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`).
+    #[test]
+    fn what_a_client_loads_is_saved() {
+        let (mut main, path) = saving();
+        main.replay(&[add("loaded")]);
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["loaded"]);
+
+        main.wait(SAVE_INTERVAL);
+        let cut = main.files.path().join("cut.json");
+        fs::write(&cut, format!("{}{{\"id\"", record(add("cut")))).expect("a file");
+        let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
+        load_state(server, Some(client), cut.to_str().expect("a UTF-8 path"));
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["cut", "loaded"]);
+
+        main.wait(SAVE_INTERVAL);
+        main.reload("[clusters.reloaded]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n");
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["cut", "loaded", "reloaded"]);
+    }
+
+    /// A client changes something while the load of the start is under way, and the
+    /// file then holds the records of that load. It does not keep the one that no
+    /// worker accepts in the end.
+    ///
+    /// TO SEE THIS RED: in `LoadStateTask::on_finish`
+    /// (`crates/bin/src/command/requests.rs`), call [`Server::mark_state_changed`]
+    /// for a client only.
+    #[test]
+    fn the_file_follows_the_end_of_the_start_once_a_client_changed_something() {
+        let (mut main, path) = saving();
+        let start = main.files.path().join("start.json");
+        fs::write(
+            &start,
+            record(add("start")) + &record(add_frontend("start")),
+        )
+        .expect("a file");
+        load_state(&mut main.hub.server, None, start.to_str().expect("UTF-8"));
+        let orders = main.received(0);
+
+        main.order(add("client"));
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["client", "start", "start.example.com"]);
+
+        assert_eq!(orders.len(), 2);
+        main.answer_to(0, orders, ResponseStatus::Failure);
+        main.wait(SAVE_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["client", "start"]);
+    }
+
+    /// The state file that the main process loads when it starts stays as it is, with
+    /// the record that this main process refuses, and so do the orders that change
+    /// nothing a state file holds: `sozu top` sends one every few seconds.
+    ///
+    /// TO SEE THIS RED: in `LoadStateTask::on_finish`
+    /// (`crates/bin/src/command/requests.rs`), call [`Server::mark_state_changed`]
+    /// whoever asked for the load, or, in `WorkerTask::on_finish`, whatever the
+    /// order was.
+    #[test]
+    fn a_start_and_an_order_that_no_state_holds_leave_the_file_alone() {
+        let (mut main, path) = saving();
+        let content = record(add("saved")) + &record(RequestType::RemoveCluster("no".to_owned()));
+        fs::write(&path, &content).expect("the file");
+
+        load_state(
+            &mut main.hub.server,
+            None,
+            path.to_str().expect("a UTF-8 path"),
+        );
+        main.answer(0, ResponseStatus::Ok);
+        assert_eq!(turn(&mut main), None);
+        assert!(main.hub.server.state.clusters.contains_key("saved"));
+        accepted(
+            &mut main,
+            RequestType::ConfigureMetrics(MetricsConfiguration::Enabled.into()),
+        );
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(fs::read_to_string(&path).expect("the file"), content);
+
+        accepted(&mut main, add("changed"));
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["changed", "saved"]);
+    }
+
+    /// `saved_state` alone names the file of `sozu state save`: only a client writes
+    /// it.
+    ///
+    /// TO SEE THIS RED: do not read `automatic_state_save` in
+    /// [`Server::mark_state_changed`] and in [`Server::save_pending_state`].
+    #[test]
+    fn nothing_is_saved_without_the_key() {
+        let (mut main, path) = saving();
+        main.hub.server.config.automatic_state_save = false;
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), None);
+        main.hub.server.save_state_before_exit();
+        assert!(!path.exists());
+    }
+
+    /// A file that cannot be written is tried again, and then holds what changed in
+    /// the meantime. A symbolic link is never followed: the state holds private keys.
+    ///
+    /// TO SEE THIS RED: clear `pending` before the write in
+    /// [`Server::save_pending_state`].
+    #[test]
+    fn a_save_that_fails_is_tried_again() {
+        let (mut main, path) = saving();
+        let elsewhere = main.files.path().join("elsewhere");
+        fs::write(&elsewhere, "not a state").expect("another file");
+        symlink(&elsewhere, &path).expect("a symbolic link");
+
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), Some(RETRY_INTERVAL));
+        accepted(&mut main, add("b"));
+        assert_eq!(turn(&mut main), Some(RETRY_INTERVAL), "no write per change");
+        let content = fs::read_to_string(&elsewhere).expect("the other file");
+        assert_eq!(content, "not a state");
+
+        fs::remove_file(&path).expect("no link any more");
+        main.wait(RETRY_INTERVAL);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["a", "b"]);
+    }
+
+    /// The event loop does not end with a change that waits for the end of its
+    /// second.
+    ///
+    /// TO SEE THIS RED: remove the call of [`Server::save_state_before_exit`] from
+    /// `CommandHub::turn` (`crates/bin/src/command/server.rs`).
+    #[test]
+    fn a_main_process_that_stops_saves_what_waits() {
+        let (mut main, path) = saving();
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), None);
+        accepted(&mut main, add("b"));
+        assert_eq!(turn(&mut main), Some(SAVE_INTERVAL));
+
+        main.last_answer();
+        main.hub.server.run_state = ServerState::Stopping;
+        assert_eq!(main.hub.turn(), ControlFlow::Break(false));
+        assert_eq!(saved(&path), ["a", "b"]);
+    }
+
+    /// A worker hangs, and the main process stops before the time of an order is over.
+    /// It undoes the order, and the file, which had the change already, loses it.
+    ///
+    /// TO SEE THIS RED: do not call `on_finish` in `CommandHub::end_orders_in_flight`
+    /// (`crates/bin/src/command/server.rs`).
+    #[test]
+    fn a_main_process_that_stops_does_not_save_what_no_worker_accepted() {
+        let (mut main, path) = saving();
+        accepted(&mut main, add("kept"));
+        begin_stop(&mut main.hub.server, None, true);
+        main.wait(WORKER_TIMEOUT / 2);
+        main.order(add_frontend("kept"));
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["kept", "kept.example.com"]);
+
+        main.wait(WORKER_TIMEOUT / 2 + SAVE_INTERVAL);
+        main.last_answer();
+        assert_eq!(main.hub.turn(), ControlFlow::Break(false));
+        assert_eq!(saved(&path), ["kept"]);
+    }
+
+    /// `sozu upgrade` hands the state over, and not whether a change of it waits: the
+    /// new main process writes it.
+    ///
+    /// TO SEE THIS RED: remove the call of [`Server::mark_state_changed`] from
+    /// `PausedCommandHub::activate` (`crates/bin/src/command/server.rs`).
+    #[test]
+    fn a_new_main_process_saves_what_the_old_one_had_not() {
+        let (mut main, path) = saving();
+        accepted(&mut main, add("a"));
+        assert_eq!(turn(&mut main), None);
+        accepted(&mut main, add("b"));
+
+        let mut main = main.upgraded();
+        assert_eq!(saved(&path), ["a"]);
+        assert_eq!(turn(&mut main), None);
+        assert_eq!(saved(&path), ["a", "b"]);
+    }
+}

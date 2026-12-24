@@ -207,8 +207,9 @@ and counts `health_check.missing_secret`. A cluster the saved state leaves alone
 starts from the configuration, and its `value_file` references are read as
 described in `doc/health_checks.md`.
 
-In the restored-state case, an operator or controller must explicitly re-inject
-the exact ordered protected values:
+In the restored-state case, run `sozu reload` once Sōzu runs when the configuration
+file declares the headers. Otherwise, an operator or controller must explicitly
+re-inject the exact ordered protected values:
 
 ```bash
 sozu -c config.toml cluster health-check set --id my-cluster --uri /health \
