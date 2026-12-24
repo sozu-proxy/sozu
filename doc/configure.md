@@ -450,6 +450,13 @@ level.
 sticky_name = "SOZUBALANCEID"
 ```
 
+The cookie holds the `sticky_id` of the backend that answered, or its backend id
+when it has none, and the client comes back to that backend as long as it is
+available. The default backend id, `<cluster_id>-<index>-<address>`, shows the
+client the internal address of the backend: set a `sticky_id` to hide it. When
+the `address` of a backend is a host name, the address it resolves to is at the
+end of both, whatever they are set to.
+
 #### Options specific to HTTP listeners
 
 ##### HTTP/2 over cleartext (h2c) by prior knowledge

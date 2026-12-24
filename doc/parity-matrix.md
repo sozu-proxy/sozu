@@ -68,7 +68,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP/2, logs and metrics](#http2-logs-and-metrics) | 33 | 37 | 3 |  | 6 |
 | [HTTP, every pair of protocols](#http-every-pair-of-protocols) | 16 | 2 | 42 |  |  |
 | [HTTP, choosing a backend](#http-choosing-a-backend) | 23 | 38 | 4 |  | 2 |
-| [HTTP, sticky sessions](#http-sticky-sessions) | 10 | 9 |  |  | 1 |
+| [HTTP, sticky sessions](#http-sticky-sessions) | 11 | 9 |  |  | 2 |
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
 | [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 37 | 34 | 12 |  | 3 |
@@ -1603,6 +1603,7 @@ A client that stays with its backend.
 | A response to a client without a sticky cookie sets one that names the chosen backend<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request`</sub> | 1 |  |  |  |
 | A sticky-session cookie set for one request is not sent again on the next response of the same connection<br><sub>`sozu_lib::protocol::kawa_h1::editor::tests::reset_clears_the_sticky_session_answer_of_the_previous_request`</sub> | 1 |  |  |  |
 | A sticky cookie chooses the backend only on a frontend with sticky sessions<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_cookie_pins_only_a_frontend_that_sticks`</sub> | 1 |  |  |  |
+| The sticky cookie of a response brings the client back to the backend that answered, whether or not that backend has a sticky id<br><sub>**Gap:** The initial state wrote the backend id in the cookie of a backend without a sticky id, and compared the cookie of a request with sticky ids alone: such a client got any backend. `the_cookie_of_a_response_brings_the_client_back_to_its_backend` and `test_sticky_sessions_without_a_sticky_id` came with the fix, and the simulation `backend_selection_sim` asks for it since.</sub> |  |  |  |  |
 | A sticky cookie that names a live backend wins over the affinity key<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_sticky_cookie_wins_over_the_affinity_key`</sub> | 1 |  |  |  |
 | Requests with the same affinity key go to the same backend<br><sub>`sozu_lib::protocol::mux::router::backend_selector_tests::a_keyed_request_stays_on_one_backend_under_hrw`</sub> | 1 |  |  |  |
 | A cluster can choose the backend from a request header, or from the source IP when it is missing or empty<br><sub>`sozu_lib::protocol::mux::router::affinity_key_tests::a_configured_header_keys_the_request_and_the_source_ip_is_the_fallback`</sub> | 1 |  |  |  |

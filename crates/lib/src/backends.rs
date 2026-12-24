@@ -584,6 +584,14 @@ impl Backend {
         }
     }
 
+    /// The value of the sticky-session cookie that names this backend: its
+    /// `sticky_id`, or its `backend_id` when it has none. The cookie of a
+    /// response is written from it and the cookie of a request compared with
+    /// it, so that a client comes back to the backend that answered it.
+    pub fn sticky_cookie(&self) -> &str {
+        self.sticky_id.as_deref().unwrap_or(&self.backend_id)
+    }
+
     /// This backend, with its own connection cap `max_connections` (see the
     /// field).
     pub fn with_max_connections(mut self, max_connections: Option<u32>) -> Backend {
@@ -2889,7 +2897,7 @@ impl BackendList {
         let cluster_default = self.max_connections_per_backend;
         let at_cap = self.backends.iter().any(|backend| {
             let backend = backend.borrow();
-            backend.sticky_id.as_deref() == Some(sticky_session)
+            backend.sticky_cookie() == sticky_session
                 && backend.can_open(now)
                 && !exclude.contains(&backend.address)
                 && !backend.has_connection_room(cluster_default)
@@ -3098,20 +3106,26 @@ impl BackendList {
     }
 
     /// The backend `sticky_session` names, if it can take a connection at
-    /// `now`: it can open, and it is below its connection cap.
+    /// `now`: it can open, and it is below its connection cap. A value that is
+    /// the `sticky_id` of one backend and the backend id of another one names
+    /// the first.
     pub fn find_sticky(
         &mut self,
         sticky_session: &str,
         now: Instant,
     ) -> Option<&mut Rc<RefCell<Backend>>> {
         let cluster_default = self.max_connections_per_backend;
-        self.backends
-            .iter_mut()
-            .find(|b| b.borrow().sticky_id.as_deref() == Some(sticky_session))
-            .filter(|b| {
-                let backend = b.borrow();
-                backend.can_open(now) && backend.has_connection_room(cluster_default)
-            })
+        let position = |names: &dyn Fn(&Backend) -> bool| {
+            self.backends
+                .iter()
+                .position(|backend| names(&backend.borrow()))
+        };
+        let named = position(&|backend| backend.sticky_id.as_deref() == Some(sticky_session))
+            .or_else(|| position(&|backend| backend.sticky_cookie() == sticky_session))?;
+        self.backends.get_mut(named).filter(|b| {
+            let backend = b.borrow();
+            backend.can_open(now) && backend.has_connection_room(cluster_default)
+        })
     }
 
     /// The backends of one tier that can take a connection now, cloned into
@@ -5775,6 +5789,97 @@ mod backends_test {
             (in_shard, outside),
             (2, 6),
             "round-robin visits every backend once"
+        );
+    }
+
+    /// A backend without a `sticky_id` is named in the cookie by its backend
+    /// id, and found by it; one that has a `sticky_id` is found by that value
+    /// alone. At its cap, the first is skipped as a sticky backend.
+    ///
+    /// TO SEE THIS RED: compare the cookie with `sticky_id` alone in
+    /// `BackendList::find_sticky`, or in `BackendList::sticky_at_cap`.
+    #[test]
+    fn a_backend_without_a_sticky_id_is_found_by_its_backend_id() {
+        let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let cluster = "sticky-by-backend-id";
+        let now = Instant::now();
+        let mut map = BackendMap::with_seed(24);
+        map.set_load_balancing_policy_for_cluster(
+            cluster,
+            LoadBalancingAlgorithms::RoundRobin,
+            None,
+        );
+        map.add_backend(
+            cluster,
+            Backend::new(
+                "named",
+                address(9320),
+                Some("cookie".to_owned()),
+                None,
+                None,
+            ),
+        );
+        map.add_backend(
+            cluster,
+            Backend::new("unnamed", address(9321), None, None, None).with_max_connections(Some(4)),
+        );
+        {
+            let list = map.backends.get_mut(cluster).expect("the cluster exists");
+            for (cookie, found) in [
+                ("cookie", Some(address(9320))),
+                ("named", None),
+                ("unnamed", Some(address(9321))),
+            ] {
+                assert_eq!(
+                    list.find_sticky(cookie, now).map(|b| b.borrow().address),
+                    found,
+                    "cookie {cookie:?}"
+                );
+            }
+        }
+
+        // Round-robin alone would take the other backend every other time.
+        for _ in 0..4 {
+            let reserved = map
+                .reserve_sticky_backend(cluster, "unnamed", None, now)
+                .expect("the backend has room");
+            assert_eq!(reserved.borrow().address, address(9321));
+        }
+        assert!(
+            map.backends[cluster].sticky_at_cap("unnamed", now, &[]),
+            "four connections fill the backend the cookie names"
+        );
+        assert_eq!(
+            map.reserve_sticky_backend(cluster, "unnamed", None, now)
+                .expect("the other backend has room")
+                .borrow()
+                .address,
+            address(9320),
+            "a client whose backend is full is served by another one"
+        );
+    }
+
+    /// A cookie that is the `sticky_id` of one backend stays with it when the
+    /// backend id of another one, which has no `sticky_id`, is the same value.
+    ///
+    /// TO SEE THIS RED: in `BackendList::find_sticky`, look for the first
+    /// backend whose `Backend::sticky_cookie` is the cookie.
+    #[test]
+    fn a_sticky_id_wins_over_the_backend_id_of_another_backend() {
+        let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut list = BackendList::new();
+        list.add_backend(Backend::new("shared", address(9330), None, None, None));
+        list.add_backend(Backend::new(
+            "other",
+            address(9331),
+            Some("shared".to_owned()),
+            None,
+            None,
+        ));
+        assert_eq!(
+            list.find_sticky("shared", Instant::now())
+                .map(|backend| backend.borrow().address),
+            Some(address(9331))
         );
     }
 

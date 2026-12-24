@@ -7873,6 +7873,39 @@ mod backend_selector_tests {
         );
     }
 
+    /// The cookie a sticky frontend answers with brings the client back to
+    /// the backend that got its first request, whether that backend has a
+    /// sticky id of its own or is named by its backend id.
+    ///
+    /// TO SEE THIS RED: compare the cookie with `sticky_id` alone in
+    /// `BackendList::find_sticky` (`crates/lib/src/backends.rs`).
+    #[test]
+    fn the_cookie_of_a_response_brings_the_client_back_to_its_backend() {
+        let mut fixture = fixture_with(LoadBalancingAlgorithms::RoundRobin);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let mut first = request(None);
+            let chosen = fixture.select(true, &mut first);
+            let cookie = first
+                .sticky_session
+                .expect("a sticky frontend answers with a cookie");
+            // One selection more would move round-robin to the other backend.
+            for _ in 0..3 {
+                let mut next = request(Some(&cookie));
+                let again = fixture.select(true, &mut next);
+                assert_eq!(again.backend_id, chosen.backend_id, "cookie {cookie:?}");
+                assert_eq!(next.sticky_session.as_deref(), Some(cookie.as_str()));
+            }
+            seen.push(cookie);
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            ["backend-a", STICKY_B],
+            "premise: one backend of each kind was chosen"
+        );
+    }
+
     /// [`fixture`] under `HRW`, the policy that reads the affinity key.
     fn hrw_fixture() -> Fixture {
         fixture_with(LoadBalancingAlgorithms::Hrw)

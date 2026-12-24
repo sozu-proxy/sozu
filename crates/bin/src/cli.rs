@@ -955,7 +955,7 @@ pub enum BackendCmd {
         #[clap(
             short = 's',
             long = "sticky-id",
-            help = "value for the sticky session cookie"
+            help = "value for the sticky session cookie (default: the backend id)"
         )]
         sticky_id: Option<String>,
         #[clap(short = 'b', long = "backup", help = "set backend as a backup backend")]

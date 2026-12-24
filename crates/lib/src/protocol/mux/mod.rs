@@ -5715,15 +5715,7 @@ impl router::BackendSelector for RegistrySelector<'_> {
                 .reserve_backend_excluding(cluster_id, key, self.now, self.exclude)?,
         };
         let sticky_session = match affinity {
-            router::Affinity::Sticky(_) => {
-                let chosen = handle.borrow();
-                Some(
-                    chosen
-                        .sticky_id
-                        .clone()
-                        .unwrap_or_else(|| chosen.backend_id.to_owned()),
-                )
-            }
+            router::Affinity::Sticky(_) => Some(handle.borrow().sticky_cookie().to_owned()),
             router::Affinity::Unpinned => None,
         };
         let mut backend = self.registry.id_for(&handle);

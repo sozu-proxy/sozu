@@ -903,7 +903,8 @@ frontends = [
 # possible options:
 # - address: IP and port of the backend server
 # - weight: weight used by the load balancing algorithm
-# - sticky-id: sticky session identifier
+# - sticky_id: value of the sticky session cookie for this backend; unset, it
+#   is the backend id, which holds the backend's address unless `backend_id` is set
 # - max_connections: per-worker cap on this backend's connections; unset
 #   inherits max_connections_per_backend, 0 is unlimited
 backends = [

@@ -20,6 +20,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The sticky cookie of a response brings the client back to the backend that answered, whether or not that backend has a sticky id"
+tests = []
+gap = "The initial state wrote the backend id in the cookie of a backend without a sticky id, and compared the cookie of a request with sticky ids alone: such a client got any backend. `the_cookie_of_a_response_brings_the_client_back_to_its_backend` and `test_sticky_sessions_without_a_sticky_id` came with the fix, and the simulation `backend_selection_sim` asks for it since."
+
+[[behaviour]]
 name = "A sticky cookie that names a live backend wins over the affinity key"
 tests = [
   "sozu_lib::protocol::mux::router::backend_selector_tests::a_sticky_cookie_wins_over_the_affinity_key",

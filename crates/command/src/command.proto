@@ -2039,6 +2039,8 @@ message AddBackend {
     required string backend_id = 2;
     // the socket address of the backend
     required SocketAddress address = 3;
+    // the value of the sticky-session cookie that names this backend. Unset,
+    // the cookie holds `backend_id`.
     optional string sticky_id = 4;
     optional LoadBalancingParams load_balancing_parameters = 5;
     optional bool backup = 6;

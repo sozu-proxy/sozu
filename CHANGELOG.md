@@ -505,6 +505,7 @@
 ### Fixed
 
 - The access log names the timeout that ended an HTTP request. `doc/configure.md` lists `client_timeout`, `client_timeout_during_response`, `backend_timeout` and `backend_response_timeout` for the `message` of such a line, and none of them was ever logged: a request answered `408` or `504` by a timeout read `H1::Complete` or `H2::Complete`, like one that a backend answered, and a response cut by one read `session close` or `H2::Complete`. A log rule that finds timeouts with those messages and the status has to look for the four tokens instead. The documentation now also lists the messages of the requests that no timeout ended; it said that they had none.
+- With `sticky_session = true`, a client comes back to its backend when that backend has no `sticky_id`. The cookie of such a backend holds its backend id, but Sōzu compared the cookie it got back with the `sticky_id` of the backends only: it recognised none, chose a backend as for a new client, and set another cookie. `doc/configure.md` says what the cookie holds.
 
 <!-- changelog-slot:replay-next-backend -->
 
