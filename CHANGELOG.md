@@ -67,6 +67,11 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:certificate-same-expiration -->
+
+### Fixed
+
+- Among certificates that expire at the same time, Sōzu serves the last one added. Replacing a certificate by itself to write down the expiration it already carries, or to erase such an override, changes nothing for the workers, but the main process recorded the certificate as the last one added. `sozu certificate list --domain` could then name a certificate that no worker served, and a worker started or upgraded later, or a listener removed and added back, served it. Both now compare the expirations in effect. Affects 2.3.2 to 2.3.8. Found by the simulation `certificate_walk`.
 
 <!-- changelog-slot:list-regex-internationalized-label -->
 

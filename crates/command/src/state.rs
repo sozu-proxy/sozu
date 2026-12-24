@@ -2923,11 +2923,23 @@ impl ConfigState {
         }
 
         let mut metadata = self.take_certificate_metadata_for_state_change(replace_address);
+        // Nothing new: the certificate keeps its place, as it does in the
+        // resolver of a worker, which compares the effective expirations
+        // (`CertificateResolver::replace_certificate`, `crates/lib/src/tls.rs`).
+        // An override that says what the certificate says is recorded all the
+        // same, so that `diff` reaches the state it was asked for.
         let new_material_already_stored = stored_material_matches
             && metadata
                 .entries
-                .get(&new_fingerprint)
-                .is_some_and(|stored| stored.expired_at == replace.new_expired_at);
+                .get_mut(&new_fingerprint)
+                .is_some_and(|stored| {
+                    let expires_the_same =
+                        new_certificate.expires_the_same(stored.expired_at, replace.new_expired_at);
+                    if expires_the_same {
+                        stored.expired_at = replace.new_expired_at;
+                    }
+                    expires_the_same
+                });
 
         let certificates =
             self.certificates
@@ -6873,6 +6885,102 @@ mod tests {
             vec![fingerprint_b, fingerprint_c],
             "an already-stored replacement keeps B in place while removing A"
         );
+    }
+
+    /// Three certificates that expire on the date written in the first one,
+    /// which needs no override to say so.
+    fn certificates_expiring_together(
+        address: SocketAddress,
+        first_has_an_override: bool,
+    ) -> (ConfigState, i64) {
+        let (certificate_a, certificate_b) = distinct_test_certificates();
+        let pem = crate::certificate::parse_pem(certificate_a.certificate.as_bytes()).expect("PEM");
+        let written = crate::certificate::parse_x509(&pem.contents)
+            .expect("X.509")
+            .validity()
+            .not_after
+            .timestamp();
+        let mut state = ConfigState::new();
+        for (certificate, expired_at) in [
+            (certificate_a, first_has_an_override.then_some(written)),
+            (certificate_b, Some(written)),
+            (third_test_certificate(), Some(written)),
+        ] {
+            state
+                .add_certificate(&AddCertificate {
+                    address,
+                    certificate,
+                    expired_at,
+                })
+                .expect("initial certificate");
+        }
+        (state, written)
+    }
+
+    /// Among certificates that expire at the same time, the last one added is
+    /// served, so the main process and its workers must agree on when a
+    /// replacement moves one. A worker compares the expirations in effect:
+    /// writing down the date the certificate carries, or erasing it, moves
+    /// nothing.
+    #[test]
+    fn replacing_with_the_same_effective_expiration_keeps_the_certificate_in_place() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let (certificate_a, _) = distinct_test_certificates();
+        let (mut state, written) = certificates_expiring_together(address, false);
+        let [a, b, c] = ordered_fingerprints(&state, address)
+            .try_into()
+            .expect("three certificates");
+        let replace_by_a = |state: &mut ConfigState, old: &Fingerprint, new_expired_at| {
+            state
+                .replace_certificate(&ReplaceCertificate {
+                    address,
+                    new_certificate: certificate_a.to_owned(),
+                    old_fingerprint: old.to_string(),
+                    new_expired_at,
+                })
+                .expect("replace by A");
+            assert!(
+                ordered_saved_certificates(state).contains(&(a.to_owned(), new_expired_at)),
+                "the override is recorded, whether it moves A or not"
+            );
+            ordered_fingerprints(state, address)
+        };
+
+        for new_expired_at in [Some(written), None] {
+            assert_eq!(
+                replace_by_a(&mut state, &a, new_expired_at),
+                [a.to_owned(), b.to_owned(), c.to_owned()],
+                "A replaced by itself keeps its place with {new_expired_at:?}"
+            );
+        }
+        assert_eq!(
+            replace_by_a(&mut state, &b, Some(written)),
+            [a.to_owned(), c.to_owned()],
+            "A keeps its place when it replaces another certificate"
+        );
+        assert_eq!(
+            replace_by_a(&mut state, &a, Some(written + 1)),
+            [c.to_owned(), a.to_owned()],
+            "A with another expiration is the last one added"
+        );
+    }
+
+    /// The override of a certificate is part of the state `diff` must reach,
+    /// even when it repeats the date the certificate carries.
+    #[test]
+    fn diff_reaches_an_override_that_changes_no_expiration() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8443);
+        let (without, _) = certificates_expiring_together(address, false);
+        let (with, _) = certificates_expiring_together(address, true);
+
+        for (from, to) in [(&without, &with), (&with, &without)] {
+            let requests = from.diff(to);
+            assert_eq!(requests.len(), 1, "one replacement: {requests:?}");
+            assert_eq!(
+                replay_diff(from, &requests).certificate_metadata,
+                to.certificate_metadata
+            );
+        }
     }
 
     #[test]

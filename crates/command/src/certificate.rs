@@ -486,4 +486,21 @@ impl CertificateAndKey {
         );
         Ok(())
     }
+
+    /// Whether the certificate expires at the same time under two values of
+    /// `expired_at`: without an override, the date written in the certificate
+    /// counts.
+    pub(crate) fn expires_the_same(&self, left: Option<i64>, right: Option<i64>) -> bool {
+        if left == right {
+            return true;
+        }
+        let Ok(pem) = parse_pem(self.certificate.as_bytes()) else {
+            return false;
+        };
+        let Ok(x509) = parse_x509(&pem.contents) else {
+            return false;
+        };
+        let written = x509.validity().not_after.timestamp();
+        left.unwrap_or(written) == right.unwrap_or(written)
+    }
 }

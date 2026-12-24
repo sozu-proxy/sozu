@@ -91,6 +91,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A certificate replaced without changing when it expires keeps its place, as it does for the workers"
+tests = []
+gap = "The initial state moved it behind the certificates that expire with it. `replacing_with_the_same_effective_expiration_*` and `diff_reaches_an_override_that_changes_no_expiration` came with the fix, and the simulation `certificate_walk` after it."
+
+[[behaviour]]
 name = "A runtime order is accepted and never saved nor replayed"
 tests = [
   "sozu_command_lib::state::tests::a_runtime_order_*",
