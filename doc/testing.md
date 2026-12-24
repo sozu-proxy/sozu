@@ -297,13 +297,13 @@ cargo test --workspace --exclude kawa --locked  # unit + simulation + regression
 The whole matrix costs about four hours of machines, so CI runs it once per change, on the tree that lands on
 `main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
 `plan` job of `.github/workflows/ci.yml` chooses the size of a run, and `.github/scripts/ci_plan.sh` holds the rules.
-The other workflows run in full on a pull request and in the queue.
+`grpc-e2e.yml` and `protocol-services.yml` run in full on a pull request and in the queue, and the benchmarks in neither.
 
 | Event | Run | Left out |
 |---|---|---|
-| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image, the benchmarks |
-| Merge queue | `full` | the benchmarks |
-| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, `Parity (tests)` |
+| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image |
+| Merge queue | `full` | nothing |
+| Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
 
@@ -313,6 +313,12 @@ the `merge_group` event. To see such a failure before the queue does, run the ce
 in the matrix of `pipeline-full`, or `docker build .`.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
+
+The benchmarks (Criterion, bombardier, the logger) are in `.github/workflows/benchmarks.yml` and run on `main` after a
+merge, and on a tag. No number they print is compared with a threshold, and no merge waits for them. On `main` one run
+goes at a time and the next one measures the latest commit, so when several merges land within the 40 minutes of a run,
+the commits in between have no measure: their run is `cancelled`. A regression then shows on the first measured commit
+after it, together with the changes of the commits that were left out.
 
 ### Targeted runs
 
