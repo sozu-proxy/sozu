@@ -81,14 +81,22 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
             let critical = row.p99_ms as f64 >= app.thresholds.latency_p99_critical_ms;
             // Pulse takes precedence over the steady tint so transitions
             // catch the eye even on rows that are already red.
-            let row_style = match app.pulse.backend_pulse(&row.cluster_id, &row.backend_id) {
+            let pulse = app.pulse.backend_pulse(&row.cluster_id, &row.backend_id);
+            let row_style = match pulse {
                 Some(PulseKind::WentDown) | Some(PulseKind::Disappeared) => skin.pulse_hot(),
                 Some(PulseKind::Appeared) => skin.pulse_cool(),
                 None if critical => skin.row_critical(),
                 None => Style::default().fg(skin.secondary),
             };
+            // The colour of the cluster on CLUSTERS, unless the row has a tint
+            // of its own to show.
+            let cluster_style = if pulse.is_none() && !critical {
+                Style::default().fg(skin.category(&row.cluster_id))
+            } else {
+                Style::default()
+            };
             Row::new(vec![
-                Cell::from(row.cluster_id.clone()),
+                Cell::from(row.cluster_id.clone()).style(cluster_style),
                 Cell::from(row.backend_id.clone()),
                 Cell::from(format!(
                     "{}/{}",

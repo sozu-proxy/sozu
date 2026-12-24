@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::cli::TopGlyphs;
 
 /// Categorical palette + accent colours used across every pane. Defaults to
-/// Okabe-Ito categorical for cluster colour assignment + a Viridis-shaped
+/// Okabe-Ito categorical for the names of the clusters + a Viridis-shaped
 /// continuous ramp for sparkline gradients. The colour-blind safe choice is
 /// the hard-coded fallback; a `--skin` override only swaps the palette, never
 /// overrides the structural rules (red/green is never the only signal —
@@ -39,12 +39,9 @@ pub struct Skin {
     pub hot: Color,
     /// Dim grey for tab labels not in focus, rule lines.
     pub muted: Color,
-    /// Categorical palette assigned in cluster-table-row order. Cycles when
-    /// the cluster count exceeds the palette length. Okabe-Ito 7-colour set
-    /// extended with two Viridis points at the warm end for cluster counts
-    /// above 7. Not yet consumed by a pane; reserved for cluster-row tinting
-    /// when the CLUSTERS pane gets categorical row colours.
-    #[allow(dead_code)]
+    /// Colours of the cluster names on CLUSTERS and BACKENDS, see
+    /// [`Skin::category`]. Okabe-Ito 7-colour set extended with two Viridis
+    /// points at the warm end.
     pub categorical: Vec<Color>,
 }
 
@@ -198,6 +195,22 @@ impl Skin {
         }
         paths.push(PathBuf::from("/etc/sozu/skins").join(format!("{name}.toml")));
         paths
+    }
+
+    /// The colour of a name, always the same one for a given skin. It depends
+    /// on the name and not on its row, since the rows are sorted again at each
+    /// snapshot. Two names may share a colour.
+    pub fn category(&self, name: &str) -> Color {
+        // FNV-1a: `DefaultHasher` does not promise the same value in the next
+        // version of Rust.
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let len = self.categorical.len().max(1) as u64;
+        self.categorical
+            .get((hash % len) as usize)
+            .copied()
+            .unwrap_or(self.secondary)
     }
 
     /// Style for the focused tab label in the numbered tab row.
@@ -546,6 +559,27 @@ mod tests {
         let raw: RawSkin = toml::from_str(toml).unwrap();
         let skin = raw.into_skin().unwrap();
         assert_eq!(skin.categorical.len(), OKABE_ITO_PLUS.len());
+    }
+
+    #[test]
+    fn the_colour_of_a_name_is_stable_and_from_the_palette() {
+        let mut skin = Skin::default_dark();
+        let names: Vec<String> = (0..200).map(|n| format!("cluster-{n}")).collect();
+        for name in &names {
+            assert!(skin.categorical.contains(&skin.category(name)), "{name}");
+        }
+        // The value itself: another hash would change the colours that an
+        // operator is used to at the next upgrade.
+        assert_eq!(skin.category("api-prod"), skin.categorical[6]);
+        for color in &skin.categorical {
+            assert!(
+                names.iter().any(|name| skin.category(name) == *color),
+                "{color:?} serves no name out of 200"
+            );
+        }
+
+        skin.categorical.clear();
+        assert_eq!(skin.category("api-prod"), skin.secondary);
     }
 
     #[test]

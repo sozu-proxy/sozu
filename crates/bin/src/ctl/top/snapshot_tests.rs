@@ -451,6 +451,42 @@ fn snapshot_backends_120x40() {
     insta::assert_snapshot!(out);
 }
 
+/// The name of a cluster has its colour of the palette, the same on both
+/// panes, except on a row whose tint says something.
+#[test]
+fn a_cluster_name_has_its_colour_unless_the_row_is_critical() {
+    let app = fixture_app();
+    let skin = Skin::default_dark();
+    let colour_of = |name: &str, on_clusters: bool| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend");
+        terminal
+            .draw(|f| {
+                if on_clusters {
+                    panes::clusters::render(f, f.area(), &app, &skin)
+                } else {
+                    panes::backends::render(f, f.area(), &app, &skin)
+                }
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let row = (0..40)
+            .find(|y| {
+                let line: String = (1..100).map(|x| buffer[(x, *y)].symbol()).collect();
+                line.starts_with(name)
+            })
+            .expect("a row for the cluster");
+        // The column after the name belongs to the row.
+        (buffer[(1, row)].fg, buffer[(100, row)].fg)
+    };
+    for name in ["api-prod", "static-cdn"] {
+        let colour = skin.category(name);
+        assert_eq!(colour_of(name, true), (colour, skin.secondary), "{name}");
+        assert_eq!(colour_of(name, false), (colour, skin.secondary), "{name}");
+    }
+    // Every backend of this one is down.
+    assert_eq!(colour_of("queue-worker", true), (skin.hot, skin.hot));
+}
+
 /// A cluster and a backend that left the metrics are still in their tables,
 /// marked `gone`, and the count of the title leaves them out.
 #[test]

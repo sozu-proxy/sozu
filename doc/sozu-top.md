@@ -127,7 +127,10 @@ resolves a TOML skin file from one of:
 2. `/etc/sozu/skins/<name>.toml` for system-wide skins.
 
 Schema (all `#RRGGBB` hex strings; `categorical` is optional and falls
-back to the built-in Okabe-Ito + Viridis high-end palette):
+back to the built-in Okabe-Ito + Viridis high-end palette). `categorical`
+colours the names of the clusters on CLUSTERS and BACKENDS: a name always
+gets the same colour of the list, on both panes, and a row with a critical
+or a pulse tint keeps that tint.
 
 ```toml
 primary   = "#e8e8f0"   # headings, focused tab, big-text numerals

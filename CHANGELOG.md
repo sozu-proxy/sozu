@@ -461,6 +461,10 @@
 
 <!-- changelog-slot:sozu-top-and-cli -->
 
+### Added
+
+- `sozu top` writes each cluster name in a colour of the `categorical` list of the skin, on the CLUSTERS and BACKENDS panes. A name always gets the same colour, so the eye follows it from one pane to the other and when the rows change places. The list was read from the skin file and used nowhere. A row with a critical or a pulse tint keeps that tint.
+
 ### Fixed
 
 - `sozu top` waits between two snapshots. When nothing had changed on the screen, its loop looked for something to draw without a pause, so on a quiet proxy it kept a processor core busy until the next snapshot.

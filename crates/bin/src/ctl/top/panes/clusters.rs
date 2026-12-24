@@ -77,14 +77,22 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                 || (row.backends_total > 0 && row.backends_available == 0);
             // Pulse takes precedence over the steady "critical" tint so a
             // transition catches the eye even on a row that's already red.
-            let row_style = match app.pulse.cluster_pulse(&row.cluster_id) {
+            let pulse = app.pulse.cluster_pulse(&row.cluster_id);
+            let row_style = match pulse {
                 Some(PulseKind::Disappeared) | Some(PulseKind::WentDown) => skin.pulse_hot(),
                 Some(PulseKind::Appeared) => skin.pulse_cool(),
                 None if row_critical => skin.row_critical(),
                 None => Style::default().fg(skin.secondary),
             };
+            // A name keeps its colour from tick to tick, unless the row has a
+            // tint of its own to show.
+            let name_style = if pulse.is_none() && !row_critical {
+                Style::default().fg(skin.category(&row.cluster_id))
+            } else {
+                Style::default()
+            };
             Row::new(vec![
-                Cell::from(row.cluster_id.clone()),
+                Cell::from(row.cluster_id.clone()).style(name_style),
                 Cell::from(format!("{} req/s", format_rate_count(row.rps))),
                 Cell::from(format!("{:.2}", row.error_rate_pct)),
                 Cell::from(format!("{}", row.p50_ms)),
