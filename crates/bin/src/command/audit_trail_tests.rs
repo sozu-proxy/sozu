@@ -21,7 +21,7 @@ use sozu_command_lib::{
     config::Config,
     proto::command::{
         Cluster, Event, MetricDetail, RequestHttpFrontend, ResponseStatus, RunState,
-        SetMetricDetail, SocketAddress, WorkerRequest, WorkerResponse, filtered_metrics,
+        SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse, filtered_metrics,
         request::RequestType,
     },
     ready::Ready,
@@ -52,16 +52,21 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(configure: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let listener = UnixListener::bind(dir.path().join("sozu.sock")).expect("a command socket");
         // `Config::default()` gives a channel no capacity and a task no time.
-        let config = Config {
+        let mut config = Config {
             command_buffer_size: 4096,
             max_command_buffer_size: 65536,
             worker_timeout: 10,
             audit_logs_json_target: Some(dir.path().join(TRAIL).display().to_string()),
             ..Config::default()
         };
+        configure(&mut config);
         let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned()).expect("a hub");
         let (main_side, worker) =
             Channel::generate_nonblocking(4096, 65536).expect("a worker channel");
@@ -380,4 +385,56 @@ fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
         assert_ne!(line["session_ulid"], expected["session_ulid"]);
         assert_eq!(outcomes(&[line]), outcomes(&[expected]));
     }
+}
+
+/// A request from a UID that `command_allowed_uids` does not list is on the
+/// trail, reads included, and does nothing else. The line says how many it
+/// stands for, so a peer that asks in a loop does not fill the disk.
+///
+/// TO SEE THIS RED: in `refuse_uid` (`crates/bin/src/command/requests.rs`),
+/// drop the line, or write one whatever the ledger answers.
+#[test]
+fn a_refused_uid_is_on_the_trail_and_cannot_fill_it() {
+    METRICS.with(|metrics| metrics.borrow_mut().clear_local());
+    let mut rig = Rig::with(|config| config.command_allowed_uids = Some(vec![]));
+    let state = rig.hub.server.state.hash_state();
+    let client = rig.connect();
+    for _ in 0..500 {
+        rig.send(&client, add_cluster("new"));
+        rig.send(&client, RequestType::Status(Status {}));
+    }
+    // A new connection has no line of its own either.
+    rig.hub.forget_client(&client);
+    let client = rig.connect();
+    rig.send(&client, add_cluster("new"));
+
+    let lines = rig.lines();
+    let targets: Vec<_> = lines.iter().map(|line| &line["target"]).collect();
+    assert_eq!(
+        targets,
+        ["request:AddCluster refusals:1", "request:Status refusals:1"]
+    );
+    assert_eq!(
+        outcomes(&lines),
+        ["request_refused err uid_not_permitted"; 2]
+    );
+    assert_eq!(counter("config.request_refused"), 1001, "every refusal");
+    let after = rig.hub.server.state.hash_state();
+    assert_eq!(after, state, "nothing applied");
+    assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+    assert!(rig.hub.server.pending_audit_events.is_empty(), "no change");
+}
+
+/// The allow list changes nothing for the UIDs it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listed_uid_is_not_refused() {
+    // SAFETY: `geteuid` reads the credentials of the process, nothing else.
+    let own = unsafe { libc::geteuid() };
+    let mut rig = Rig::with(|config| config.command_allowed_uids = Some(vec![own]));
+    let client = rig.connect();
+    rig.send(&client, add_cluster("new"));
+    rig.answer(ResponseStatus::Ok);
+    rig.end();
+    assert_eq!(outcomes(&rig.lines()), ["cluster_added ok"; 2]);
 }

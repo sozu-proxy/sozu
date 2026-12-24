@@ -11,6 +11,7 @@
 mod audit_trail_tests;
 mod paths;
 mod protected;
+mod refusals;
 mod requests;
 mod rollback;
 pub mod server;

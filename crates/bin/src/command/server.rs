@@ -63,6 +63,7 @@ use super::upgrade::{
 use crate::{
     command::{
         protected::ProtectedRuntime,
+        refusals::RefusalLedger,
         requests::{AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop},
         rollback::{RollbackLedger, RollbackTicket},
         sessions::{
@@ -3099,6 +3100,10 @@ pub struct Server {
     /// of a snapshot: a task restored by a main process upgrade holds no claim
     /// and reverts on its own.
     pub(crate) rollbacks: RollbackLedger,
+    /// Which requests that `command_allowed_uids` refuses write a line of the
+    /// audit trail (`crates/bin/src/command/refusals.rs`). Not part of a
+    /// snapshot.
+    pub(crate) refusals: RefusalLedger,
     /// Workers an `upgrade --worker` is in flight for, as the last task sweep
     /// ([`CommandHub::finish_ready_tasks`]) found them: the tasks of an
     /// upgrade live in `CommandHub::tasks` after that sweep, out of reach of
@@ -3345,6 +3350,7 @@ impl Server {
             restored_worker_tokens: HashSet::new(),
             protected: Default::default(),
             rollbacks: RollbackLedger::default(),
+            refusals: RefusalLedger::default(),
             startup_workers: HashSet::new(),
             upgrading_workers: HashSet::new(),
             affinity_pinned_for: Vec::new(),

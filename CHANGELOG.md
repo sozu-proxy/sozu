@@ -22,6 +22,7 @@
 ### Security
 
 - The audit trail says how an order ended even when its client did not wait for the answer. An order sent on the command socket goes on after its client disconnects, but the line that says how it ended, its `config.<verb>` counter and its event were only written for a client still connected. A `sozu state load` whose client left before the answer changed the state without any trace, since a load writes no other line, and an order that the workers refused kept the `result=ok` of its first line. The main process now keeps who sent an order as long as the order runs, across a main upgrade too.
+- A request that `command_allowed_uids` refuses is in the audit trail, as the documentation of the option says. It only left two lines in the log of the main process, neither of which named the request. The trail now has a line with `verb=request_refused` and `error_code=uid_not_permitted`, which names the request, one a minute at most for the same UID and the same request so that a refused client cannot fill the disk, and `config.request_refused` counts every refusal.
 
 <!-- changelog-slot:timer-wheel-past-date -->
 

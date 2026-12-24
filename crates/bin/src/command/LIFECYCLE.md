@@ -336,10 +336,11 @@ Steps:
    `crates/command/src/config.rs`; enforced in `Server::handle_client_request`).
    When `Config::command_allowed_uids` is `None` (the default), every
    same-UID local process is permitted; when set,
-   `actor_uid` must be in the allowlist or the request is rejected with
-   `client.finish_failure("unauthorized: ...")` and recorded in the audit
-   trail. The historical "any same-UID" behaviour is preserved for sites
-   that do not set the field.
+   `actor_uid` must be in the allowlist or `refuse_uid`
+   (`crates/bin/src/command/requests.rs`) answers with
+   `client.finish_failure("unauthorized: ...")` and leaves the request in the
+   audit trail (§5.1). The historical "any same-UID" behaviour is preserved
+   for sites that do not set the field.
 3. Confine the path of `SaveState`, `LoadState` and `ReloadConfiguration`
    with `confine` (`crates/bin/src/command/paths.rs`). The main process opens that
    path with its own rights, so a peer keeps its spelling only when
@@ -838,9 +839,14 @@ the runtime `Config` by `ConfigBuilder::new`). Enforced in
 `Server::handle_client_request` (`crates/bin/src/command/requests.rs`).
 `None` preserves the historical "any same-UID local process" behaviour;
 `Some(allowlist)` rejects every actor UID outside the list. Rejected
-verbs still emit an audit line (`client.finish_failure(...)` is captured
-by the audit envelope at the verb call sites). Documented in the
-`command_allowed_uids` sections of `doc/configure.md` and
+verbs still emit an audit line, `verb=request_refused` whatever the request,
+from `refuse_uid` (`crates/bin/src/command/requests.rs`). Nothing slows down a
+rejected client, so `RefusalLedger` (`crates/bin/src/command/refusals.rs`)
+bounds these lines: one a minute for the same UID and the same request, with
+the number of refusals it stands for, and a bounded number of UIDs followed
+one by one. The `config.request_refused` counter and the `warn!` in the log of
+the main process are not bounded: they count and name every refusal.
+Documented in the `command_allowed_uids` sections of `doc/configure.md` and
 `crates/command/README.md`.
 
 ### 5.2 Audit-log envelope — commit `ad487958`

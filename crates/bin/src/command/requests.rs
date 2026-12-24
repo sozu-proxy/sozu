@@ -128,7 +128,7 @@ task_audit_tags! {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AuditEntrySnapshot {
-    kind: EventKind,
+    kind: Option<EventKind>,
     tag: TaskAuditTag,
     cluster_id: Option<String>,
     backend_id: Option<String>,
@@ -657,26 +657,18 @@ impl Server {
         // Optional UID allowlist. `None` preserves the historical
         // behaviour (same-UID local process can do anything).
         // When set, requests from UIDs outside the list are rejected
-        // before dispatch — both read and write — and the rejection
-        // appears in the audit trail via `client.finish_failure`.
+        // before dispatch — both read and write — and `refuse_uid` leaves
+        // the rejection in the audit trail.
         if let Some(allowed) = self.config.command_allowed_uids.as_ref() {
-            let actor_uid = client.actor_uid;
-            let permitted = actor_uid.is_some_and(|u| allowed.contains(&u));
+            let permitted = client.actor_uid.is_some_and(|u| allowed.contains(&u));
             if !permitted {
                 warn!(
-                    "rejecting command-socket request from non-allowlisted UID: actor_uid={} allowed={:?} verb={:?}",
-                    actor_uid
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "unknown".to_owned()),
+                    "rejecting command-socket request from non-allowlisted UID: actor_uid={} allowed={:?} verb={}",
+                    client.actor_uid_display(),
                     allowed,
-                    std::mem::discriminant(&request_type)
+                    format_request_type(&request_type)
                 );
-                client.finish_failure(format!(
-                    "unauthorized: actor UID {} not in command_allowed_uids",
-                    actor_uid
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "unknown".to_owned())
-                ));
+                refuse_uid(self, client, &request_type);
                 return ClientRequestOutcome::Continue;
             }
         }
@@ -1140,6 +1132,34 @@ pub fn list_frontend_command(
         Some(response) => client.finish_ok_with_content(response, "Successfully listed frontends"),
         None => client.finish_failure("main process could not list frontends"),
     }
+}
+
+/// Answer an actor that `command_allowed_uids` does not list, and leave the
+/// attempt in the audit trail. Nothing was read or changed for it.
+///
+/// The counter counts every refusal, but `RefusalLedger`
+/// (`crates/bin/src/command/refusals.rs`) decides which ones write a line.
+fn refuse_uid(server: &mut Server, client: &mut ClientSession, request_type: &RequestType) {
+    let (verb, counter) = audit_verb!("request_refused");
+    let told = server.refusals.refuse(
+        client.actor_uid,
+        std::mem::discriminant(request_type),
+        Instant::now(),
+    );
+    match told {
+        Some(refusals) => {
+            let order = format_request_type(request_type);
+            let target = format!("request:{order} refusals:{refusals}");
+            let mut entry = AuditEntry::without_event((verb, counter), target);
+            entry.extras.error_code = Some(AuditErrorCode::UidNotPermitted);
+            audit_emit(server, client, entry, AuditResult::Err);
+        }
+        None => count!(counter, 1),
+    }
+    client.finish_failure(format!(
+        "unauthorized: actor UID {} not in command_allowed_uids",
+        client.actor_uid_display()
+    ));
 }
 
 /// Answer a client that named a path it may not make the main process open,
@@ -2499,6 +2519,8 @@ pub(crate) enum AuditErrorCode {
     /// The client named a path that only a peer holding the rights of the
     /// main process may make it open (`confine`, `crates/bin/src/command/paths.rs`).
     PathNotPermitted,
+    /// `command_allowed_uids` does not list the UID of the client.
+    UidNotPermitted,
 }
 
 impl AuditErrorCode {
@@ -2512,6 +2534,7 @@ impl AuditErrorCode {
             AuditErrorCode::IoError => "io_error",
             AuditErrorCode::Other => "other",
             AuditErrorCode::PathNotPermitted => "path_not_permitted",
+            AuditErrorCode::UidNotPermitted => "uid_not_permitted",
         }
     }
 }
@@ -2599,7 +2622,9 @@ pub(crate) struct AuditExtras {
 /// the optional target identifiers populated on the emitted [Event]).
 #[derive(Debug)]
 struct AuditEntry {
-    kind: EventKind,
+    /// The event that tells the subscribers. `None` for a verb that has none:
+    /// its trace is its counter and its line.
+    kind: Option<EventKind>,
     /// Stable verb tag rendered inside the audit `Command(verb=...)` block.
     /// Always a static string.
     verb: &'static str,
@@ -2619,6 +2644,22 @@ struct AuditEntry {
     /// construction; populated via [`AuditEntry::with_extras`] on the hot
     /// paths that care.
     extras: AuditExtras,
+}
+
+impl AuditEntry {
+    /// The entry of a verb that has no event.
+    fn without_event((verb, counter): (&'static str, &'static str), target: String) -> Self {
+        Self {
+            kind: None,
+            verb,
+            counter,
+            cluster_id: None,
+            backend_id: None,
+            address: None,
+            target,
+            extras: AuditExtras::default(),
+        }
+    }
 }
 
 /// Truncated SHA-256 request fingerprint for dedupe / correlation.
@@ -2726,7 +2767,7 @@ fn audit_entry_for(
         RequestType::AddCluster(cluster) => {
             let (verb, counter) = audit_verb!("cluster_added");
             Some(AuditEntry {
-                kind: EventKind::ClusterAdded,
+                kind: Some(EventKind::ClusterAdded),
                 verb,
                 counter,
                 target: format!("cluster:{}", cluster.cluster_id),
@@ -2739,7 +2780,7 @@ fn audit_entry_for(
         RequestType::RemoveCluster(cluster_id) => {
             let (verb, counter) = audit_verb!("cluster_removed");
             Some(AuditEntry {
-                kind: EventKind::ClusterRemoved,
+                kind: Some(EventKind::ClusterRemoved),
                 verb,
                 counter,
                 target: format!("cluster:{cluster_id}"),
@@ -2755,7 +2796,7 @@ fn audit_entry_for(
         | RequestType::AddHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
@@ -2771,7 +2812,7 @@ fn audit_entry_for(
         | RequestType::AddHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
@@ -2784,7 +2825,7 @@ fn audit_entry_for(
         RequestType::AddTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:tcp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2798,7 +2839,7 @@ fn audit_entry_for(
         | RequestType::RemoveHttpFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("http_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:http:{}:{}", frontend.hostname, frontend.address),
@@ -2812,7 +2853,7 @@ fn audit_entry_for(
         | RequestType::RemoveHttpsFrontendWithHeaderPredicates(frontend) => {
             let (verb, counter) = audit_verb!("https_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:https:{}:{}", frontend.hostname, frontend.address),
@@ -2825,7 +2866,7 @@ fn audit_entry_for(
         RequestType::RemoveTcpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("tcp_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:tcp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2838,7 +2879,7 @@ fn audit_entry_for(
         RequestType::AddUdpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("udp_frontend_added");
             Some(AuditEntry {
-                kind: EventKind::FrontendAdded,
+                kind: Some(EventKind::FrontendAdded),
                 verb,
                 counter,
                 target: format!("frontend:udp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2851,7 +2892,7 @@ fn audit_entry_for(
         RequestType::RemoveUdpFrontend(frontend) => {
             let (verb, counter) = audit_verb!("udp_frontend_removed");
             Some(AuditEntry {
-                kind: EventKind::FrontendRemoved,
+                kind: Some(EventKind::FrontendRemoved),
                 verb,
                 counter,
                 target: format!("frontend:udp:{}:{}", frontend.cluster_id, frontend.address),
@@ -2864,7 +2905,7 @@ fn audit_entry_for(
         RequestType::AddCertificate(add) => {
             let (verb, counter) = audit_verb!("certificate_added");
             Some(AuditEntry {
-                kind: EventKind::CertificateAdded,
+                kind: Some(EventKind::CertificateAdded),
                 verb,
                 counter,
                 target: format!("certificate:{}", add.address),
@@ -2877,7 +2918,7 @@ fn audit_entry_for(
         RequestType::RemoveCertificate(remove) => {
             let (verb, counter) = audit_verb!("certificate_removed");
             Some(AuditEntry {
-                kind: EventKind::CertificateRemoved,
+                kind: Some(EventKind::CertificateRemoved),
                 verb,
                 counter,
                 target: format!("certificate:{}:{}", remove.address, remove.fingerprint),
@@ -2899,7 +2940,7 @@ fn audit_entry_for(
                 compute_certificate_fingerprint(replace.new_certificate.certificate.as_bytes())
                     .unwrap_or_else(|| "unknown".to_owned());
             Some(AuditEntry {
-                kind: EventKind::CertificateReplaced,
+                kind: Some(EventKind::CertificateReplaced),
                 verb,
                 counter,
                 target: format!(
@@ -2915,7 +2956,7 @@ fn audit_entry_for(
         RequestType::ActivateListener(listener) => {
             let (verb, counter) = audit_verb!("listener_activated");
             Some(AuditEntry {
-                kind: EventKind::ListenerActivated,
+                kind: Some(EventKind::ListenerActivated),
                 verb,
                 counter,
                 target: format!(
@@ -2932,7 +2973,7 @@ fn audit_entry_for(
         RequestType::DeactivateListener(listener) => {
             let (verb, counter) = audit_verb!("listener_deactivated");
             Some(AuditEntry {
-                kind: EventKind::ListenerDeactivated,
+                kind: Some(EventKind::ListenerDeactivated),
                 verb,
                 counter,
                 target: format!(
@@ -2952,7 +2993,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.http_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -2973,7 +3014,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.https_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -2993,7 +3034,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.tcp_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -3013,7 +3054,7 @@ fn audit_entry_for(
             // none when several share it (the state refuses that patch).
             let current = sole_listener_at(&state.udp_listeners, patch.address);
             Some(AuditEntry {
-                kind: EventKind::ListenerUpdated,
+                kind: Some(EventKind::ListenerUpdated),
                 verb,
                 counter,
                 target: format!(
@@ -3030,7 +3071,7 @@ fn audit_entry_for(
         RequestType::AddHttpListener(listener) => {
             let (verb, counter) = audit_verb!("http_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:http:{}", listener.listener_key()),
@@ -3044,7 +3085,7 @@ fn audit_entry_for(
         | RequestType::AddHttpsListenerWithClientAuth(listener) => {
             let (verb, counter) = audit_verb!("https_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:https:{}", listener.listener_key()),
@@ -3057,7 +3098,7 @@ fn audit_entry_for(
         RequestType::AddTcpListener(listener) => {
             let (verb, counter) = audit_verb!("tcp_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:tcp:{}", listener.listener_key()),
@@ -3070,7 +3111,7 @@ fn audit_entry_for(
         RequestType::AddUdpListener(listener) => {
             let (verb, counter) = audit_verb!("udp_listener_added");
             Some(AuditEntry {
-                kind: EventKind::ListenerAdded,
+                kind: Some(EventKind::ListenerAdded),
                 verb,
                 counter,
                 target: format!("listener:udp:{}", listener.listener_key()),
@@ -3083,7 +3124,7 @@ fn audit_entry_for(
         RequestType::RemoveListener(remove) => {
             let (verb, counter) = audit_verb!("listener_removed");
             Some(AuditEntry {
-                kind: EventKind::ListenerRemoved,
+                kind: Some(EventKind::ListenerRemoved),
                 verb,
                 counter,
                 target: format!("listener:{:?}:{}", remove.proxy(), remove.listener_key()),
@@ -3147,8 +3188,11 @@ fn audit_emit(
 
     // Subscribers only see the proto Event; the verb / actor / request_id are
     // captured in the audit log line above (which is already structured).
+    let Some(kind) = entry.kind else {
+        return;
+    };
     server.push_audit_event(Event {
-        kind: entry.kind as i32,
+        kind: kind as i32,
         cluster_id: entry.cluster_id,
         backend_id: entry.backend_id,
         address: entry.address,
@@ -3462,7 +3506,7 @@ pub(crate) fn audit_emit_inline(
         server,
         client,
         AuditEntry {
-            kind,
+            kind: Some(kind),
             verb,
             counter,
             target,
@@ -6820,7 +6864,7 @@ mod audit_format_tests {
 
     fn sample_entry(cluster_id: Option<&str>) -> AuditEntry {
         AuditEntry {
-            kind: EventKind::ClusterAdded,
+            kind: Some(EventKind::ClusterAdded),
             verb: "cluster_added",
             counter: "config.cluster_added",
             cluster_id: cluster_id.map(str::to_owned),
@@ -10352,7 +10396,7 @@ mod upgrade_task_snapshot_tests {
                     gatherer: DefaultGatherer::default(),
                     started_at,
                     audit: Some(AuditEntry {
-                        kind: EventKind::ClusterAdded,
+                        kind: Some(EventKind::ClusterAdded),
                         verb: audit_verb,
                         counter: audit_counter,
                         cluster_id: Some("cluster-a".to_owned()),

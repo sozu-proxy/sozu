@@ -19,10 +19,11 @@ It addresses [#1155](https://github.com/sozu-proxy/sozu/issues/1155).
 
 - **Transport**: unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`),
   mode `0o600` by default, configurable with `command_socket_mode`.
-- **Authentication**: `SO_PEERCRED` UID check (and the optional
-  `command_allowed_uids` allowlist) at `accept(2)` time. The socket file
-  permission is itself a coarse gate; UIDs that pass kernel-level access
-  control still face the allowlist.
+- **Authentication**: the UID of the peer, read with `SO_PEERCRED` at
+  `accept(2)` time and checked on every request against the optional
+  `command_allowed_uids` allowlist. The socket file permission is itself a
+  coarse gate; UIDs that pass kernel-level access control still face the
+  allowlist.
 - **Framing**: 8-byte little-endian length-prefix followed by a protobuf
   message. The length value includes the prefix itself.
 - **Message types**: `Request` (client → master) and `Response` (master
@@ -153,11 +154,11 @@ response is `OK` or `FAILURE`.
 client                                      master
   | --- connect(unix:/var/lib/sozu.sock) ----> |
   | <-- accept (kernel SO_PEERCRED captures UID) |
-  | <-- master applies command_allowed_uids -- |
 ```
 
-If the connecting UID is not in `command_allowed_uids` (when set), the
-master closes the socket immediately.
+If the UID of the client is not in `command_allowed_uids` (when set), the
+connection stays open, the master answers each of its requests with
+`FAILURE`, and the [audit trail](observability.md#refused-requests) says so.
 
 ### Request / response
 
@@ -256,8 +257,8 @@ the prost-generated `Request` / `Response` types.
 
 - **Allocation pressure**: `max_command_buffer_size` (default 2 MB)
   bounds the per-channel buffer.
-- **UID allowlist**: `command_allowed_uids: Vec<u32>` rejects
-  non-allowlisted UIDs at the socket boundary.
+- **UID allowlist**: `command_allowed_uids: Vec<u32>` rejects every
+  request of a UID it does not list, before dispatch.
 - **Audit log v2** records every privileged mutation with actor
   attribution (UID/GID/PID/comm via `SO_PEERCRED` + `/proc/<pid>/stat`)
   and a 16-hex SHA-256 fingerprint for replay correlation. See the

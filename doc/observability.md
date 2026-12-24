@@ -811,8 +811,9 @@ surfaces:
    - `error_code` — structured failure bucket: `dispatch_error`,
      `worker_failure`, `worker_timeout`, `peer_cred_unavailable`,
      `invalid_input`, `io_error`, `other`, `path_not_permitted` (a client
-     named a file it may not make the main process open). Present when
-     `result=err`.
+     named a file it may not make the main process open),
+     `uid_not_permitted` (`command_allowed_uids` does not list the client).
+     Present when `result=err`.
    - `reason` — truncated human-readable failure detail (max 256 chars,
      sanitized). Pairs with `error_code`.
    - `elapsed_ms` — wall-clock time between request acceptance and audit
@@ -935,6 +936,21 @@ surfaces:
    that were rolled back out of the main-process state (sozu#1313), and
    carries `error_code=worker_timeout` when the replay hit its bounded
    deadline, `worker_failure` when workers rejected entries.
+
+   ### Refused requests
+
+   A request from a UID that `command_allowed_uids` does not list, a read
+   included, does nothing. It leaves a line with `verb=request_refused`,
+   `target=request:<order> refusals:<n>`, `result=err` and
+   `error_code=uid_not_permitted`, and no event on the bus.
+
+   A refused client can ask in a loop, so the trail has one line a minute at
+   most for the same UID and the same order. The first refusal writes it at
+   once. `refusals` says how many requests a line stands for: itself, and
+   those refused since the line before it. `config.request_refused` counts
+   every refusal, when it happens. Past 1024 pairs of a UID and an order in
+   the same minute, the other UIDs share one line per order, signed by the
+   client whose request wrote it.
 
    Bracket slots follow the `[session_ulid request_ulid cluster_id|- backend_id|-]`
    convention shared with `MUX` / `MUX-ROUTER` / `RUSTLS` / `PIPE` / `TCP` lines.
