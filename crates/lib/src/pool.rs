@@ -9,7 +9,7 @@
 use std::{
     cmp,
     io::{self, Read, Write},
-    ops, ptr,
+    ops,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -452,20 +452,11 @@ impl Checkout {
         let end = self.inner.end;
         let data_before = self.available_data();
         if pos > 0 {
-            // SAFETY: src and dst point into the same checkout buffer
-            // (`self.inner.extra`); the slice indexing above bounds-checks
-            // both ranges (`pos..end` and `..length`) against the live
-            // buffer length. `ptr::copy` is overlap-safe.
-            unsafe {
-                let length = end - pos;
-                ptr::copy(
-                    self.inner.extra()[pos..end].as_ptr(),
-                    self.inner.extra_mut()[..length].as_mut_ptr(),
-                    length,
-                );
-                self.inner.position = 0;
-                self.inner.end = length;
-            }
+            // `copy_within` checks both ranges against the buffer and allows
+            // them to overlap.
+            self.inner.extra_mut().copy_within(pos..end, 0);
+            self.inner.position = 0;
+            self.inner.end = data_before;
         }
         // Post-condition: shift relocates the readable window to the front but
         // never changes how many bytes are readable.
@@ -855,7 +846,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // shift() -- unsafe ptr::copy
+    // shift()
     // -----------------------------------------------------------------------
 
     #[test]

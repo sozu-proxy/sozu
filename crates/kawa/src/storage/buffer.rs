@@ -170,17 +170,10 @@ impl<T: AsBuffer> Buffer<T> {
         let start = self.start;
         let end = self.end;
         if start > 0 {
-            unsafe {
-                let len = end - start;
-                ptr::copy(
-                    self.buffer()[start..end].as_ptr(),
-                    self.mut_buffer()[..len].as_mut_ptr(),
-                    len,
-                );
-                self.start = 0;
-                self.head -= start;
-                self.end = len;
-            }
+            self.mut_buffer().copy_within(start..end, 0);
+            self.start = 0;
+            self.head -= start;
+            self.end = end - start;
         }
         start
     }
