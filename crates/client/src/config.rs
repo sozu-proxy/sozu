@@ -2,7 +2,7 @@
 //!
 //! This module provides helpers to load Sōzu configuration
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use config::{ConfigError, File};
 use sozu_command_lib::config::{Config, ConfigBuilder, ConfigError as ConfigBuilderError};
@@ -46,23 +46,27 @@ pub fn try_from(path: &PathBuf) -> Result<Config, Error> {
         .map_err(Error::Convert)
 }
 
-/// Canonicalize command socket.
-/// Take the path of the configuration and the configuration to retrieve the
-/// canonical path of the command socket.
+/// Find the command socket of a Sōzu that runs with this configuration.
+///
+/// A relative `command_socket` starts at the directory of the configuration
+/// file, `path`, as it does for Sōzu: [`Config::command_socket_path`] says where
+/// it is. That directory has to exist, the socket does not.
 #[tracing::instrument(skip_all)]
-pub fn canonicalize_command_socket(path: &PathBuf, config: &Config) -> Result<PathBuf, Error> {
-    match &config.command_socket {
-        // if the socket path is absolute do nothing.
-        socket if socket.starts_with('/') => Ok(PathBuf::from(socket)),
-        // else canonicalize the socket path
-        socket => {
-            let mut socket_path = PathBuf::from(socket)
-                .parent()
-                .ok_or_else(|| Error::PathIsInvalid(path.display().to_string()))?
-                .to_owned();
-
-            socket_path.push(path);
-            socket_path.canonicalize().map_err(Error::Canonicalize)
-        }
+pub fn canonicalize_command_socket(path: &Path, config: &Config) -> Result<PathBuf, Error> {
+    if config.command_socket.starts_with('/') {
+        return Ok(PathBuf::from(&config.command_socket));
     }
+
+    let config_path = path
+        .to_str()
+        .ok_or_else(|| Error::PathIsInvalid(path.display().to_string()))?;
+
+    Config {
+        config_path: config_path.to_owned(),
+        command_socket: config.command_socket.to_owned(),
+        ..Config::default()
+    }
+    .command_socket_path()
+    .map(PathBuf::from)
+    .map_err(|err| Error::Canonicalize(std::io::Error::other(err)))
 }

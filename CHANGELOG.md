@@ -494,6 +494,7 @@
 ### Fixed
 
 - Sōzu starts with `-c config.toml` and `command_socket = "sozu.sock"`, run from the directory of the file. With neither path naming a directory, Sōzu looked for the socket in a directory with an empty name and stopped with `Could not canonicalize path "": No such file or directory`; `./config.toml` or `./sozu.sock` worked. `events_socket` is resolved the same way.
+- The Prometheus, Pulsar and PKI connectors find a Sōzu whose `command_socket` is a relative path, `"./sozu.sock"` in the sample configuration. They took the path of the configuration file for the path of the socket, and failed to connect to `config.toml`; only an absolute `command_socket` worked. `sozu-client` now resolves it as Sōzu does, from the directory of the configuration file, in `config::canonicalize_command_socket` and in `ConnectionProperties::try_from`, which left a relative path to the working directory of the process.
 
 <!-- changelog-slot:vendored-crates-ci -->
 

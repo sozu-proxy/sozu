@@ -464,12 +464,23 @@ mod tests {
     impl Bench {
         async fn start(certificates: &[(&str, Pair)]) -> Self {
             let directory = tempfile::tempdir().expect("a temporary directory");
+            let command_socket = directory.path().join("sozu.sock");
+            Self::start_in(directory, &command_socket, certificates).await
+        }
+
+        /// [`Bench::start`] in `directory`, where Sōzu listens on `sozu.sock`,
+        /// with a configuration that gives `command_socket` as its path.
+        async fn start_in(
+            directory: TempDir,
+            command_socket: &Path,
+            certificates: &[(&str, Pair)],
+        ) -> Self {
             let configuration = directory.path().join("sozu.toml");
             fs::write(
                 &configuration,
                 format!(
                     "command_socket = \"{}\"\nmax_connections = 10\n",
-                    directory.path().join("sozu.sock").display()
+                    command_socket.display()
                 ),
             )
             .expect("to write the configuration of Sōzu");
@@ -606,6 +617,16 @@ mod tests {
 
     // -------------------------------------------------------------------------
     // Tests
+
+    /// `command_socket = "./sozu.sock"`, as the sample configuration of Sōzu
+    /// has it.
+    #[tokio::test]
+    async fn a_relative_command_socket_is_found() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let bench = Bench::start_in(directory, Path::new("./sozu.sock"), &[("first", FIRST)]).await;
+
+        assert_eq!(bench.held(), HashSet::from([fingerprint(FIRST)]));
+    }
 
     #[tokio::test]
     async fn a_sozu_restarted_without_its_state_gets_every_certificate_again() {

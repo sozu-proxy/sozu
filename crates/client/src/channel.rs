@@ -66,8 +66,13 @@ impl TryFrom<&PathBuf> for ConnectionProperties {
     #[tracing::instrument]
     fn try_from(path: &PathBuf) -> Result<Self, Self::Error> {
         let config = crate::config::try_from(path).map_err(|error| Error::Load(Box::new(error)))?;
+        let socket = crate::config::canonicalize_command_socket(path, &config)
+            .map_err(|error| Error::Load(Box::new(error)))?;
 
-        Ok(Self::from(&config))
+        Ok(Self {
+            socket,
+            ..Self::from(&config)
+        })
     }
 }
 

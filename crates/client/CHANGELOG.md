@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Resolve a relative `command_socket` from the directory of Sōzu's configuration
+  file, as Sōzu does. `config::canonicalize_command_socket` returned the path of
+  the configuration file itself, and `ConnectionProperties::try_from` kept the
+  relative path, which the operating system then resolved from the working
+  directory of the process.
+
 ## 0.7.2 - 2026-12-05
 
 - Require `sozu-command-lib` 2.3.8 to align the client's protocol types with
