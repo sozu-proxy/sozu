@@ -7438,6 +7438,8 @@ impl From<&Config> for ServerConfig {
             max_connection_attempts: Some(config.max_connection_attempts),
             listener_scm_batches: None,
             paused_listener_transfer: None,
+            access_logs_colored: config.access_logs_colored,
+            disable_cluster_metrics: Some(config.disable_cluster_metrics),
         };
 
         // POST: the worker-facing config preserves the buffer-pool invariant
@@ -13314,6 +13316,42 @@ mod tests {
         assert_eq!(ServerConfig::from(&set).max_connection_attempts, Some(2));
         assert_eq!(cluster_attempts(&set), Some(7));
         assert_eq!(add_cluster_attempts(&set), Some(7));
+    }
+
+    /// A worker learns both keys at launch: `access_logs_colored` as it is, since
+    /// an absent key falls back to `log_colored`, and `disable_cluster_metrics`.
+    #[test]
+    fn a_worker_receives_the_colour_of_access_logs_and_the_cluster_metrics_switch() {
+        let launch = |keys: &str| {
+            let file_config = toml::from_str(&format!(
+                "command_buffer_size = 16384\nworker_count = 2\n{keys}"
+            ))
+            .expect("Could not parse TOML config");
+            let config = ConfigBuilder::new(file_config, "/tmp/test_config.toml")
+                .into_config()
+                .expect("a valid configuration");
+            ServerConfig::from(&config)
+        };
+        for (keys, access_logs_colored) in [
+            ("log_colored = true", None),
+            (
+                "log_colored = true\naccess_logs_colored = false",
+                Some(false),
+            ),
+            (
+                "log_colored = false\naccess_logs_colored = true",
+                Some(true),
+            ),
+        ] {
+            assert_eq!(launch(keys).access_logs_colored, access_logs_colored);
+        }
+        for (keys, disabled) in [
+            ("", false),
+            ("disable_cluster_metrics = false", false),
+            ("disable_cluster_metrics = true", true),
+        ] {
+            assert_eq!(launch(keys).disable_cluster_metrics, Some(disabled));
+        }
     }
 
     /// `fail_open` is unset by default and read from the cluster table of an

@@ -568,9 +568,15 @@ pub enum ClusterConnectionAttemptsCmd {
 
 #[derive(Subcommand, PartialEq, Eq, Clone, Debug)]
 pub enum MetricsCmd {
-    #[clap(name = "enable", about = "Enables local metrics collection")]
+    #[clap(
+        name = "enable",
+        about = "Keep the metrics of clusters and backends in the memory of the workers, as Sōzu does by default"
+    )]
     Enable,
-    #[clap(name = "disable", about = "Disables local metrics collection")]
+    #[clap(
+        name = "disable",
+        about = "Stop keeping the metrics of clusters and backends in the memory of the workers. The other metrics, and what goes to statsd, do not change"
+    )]
     Disable,
     #[clap(name = "clear", about = "Deletes local metrics data")]
     Clear,

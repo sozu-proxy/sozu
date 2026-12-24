@@ -318,6 +318,10 @@ buffer_size = 16393
 # the complete configuration, and send an ActivateListener message afterwards
 activate_listeners = true
 
+# if true, the workers keep no metric of a cluster nor of a backend in memory, to
+# spare resources, and `sozu metrics get` shows none. Defaults to false
+# disable_cluster_metrics = true
+
 # various statistics can be sent to a server that supports the statsd protocol
 # You can see those statistics with the command line, like this: `sozu metrics get` or
 # `sozu metrics get --json` for machine consumption
@@ -328,8 +332,9 @@ activate_listeners = true
 # tagged_metrics = false
 # metrics key prefix
 # prefix = "sozu"
-# by default, sozu register metrics for clusters, unless you want to spare ressources
-# disable_cluster_metrics = true
+# the labels of the metrics: "process", "frontend", "cluster" (the default)
+# or "backend". See `doc/configure.md`
+# detail = "cluster"
 
 # Listeners
 # configuration options specific to a TCP listen socket

@@ -1,0 +1,338 @@
+//! Settings that only the main process reads, seen from outside: what `sozu
+//! start` does with the keys of its configuration file, before and after a
+//! worker dies.
+//!
+//! Each test spawns the real `sozu` binary (`CARGO_BIN_EXE_sozu`) with one
+//! worker, one HTTP listener on a free port and one cluster with an answering
+//! backend, all from the configuration file.
+//!
+//! `#[ignore]`d so a contributor's `cargo test` stays fast; CI runs them from its
+//! process-level e2e step (`.github/workflows/ci.yml`). Run them by hand with:
+//!
+//! ```bash
+//! cargo test -p sozu --test main_process_settings_e2e -- --ignored
+//! ```
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::File,
+    io::{ErrorKind, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
+
+/// The host of the only frontend of the configuration, and the path of the
+/// requests these tests send.
+const HOST: &str = "settings.test";
+const PATH: &str = "/of-the-test";
+/// The only cluster of the configuration.
+const CLUSTER: &str = "configured";
+
+fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(value) = probe() {
+            return value;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no {what} after 20 seconds");
+}
+
+fn free_address() -> SocketAddr {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+}
+
+/// A backend that answers every request with its name.
+struct HttpBackend {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl HttpBackend {
+    fn start(name: &'static str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a backend");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("the address of the backend");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => answer(stream, name),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        Self { address, stop }
+    }
+}
+
+impl Drop for HttpBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn answer(mut stream: TcpStream, name: &str) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut request = Vec::new();
+    let mut chunk = [0; 1024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+        name.len()
+    );
+}
+
+/// A running main process with the files it works on, stopped when dropped.
+struct Sozu {
+    process: Child,
+    listener: SocketAddr,
+    config: PathBuf,
+    output: PathBuf,
+    _backend: HttpBackend,
+    _directory: tempfile::TempDir,
+}
+
+impl Sozu {
+    /// Start Sōzu with `keys` at the root of its configuration file, and wait for
+    /// its worker to answer a request. `{directory}` in a key is a directory of
+    /// this test.
+    fn start(keys: &str) -> Self {
+        let directory = tempfile::tempdir().expect("a directory");
+        let backend = HttpBackend::start("configured backend");
+        let listener = free_address();
+        let config = directory.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+command_socket = "{directory}/sozu.sock"
+command_buffer_size = 16384
+max_command_buffer_size = 163840
+worker_count = 1
+worker_automatic_restart = true
+log_level = "info"
+max_connections = 100
+activate_listeners = true
+{keys}
+
+[[listeners]]
+protocol = "http"
+address = "{listener}"
+
+[clusters.{CLUSTER}]
+protocol = "http"
+frontends = [{{ address = "{listener}", hostname = "{HOST}" }}]
+backends = [{{ address = "{backend}" }}]
+"#,
+                directory = directory.path().display(),
+                keys = keys.replace("{directory}", &directory.path().display().to_string()),
+                backend = backend.address,
+            ),
+        )
+        .expect("write the configuration");
+        let output = directory.path().join("output");
+        let sozu = Self {
+            process: Self::spawn(&config, &output),
+            listener,
+            config,
+            output,
+            _backend: backend,
+            _directory: directory,
+        };
+        sozu.request();
+        sozu
+    }
+
+    /// `sozu start`, its standard output in the file `output`.
+    fn spawn(config: &Path, output: &Path) -> Child {
+        let output = File::options()
+            .create(true)
+            .append(true)
+            .open(output)
+            .expect("the output file");
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .env_remove("RUST_LOG")
+            .args(["start", "-c", config.to_str().unwrap()])
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sozu start")
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_sozu"))
+            .args(["-c", self.config.to_str().unwrap()])
+            .args(args)
+            .output()
+            .expect("run the command line")
+    }
+
+    /// The standard output of a command that must succeed.
+    fn cli_ok(&self, args: &[&str]) -> String {
+        let output = self.cli(args);
+        assert!(output.status.success(), "sozu {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("a readable answer")
+    }
+
+    /// Wait for a `200` to one request, and return its body.
+    fn request(&self) -> String {
+        wait_until("answer to a request", || {
+            let mut stream = TcpStream::connect(self.listener).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("a read timeout");
+            write!(
+                stream,
+                "GET {PATH} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+            )
+            .ok()?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).ok()?;
+            let (head, body) = response.split_once("\r\n\r\n")?;
+            head.starts_with("HTTP/1.1 200")
+                .then(|| body.trim().to_owned())
+        })
+    }
+
+    /// Identifier and pid of the only running worker.
+    fn worker(&self) -> (u64, i32) {
+        wait_until("running worker", || {
+            let output = self.cli(&["status", "--json"]);
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+            let mut running = status["WORKERS"]["vec"]
+                .as_array()?
+                .iter()
+                .filter(|worker| worker["run_state"].as_u64() == Some(0));
+            let worker = running.next()?;
+            assert!(running.next().is_none(), "one worker: {status}");
+            Some((
+                worker["id"].as_u64()?,
+                i32::try_from(worker["pid"].as_i64()?).ok()?,
+            ))
+        })
+    }
+
+    /// Kill the worker, and wait for the one that takes its place to answer.
+    fn replace_worker(&self) {
+        let (dead, pid) = self.worker();
+        kill(Pid::from_raw(pid), Signal::SIGKILL).expect("kill the worker");
+        wait_until("replacement of the worker", || {
+            (self.worker().0 != dead).then_some(())
+        });
+        self.request();
+    }
+}
+
+impl Drop for Sozu {
+    fn drop(&mut self) {
+        let _ = kill(Pid::from_raw(self.process.id() as i32), Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if matches!(self.process.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The access log line of the first request, as the worker wrote it.
+fn access_log_line(sozu: &Sozu) -> String {
+    wait_until("access log line", || {
+        std::fs::read_to_string(&sozu.output)
+            .ok()?
+            .lines()
+            .find(|line| line.contains(PATH) && line.contains("200"))
+            .map(ToOwned::to_owned)
+    })
+}
+
+/// `access_logs_colored` decides alone for the access logs of the workers.
+///
+/// TO SEE THIS RED: in `begin_worker_process` (`crates/bin/src/worker.rs`), pass
+/// `Some(worker_config.log_colored)` to `setup_logging` for the access logs.
+#[test]
+#[ignore = "spawns the sozu binary with a worker"]
+fn the_access_logs_have_a_colour_setting_of_their_own() {
+    for (log_colored, access_logs_colored, expected) in [
+        (true, Some(false), false),
+        (false, Some(true), true),
+        (true, None, true),
+        (false, None, false),
+    ] {
+        let mut keys = format!(
+            "log_target = \"stdout\"\naccess_logs_target = \"stdout\"\nlog_colored = {log_colored}\n"
+        );
+        if let Some(colored) = access_logs_colored {
+            keys.push_str(&format!("access_logs_colored = {colored}\n"));
+        }
+        let sozu = Sozu::start(&keys);
+        let line = access_log_line(&sozu);
+        assert_eq!(
+            line.contains("\x1b["),
+            expected,
+            "log_colored = {log_colored}, access_logs_colored = {access_logs_colored:?}: {line:?}"
+        );
+    }
+}
+
+/// Whether a worker keeps metrics of the configured cluster in memory.
+fn cluster_in_metrics(sozu: &Sozu) -> bool {
+    let answer = sozu.cli_ok(&["metrics", "get", "--json"]);
+    // The metrics of the proxy itself are there in every case.
+    assert!(answer.contains("http.requests"), "{answer}");
+    answer.contains(CLUSTER)
+}
+
+/// `disable_cluster_metrics` holds for every worker of the main process, the
+/// replacement of a dead one included.
+///
+/// TO SEE THIS RED: remove the reading of `disable_cluster_metrics` from
+/// `begin_worker_process` (`crates/bin/src/worker.rs`).
+#[test]
+#[ignore = "spawns the sozu binary with a worker, which it kills"]
+fn a_replaced_worker_keeps_cluster_metrics_off() {
+    for (key, expected) in [
+        ("disable_cluster_metrics = true", false),
+        ("disable_cluster_metrics = false", true),
+        ("", true),
+    ] {
+        let sozu = Sozu::start(key);
+        assert_eq!(cluster_in_metrics(&sozu), expected, "first worker, {key:?}");
+        sozu.replace_worker();
+        assert_eq!(
+            cluster_in_metrics(&sozu),
+            expected,
+            "second worker, {key:?}"
+        );
+    }
+}

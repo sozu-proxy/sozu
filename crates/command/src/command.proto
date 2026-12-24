@@ -2148,13 +2148,16 @@ message QueryMetricsOptions {
     required bool workers = 6;
 }
 
-// options to configure metrics collection
+// What a worker keeps in memory of the metrics of its clusters and of their
+// backends, for `QueryMetrics`. The metrics of the worker itself, and what it
+// sends to statsd, do not depend on it.
 enum MetricsConfiguration {
-    // enable metrics collection
+    // keep the metrics of clusters and backends, from now on
     ENABLED = 0;
-    // disable metrics collection
+    // keep no more metric of a cluster nor of a backend. Those already in memory
+    // stay as they are, until CLEAR
     DISABLED = 1;
-    // wipe the metrics memory
+    // wipe every metric in memory, those of the processes themselves included
     CLEAR = 2;
 }
 
@@ -2917,6 +2920,11 @@ message ServerConfig {
     // Internal replacement bootstrap. Open ingress only on the matching
     // ListenerHandoff resume order, after initial replay and Status succeed.
     optional string paused_listener_transfer = 31;
+    // Colour the access logs of the worker. Absent: same as `log_colored`.
+    optional bool access_logs_colored = 32;
+    // Start with `MetricsConfiguration.DISABLED`: keep no metric of a cluster
+    // or of a backend in memory. Absent: false.
+    optional bool disable_cluster_metrics = 33;
 }
 
 enum ProtobufAccessLogFormat {
