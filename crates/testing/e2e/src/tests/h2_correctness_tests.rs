@@ -4673,6 +4673,26 @@ fn test_h2_http10_close_delimited_body_ends_stream_at_backend_close() {
     );
 }
 
+/// A response whose `Transfer-Encoding` ends with an empty element is chunked:
+/// the recipient of a list ignores its empty elements (RFC 9110 §5.6.1). Sozu
+/// took it for a close-delimited one, so the chunk sizes were a part of the body
+/// that the client received.
+#[test]
+fn test_h2_chunked_body_behind_an_empty_coding_is_decoded() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a chunked body whose codings end with an empty one is decoded",
+            || try_h2_body_complete_at_backend_close(
+                "H2-EMPTY-CODING",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+                4,
+            ),
+        ),
+        State::Success
+    );
+}
+
 /// Chunked responses of a keep-alive H1 backend whose trailers do not end in
 /// sozu's buffer, on successive streams of one H2 connection. Each reaches
 /// the client whole, trailers included.

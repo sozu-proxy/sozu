@@ -282,6 +282,15 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `an_unframed_response_that_asks_for_keep_alive_announces_the_close` and
   `a_response_that_names_chunked_without_being_chunked_announces_the_close`
   (`editor.rs`), and by the e2e tests of the same names in `mux_tests.rs`.
+  A response whose codings end with `chunked` and then empty elements, as in
+  `chunked,` or in a line `chunked` followed by an empty one, is not among
+  them: a recipient ignores empty elements (RFC 9110 §5.6.1), so kawa reads
+  the response as chunked, and leaves them out of what it writes
+  (`trim_empty_elements`, `crates/kawa/src/protocol/h1/parser/mod.rs`). It
+  refuses a request spelled that way (§2.1). Pinned by
+  `a_response_that_ends_with_empty_codings_is_chunked` (`editor.rs`) and
+  `test_h2_chunked_body_behind_an_empty_coding_is_decoded`
+  (`h2_correctness_tests.rs`).
   The cleared flag is what sends a backend EOF into
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends

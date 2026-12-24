@@ -63,6 +63,16 @@ fn ends_with_chunked_coding(val: &[u8]) -> bool {
     compare_no_case(trim_ows(last_token), CHUNKED)
 }
 
+/// A list without the empty elements that follow its last one. A recipient ignores them, and a
+/// sender writes none (RFC 9110 §5.6.1).
+#[inline]
+fn trim_empty_elements(mut list: &[u8]) -> &[u8] {
+    while let [rest @ .., b',' | b' ' | b'\t'] = list {
+        list = rest;
+    }
+    list
+}
+
 fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
     let buf = kawa.storage.buffer();
 
@@ -101,8 +111,19 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
             if let Store::Slice(key) = &header.key {
                 if compare_no_case(key.data(buf), b"transfer-encoding") {
                     transfer_encoding_present = true;
-                    transfer_encoding_final_chunked =
-                        ends_with_chunked_coding(header.val.data(buf));
+                    let mut codings = header.val.data(buf);
+                    // The final coding of a response is its last element that
+                    // is not empty: "chunked," is chunked, and so is "chunked"
+                    // before an empty line. A request spelled that way is
+                    // refused below, as one whose final coding is not chunked:
+                    // its next reader may not find the same coding.
+                    if kawa.kind == Kind::Response {
+                        codings = trim_empty_elements(codings);
+                        if codings.is_empty() {
+                            continue;
+                        }
+                    }
+                    transfer_encoding_final_chunked = ends_with_chunked_coding(codings);
                 }
             }
         }
@@ -180,9 +201,18 @@ fn process_headers<T: AsBuffer>(kawa: &mut Kawa<T>) {
                     // defensively rather than panic on network-controlled input.
                     BodySize::Chunked => header.elide(),
                 }
+            } else if kawa.kind == Kind::Response && compare_no_case(key, b"transfer-encoding") {
+                // Written without the empty elements that the pre-scan skipped,
+                // and a line of nothing else is not written.
+                let codings = trim_empty_elements(header.val.data(buf));
+                if codings.is_empty() {
+                    header.elide();
+                } else {
+                    header.val = Store::new_slice(buf, codings);
+                }
             }
-            // Transfer-Encoding header lines are intentionally left in place;
-            // their combined framing was resolved by the pre-scan above. Their
+            // Transfer-Encoding header lines are otherwise left in place; their
+            // combined framing was resolved by the pre-scan above. Their
             // values carry no leading/trailing OWS (RFC 9112 §5 -- stripped at
             // parse time), so what is forwarded is the coding we framed on,
             // never an obfuscated spelling of it.

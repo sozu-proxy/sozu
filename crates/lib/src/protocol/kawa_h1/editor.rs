@@ -5714,7 +5714,7 @@ mod tests {
     fn a_response_that_names_chunked_without_being_chunked_announces_the_close() {
         const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
         // (fields of the backend, `Connection` lines of the response)
-        let cases: [(&str, &[&str]); 12] = [
+        let cases: [(&str, &[&str]); 10] = [
             (
                 "Transfer-Encoding: chunked, identity\r\n",
                 &["Connection: close"],
@@ -5723,16 +5723,11 @@ mod tests {
                 "Transfer-Encoding: chunked, gzip\r\n",
                 &["Connection: close"],
             ),
-            ("Transfer-Encoding: chunked,\r\n", &["Connection: close"]),
             ("Transfer-Encoding: CHUNKED;q=1\r\n", &["Connection: close"]),
             ("Transfer-Encoding: \"chunked\"\r\n", &["Connection: close"]),
             ("Transfer-Encoding: x-chunked\r\n", &["Connection: close"]),
             (
                 "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
-                &["Connection: close"],
-            ),
-            (
-                "Transfer-Encoding: chunked\r\nTransfer-Encoding: \r\n",
                 &["Connection: close"],
             ),
             (
@@ -5770,6 +5765,33 @@ mod tests {
                 wire.ends_with(&format!("\r\n\r\n{BODY}")),
                 "{fields:?}: the body is forwarded, got {wire:?}"
             );
+        }
+    }
+
+    /// Behind a final `chunked`, the empty elements of a `Transfer-Encoding`
+    /// do not count (RFC 9110 §5.6.1). kawa frames the body as chunked and
+    /// leaves them out, so every client reads the response as Sōzu does: the
+    /// backend connection is kept, and no close is announced.
+    #[test]
+    fn a_response_that_ends_with_empty_codings_is_chunked() {
+        const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
+        for fields in [
+            "Transfer-Encoding: chunked,\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: \r\n",
+        ] {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let bytes = format!("HTTP/1.1 200 OK\r\n{fields}\r\n{BODY}");
+            let (mut kawa, ctx) = parse_response(&mut pool, bytes.as_bytes());
+            assert_eq!(kawa.body_size, kawa::BodySize::Chunked, "{fields:?}");
+            assert!(ctx.keep_alive_backend, "{fields:?}: the backend is kept");
+            let wire = serialized_request(&mut kawa);
+            assert!(connection_lines(&wire).is_empty(), "{fields:?}: {wire:?}");
+            let codings: Vec<&str> = wire
+                .lines()
+                .filter(|line| line.starts_with("Transfer-Encoding"))
+                .collect();
+            assert_eq!(codings, ["Transfer-Encoding: chunked"], "{fields:?}");
+            assert!(wire.ends_with(&format!("\r\n\r\n{BODY}")), "{wire:?}");
         }
     }
 

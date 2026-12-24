@@ -3143,7 +3143,6 @@ fn test_h1_response_that_names_chunked_without_being_chunked_announces_the_close
             "H1-CHUNKED-IDENTITY",
             "Transfer-Encoding: chunked, identity\r\n",
         ),
-        ("H1-CHUNKED-COMMA", "Transfer-Encoding: chunked,\r\n"),
     ] {
         const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
         let response = format!("HTTP/1.1 200 OK\r\n{coding}\r\n{BODY}");

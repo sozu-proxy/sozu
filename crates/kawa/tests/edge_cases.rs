@@ -472,6 +472,62 @@ Transfer-Encoding: identity\r\n\r\n";
     }
 }
 
+#[test]
+fn transfer_encoding_of_a_response_skips_empty_elements() {
+    // RFC 9110 §5.6.1: a recipient ignores the empty elements of a list. So
+    // the final coding of "chunked," is chunked, and an empty line behind a
+    // "chunked" one changes nothing. Such a response was read until the close:
+    // the lines of its chunks were taken for its body. A sender writes no
+    // empty element, so those behind the final coding are not forwarded.
+    for (lines, forwarded, body_size) in [
+        ("chunked,", &["chunked"][..], BodySize::Chunked),
+        ("chunked ,\t,", &["chunked"], BodySize::Chunked),
+        ("gzip, chunked, ,", &["gzip, chunked"], BodySize::Chunked),
+        ("chunked|", &["chunked"], BodySize::Chunked),
+        ("chunked|, ,|", &["chunked"], BodySize::Chunked),
+        ("gzip,||chunked,", &["gzip", "chunked"], BodySize::Chunked),
+        // Before the final coding, they are forwarded as they came.
+        (",a,,chunked", &[",a,,chunked"], BodySize::Chunked),
+        // Another final coding, or none at all, still leaves the body to the
+        // close.
+        ("chunked, gzip,", &["chunked, gzip"], BodySize::Empty),
+        ("chunked|gzip|", &["chunked", "gzip"], BodySize::Empty),
+        ("", &[], BodySize::Empty),
+        (",", &[], BodySize::Empty),
+    ] {
+        let field = |value: &&str| format!("Transfer-Encoding: {value}\r\n");
+        let sent: String = lines.split('|').map(|value| field(&value)).collect();
+        let kept: String = forwarded.iter().map(field).collect();
+        let body = "2\r\nok\r\n0\r\n\r\n";
+
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{sent}\r\n{body}");
+        let mut buffer = vec![0; 4096];
+        let mut res = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut buffer[..])));
+        res.storage.write_all(response.as_bytes()).expect("write");
+        h1::parse(&mut res, &mut h1::NoCallbacks);
+        assert_eq!(res.body_size, body_size, "{lines:?}");
+        assert_eq!(
+            res.is_terminated(),
+            body_size == BodySize::Chunked,
+            "{lines:?}"
+        );
+        res.prepare(&mut h1::BlockConverter);
+        let written: Vec<u8> = res
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        let expected = format!("HTTP/1.1 200 OK\r\n{kept}\r\n{body}");
+        assert_eq!(from_utf8(&written), Ok(&expected[..]), "{lines:?}");
+
+        // A request is refused unless its last line ends with chunked itself.
+        let request = format!("POST / HTTP/1.1\r\nHost: a\r\n{sent}\r\n{body}");
+        let phase = phase_after(Kind::Request, request.as_bytes());
+        let is_refused = is_error_in(phase, ParsingPhaseMarker::Headers);
+        assert_eq!(is_refused, !lines.ends_with("chunked"), "{lines:?}");
+    }
+}
+
 /// The end-of-headers flags block the parser pushes right after
 /// `ParserCallbacks::on_headers`, which converters read to know whether the
 /// message ended with its headers.
