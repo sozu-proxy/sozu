@@ -544,6 +544,12 @@ two zero bytes. A `tcp://` target receives the frame through
 prefix, and a discarded count would truncate the record and shift every record
 after it ([#1830](https://github.com/sozu-proxy/sozu/issues/1830),
 `short_writes_keep_consecutive_protobuf_records_framed`).
+The workers share a `file://` target and the standard output, so a frame
+reaches them in one `write(2)`, through `MultiLineWriter::write_record` and
+`write_stdout_record`: a reader that finds a frame cut in two never finds the
+next one (`protobuf_records_of_two_workers_stay_whole_in_one_file`). When the
+standard output is a pipe and the pipe is full, the kernel can still cut a
+frame of more than 4096 bytes. Prefer another target for the protobuf format.
 
 ### What a client can write in a line
 

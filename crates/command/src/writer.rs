@@ -12,7 +12,7 @@ pub struct MultiLineWriter<W: Write> {
     /// How many bytes may wait in `buf` before its whole lines leave. A longer
     /// line makes `buf` grow, not this: the next lines wait no longer for it.
     capacity: usize,
-    /// How many bytes of `buf`, from its start, are whole lines.
+    /// How many bytes of `buf`, from its start, are whole lines or records.
     whole_len: usize,
     panicked: bool,
 }
@@ -41,6 +41,14 @@ impl<W: Write> MultiLineWriter<W> {
         self.inner.as_mut().unwrap()
     }
 
+    /// Write a whole record. As a line does, it leaves in one piece, although
+    /// some of its bytes may read as line breaks and it may not end with one.
+    pub fn write_record(&mut self, record: &[u8]) -> io::Result<()> {
+        self.write_all(record)?;
+        self.whole_len = self.buf.len();
+        Ok(())
+    }
+
     fn flush_buf(&mut self, flush_entire_buffer: bool) -> io::Result<()> {
         let mut written = 0;
         let len = if flush_entire_buffer {
@@ -48,7 +56,7 @@ impl<W: Write> MultiLineWriter<W> {
         } else {
             debug_assert!(
                 self.whole_len <= self.buf.len(),
-                "the whole lines are in the buffer"
+                "the whole lines and records are in the buffer"
             );
             self.whole_len
         };
@@ -331,6 +339,25 @@ mod tests {
             .write_all(&[b'd'; CAPACITY])
             .expect("the piece is written");
         assert_eq!(writer.get_ref().0, [b"a\nb\n"]);
+    }
+
+    /// TO SEE THIS RED: in `MultiLineWriter::write_record`, leave `whole_len`
+    /// as `write_all` set it. A record is then cut after the last of its bytes
+    /// that reads as a line break.
+    #[test]
+    fn a_record_leaves_whole_whatever_it_holds() {
+        let mut writer = MultiLineWriter::with_capacity(CAPACITY, Calls::default());
+        let mut records = Vec::new();
+        for length in 0..CAPACITY * 3 {
+            let record = [vec![b'a'; length], b"\nb;".to_vec()].concat();
+            writer.write_record(&record).expect("the record is written");
+            records.extend(record);
+        }
+        for call in &writer.get_ref().0 {
+            assert!(call.ends_with(b"\nb;"), "{call:?} cuts a record");
+        }
+        writer.flush().expect("the last records leave");
+        assert_eq!(writer.get_ref().0.concat(), records);
     }
 
     /// The buffer grows for a line that it has no room for. What waits before

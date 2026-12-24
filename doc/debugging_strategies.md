@@ -42,10 +42,10 @@ record is one `log_access` call, but not one syscall:
 | `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. |
 
 Every process of a Sōzu writes to the same file or the same standard output, and a client chooses how
-long some values of a line are. A write to either one therefore never ends in the middle of a line:
-the line of another worker would come there, and the rest of the first one would read as a line of
-its own. On a pipe, the kernel keeps this promise up to 4096 bytes (`PIPE_BUF`): it can cut a longer
-line when the pipe is full.
+long some values of a line are. A write to either one therefore never ends in the middle of a line,
+or of a protobuf record: the line of another worker would come there, and the rest of the first one
+would read as a line of its own. On a pipe, the kernel keeps this promise up to 4096 bytes
+(`PIPE_BUF`): it can cut a longer line when the pipe is full.
 
 `file://` trades durability for those syscalls: a record sits in the buffer until a later record
 fills it. A worker drains that buffer on its way out, before it closes its channel to the main
