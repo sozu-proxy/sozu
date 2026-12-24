@@ -7,7 +7,7 @@
 //! `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` directly. [`H2cPrefaceSniff`] is the
 //! session stage that tells the two apart before any byte is consumed.
 //!
-//! The sniff reads with `MSG_PEEK` (`TcpStream::peek`), never with `recv`:
+//! The sniff reads with `MSG_PEEK` ([`Transport::peek`]), never with `recv`:
 //! the bytes stay in the kernel receive queue, so the mux connection built
 //! next reads them itself — `Connection::new_h2_server`
 //! (`crates/lib/src/protocol/mux/connection.rs`) parses and validates the preface
@@ -33,16 +33,16 @@
 use std::{cell::RefCell, io::ErrorKind, net::SocketAddr, rc::Rc};
 
 pub use kawa::h2::parser::{PrefaceVerdict, classify_preface};
-use mio::{Token, net::TcpStream};
 use rusty_ulid::Ulid;
 use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette};
 
 use crate::{
-    L7Proxy, ProxySession, Readiness, SessionMetrics, StateResult,
+    L7Proxy, ProxySession, Readiness, SessionMetrics, StateResult, Token,
     metrics::names,
     protocol::{SessionResult, SessionState, mux::parser::CLIENT_PREFACE_MAGIC},
     sozu_command::ready::Ready,
     timer::TimeoutContainer,
+    transport::{HttpStream, Transport},
 };
 
 /// Length of the HTTP/2 client connection preface magic: the most bytes the
@@ -72,9 +72,9 @@ macro_rules! log_context {
 /// The session stage of an `h2c_prior_knowledge` HTTP listener that decides
 /// between HTTP/2 and HTTP/1.x before the mux is built. See the module
 /// documentation.
-pub struct H2cPrefaceSniff {
+pub struct H2cPrefaceSniff<Front: Transport> {
     pub container_frontend_timeout: TimeoutContainer,
-    pub frontend: TcpStream,
+    pub frontend: Front,
     pub frontend_readiness: Readiness,
     pub frontend_token: Token,
     /// Address the session is attributed to: the `accept(2)` peer, or the
@@ -88,13 +88,13 @@ pub struct H2cPrefaceSniff {
     pub verdict: Option<PrefaceVerdict>,
 }
 
-impl H2cPrefaceSniff {
+impl<Front: Transport> H2cPrefaceSniff<Front> {
     /// Instantiate the sniff stage with interest READABLE | HUP | ERROR,
     /// carrying `event` (the readiness already observed on the socket, EMPTY
     /// for a freshly accepted one).
     pub fn new(
         container_frontend_timeout: TimeoutContainer,
-        frontend: TcpStream,
+        frontend: Front,
         frontend_token: Token,
         request_id: Ulid,
         session_address: Option<SocketAddr>,
@@ -114,10 +114,6 @@ impl H2cPrefaceSniff {
             request_id,
             verdict: None,
         }
-    }
-
-    pub fn front_socket(&self) -> &TcpStream {
-        &self.frontend
     }
 
     /// Peek at the socket and try to decide. Returns `Upgrade` once decided,
@@ -190,11 +186,11 @@ impl H2cPrefaceSniff {
     }
 }
 
-impl SessionState for H2cPrefaceSniff {
+impl<Front: HttpStream> SessionState<Front::Named> for H2cPrefaceSniff<Front> {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn ProxySession>>,
-        _proxy: Rc<RefCell<dyn L7Proxy>>,
+        _proxy: Rc<RefCell<dyn L7Proxy<Front::Named>>>,
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
@@ -306,7 +302,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use mio::net::TcpListener;
+    use mio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -328,7 +324,7 @@ mod tests {
         }
     }
 
-    fn sniff_over(frontend: TcpStream) -> H2cPrefaceSniff {
+    fn sniff_over(frontend: TcpStream) -> H2cPrefaceSniff<TcpStream> {
         H2cPrefaceSniff::new(
             TimeoutContainer::new_empty(Duration::from_secs(10)),
             frontend,
@@ -341,7 +337,7 @@ mod tests {
     }
 
     /// Peek until the kernel shows at least `want` bytes, then classify once.
-    fn readable_after(sniff: &mut H2cPrefaceSniff, want: usize) -> SessionResult {
+    fn readable_after(sniff: &mut H2cPrefaceSniff<TcpStream>, want: usize) -> SessionResult {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut probe = [0u8; H2C_PREFACE_LEN];
         while sniff.frontend.peek(&mut probe).unwrap_or(0) < want {

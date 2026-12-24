@@ -187,6 +187,12 @@
 
 - A WebSocket (`ws` or `wss`) begins also when its client is slow to take the `101`. When the client had no room for all of it yet, Sōzu let the backend go if it left in the meantime, if its `back_timeout` elapsed, or if the `front_timeout` of the client did while it went on reading. The client then got a whole `101` with nobody behind it: its connection closed, and what the backend had said was lost. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:refused-handshake-alert -->
+
+### Fixed
+
+- A client whose TLS handshake Sōzu refuses reads why. Sōzu closed the connection without sending the alert that rustls had ready, so the client could only report an unexpected end of stream, whether it had offered an old version of TLS, no cipher, group or ALPN protocol that the listener takes, or a certificate that the listener does not trust. RFC 8446 asks for this alert, and RFC 7301 requires it for ALPN.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed
@@ -304,11 +310,7 @@
 ### Security
 
 - A `PRE` or `POST` frontend whose hostname has a label that is not ASCII beside a regex, such as `/[a-z]+/.bücher.example`, matched no request. A host always comes in ASCII (`shop.xn--bcher-kva.example`), but these two positions compared it with the label as it was written. A frontend that refuses such hosts, or asks them for credentials, therefore protected nothing. It answers now, as a `TREE` frontend and a hostname without a regex already did, and a label that IDNA cannot write in ASCII is refused as there. Affects 0.14.1 to 2.3.8, where writing the label in ASCII (`xn--bcher-kva`) avoids the issue. Before you upgrade, check what such a frontend does: at `PRE`, it now answers before the `TREE` frontends. Found by the simulation `router_walk`.
-<!-- changelog-slot:stranded-worker-response -->
 
-### Fixed
-
-- The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
 <!-- changelog-slot:tree-star-capture -->
 
 ### Fixed

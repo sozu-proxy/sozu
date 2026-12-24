@@ -8,7 +8,6 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use mio::{net::TcpStream, *};
 use nom::Err;
 use rusty_ulid::Ulid;
 use sozu_command::{
@@ -19,17 +18,17 @@ use sozu_command::{
 use super::{header::ProxyAddr, parser::parse_v2_header};
 use crate::metrics::names;
 use crate::{
-    Protocol, Readiness, SessionMetrics, StateResult,
+    Protocol, Readiness, SessionMetrics, StateResult, Token,
     pool::Checkout,
     protocol::{
         SessionResult, SessionState,
         pipe::{Pipe, WebSocketContext},
     },
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
     sozu_command::ready::Ready,
     tcp::TcpListener,
     timer::TimeoutContainer,
-    transport::Transport,
+    transport::{HttpStream, Transport},
 };
 
 const V2_FIXED_HEADER_LEN: usize = 16;
@@ -95,12 +94,6 @@ pub struct ExpectProxyProtocol<Front: Transport> {
     read_target: usize,
     index: usize,
     pub request_id: Ulid,
-}
-
-impl<Front: SocketHandler> ExpectProxyProtocol<Front> {
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
 }
 
 impl<Front: Transport> ExpectProxyProtocol<Front> {
@@ -371,11 +364,11 @@ impl<Front: Transport> ExpectProxyProtocol<Front> {
     }
 }
 
-impl<Front: Transport> SessionState for ExpectProxyProtocol<Front> {
+impl<Front: HttpStream> SessionState<Front::Named> for ExpectProxyProtocol<Front> {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
-        _proxy: Rc<RefCell<dyn crate::L7Proxy>>,
+        _proxy: Rc<RefCell<dyn crate::L7Proxy<Front::Named>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
@@ -491,7 +484,10 @@ mod expect_test {
         time::Duration,
     };
 
-    use mio::net::TcpListener;
+    use mio::{
+        Events, Interest, Poll,
+        net::{TcpListener, TcpStream},
+    };
     use rusty_ulid::Ulid;
 
     use super::*;

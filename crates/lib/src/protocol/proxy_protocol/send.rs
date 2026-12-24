@@ -7,19 +7,17 @@
 
 use std::{cell::RefCell, io::ErrorKind, rc::Rc};
 
-use mio::{Token, net::TcpStream};
 use rusty_ulid::Ulid;
 use sozu_command::logging::ansi_palette;
 
 use crate::metrics::names;
 use crate::{
-    BackendConnectionStatus, Protocol, Readiness, SessionMetrics, SessionResult,
+    BackendConnectionStatus, Protocol, Readiness, SessionMetrics, SessionResult, Token,
     pool::Checkout,
     protocol::{
         pipe::{Pipe, WebSocketContext},
         proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
     },
-    socket::SocketHandler,
     sozu_command::ready::Ready,
     tcp::TcpListener,
     transport::Transport,
@@ -71,16 +69,6 @@ pub struct SendProxyProtocol<S: Transport> {
     pub frontend: S,
     pub header: Option<Vec<u8>>,
     pub request_id: Ulid,
-}
-
-impl<S: SocketHandler> SendProxyProtocol<S> {
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
-    }
 }
 
 impl<S: Transport> SendProxyProtocol<S> {

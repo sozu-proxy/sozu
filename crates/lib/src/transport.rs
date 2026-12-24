@@ -13,7 +13,8 @@
 //! a file that imports only one never has to say which it means.
 //!
 //! [`Network`] is where those connections come from: it dials the backends, and
-//! reports the events of the connections it watches.
+//! reports the events of the connections it watches. [`HttpStream`] and
+//! [`HttpsStream`] say what the sessions of these protocols make of one.
 
 use std::{
     fmt,
@@ -22,13 +23,14 @@ use std::{
     time::Duration,
 };
 
+use rusty_ulid::Ulid;
 use socket2::SockRef;
 
 use crate::{
     Interest, Token,
     socket::{
-        SocketHandler, SocketResult, TransportProtocol, plain_socket_read, plain_socket_write,
-        plain_socket_write_vectored, stats::socket_rtt,
+        FrontRustls, SocketHandler, SocketResult, TransportProtocol, plain_socket_read,
+        plain_socket_write, plain_socket_write_vectored, stats::socket_rtt,
     },
 };
 
@@ -344,6 +346,37 @@ impl<S: SocketHandler> Transport for S {
     }
 }
 
+/// A connection that an HTTP session can run over, to its client or to a backend.
+///
+/// The first stages of a session (a PROXY protocol header, the preface of HTTP/2)
+/// and the tunnel of an upgrade take a connection as it is. The multiplexer between
+/// them takes it as [`Self::Named`], because its connections write log lines of their
+/// own, and only a session has the context they show.
+///
+/// The one of a worker is its `TcpStream`, which becomes a
+/// [`SessionTcpStream`](crate::socket::SessionTcpStream). A connection that logs
+/// nothing can stay what it is.
+pub trait HttpStream: Transport + fmt::Debug + Sized {
+    /// This connection, as the multiplexer has it.
+    type Named: Transport + fmt::Debug + AsRef<Self> + AsMut<Self> + Into<Self>;
+
+    /// Name this connection after its `session`, and its other end after `peer`: an
+    /// address that stays known when the connection does not tell it any more.
+    fn named(self, session: Ulid, peer: Option<SocketAddr>) -> Self::Named;
+}
+
+/// A connection that an HTTPS session can run over. It is a client's until the end of
+/// the TLS handshake, and [`Self::Secured`] from there.
+pub trait HttpsStream: HttpStream + Read + Write {
+    /// The TLS connection of a client over this one, as the multiplexer and the tunnel
+    /// of an upgrade have it. It moves the bytes of the application.
+    type Secured: Transport
+        + fmt::Debug
+        + From<FrontRustls<Self>>
+        + AsRef<FrontRustls<Self>>
+        + AsMut<FrontRustls<Self>>;
+}
+
 /// The network, as a proxy sees it. It opens the connections to the backends, and
 /// reports the events of every connection it was asked to watch.
 ///
@@ -381,6 +414,12 @@ pub trait Network {
     /// call.
     fn deregister(&self, stream: &mut Self::Stream) -> io::Result<()>;
 }
+
+/// A connection of the network `N`, as the multiplexer of an HTTP session has it.
+pub type Named<N> = <<N as Network>::Stream as HttpStream>::Named;
+
+/// The TLS connection of a client over one of the network `N`.
+pub type Secured<N> = <<N as Network>::Stream as HttpsStream>::Secured;
 
 /// [`Transport::socket_read`] for a plain connection whose bytes come from
 /// `stream`, which reads like a non-blocking socket. It is the same single read,
@@ -461,6 +500,29 @@ impl Write for MemoryTransport {
 }
 
 #[cfg(test)]
+impl HttpStream for MemoryTransport {
+    type Named = Self;
+
+    fn named(self, _: Ulid, _: Option<SocketAddr>) -> Self {
+        self
+    }
+}
+
+#[cfg(test)]
+impl AsRef<Self> for MemoryTransport {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+#[cfg(test)]
+impl AsMut<Self> for MemoryTransport {
+    fn as_mut(&mut self) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(test)]
 impl Transport for MemoryTransport {
     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
         read_stream(self, buf)
@@ -517,6 +579,32 @@ impl Transport for MemoryTransport {
     }
 
     fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A network without a kernel, for the tests of the sessions: every dial succeeds, and
+/// the test moves the bytes and raises the events.
+#[cfg(test)]
+pub(crate) struct MemoryNetwork;
+
+#[cfg(test)]
+impl Network for MemoryNetwork {
+    type Stream = MemoryTransport;
+
+    fn dial(&self, address: SocketAddr, _: Option<&str>) -> io::Result<MemoryTransport> {
+        Ok(MemoryTransport {
+            room: 4_096,
+            peer: Some(address),
+            ..Default::default()
+        })
+    }
+
+    fn register(&self, _: &mut MemoryTransport, _: Token, _: Interest) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn deregister(&self, _: &mut MemoryTransport) -> io::Result<()> {
         Ok(())
     }
 }

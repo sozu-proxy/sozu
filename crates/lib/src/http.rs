@@ -52,8 +52,9 @@ use crate::{
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{SessionTcpStream, server_bind},
+    socket::server_bind,
     timer::TimeoutContainer,
+    transport::{HttpStream, Named, Network},
 };
 
 #[derive(PartialEq, Eq)]
@@ -69,11 +70,25 @@ StateMachineBuilder! {
     /// 2. optional (H2cPrefaceSniff), only with `h2c_prior_knowledge`
     /// 3. HTTP (via Mux in H1 mode, or H2 mode after an h2c preface)
     /// 4. WebSocket (passthrough), only from HTTP/1.1
-    enum HttpStateMachine impl SessionState {
-        Expect(ExpectProxyProtocol<TcpStream>),
-        Sniff(H2cPrefaceSniff),
-        Mux(MuxClear),
-        WebSocket(Pipe<SessionTcpStream, HttpListener>),
+    ///
+    /// The connections of a session are of the same type `S`.
+    enum HttpStateMachine<S: HttpStream> impl SessionState {
+        Expect(ExpectProxyProtocol<S>),
+        Sniff(H2cPrefaceSniff<S>),
+        Mux(MuxClear<S>),
+        WebSocket(Pipe<S::Named, HttpListener, S>),
+    }
+}
+
+impl<S: HttpStream> HttpStateMachine<S> {
+    fn front_socket(&mut self) -> &mut S {
+        match self {
+            HttpStateMachine::Expect(expect) => &mut expect.frontend,
+            HttpStateMachine::Sniff(sniff) => &mut sniff.frontend,
+            HttpStateMachine::Mux(mux) => mux.frontend.socket_handler_mut().as_mut(),
+            HttpStateMachine::WebSocket(pipe) => pipe.front_socket_handler_mut().as_mut(),
+            HttpStateMachine::FailedUpgrade(_) => unreachable!(),
+        }
     }
 }
 
@@ -112,7 +127,9 @@ macro_rules! log_context {
 /// HTTP Session to insert in the SessionManager
 ///
 /// 1 session <=> 1 HTTP connection (client to sozu)
-pub struct HttpSession {
+///
+/// It runs on the network `N`: the sockets of the kernel in a worker.
+pub struct HttpSession<N: Network<Stream: HttpStream> = Registry> {
     configured_backend_timeout: Duration,
     configured_connect_timeout: Duration,
     configured_frontend_timeout: Duration,
@@ -121,8 +138,8 @@ pub struct HttpSession {
     listener: Rc<RefCell<HttpListener>>,
     metrics: SessionMetrics,
     pool: Weak<RefCell<Pool>>,
-    proxy: Rc<RefCell<HttpProxy>>,
-    state: HttpStateMachine,
+    proxy: Rc<RefCell<HttpProxy<N>>>,
+    state: HttpStateMachine<N::Stream>,
     has_been_closed: bool,
     /// The listener's `h2c_prior_knowledge`, read once at accept: whether
     /// the session sniffs for the HTTP/2 preface before building its mux.
@@ -133,7 +150,7 @@ pub struct HttpSession {
     silence: FrontendSilence,
 }
 
-impl HttpSession {
+impl<N: Network<Stream: HttpStream> + 'static> HttpSession<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         configured_backend_timeout: Duration,
@@ -144,10 +161,10 @@ impl HttpSession {
         h2c_prior_knowledge: bool,
         listener: Rc<RefCell<HttpListener>>,
         pool: Weak<RefCell<Pool>>,
-        proxy: Rc<RefCell<HttpProxy>>,
+        proxy: Rc<RefCell<HttpProxy<N>>>,
         backends: Rc<RefCell<BackendMap>>,
         public_address: SocketAddr,
-        sock: TcpStream,
+        sock: N::Stream,
         peer: SocketAddr,
         token: Token,
         wait_time: Duration,
@@ -203,10 +220,7 @@ impl HttpSession {
                 configured_backend_timeout,
                 configured_connect_timeout,
             }
-            .http1(
-                SessionTcpStream::new(sock, session_ulid, session_address),
-                request_id,
-            )
+            .http1(sock.named(session_ulid, session_address), request_id)
             .ok_or(AcceptError::BufferCapacityReached)?;
             // Raised only once nothing can fail any more: a refused accept
             // builds no `HttpSession`, so no `close` would ever take the gauge
@@ -372,8 +386,8 @@ impl HttpSession {
 
     fn upgrade_expect(
         &mut self,
-        expect: ExpectProxyProtocol<TcpStream>,
-    ) -> Option<HttpStateMachine> {
+        expect: ExpectProxyProtocol<N::Stream>,
+    ) -> Option<HttpStateMachine<N::Stream>> {
         debug!("{} switching to HTTP", log_context!(self));
         match expect
             .addresses
@@ -410,11 +424,9 @@ impl HttpSession {
                     public_address,
                     expect.container_frontend_timeout,
                 );
-                let front_stream = SessionTcpStream::new(
-                    expect.frontend,
-                    setup.context.session_ulid,
-                    Some(session_address),
-                );
+                let front_stream = expect
+                    .frontend
+                    .named(setup.context.session_ulid, Some(session_address));
                 let Some(mut mux) = setup.http1(front_stream, expect.request_id) else {
                     error!(
                         "{} expect upgrade failed: could not create stream",
@@ -468,7 +480,10 @@ impl HttpSession {
     /// No TLS metadata is stamped, so `tls_alpn` / `tls_server_name` stay
     /// `None` and the context's protocol stays `Protocol::HTTP` (scheme,
     /// `X-Forwarded-Proto` and `Forwarded: proto` all read `http`).
-    fn upgrade_sniff(&mut self, sniff: H2cPrefaceSniff) -> Option<HttpStateMachine> {
+    fn upgrade_sniff(
+        &mut self,
+        sniff: H2cPrefaceSniff<N::Stream>,
+    ) -> Option<HttpStateMachine<N::Stream>> {
         let verdict = sniff.verdict;
         debug!(
             "{} preface sniff decided {:?}, switching to the mux",
@@ -491,11 +506,9 @@ impl HttpSession {
             sniff.public_address,
             sniff.container_frontend_timeout,
         );
-        let front_stream = SessionTcpStream::new(
-            sniff.frontend,
-            setup.context.session_ulid,
-            sniff.session_address,
-        );
+        let front_stream = sniff
+            .frontend
+            .named(setup.context.session_ulid, sniff.session_address);
         let mux = if verdict == Some(PrefaceVerdict::H2) {
             setup.http2(front_stream)
         } else {
@@ -556,9 +569,9 @@ impl HttpSession {
         }
     }
 
-    fn upgrade_mux(&mut self, mux: MuxClear) -> Option<HttpStateMachine> {
+    fn upgrade_mux(&mut self, mux: MuxClear<N::Stream>) -> Option<HttpStateMachine<N::Stream>> {
         debug!("{} mux switching to ws", log_context!(self));
-        let proxy: Rc<RefCell<dyn L7Proxy>> = self.proxy.clone();
+        let proxy: Rc<RefCell<dyn L7Proxy<Named<N>>>> = self.proxy.clone();
         let pipe = match Pipe::from_mux(mux, Protocol::HTTP, &proxy) {
             Ok(pipe) => pipe,
             Err(error) => {
@@ -581,8 +594,8 @@ impl HttpSession {
 
     fn upgrade_websocket(
         &self,
-        ws: Pipe<SessionTcpStream, HttpListener>,
-    ) -> Option<HttpStateMachine> {
+        ws: Pipe<Named<N>, HttpListener, N::Stream>,
+    ) -> Option<HttpStateMachine<N::Stream>> {
         // what do we do here?
         error!(
             "{} upgrade called on WS, this should not happen",
@@ -592,7 +605,7 @@ impl HttpSession {
     }
 }
 
-impl ProxySession for HttpSession {
+impl<N: Network<Stream: HttpStream> + 'static> ProxySession for HttpSession<N> {
     fn close(&mut self) {
         if self.has_been_closed {
             return;
@@ -1085,22 +1098,24 @@ impl L7ListenerHandler for HttpListener {
     }
 }
 
-pub struct HttpProxy {
+/// The HTTP listeners of a worker, their clusters and what a session shares with the
+/// others, on the network `N`: the sockets of the kernel for a worker.
+pub struct HttpProxy<N: Network = Registry> {
     backends: Rc<RefCell<BackendMap>>,
     clusters: HashMap<ClusterId, Cluster>,
     listeners: HashMap<Token, Rc<RefCell<HttpListener>>>,
     pool: Rc<RefCell<Pool>>,
-    registry: Registry,
+    registry: N,
     sessions: Rc<RefCell<SessionManager>>,
 }
 
-impl HttpProxy {
+impl<N: Network> HttpProxy<N> {
     pub fn new(
-        registry: Registry,
+        registry: N,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
         backends: Rc<RefCell<BackendMap>>,
-    ) -> HttpProxy {
+    ) -> HttpProxy<N> {
         HttpProxy {
             backends,
             clusters: HashMap::new(),
@@ -1198,30 +1213,6 @@ impl HttpProxy {
         self.listeners.get(token).cloned()
     }
 
-    pub fn remove_listener(&mut self, remove: RemoveListener) -> Result<(), ProxyError> {
-        let len = self.listeners.len();
-        let remove_address = remove.listener_key();
-        // Close the sockets first: a session still holding the listener
-        // object would keep an open socket alive past the map entry.
-        for listener in self.listeners.values() {
-            let mut listener = listener.borrow_mut();
-            if listener.is(&remove_address) {
-                listener.close_sockets(&self.registry);
-            }
-        }
-        self.listeners
-            .retain(|_, l| !l.borrow().is(&remove_address));
-
-        if self.listeners.len() == len {
-            info!(
-                "{} no HTTP listener to remove at {}",
-                log_module_context!(),
-                remove_address
-            );
-        }
-        Ok(())
-    }
-
     /// What this proxy would do with a socket handed to
     /// [`activate_listener`](Self::activate_listener) for `addr`. See
     /// [`crate::InheritedSocketFate`].
@@ -1240,26 +1231,6 @@ impl HttpProxy {
             Some(listener) if listener.borrow().active => InheritedSocketFate::Refused,
             Some(_) => InheritedSocketFate::Adopted,
         }
-    }
-
-    pub fn activate_listener(
-        &self,
-        addr: &ListenerKey,
-        tcp_listener: Option<MioTcpListener>,
-    ) -> Result<Token, ProxyError> {
-        let listener = self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(addr))
-            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
-
-        listener
-            .borrow_mut()
-            .activate(&self.registry, tcp_listener)
-            .map_err(|listener_error| ProxyError::ListenerActivation {
-                address: addr.address,
-                listener_error,
-            })
     }
 
     /// The slab token reserved for the listener at `address`, if this proxy
@@ -1481,6 +1452,53 @@ impl HttpProxy {
             }
         }
         result
+    }
+}
+
+/// What opens and closes the sockets that a listener accepts on.
+impl HttpProxy {
+    pub fn remove_listener(&mut self, remove: RemoveListener) -> Result<(), ProxyError> {
+        let len = self.listeners.len();
+        let remove_address = remove.listener_key();
+        // Close the sockets first: a session still holding the listener
+        // object would keep an open socket alive past the map entry.
+        for listener in self.listeners.values() {
+            let mut listener = listener.borrow_mut();
+            if listener.is(&remove_address) {
+                listener.close_sockets(&self.registry);
+            }
+        }
+        self.listeners
+            .retain(|_, l| !l.borrow().is(&remove_address));
+
+        if self.listeners.len() == len {
+            info!(
+                "{} no HTTP listener to remove at {}",
+                log_module_context!(),
+                remove_address
+            );
+        }
+        Ok(())
+    }
+
+    pub fn activate_listener(
+        &self,
+        addr: &ListenerKey,
+        tcp_listener: Option<MioTcpListener>,
+    ) -> Result<Token, ProxyError> {
+        let listener = self
+            .listeners
+            .values()
+            .find(|listener| listener.borrow().is(addr))
+            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
+
+        listener
+            .borrow_mut()
+            .activate(&self.registry, tcp_listener)
+            .map_err(|listener_error| ProxyError::ListenerActivation {
+                address: addr.address,
+                listener_error,
+            })
     }
 
     pub fn soft_stop(&mut self) -> Result<(), ProxyError> {
@@ -2135,7 +2153,23 @@ impl ProxyConfiguration for HttpProxy {
 
     fn create_session(
         &mut self,
-        mut frontend_sock: TcpStream,
+        frontend_sock: TcpStream,
+        peer: SocketAddr,
+        listener_token: ListenToken,
+        wait_time: Duration,
+        proxy: Rc<RefCell<Self>>,
+    ) -> Result<(), AcceptError> {
+        self.open_session(frontend_sock, peer, listener_token, wait_time, proxy)
+    }
+}
+
+impl<N: Network<Stream: HttpStream> + 'static> HttpProxy<N> {
+    /// Start the session of `frontend_sock`, which the listener behind
+    /// `listener_token` accepted from `peer`. See
+    /// [`ProxyConfiguration::create_session`], which only takes a socket of the kernel.
+    pub fn open_session(
+        &mut self,
+        mut frontend_sock: N::Stream,
         peer: SocketAddr,
         listener_token: ListenToken,
         wait_time: Duration,
@@ -2227,7 +2261,7 @@ impl ProxyConfiguration for HttpProxy {
     }
 }
 
-impl L7Proxy for HttpProxy {
+impl<N: Network<Stream: HttpStream> + 'static> L7Proxy<Named<N>> for HttpProxy<N> {
     fn kind(&self) -> ListenerType {
         ListenerType::Http
     }
@@ -2237,17 +2271,18 @@ impl L7Proxy for HttpProxy {
         session: Ulid,
         address: SocketAddr,
         unix_path: Option<&str>,
-    ) -> Result<SessionTcpStream, std::io::Error> {
-        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    ) -> Result<Named<N>, std::io::Error> {
+        let stream = self.registry.dial(address, unix_path)?;
+        Ok(stream.named(session, Some(address)))
     }
 
     fn register_socket(
         &self,
-        source: &mut SessionTcpStream,
+        source: &mut Named<N>,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(&mut source.stream, token, interest)
+        self.registry.register(source.as_mut(), token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {
@@ -3289,6 +3324,129 @@ mod tests {
             .read_exact(&mut received)
             .expect("the client must get its 101 and what the backend said");
         assert_eq!(received, mux::test_support::SWITCH);
+    }
+
+    /// A session needs nothing from the kernel. On a network held in memory it reads
+    /// the PROXY protocol header of its client, sees that no HTTP/2 preface follows,
+    /// dials its backend, relays both ways, and gives the backend's token back when it
+    /// closes.
+    #[test]
+    fn a_session_runs_on_a_network_held_in_memory() {
+        use crate::{
+            protocol::proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
+            transport::{MemoryNetwork, MemoryTransport},
+        };
+
+        let crate::testing::ServerParts {
+            sessions,
+            pool,
+            backends,
+            ..
+        } = crate::testing::prebuild_server(4, 16_384, false)
+            .expect("test server parts must build");
+        let address = SocketAddress::new_v4(192, 0, 2, 1, 80);
+        let backend_address = SocketAddr::from(([192, 0, 2, 2], 80));
+        let backend = crate::backends::Backend::new("memory-0", backend_address, None, None, None);
+        backends.borrow_mut().add_backend("memory", backend);
+        let listener_token = sessions
+            .borrow_mut()
+            .insert_listener_slot(Protocol::HTTPListen);
+        let held_pool = Rc::downgrade(&pool);
+        let mut proxy = HttpProxy::new(MemoryNetwork, sessions.clone(), pool, backends.clone());
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test listener config must build");
+        proxy
+            .add_listener(config, listener_token)
+            .expect("test listener must register");
+        proxy
+            .add_http_frontend(RequestHttpFrontend {
+                cluster_id: Some("memory".to_owned()),
+                address,
+                hostname: "memory.test".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            })
+            .expect("test frontend must register");
+        let listener = proxy
+            .get_listener(&listener_token)
+            .expect("the listener was just added");
+
+        let balancer = SocketAddr::from(([203, 0, 113, 1], 443));
+        let client = SocketAddr::from(([198, 51, 100, 1], 40_000));
+        let header = HeaderV2::new(Command::Proxy, client, address.into());
+        let mut arrived = ProxyProtocolHeader::V2(header).into_bytes();
+        arrived.extend_from_slice(b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n");
+        let front_token = Token(sessions.borrow().slab.vacant_key());
+        let session = HttpSession::new(
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            true,
+            true,
+            listener,
+            held_pool,
+            Rc::new(RefCell::new(proxy)),
+            backends,
+            address.into(),
+            MemoryTransport {
+                arrived,
+                room: 4_096,
+                peer: Some(balancer),
+                ..Default::default()
+            },
+            balancer,
+            front_token,
+            Duration::ZERO,
+        )
+        .expect("test session must build");
+        let session = Rc::new(RefCell::new(session));
+        sessions.borrow_mut().slab.insert(session.clone());
+
+        /// The session's connection to its backend, and the token it has.
+        fn backend_of(session: &mut HttpSession<MemoryNetwork>) -> (Token, &mut MemoryTransport) {
+            let HttpStateMachine::Mux(mux) = &mut session.state else {
+                panic!("a session whose request is on its way has a mux");
+            };
+            let backend = mux.router.backends.iter_mut().next();
+            let (token, connection) = backend.expect("the session dialed");
+            (*token, connection.socket_handler_mut())
+        }
+        let stays_open = |token: Token, events: Ready| {
+            let shared = session.clone();
+            let mut session = session.borrow_mut();
+            session.update_readiness(token, events);
+            !session.ready(shared)
+        };
+        let both = Ready::READABLE | Ready::WRITABLE;
+        assert!(stays_open(front_token, both));
+        let (back_token, _) = backend_of(&mut session.borrow_mut());
+        assert!(stays_open(back_token, Ready::WRITABLE));
+        {
+            let mut session = session.borrow_mut();
+            let (_, backend) = backend_of(&mut session);
+            let request = String::from_utf8_lossy(&backend.sent);
+            assert!(request.starts_with("GET / HTTP/1.1\r\nHost: memory.test\r\n"));
+            assert!(
+                request.contains("X-Forwarded-For: 198.51.100.1\r\n"),
+                "the client is the one of the PROXY protocol header: {request}"
+            );
+            backend.arrived = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong".to_vec();
+        }
+        assert!(stays_open(back_token, both));
+        {
+            let mut session = session.borrow_mut();
+            let response = String::from_utf8_lossy(&session.state.front_socket().sent).into_owned();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.ends_with("\r\n\r\npong"), "{response}");
+        }
+
+        session.borrow_mut().close();
+        assert!(
+            !sessions.borrow().slab.contains(back_token.0),
+            "a closed session gives the backend's token back"
+        );
     }
 
     /// A closed session issues no `EPOLL_CTL_DEL` for its front socket: the

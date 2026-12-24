@@ -690,11 +690,11 @@ impl Transport for Link {
     }
 }
 
-/// The proxy that a multiplexer runs in: an [`HttpProxy`] on the simulated network.
+/// The proxy of the sessions, and what its connects tell the harness.
 struct Proxy {
     network: SimNetwork,
     world: Rc<RefCell<World>>,
-    http: HttpProxy,
+    http: HttpProxy<SimNetwork>,
 }
 
 impl L7Proxy<SimStream> for Proxy {
@@ -702,15 +702,15 @@ impl L7Proxy<SimStream> for Proxy {
         self.http.kind()
     }
 
-    fn dial(&self, _: Ulid, to: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
-        let stream = self.network.dial(to, unix_path)?;
+    fn dial(&self, id: Ulid, to: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
+        let stream = self.http.dial(id, to, unix_path)?;
         self.network.establish(stream.id());
         self.world.borrow_mut().meet(stream.id());
         Ok(stream)
     }
 
     fn register_socket(&self, to: &mut SimStream, token: Token, on: Interest) -> io::Result<()> {
-        self.network.register(to, token, on)
+        self.http.register_socket(to, token, on)
     }
 
     fn add_session(&self, session: SharedSession) -> Token {
@@ -771,8 +771,6 @@ struct Session {
     state: State,
     metrics: SessionMetrics,
     proxy: Rc<RefCell<Proxy>>,
-    /// The same one, for a pipe: it does not ask for connections any more.
-    http: Rc<RefCell<HttpProxy>>,
     /// How long a soft stop leaves to a pipe.
     drain: Option<Duration>,
     seen: Rc<Cell<Seen>>,
@@ -869,7 +867,7 @@ impl ProxySession for Session {
             let metrics = &mut self.metrics;
             let result = match &mut self.state {
                 State::Mux(mux) => mux.ready(session.clone(), self.proxy.clone(), metrics),
-                State::Pipe(pipe) => pipe.ready(session.clone(), self.http.clone(), metrics),
+                State::Pipe(pipe) => pipe.ready(session.clone(), self.proxy.clone(), metrics),
                 State::Between => unreachable!("a session ends with its upgrade"),
             };
             match result {
@@ -915,7 +913,7 @@ impl ProxySession for Session {
             }
             State::Pipe(pipe) => {
                 pipe.cancel_timeouts();
-                pipe.close(self.http.clone(), metrics);
+                pipe.close(self.proxy.clone(), metrics);
                 mux::shutdown_write(pipe.front_transport(), false)
             }
             // The two connections went with the multiplexer.
@@ -1086,7 +1084,6 @@ struct Worker {
     world: Rc<RefCell<World>>,
     handshake: Handshake,
     proxy: Rc<RefCell<Proxy>>,
-    http: Rc<RefCell<HttpProxy>>,
     listener: Rc<RefCell<HttpListener>>,
     pool: Rc<RefCell<Pool>>,
     backends: Rc<RefCell<BackendMap>>,
@@ -1206,7 +1203,6 @@ impl Worker {
             state: State::Mux(Box::new(setup.http1(link, name).expect("a buffer"))),
             metrics: SessionMetrics::new(None),
             proxy: Rc::clone(&self.proxy),
-            http: Rc::clone(&self.http),
             drain: self.drain,
             seen,
             body,
@@ -1842,13 +1838,12 @@ impl Model for Worker {
             backends.add_backend(host, backend);
         }
         let backends = Rc::new(RefCell::new(backends));
-        let proxy = || {
-            let poll = mio::Poll::new().expect("a poll");
-            let registry = poll.registry().try_clone().expect("a registry");
-            let (sessions, pool) = (Rc::clone(&sessions), Rc::clone(&pool));
-            HttpProxy::new(registry, sessions, pool, Rc::clone(&backends))
-        };
-        let mut http = proxy();
+        let mut http = HttpProxy::new(
+            network.clone(),
+            Rc::clone(&sessions),
+            Rc::clone(&pool),
+            Rc::clone(&backends),
+        );
         let address: SocketAddr = LISTENER.into();
         let config_of_listener = HttpListenerConfig {
             address: address.into(),
@@ -1886,7 +1881,6 @@ impl Model for Worker {
                 world: Rc::clone(&world),
                 http,
             })),
-            http: Rc::new(RefCell::new(proxy())),
             network,
             world,
             listener,
