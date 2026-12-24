@@ -1,0 +1,132 @@
+# What the first bytes of a cleartext connection say about its protocol moves
+# from `sozu-lib` to `kawa`, with its tests. The stage that peeks these bytes,
+# and the tests that drive it over a socket, stay in `sozu-lib`.
+#
+# The edits of `Connection`, `Upgrade` and trailers move in the same PR, but the
+# tests that hold them drive `HttpContext` and stay in `sozu-lib`.
+
+[[moved]]
+from = "sozu_lib::protocol::h2c::tests::full_preface_is_h2"
+to = "kawa::protocol::h2::parser::tests::full_preface_is_h2"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`classify_preface` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::h2c::tests::preface_followed_by_settings_is_h2"
+to = "kawa::protocol::h2::parser::tests::preface_followed_by_settings_is_h2"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`classify_preface` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::h2c::tests::every_strict_prefix_needs_more"
+to = "kawa::protocol::h2::parser::tests::every_strict_prefix_needs_more"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`classify_preface` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::h2c::tests::a_divergence_at_any_byte_is_http1"
+to = "kawa::protocol::h2::parser::tests::a_divergence_at_any_byte_is_http1"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`classify_preface` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::h2c::tests::http1_requests_are_http1"
+to = "kawa::protocol::h2::parser::tests::http1_requests_are_http1"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`classify_preface` moves to `kawa`"
+
+# The edits of a response head move from `sozu-lib` to `kawa`, with their tests.
+#
+# Interim responses, the statuses without content and the framing HTTP/1.1
+# cannot carry move in the same PR. The tests of the initial state that hold
+# them drive the multiplexer and stay in `sozu-lib`.
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_delete_skips_elided_blocks"
+to = "kawa::protocol::edit::tests::test_response_edit_delete_skips_elided_blocks"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_delete_then_set_replaces"
+to = "kawa::protocol::edit::tests::test_response_edit_delete_then_set_replaces"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_offsets_with_elided_headers"
+to = "kawa::protocol::edit::tests::test_response_edit_offsets_with_elided_headers"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_if_absent_inserts_when_absent"
+to = "kawa::protocol::edit::tests::test_response_edit_set_if_absent_inserts_when_absent"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_if_absent_skips_when_present"
+to = "kawa::protocol::edit::tests::test_response_edit_set_if_absent_skips_when_present"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_inserts_when_absent"
+to = "kawa::protocol::edit::tests::test_response_edit_set_inserts_when_absent"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::mux::shared::tests::test_response_edit_set_replaces_existing_header"
+to = "kawa::protocol::edit::tests::test_response_edit_set_replaces_existing_header"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`apply_response_header_edits` moves to `kawa`"
+
+# What a server may read in a request target, and the method, move from
+# `sozu-lib` to `kawa`, with the tests that need nothing of the router.
+#
+# The tests that enumerate the readings against a reference share it with those
+# of the router: they stay in `sozu-lib` and call `kawa`.
+
+[[moved]]
+from = "sozu_lib::router::canonical_path::tests::table_of_canonical_forms"
+to = "kawa::protocol::path::tests::table_of_canonical_forms"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the readings of a path move to `kawa`"
+
+[[moved]]
+from = "sozu_lib::router::canonical_path::tests::table_of_decodings"
+to = "kawa::protocol::path::tests::table_of_decodings"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "the readings of a path move to `kawa`"
+
+[[moved]]
+from = "sozu_lib::router::canonical_path::tests::only_a_path_that_starts_with_a_slash_is_routable"
+to = "kawa::protocol::target::tests::only_a_path_that_starts_with_a_slash_is_routable"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`is_routable` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::kawa_h1::parser::custom_method_does_not_assume_utf8"
+to = "kawa::protocol::method::tests::custom_method_does_not_assume_utf8"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`Method` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::kawa_h1::parser::custom_method_debug_is_bounded"
+to = "kawa::protocol::method::tests::custom_method_debug_is_bounded"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`Method` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::kawa_h1::parser::lowercase_verb_is_custom_and_not_idempotent"
+to = "kawa::protocol::method::tests::lowercase_verb_is_custom_and_not_idempotent"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`Method` moves to `kawa`"
+
+[[moved]]
+from = "sozu_lib::protocol::kawa_h1::parser::canonical_verbs_keep_their_variant"
+to = "kawa::protocol::method::tests::canonical_verbs_keep_their_variant"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "`Method` moves to `kawa`"
