@@ -95,6 +95,7 @@ paw = "^1.0.0"
 pool = "^0.1.4"
 poule = { version = "^2.3.8", path = "crates/poule" }
 prettytable-rs = { version = "^0.10.0", default-features = false }
+proc-macro2 = "^1.0.107"
 prometheus = "^0.14.0"
 prost = "^0.14.6"
 prost-build = "^0.14.6"

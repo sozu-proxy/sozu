@@ -5647,6 +5647,7 @@ dependencies = [
  "nom 8.0.0",
  "openssl",
  "poule",
+ "proc-macro2",
  "quickcheck",
  "rand 0.10.5",
  "rcgen",
