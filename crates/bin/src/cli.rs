@@ -3527,6 +3527,28 @@ mod tests {
             Some(32)
         );
     }
+
+    /// `--config` is the file of Sōzu: the help of the exporter named it for
+    /// the exporter's own.
+    #[cfg(all(feature = "connector-pulsar", feature = "exporter-pulsar"))]
+    #[test]
+    fn the_help_of_a_service_names_the_option_of_its_file() {
+        use clap::Parser;
+
+        for (service, option) in [
+            ("exporter", "--exporter-config"),
+            ("connector", "--connector-config"),
+        ] {
+            let help = super::Args::try_parse_from(["sozu", service, "pulsar", "--help"])
+                .expect_err("a help text")
+                .to_string();
+
+            assert!(help.contains(option), "got {help}");
+            for note in ["the exporter's own `--config`", "clap"] {
+                assert!(!help.contains(note), "got {help}");
+            }
+        }
+    }
 }
 
 /// Exporters available in this build. One variant per `exporter-*` feature.
@@ -3536,23 +3558,24 @@ pub enum ExporterCmd {
     /// Read the dedicated events socket and publish every backend state
     /// change to a Pulsar topic.
     ///
-    /// Needs `events_socket` set in the Sōzu configuration this command is
-    /// given with the global `-c`; the exporter's own `--config` carries only
-    /// the Pulsar broker, token and topic, in the same `[pulsar]` shape
-    /// `sozu-pulsar-connector` uses.
+    /// Needs `events_socket` set in the Sōzu configuration, which the global
+    /// `-c` names. The file of `--exporter-config` (`-e`) says where to
+    /// publish, in the same `[pulsar]` section as the one of
+    /// `sozu-pulsar-connector`.
     #[clap(name = "pulsar", about = "publish backend events to a Pulsar topic")]
     Pulsar {
         /// Path to the exporter's configuration file: a `[pulsar]` section
-        /// with `url`, `token` and `topic`, plus `[pulsar.retry]`.
-        ///
-        /// Deliberately NOT `--config`: `sozu` already has a global
-        /// `-c/--config` for its own configuration, typed as a `String`, and a
-        /// second `--config` of another type makes clap panic at access time
-        /// with "Mismatch between definition and access of `config`".
-        ///
-        /// The FIELD name matters as much as the flag: clap identifies an
-        /// argument by its field id, so a second field named `config` collides
-        /// with the global one whatever the flag is called.
+        /// with `url`, `token` and `topic`, plus `[pulsar.retry]`, and
+        /// optionally `[sentry]`.
+        //
+        // Deliberately NOT `--config`: `sozu` already has a global
+        // `-c/--config` for its own configuration, typed as a `String`, and a
+        // second `--config` of another type makes clap panic at access time
+        // with "Mismatch between definition and access of `config`".
+        //
+        // The FIELD name matters as much as the flag: clap identifies an
+        // argument by its field id, so a second field named `config` collides
+        // with the global one whatever the flag is called.
         #[clap(short = 'e', long = "exporter-config")]
         exporter_config: PathBuf,
     },
@@ -3570,10 +3593,10 @@ pub enum ConnectorCmd {
     Pulsar {
         /// Path to the connector's configuration file. Omitted, the connector
         /// searches its usual locations, as the standalone binary does.
-        ///
-        /// Named `--connector-config`, not `--config`: clap identifies an
-        /// argument by its field id, and `sozu` already has a global
-        /// `-c/--config` of a different type.
+        //
+        // Named `--connector-config`, not `--config`: clap identifies an
+        // argument by its field id, and `sozu` already has a global
+        // `-c/--config` of a different type.
         #[clap(short = 'n', long = "connector-config")]
         connector_config: Option<PathBuf>,
     },

@@ -9,7 +9,7 @@ You can specify its path by adding to your `config.toml`:
 command_socket = "path/to/your/command_folder/sock"
 ```
 
-A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
+A command writes its own log lines to its standard output, at the `log_level` of the configuration. It never opens `log_target` or `access_logs_target`, which are where the proxy writes: a command typed by root creates no log file and follows no symbolic link there. Only [the two commands for Apache Pulsar](#exchange-with-apache-pulsar), which run as services, write there. `sozu config check` reads the two targets without opening them; what it can and cannot tell of them is in [`configure.md`](configure.md#privacy-note-on-logs-and-retention). It also writes on its standard error the warnings that the proxy logs about its configuration file when it starts, which no other command repeats.
 
 ## Add a cluster with an http and https frontends
 
@@ -482,6 +482,87 @@ prints a line for each event, until it is interrupted:
 main, worker killed, backend=, cluster=, address=, worker=0
 main, worker relaunched, backend=, cluster=, address=, worker=1
 ```
+
+## Exchange with Apache Pulsar
+
+Two commands link Sōzu and a Pulsar topic. `sozu exporter pulsar` publishes the
+health events of the backends to a topic, and `sozu connector pulsar` applies the
+requests it reads from a topic to Sōzu. Both run until they are stopped: give
+each one a unit of its service manager, beside the one of the proxy, with
+`Restart=on-failure`. Both write to the `log_target` of Sōzu's configuration (see
+[`doc/configure.md`](configure.md#privacy-note-on-logs-and-retention)).
+
+A default build has neither. Ask for the ones you need:
+
+```bash
+cargo build -p sozu --release --locked --features exporter-pulsar,connector-pulsar
+```
+
+### Publish the events of the backends
+
+Set `events_socket` in the configuration of Sōzu, and write a file for the
+exporter:
+
+```toml
+[pulsar]
+url = "pulsar+ssl://pulsar.example.com:6651"
+token = "..."
+# The topic that receives the events
+topic = "persistent://tenant/namespace/sozu-events"
+
+# In milliseconds. The two backoff durations are also the shortest and the longest
+# wait between two attempts to connect to the events socket.
+[pulsar.retry]
+timeout = 30_000
+keep-alive = 600_000
+min-backoff-duration = 100
+max-backoff-duration = 10_000
+max-retries = 15
+
+# Optional: report the errors to Sentry
+# [sentry]
+# dsn = "https://key@sentry.example.com/1"
+# environment = "production"
+```
+
+The section `[pulsar]` takes the same keys as the one of the connector, those for
+[the certificate of the broker](../crates/connectors/pulsar/README.md#broker-tls)
+included.
+
+```bash
+sozu --config /etc/sozu/config.toml exporter pulsar --exporter-config /etc/sozu/exporter.toml
+```
+
+Each message is a `BackendEvent` of `crates/command/src/command.proto`, and its
+key is the cluster, which keeps the events of one cluster in order.
+[`doc/health_checks.md`](health_checks.md#the-dedicated-events-socket) lists the
+events and what they carry.
+
+- While Sōzu is stopped, the exporter logs one warning and tries again until the
+  socket is there. What happens meanwhile is not published.
+- When the events come faster than Pulsar takes them, Sōzu drops some rather than
+  wait. The exporter logs how many are missing.
+- When it loses the broker, or cannot reach it at its start, the exporter logs an
+  error and exits with code 1. The events that come before it runs again are not
+  published.
+
+### Apply requests from a topic
+
+This is the connector of `crates/connectors/pulsar`, in the binary of Sōzu.
+[Its README](../crates/connectors/pulsar/README.md) says how it batches and
+acknowledges the messages, what it does when it loses the broker, and what the
+keys mean; start from its
+[`example.config.toml`](../crates/connectors/pulsar/example.config.toml), where
+`configuration`, in the section `[sozu]`, is the path of Sōzu's configuration.
+
+```bash
+sozu --config /etc/sozu/config.toml connector pulsar --connector-config /etc/sozu/pulsar.toml
+```
+
+A message is a `Request` of `crates/command/src/command.proto`. Whoever can
+publish to the topic configures the proxy. The connector has to run on the
+machine of Sōzu, which reads each batch from a file, and under an account that
+may use the command socket.
 
 ## Live operator TUI (`sozu top`)
 
