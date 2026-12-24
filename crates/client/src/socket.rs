@@ -2,11 +2,17 @@
 //!
 //! This module provides helpers to interact with Unix sockets
 
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use mio::net::UnixStream;
 use tokio::time::sleep;
 use tracing::{debug, trace};
+
+use crate::transport::{Transport, UnixTransport};
 
 // -----------------------------------------------------------------------------
 // Error
@@ -20,10 +26,18 @@ pub enum Error {
 // -----------------------------------------------------------------------------
 // helpers
 
-#[tracing::instrument]
+#[expect(clippy::ptr_arg, reason = "the published signature")]
 pub async fn connect(path: &PathBuf) -> Result<UnixStream, Error> {
+    connect_over(&UnixTransport, path).await
+}
+
+#[tracing::instrument(name = "connect", skip(transport))]
+pub(crate) async fn connect_over<T: Transport>(
+    transport: &T,
+    path: &Path,
+) -> Result<T::Stream, Error> {
     loop {
-        return match UnixStream::connect(path) {
+        return match transport.connect(path) {
             Ok(stream) => {
                 debug!(
                     path = path.display().to_string(),

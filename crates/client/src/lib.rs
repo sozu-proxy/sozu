@@ -19,11 +19,15 @@ use tokio::{
 };
 use tracing::trace;
 
-use crate::channel::{ConnectionManager, ConnectionProperties};
+use crate::{
+    channel::{ConnectionManager, ConnectionProperties},
+    transport::{Transport, UnixTransport},
+};
 
 pub mod channel;
 pub mod config;
 pub mod socket;
+pub mod transport;
 #[cfg(feature = "unpooled")]
 pub mod unpooled;
 
@@ -100,13 +104,13 @@ pub trait Sender {
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
-pub struct Client {
-    pool: Pool<ConnectionManager>,
+pub struct Client<T: Transport = UnixTransport> {
+    pool: Pool<ConnectionManager<T>>,
     request_timeout: Duration,
 }
 
 #[async_trait::async_trait]
-impl Sender for Client {
+impl<T: Transport> Sender for Client<T> {
     type Error = Error;
 
     #[tracing::instrument(skip_all)]
@@ -120,7 +124,7 @@ impl Sender for Client {
     }
 }
 
-impl Client {
+impl<T: Transport> Client<T> {
     async fn send_inner(&self, request: RequestType) -> Result<Response, Error> {
         trace!("Retrieve a connection to Sōzu's socket");
         let mut conn = self
@@ -198,9 +202,9 @@ impl Client {
             .await
     }
 
-    async fn run_with_timeout<T, F>(&self, operation: F) -> Result<T, Error>
+    async fn run_with_timeout<R, F>(&self, operation: F) -> Result<R, Error>
     where
-        F: Future<Output = Result<T, Error>>,
+        F: Future<Output = Result<R, Error>>,
     {
         timeout(self.request_timeout, operation)
             .await
@@ -208,9 +212,9 @@ impl Client {
     }
 }
 
-impl From<Pool<ConnectionManager>> for Client {
+impl<T: Transport> From<Pool<ConnectionManager<T>>> for Client<T> {
     #[tracing::instrument(skip_all)]
-    fn from(pool: Pool<ConnectionManager>) -> Self {
+    fn from(pool: Pool<ConnectionManager<T>>) -> Self {
         Self {
             pool,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -218,14 +222,16 @@ impl From<Pool<ConnectionManager>> for Client {
     }
 }
 
-impl Client {
+impl<T: Transport> Client<T> {
     /// Set the absolute deadline applied to every later request.
     #[must_use]
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
         self
     }
+}
 
+impl Client {
     #[tracing::instrument]
     pub async fn try_new(opts: ConnectionProperties) -> Result<Self, Error> {
         let pool = Pool::builder()
