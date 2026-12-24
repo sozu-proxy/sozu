@@ -232,8 +232,9 @@ You can build the image by doing:
 
     docker build -t sozu .
 
-There's also the [clevercloud/sozu](https://hub.docker.com/r/clevercloud/sozu/) image
-following the master branch (outdated).
+Images are also published on [Docker Hub](https://hub.docker.com/r/clevercloud/sozu/):
+`clevercloud/sozu:<VERSION>` and `clevercloud/sozu:latest` for a stable release, and
+`clevercloud/sozu:<commit hash>` for a push to `main`. A release candidate has no image.
 
 Run it with the command:
 
@@ -275,7 +276,7 @@ To use `sozu` CLI from the host with the docker container you have to bind `/run
 
     docker run -v /run/sozu:/run/sozu sozu
 
-To change the path of the configuration socket, modify the `command_socket` option in the configuration file (default value is `/var/lib/sozu/sock`).
+To change the path of the configuration socket, modify the `command_socket` option in the configuration file (the image sets it to `/run/sozu/sozu.sock`).
 
 ### Provide an initial configuration state
 
