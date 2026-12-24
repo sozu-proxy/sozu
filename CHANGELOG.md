@@ -407,6 +407,12 @@
 
 - A backend that refuses a large upload no longer freezes the client's HTTP/2 connection. One buffer holds what Sōzu has read of a request body and no backend has taken, and Sōzu stops reading the connection while that buffer is full. When the backend had answered, with a 413 say, and closed, or when a timeout had answered in its place, nothing emptied the buffer any more: every other request of the connection waited behind the upload until `front_timeout` closed it, 60 s later by default. So did the answer itself when it needed a WINDOW_UPDATE to leave. Sōzu now drops what is left of such an upload and reads on.
 
+<!-- changelog-slot:empty-data-frame -->
+
+### Fixed
+
+- An HTTP/1.1 client that sends its next request right behind the response of an HTTP/2 backend has its answer. A server that streams a body often ends it with an empty DATA frame, a little after the content. The client has its `Content-Length` octets by then, and a request that reached Sōzu in between was never read: the client waited until `front_timeout` closed the connection.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

@@ -24,7 +24,9 @@ use crate::{
 ///
 /// The content of a chunked message gets the framing of a chunk too, for
 /// [`crate::h1::BlockConverter`]; the HTTP/2 converter leaves it out. An empty
-/// content gets none: a chunk of length 0 would end the body (RFC 9112 §7.1).
+/// content adds no block. As a chunk of length 0 it would end the body (RFC 9112
+/// §7.1), and in any message a block without a byte to send is never consumed:
+/// the message would not be complete once the rest of it has left.
 pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: usize) {
     debug_assert!(
         content.start as usize + content.len() <= wire_len,
@@ -38,7 +40,10 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
     // The head moves over the padding as well, or the next frame would read it.
     content.start = content.start.saturating_add(kawa.storage.head as u32);
     kawa.storage.head += wire_len;
-    let chunked = kawa.body_size == BodySize::Chunked && content_len > 0;
+    if content_len == 0 {
+        return;
+    }
+    let chunked = kawa.body_size == BodySize::Chunked;
     if chunked {
         let mut length = Vec::with_capacity(16);
         let _ = write!(length, "{content_len:x}");
@@ -213,6 +218,21 @@ mod tests {
             h1_bytes(&mut kawa),
             b"11\r\n0123456789abcdefg\r\n1\r\n!\r\n0\r\n\r\n"
         );
+    }
+
+    /// A frame without content leaves nothing to send, whatever the framing
+    /// and the padding: the message is complete when what came before has left.
+    #[test]
+    fn an_empty_frame_adds_no_block() {
+        for body_size in [BodySize::Length(4), BodySize::Chunked] {
+            let mut kawa = make_kawa(body_size);
+            for padding in [None, Some(3)] {
+                let (slice, wire_len) = read_data(&mut kawa, b"", padding);
+                push_data(&mut kawa, slice, wire_len);
+                assert_eq!(kawa.storage.head, kawa.storage.end);
+            }
+            assert!(kawa.is_completed(), "{:?}", kawa.blocks);
+        }
     }
 
     /// A payload dropped leaves no block and gives its room back.
