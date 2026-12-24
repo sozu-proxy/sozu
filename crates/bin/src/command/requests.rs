@@ -4248,7 +4248,7 @@ fn validate_authored_tcp_load_metric(
 /// are the same at both; the H2 knob floors are not (sozu#1418).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestOrigin {
-    /// Somebody is stating this value right now — a `sozu ctl` invocation, a
+    /// Somebody is stating this value right now — a `sozu` command, a
     /// raw protobuf request on the command socket, the boot configuration.
     /// An out-of-range knob is a typo, and an error names the key to fix.
     Authored,
@@ -6019,7 +6019,7 @@ fn load_state_from(
                             warn!(
                                 "load_state: keeping a listener whose H2 knob is out of range — \
                                  the workers clamp it to the floor: {}. Correct it with \
-                                 `sozu ctl listener http|https update` (or in the configuration \
+                                 `sozu listener http|https update` (or in the configuration \
                                  file) and save the state again.",
                                 reason
                             );
@@ -10534,7 +10534,7 @@ mod certificate_domain_filter_tests {
     //! })
     //! ```
     //!
-    //! Five of the seven tests below then fail —
+    //! These tests then fail:
     //! `a_wildcard_certificate_answers_a_query_for_a_covered_host`,
     //! `every_listener_answers_with_its_own_certificate`,
     //! `the_query_and_the_stored_names_are_ascii_folded`,
@@ -10542,8 +10542,11 @@ mod certificate_domain_filter_tests {
     //! answer, which is sozu#1383 as filed, and
     //! `a_name_the_resolver_would_refuse_is_skipped_rather_than_indexed`
     //! answers for a name no handshake can reach, because exact equality does
-    //! not care what the trie can host. The two remaining tests stay green under
-    //! that mutation — they guard the fix from over-reaching, not the bug.
+    //! not care what the trie can host.
+    //! `a_wildcard_certificate_stays_fail_closed_outside_the_hosts_it_serves` and
+    //! `an_exact_name_still_answers_and_an_unrelated_host_still_does_not` stay
+    //! green under that mutation: they guard the fix from over-reaching, not the
+    //! bug.
     //!
     //! The worker-side half of the same question is already correct and is
     //! pinned in `crates/lib/src/https.rs`

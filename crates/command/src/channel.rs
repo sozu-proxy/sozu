@@ -1188,7 +1188,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: 
             // bounds an outgoing frame against the *writer's* ceiling, and the
             // two configurations shipped here already disagree tenfold
             // (`crates/bin/config.toml` 163_840, `os-build/config.toml` 1_638_400).
-            // A `sozu ctl --config` pointed at one while the supervisor was
+            // A `sozu --config` command pointed at one while the supervisor was
             // started from the other, or two binaries built with different
             // `SOZU_CONFIG` defaults (`crates/bin/build.rs`, `crates/bin/src/util.rs`), is
             // all it takes. Closing is still the only correct exit for this

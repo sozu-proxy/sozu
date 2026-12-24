@@ -1869,7 +1869,7 @@ fn tree_rule_key(hostname: &str) -> Option<(String, HostnameForm)> {
 /// `"/\d+/.example.com"` and `"/[^\D]/.example.com"` to
 /// `"/[^\d]/.example.com"`, turning "not a digit" into "a digit", so the
 /// installed rule matched the exact COMPLEMENT of what the operator
-/// wrote while `sozu query frontends` still echoed the original spelling
+/// wrote while `sozu frontend list` still echoed the original spelling
 /// (sozu#1377). `\W`/`\w` and `\S`/`\s` invert the same way.
 ///
 /// The split is the one [`convert_regex_domain_rule`] already makes for
@@ -5527,7 +5527,7 @@ mod tests {
     /// resolve to its inserted rule" — on a control-plane `AddHttpFrontend`
     /// (and again on every `LoadState` replay). In release that assert is
     /// compiled out, so `add_tree_rule` returned `true`, the CLI reported
-    /// OK and `sozu query frontends` listed the route, while the trie never
+    /// OK and `sozu frontend list` listed the route, while the trie never
     /// served it.
     ///
     /// To SEE THIS RED: in the `pos == 0` arm of the dedup loop in
@@ -9054,7 +9054,7 @@ mod tests {
     /// through `domain_lookup_mut`, and that resolver walked a literal
     /// segment through the first regex segment matching it. The rule the
     /// operator wrote for `test4.example.com` was then served for every
-    /// host `/test[0-9]/` matches, while `sozu query frontends` showed
+    /// host `/test[0-9]/` matches, while `sozu frontend list` showed
     /// exactly what was typed.
     ///
     /// `TrieNode::lookup_mut` is key-addressed now: with
@@ -11024,7 +11024,7 @@ mod tests {
     // INVERTS the character class it names -- `\D` is "not a digit",
     // `\d` is "a digit"; `\W`/`\w` and `\S`/`\s` invert the same way --
     // so the stored rule matched the exact COMPLEMENT of what the
-    // operator wrote while `sozu query frontends` still echoed the
+    // operator wrote while `sozu frontend list` still echoed the
     // original spelling.
     //
     // `Pre`/`Post` never carried it: `convert_regex_domain_rule` copies a

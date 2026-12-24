@@ -33,12 +33,12 @@ would be ambiguous. Without `port`, a `unix_path` backend is probed through its 
 > silently runs the default probe instead — `GET <uri>` (`/` when the TOML or
 > CLI left `uri` unset) accepting only 2xx — and marks down every backend that
 > answers 3xx, 404 or 500. That happens with an older worker still running
-> between `sozu upgrade main` and `sozu upgrade worker`; with an older `sozu`
-> CLI that patches a cluster by read-modify-write (`QueryClusterById` →
-> `AddCluster`, as `sozu cluster h2 enable|disable` does), which re-sends the
-> health check without the two fields and so switches it back to that default
-> on every worker; and with an older binary loading a saved state written by a
-> newer one. Downgrading while a cluster uses either field is not supported.
+> while `sozu upgrade` replaces the workers; with an older `sozu` CLI that
+> patches a cluster by read-modify-write (`QueryClusterById` → `AddCluster`, as
+> `sozu cluster h2 enable|disable` does), which re-sends the health check
+> without the two fields and so switches it back to that default on every
+> worker; and with an older binary loading a saved state written by a newer
+> one. Downgrading while a cluster uses either field is not supported.
 
 > **Before setting `port`, upgrade the main process and every worker to 2.3.2,
 > and use the new `sozu` CLI.** `port` is `HealthCheckConfig` field 9, an

@@ -117,11 +117,11 @@ command_socket = "./sozu.sock"
 # events_socket_allowed_gids = [1000]
 
 # initial size in bytes of a command channel's buffers: the supervisor<->worker
-# channels and sozu ctl's own end of the command socket. It does NOT size the main
-# process's end of the command socket, which no key configures -- see
-# doc/configure_admin_ops.md section 5.2. If the message sent to sozu is too large,
-# or the data that sozu must return is too large, the buffer will grow up to
-# max_command_buffer_size. A frame declaring a length above that ceiling is
+# channels and the end of the command socket that a sozu command holds. It does
+# NOT size the main process's end of the command socket, which no key configures
+# -- see doc/configure_admin_ops.md section 5.2. If the message sent to sozu is
+# too large, or the data that sozu must return is too large, the buffer will grow
+# up to max_command_buffer_size. A frame declaring a length above that ceiling is
 # rejected; what happens to the connection afterwards is the subject of
 # sozu-proxy/sozu#1428
 # defaults to 1000000

@@ -78,7 +78,7 @@ by the main process and workers (like the log level):
 | `events_socket_max_readers`   | readers admitted on the events socket at once; beyond it a connection is accepted and immediately closed, so the peer sees EOF rather than a silent backlog. In `1..=256`, default `8`. Each reader owns a channel whose buffer may grow to `max_command_buffer_size`, with its queue behind that, so the two add up per reader: Sōzu warns at startup when `events_socket_max_readers * (max_command_buffer_size + queue budget)` becomes large. | `4` |
 | `events_socket_allowed_uids`  | optional allowlist of POSIX UIDs permitted to connect to the events socket, checked at `accept(2)` via `SO_PEERCRED`. Omitted lets every peer the socket mode admits connect, which is the default. Unlike `command_allowed_uids` this is an *accept-time* gate, because a read-only socket has no request layer to gate instead. An empty list is refused, since it would mean nobody. A peer whose credentials cannot be read is refused while a list is set. Refusals increment `events_socket.refused`. | TOML array of integers, e.g. `[1000]` |
 | `events_socket_allowed_gids`  | the same gate on the peer's primary GID. Both lists, when set, must admit the peer. | TOML array of integers, e.g. `[1000]` |
-| `command_buffer_size`         | initial size, in bytes, of a command channel's two buffers, and the size a grown one shrinks back to. Must not exceed `max_command_buffer_size`; config load is rejected otherwise (`ConfigError::CommandBufferSizeExceedsMax`, sozu-proxy/sozu#1416). It sizes the supervisor↔worker channels and `sozu ctl`'s end of the command socket, but **not** the main process's end: `CommandHub::register_client` passes `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes) instead, which no key configures — see `doc/configure_admin_ops.md` §5.2. Only `max_command_buffer_size` applies there, and below 4096 it clamps: `Channel::new` starts the channel at that ceiling, with a warning, never above. Defaults to `1000000`              |                                           |
+| `command_buffer_size`         | initial size, in bytes, of a command channel's two buffers, and the size a grown one shrinks back to. Must not exceed `max_command_buffer_size`; config load is rejected otherwise (`ConfigError::CommandBufferSizeExceedsMax`, sozu-proxy/sozu#1416). It sizes the supervisor↔worker channels and the end of the command socket that a `sozu` command holds, but **not** the main process's end: `CommandHub::register_client` passes `CLIENT_CHANNEL_INITIAL_BUFFER_SIZE` (4096 bytes) instead, which no key configures — see `doc/configure_admin_ops.md` §5.2. Only `max_command_buffer_size` applies there, and below 4096 it clamps: `Channel::new` starts the channel at that ceiling, with a warning, never above. Defaults to `1000000`              |                                           |
 | `max_command_buffer_size`     | ceiling every command channel buffer may grow to by doubling, **and** the bound a peer-declared message length is rejected against. Unlike the row above, it applies to all three channel kinds — the main process's command-socket client channels included. Defaults to `2000000`. Also the size of the buffer `sozu state load` and the boot-time `saved_state` load parse records with (never below 200 kB), so it bounds the largest saved record, an HTTPS listener with its client CA and CRL contents included.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                           |
 | `worker_count`                | number of workers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |                                           |
 | `worker_automatic_restart`    | if activated, workers that panicked or crashed are restarted (activated by default). When a worker cannot start, the next one waits for a second, then twice as long each time, up to 30 seconds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |                                           |
@@ -776,7 +776,8 @@ sozu frontend https add \
   --address 0.0.0.0:443 \
   --hostname api.example.com \
   --hsts-max-age 31536000 \
-  --hsts-include-subdomains
+  --hsts-include-subdomains \
+  id <my_cluster_id>
 ```
 
 Listener-default patch (replaces the policy for every frontend that inherits from the listener):
@@ -1780,7 +1781,7 @@ refused` at `warn`, and count it — `LoadState` reports
 `load_state: skipped N invalid entries`. Every other entry still applies.
 
 **Delete the duplicate before you upgrade the main process.** A hot main-process
-upgrade (`sozu upgrade main`) does not re-validate the state: the new main
+upgrade (`sozu upgrade`) does not re-validate the state: the new main
 process inherits the serialized state verbatim, so an existing pair arrives
 intact. What happens next depends on the build:
 
@@ -2899,7 +2900,7 @@ also the HPACK decode budget, so `0` refuses *every* request with
 `ENHANCE_YOUR_CALM` — per stream for a header block that fits one HEADERS
 frame, and as a connection `GOAWAY` for one that spans CONTINUATION frames.)
 
-A `0` is refused when the configuration is loaded, refused by `sozu ctl` on a
+A `0` is refused when the configuration is loaded, refused by the command line on a
 listener update, and refused on a raw `AddHttpListener` / `AddHttpsListener`
 sent straight to the command socket, so the value is never silently rewritten.
 Replaying a state file saved before those checks existed is the one exception:
@@ -4769,7 +4770,7 @@ for the request's path or method, `any-suffixed` answers it even when
 Before the fix shipped in the current release, declaring the deeper
 `foo./test[0-9]/.example.com` first made the leftmost
 `/test[0-9]/.example.com` un-addable for as long as the worker lived:
-`sozu frontend http add` reported success and `sozu query frontends` listed it,
+`sozu frontend http add` reported success and `sozu frontend list` listed it,
 but the routing trie never served it, so requests for `test4.example.com`
 missed the route.
 
@@ -4780,7 +4781,7 @@ then commits it to its `ConfigState` before fanning it out to the workers. In a
 release build the worker reported success, so the safety net that reverts an add
 no worker acknowledged never fired — it only triggers when *no* worker answers
 `Ok`. The frontend is therefore recorded in the main process's authoritative
-state, which is exactly why `sozu query frontends` lists it, and that state is
+state, which is exactly why `sozu frontend list` lists it, and that state is
 what is replayed into every worker at launch.
 
 That replay walks the trie hostnames that cross one regex segment in map-key
@@ -4791,7 +4792,7 @@ are created in the order they entered the trie, within one hostname the trie
 rules follow the order they were added, and the `PRE` and `POST` rules follow
 it whatever their hostname, see "Rule order within `PRE` and `POST`".)
 That is why the divergence never survives a restart: it lasts exactly as long as
-the worker that took the adds in the unlucky order. A `sozu worker upgrade`, a
+the worker that took the adds in the unlucky order. A `sozu upgrade --worker`, a
 `sozu upgrade`, an automatic respawn after a worker death, or a full restart all
 heal it, on the fixed build and on an older one alike. Upgrading is simply one
 way to restart, not the thing that activates the route. Re-adding the frontend
@@ -4802,13 +4803,13 @@ instead of reporting success, so nothing was recorded and there is nothing to
 inherit.)
 
 To find the shape before that restart: an HTTP/HTTPS frontend whose hostname
-carries a regex segment, that `sozu query frontends` lists, and that is not
+carries a regex segment, that `sozu frontend list` lists, and that is not
 actually serving traffic. Each one will start routing at the next restart, so
 remove the ones you do not want live — that is the only way to keep them off.
 **Confirm each candidate before deleting it.** That predicate cannot tell a
 route dormant because of this bug from one that is simply idle, and the fact
 that separates them — that a deeper sibling sharing the regex segment was added
-to that worker first — is not recoverable from `sozu query frontends`. A quiet
+to that worker first — is not recoverable from `sozu frontend list`. A quiet
 but healthy route looks identical.
 
 Every branch of an alternation inside a segment is anchored, not just the first
@@ -4880,8 +4881,8 @@ normalisation *whole*, regex source included, and that ASCII-lowercases:
 `/[^\D]/.example.com` as `/[^\d]/.example.com`. Lowercasing an uppercase escape
 **inverts the character class it names** — `\D` is "not a digit", `\d` is "a
 digit" — so the installed rule matched the exact **complement** of what was
-written. It was invisible from configuration: the frontend loads, `sozu query
-frontends` echoes the original spelling, and only the traffic disagrees. A
+written. It was invisible from configuration: the frontend loads, `sozu frontend
+list` echoes the original spelling, and only the traffic disagrees. A
 frontend written `/\D+/.example.com` served `777.example.com` and not
 `abc.example.com`; after this change it serves `abc.example.com` and not
 `777.example.com`. `\W`/`\w` and `\S`/`\s` inverted the same way.
@@ -5710,7 +5711,7 @@ request/response framing pushes the buffer toward back-pressure under load. The
 warning is informational only — operators with a deliberate trade-off can keep
 the value, but the surprise stays visible in the boot log.
 
-## Runtime patch — `sozu listener update`
+## Runtime patch — `sozu listener <protocol> update`
 
 `sozu listener {http,https,tcp} update` patches a live listener **in place**
 without cycling the listening socket. Only the fields you pass are written; all

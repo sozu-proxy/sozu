@@ -367,7 +367,7 @@ that spans CONTINUATION frames.
 
 Every door that *states* a listener configuration refuses an out-of-range knob
 before the clamp can be reached: the configuration file and
-`sozu ctl add listener` via `ConfigError::H2ThresholdBelowMinimum`
+`sozu listener <protocol> add` via `ConfigError::H2ThresholdBelowMinimum`
 (`crates/command/src/config.rs`), `UpdateHttp(s)Listener` via
 `validate_h2_flood_knobs_http`/`_https` (`crates/command/src/state.rs`), and a raw
 protobuf `Add{Http,Https}Listener` sent straight to the command socket via
@@ -396,7 +396,7 @@ The rejection lives on the command-plane paths, not in listener construction:
 knob and clamp it, so an embedder driving the library directly gets the
 fail-safe rather than the error. That is deliberate — the rejection is a policy
 about what an operator may state, and every entry point sozu itself offers
-(the configuration file, `sozu ctl`, the command socket) goes through
+(the configuration file, the command line, the command socket) goes through
 `ListenerBuilder` or `validate_h2_knob_floors`.
 
 ### H2FloodDetector

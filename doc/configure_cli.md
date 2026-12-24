@@ -50,7 +50,7 @@ sozu --config /etc/sozu/config.toml cluster add --id <my_cluster_id> --load-bala
 It won't show anything but you can verify that the cluster has been added successfully by querying sozu:
 
 ```bash
-sozu --config /etc/sozu/config.toml query clusters
+sozu --config /etc/sozu/config.toml cluster list
 ```
 
 Then you need to add a backend:
@@ -335,7 +335,7 @@ sozu --config /etc/sozu/config.toml status
 It will show global statistics about sozu, workers and clusters metrics.
 
 ```bash
-sozu --config /etc/sozu/config.toml query metrics
+sozu --config /etc/sozu/config.toml metrics get
 ```
 
 ## Query certificates
@@ -374,10 +374,10 @@ answers a query for `foo.example.com`. Consequences of that reading:
 - **At most one certificate per HTTPS listener** comes back, because a trie
   lookup resolves to a single entry — the answer is the union over listeners,
   one entry each. A host served by two certificates on the *same* listener
-  therefore reports one of them. The main process does not retain certificate
-  expiry, so it cannot reproduce the worker resolver's longest-lived tie-break
-  and reports a reproducible choice instead; add `--workers` to see the
-  certificate each worker's resolver actually selected.
+  therefore reports one of them: the one that expires last (`expired_at` when
+  it was given, else the end of its validity), and the one added last when they
+  expire together, which is the choice of the workers. Add `--workers` to ask
+  the resolver of each worker, for instance when one may have missed an order.
 - Passing `--fingerprint` and `--domain` together is not a conjunction:
   `--domain` wins and `--fingerprint` is ignored. The one exception is
   `--fingerprint <hex> --domain <host> --workers`, where the worker answers

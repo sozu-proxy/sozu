@@ -1287,7 +1287,7 @@ fn format_tags_to_string(tags: &BTreeMap<String, String>) -> String {
 
 /// Render an HTTPS listener's mTLS client-authentication policy.
 ///
-/// An operator reading `sozu listeners` must be able to tell a listener that
+/// An operator reading `sozu listener list` must be able to tell a listener that
 /// requires a client certificate from one that does not: the two are otherwise
 /// indistinguishable in this table, which is exactly the confusion that turns a
 /// misapplied policy into silent unauthenticated access. The rows are emitted

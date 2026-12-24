@@ -483,7 +483,7 @@ impl<V: Debug + Clone> TrieNode<V> {
                             // check (`router/mod.rs`) then killed the worker
                             // on an `AddHttpFrontend`; in release
                             // `add_tree_rule` returned `true` and
-                            // `sozu query frontends` listed a route the trie
+                            // `sozu frontend list` listed a route the trie
                             // never served -- control plane diverging from
                             // data plane, silently. The reverse insertion
                             // order always worked, which is why the gap
@@ -1039,7 +1039,7 @@ impl<V: Debug + Clone> TrieNode<V> {
                     // `/test[0-9]/.example.com` pushed the exact host's
                     // rule onto the REGEX segment's leaf and the whole
                     // family served it -- a routing leak the operator
-                    // could not see, since `sozu query frontends` showed
+                    // could not see, since `sozu frontend list` showed
                     // exactly what they had typed (sozu#1351). The
                     // request-addressed resolvers (`lookup`,
                     // `lookup_with_path`) are where a literal host is meant

@@ -2664,7 +2664,7 @@ impl<N: Network> HttpsProxy<N> {
         // names (`CertifiedKeyWrapper::try_from`), because that is the
         // only form rustls ever asks it for. An operator query has to
         // ask the same question a handshake does, or
-        // `sozu query certificates --domain Example.COM` reports the
+        // `sozu certificate list --workers --domain Example.COM` reports the
         // certificate missing while the proxy happily serves it.
         let domain_key = domain.to_ascii_lowercase();
         let certificates = self
@@ -5222,7 +5222,7 @@ mod tests {
         );
     }
 
-    /// `sozu query certificates --domain <d>` must ask the resolver the
+    /// `sozu certificate list --workers --domain <d>` must ask the resolver the
     /// same question a TLS handshake asks it.
     ///
     /// The resolver keys its SNI trie on ASCII-lowercased certificate
@@ -5230,7 +5230,7 @@ mod tests {
     /// rustls hands `ResolvesServerCert::resolve` an SNI it has already
     /// lowercased and no other key can ever be looked up at handshake
     /// time. The operator query has to be normalised the same way, or
-    /// `sozu query certificates --domain MiXeD.Example.COM` reports the
+    /// `sozu certificate list --workers --domain MiXeD.Example.COM` reports the
     /// certificate missing while the proxy is serving it on every
     /// handshake for that name.
     ///

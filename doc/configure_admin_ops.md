@@ -279,9 +279,9 @@ refuses while conforming perfectly, and the two `max_command_buffer_size`
 values must therefore be raised in tandem on both ends. The two
 configurations shipped in this repository already disagree tenfold —
 `crates/bin/config.toml` sets `163_840`, `os-build/config.toml` `1_638_400` — so a
-`sozu ctl --config` pointed at one while the supervisor was started from the
+`sozu --config` command pointed at one while the supervisor was started from the
 other overruns it on a large `LoadState`. Two binaries built with different
-`SOZU_CONFIG` defaults diverge the same way: without `--config`, `sozu ctl`
+`SOZU_CONFIG` defaults diverge the same way: without `--config`, a command
 uses the configuration path baked in at build time, and fails outright when
 none was. Closing is still the only correct exit for the end that can
 neither complete nor re-sync the frame, but the repair is to reconcile the

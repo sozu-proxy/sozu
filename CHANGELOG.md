@@ -484,6 +484,7 @@
 - `doc/metrics.md` names the gauge of the buffer pool `sozu.buffer.in_use`, its name since 2.0.0, and says that `sozu.zombies` is a counter. An alert on `sozu.buffer.number` never had data, and one that waits for `sozu.zombies` to come back to 0 never ends.
 - `sozu events` prints the events whatever the `log_level` of the configuration, and `sozu --json events` prints them at all. They were lines of the log of the command: with `log_level = "warn"` or `"error"`, or with `--json`, the command ran on and printed nothing, as if nothing happened to the proxy. An event of a kind that the command does not know is no longer shown as `backend down`.
 - The help of `sozu upgrade` says that the command upgrades the main process, then every worker. It said "the main process OR a specific worker", so nothing announced that all the workers are drained and replaced.
+- The pages name commands that exist. `sozu query clusters`, `sozu query metrics`, `sozu query frontends`, `sozu clusters list`, `sozu events subscribe`, `sozu worker upgrade`, `sozu upgrade main` and `sozu ctl …` are not commands of this version: the pages now give `sozu cluster list`, `sozu metrics get`, `sozu frontend list`, `sozu events` and `sozu upgrade`. `doc/configure_cli.md` also says that `sozu certificate list --domain` chooses between two certificates as the workers do; it said that only `--workers` could tell.
 
 <!-- changelog-slot:crates-directory -->
 

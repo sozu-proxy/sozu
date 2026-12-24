@@ -830,8 +830,8 @@ pub enum ConfigError {
     /// sees which key to fix instead of the mistake being rewritten out from
     /// under them. `UpdateHttp(s)Listener` already refuses the same values via
     /// `validate_h2_flood_knobs_http`/`_https` (`crates/command/src/state.rs`); this
-    /// is the matching gate on the config-file / `sozu ctl add listener` path
-    /// (sozu-proxy/sozu#1418).
+    /// is the matching gate on the path of the config file and of `sozu listener
+    /// <protocol> add` (sozu-proxy/sozu#1418).
     #[error(
         "listener {address}: {key} = {value} is below the minimum of {minimum} the runtime can \
          honour. Below the minimum the value does not relax the limit, it breaks it: the H2 flood \
@@ -1826,7 +1826,7 @@ impl ListenerBuilder {
     ///
     /// `UpdateHttp(s)Listener` has refused these values since the knobs
     /// existed (`validate_h2_flood_knobs_http`/`_https`, `crates/command/src/state.rs`)
-    /// — the config file and `sozu ctl add listener` did not, so the same `0`
+    /// — the config file and `sozu listener <protocol> add` did not, so the same `0`
     /// an operator could not patch in, they could boot with. It reached
     /// `HttpListenerConfig` untouched, and `crates/lib/src/http.rs::get_h2_flood_config`
     /// handed it to the flood detector, whose `check_flood` compares
