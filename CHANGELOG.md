@@ -501,6 +501,7 @@
 - `sozu connector pulsar` and `sozu exporter pulsar` write to the `log_target` of Sōzu's configuration, at its `log_level`, as `doc/configure.md` says. The first wrote to its standard output, at the level `info` whatever `log_level` said, and left the target empty; the second wrote there, but a `file://` target got its lines 4 KiB at a time, so that an error could stay hours out of the file. Each line is now written at once. With `--json` the exporter logged nothing at all; it now logs as without it.
 - `sozu connector pulsar` starts with a `[sentry]` section in its file, as `example.config.toml` has. It stopped with `failed to create a tracing registry`, and wrote the DSN of Sentry to the log. `sozu exporter pulsar` read `[sentry]` and ignored it; it now reports its errors there, and logs the one it stops on, which was printed on the standard error only.
 - `sozu exporter pulsar` says when it cannot connect to the events socket, with a warning when it starts to wait and a line when it is connected. It waited for as long as it took without a word, whether Sōzu was stopped or had no `events_socket`.
+- The Prometheus, Pulsar and PKI connectors no longer write the headers of an HTTP request in the spans of their server, nor, for the Prometheus one, their configuration with the DSN of Sentry. A span goes to Sentry with its fields, and to the log with each line written inside it: a scrape that failed wrote both, an `Authorization` header included.
 
 <!-- changelog-slot:vendored-crates-ci -->
 
