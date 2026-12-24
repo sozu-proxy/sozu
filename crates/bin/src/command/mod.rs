@@ -7,6 +7,8 @@
 //! request state), `requests` (verb dispatch + audit), `upgrade` (binary
 //! reload). Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
+#[cfg(test)]
+mod audit_trail_tests;
 mod paths;
 mod protected;
 mod requests;

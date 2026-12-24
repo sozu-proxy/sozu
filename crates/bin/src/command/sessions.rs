@@ -13,6 +13,7 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     io,
+    ops::Deref,
     os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::Arc,
     time::SystemTime,
@@ -107,22 +108,14 @@ impl ClientSessionSnapshot {
 /// wrapper cannot read, write, or consume its userspace buffers before COMMIT.
 pub struct PausedClientSession<S: ChannelStream = MioUnixStream> {
     channel: PausedChannel<Response, Request, S>,
-    id: ClientId,
-    session_ulid: Ulid,
+    identity: ClientIdentity,
     token: Token,
-    actor_uid: Option<u32>,
-    actor_gid: Option<u32>,
-    actor_pid: Option<i32>,
-    actor_comm: Option<String>,
-    actor_user: Option<String>,
-    socket_path: Arc<str>,
-    connect_ts: SystemTime,
     requires_post_commit_tick: bool,
 }
 
 impl<S: ChannelStream> PausedClientSession<S> {
     pub fn id(&self) -> ClientId {
-        self.id
+        self.identity.id
     }
 
     pub fn token(&self) -> Token {
@@ -155,16 +148,8 @@ impl<S: ChannelStream> PausedClientSession<S> {
     pub fn resume(self) -> ClientSession<S> {
         ClientSession {
             channel: self.channel.resume(),
-            id: self.id,
-            session_ulid: self.session_ulid,
+            identity: self.identity,
             token: self.token,
-            actor_uid: self.actor_uid,
-            actor_gid: self.actor_gid,
-            actor_pid: self.actor_pid,
-            actor_comm: self.actor_comm,
-            actor_user: self.actor_user,
-            socket_path: self.socket_path,
-            connect_ts: self.connect_ts,
             deferred_responses: VecDeque::new(),
             deferred_response_bytes: 0,
             read_again: false,
@@ -172,16 +157,18 @@ impl<S: ChannelStream> PausedClientSession<S> {
     }
 }
 
-/// Track a client from start to finish
-#[derive(Debug)]
-pub struct ClientSession<S: ChannelStream = MioUnixStream> {
-    pub channel: Channel<Response, Request, S>,
+/// Who a client is, apart from its connection: what a line of the audit trail
+/// says of the author of an order.
+///
+/// The task of an order keeps a copy. The order goes on when its client
+/// leaves, and the line that says how it ended still names them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientIdentity {
     pub id: ClientId,
     /// Per-connection ULID generated at accept time. Unlike `id` (a monotonic
     /// accept counter), this survives as a grep-correlation key across every
     /// audit log line a sozu CLI invocation produces.
     pub session_ulid: Ulid,
-    pub token: Token,
     /// UID of the peer process on the unix socket, captured via `SO_PEERCRED`
     /// at accept time. `None` if the peer credentials could not be read
     /// (e.g. non-Linux build or the syscall failed).
@@ -214,6 +201,53 @@ pub struct ClientSession<S: ChannelStream = MioUnixStream> {
     /// in the 30s before the incident"). Stored as `SystemTime` so it
     /// survives across the formatting boundary.
     pub connect_ts: SystemTime,
+}
+
+impl ClientIdentity {
+    /// Render the captured peer UID for audit logs. Returns the literal
+    /// `"unknown"` when the value is missing so log lines stay structured.
+    pub fn actor_uid_display(&self) -> String {
+        display_or_unknown(self.actor_uid)
+    }
+
+    /// Render the captured peer GID. `"unknown"` when absent.
+    pub fn actor_gid_display(&self) -> String {
+        display_or_unknown(self.actor_gid)
+    }
+
+    /// Render the captured peer PID. `"unknown"` when absent.
+    pub fn actor_pid_display(&self) -> String {
+        display_or_unknown(self.actor_pid)
+    }
+
+    /// Render the connection-accept timestamp as an RFC 3339 UTC string,
+    /// computed via the std-only `crate::command::requests::rfc3339_utc`
+    /// helper. Caller is `audit_log_context!`.
+    pub fn connect_ts_display(&self) -> String {
+        crate::command::requests::rfc3339_utc(self.connect_ts)
+    }
+
+    /// Render the captured `/proc/<pid>/comm` string for audit output,
+    /// through [`display_sanitized_kv_or_unknown`]: the peer chooses these
+    /// bytes. `"unknown"` when absent.
+    pub fn actor_comm_display(&self) -> String {
+        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
+    }
+
+    /// Render the resolved POSIX account name (`getpwuid_r(uid)`),
+    /// sanitized for audit output. `"unknown"` when absent.
+    pub fn actor_user_display(&self) -> String {
+        display_sanitized_or_unknown(self.actor_user.as_deref())
+    }
+}
+
+/// Track a client from start to finish
+#[derive(Debug)]
+pub struct ClientSession<S: ChannelStream = MioUnixStream> {
+    pub channel: Channel<Response, Request, S>,
+    /// Who is at the other end, read once when the connection was accepted.
+    pub identity: ClientIdentity,
+    pub token: Token,
     /// Responses behind the channel's back buffer, in delivery order. Adjacent
     /// identical responses share one allocation and carry a repeat count.
     /// Main upgrade waits until these responses have entered the back buffer.
@@ -221,6 +255,14 @@ pub struct ClientSession<S: ChannelStream = MioUnixStream> {
     deferred_response_bytes: usize,
     /// A successful read can leave work in userspace without a new mio edge.
     read_again: bool,
+}
+
+impl<S: ChannelStream> Deref for ClientSession<S> {
+    type Target = ClientIdentity;
+
+    fn deref(&self) -> &Self::Target {
+        &self.identity
+    }
 }
 
 /// The return type of the ready method
@@ -251,16 +293,18 @@ impl<S: ChannelStream> ClientSession<S> {
         channel.interest = Ready::READABLE | Ready::ERROR | Ready::HUP;
         Self {
             channel,
-            id,
-            session_ulid: Ulid::generate(),
+            identity: ClientIdentity {
+                id,
+                session_ulid: Ulid::generate(),
+                actor_uid: peer_cred.uid,
+                actor_gid: peer_cred.gid,
+                actor_pid: peer_cred.pid,
+                actor_comm,
+                actor_user,
+                socket_path,
+                connect_ts: SystemTime::now(),
+            },
             token,
-            actor_uid: peer_cred.uid,
-            actor_gid: peer_cred.gid,
-            actor_pid: peer_cred.pid,
-            actor_comm,
-            actor_user,
-            socket_path,
-            connect_ts: SystemTime::now(),
             deferred_responses: VecDeque::new(),
             deferred_response_bytes: 0,
             read_again: false,
@@ -443,54 +487,20 @@ impl<S: ChannelStream> ClientSession<S> {
 
         Ok(PausedClientSession {
             channel,
-            id: snapshot.id,
-            session_ulid: snapshot.session_ulid,
+            identity: ClientIdentity {
+                id: snapshot.id,
+                session_ulid: snapshot.session_ulid,
+                actor_uid: snapshot.actor_uid,
+                actor_gid: snapshot.actor_gid,
+                actor_pid: snapshot.actor_pid,
+                actor_comm: snapshot.actor_comm,
+                actor_user: snapshot.actor_user,
+                socket_path: Arc::from(snapshot.socket_path),
+                connect_ts: snapshot.connect_ts,
+            },
             token: Token(snapshot.token),
-            actor_uid: snapshot.actor_uid,
-            actor_gid: snapshot.actor_gid,
-            actor_pid: snapshot.actor_pid,
-            actor_comm: snapshot.actor_comm,
-            actor_user: snapshot.actor_user,
-            socket_path: Arc::from(snapshot.socket_path),
-            connect_ts: snapshot.connect_ts,
             requires_post_commit_tick: snapshot.requires_post_commit_tick,
         })
-    }
-
-    /// Render the captured peer UID for audit logs. Returns the literal
-    /// `"unknown"` when the value is missing so log lines stay structured.
-    pub fn actor_uid_display(&self) -> String {
-        display_or_unknown(self.actor_uid)
-    }
-
-    /// Render the captured peer GID. `"unknown"` when absent.
-    pub fn actor_gid_display(&self) -> String {
-        display_or_unknown(self.actor_gid)
-    }
-
-    /// Render the captured peer PID. `"unknown"` when absent.
-    pub fn actor_pid_display(&self) -> String {
-        display_or_unknown(self.actor_pid)
-    }
-
-    /// Render the connection-accept timestamp as an RFC 3339 UTC string,
-    /// computed via the std-only `crate::command::requests::rfc3339_utc`
-    /// helper. Caller is `audit_log_context!`.
-    pub fn connect_ts_display(&self) -> String {
-        crate::command::requests::rfc3339_utc(self.connect_ts)
-    }
-
-    /// Render the captured `/proc/<pid>/comm` string for audit output,
-    /// through [`display_sanitized_kv_or_unknown`]: the peer chooses these
-    /// bytes. `"unknown"` when absent.
-    pub fn actor_comm_display(&self) -> String {
-        display_sanitized_kv_or_unknown(self.actor_comm.as_deref())
-    }
-
-    /// Render the resolved POSIX account name (`getpwuid_r(uid)`),
-    /// sanitized for audit output. `"unknown"` when absent.
-    pub fn actor_user_display(&self) -> String {
-        display_sanitized_or_unknown(self.actor_user.as_deref())
     }
 
     /// queue a response for the client (the event loop does the send)
@@ -2289,10 +2299,10 @@ mod tests {
             Some("operator".to_owned()),
             Arc::from("/run/sozu/control.sock"),
         );
-        client.session_ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        client.identity.session_ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
             .parse()
             .expect("fixed ULID should parse");
-        client.connect_ts = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        client.identity.connect_ts = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
 
         let request = Request::from(RequestType::SoftStop(SoftStop {}));
         peer.write_message(&request)
@@ -2389,7 +2399,7 @@ mod tests {
             None,
             Arc::from("/run/sozu/control.sock"),
         );
-        client.connect_ts = UNIX_EPOCH - Duration::from_nanos(1);
+        client.identity.connect_ts = UNIX_EPOCH - Duration::from_nanos(1);
 
         let error = serde_json::to_vec(&client.snapshot())
             .expect_err("serde's SystemTime representation rejects pre-epoch values");
@@ -2801,7 +2811,7 @@ impl<S: ChannelStream> EventSession<S> {
         display_or_unknown(self.actor_gid)
     }
 
-    /// Same rendering as `ClientSession::actor_comm_display`: the reader
+    /// Same rendering as `ClientIdentity::actor_comm_display`: the reader
     /// chooses the bytes of its `comm`.
     pub fn actor_comm_display(&self) -> String {
         display_sanitized_kv_or_unknown(self.actor_comm.as_deref())

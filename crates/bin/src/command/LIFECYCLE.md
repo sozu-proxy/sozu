@@ -258,7 +258,10 @@ process.
 ### 2.2 Per-session identity captured at accept time
 
 Every client gets a `ClientSession` (`crates/bin/src/command/sessions.rs`) at
-accept time. The relevant fields:
+accept time. What it knows of its peer is a `ClientIdentity` (`sessions.rs`),
+which the task of an audited order copies: the order goes on when its client
+disconnects, and its last audit line still names them (§5.2). The relevant
+fields:
 
 | Field           | Source                                                 | Used for                                                          |
 |-----------------|--------------------------------------------------------|-------------------------------------------------------------------|
@@ -863,11 +866,15 @@ machinery:
 - `sanitize_for_audit` (`crates/bin/src/command/sessions.rs`) — single-pass
   scrubber that replaces ASCII control bytes (`\x00..=\x1f`, `\x7f`) with
   `?`. Cheap (no allocation when the input is already clean).
+- `author_of` (`requests.rs`) — who signs the line that says how an order
+  ended: the `ClientIdentity` that `WorkerTask`, `SetMetricDetailTask` and
+  `LoadStateTask` kept when they were created, and hand over in their
+  snapshot at a main upgrade.
 
 The two helpers `display_or_unknown` (`sessions.rs`) and
 `display_sanitized_or_unknown` (`sessions.rs`) collapse the per-field
 "render `Option<T>` as `"unknown"` when missing" pattern so the five
-near-identical `actor_*_display` accessors on `ClientSession` cannot
+near-identical `actor_*_display` accessors on `ClientIdentity` cannot
 regress against the sanitization rule.
 
 `actor_comm` has a helper of its own, `display_sanitized_kv_or_unknown`

@@ -914,12 +914,14 @@ surfaces:
      state". Fires immediately after `state.dispatch` succeeds. No fanout /
      elapsed_ms.
    - **Completion-time**: emitted when every worker has responded (or the
-     scatter deadline fires). Carries `fanout=ok|partial|timeout`,
+     scatter deadline fires), also when the client that sent the order has
+     disconnected by then. Carries `fanout=ok|partial|timeout`,
      `workers=<ok>/<err>/<expected>`, `elapsed_ms`, and — on `result=err`
      — `error_code` + `reason`.
 
-   Operators correlate the two via the shared `[session_ulid request_ulid …]`
-   bracket.
+   Operators correlate the two via the `session_ulid` of the bracket and the
+   `request_sha256` field (`lease_id` for `SetMetricDetail`), which both lines
+   share. `request_ulid` names one line, not one order.
 
    ### Local-only verbs
 
@@ -938,7 +940,7 @@ surfaces:
    convention shared with `MUX` / `MUX-ROUTER` / `RUSTLS` / `PIPE` / `TCP` lines.
 
 The `actor_uid` is captured at unix-socket accept time via `SO_PEERCRED`
-(`crates/bin/src/command/server.rs`, stored on `ClientSession.actor_uid`). Failed
+(`crates/bin/src/command/server.rs`, stored on `ClientIdentity.actor_uid`). Failed
 syscalls or non-Linux builds collapse to `actor_uid=unknown` rather than
 panicking. This satisfies PCI-DSS 10.2 / ISO 27001 A.8.15 / SOC 2 audit-trail
 requirements without an external audit shim.

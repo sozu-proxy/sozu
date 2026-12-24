@@ -58,7 +58,9 @@ use crate::command::{
         REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, TaskRestoreTiming, TaskSnapshot,
         TaskSnapshotError, TaskSnapshotTiming, Timeout, WorkerId, parse_scatter_request_id,
     },
-    sessions::{ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv},
+    sessions::{
+        ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit, sanitize_for_audit_kv,
+    },
     upgrade::upgrade_worker,
 };
 
@@ -215,6 +217,9 @@ pub(crate) enum RequestTaskSnapshot {
         master_previous_effective: MetricDetail,
         inline_audit: InlineAuditTargetSnapshot,
         metric_detail_audit: MetricDetailAuditFields,
+        /// Absent from the snapshot of a main process that did not keep it.
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     QueryMetrics {
         client_token: usize,
@@ -226,6 +231,9 @@ pub(crate) enum RequestTaskSnapshot {
         client_token: Option<usize>,
         gatherer: PerEntryGatherer,
         path: String,
+        /// Absent from the snapshot of a main process that did not keep it.
+        #[serde(default)]
+        author: Option<ClientIdentity>,
     },
     Status {
         client_token: usize,
@@ -249,6 +257,9 @@ pub(crate) struct WorkerTaskSnapshot {
     pub(crate) metric_detail_audit: Option<MetricDetailAuditFields>,
     pub(crate) clear_master_metrics_on_finish: bool,
     pub(crate) rollback: Option<Request>,
+    /// Absent from the snapshot of a main process that did not keep it.
+    #[serde(default)]
+    pub(crate) author: Option<ClientIdentity>,
 }
 
 #[cfg(test)]
@@ -303,9 +314,11 @@ impl RequestTaskSnapshot {
                     metric_detail_audit,
                     clear_master_metrics_on_finish,
                     rollback,
+                    author,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
+                    author,
                     gatherer,
                     started_at: started_at.restore(timing)?,
                     audit: audit.map(AuditEntrySnapshot::restore),
@@ -326,8 +339,10 @@ impl RequestTaskSnapshot {
                 master_previous_effective,
                 inline_audit,
                 metric_detail_audit,
+                author,
             } => Box::new(SetMetricDetailTask {
                 client_token: Token(client_token),
+                author,
                 gatherer,
                 started_at: started_at.restore(timing)?,
                 master_configured,
@@ -350,8 +365,10 @@ impl RequestTaskSnapshot {
                 client_token,
                 gatherer,
                 path,
+                author,
             } => Box::new(LoadStateTask {
                 client_token: client_token.map(Token),
+                author,
                 gatherer,
                 path,
             }),
@@ -2566,7 +2583,7 @@ pub(crate) struct AuditExtras {
     pub(crate) request_sha256: Option<String>,
     /// Operator-supplied `SetMetricDetail.client_id` (the lease key). Set
     /// only for the `MetricDetailChanged` audit verb. Distinct from the
-    /// connection-scoped `ClientSession.id` rendered in the outer audit
+    /// connection-scoped `ClientIdentity::id` rendered in the outer audit
     /// envelope: this one identifies the lease, that one identifies the
     /// command-socket caller. Rendered as a dedicated `lease_id=…` field
     /// so attacker-supplied `:` / `=` cannot smuggle a fake column.
@@ -3086,7 +3103,15 @@ fn audit_entry_for(
 /// Bump the per-verb counter, queue the [Event] for fan-out to subscribed
 /// clients, and write the structured audit log line at `info!` level. Used
 /// by every control-plane mutation handler.
-fn audit_emit(server: &mut Server, client: &ClientSession, entry: AuditEntry, result: AuditResult) {
+///
+/// `client` is the session of the author, or the identity their task kept
+/// ([`author_of`]).
+fn audit_emit(
+    server: &mut Server,
+    client: &ClientIdentity,
+    entry: AuditEntry,
+    result: AuditResult,
+) {
     // PRECONDITION: the verb tag and its counter key are non-empty. Both come
     // from `audit_verb!` string literals; an empty `counter` would silently
     // collapse every audited verb onto one metric series, and an empty `verb`
@@ -3297,7 +3322,7 @@ pub fn audit_worker_metric_detail_transition(
 /// ```
 fn audit_record_to_json(
     server: &Server,
-    client: &ClientSession,
+    client: &ClientIdentity,
     request_id: &Ulid,
     entry: &AuditEntry,
     result: AuditResult,
@@ -3425,7 +3450,7 @@ fn strip_ansi(s: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_emit_inline(
     server: &mut Server,
-    client: &ClientSession,
+    client: &ClientIdentity,
     kind: EventKind,
     verb: &'static str,
     counter: &'static str,
@@ -3456,6 +3481,9 @@ pub(crate) fn audit_emit_inline(
 #[derive(Debug)]
 struct WorkerTask {
     pub client_token: Token,
+    /// Who sent the order. They sign its completion audit line, and may have
+    /// left by then: see [`author_of`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
     /// Wall-clock reference captured at `worker_request` entry. Used by
     /// [`WorkerTask::on_finish`] to compute `elapsed_ms` for the
@@ -3513,6 +3541,13 @@ struct InlineAuditTarget {
     verb: &'static str,
     counter: &'static str,
     target: String,
+}
+
+/// Who signs the completion audit line of an order: the author its task kept,
+/// or the client still connected when the task comes from a main process that
+/// did not keep one. `None` when nobody sent the order.
+fn author_of(kept: Option<ClientIdentity>, client: &OptionalClient) -> Option<ClientIdentity> {
+    kept.or_else(|| client.as_deref().map(|client| client.identity.clone()))
 }
 
 /// Captured audit fields for `SetMetricDetail` whose operator-controlled
@@ -4650,6 +4685,7 @@ pub fn worker_request(
         request,
         Box::new(WorkerTask {
             client_token: client.token,
+            author: Some(client.identity.clone()),
             gatherer: DefaultGatherer::default(),
             started_at,
             audit: audit_for_task,
@@ -4692,6 +4728,7 @@ impl GatheringTask for WorkerTask {
                 metric_detail_audit: self.metric_detail_audit.clone(),
                 clear_master_metrics_on_finish: self.clear_master_metrics_on_finish,
                 rollback: self.rollback.clone(),
+                author: self.author.clone(),
             })),
         )))
     }
@@ -4789,9 +4826,12 @@ impl GatheringTask for WorkerTask {
         );
 
         // Completion-time audit: attributes the same verb as the attempt-time
-        // line but with fanout / worker counts / elapsed_ms filled in. Skip
-        // when the client disconnected or the verb is not audited.
-        if let (Some(client_ref), Some(mut entry)) = (client.as_deref(), self.audit) {
+        // line but with fanout / worker counts / elapsed_ms filled in. It is
+        // written whether the author waited for it or not: the attempt-time
+        // line alone says `ok` of an order the workers refused. Skip when the
+        // verb is not audited.
+        let author = author_of(self.author, client);
+        if let (Some(author), Some(mut entry)) = (&author, self.audit) {
             entry.extras.elapsed_ms = Some(elapsed_ms(self.started_at));
             entry.extras.fanout = Some(fanout_summary);
             if matches!(result, AuditResult::Err) {
@@ -4802,8 +4842,8 @@ impl GatheringTask for WorkerTask {
                 });
                 entry.extras.reason = Some(messages.join(", "));
             }
-            audit_emit(server, client_ref, entry, result);
-        } else if let (Some(client_ref), Some(inline)) = (client.as_deref(), self.inline_audit) {
+            audit_emit(server, author, entry, result);
+        } else if let (Some(author), Some(inline)) = (&author, self.inline_audit) {
             // Completion-time inline audit for ConfigureMetrics +
             // SetMetricDetail. Same shape as the entry-bearing arm above
             // but routed through `audit_emit_inline` since these verbs
@@ -4828,7 +4868,7 @@ impl GatheringTask for WorkerTask {
             }
             audit_emit_inline(
                 server,
-                client_ref,
+                author,
                 inline.kind,
                 inline.verb,
                 inline.counter,
@@ -4986,6 +5026,8 @@ fn clone_entry(entry: &AuditEntry) -> AuditEntry {
 #[derive(Debug)]
 struct SetMetricDetailTask {
     pub client_token: Token,
+    /// Who sent the order, as in [`WorkerTask`].
+    author: Option<ClientIdentity>,
     pub gatherer: DefaultGatherer,
     started_at: Instant,
     /// Master-side `(configured, effective_before)` captured pre-apply
@@ -5165,6 +5207,7 @@ pub fn set_metric_detail_request(
     // the existing fanout summary rather than a dedicated skip list.
     let task = Box::new(SetMetricDetailTask {
         client_token: client.token,
+        author: Some(client.identity.clone()),
         gatherer: DefaultGatherer::default(),
         started_at,
         master_configured,
@@ -5194,6 +5237,7 @@ impl GatheringTask for SetMetricDetailTask {
                 master_previous_effective: self.master_previous_effective,
                 inline_audit: InlineAuditTargetSnapshot::capture(&self.inline_audit)?,
                 metric_detail_audit: self.metric_detail_audit.clone(),
+                author: self.author.clone(),
             },
         )))
     }
@@ -5293,7 +5337,7 @@ impl GatheringTask for SetMetricDetailTask {
             matches!(fanout_status, FanoutStatus::Timeout | FanoutStatus::Partial),
             "AuditResult and FanoutStatus must agree on success vs failure"
         );
-        if let Some(client_ref) = client.as_deref() {
+        if let Some(author) = author_of(self.author, client) {
             let mut extras = self.metric_detail_audit.into_extras();
             extras.elapsed_ms = Some(elapsed_ms(self.started_at));
             extras.fanout = Some(fanout_summary);
@@ -5320,7 +5364,7 @@ impl GatheringTask for SetMetricDetailTask {
             }
             audit_emit_inline(
                 server,
-                client_ref,
+                &author,
                 self.inline_audit.kind,
                 self.inline_audit.verb,
                 self.inline_audit.counter,
@@ -5480,6 +5524,9 @@ impl GatheringTask for QueryMetricsTask {
 struct LoadStateTask {
     /// this task may be called by the main process, without a client
     pub client_token: Option<Token>,
+    /// Who asked for the load, as in [`WorkerTask`]. `None` when the main
+    /// process loads its own state at startup.
+    author: Option<ClientIdentity>,
     /// sozu#1313: per-entry accounting, so an entry no worker acknowledged is
     /// reverted from the main-process state instead of being re-persisted by
     /// the next `SaveState` and re-injected by every later replay.
@@ -5562,6 +5609,7 @@ fn load_state_from(
     let task_id = server.new_task(
         Box::new(LoadStateTask {
             client_token: client.as_ref().map(|c| c.token),
+            author: client.as_ref().map(|c| c.identity.clone()),
             gatherer: PerEntryGatherer::default(),
             path: path.to_owned(),
         }),
@@ -5852,6 +5900,7 @@ impl GatheringTask for LoadStateTask {
                 client_token: self.client_token.map(|token| token.0),
                 gatherer: self.gatherer.clone(),
                 path: self.path.clone(),
+                author: self.author.clone(),
             },
         )))
     }
@@ -5862,7 +5911,12 @@ impl GatheringTask for LoadStateTask {
         client: &mut OptionalClient,
         timed_out: bool,
     ) {
-        let Self { gatherer, path, .. } = *self;
+        let Self {
+            author,
+            gatherer,
+            path,
+            ..
+        } = *self;
         let ok = gatherer.inner.ok;
         let errors = gatherer.inner.errors;
         // PRECONDITION: the gatherer ran to completion — either every expected
@@ -5895,11 +5949,13 @@ impl GatheringTask for LoadStateTask {
             errors == 0 && !timed_out,
             "LoadStateTask audit result must agree with the worker error tally and the deadline"
         );
-        if let Some(client_ref) = client.as_deref() {
+        // The one audit line of a load, so it does not wait on the client: one
+        // that left would take every trace of the load with it.
+        if let Some(author) = author_of(author, client) {
             let (verb, counter) = audit_verb!("state_loaded");
             audit_emit_inline(
                 server,
-                client_ref,
+                &author,
                 EventKind::StateLoaded,
                 verb,
                 counter,
@@ -9010,6 +9066,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9102,6 +9159,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9305,6 +9363,7 @@ mod load_state_rollback_tests {
         // Entry 1: every worker refused it. Entry 2: one worker applied it —
         // `ok > 0` is the safety bound, it is never reverted.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9358,6 +9417,7 @@ mod load_state_rollback_tests {
         // entry — a worker killed mid-replay answers nothing at all, so
         // `errors` alone can never express "the fleet never took it".
         let task = LoadStateTask {
+            author: None,
             client_token: Some(client.token),
             gatherer: fan_out(
                 &mut hub.server,
@@ -9417,6 +9477,7 @@ mod load_state_rollback_tests {
         // Both entries are on the SAME task and the same fleet-wide tally
         // (3 ok, 3 errors): only the per-entry breakdown can tell them apart.
         let task = LoadStateTask {
+            author: None,
             client_token: None,
             gatherer: fan_out(
                 &mut hub.server,
@@ -9672,7 +9733,7 @@ mod path_confinement_tests {
         request: RequestType,
     ) -> (ClientSession, Vec<Response>) {
         let (mut client, _peer) = test_client();
-        client.actor_uid = Some(uid);
+        client.identity.actor_uid = Some(uid);
         hub.server
             .handle_client_request(&mut client, request.into());
         let responses = queued_responses(&client);
@@ -10286,6 +10347,7 @@ mod upgrade_task_snapshot_tests {
             (
                 "WorkerTask",
                 Box::new(WorkerTask {
+                    author: None,
                     client_token: Token(13),
                     gatherer: DefaultGatherer::default(),
                     started_at,
@@ -10309,6 +10371,7 @@ mod upgrade_task_snapshot_tests {
             (
                 "SetMetricDetailTask",
                 Box::new(SetMetricDetailTask {
+                    author: None,
                     client_token: Token(14),
                     gatherer: DefaultGatherer::default(),
                     started_at,
@@ -10335,6 +10398,7 @@ mod upgrade_task_snapshot_tests {
             (
                 "LoadStateTask",
                 Box::new(LoadStateTask {
+                    author: None,
                     client_token: Some(Token(16)),
                     gatherer: PerEntryGatherer::default(),
                     path: "/tmp/state.json".to_owned(),

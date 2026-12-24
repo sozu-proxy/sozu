@@ -777,7 +777,7 @@ pub struct CommandHub {
     /// register tasks, for parallel execution
     tasks: HashMap<TaskId, TaskContainer>,
     /// Path of the command socket we're accepting on, stamped into every
-    /// accepted [`ClientSession::socket_path`]. Stored as `Arc<str>` so it
+    /// accepted [`ClientIdentity::socket_path`]. Stored as `Arc<str>` so it
     /// clones cheaply per-session.
     command_socket_path: std::sync::Arc<str>,
     /// read end of the `SIGTERM` self-pipe, set by [`CommandHub::handle_sigterm`]
@@ -1759,6 +1759,12 @@ impl CommandHub {
         let token = *tokens.next().expect("a registered client");
         assert!(tokens.next().is_none(), "exactly one registered client");
         token
+    }
+
+    /// Drop a client as [`CommandHub::run`] does once its connection closed.
+    #[cfg(test)]
+    pub(crate) fn forget_client(&mut self, token: &Token) {
+        assert!(self.clients.remove(token).is_some(), "a registered client");
     }
 
     /// Recreate the descriptor-only Hub exported by Sōzu 2.2.1 without
@@ -13310,6 +13316,7 @@ mod tests {
                             metric_detail_audit: None,
                             clear_master_metrics_on_finish: false,
                             rollback: None,
+                            author: None,
                         },
                     )),
                 )))

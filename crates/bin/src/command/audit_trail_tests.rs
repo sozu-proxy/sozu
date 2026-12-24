@@ -1,0 +1,383 @@
+//! What the audit trail holds of the orders sent on the command socket.
+//!
+//! Each test drives a real [`CommandHub`] that has one worker, and reads the
+//! trail where an operator does: in the file of `audit_logs_json_target`.
+
+use std::{
+    fs,
+    io::Write as _,
+    os::{fd::AsRawFd, unix::net::UnixStream as StdUnixStream},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use mio::{
+    Token,
+    net::{UnixListener, UnixStream},
+};
+use serde_json::Value;
+use sozu_command_lib::{
+    channel::Channel,
+    config::Config,
+    proto::command::{
+        Cluster, Event, MetricDetail, RequestHttpFrontend, ResponseStatus, RunState,
+        SetMetricDetail, SocketAddress, WorkerRequest, WorkerResponse, filtered_metrics,
+        request::RequestType,
+    },
+    ready::Ready,
+    scm_socket::ScmSocket,
+};
+use sozu_lib::metrics::METRICS;
+
+use super::server::{CommandHub, TaskRestoreTiming, TaskSnapshot};
+
+/// Name of the trail in the directory of a [`Rig`].
+const TRAIL: &str = "audit.jsonl";
+/// The cluster that a [`Rig`] has from the start.
+const SERVED: &str = "served";
+/// What the worker answers. Written as it is, it would add a column to a line,
+/// so the trail holds `no? result?ok`.
+const ANSWER: &str = "no, result=ok";
+
+/// A main process with one worker, which answers what the test decides.
+struct Rig {
+    hub: CommandHub,
+    worker: Channel<WorkerResponse, WorkerRequest>,
+    dir: tempfile::TempDir,
+    /// The other end of every client connection.
+    peers: Vec<StdUnixStream>,
+    /// `ScmSocket` borrows the descriptor of the first one.
+    _scm: (StdUnixStream, StdUnixStream),
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let listener = UnixListener::bind(dir.path().join("sozu.sock")).expect("a command socket");
+        // `Config::default()` gives a channel no capacity and a task no time.
+        let config = Config {
+            command_buffer_size: 4096,
+            max_command_buffer_size: 65536,
+            worker_timeout: 10,
+            audit_logs_json_target: Some(dir.path().join(TRAIL).display().to_string()),
+            ..Config::default()
+        };
+        let mut hub = CommandHub::new(listener, None, config, "sozu".to_owned()).expect("a hub");
+        let (main_side, worker) =
+            Channel::generate_nonblocking(4096, 65536).expect("a worker channel");
+        let scm = StdUnixStream::pair().expect("a pair of sockets");
+        let scm_socket = ScmSocket::new(scm.0.as_raw_fd()).expect("an SCM socket");
+        hub.server
+            .register_worker(0, 0, main_side, scm_socket)
+            .expect("a worker");
+        for session in hub.server.workers.values_mut() {
+            session.run_state = RunState::Running;
+        }
+        hub.server
+            .state
+            .dispatch(&add_cluster(SERVED).into())
+            .expect("a cluster");
+        Self {
+            hub,
+            worker,
+            dir,
+            peers: Vec::new(),
+            _scm: scm,
+        }
+    }
+
+    /// The only client of the main process, connected for real: the kernel
+    /// says who it is.
+    fn connect(&mut self) -> Token {
+        let (peer, accepted) = StdUnixStream::pair().expect("a client connection");
+        accepted.set_nonblocking(true).expect("a nonblocking end");
+        self.peers.push(peer);
+        self.hub.register_client(UnixStream::from_std(accepted));
+        self.hub.only_client_token()
+    }
+
+    fn send(&mut self, token: &Token, order: RequestType) {
+        let (server, client) = self.hub.get_client_mut(token).expect("the client");
+        server.handle_client_request(client, order.into());
+    }
+
+    /// The worker reads everything the main process sent it, and answers it.
+    fn answer(&mut self, status: ResponseStatus) {
+        for session in self.hub.server.workers.values_mut() {
+            session.update_readiness(Ready::WRITABLE);
+            let _ = session.ready();
+        }
+        self.worker.handle_events(Ready::READABLE);
+        self.worker
+            .readable()
+            .expect("the orders of the main process");
+        while let Ok(request) = self.worker.read_message() {
+            let response = WorkerResponse {
+                id: request.id,
+                status: status.into(),
+                message: ANSWER.to_owned(),
+                content: None,
+            };
+            self.hub.handle_worker_response(0, response);
+        }
+    }
+
+    /// End every order: those the worker did not answer time out.
+    fn end(&mut self) {
+        let late = Instant::now() + Duration::from_secs(100_000);
+        self.hub.finish_ready_tasks(late);
+        assert_eq!(self.hub.live_task_count(), 0, "every order ended");
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        fs::read_to_string(self.dir.path().join(TRAIL))
+            .expect("the audit trail")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON record"))
+            .collect()
+    }
+}
+
+/// `line` without `keys`, and with the word `measured` for a duration.
+fn without(mut line: Value, keys: &[&str]) -> Value {
+    let record = line.as_object_mut().expect("a JSON object");
+    for key in keys {
+        assert!(record.remove(*key).is_some(), "every line has a {key}");
+    }
+    let extras = record["extras"].as_object_mut().expect("the extras");
+    if let Some(elapsed) = extras.get_mut("elapsed_ms") {
+        assert!(elapsed.is_u64(), "{elapsed}");
+        *elapsed = "measured".into();
+    }
+    line
+}
+
+/// `verb result error_code reason` of every line, the last two when there is
+/// something to say.
+fn outcomes(lines: &[Value]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            [
+                &line["verb"],
+                &line["result"],
+                &line["extras"]["error_code"],
+                &line["extras"]["reason"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+        })
+        .collect()
+}
+
+fn counter(key: &str) -> i64 {
+    METRICS.with(|metrics| {
+        let metrics = metrics.borrow_mut().dump_local_proxy_metrics();
+        match metrics.get(key).and_then(|metric| metric.inner.as_ref()) {
+            Some(filtered_metrics::Inner::Count(count)) => *count,
+            _ => 0,
+        }
+    })
+}
+
+fn add_cluster(id: &str) -> RequestType {
+    RequestType::AddCluster(Cluster {
+        cluster_id: id.to_owned(),
+        ..Cluster::default()
+    })
+}
+
+fn add_frontend() -> RequestType {
+    RequestType::AddHttpFrontend(RequestHttpFrontend {
+        cluster_id: Some(SERVED.to_owned()),
+        address: SocketAddress::new_v4(127, 0, 0, 1, 8080),
+        hostname: "example.com".to_owned(),
+        ..RequestHttpFrontend::default()
+    })
+}
+
+fn set_metric_detail() -> RequestType {
+    RequestType::SetMetricDetail(SetMetricDetail {
+        client_id: "top:1:cafe".to_owned(),
+        detail: Some(MetricDetail::DetailBackend.into()),
+        ..SetMetricDetail::default()
+    })
+}
+
+/// The load of a state file that holds one cluster, as `sozu state save`
+/// writes it in `dir`.
+fn load_state(dir: &Path) -> RequestType {
+    let path: PathBuf = dir.join("saved.state");
+    let mut file = fs::File::create(&path).expect("a state file");
+    let request = WorkerRequest::new("SAVE-0".to_owned(), add_cluster("new").into());
+    serde_json::to_writer(&mut file, &request).expect("a saved order");
+    file.write_all(b"\n\0").expect("its delimiter");
+    RequestType::LoadState(path.display().to_string())
+}
+
+/// The lines and the events of `order`, whose author waits for its end or
+/// leaves at once. The worker answers `answer`, or never does.
+fn trail_of(
+    order: &RequestType,
+    answer: Option<ResponseStatus>,
+    waits: bool,
+) -> (Vec<Value>, Vec<Event>) {
+    METRICS.with(|metrics| metrics.borrow_mut().clear_local());
+    let mut rig = Rig::new();
+    let client = rig.connect();
+    rig.send(&client, order.to_owned());
+    if !waits {
+        rig.hub.forget_client(&client);
+    }
+    if let Some(status) = answer {
+        rig.answer(status);
+    }
+    rig.end();
+
+    let lines = rig.lines();
+    let verb = lines[0]["verb"].as_str().expect("a verb");
+    let counted = counter(&format!("config.{verb}"));
+    assert_eq!(counted, lines.len() as i64, "one count for one line");
+    let sessions: Vec<_> = lines.iter().map(|line| &line["session_ulid"]).collect();
+    assert!(sessions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // What two runs of the same order never share.
+    let own = ["ts", "connect_ts", "session_ulid", "request_ulid"];
+    let lines = lines.into_iter().map(|line| without(line, &own)).collect();
+    (lines, rig.hub.server.pending_audit_events.into())
+}
+
+/// An order goes on when its author leaves, so the trail says how it ended
+/// all the same: the line of the attempt alone says `ok` of an order that the
+/// workers refused, and a state load has no line but its last.
+///
+/// TO SEE THIS RED: have `author_of` (`crates/bin/src/command/requests.rs`)
+/// forget the author that the task kept.
+#[test]
+fn the_trail_of_an_order_is_the_same_whether_its_author_waits_or_leaves() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let load = load_state(dir.path());
+    let (ok, failure) = (Some(ResponseStatus::Ok), Some(ResponseStatus::Failure));
+    let cases: [(RequestType, Option<ResponseStatus>, &[&str]); 8] = [
+        (load.to_owned(), ok, &["state_loaded ok"]),
+        (
+            load.to_owned(),
+            failure,
+            &["state_loaded err worker_failure"],
+        ),
+        (load, None, &["state_loaded err worker_timeout"]),
+        (
+            add_cluster("new"),
+            ok,
+            &["cluster_added ok", "cluster_added ok"],
+        ),
+        (
+            add_frontend(),
+            failure,
+            &[
+                "http_frontend_added ok",
+                "http_frontend_added err worker_failure 0: no? result?ok",
+            ],
+        ),
+        (
+            set_metric_detail(),
+            ok,
+            &["metric_detail_changed ok", "metric_detail_changed ok"],
+        ),
+        (
+            set_metric_detail(),
+            failure,
+            &[
+                "metric_detail_changed ok",
+                "metric_detail_changed err worker_failure 0: no? result?ok",
+            ],
+        ),
+        (
+            set_metric_detail(),
+            None,
+            &[
+                "metric_detail_changed ok",
+                "metric_detail_changed err worker_timeout",
+            ],
+        ),
+    ];
+
+    for (order, answer, expected) in cases {
+        let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+        let (lines, events) = &waited;
+        assert_eq!(outcomes(lines), expected);
+        assert_eq!(events.len(), expected.len(), "one event for one line");
+        assert_eq!(left, waited);
+    }
+}
+
+/// A main upgrade hands over who sent the orders in flight, so the new main
+/// process signs their last line with their author, there or not. The main
+/// processes before this one kept no author: a client that is still there
+/// signs for them.
+///
+/// TO SEE THIS RED: capture `author: None` in the snapshot of one of the three
+/// tasks that keep an author.
+#[test]
+fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for order in [
+        load_state(dir.path()),
+        add_cluster("new"),
+        set_metric_detail(),
+    ] {
+        let mut old = Rig::new();
+        let client = old.connect();
+        old.send(&client, order);
+        let mut snapshots = old.hub.task_snapshot_results();
+        let snapshot = snapshots.pop().expect("a task").expect("its snapshot");
+        assert!(snapshots.is_empty(), "one order is one task");
+        let handed =
+            serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take();
+        let mut unsigned = handed.to_owned();
+        let fields = unsigned["Request"].as_object_mut().expect("a task");
+        for fields in fields.values_mut() {
+            let author = fields.as_object_mut().expect("its fields").remove("author");
+            assert!(author.is_some(), "the snapshot names the author");
+        }
+        old.end();
+        let expected = old.lines().pop().expect("the last line of the order");
+
+        let upgrade = Duration::from_secs(5);
+        let take_over = |handed: &Value, connected: bool| {
+            let mut new = Rig::new();
+            let task = serde_json::from_value::<TaskSnapshot>(handed.to_owned())
+                .expect("the snapshot of the old main process")
+                .restore(TaskRestoreTiming {
+                    now: Instant::now(),
+                    handoff_elapsed: upgrade,
+                })
+                .expect("the task of the old main process");
+            if connected {
+                let client = new.connect();
+                let (server, client) = new.hub.get_client_mut(&client).expect("the client");
+                task.on_finish(server, &mut Some(client), true);
+            } else {
+                task.on_finish(&mut new.hub.server, &mut None, true);
+            }
+            new.lines().pop()
+        };
+        let own = ["ts", "request_ulid"];
+        let expected = without(expected, &own);
+        for connected in [false, true] {
+            let line = take_over(&handed, connected).expect("the last line of the order");
+            if let Some(elapsed) = line["extras"]["elapsed_ms"].as_u64() {
+                assert!(elapsed >= 5_000, "{elapsed} ms without the upgrade");
+            }
+            assert_eq!(without(line, &own), expected, "connected: {connected}");
+        }
+
+        assert_eq!(take_over(&unsigned, false), None, "nobody to name");
+        let line = take_over(&unsigned, true).expect("the last line of the order");
+        assert_ne!(line["session_ulid"], expected["session_ulid"]);
+        assert_eq!(outcomes(&[line]), outcomes(&[expected]));
+    }
+}
