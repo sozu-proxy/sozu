@@ -2271,7 +2271,7 @@ pub enum UdpListenerCmd {
         max_rx_datagram_size: Option<u32>,
         #[clap(
             long = "max-flows",
-            help = "maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE) (default 0)"
+            help = "maximum number of concurrent flows in each worker; 0 = auto (~70% soft RLIMIT_NOFILE) (default 0)"
         )]
         max_flows: Option<u32>,
     },
@@ -2347,7 +2347,7 @@ pub enum UdpListenerCmd {
         max_rx_datagram_size: Option<u32>,
         #[clap(
             long = "max-flows",
-            help = "maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)"
+            help = "maximum number of concurrent flows in each worker; 0 = auto (~70% soft RLIMIT_NOFILE)"
         )]
         max_flows: Option<u32>,
     },

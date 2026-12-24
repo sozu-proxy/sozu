@@ -2568,11 +2568,12 @@ impl Server {
             &cluster.cluster_id,
             cluster.max_connections_per_backend,
         );
-        // A UDP cluster carries no `health_check`: its health lives in
-        // `udp.health`, so every `AddCluster` it receives clears the HTTP/TCP
-        // health check, and clearing it resets the backends its probes marked
-        // DOWN, since no probe would ever mark them UP again (#1811). That
-        // premise fails for a cluster whose UDP prober is armed: the prober
+        // The health of a UDP cluster usually lives in `udp.health` alone. It
+        // may carry a `health_check` too; without one, every `AddCluster` it
+        // receives clears the HTTP/TCP health check, and clearing it resets the
+        // backends its probes marked DOWN, since no probe would ever mark them
+        // UP again (#1811). That premise fails for a cluster whose UDP prober is
+        // armed: the prober
         // keeps running across the upsert (`UdpProxy::apply_cluster` in
         // `crates/lib/src/udp.rs`) and writes the same `Backend.health`. Record it
         // first, so that the reset leaves that state, and its rise/fall
@@ -9136,7 +9137,7 @@ mod remove_health_check_tests {
         );
     }
 
-    /// A UDP cluster carries no `health_check`: its health lives in
+    /// This UDP cluster carries no `health_check`: its health lives in
     /// `udp.health` and is owned by the UDP prober, which keeps probing across
     /// an `AddCluster` and writes the verdict into the same shared
     /// `Backend.health`. The reset an `AddCluster` without a `health_check`

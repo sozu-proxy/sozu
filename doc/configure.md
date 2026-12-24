@@ -1459,8 +1459,9 @@ sozu listener tcp update --address 0.0.0.0:8443 --clear-proxy-protocol-trusted-s
 #### Options specific to UDP listeners
 
 A `protocol = "udp"` listener load-balances datagram traffic (DNS, syslog, NTP,
-generic UDP) to a cluster's backends. UDP is **plaintext only** and is served by
-exactly one worker per listener (see [Limitations](#udp-limitations) below).
+generic UDP) to a cluster's backends. UDP is **plaintext only**. Every worker
+listens on the address, and the limits below apply in each worker (see
+[Limitations](#udp-limitations) below).
 
 ```toml
 [[listeners]]
@@ -1488,7 +1489,8 @@ back_timeout   = 30
 # it for large EDNS0 / DNS responses; keep responses within PMTU where possible.
 max_rx_datagram_size = 1500
 
-# maximum number of concurrent flows on this listener. `0` (the default)
+# maximum number of concurrent flows on this listener, in each worker: with
+# `worker_count = 4` it holds up to four times as many. `0` (the default)
 # auto-derives a cap from ~70% of the soft RLIMIT_NOFILE, because every flow
 # owns one connected upstream socket (one fd). An explicit value above that
 # bound is accepted but warns at config-load. At the cap, a new flow takes the
@@ -1682,10 +1684,15 @@ ambiguity this rule exists to reject.
 
 ##### UDP limitations
 
-- **One worker per UDP listener.** A UDP listener is bound and served by exactly
-  one worker, so per-listener throughput is one core. Scale across cores by
-  running **multiple UDP listeners** (each owned by one worker) rather than
-  expecting a single listener to span workers.
+- **Limits and state are per worker.** Every worker binds the listener
+  (`SO_REUSEPORT`), and the Linux kernel gives each client address and port to
+  one of them. The flow table, `max_flows`, the per-source flow counters and the
+  position of `ROUND_ROBIN` belong to one worker. With N workers, a listener
+  holds up to N times `max_flows` flows, and one source address that uses many
+  source ports holds up to N times its limit. `HRW` and `MAGLEV` give a client
+  the same backend in every worker, as long as the workers agree on which
+  backends are up. When a worker stops or starts, the kernel spreads the clients
+  again, and a client that reaches another worker opens a new flow there.
 - **Flows reset on hot-upgrade.** On a zero-downtime upgrade the **listener
   socket** is handed to the new worker over SCM_RIGHTS, but per-flow state (the
   flow table and the per-flow connected upstream sockets) lives in the old
@@ -1697,9 +1704,9 @@ ambiguity this rule exists to reject.
 - **Plaintext only.** No DTLS termination, no QUIC/HTTP3 CID-aware routing, no
   UDP-over-HTTP tunnelling.
 - **Other non-goals:** Direct Server Return (DSR), io_uring / XDP / eBPF
-  datapaths, eBPF `SK_REUSEPORT` single-listener multi-core, inbound UDP
-  PROXY-protocol decode, and transparent (`IP_TRANSPARENT`) return are all out
-  of scope.
+  datapaths, choosing the worker of a datagram with an eBPF `SK_REUSEPORT`
+  program, inbound UDP PROXY-protocol decode, and transparent
+  (`IP_TRANSPARENT`) return are all out of scope.
 
 ### Clusters
 
@@ -2610,8 +2617,9 @@ source address, or one source subnet, holds on the cluster. The global
 apply to UDP: a cluster without its own value has no per-source limit. A datagram that would open a flow over either limit is dropped
 (`udp.flows.shed`, `udp.flows.shed.source_limit`); datagrams of existing
 flows are not affected, and a closed flow frees its slot. The source is the
-datagram's source address. The counters are kept per UDP listener and are
-separate from the TCP/HTTP connection counters.
+datagram's source address. The counters are kept per UDP listener and per
+worker (see [UDP limitations](#udp-limitations)), and are separate from the
+TCP/HTTP connection counters.
 
 ```toml
 [clusters.dns]
@@ -7095,19 +7103,20 @@ guaranteed not to underflow on close / timeout / shed / error paths.
 
 | Metric                   | Type    | Scope            | Description                                                                                                                          |
 | ------------------------ | ------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `udp.datagrams.in`       | counter | cluster, backend | Client datagrams received                                                                                                           |
-| `udp.datagrams.out`      | counter | cluster, backend | Datagrams forwarded (to backend) and returned (to client)                                                                          |
-| `udp.bytes.in`           | counter | cluster, backend | Bytes received from clients                                                                                                         |
-| `udp.bytes.out`          | counter | cluster, backend | Bytes sent (to backend and back to client)                                                                                         |
+| `udp.datagrams.in`       | counter | proxy            | Client datagrams forwarded to a backend. The ones Sōzu drops on arrival are in `udp.datagrams.dropped`                              |
+| `udp.datagrams.out`      | counter | proxy            | Backend datagrams returned to the client                                                                                           |
+| `udp.bytes.in`           | counter | proxy            | Payload bytes of the datagrams counted in `udp.datagrams.in`, without the PROXY protocol header Sōzu adds                           |
+| `udp.bytes.out`          | counter | proxy            | Payload bytes of the datagrams counted in `udp.datagrams.out`                                                                      |
 | `udp.active_flows`       | gauge   | proxy            | Currently tracked flows (one connected upstream socket each). Never underflows                                                     |
-| `udp.flows.created`      | counter | cluster, backend | Flows admitted and tracked                                                                                                          |
-| `udp.flows.evicted`      | counter | cluster, backend | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend / displaced from a full table) |
+| `udp.flows.created`      | counter | proxy            | Flows admitted and tracked                                                                                                          |
+| `udp.flows.evicted`      | counter | proxy            | Flows torn down (idle timeout / `responses` reached / `requests` reached / drain / listener removal or soft-stop / an admitted flow whose upstream connect failed or found no backend / displaced from a full table) |
 | `udp.flows.evicted.table_full` | counter | proxy      | Flows that were not yet a conversation and gave their slot to a new flow because the table was at `max_flows` (also counted in `udp.flows.evicted`). One per new flow admitted on a full table. See [A full UDP flow table](#a-full-udp-flow-table) |
 | `udp.flows.shed`         | counter | proxy            | New flows dropped: at the `max_flows` cap when every flow of the table is a conversation (or the table is over a cap that was lowered), at a per-source flow limit, or on `EMFILE`/`ENFILE`. No existing flow is closed for a flow counted here |
 | `udp.flows.shed.source_limit` | counter | proxy       | New flows dropped at the cluster's `max_connections_per_ip` / `max_connections_per_subnet` flow limit (also counted in `udp.flows.shed`) |
-| `udp.datagrams.dropped`  | counter | proxy            | Datagrams dropped, by reason: `invalid` / `truncated` / `no-backend` / `shed` / `wq-full` (write-queue full) / `unknown-flow` / `send-error` |
+| `udp.datagrams.dropped`  | counter | proxy            | Datagrams Sōzu dropped before it tried to send them. Each one also counts under its reason, in the next row |
+| `udp.datagrams.dropped.<reason>` | counter | proxy    | Datagrams dropped for one reason: `invalid` (empty), `truncated` (larger than `max_rx_datagram_size`), `no_backend` (no cluster on the listener, or no backend to send to), `shed` (it would have opened a flow over a limit, or on a worker that is stopping), `unknown_flow` (its flow or its socket is gone), `wq_full` (too many datagrams already waited for the same socket to become writable), `send_error` (the system refused to send it). `wq_full`, `send_error` and the part of `unknown_flow` that was lost on its way out are not in `udp.datagrams.dropped` |
 | `udp.backend.health`     | counter | proxy            | Transitions seen by the `udp.health` probers: a backend marked UP or DOWN. The `backend.available` gauge says which backends are up    |
-| `udp.flow.duration`      | time    | cluster, backend | Flow lifetime, from admission to teardown                                                                                          |
+| `udp.flow.duration`      | time    | proxy            | Flow lifetime, from admission to teardown                                                                                          |
 
 #### Other
 

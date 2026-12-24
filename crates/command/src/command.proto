@@ -716,7 +716,8 @@ message UpdateUdpListenerConfig {
     optional uint32 back_timeout = 4;
     // maximum received datagram size, in bytes (capped at buffer_size at runtime)
     optional uint32 max_rx_datagram_size = 5;
-    // maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)
+    // maximum number of concurrent flows in each worker; 0 = auto (~70% soft
+    // RLIMIT_NOFILE)
     optional uint32 max_flows = 6;
 }
 
@@ -1172,7 +1173,8 @@ message UdpListenerConfig {
     required uint32 back_timeout = 4 [default = 30];
     // maximum received datagram size, in bytes (capped at buffer_size at runtime)
     required uint32 max_rx_datagram_size = 5 [default = 1500];
-    // maximum number of concurrent flows; 0 = auto (~70% soft RLIMIT_NOFILE)
+    // maximum number of concurrent flows in each worker; 0 = auto (~70% soft
+    // RLIMIT_NOFILE)
     required uint32 max_flows = 6 [default = 0];
     // wether the listener is actively listening on its socket
     required bool active = 7 [default = false];
@@ -1517,7 +1519,10 @@ message RequestUdpFrontend {
     required string cluster_id = 1;
     // the socket address on which to listen for incoming datagrams
     required SocketAddress address = 2;
-    // custom tags to identify the frontend in the access logs
+    // custom tags describing the frontend. UDP writes no access log: the tags
+    // appear in the lists of frontends and in the tags of the cluster, and they
+    // are part of the identity of the frontend, so `RemoveUdpFrontend` repeats
+    // them.
     map<string, string> tags = 3;
 }
 
@@ -1776,8 +1781,8 @@ message Cluster {
     // the cluster-specific limit. Counts are kept per
     // `(cluster_id, source_ip)` pair, so two clusters never share a
     // counter even from the same IP. On a UDP cluster it limits concurrent
-    // flows per datagram source address, per listener; UDP never inherits
-    // the global default.
+    // flows per datagram source address, per listener and per worker; UDP
+    // never inherits the global default.
     optional uint64 max_connections_per_ip = 13;
     // Per-cluster override for the global `retry_after` header value
     // (seconds, HTTP 429 only). `None` inherits the global default.
@@ -1802,7 +1807,7 @@ message Cluster {
     // so two clusters never share a counter. The mask itself comes from
     // the boot-time `ServerConfig.subnet_ipv4_prefix` /
     // `subnet_ipv6_prefix` and is NOT overridable per cluster. A UDP
-    // listener counts flows, as for tag 13.
+    // listener counts flows in each worker, as for tag 13.
     optional uint64 max_connections_per_subnet = 17;
     // Client affinity key of an HTTP/HTTPS cluster whose `load_balancing` is
     // HRW or MAGLEV: the value of this request header, matched
