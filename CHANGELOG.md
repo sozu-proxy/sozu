@@ -494,6 +494,7 @@
 ### Changed
 
 - `http_access_requests_duration` of `sozu-pulsar-connector` and `sozu-pki-connector` is in microseconds, as that of `sozu-prometheus-connector` already is, and its help text says so in the three. It was in milliseconds, rounded down at each request, and these two servers answer in less than one: the counter stayed near 0. A query that reads the counter of either connector as milliseconds has to divide it by 1000.
+- CI lints `sozu` with the features `exporter-pulsar` and `connector-pulsar` and runs its unit tests. No job built the two commands, so that a change of the connector they run could break them with every job green.
 
 ### Fixed
 
