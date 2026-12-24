@@ -3046,6 +3046,41 @@ fn test_h1_close_delimited_body_read_with_the_eof_closes_client() {
     );
 }
 
+/// A body that ends with the connection, although its `Transfer-Encoding`
+/// names `chunked`: the client is told of the close.
+///
+/// Nothing in the backend's own head says so, and some clients end such a body
+/// at its last chunk: Varnish reads the first line of the field, curl takes
+/// `identity` for no coding, nginx before 1.23 looks for the word anywhere.
+/// Before the fix, one of them sent its next request on this connection, and
+/// the backend that had answered the first request could answer the second
+/// one, whichever cluster it was for.
+#[test]
+fn test_h1_response_that_names_chunked_without_being_chunked_announces_the_close() {
+    for (name, coding) in [
+        (
+            "H1-CHUNKED-LINE-THEN-IDENTITY",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+        ),
+        (
+            "H1-CHUNKED-IDENTITY",
+            "Transfer-Encoding: chunked, identity\r\n",
+        ),
+        ("H1-CHUNKED-COMMA", "Transfer-Encoding: chunked,\r\n"),
+    ] {
+        const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
+        let response = format!("HTTP/1.1 200 OK\r\n{coding}\r\n{BODY}");
+        assert_eq!(
+            repeat_until_error_or(
+                3,
+                "H1: a close-delimited response that names chunked announces the close",
+                || try_h1_backend_connection_close_closes_client(name, &response, true, BODY),
+            ),
+            State::Success,
+        );
+    }
+}
+
 /// An HTTP/1.0 backend behind an HTTP/1.1 client (sozu-proxy/sozu#16).
 ///
 /// Sōzu answers in its own version (RFC 9110 §6.2), so the status line reads

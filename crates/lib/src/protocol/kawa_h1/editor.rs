@@ -131,6 +131,20 @@ fn is_chunked_coding(coding: &[u8]) -> bool {
     compare_no_case(name.trim_ascii(), b"chunked")
 }
 
+/// Whether a `Transfer-Encoding` line of `response` names the chunked coding
+/// anywhere, in any case, for a reader that does not judge the field as
+/// RFC 9112 §6.3 does, on the final coding of all its lines. Varnish reads the
+/// first line only, curl takes `identity` for no coding at all, and nginx
+/// before 1.23 looks for the seven letters wherever they are, hence a search
+/// that knows nothing of lists, parameters or quotes.
+fn names_chunked_coding(response: &GenericHttpStream) -> bool {
+    lists_field(response, b"transfer-encoding", |value| {
+        value
+            .windows(b"chunked".len())
+            .any(|letters| compare_no_case(letters, b"chunked"))
+    })
+}
+
 /// The name of `protocol`, one element of an `Upgrade` list
 /// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8): what precedes
 /// any `/`, optional whitespace trimmed. The one reading both
@@ -2984,6 +2998,18 @@ impl HttpContext {
         if close_delimited {
             self.keep_alive_backend = false;
         }
+        // Its `Transfer-Encoding` can still name `chunked` without being
+        // chunked: `chunked, identity`, a second line behind `chunked`, an
+        // empty element at the end. A client that reads such a field another
+        // way (`names_chunked_coding`) ends the response at the last chunk and
+        // sends its next request on the connection, where Sōzu still forwards
+        // whatever this backend sends: the backend would answer a request
+        // that another cluster has to answer and, behind a proxy that carries
+        // several users over one connection, the request of another user. The
+        // announced close holds every client to one request per connection
+        // (RFC 9112 §9.6), wherever it ends the body.
+        let may_end_too_early =
+            close_delimited && has_transfer_encoding && names_chunked_coding(response);
 
         // RFC 9110 §6.2: Sōzu answers in its own version, HTTP/1.1, whatever
         // the backend spoke. kawa serialises `Version::V10` as `HTTP/1.0` for
@@ -3004,7 +3030,8 @@ impl HttpContext {
         // close (RFC 9112 §9.6). An HTTP/1.1 close-delimited response is
         // forwarded as the backend sent it: its framing already tells the
         // client the body ends with the close, so no `Connection` header is
-        // added.
+        // added, unless that framing can be read another way
+        // (`may_end_too_early`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
         // response too (`ConnectionH1::writable` tests `closing` first), in
@@ -3020,7 +3047,9 @@ impl HttpContext {
         if is_http10 && !is_interim && (!asks_keep_alive || has_transfer_encoding) {
             self.keep_alive_backend = false;
         }
-        if !is_interim && (self.closing || (is_http10 && !self.keep_alive_backend)) {
+        if !is_interim
+            && (self.closing || may_end_too_early || (is_http10 && !self.keep_alive_backend))
+        {
             merge_connection_options_into_close(response, false);
             announces_close = true;
         }
@@ -6436,6 +6465,77 @@ mod tests {
             assert_eq!(
                 forwarded, sent,
                 "{label}: the Connection lines are forwarded as sent, got {wire:?}"
+            );
+        }
+    }
+
+    /// A `Transfer-Encoding` that names `chunked` without ending with it
+    /// leaves the body to the close (RFC 9112 §6.3 rule 4), and some clients
+    /// still end it at the last chunk (`names_chunked_coding`). Each one is
+    /// told that the connection closes, so none sends its next request where
+    /// this backend can still answer.
+    ///
+    /// TO SEE THIS RED, drop `may_end_too_early` from the condition that
+    /// announces the close in `HttpContext::on_response_headers`.
+    #[test]
+    fn a_response_that_names_chunked_without_being_chunked_announces_the_close() {
+        const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
+        // (fields of the backend, `Connection` lines of the response)
+        let cases: [(&str, &[&str]); 12] = [
+            (
+                "Transfer-Encoding: chunked, identity\r\n",
+                &["Connection: close"],
+            ),
+            (
+                "Transfer-Encoding: chunked, gzip\r\n",
+                &["Connection: close"],
+            ),
+            ("Transfer-Encoding: chunked,\r\n", &["Connection: close"]),
+            ("Transfer-Encoding: CHUNKED;q=1\r\n", &["Connection: close"]),
+            ("Transfer-Encoding: \"chunked\"\r\n", &["Connection: close"]),
+            ("Transfer-Encoding: x-chunked\r\n", &["Connection: close"]),
+            (
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+                &["Connection: close"],
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: \r\n",
+                &["Connection: close"],
+            ),
+            (
+                "Transfer-Encoding: chunked, identity\r\nConnection: keep-alive\r\n",
+                &["Connection: close"],
+            ),
+            // Every client reads these as Sōzu does: nothing is added.
+            ("Transfer-Encoding: chunked\r\n", &[]),
+            ("Transfer-Encoding: gzip, chunked\r\n", &[]),
+            ("Transfer-Encoding: gzip\r\n", &[]),
+        ];
+        for (fields, connection) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let bytes = format!("HTTP/1.1 200 OK\r\n{fields}\r\n{BODY}");
+            let (mut kawa, ctx) = parse_response(&mut pool, bytes.as_bytes());
+            let framed = kawa.body_size == kawa::BodySize::Chunked;
+            assert_eq!(
+                ctx.keep_alive_backend, framed,
+                "{fields:?}: only a chunked body leaves the backend connection open"
+            );
+            let wire = serialized_request(&mut kawa);
+            assert_eq!(
+                connection_lines(&wire),
+                connection,
+                "{fields:?}: the close is announced when a client can end the body before it, got {wire:?}"
+            );
+            // The rest goes through as the backend sent it.
+            for line in fields.split_inclusive("\r\n") {
+                assert!(
+                    line.starts_with("Connection") || wire.contains(line),
+                    "{fields:?}: {line:?} is forwarded, got {wire:?}"
+                );
+            }
+            assert!(
+                wire.ends_with(&format!("\r\n\r\n{BODY}")),
+                "{fields:?}: the body is forwarded, got {wire:?}"
             );
         }
     }

@@ -264,8 +264,18 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   none of them is mistaken for one. An HTTP/1.1 close-delimited response is
   forwarded as the backend sent it, its `Connection` options aside (above),
   with no `Connection` line added: its
-  framing already tells the client the body ends with the close. That flag
-  is what sends a backend EOF into
+  framing already tells the client the body ends with the close. One such
+  response is told apart: when a `Transfer-Encoding` line of it names `chunked`
+  anywhere (`names_chunked_coding`), as in `chunked, identity` or in a line
+  `chunked` followed by another one, some clients end the body at the last
+  chunk, and would send their next request while Sōzu still forwards what this
+  backend sends. Its `Connection` options are then merged into a line ending in
+  `close`, as for an HTTP/1.0 response below, so no client sends another
+  request on the connection. Pinned by
+  `a_response_that_names_chunked_without_being_chunked_announces_the_close`
+  (`editor.rs`) and the e2e
+  `test_h1_response_that_names_chunked_without_being_chunked_announces_the_close`.
+  The cleared flag is what sends a backend EOF into
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
