@@ -98,7 +98,6 @@ use std::{
     time::Duration,
 };
 
-use kawa::Block;
 use mio::Token;
 use sozu_command::{
     logging::ansi_palette,
@@ -119,10 +118,7 @@ use crate::{
     Readiness, RetrieveClusterError,
     backends::BackendError,
     load_balancing::{affinity_key_from_ip, affinity_key_from_value},
-    protocol::http::{
-        editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
-        parser::compare_no_case,
-    },
+    protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot, HttpContext, emits_x_forwarded},
     router::{
         HeaderEdit, RequestHeaders, RewrittenHostRefusal, RouteResult, RouterError,
         check_rewritten_host, is_routable,
@@ -1950,15 +1946,7 @@ pub(super) fn affinity_key(
     // read first should a worker ever receive both.
     let buf = front.storage.buffer();
     let value = if let Some(name) = cluster.affinity_header.as_deref() {
-        front.blocks.iter().find_map(|block| match block {
-            Block::Header(header)
-                if !header.is_elided()
-                    && compare_no_case(header.key.data(buf), name.as_bytes()) =>
-            {
-                Some(header.val.data(buf))
-            }
-            _ => None,
-        })
+        front.header(name.as_bytes())
     } else if let Some(name) = cluster.affinity_cookie.as_deref() {
         if name == sticky.name {
             // `HttpContext::on_request_headers` has already elided this
@@ -2009,15 +1997,7 @@ struct FrontRequestHeaders<'a>(&'a GenericHttpStream);
 
 impl RequestHeaders for FrontRequestHeaders<'_> {
     fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        let buf = self.0.storage.buffer();
-        self.0.blocks.iter().find_map(|block| match block {
-            Block::Header(header)
-                if !header.is_elided() && compare_no_case(header.key.data(buf), name) =>
-            {
-                Some(header.val.data(buf))
-            }
-            _ => None,
-        })
+        self.0.header(name)
     }
 }
 

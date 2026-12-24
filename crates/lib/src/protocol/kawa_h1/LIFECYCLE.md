@@ -49,7 +49,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `editor::HeaderEditMode`, `editor::HeaderEditSnapshot` | `mux/shared.rs`, `mux/router.rs`, `router/mod.rs` |
 | `answers::HttpAnswers` | `crates/lib/src/http.rs`, `crates/lib/src/https.rs`, `mux/answers.rs` |
 | `answers::DefaultAnswerStream`, `answers::merge_legacy_into_map` | `mux/answers.rs`, `crates/lib/src/http.rs`, `crates/lib/src/https.rs` |
-| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `mux/auth.rs`, `router/mod.rs` |
+| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `mux/converter.rs`, `router/mod.rs` |
 | `DefaultAnswer` (in `mod.rs`) | `protocol/pipe.rs`, `crates/lib/src/http.rs`, `mux/answers.rs` |
 
 ### 1.2 Module layout
@@ -149,7 +149,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   walk and no allocation for it. The client chooses how many options and
   fields it sends, bounded only by the buffer, so the strip copies the
   nominated names into one arena sized beforehand, sorts and de-duplicates
-  them without case (`cmp_no_case`, `editor.rs`) and finds each header name
+  them without case (`kawa::field::cmp_no_case`) and finds each header name
   by binary search: with k nominated options the work is
   O((name bytes + header-name bytes) × log k) byte comparisons, both byte
   counts bounded by the head, never the product of the two counts. Whatever
@@ -888,7 +888,7 @@ RFC 9110 §7.8 lets a server send 101 only to a request that asked to switch.
 it is HTTP/1.1, it carries an `Upgrade` field offering a protocol other
 than h2c (`offers_upgrade_protocol`, `editor.rs`; §2.5), and a `Connection`
 line lists the `upgrade` option, matched as a case-insensitive list token
-across every line (`has_connection_option`, `editor.rs`). An HTTP/1.0 request
+across every line (`kawa::field::has_list_element`). An HTTP/1.0 request
 never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
 `Upgrade` that `Connection` does not nominate asks for nothing (§7.6.1), and
 neither does `Connection: upgrade` without an `Upgrade` field. An H2 request is

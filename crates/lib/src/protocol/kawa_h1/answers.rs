@@ -27,11 +27,12 @@ use std::{
 
 use kawa::{
     AsBuffer, Block, BodySize, Buffer, Chunk, Flags, Kawa, Kind, Pair, ParsingPhase,
-    ParsingPhaseMarker, StatusLine, Store, h1::NoCallbacks,
+    ParsingPhaseMarker, StatusLine, Store,
+    field::{compare_no_case, has_list_element},
+    h1::NoCallbacks,
 };
 use sozu_command::proto::command::CustomHttpAnswers;
 
-use super::{editor::has_connection_option, parser::compare_no_case};
 use crate::{protocol::http::DefaultAnswer, sozu_command::state::ClusterId};
 
 #[derive(Clone)]
@@ -191,9 +192,9 @@ pub struct Template {
     /// HTTP status code parsed from the template's status line.
     status: u16,
     /// `false` when one of the parsed template's `Connection` lines lists the
-    /// `close` option (RFC 9110 §7.6.1, matched by `has_connection_option` in
-    /// `crates/lib/src/protocol/kawa_h1/editor.rs`). Used by callers to flip
-    /// `keep_alive_frontend` once the rendered answer is queued.
+    /// `close` option (RFC 9110 §7.6.1, matched by `kawa::field::has_list_element`).
+    /// Used by callers to flip `keep_alive_frontend` once the rendered answer
+    /// is queued.
     keep_alive: bool,
     kawa: DefaultAnswerStream,
     body_replacements: Vec<Replacement>,
@@ -400,7 +401,7 @@ impl Template {
                     let val_data = val.data(buf);
                     let key_data = key.data(buf);
                     if compare_no_case(key_data, b"connection")
-                        && has_connection_option(val_data, b"close")
+                        && has_list_element(val_data, b"close")
                     {
                         keep_alive = false;
                     }
@@ -2557,7 +2558,7 @@ mod tests {
     ///
     /// To SEE THIS RED: in `Template::new`, compare the whole `Connection`
     /// value with `compare_no_case(val_data, b"close")` instead of calling
-    /// `has_connection_option`. The list-valued cases then keep the frontend
+    /// `has_list_element`. The list-valued cases then keep the frontend
     /// alive.
     #[test]
     fn a_template_listing_the_close_option_closes_the_connection() {

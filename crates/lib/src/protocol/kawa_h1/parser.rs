@@ -1,9 +1,10 @@
 //! Kawa-adjacent H1 parsing helpers.
 //!
-//! Hosts the byte-comparison primitives, the `Method` enum, and the small
-//! nom helpers Kawa relies on when its tolerant/strict mode boundaries do
-//! not cover Sōzu-specific cases (custom methods, ASCII-fast-path
-//! comparisons). Pure-function module; no session state.
+//! Hosts the `Method` enum and the small nom helpers Kawa relies on when its
+//! tolerant/strict mode boundaries do not cover Sōzu-specific cases (custom
+//! methods). The comparison of names is Kawa's own, `kawa::field`, so that
+//! Sōzu and the parser read a field the same way. Pure-function module; no
+//! session state.
 
 use std::{
     cmp::min,
@@ -20,19 +21,7 @@ use nom::{
     sequence::preceded,
 };
 
-pub fn compare_no_case(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-
-    left.iter().zip(right).all(|(a, b)| match (*a, *b) {
-        (0..=64, 0..=64) | (91..=96, 91..=96) | (123..=255, 123..=255) => a == b,
-        (65..=90, 65..=90) | (97..=122, 97..=122) | (65..=90, 97..=122) | (97..=122, 65..=90) => {
-            *a | 0b00_10_00_00 == *b | 0b00_10_00_00
-        }
-        _ => false,
-    })
-}
+pub use kawa::field::compare_no_case;
 
 #[derive(PartialEq, Eq, Clone)]
 pub enum Method {

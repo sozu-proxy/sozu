@@ -67,6 +67,11 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-field -->
+
+### Added
+
+- `kawa::field` gives a program built on `kawa` the reading of field names, tokens and comma-separated lists that Sōzu uses, and `Kawa::header_lines` and `Kawa::header` give it the header lines of a parsed message. They were in `sozu-lib`, which now uses those of `kawa`. Nothing changes for the operator of Sōzu.
 <!-- changelog-slot:certificate-same-expiration -->
 
 ### Fixed

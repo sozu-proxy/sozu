@@ -15,6 +15,9 @@ use std::{
     sync::Arc,
 };
 
+use kawa::field::{
+    cmp_no_case, compare_no_case, has_list_element, is_tchar, is_token, list_elements,
+};
 use rusty_ulid::Ulid;
 use sozu_command_lib::{
     logging::{CachedTags, LogContext},
@@ -26,10 +29,7 @@ use crate::{
     Protocol, RetrieveClusterError,
     pool::Checkout,
     protocol::{
-        http::{
-            GenericHttpStream,
-            parser::{Method, compare_no_case},
-        },
+        http::{GenericHttpStream, parser::Method},
         pipe::WebSocketContext,
     },
 };
@@ -102,23 +102,6 @@ fn build_traceparent(trace_id: &[u8; 32], parent_id: &[u8; 16]) -> [u8; 55] {
     buf
 }
 
-/// Whether a `Connection` field value lists `option` (RFC 9110 §7.6.1): a
-/// comma-separated list of case-insensitive tokens with optional whitespace.
-pub(crate) fn has_connection_option(value: &[u8], option: &[u8]) -> bool {
-    value
-        .split(|byte| *byte == b',')
-        .any(|listed| compare_no_case(listed.trim_ascii(), option))
-}
-
-/// The elements of a comma-separated field value (RFC 9110 §5.6.1), with
-/// their optional whitespace trimmed and empty elements skipped.
-fn list_elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
-    value
-        .split(|byte| *byte == b',')
-        .map(<[u8]>::trim_ascii)
-        .filter(|element| !element.is_empty())
-}
-
 /// Whether `coding`, one element of a `Transfer-Encoding` list, is the chunked
 /// transfer coding, in any case. A coding may carry parameters
 /// (`token *( OWS ";" OWS transfer-parameter )`, RFC 9112 §7); chunked defines
@@ -164,11 +147,6 @@ fn is_h2c_protocol(protocol: &[u8]) -> bool {
     compare_no_case(upgrade_protocol_name(protocol), b"h2c")
 }
 
-/// Whether `value` is an RFC 9110 §5.6.2 `token`: one or more `tchar`.
-fn is_token(value: &[u8]) -> bool {
-    !value.is_empty() && value.iter().all(|byte| is_tchar(*byte))
-}
-
 /// Whether `protocol`, one trimmed element of an `Upgrade` list, has the
 /// RFC 9110 §7.8 form `protocol-name ["/" protocol-version]`, both parts
 /// tokens. `/` is not a `tchar`, so a second one fails the version.
@@ -208,14 +186,10 @@ fn switches_only_to_offered_protocols(response: &GenericHttpStream, offer: &[u8]
         list_elements(offer).count() <= MAX_UPGRADE_OFFER_NAMES,
         "the offer holds at most MAX_UPGRADE_OFFER_NAMES names"
     );
-    let buf = response.storage.buffer();
     let mut names_a_protocol = false;
-    for block in &response.blocks {
-        if let kawa::Block::Header(header) = block
-            && !header.is_elided()
-            && compare_no_case(header.key.data(buf), b"upgrade")
-        {
-            for protocol in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
+    for (key, val) in response.header_lines() {
+        if compare_no_case(key, b"upgrade") {
+            for protocol in list_elements(val) {
                 let offered = is_upgrade_protocol(protocol)
                     && list_elements(offer)
                         .any(|offered| compare_no_case(offered, upgrade_protocol_name(protocol)));
@@ -274,20 +248,13 @@ pub(crate) fn requests_upgrade(request: &GenericHttpStream) -> bool {
     if !is_http11 {
         return false;
     }
-    let buf = request.storage.buffer();
     let mut has_upgrade_field = false;
     let mut nominates_upgrade = false;
-    for block in &request.blocks {
-        if let kawa::Block::Header(header) = block
-            && !header.is_elided()
-        {
-            let key = header.key.data(buf);
-            let val = header.val.data_opt(buf).unwrap_or_default();
-            if compare_no_case(key, b"upgrade") {
-                has_upgrade_field |= offers_upgrade_protocol(val);
-            } else if compare_no_case(key, b"connection") {
-                nominates_upgrade |= has_connection_option(val, b"upgrade");
-            }
+    for (key, val) in request.header_lines() {
+        if compare_no_case(key, b"upgrade") {
+            has_upgrade_field |= offers_upgrade_protocol(val);
+        } else if compare_no_case(key, b"connection") {
+            nominates_upgrade |= has_list_element(val, b"upgrade");
         }
     }
     let asks = has_upgrade_field && nominates_upgrade;
@@ -358,11 +325,8 @@ fn rebuild_list_field(
     // Post: exactly the one pushed line of `name` survives.
     debug_assert_eq!(
         message
-            .blocks
-            .iter()
-            .filter(|block| matches!(block, kawa::Block::Header(header)
-                if !header.is_elided()
-                    && compare_no_case(header.key.data(message.storage.buffer()), name)))
+            .header_lines()
+            .filter(|(key, _)| compare_no_case(key, name))
             .count(),
         1,
         "a rebuilt list field must leave exactly one line"
@@ -402,15 +366,6 @@ fn survives_nomination(name: &[u8]) -> bool {
 fn keeps_connection_line(val: &[u8]) -> bool {
     let mut options = list_elements(val).peekable();
     options.peek().is_some() && options.all(is_own_connection_option)
-}
-
-/// The total order on field names whose equality is `compare_no_case`
-/// (`crates/lib/src/protocol/kawa_h1/parser.rs`): bytes compared after ASCII
-/// lowercasing, which folds letters only, as `compare_no_case` does.
-fn cmp_no_case(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
-    left.iter()
-        .map(u8::to_ascii_lowercase)
-        .cmp(right.iter().map(u8::to_ascii_lowercase))
 }
 
 /// Act as the intermediary RFC 9110 §7.6.1 describes on an HTTP/1.x
@@ -479,18 +434,9 @@ fn strip_connection_nominated_fields(message: &mut GenericHttpStream) {
 
     // Sized first, so the arena and its index never grow.
     let (arena_len, names_len) = message
-        .blocks
-        .iter()
-        .filter_map(|block| match block {
-            kawa::Block::Header(header)
-                if !header.is_elided() && compare_no_case(header.key.data(buf), b"connection") =>
-            {
-                let val = header.val.data_opt(buf).unwrap_or_default();
-                (!keeps_connection_line(val)).then_some(val)
-            }
-            _ => None,
-        })
-        .flat_map(list_elements)
+        .header_lines()
+        .filter(|(key, val)| compare_no_case(key, b"connection") && !keeps_connection_line(val))
+        .flat_map(|(_, val)| list_elements(val))
         .filter(|option| nominates_field(option))
         .fold((0, 0), |(bytes, names), option| {
             (bytes + option.len(), names + 1)
@@ -672,8 +618,8 @@ fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
                 // function states its own guarantee, whatever ran before it,
                 // and `a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`
                 // holds it to that.
-                lists_http2_settings |= has_connection_option(val, b"http2-settings");
-                lists_upgrade |= has_connection_option(val, b"upgrade");
+                lists_http2_settings |= has_list_element(val, b"http2-settings");
+                lists_upgrade |= has_list_element(val, b"upgrade");
             }
         }
     }
@@ -702,7 +648,7 @@ fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
                 list_elements(val).any(is_h2c_protocol)
             })
             && !lists_field(request, b"connection", |val| {
-                has_connection_option(val, b"http2-settings")
+                has_list_element(val, b"http2-settings")
             }),
         "no h2c protocol, HTTP2-Settings field or http2-settings option may be forwarded"
     );
@@ -712,7 +658,7 @@ fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
         !offers_h2c
             || protocol_left
             || !lists_field(request, b"connection", |val| {
-                has_connection_option(val, b"upgrade")
+                has_list_element(val, b"upgrade")
             }),
         "a withdrawn h2c upgrade must not leave the upgrade option behind"
     );
@@ -721,14 +667,9 @@ fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
 /// Whether a non-elided line of field `name` in `message` has a value
 /// `holds` accepts.
 fn lists_field(message: &GenericHttpStream, name: &[u8], holds: impl Fn(&[u8]) -> bool) -> bool {
-    let buf = message.storage.buffer();
-    message.blocks.iter().any(|block| match block {
-        kawa::Block::Header(header) if !header.is_elided() => {
-            compare_no_case(header.key.data(buf), name)
-                && holds(header.val.data_opt(buf).unwrap_or_default())
-        }
-        _ => false,
-    })
+    message
+        .header_lines()
+        .any(|(key, val)| compare_no_case(key, name) && holds(val))
 }
 
 /// `true` when `bytes` contains no CR or LF — the anti-injection
@@ -930,28 +871,6 @@ fn is_client_forwarding_header(key: &[u8], correlation: &str) -> bool {
     .iter()
     .any(|name| same_folded_name(key, name))
         || (key.contains(&b'_') && same_folded_name(key, b"x-forwarded-for"))
-}
-
-/// Whether `byte` is an RFC 9110 §5.6.2 `tchar`.
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
 }
 
 /// Whether `value` is a well-formed RFC 7239 §4 `Forwarded` field value:
@@ -1641,15 +1560,8 @@ fn standard_reason(code: u16) -> Option<&'static str> {
 /// a second line equal to the first, and every Content-Length beside a
 /// Transfer-Encoding.
 fn has_non_digit_content_length(kawa: &GenericHttpStream) -> bool {
-    let buf = kawa.storage.buffer();
-    kawa.blocks.iter().any(|block| match block {
-        kawa::Block::Header(header)
-            if !header.is_elided() && compare_no_case(header.key.data(buf), b"content-length") =>
-        {
-            let val = header.val.data(buf);
-            val.is_empty() || !val.iter().all(u8::is_ascii_digit)
-        }
-        _ => false,
+    lists_field(kawa, b"content-length", |val| {
+        val.is_empty() || !val.iter().all(u8::is_ascii_digit)
     })
 }
 
@@ -2335,7 +2247,7 @@ impl HttpContext {
                     let key = header.key.data(buf);
                     if compare_no_case(key, b"connection") {
                         let val = header.val.data(buf);
-                        self.keep_alive_frontend &= !has_connection_option(val, b"close");
+                        self.keep_alive_frontend &= !has_list_element(val, b"close");
                     } else if self.elide_client_forwarding_headers
                         && is_client_forwarding_header(key, &self.sozu_id_header)
                     {
@@ -2932,10 +2844,10 @@ impl HttpContext {
                     let key = header.key.data(buf);
                     if compare_no_case(key, b"connection") {
                         let val = header.val.data(buf);
-                        let is_close = has_connection_option(val, b"close");
+                        let is_close = has_list_element(val, b"close");
                         announces_close |= is_close;
                         self.keep_alive_backend &= !is_close;
-                        asks_keep_alive |= has_connection_option(val, b"keep-alive");
+                        asks_keep_alive |= has_list_element(val, b"keep-alive");
                         rewrites_connection_line |= !keeps_connection_line(val);
                     } else if compare_no_case(key, b"transfer-encoding") {
                         has_transfer_encoding = true;
@@ -2966,11 +2878,11 @@ impl HttpContext {
         debug_assert!(
             announces_close
                 == lists_field(response, b"connection", |val| {
-                    has_connection_option(val, b"close")
+                    has_list_element(val, b"close")
                 })
                 && asks_keep_alive
                     == lists_field(response, b"connection", |val| {
-                        has_connection_option(val, b"keep-alive")
+                        has_list_element(val, b"keep-alive")
                     }),
             "the strip keeps every close and keep-alive the walk read"
         );
@@ -3526,6 +3438,8 @@ impl HttpContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The name the assertions below have for it.
+    use kawa::field::has_list_element as has_connection_option;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     /// Helper to create a minimal HttpContext for testing.

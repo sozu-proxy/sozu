@@ -1,13 +1,3 @@
-pub fn compare_no_case(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-
-    left.iter()
-        .zip(right)
-        .all(|(a, b)| *a | 0b00_10_00_00 == *b | 0b00_10_00_00)
-}
-
 #[macro_export]
 macro_rules! make_char_table {
     ($($v:expr,)*) => {

@@ -14,7 +14,7 @@ use nom::{
 
 use crate::{
     compile_lookup, make_char_table,
-    protocol::utils::compare_no_case,
+    protocol::field::compare_no_case,
     storage::{Store, Version},
 };
 

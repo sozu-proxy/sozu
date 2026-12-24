@@ -1072,3 +1072,65 @@ fn consume_alloc_store_with_index() {
 fn consume_shared_store_with_index() {
     consume_owned_store_with_index(|data| Store::Shared(std::rc::Rc::from(data), 0));
 }
+
+/// Header lines are read in order, elided ones left out, trailers included,
+/// and a name is found in any case, the first of its lines answering.
+#[test]
+fn header_lines_are_the_ones_a_converter_writes() {
+    const REQUEST: &[u8] = b"\
+GET / HTTP/1.1\r\n\
+Host: a.test\r\n\
+Cookie: a=1\r\n\
+X-A: 1\r\n\
+X-Empty:\r\n\
+x-a: 2\r\n\
+Transfer-Encoding: chunked\r\n\r\n\
+0\r\nX-Trailer: 3\r\n\r\n";
+
+    let mut buffer = vec![0; 4096];
+    let mut req = Kawa::new(Kind::Request, Buffer::new(SliceBuffer(&mut buffer[..])));
+    req.storage.write_all(REQUEST).expect("write");
+    h1::parse(&mut req, &mut h1::NoCallbacks);
+    assert!(req.is_terminated());
+    let lines = |req: &Kawa<SliceBuffer>| {
+        req.header_lines()
+            .map(|(key, value)| {
+                format!("{}={}", from_utf8(key).unwrap(), from_utf8(value).unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(&req),
+        [
+            "X-A=1",
+            "X-Empty=",
+            "x-a=2",
+            "Transfer-Encoding=chunked",
+            "X-Trailer=3"
+        ]
+    );
+    assert_eq!(req.header(b"x-A"), Some(&b"1"[..]));
+    assert_eq!(req.header(b"x-empty"), Some(&b""[..]));
+    assert_eq!(req.header(b"host"), None, "it is in the status line");
+    assert_eq!(req.header(b"cookie"), None, "it is in the jar");
+
+    // A line whose value has no bytes at all is still a line.
+    for block in &mut req.blocks {
+        if let Block::Header(header) = block {
+            if header.is_elided() {
+                continue;
+            }
+            if header.key.data(req.storage.buffer()) == b"X-A" {
+                header.elide();
+            } else {
+                header.val = Store::Empty;
+            }
+        }
+    }
+    assert_eq!(
+        req.header(b"X-A"),
+        Some(&b""[..]),
+        "the second line answers"
+    );
+    assert_eq!(lines(&req).len(), 4);
+}

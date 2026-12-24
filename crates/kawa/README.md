@@ -28,6 +28,20 @@ Every feature is on by default. To choose, depend on kawa with `default-features
 | `tolerant-parsing` | Accepts the bytes `0xA0` to `0xFF` in methods, URIs, header values, cookies and reason phrases. Without it, a message with such a byte is an error. With it, a parsed value is not always valid UTF-8, so check it with `str::from_utf8`. A header name is ASCII in both cases. | Refuse these bytes, as Sōzu does by default |
 | `rc-alloc` | Adds `Store::Shared`, an `Rc<[u8]>` that puts the same allocated value in several messages without copying it. | Get a `Kawa` that is `Send`, for instance to hold it across an `.await` in a task of a multi-threaded runtime |
 
+## Reading fields
+
+`kawa::field` compares field names without case, with the function the HTTP/1.1 parser uses, and
+reads comma-separated lists of tokens such as `Connection`. Do not read `Transfer-Encoding` with it to
+find the framing of a message: `Kawa::body_size` holds what the parser decided. `Kawa::header_lines`
+and `Kawa::header` give the header lines of a parsed message:
+
+```rs
+let closes = request
+    .header_lines()
+    .filter(|(name, _)| kawa::field::compare_no_case(name, b"connection"))
+    .any(|(_, value)| kawa::field::has_list_element(value, b"close"));
+```
+
 # Principles
 
 Consider the following HTTP/1.1 response stored in a `Buffer`:

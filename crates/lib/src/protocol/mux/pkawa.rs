@@ -10,17 +10,16 @@ use std::{borrow::Cow, io::Write, str::from_utf8};
 
 use kawa::{
     Block, BodySize, Flags, Kind, Pair, ParsingPhase, StatusLine, Store, Version,
-    h1::ParserCallbacks, repr::Slice,
+    field::{compare_no_case, is_tchar, trim_ows},
+    h1::ParserCallbacks,
+    repr::Slice,
 };
 use sozu_command::logging::ansi_palette;
 
 use crate::{
     pool::Checkout,
     protocol::{
-        http::{
-            editor::{TRAILER_FORBIDDEN_FIELDS, TRAILER_SPOOF_VECTOR_HEADERS},
-            parser::compare_no_case,
-        },
+        http::editor::{TRAILER_FORBIDDEN_FIELDS, TRAILER_SPOOF_VECTOR_HEADERS},
         mux::{
             GenericHttpStream, StreamId,
             h2::MetricEvent,
@@ -79,34 +78,6 @@ pub const MAX_TRAILER_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 fn has_uppercase_ascii(name: &[u8]) -> bool {
     name.iter().any(|b| b.is_ascii_uppercase())
-}
-
-/// Returns true if the byte is a valid HTTP token character (tchar per RFC 9110 §5.6.2).
-/// ```text
-/// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
-///         DIGIT / "^" / "_" / "`" / ALPHA / "|" / "~"
-/// ```
-fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'a'..=b'z'
-            | b'|'
-            | b'~'
-    )
 }
 
 /// Returns true if the header name contains any byte that is not a valid
@@ -584,13 +555,7 @@ fn store_pseudo_header(
 /// value is the body length already recorded: a linear scan paid by a message
 /// that repeats the field, never by one that carries it once.
 fn has_content_length(kawa: &GenericHttpStream) -> bool {
-    let buffer = kawa.storage.buffer();
-    kawa.blocks.iter().any(|block| {
-        matches!(
-            block,
-            Block::Header(pair) if compare_no_case(pair.key.data(buffer), b"content-length")
-        )
-    })
+    kawa.header(b"content-length").is_some()
 }
 
 /// Write a regular (non-pseudo) header into kawa storage and push a `Block::Header`.
@@ -718,36 +683,15 @@ fn write_regular_header(
     // Post-condition: however many times a block sends `content-length`, the
     // message stores it once.
     debug_assert!(
-        !is_content_length || {
-            let buffer = kawa.storage.buffer();
-            kawa.blocks
-                .iter()
-                .filter(|block| {
-                    matches!(
-                        block,
-                        Block::Header(pair)
-                            if compare_no_case(pair.key.data(buffer), b"content-length")
-                    )
-                })
+        !is_content_length
+            || kawa
+                .header_lines()
+                .filter(|(key, _)| compare_no_case(key, b"content-length"))
                 .count()
-                == 1
-        },
+                == 1,
         "a stored content-length must be the only one"
     );
     Ok(())
-}
-
-/// Trims leading and trailing OWS (SP / HTAB per RFC 9110 §5.6.3) from a byte slice.
-fn trim_ows(input: &[u8]) -> &[u8] {
-    let start = input
-        .iter()
-        .position(|&b| b != b' ' && b != b'\t')
-        .unwrap_or(input.len());
-    let end = input
-        .iter()
-        .rposition(|&b| b != b' ' && b != b'\t')
-        .map_or(start, |p| p + 1);
-    &input[start..end]
 }
 
 /// Parse an RFC 9218 `priority` header value into (urgency, incremental).

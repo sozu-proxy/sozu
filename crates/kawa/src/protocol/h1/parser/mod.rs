@@ -8,11 +8,11 @@ pub mod primitives;
 
 use crate::{
     protocol::{
+        field::{compare_no_case, trim_ows},
         h1::parser::primitives::{
             crlf, parse_chunk_header, parse_header, parse_header_or_cookie, parse_request_line,
-            parse_response_line, parse_single_crumb, parse_url, trim_ows,
+            parse_response_line, parse_single_crumb, parse_url,
         },
-        utils::compare_no_case,
     },
     storage::{
         AsBuffer, Block, BodySize, Chunk, ChunkHeader, Flags, Kawa, Kind, Pair, ParsingPhase,

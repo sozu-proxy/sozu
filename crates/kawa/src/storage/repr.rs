@@ -4,6 +4,7 @@ use std::{collections::VecDeque, io::IoSlice};
 
 use log::warn;
 
+use crate::field::compare_no_case;
 use crate::storage::{AsBuffer, BlockConverter, Buffer};
 
 /// Intermediate representation for both H1 and H2 protocols
@@ -93,6 +94,30 @@ impl<T: AsBuffer> Kawa<T> {
             }
         }
         converter.finalize(self);
+    }
+
+    /// The header lines still in blocks, in order, as name and value. Elided lines are left out,
+    /// since no converter writes them, and the fields of a trailer section are included.
+    ///
+    /// The H1 parser keeps the authority and the crumbs of a request apart from its header lines
+    /// (see DetachedBlocks): the `Host` and `Cookie` of a header section are not found here. In a
+    /// trailer section they are fields like any other, and they are.
+    pub fn header_lines(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let buffer = self.storage.buffer();
+        self.blocks.iter().filter_map(move |block| match block {
+            Block::Header(header) if !header.is_elided() => Some((
+                header.key.data(buffer),
+                header.val.data_opt(buffer).unwrap_or_default(),
+            )),
+            _ => None,
+        })
+    }
+
+    /// The value of the first header line named `name`, in any case, among header_lines.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.header_lines()
+            .find(|(key, _)| compare_no_case(key, name))
+            .map(|(_, value)| value)
     }
 
     /// Return a vector of IoSlices collecting every bytes from the out vector up to its end or a
