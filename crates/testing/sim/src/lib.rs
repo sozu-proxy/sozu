@@ -11,7 +11,9 @@
 //!   ([`KnownSeed`]), and every sweep runs them again;
 //! - [`Socket`] is one end of a pair of Unix sockets held in memory;
 //! - [`http1`] reads a whole HTTP/1.1 message as RFC 9112 says, to compare a
-//!   parser with.
+//!   parser with;
+//! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
+//!   that holds its connections.
 //!
 //! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
@@ -19,6 +21,7 @@
 
 mod campaign;
 pub mod http1;
+pub mod net;
 mod registry;
 mod socket;
 mod swarm;

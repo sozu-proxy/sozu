@@ -501,10 +501,10 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `router_walk` | `ROUTER` | the frontends of HTTP and HTTPS listeners, `Router` and `ConfigState`: which one a request gets, or a refusal, after any series of orders, and after a restart | 64 × 150 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
-variables of §3, the swarm draw, the registry of known seeds, the verdict, and a
-pair of Unix sockets held in memory, `Socket`, which its tests compare with a real
-pair. A campaign fails when a seed fails, and also when no seed reached a state
-that the harness marks as one it must build.
+variables of §3, the swarm draw, the registry of known seeds, the verdict, a pair
+of Unix sockets held in memory, `Socket`, which its tests compare with a real
+pair, and the simulated network. A campaign fails when a seed fails, and also when
+no seed reached a state that the harness marks as one it must build.
 
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
@@ -547,6 +547,24 @@ memory orderings are strong enough.
 Code that waits on Tokio's own clock, as `sozu-client` and its pool do, runs
 inside a `Workload` on a Tokio runtime whose clock is paused: `client_sim.rs` is
 the example.
+
+### A simulated network
+
+A session that holds its sockets needs a network to run on, and `sozu_sim::net`
+(`crates/testing/sim/src/net.rs`) is one. `SimNetwork` is a `Network` and
+`SimStream` a `Transport` (`crates/lib/src/transport.rs`). The harness plays every
+peer, and takes the events when it likes.
+
+It must not be kinder than the kernel. A session that misses an event which comes
+once sleeps for ever, and a harness that repeats events never sees it. So these
+sockets and their epoll follow the rules of Linux, and
+`crates/testing/sim/src/net/linux.rs` holds them to it: it makes the same random
+steps on one of them and on a loopback socket watched by a real epoll, and compares
+every answer and every event. `SOZU_NET_SIM_SEEDS` says how many sequences it
+draws, from `SOZU_SIM_SEED_BASE`.
+
+The world also moves in the middle of a pass: `SimNetwork::meanwhile` runs a step of
+the harness before each call of the proxy.
 
 ### Worked example: the UDP simulation
 
