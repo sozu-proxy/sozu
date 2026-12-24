@@ -489,6 +489,12 @@
 - `sozu-client` no longer loses a request on a connection that Sōzu closed while no request used it. The pool checked an idle connection for a socket error only, and a normal close is not one: after a restart of Sōzu, each connection that the pool held made one request fail (`failed to send request, io write error`), although Sōzu was back. The Pulsar connector exits on such an error. A hot upgrade keeps the connections, and was not affected. The client now reads the idle connection before it uses it, in place of the call that asked for the socket error, and opens another one when Sōzu closed it. A request sent while Sōzu is down therefore waits for it until its deadline, as the first request of a client already did. The `unpooled` client, which has one connection, answers `Unavailable` at once. Covered by `test_a_connection_closed_while_idle_is_not_given_out_again`.
 - `sozu-client` never takes a message that answers no request for the answer to the next one. A response does not say which request it answers, so one message too many on a connection shifted every later answer by one request. No version of Sōzu is known to send one: each request gets exactly one final answer. The same check now discards a connection that holds such a message; one that arrives after the request was sent cannot be told from its answer. Covered by `test_a_message_that_answers_no_request_is_never_an_answer` and `test_unpooled_client_does_not_use_a_connection_spoiled_while_idle`.
 
+<!-- changelog-slot:connectors-settings -->
+
+### Fixed
+
+- Sōzu starts with `-c config.toml` and `command_socket = "sozu.sock"`, run from the directory of the file. With neither path naming a directory, Sōzu looked for the socket in a directory with an empty name and stopped with `Could not canonicalize path "": No such file or directory`; `./config.toml` or `./sozu.sock` worked. `events_socket` is resolved the same way.
+
 <!-- changelog-slot:vendored-crates-ci -->
 
 ### Changed

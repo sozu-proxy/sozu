@@ -6997,6 +6997,11 @@ impl Config {
             Some(path) => {
                 // concatenate the config directory and the relative path of the socket
                 config_dir.push(path);
+                // Both are empty for `-c config.toml` and `sozu.sock`, and
+                // the empty path is no directory to `canonicalize`.
+                if config_dir.as_os_str().is_empty() {
+                    config_dir.push(".");
+                }
                 // canonicalize to remove double dots like /path/to/config/directory/../../path/to/socket/directory/
                 config_dir.canonicalize().map_err(|io_error| {
                     ConfigError::SocketPathError(format!(
@@ -14046,6 +14051,38 @@ mod tests {
             matches!(error, ConfigError::SocketPathError(_)),
             "got {error:?}"
         );
+    }
+
+    /// `sozu -c config.toml`, run from the directory of the file, with
+    /// `command_socket = "sozu.sock"`: no path names a directory.
+    #[test]
+    fn a_socket_and_a_configuration_file_without_a_directory_are_in_the_current_one() {
+        let here = std::env::current_dir()
+            .and_then(|path| path.canonicalize())
+            .expect("the current directory");
+        let resolve = |config_path: &str, command_socket: &str| {
+            Config {
+                config_path: config_path.to_owned(),
+                command_socket: command_socket.to_owned(),
+                ..Config::default()
+            }
+            .command_socket_path()
+            .expect("a command socket path")
+        };
+
+        let expected = here.join("sozu.sock").display().to_string();
+        for (config_path, command_socket) in [
+            ("config.toml", "sozu.sock"),
+            ("config.toml", "./sozu.sock"),
+            ("./config.toml", "sozu.sock"),
+        ] {
+            assert_eq!(
+                resolve(config_path, command_socket),
+                expected,
+                "{config_path} and {command_socket}"
+            );
+        }
+        assert_eq!(resolve("config.toml", "/run/sozu.sock"), "/run/sozu.sock");
     }
 
     /// The events socket resolves relative to the configuration file's
