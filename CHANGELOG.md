@@ -62,6 +62,12 @@
 
 - HTTP/2 trailers of which Sōzu leaves every field out no longer cost the whole connection. It leaves out what the head of a message must carry and what HTTP/2 has no use for, such as `trailer`, `connection` or a `te` that is not `trailers`. If the peer had changed its `SETTINGS_HEADER_TABLE_SIZE` since the last field block, what was left went out as a block that told the new size of the table and held no field. Some peers, another Sōzu among them, take that for a damaged block and close the connection with every request on it (`COMPRESSION_ERROR`). Such a message now ends with an empty `DATA` frame, as it did without that change, and the size goes out with the next field block. From 2.0.0 to 2.3.8.
 
+<!-- changelog-slot:h2-pseudo-header-capitals -->
+
+### Fixed
+
+- An HTTP/2 pseudo-header with capitals in its name, `:Method` for `:method`, is refused with `PROTOCOL_ERROR` like any other field with capitals (RFC 9113 §8.2.1). Sōzu took it for the one in lower case, from 2.0.0 to 2.3.8.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed

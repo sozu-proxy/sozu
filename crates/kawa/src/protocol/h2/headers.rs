@@ -908,7 +908,7 @@ where
                 limits,
                 rejected,
                 |k, v, invalid_headers, field_count, rejected| {
-                    if compare_no_case(&k, b":method") {
+                    if k.as_ref() == b":method" {
                         // RFC 9110 §9: method = token. Validate every byte is
                         // a tchar — spaces, delimiters, and CTLs in the method
                         // reach the H1 request line and can smuggle extra path
@@ -926,7 +926,7 @@ where
                             invalid_headers,
                             rejected
                         );
-                    } else if compare_no_case(&k, b":scheme") {
+                    } else if k.as_ref() == b":scheme" {
                         // RFC 9113 §8.3.1: the HPACK lowercase rule means a
                         // valid :scheme arrives exactly as "http" or "https".
                         // Anything else is a smuggling / SSRF vector.
@@ -943,7 +943,7 @@ where
                             invalid_headers,
                             rejected
                         );
-                    } else if compare_no_case(&k, b":path") {
+                    } else if k.as_ref() == b":path" {
                         // RFC 9112 §3.2: fragment identifiers (`#`) are
                         // prohibited in request-targets. A space (SP) is
                         // too: RFC 9113 §8.3.1 makes `:path` an RFC 3986
@@ -960,7 +960,7 @@ where
                             return;
                         }
                         store_or_reject!(path, regular_headers, kawa, v, invalid_headers, rejected);
-                    } else if compare_no_case(&k, b":authority") {
+                    } else if k.as_ref() == b":authority" {
                         // `store_or_reject!` expanded by hand: the refusal
                         // must also be remembered, see `authority_refused`.
                         match store_pseudo_header(&authority, regular_headers, kawa, &v) {
@@ -1232,7 +1232,7 @@ where
                 limits,
                 rejected,
                 |k, v, invalid_headers, _field_count, rejected| {
-                    if compare_no_case(&k, b":status") {
+                    if k.as_ref() == b":status" {
                         // RFC 9113 §8.3.2 / RFC 9110 §15: :status is exactly
                         // three ASCII digits. `u16::from_str` would accept
                         // `+200`, ` 200`, `00200` etc., all of which diverge
@@ -3759,6 +3759,32 @@ mod tests {
             assert_eq!(error.code(), H2Error::ProtocolError, "{label}");
             assert!(!error.is_connection_error(), "{label}");
         }
+    }
+
+    /// The name of a field is in lower case (RFC 9113 §8.2.1), and no
+    /// pseudo-header is defined under another spelling (§8.3).
+    ///
+    /// REVERT: in `read_head`, compare these five names with `compare_no_case`
+    /// again. `a refused head leaves no block`: the first one is accepted.
+    #[test]
+    fn a_pseudo_header_in_capitals_is_unknown() {
+        let unknown = (
+            vec![RejectReason::UnknownPseudo],
+            FieldBlockError::Malformed,
+        );
+        for (at, name) in [b":METHOD".as_slice(), b":Scheme", b":patH", b":Authority"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fields = REQUEST.to_vec();
+            assert!(fields[at].0.eq_ignore_ascii_case(name));
+            fields[at].0 = name;
+            let error = head_error(Kind::Request, &fields, true, NO_FIELD_LIMIT);
+            assert_eq!(error, unknown, "{name:?}");
+        }
+        let fields: [(&[u8], &[u8]); 1] = [(b":Status", b"200")];
+        let error = head_error(Kind::Response, &fields, true, NO_FIELD_LIMIT);
+        assert_eq!(error, unknown);
     }
 
     /// The limits hold for a head and for trailers, and the error tells how far
