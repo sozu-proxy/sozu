@@ -92,4 +92,10 @@ fn a_pool_that_cannot_grow_does_with_the_buffers_it_has() {
     drop(only);
     assert_eq!(pool.available(), 5, "or the accept gate would never open");
     assert!(pool.checkout().is_some());
+
+    // Nor can a pool that preallocates nothing.
+    let mut pool = Pool::with_capacity(0, 5, 2 * MARGIN);
+    assert!(checkout_without_memory(&mut pool).is_none());
+    assert_eq!(pool.available(), 5);
+    assert!(pool.checkout().is_some());
 }

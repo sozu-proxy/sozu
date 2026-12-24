@@ -28,6 +28,11 @@ tests = []
 gap = "The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix."
 
 [[behaviour]]
+name = "A pool that preallocates nothing lends up to its maximum"
+tests = []
+gap = "The initial state never lends from such a pool, so a worker with `min_buffers = 0` closes every connection. `a_pool_that_preallocates_nothing_lends_up_to_its_maximum` came with the fix."
+
+[[behaviour]]
 name = "A growth that is refused, or a value that cannot be built, changes nothing"
 tests = []
 gap = "The initial state has no test of it. `test_refused_growth_changes_nothing`, `test_failed_init_changes_nothing` and `a_growth_without_memory_changes_nothing` came with `Slots`."

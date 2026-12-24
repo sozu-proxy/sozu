@@ -98,14 +98,16 @@ impl Pool {
         if used_before < current {
             self.loans_before_growth = self.loans_before_growth.saturating_sub(1);
         } else if current < ceiling {
-            let grown = cmp::min(current * 2, ceiling);
+            // Twice zero is zero: a pool that preallocates nothing
+            // (`min_buffers = 0`) starts with one buffer.
+            let grown = cmp::min(cmp::max(current * 2, 1), ceiling);
             debug!("growing pool capacity from {} to {}", current, grown);
             if let Err(reason) = self.inner.try_grow_to(grown) {
                 error!(
                     "no memory to grow the buffer pool from {} to {} buffers of {} bytes: {}",
                     current, grown, self.buffer_size, reason
                 );
-                self.loans_before_growth = current;
+                self.loans_before_growth = cmp::max(current, 1);
             }
         }
         let capacity = self.buffer_size;
@@ -699,6 +701,17 @@ mod tests {
         let _b1 = pool.checkout().expect("first checkout");
         let _b2 = pool.checkout().expect("second checkout triggers growth");
         let _b3 = pool.checkout().expect("third checkout");
+    }
+
+    /// `min_buffers = 0` preallocates nothing. The pool used to double that
+    /// zero, and never lent a buffer.
+    #[test]
+    fn a_pool_that_preallocates_nothing_lends_up_to_its_maximum() {
+        let mut pool = Pool::with_capacity(0, 3, 256);
+        assert_eq!(pool.available(), 3);
+        let lent: Vec<Checkout> = std::iter::from_fn(|| pool.checkout()).collect();
+        assert_eq!(lent.len(), 3);
+        assert_eq!(pool.available(), 0);
     }
 
     /// Checks a buffer out of a one-buffer pool, so that the same memory comes

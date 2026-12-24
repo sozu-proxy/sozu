@@ -46,6 +46,12 @@
 
 - `os-build/archlinux/PKGBUILD` installs the default 404 and 503 pages from `crates/command/assets/custom_{404,503}.html`, as the RPM spec does. It named `404.html` and `503.html` in the assets of `sozu-lib`, which do not exist, so the packaging step failed.
 
+<!-- changelog-slot:min-buffers-zero -->
+
+### Fixed
+
+- A worker with `min_buffers = 0` serves its clients. Its buffer pool grows by doubling, so it never grew from zero: the worker closed every connection, and logged `buffer pool exhausted` with all its buffers free. The setting has done that since it came, in 0.13.0. `0` now means that no buffer is preallocated, and the pool grows on demand up to `max_buffers`.
+
 <!-- changelog-slot:poule-grow-to-less -->
 
 ### Fixed
