@@ -26,6 +26,8 @@
 //!    never offers h2c (RFC 9110 §7.6.1, RFC 9113 §3.1). It knows whether a
 //!    request asks for another protocol, and whether a `101` agrees to one that
 //!    was offered (RFC 9110 §7.8).
+//! 7. A response that has no content because of its status is written without a
+//!    `Transfer-Encoding` (RFC 9112 §6.1), and any other keeps its own.
 //!
 //! # How it is driven
 //!
@@ -58,6 +60,7 @@ use kawa::{
             strip_connection_nominated_fields, strip_h2c_upgrade,
             switches_only_to_offered_protocols,
         },
+        framing::drop_bodiless_transfer_encoding,
     },
 };
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
@@ -101,6 +104,7 @@ const TRAILERS: &str = "a message ends with trailers";
 const NO_HOST: &str = "a request without a Host is forwarded";
 const TWO_FRAMINGS: &str = "a Transfer-Encoding overrides a Content-Length";
 const EMPTY_CODING: &str = "the empty codings of a response are left out";
+const NO_CONTENT: &str = "a response without content loses its Transfer-Encoding";
 const NAMED: &str = "a field goes with the option that names it";
 const FRAMING_NAMED: &str = "an option names the framing, which stays";
 const COOKIES_NAMED: &str = "an option names the cookies";
@@ -588,6 +592,7 @@ impl ParserCallbacks<Memory> for Editor<'_> {
                 }
             }
         }
+        drop_bodiless_transfer_encoding(kawa);
         self.upgrade = Some(Upgrade::read(kawa));
     }
 }
@@ -812,6 +817,16 @@ fn forward(head: &mut Vec<Part>, edits: &[Edit]) {
     }
     for edit in edits {
         edit.apply(head);
+    }
+    // RFC 9112 §6.1: a sender says no coding of a content that cannot come.
+    if let Part::Response {
+        code: 100..=199 | 204 | 304,
+        ..
+    } = head[0]
+    {
+        let fields = head.len();
+        head.retain(|part| !is(part, "transfer-encoding"));
+        sometimes!(head.len() < fields, NO_CONTENT);
     }
 }
 
@@ -1633,6 +1648,7 @@ impl Model for Proxy {
                 NO_HOST,
                 TWO_FRAMINGS,
                 EMPTY_CODING,
+                NO_CONTENT,
                 NAMED,
                 FRAMING_NAMED,
                 COOKIES_NAMED,

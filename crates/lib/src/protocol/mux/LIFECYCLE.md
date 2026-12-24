@@ -3067,6 +3067,21 @@ block logs a `warn!` and increments `h2.trailers_dropped_no_body`; a
 `Content-Length`-framed one is still dropped and counted by
 `drop_length_framed_trailers` first.
 
+An H1 backend may write `Transfer-Encoding: chunked` in a 1xx, a 204 or a 304
+all the same. kawa's H1 parser ends such a response at its head, so the last
+chunk that may follow it is not forwarded, and a client that takes the field at
+its word waits for one until it gives up: Python's `http.client` (`requests`,
+`urllib3`) and OkHttp do. `ConnectionH1::poll_write_target` therefore takes the
+field out of these three with
+`kawa::h1::framing::drop_bodiless_transfer_encoding`. A server MUST NOT send it
+in a 1xx or a 204 (RFC 9112 §6.1), and a 304 does without it. A response to HEAD
+of any other status keeps it, as the same section allows. Pinned by
+`a_response_without_content_says_no_transfer_encoding`
+(`crates/kawa/src/protocol/h1/framing.rs`), by `kawa_h1_walk`
+(`crates/testing/sim/tests/kawa_h1_walk.rs`) and by
+`test_h1_a_response_without_content_says_no_transfer_encoding`
+(`crates/testing/e2e/src/tests/h1_security_tests.rs`).
+
 `kawa::h2::headers::decode_head` gives a response with no content by definition no
 framing: a response with a 1xx, 204 or 304 status, or to HEAD (which
 `HttpContext::on_response_headers` has already marked `Terminated`), whose

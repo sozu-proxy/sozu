@@ -92,6 +92,12 @@
 
 - A backend that answers `101` between two chunks of a request body gets the rest of that body as the client sent it. Sōzu wrote the `\r\n` that ends a chunk as soon as it had the data, before the one of the client came. The rest of the request then went through the tunnel as it was, so the backend got this `\r\n` twice, and a reader of chunks stops at an empty line where it expects a size. Sōzu now writes the end of a chunk once it came, and leaves a chunk open when its sender wrote something else behind the data. Covered by `test_upgrade_agreed_between_two_chunks_of_the_request_body`.
 
+<!-- changelog-slot:no-content-transfer-encoding -->
+
+### Fixed
+
+- A client no longer waits behind a `204`, a `304` or an interim response in which an HTTP/1.1 backend wrote `Transfer-Encoding: chunked`. Such a response ends with its headers (RFC 9112 §6.3), and Sōzu forwarded the field but not the last chunk, so a client that takes the field at its word waited for it until its own timeout: Python's `requests` and `urllib3`, or OkHttp, which many Android applications use. The HTTP client of the JDK refused a `204` that has the field. Sōzu now leaves the field out of these responses. A server MUST NOT send it in a `204` or an interim response (RFC 9112 §6.1), and nginx, HAProxy and Apache take it out of a `204` too. Covered by `test_h1_a_response_without_content_says_no_transfer_encoding`.
+
 <!-- changelog-slot:pulsar-connector-deadline -->
 
 ### Fixed

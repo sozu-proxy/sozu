@@ -51,7 +51,10 @@ use kawa::{
     h1::{
         self, ParserCallbacks,
         connection::{keeps_connection_line, lists_field, strip_connection_nominated_fields},
-        framing::{drop_bodiless_response_framing, drop_length_framed_trailers, end_at_close},
+        framing::{
+            drop_bodiless_response_framing, drop_bodiless_transfer_encoding,
+            drop_length_framed_trailers, end_at_close,
+        },
         trailers::filter_new_trailers,
     },
     h2::{
@@ -1554,6 +1557,7 @@ impl Proxy {
         let has_no_body = stream.has_no_body();
         stream.edit();
         let kawa = &mut stream.kawa;
+        drop_bodiless_transfer_encoding(kawa);
         let mut lost = drop_length_framed_trailers(kawa);
         if has_no_body {
             lost |= drop_bodiless_response_framing(kawa);

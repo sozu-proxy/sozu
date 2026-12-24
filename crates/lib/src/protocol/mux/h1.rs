@@ -1235,6 +1235,7 @@ impl ConnectionH1 {
         // `H2BlockConverter::finalize` "out buffer not empty" leak.
         if matches!(self.position, Position::Server) {
             edit_response_head(kawa, &mut parts.context.headers_response);
+            framing::drop_bodiless_transfer_encoding(kawa);
         }
         Self::drop_length_framed_trailers(kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {

@@ -5,11 +5,15 @@
 //! it: a message framed by its length has no trailers, and a response without
 //! content ends with its head (RFC 9112 §6.3). [`drop_length_framed_trailers`]
 //! and [`drop_bodiless_response_framing`] take out the blocks that
-//! [`crate::h1::BlockConverter`] would write all the same: call them just before
-//! [`Kawa::prepare`]. The other way around, [`end_at_close`] tells whether the
-//! close of a connection ends the message that was read from it.
+//! [`crate::h1::BlockConverter`] would write all the same, and
+//! [`drop_bodiless_transfer_encoding`] the field that announces them: call the
+//! three just before [`Kawa::prepare`]. The other way around, [`end_at_close`]
+//! tells whether the close of a connection ends the message that was read from it.
 
-use crate::{AsBuffer, Block, BodySize, Flags, Kawa, ParsingErrorKind, ParsingPhase};
+use crate::{
+    field::compare_no_case, response::status_has_no_content, AsBuffer, Block, BodySize, Flags,
+    Kawa, ParsingErrorKind, ParsingPhase, StatusLine,
+};
 
 /// Drop the trailer block of a message framed by `Content-Length`, before it is
 /// written over HTTP/1.1, and return whether one was dropped.
@@ -123,6 +127,33 @@ pub fn drop_bodiless_response_framing<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
         index += 1;
     }
     dropped_trailers
+}
+
+/// Take the `Transfer-Encoding` out of the head of a response whose status says
+/// that it has no content ([`status_has_no_content`]), before it is written over
+/// HTTP/1.1.
+///
+/// Such a response ends with its head whatever the field says (RFC 9112 §6.3
+/// rule 1), and nothing is written behind it. Yet some clients that read
+/// `chunked` there wait for a last chunk until they give up. A server MUST NOT
+/// send the field in a 1xx or a 204 (§6.1). A 304 may have it, to say how a 200
+/// would have come, and whoever forwards the response may take it out.
+///
+/// A response to HEAD keeps it, as §6.1 allows, unless its status is one of
+/// these: the field says what a GET would get.
+pub fn drop_bodiless_transfer_encoding<T: AsBuffer>(kawa: &mut Kawa<T>) {
+    match kawa.detached.status_line {
+        StatusLine::Response { code, .. } if status_has_no_content(code) => {}
+        _ => return,
+    }
+    let buf = kawa.storage.buffer();
+    for block in &mut kawa.blocks {
+        if let Block::Header(field) = block {
+            if !field.is_elided() && compare_no_case(field.key.data(buf), b"transfer-encoding") {
+                field.elide();
+            }
+        }
+    }
 }
 
 /// End the message in `kawa` where its peer ended the connection, and return
@@ -324,6 +355,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The status decides: the field stays with a response that may have
+    /// content, whether or not this one has, and with a request.
+    #[test]
+    fn a_response_without_content_says_no_transfer_encoding() {
+        for (start_line, is_dropped) in [
+            ("HTTP/1.1 100 Continue", true),
+            ("HTTP/1.1 101 Switching Protocols", true),
+            ("HTTP/1.1 199 ", true),
+            ("HTTP/1.1 200 OK", false),
+            ("HTTP/1.1 204 No Content", true),
+            ("HTTP/1.1 205 Reset Content", false),
+            ("HTTP/1.1 304 Not Modified", true),
+            ("PUT / HTTP/1.1", false),
+        ] {
+            let head = |codings: &str| {
+                format!("{start_line}\r\nX-A: 1\r\n{codings}Transfer-Encodings: 2\r\n\r\n")
+            };
+            let wire = head("Transfer-Encoding: gzip\r\ntransfer-ENCODING: chunked\r\n");
+            let kind = match is_dropped || start_line.starts_with("HTTP") {
+                true => Kind::Response,
+                false => Kind::Request,
+            };
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(kind, &mut buf);
+            parse_into(&mut kawa, &wire);
+            drop_bodiless_transfer_encoding(&mut kawa);
+            let expected = if is_dropped { head("") } else { wire };
+            assert_eq!(written(&mut kawa), expected);
         }
     }
 

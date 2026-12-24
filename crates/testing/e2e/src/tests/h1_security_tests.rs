@@ -35,7 +35,10 @@ use crate::{
     tests::{State, repeat_until_error_or, setup_sync_test},
 };
 
-use super::tests::create_local_address;
+use super::{
+    interim_response_tests::{BUDGET, accept, receive, send, setup_http},
+    tests::create_local_address,
+};
 
 const BUFFER_SIZE: usize = 4096;
 
@@ -3527,6 +3530,64 @@ fn test_h1_valid_framing_still_forwarded() {
         ),
         State::Success,
     );
+}
+
+/// A 1xx, a 204 and a 304 end with their head whatever it says (RFC 9112 §6.3
+/// rule 1). Some clients wait for a last chunk all the same when they read
+/// `Transfer-Encoding: chunked` there, among them Python's `requests` and OkHttp.
+/// Sōzu leaves the field out of these heads (§6.1), and out of no other.
+///
+/// TO SEE THIS RED: in `ConnectionH1::poll_write_target`
+/// (`crates/lib/src/protocol/mux/h1.rs`), drop the call to
+/// `drop_bodiless_transfer_encoding`.
+#[test]
+fn test_h1_a_response_without_content_says_no_transfer_encoding() {
+    const CODING: &str = "Transfer-Encoding: chunked\r\n";
+    let (mut worker, mut backend, front) = setup_http("H1-NO-CONTENT");
+    let mut client = raw_connect(front);
+    // (the method, and what the backend answers)
+    let exchanges = [
+        (
+            "GET",
+            format!("HTTP/1.1 204 No Content\r\n{CODING}X-A: 1\r\n\r\n"),
+        ),
+        (
+            "GET",
+            format!("HTTP/1.1 304 Not Modified\r\nETag: \"b\"\r\n{CODING}\r\n"),
+        ),
+        ("HEAD", format!("HTTP/1.1 200 OK\r\n{CODING}\r\n")),
+        (
+            "GET",
+            format!(
+                "HTTP/1.1 103 Early Hints\r\n{CODING}Link: </a.css>\r\n\r\n\
+                         HTTP/1.1 200 OK\r\n{CODING}\r\n2\r\nok\r\n0\r\n\r\n"
+            ),
+        ),
+    ];
+    for (at, (method, answer)) in exchanges.iter().enumerate() {
+        let request = format!("{method} /{at} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        client.write_all(request.as_bytes()).unwrap();
+        assert!(at > 0 || accept(&mut backend, 0), "{answer:?}");
+        let is_asked = receive(&mut backend, 0, &format!("{method} /{at} "), BUDGET);
+        assert!(is_asked, "{answer:?}: on the same connections");
+        send(&mut backend, 0, answer);
+
+        // Only the first head of the last answer has no content.
+        let expected = match *method {
+            "HEAD" => answer.to_owned(),
+            _ => answer.replacen(CODING, "", 1),
+        };
+        let deadline = Instant::now() + BUDGET;
+        let mut received = String::new();
+        while received != expected && Instant::now() < deadline {
+            let bytes = raw_read(&mut client).unwrap_or_default();
+            let lines = bytes.split_inclusive("\r\n");
+            received.extend(lines.filter(|line| !line.starts_with("Sozu-Id: ")));
+        }
+        assert_eq!(received, expected);
+    }
+    worker.soft_stop();
+    assert!(worker.wait_for_server_stop());
 }
 
 // =========================================================================
