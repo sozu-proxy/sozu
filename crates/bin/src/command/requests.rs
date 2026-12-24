@@ -41,7 +41,7 @@ use sozu_command_lib::{
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
-    state::ConfigState,
+    state::{ConfigState, Undo},
 };
 use sozu_lib::{
     ListenerError,
@@ -2536,6 +2536,7 @@ pub fn load_static_config(
         }
 
         let inverse = request.request_type.as_ref().and_then(compute_rollback);
+        let inverse = inverse.map(Undo::from);
         scatter_accepted_entry(server, request, inverse, task_id, request_index);
     }
 
@@ -4418,10 +4419,10 @@ fn revert_unacknowledged(
     for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
-        match server.state.dispatch(&unwound.inverse) {
+        match server.state.undo(&unwound.inverse) {
             Ok(()) => {
                 reverted += usize::from(!unwound.deferred);
-                align_protected_journal(server, &unwound.inverse);
+                align_protected_journal(server, &unwound.inverse.request);
                 undone.push(unwound);
             }
             Err(revert_error) => error!(
@@ -4636,10 +4637,10 @@ pub fn worker_request(
     // Snapshot before dispatch: frontend removal requests are selectors and
     // do not carry all fields needed to restore the stored frontend if every
     // worker refuses the runtime mutation.
-    let rollback = request
+    let undo = request
         .request_type
         .as_ref()
-        .and_then(|request_type| server.state.rollback_for(request_type));
+        .and_then(|request_type| server.state.undo_for(request_type));
 
     // Snapshot the state hash so the error path can assert the rejected
     // dispatch was a true no-op on `ConfigState` — a partially-applied
@@ -4888,7 +4889,8 @@ pub fn worker_request(
 
     // The state accepted the order: from here its revert is owed in the order
     // the orders were applied, and not in the order their deadlines expire.
-    let rollback_ticket = server.claim_rollback(&request, rollback.clone());
+    let rollback = undo.as_ref().map(|undo| undo.request.clone());
+    let rollback_ticket = server.claim_rollback(&request, undo);
     server.scatter(
         request,
         Box::new(WorkerTask {
@@ -5042,7 +5044,7 @@ impl GatheringTask for WorkerTask {
                 .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
         {
             let note = unwound.note();
-            match server.state.dispatch(&unwound.inverse) {
+            match server.state.undo(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
                 Ok(()) => {
@@ -5121,7 +5123,7 @@ fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
     };
     let task = server.new_task(Box::new(task), Timeout::Default);
     for (index, unwound) in undone.into_iter().enumerate() {
-        server.scatter_on_workers(unwound.inverse, task, index, &unwound.carriers);
+        server.scatter_on_workers(unwound.inverse.request, task, index, &unwound.carriers);
     }
 }
 
@@ -6051,7 +6053,7 @@ fn apply_saved_entry(
         .request_type
         .as_ref()
         .filter(|request_type| !matches!(request_type, RequestType::ActivateListener(_)))
-        .and_then(|request_type| server.state.rollback_for(request_type));
+        .and_then(|request_type| server.state.undo_for(request_type));
     if let Err(error) = server.state.dispatch(&request) {
         // Say so, because at startup there is no client to carry the reason.
         warn!("load_state: skipping an entry the state refused: {}", error);
@@ -6093,7 +6095,7 @@ fn apply_saved_entry(
 fn scatter_accepted_entry(
     server: &mut Server,
     request: Request,
-    inverse: Option<Request>,
+    inverse: Option<Undo>,
     task_id: usize,
     request_id: usize,
 ) {

@@ -76,6 +76,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A frontend whose removal every worker refuses, or none answers, keeps its place among the rules"
+tests = []
+gap = "The initial state put it back behind the others, as its documentation said under `Still open`. `a_frontend_whose_removal_is_taken_back_keeps_its_place` came with the fix, and the simulation `router_walk` covers it since."
+
+[[behaviour]]
 name = "For a replay as for the router, all the spellings of an internationalized host name are one host name"
 tests = []
 gap = "The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it."

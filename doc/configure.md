@@ -4343,20 +4343,15 @@ the worker, and that is not always the order of the configuration file:
   frontend added outside the configuration file has no other record of its
   order. A `sozu state load` of a file an earlier release saved numbers its
   frontends in the sorted order that file lists them.
-
-Still open:
-
-- **A removal no worker applies puts the frontend back last.** When every
-  worker refuses the removal of a frontend, or none answers it within
-  `worker_timeout`, the main process puts the frontend back in its state, and a
-  worker that refuses it puts it back in its own, as a frontend added now. A
-  worker refuses a removal only when its router does not hold the rule (no
-  listener on the address, or no such rule), so no router keeps a place for it.
-  With the last listener of an address removed, removing a protected `PRE` rule
-  added before an open `PRE` catch-all is refused by every worker, the rule
-  comes back after the catch-all, and adding the listener back replays the
-  catch-all first. Remove the rules of that list and add them again in the
-  intended order to line them up. Read in the code, not run.
+- **A removal that fails leaves the frontend in its place.** When every worker
+  refuses the removal of a frontend, or none answers it within
+  `worker_timeout`, the main process puts the frontend back in its state where
+  it was, ahead of the rules added after it. A worker that refuses the removal
+  does the same. It refuses it when its router does not hold the rule, because
+  the last listener of the address was removed for example, and the rule is in
+  its place again once a listener is added back. A worker that started between
+  the removal and its failure is the exception: it started without the rule,
+  then gets it last, and keeps it there until it is replaced.
 
 Keep overlapping `PRE` rules, and overlapping `POST` rules, mutually exclusive
 rather than relying on their order.
