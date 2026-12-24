@@ -9,13 +9,16 @@
 //! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use;
 //! - `seeds/known-failing.toml` keeps the seeds that failed once
 //!   ([`KnownSeed`]), and every sweep runs them again;
-//! - [`Socket`] is one end of a pair of Unix sockets held in memory.
+//! - [`Socket`] is one end of a pair of Unix sockets held in memory;
+//! - [`http1`] reads a whole HTTP/1.1 message as RFC 9112 says, to compare a
+//!   parser with.
 //!
 //! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
 //! harness.
 
 mod campaign;
+pub mod http1;
 mod registry;
 mod socket;
 mod swarm;

@@ -336,6 +336,7 @@ cargo test -p sozu-e2e --lib tests::udp_tests::test_udp_remove_readd_preserves_o
 # Deterministic simulations (§5): every harness, then one of them.
 cargo test -p sozu-sim
 cargo test -p sozu-sim --test udp_simulation
+cargo test -p sozu-sim --features tolerant-http1-parser --test kawa_h1_walk
 ```
 
 The focused lifecycle tests above deliberately separate three contracts:
@@ -495,6 +496,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
 | `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
 | `checkout_walk` | `CHECKOUT` | the buffers of a worker, `Checkout`, and the pool that lends them, `sozu_lib::pool::Pool` | 256 × 400 |
+| `kawa_h1_walk` | `KAWA_H1` | the HTTP/1.1 of `kawa`: its parser, its converter and the buffer they share, against a reader of whole messages | 1024 × 600 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, and a
@@ -505,6 +507,11 @@ that the harness marks as one it must build.
 `mutable_commands_simulation` instantiates no worker, socket or TLS provider. It
 does not prove main-to-worker fan-out, mixed worker acknowledgements or an
 unknown transport outcome: those claims require the process-level e2e suites.
+
+`kawa_h1_walk` runs twice, in the PR job and every night, because the parser is
+chosen when `kawa` is compiled: once over the one that Sōzu ships, and once with
+`--features tolerant-http1-parser`, which that feature of `sozu-sim` passes on.
+A seed that fails says which of the two it ran.
 
 Beyond its sweep, `h2_simulation` carries five properties that a unit test cannot
 state: byte-identical replay of one seed plus divergence across seeds; the

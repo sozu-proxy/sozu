@@ -1326,6 +1326,11 @@ jobs:
           cargo test -p sozu-sim --locked \
             | grep -a -v -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z '
 
+      # `kawa` holds one HTTP/1 parser of two, chosen when it is compiled: the
+      # step above walks the one that Sōzu ships.
+      - name: The HTTP/1 of kawa with its tolerant parser
+        run: cargo test -p sozu-sim --locked --features tolerant-http1-parser --test kawa_h1_walk
+
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C⁗ — in-tree connectors                                 │
   # └──────────────────────────────────────────────────────────────┘
