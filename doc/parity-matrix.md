@@ -17,7 +17,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 |---|--:|--:|--:|--:|--:|
 | [Configuration file](#configuration-file) | 20 | 157 | 9 |  |  |
 | [Command protocol](#command-protocol) | 15 | 141 | 3 |  |  |
-| [Configuration state](#configuration-state) | 12 | 176 | 12 | 6 | 1 |
+| [Configuration state](#configuration-state) | 13 | 176 | 12 | 6 | 2 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
 | [Main process](#main-process) | 20 | 232 | 32 |  |  |
 | [Hot upgrade](#hot-upgrade) | 7 | 106 | 40 |  |  |
@@ -26,10 +26,10 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu-client`](#sozu-client) | 6 | 16 |  |  | 1 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
-| [Request routing](#request-routing) | 14 | 214 | 51 |  | 1 |
+| [Request routing](#request-routing) | 16 | 214 | 51 |  | 3 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
-| [TLS](#tls) | 10 | 161 | 56 |  |  |
+| [TLS](#tls) | 11 | 161 | 56 |  | 1 |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
 | [UDP](#udp) | 8 | 78 | 18 | 7 |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1286 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1290 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -140,6 +140,7 @@ What travels on the command socket and between the main process and its workers.
 | For a replay as for the router, all the spellings of an internationalized host name are one host name<br><sub>**Gap:** The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | The diff between two states is the smallest set of orders that leads from one to the other<br><sub>`sozu_command_lib::state::tests::diff*`</sub><br><sub>`sozu_command_lib::state::tests::listener_diff*`</sub><br><sub>`sozu_command_lib::state::tests::header_predicates_are_part_*`</sub><br><sub>`sozu_command_lib::state::tests::reload_adding_an_interface_*`</sub><br><sub>`sozu_command_lib::state::tests::a_reload_refreshes_*`</sub><br><sub>`sozu_command_lib::state::tests::rollback_keys_*`</sub><br><sub>`sozu_command_lib::state::tests::activation_rollback_*`</sub> | 19 |  |  |  |
 | Certificates keep their order, expiration and names through replacement, diff and replay<br><sub>`sozu_command_lib::state::tests::*certificate*`</sub><br><sub>`sozu_command_lib::state::tests::*legacy*metadata*`</sub><br><sub>`sozu_command_lib::state::tests::replacing_with_an_existing_*`</sub> | 19 |  |  |  |
+| A certificate replaced without changing when it expires keeps its place, as it does for the workers<br><sub>**Gap:** The initial state moved it behind the certificates that expire with it. `replacing_with_the_same_effective_expiration_*` and `diff_reaches_an_override_that_changes_no_expiration` came with the fix, and the simulation `certificate_walk` after it.</sub> |  |  |  |  |
 | A runtime order is accepted and never saved nor replayed<br><sub>`sozu_command_lib::state::tests::a_runtime_order_*`</sub><br><sub>`sozu_command_lib::state::tests::close_sessions_*`</sub><br><sub>`sozu_command_lib::state::tests::dispatch_passes_through_*`</sub><br><sub>`sozu_command_lib::state::tests::request_census_*`</sub> | 4 |  |  |  |
 | State files of older versions still load, with defaults for what they do not know<br><sub>`state_compat_v1_1_1::*`</sub> | 7 |  |  |  |
 | Loading a state keeps the entries that apply and reports the ones that do not<br><sub>`load_state_rollback_e2e::*`</sub><br><sub>`sozu::command::requests::load_state_rollback_tests::*`</sub> | 18 | 4 |  |  |
@@ -298,7 +299,9 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 | A method, then header predicates, narrow a rule and outrank the rule without them<br><sub>`sozu_lib::router::tests::*method*`</sub><br><sub>`sozu_lib::router::tests::*predicate*`</sub><br><sub>`sozu_e2e::tests::header_routing_tests::*`</sub> | 18 | 2 |  |  |
 | A path that another decoding would send to a protected rule is refused, never misrouted<br><sub>`sozu_lib::router::canonical_path::tests::*`</sub><br><sub>`sozu_e2e::tests::path_canonicalization_tests::*`</sub> | 41 | 7 |  |  |
 | Rewrites reuse the captured host and path, and never build an invalid target<br><sub>`sozu_lib::router::tests::*capture*`</sub><br><sub>`sozu_lib::router::tests::*rewrit*`</sub><br><sub>`sozu_e2e::tests::rewrite_*`</sub><br><sub>`sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*`</sub> | 14 | 14 |  |  |
+| On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex<br><sub>**Gap:** The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | Adding or removing a rule touches that rule only, and a refused rule is never stored<br><sub>`sozu_lib::router::tests::add_*`</sub><br><sub>`sozu_lib::router::tests::*remov*`</sub><br><sub>`sozu_lib::router::tests::frontends_that_differ_*`</sub><br><sub>`sozu_lib::router::tests::domain_rule_rejects_*`</sub><br><sub>`sozu_e2e::tests::frontend_removal_tests::*`</sub><br><sub>`sozu_e2e::tests::remove_cluster_tests::*`</sub> | 14 | 9 |  |  |
+| The tree refuses a malformed host name whatever it holds<br><sub>**Gap:** The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | A tree lookup allocates nothing but its result<br><sub>`sozu_lib::router::tests::a_tree_lookup_allocates_nothing_*`</sub><br><sub>`sozu_lib::router::canonical_path::tests::a_lookup_allocates_*`</sub> | 2 |  |  |  |
 | HSTS follows the frontend, else the listener, and a patch reaches the routes that inherit it<br><sub>`sozu_lib::router::tests::*hsts*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*hsts*`</sub><br><sub>`sozu_e2e::tests::hsts_tests::*`</sub> | 20 | 8 |  |  |
 | Routing errors and warnings never repeat what an operator or a client wrote<br><sub>`sozu_lib::router::tests::*redact*`</sub><br><sub>`sozu_lib::router::tests::route_miss_error_*`</sub> | 4 |  |  |  |
@@ -343,6 +346,7 @@ Certificates, handshake, client authentication, key exchange, and the end of a T
 |---|--:|--:|--:|--:|
 | A handshake gets the certificate of its name, else a default that tells nothing<br><sub>`sozu_lib::tls::tests::*`</sub><br><sub>`sozu_lib::https::tests::wildcard_*`</sub><br><sub>`sozu_lib::https::tests::*certificate*`</sub><br><sub>`sozu_lib::https::tests::*resolver*`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_tls_sni_routing`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_tls_invalid_hostname`</sub><br><sub>`sozu_e2e::tests::tests::test_tls_*`</sub><br><sub>`sozu_e2e::tests::tests::test_wildcard`</sub> | 32 | 16 |  |  |
 | Adding, replacing or removing a certificate takes effect without a gap<br><sub>`sozu_lib::tls::tests::replace_*`</sub><br><sub>`sozu_lib::tls::tests::lifecycle`</sub><br><sub>`sozu_lib::tls::tests::removal_*`</sub><br><sub>`sozu_lib::tls::tests::add_*`</sub> | 6 |  |  |  |
+| `tls.cert.min_expires_at_seconds` warns about the first certificate to expire, on any listener<br><sub>**Gap:** With several listeners, the initial state gave the one that changed last. `the_expiration_gauge_covers_the_certificates_of_every_listener` came with the fix.</sub> |  |  |  |  |
 | A client certificate is required, optional or ignored, and a revoked one is refused<br><sub>`sozu_lib::https::listener_sibling_tests::client_*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::a_client_auth_policy_*`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_mtls_*`</sub> | 17 | 7 |  |  |
 | The key exchange groups follow the listener and the provider, post-quantum included<br><sub>`sozu_lib::crypto::tests::*`</sub><br><sub>`sozu_lib::https::tests::*key_exchange*`</sub><br><sub>`sozu_lib::https::tests::*ml_kem*`</sub><br><sub>`sozu_lib::https::tests::*mlkem*`</sub><br><sub>`sozu_lib::https::tests::*fips*`</sub><br><sub>`sozu_lib::https::tests::the_skip_warning_*`</sub><br><sub>`sozu_e2e::tests::tls_tests::kx_group_negotiation::*`</sub><br><sub>`sozu_e2e::crypto::tests::*`</sub> | 51 | 6 |  |  |
 | ALPN picks HTTP/1.1 or HTTP/2 as the listener allows, and a mismatch does not hurt the next client<br><sub>`sozu_e2e::tests::tests::test_alpn_*`</sub><br><sub>`sozu_e2e::tests::tests::test_h2_alpn_negotiation`</sub><br><sub>`sozu_e2e::tests::tls_tests::*alpn*`</sub> |  | 5 |  |  |
