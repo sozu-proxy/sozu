@@ -50,7 +50,7 @@ use crate::{
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
     server::{BUFFERS_PER_SESSION, ListenToken, SessionManager},
-    socket::{server_bind, stats::socket_rtt},
+    socket::server_bind,
     sozu_command::{
         proto::command::{
             Cluster, LoadBalancingAlgorithms, LoadMetric, ObserveMode, ProxyProtocolConfig,
@@ -64,6 +64,7 @@ use crate::{
         },
     },
     timer::TimeoutContainer,
+    transport::{Network, Transport},
 };
 
 StateMachineBuilder! {
@@ -72,12 +73,27 @@ StateMachineBuilder! {
     /// 1. optional SniPreread (SNI-routed listeners only, sozu-proxy/sozu#1279)
     /// 2. optional (ExpectProxyProtocol | SendProxyProtocol | RelayProxyProtocol)
     /// 3. Pipe
-    enum TcpStateMachine {
-        Pipe(Pipe<MioTcpStream, TcpListener>),
-        SendProxyProtocol(SendProxyProtocol<MioTcpStream>),
-        RelayProxyProtocol(RelayProxyProtocol<MioTcpStream>),
-        ExpectProxyProtocol(ExpectProxyProtocol<MioTcpStream>),
-        SniPreread(SniPreread<MioTcpStream>),
+    ///
+    /// Both connections of a session are of the same type `S`.
+    enum TcpStateMachine<S: Transport> {
+        Pipe(Pipe<S, TcpListener, S>),
+        SendProxyProtocol(SendProxyProtocol<S>),
+        RelayProxyProtocol(RelayProxyProtocol<S>),
+        ExpectProxyProtocol(ExpectProxyProtocol<S>),
+        SniPreread(SniPreread<S>),
+    }
+}
+
+impl<S: Transport> TcpStateMachine<S> {
+    fn front_socket(&self) -> &S {
+        match self {
+            TcpStateMachine::Pipe(pipe) => pipe.front_transport(),
+            TcpStateMachine::SendProxyProtocol(pp) => &pp.frontend,
+            TcpStateMachine::RelayProxyProtocol(pp) => &pp.frontend,
+            TcpStateMachine::ExpectProxyProtocol(pp) => &pp.frontend,
+            TcpStateMachine::SniPreread(preread) => &preread.frontend,
+            TcpStateMachine::FailedUpgrade(_) => unreachable!(),
+        }
     }
 }
 
@@ -119,7 +135,9 @@ macro_rules! log_module_context {
     }};
 }
 
-pub struct TcpSession {
+/// A TCP session, whose two connections belong to the network `N`: the sockets of
+/// the kernel for a worker.
+pub struct TcpSession<N: Network = Registry> {
     backend_buffer: Option<Checkout>,
     backend_connected: BackendConnectionStatus,
     backend_id: Option<String>,
@@ -145,7 +163,7 @@ pub struct TcpSession {
     last_event: Instant,
     listener: Rc<RefCell<TcpListener>>,
     metrics: SessionMetrics,
-    proxy: Rc<RefCell<TcpProxy>>,
+    proxy: Rc<RefCell<TcpProxy<N>>>,
     request_id: Ulid,
     /// Whether the client has sent anything yet, tracked only while the
     /// session waits for the client to speak first (an expected or relayed
@@ -154,7 +172,7 @@ pub struct TcpSession {
     /// speaks first, so its client's silence proves nothing:
     /// `FrontendSilence::never`.
     silence: FrontendSilence,
-    state: TcpStateMachine,
+    state: TcpStateMachine<N::Stream>,
     /// `true` once `connect_to_backend` has accounted this session
     /// against the per-(cluster, source-IP) connection counter. Drives
     /// the symmetric `untrack_all_cluster_ip` call in `close`. The flag
@@ -195,7 +213,7 @@ pub struct TcpSession {
     backend_socket_error: bool,
 }
 
-impl TcpSession {
+impl<N: Network> TcpSession<N> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         backend_buffer: Checkout,
@@ -208,11 +226,11 @@ impl TcpSession {
         frontend_token: Token,
         listener: Rc<RefCell<TcpListener>>,
         proxy_protocol: Option<ProxyProtocolConfig>,
-        proxy: Rc<RefCell<TcpProxy>>,
-        socket: MioTcpStream,
+        proxy: Rc<RefCell<TcpProxy<N>>>,
+        socket: N::Stream,
         peer: SocketAddr,
         wait_time: Duration,
-    ) -> TcpSession {
+    ) -> TcpSession<N> {
         // The address `accept(2)` returned with `socket`.
         let frontend_address = Some(peer);
         let mut frontend_buffer_session = None;
@@ -352,13 +370,13 @@ impl TcpSession {
         frontend_buffer: Checkout,
         frontend_token: Token,
         listener: Rc<RefCell<TcpListener>>,
-        proxy: Rc<RefCell<TcpProxy>>,
-        socket: MioTcpStream,
+        proxy: Rc<RefCell<TcpProxy<N>>>,
+        socket: N::Stream,
         peer: SocketAddr,
         wait_time: Duration,
         preread_timeout: Duration,
         effective_max_bytes: usize,
-    ) -> TcpSession {
+    ) -> TcpSession<N> {
         // The address `accept(2)` returned with `socket`.
         let frontend_address = Some(peer);
         let request_id = clock::ulid();
@@ -467,12 +485,12 @@ impl TcpSession {
             protocol: "TCP",
             endpoint: EndpointRecord::Tcp,
             tags: listener.get_tags(tags_key),
-            client_rtt: socket_rtt(self.state.front_socket()),
+            client_rtt: self.state.front_socket().rtt(),
             server_rtt: None,
             user_agent: None,
             x_request_id: None,
-            // Sōzu never terminates TLS on the TCP path (the frontend is a
-            // raw `MioTcpStream`), so no negotiated version/cipher exists.
+            // Sōzu never terminates TLS on the TCP path (the frontend is the
+            // accepted connection itself), so no negotiated version/cipher exists.
             // A preread SNI/ALPN (SNI-routed listeners) is stamped on the
             // `Pipe`'s own access log via `set_tls_metadata` at upgrade
             // time; this pre-Pipe log site emits `None` for all four TLS
@@ -643,7 +661,7 @@ impl TcpSession {
         }
     }
 
-    fn back_socket_mut(&mut self) -> Option<&mut MioTcpStream> {
+    fn back_socket_mut(&mut self) -> Option<&mut N::Stream> {
         match &mut self.state {
             TcpStateMachine::Pipe(pipe) => pipe.back_socket_mut(),
             TcpStateMachine::SendProxyProtocol(pp) => pp.back_socket_mut(),
@@ -676,8 +694,8 @@ impl TcpSession {
 
     fn upgrade_send(
         &mut self,
-        send_proxy_protocol: SendProxyProtocol<MioTcpStream>,
-    ) -> Option<TcpStateMachine> {
+        send_proxy_protocol: SendProxyProtocol<N::Stream>,
+    ) -> Option<TcpStateMachine<N::Stream>> {
         if self.backend_buffer.is_some() && self.frontend_buffer.is_some() {
             let mut pipe = send_proxy_protocol.into_pipe(
                 self.frontend_buffer.take().unwrap(),
@@ -726,7 +744,10 @@ impl TcpSession {
         None
     }
 
-    fn upgrade_relay(&mut self, rpp: RelayProxyProtocol<MioTcpStream>) -> Option<TcpStateMachine> {
+    fn upgrade_relay(
+        &mut self,
+        rpp: RelayProxyProtocol<N::Stream>,
+    ) -> Option<TcpStateMachine<N::Stream>> {
         if self.backend_buffer.is_some() {
             let mut pipe =
                 rpp.into_pipe(self.backend_buffer.take().unwrap(), self.listener.clone());
@@ -747,8 +768,8 @@ impl TcpSession {
 
     fn upgrade_expect(
         &mut self,
-        epp: ExpectProxyProtocol<MioTcpStream>,
-    ) -> Option<TcpStateMachine> {
+        epp: ExpectProxyProtocol<N::Stream>,
+    ) -> Option<TcpStateMachine<N::Stream>> {
         if self.frontend_buffer.is_some() && self.backend_buffer.is_some() {
             let mut pipe = epp.into_pipe(
                 self.frontend_buffer.take().unwrap(),
@@ -812,9 +833,9 @@ impl TcpSession {
     /// before returning `None`.
     fn abort_sni_preread_upgrade(
         &self,
-        preread: &SniPreread<MioTcpStream>,
+        preread: &SniPreread<N::Stream>,
         reason: &str,
-    ) -> Option<TcpStateMachine> {
+    ) -> Option<TcpStateMachine<N::Stream>> {
         error!("{} {}", log_context!(self), reason);
         time!(
             names::tcp::sni_preread::DURATION,
@@ -825,8 +846,8 @@ impl TcpSession {
 
     fn upgrade_sni_preread(
         &mut self,
-        mut preread: SniPreread<MioTcpStream>,
-    ) -> Option<TcpStateMachine> {
+        mut preread: SniPreread<N::Stream>,
+    ) -> Option<TcpStateMachine<N::Stream>> {
         // Every early return below (a route decision missing, or the
         // backend socket/token/buffer not yet wired) must happen BEFORE the
         // `tcp.sni_preread.active` gauge is touched: `close()`'s
@@ -974,16 +995,16 @@ impl TcpSession {
         &mut self,
         back_buffer: Checkout,
         frontend_buffer: Checkout,
-        frontend: MioTcpStream,
+        frontend: N::Stream,
         frontend_token: Token,
         frontend_event: Ready,
         backend_event: Ready,
-        backend_socket: MioTcpStream,
+        backend_socket: N::Stream,
         backend_token: Token,
         request_id: Ulid,
         proxy_source: Option<SocketAddr>,
         cluster_id: ClusterId,
-    ) -> TcpStateMachine {
+    ) -> TcpStateMachine<N::Stream> {
         let addr = proxy_source.or(self.frontend_address);
         let mut pipe = Pipe::new(
             back_buffer,
@@ -1053,7 +1074,7 @@ impl TcpSession {
         }
     }
 
-    fn set_back_socket(&mut self, socket: MioTcpStream) {
+    fn set_back_socket(&mut self, socket: N::Stream) {
         match &mut self.state {
             TcpStateMachine::Pipe(pipe) => pipe.set_back_socket(socket),
             TcpStateMachine::SendProxyProtocol(pp) => pp.set_back_socket(socket),
@@ -1234,9 +1255,9 @@ impl TcpSession {
         }
         let now = clock::now();
         let outcome = if self.backend_socket_error {
-            // The TCP proxy is not simulated: it keeps the wall clock and the
-            // thread-local generator at its own edge (#1684).
-            backend.record_observed_error(PassiveError::Layer4, now, &mut rand::rng())
+            let proxy = self.proxy.borrow();
+            let mut backends = proxy.backends.borrow_mut();
+            backend.record_observed_error(PassiveError::Layer4, now, backends.rng())
         } else if self.metrics.backend_bin > 0 {
             backend.record_observed_success(observe, now).into()
         } else {
@@ -1284,9 +1305,11 @@ impl TcpSession {
     fn fail_backend_connection(&mut self) {
         if let Some(backend) = self.backend.as_ref() {
             let backend = &mut *backend.borrow_mut();
-            // The TCP proxy is not simulated: it keeps the wall clock and the
-            // thread-local generator at its own edge (#1684).
-            let outcome = backend.record_connect_failure(clock::now(), &mut rand::rng());
+            let outcome = {
+                let proxy = self.proxy.borrow();
+                let mut backends = proxy.backends.borrow_mut();
+                backend.record_connect_failure(clock::now(), backends.rng())
+            };
             incr!(
                 names::backend::CONNECTIONS_ERROR,
                 self.cluster_id.as_deref(),
@@ -2104,7 +2127,7 @@ impl TcpSession {
     }
 }
 
-impl ProxySession for TcpSession {
+impl<N: Network> ProxySession for TcpSession<N> {
     fn close(&mut self) {
         if self.has_been_closed {
             return;
@@ -3035,7 +3058,7 @@ fn effective_sni_preread_max_bytes(configured: Option<u32>, buffer_capacity: usi
 /// reached after it -- resets normally: once routed, the frontend timeout
 /// reverts to being a genuine per-read idle timer (see the `front_timeout`
 /// restore in `readable()`'s route-capture block).
-fn frontend_timeout_resets_on_readable(state: &TcpStateMachine) -> bool {
+fn frontend_timeout_resets_on_readable<S: Transport>(state: &TcpStateMachine<S>) -> bool {
     !matches!(
         state,
         TcpStateMachine::SniPreread(preread) if preread.outcome().is_none()
@@ -3218,23 +3241,25 @@ fn cluster_reads_request_load(cluster: &Cluster) -> bool {
     ) && cluster.load_metric == Some(LoadMetric::Requests as i32)
 }
 
-pub struct TcpProxy {
+/// The TCP listeners of a worker, their clusters and what a session shares with the
+/// others, on the network `N`: the sockets of the kernel for a worker.
+pub struct TcpProxy<N: Network = Registry> {
     fronts: HashMap<ClusterId, Token>,
     backends: Rc<RefCell<BackendMap>>,
     listeners: HashMap<Token, Rc<RefCell<TcpListener>>>,
     configs: HashMap<ClusterId, ClusterConfiguration>,
-    registry: Registry,
+    registry: N,
     sessions: Rc<RefCell<SessionManager>>,
     pool: Rc<RefCell<Pool>>,
 }
 
-impl TcpProxy {
+impl<N: Network> TcpProxy<N> {
     pub fn new(
-        registry: Registry,
+        registry: N,
         sessions: Rc<RefCell<SessionManager>>,
         pool: Rc<RefCell<Pool>>,
         backends: Rc<RefCell<BackendMap>>,
-    ) -> TcpProxy {
+    ) -> TcpProxy<N> {
         TcpProxy {
             backends,
             listeners: HashMap::new(),
@@ -3309,21 +3334,6 @@ impl TcpProxy {
         Ok(token)
     }
 
-    pub fn remove_listener(&mut self, address: &ListenerKey) -> SessionIsToBeClosed {
-        let len = self.listeners.len();
-
-        // Close the sockets first: a session still holding the listener
-        // object would keep an open socket alive past the map entry.
-        for listener in self.listeners.values() {
-            let mut listener = listener.borrow_mut();
-            if listener.is(address) {
-                listener.close_sockets(&self.registry);
-            }
-        }
-        self.listeners.retain(|_, l| !l.borrow().is(address));
-        self.listeners.len() < len
-    }
-
     /// What this proxy would do with a socket handed to
     /// [`activate_listener`](Self::activate_listener) for `addr`. See
     /// [`crate::InheritedSocketFate`].
@@ -3342,20 +3352,6 @@ impl TcpProxy {
             Some(listener) if listener.borrow().active => InheritedSocketFate::Refused,
             Some(_) => InheritedSocketFate::Adopted,
         }
-    }
-
-    pub fn activate_listener(
-        &self,
-        addr: &ListenerKey,
-        tcp_listener: Option<MioTcpListener>,
-    ) -> Result<Token, ProxyError> {
-        let listener = self
-            .listeners
-            .values()
-            .find(|listener| listener.borrow().is(addr))
-            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
-
-        listener.borrow_mut().activate(&self.registry, tcp_listener)
     }
 
     /// The slab token reserved for the listener at `address`, if this proxy
@@ -3561,6 +3557,54 @@ impl TcpProxy {
 
         Ok(())
     }
+
+    /// Take the settings of a cluster, or replace the ones it had.
+    pub fn add_cluster(&mut self, cluster: Cluster) {
+        let config = ClusterConfiguration {
+            proxy_protocol: cluster
+                .proxy_protocol
+                .and_then(|n| ProxyProtocolConfig::try_from(n).ok()),
+            reads_affinity_key: cluster_reads_affinity_key(&cluster),
+            max_connections_per_ip: cluster.max_connections_per_ip,
+            max_connections_per_subnet: cluster.max_connections_per_subnet,
+            max_connection_attempts: cluster.max_connection_attempts,
+            reads_request_load: cluster_reads_request_load(&cluster),
+            request_load_warned: Cell::new(false),
+        };
+        self.configs.insert(cluster.cluster_id.into(), config);
+    }
+}
+
+/// What opens and closes the sockets that a listener accepts on.
+impl TcpProxy {
+    pub fn remove_listener(&mut self, address: &ListenerKey) -> SessionIsToBeClosed {
+        let len = self.listeners.len();
+
+        // Close the sockets first: a session still holding the listener
+        // object would keep an open socket alive past the map entry.
+        for listener in self.listeners.values() {
+            let mut listener = listener.borrow_mut();
+            if listener.is(address) {
+                listener.close_sockets(&self.registry);
+            }
+        }
+        self.listeners.retain(|_, l| !l.borrow().is(address));
+        self.listeners.len() < len
+    }
+
+    pub fn activate_listener(
+        &self,
+        addr: &ListenerKey,
+        tcp_listener: Option<MioTcpListener>,
+    ) -> Result<Token, ProxyError> {
+        let listener = self
+            .listeners
+            .values()
+            .find(|listener| listener.borrow().is(addr))
+            .ok_or(ProxyError::NoListenerFound(addr.clone()))?;
+
+        listener.borrow_mut().activate(&self.registry, tcp_listener)
+    }
 }
 
 impl ProxyConfiguration for TcpProxy {
@@ -3614,18 +3658,7 @@ impl ProxyConfiguration for TcpProxy {
                 WorkerResponse::ok(message.id)
             }
             RequestType::AddCluster(cluster) => {
-                let config = ClusterConfiguration {
-                    proxy_protocol: cluster
-                        .proxy_protocol
-                        .and_then(|n| ProxyProtocolConfig::try_from(n).ok()),
-                    reads_affinity_key: cluster_reads_affinity_key(&cluster),
-                    max_connections_per_ip: cluster.max_connections_per_ip,
-                    max_connections_per_subnet: cluster.max_connections_per_subnet,
-                    max_connection_attempts: cluster.max_connection_attempts,
-                    reads_request_load: cluster_reads_request_load(&cluster),
-                    request_load_warned: Cell::new(false),
-                };
-                self.configs.insert(cluster.cluster_id.into(), config);
+                self.add_cluster(cluster);
                 WorkerResponse::ok(message.id)
             }
             RequestType::RemoveCluster(cluster_id) => {
@@ -3704,7 +3737,23 @@ impl ProxyConfiguration for TcpProxy {
 
     fn create_session(
         &mut self,
-        mut frontend_sock: MioTcpStream,
+        frontend_sock: MioTcpStream,
+        peer: SocketAddr,
+        token: ListenToken,
+        wait_time: Duration,
+        proxy: Rc<RefCell<Self>>,
+    ) -> Result<(), AcceptError> {
+        self.open_session(frontend_sock, peer, token, wait_time, proxy)
+    }
+}
+
+impl<N: Network + 'static> TcpProxy<N> {
+    /// Start the session of `frontend_sock`, which the listener behind `token`
+    /// accepted from `peer`. See [`ProxyConfiguration::create_session`], which only
+    /// takes a socket of the kernel.
+    pub fn open_session(
+        &mut self,
+        mut frontend_sock: N::Stream,
         peer: SocketAddr,
         token: ListenToken,
         wait_time: Duration,
@@ -4190,6 +4239,7 @@ mod sni_routing_tests {
     use crate::{
         retry::RetryPolicy,
         testing::{ServerParts, prebuild_server, provide_port},
+        transport::MemoryTransport,
     };
 
     fn test_listener() -> TcpListener {
@@ -6859,6 +6909,102 @@ mod sni_routing_tests {
             !epoll_watches(&registry, back_fd),
             "dropping the session closes the backend socket's only descriptor, \
              which must take it out of the epoll set"
+        );
+    }
+
+    /// A network without a kernel: every dial succeeds, and the test moves the
+    /// bytes.
+    struct MemoryNetwork;
+
+    impl Network for MemoryNetwork {
+        type Stream = MemoryTransport;
+
+        fn dial(&self, address: SocketAddr, _: Option<&str>) -> std::io::Result<MemoryTransport> {
+            Ok(MemoryTransport {
+                room: 64,
+                peer: Some(address),
+                ..Default::default()
+            })
+        }
+
+        fn register(&self, _: &mut MemoryTransport, _: Token, _: Interest) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn deregister(&self, _: &mut MemoryTransport) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A session needs nothing from the kernel: on a network held in memory it
+    /// dials its backend, relays both ways, and gives the backend's token back
+    /// when it closes.
+    #[test]
+    fn a_session_runs_on_a_network_held_in_memory() {
+        let ServerParts {
+            sessions,
+            pool,
+            backends,
+            ..
+        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+        let backend = SocketAddr::from(([192, 0, 2, 1], 5432));
+        backends.borrow_mut().add_backend(
+            "memory",
+            Backend::new("memory-1", backend, None, None, None),
+        );
+        let proxy = TcpProxy::new(MemoryNetwork, sessions.clone(), pool.clone(), backends);
+        let checkout = || pool.borrow_mut().checkout().expect("a buffer of the pool");
+        let front_token = Token(sessions.borrow().slab.vacant_key());
+        let session = Rc::new(RefCell::new(TcpSession::new(
+            checkout(),
+            None,
+            Some("memory".into()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            checkout(),
+            front_token,
+            Rc::new(RefCell::new(test_listener())),
+            None,
+            Rc::new(RefCell::new(proxy)),
+            MemoryTransport {
+                arrived: b"ping".to_vec(),
+                room: 64,
+                ..Default::default()
+            },
+            SocketAddr::from(([192, 0, 2, 2], 40000)),
+            Duration::ZERO,
+        )));
+        let handle: Rc<RefCell<dyn ProxySession>> = session.clone();
+        sessions.borrow_mut().slab.insert(handle.clone());
+
+        let both = Ready::READABLE | Ready::WRITABLE;
+        session.borrow_mut().update_readiness(front_token, both);
+        assert!(!session.borrow_mut().ready(handle.clone()));
+        let back_token = session.borrow().backend_token.expect("the session dialed");
+        session
+            .borrow_mut()
+            .back_socket_mut()
+            .expect("a dialed session holds its backend connection")
+            .arrived = b"pong".to_vec();
+        session.borrow_mut().update_readiness(back_token, both);
+        assert!(!session.borrow_mut().ready(handle));
+
+        {
+            let session = session.borrow();
+            let TcpStateMachine::Pipe(pipe) = &session.state else {
+                panic!("a cluster without a PROXY protocol relays from the start");
+            };
+            let connection = pipe.back_socket().expect("the backend is connected");
+            assert_eq!(connection.peer, Some(backend));
+            assert_eq!(connection.sent, b"ping");
+            assert_eq!(pipe.front_transport().sent, b"pong");
+        }
+
+        session.borrow_mut().close();
+        assert!(
+            !sessions.borrow().slab.contains(back_token.0),
+            "a closed session gives the backend's token back"
         );
     }
 

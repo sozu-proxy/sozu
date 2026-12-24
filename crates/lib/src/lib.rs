@@ -823,7 +823,7 @@ macro_rules! StateMachineBuilder {
     (
         ($d:tt)
         $(#[$($state_macros:tt)*])*
-        enum $state_name:ident $(impl $trait:ident)?  {
+        enum $state_name:ident $(<$stream:ident: $bound:path>)? $(impl $trait:ident)?  {
             $($(#[$($variant_macros:tt)*])*
             $variant_name:ident($state:ty$(,$($aux:ty),+)?) $(-> $override:expr)?),+ $(,)?
         }
@@ -836,7 +836,7 @@ macro_rules! StateMachineBuilder {
 
         $(#[$($state_macros)*])*
         #[allow(clippy::large_enum_variant)]
-        pub enum $state_name {
+        pub enum $state_name $(<$stream: $bound>)? {
             $(
                 $(#[$($variant_macros)*])*
                 $variant_name($state$(,$($aux),+)?),
@@ -856,7 +856,7 @@ macro_rules! StateMachineBuilder {
             };
         }
 
-        impl $state_name {
+        impl $(<$stream: $bound>)? $state_name $(<$stream>)? {
             /// Informs about the last valid State before upgrade failure
             fn marker(&self) -> StateMarker {
                 match self {
@@ -874,16 +874,19 @@ macro_rules! StateMachineBuilder {
             /// Gives back an owned version of the State,
             /// leaving a FailedUpgrade in its place.
             /// The FailedUpgrade retains the marker of the previous State.
-            fn take(&mut self) -> $state_name {
+            fn take(&mut self) -> Self {
                 let mut owned_state = $state_name::FailedUpgrade(self.marker());
                 std::mem::swap(&mut owned_state, self);
                 owned_state
             }
-            _fn_impl!{front_socket(&, self) -> &mio::net::TcpStream}
         }
 
         $crate::branch!{
             if $($trait)? == SessionState {
+                impl $state_name {
+                    _fn_impl!{front_socket(&, self) -> &mio::net::TcpStream}
+                }
+
                 impl SessionState for $state_name {
                     _fn_impl!{ready(&mut, self, session: Rc<RefCell<dyn ProxySession>>, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) -> SessionResult}
                     _fn_impl!{update_readiness(&mut, self, token: Token, events: Ready)}

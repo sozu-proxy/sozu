@@ -314,6 +314,12 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         &mut self.frontend
     }
 
+    /// The frontend connection, for a session that knows no more about it than a
+    /// pipe does. See [`Self::front_socket`] for the socket under it.
+    pub fn front_transport(&self) -> &Front {
+        &self.frontend
+    }
+
     pub fn back_socket(&self) -> Option<&Back> {
         self.backend_socket.as_ref()
     }

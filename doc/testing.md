@@ -759,6 +759,11 @@ trait's documentation is the contract such a connection has to keep, the
 edge-triggered events first. Their `splice(2)` twins are the exception: they move
 bytes between descriptors, so only real sockets test them.
 
+**`TcpSession` and `TcpProxy`** (`crates/lib/src/tcp.rs`) dial their backends, so they
+take the `Network` that does it as a parameter, and both connections of a session are
+streams of that network. `TcpProxy::open_session` starts a session on a connection that
+the harness made. What listens and accepts stays with the kernel's sockets.
+
 **Backend selection and backoff** take their time and randomness from the
 caller too (#1684), so a simulator that reaches them drives them from its own
 clock and seed. Every selection entry point takes `now`:
@@ -769,11 +774,10 @@ clock and seed. Every selection entry point takes `now`:
 them. Randomness comes from one generator per `BackendMap`:
 `BackendMap::with_seed(seed)` seeds every cluster's `Random` and `PowerOfTwo`
 policy and every backoff jitter from `seed`, where `BackendMap::new` seeds it
-from the OS once. Build backends with `Backend::new_at(.., now)`: `Backend::new`
-is the production default and stamps the wall clock, which the connection-time
-average decays from. Two production defaults remain outside these files and
-are not simulated: `Backend::new`'s stamp, and the TCP proxy (`tcp.rs`), which
-selects at `Instant::now()` and draws its backoff jitter from `rand::rng()`.
+from the OS once. The HTTP mux and the TCP proxy draw the jitter of a failed
+connection from that generator too. Build backends with `Backend::new_at(.., now)`:
+`Backend::new` is the production default and stamps the clock of the worker, which
+the connection-time average decays from.
 
 The mux's own seam into selection is `router::BackendSelector`, which
 `Router::backend_from_request` borrows for one call. A selector answers a
