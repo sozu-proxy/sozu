@@ -11,7 +11,8 @@ Source files covered by this document:
 | `crates/lib/src/protocol/mux/h2.rs` | `ConnectionH2` struct, state machine, flow-control orchestration |
 | `crates/lib/src/protocol/mux/h2_flow_control.rs` | `H2FlowControl` — connection-level send window, receive-side byte accounting + pending WINDOW_UPDATE queue (RFC 9113 §6.9), closed API. There is no receive *window*: the advertised one is not enforced — see below |
 | `crates/lib/src/protocol/mux/h2_flood_detector.rs` | `H2FloodConfig`, `H2FloodViolation`, `H2FloodDetector` — CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 flood/abuse detection, closed API |
-| `crates/lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
+| `crates/kawa/src/protocol/h2/headers.rs` | Field blocks to kawa messages: HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
+| `crates/lib/src/protocol/mux/pkawa.rs` | The limits, the trailer elisions, the rejection metrics and the `MUX-PKAWA` log lines around it |
 | `crates/kawa/src/protocol/h2/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
 | `crates/lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
 | `crates/kawa/src/protocol/h2/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`); `crates/lib/src/protocol/mux/converter.rs` counts and logs what it did |
@@ -205,10 +206,10 @@ connection, and only the bucket that supplied it ever rotates
 
 ### parse_rfc9218_priority()
 
-Located in `pkawa.rs`, this function parses the `priority` HTTP header value:
+Located in `kawa::h2::headers`, this function parses the `priority` HTTP header value:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:697
-pub(super) fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
+```rust crates/kawa/src/protocol/h2/headers.rs:668
+pub fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
 ```
 
 The header uses RFC 8941 Structured Fields dictionary format. Examples:
@@ -666,7 +667,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust crates/lib/src/protocol/mux/h2.rs:465-473
+```rust crates/lib/src/protocol/mux/h2.rs:463-471
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -743,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5168-5181
+```rust crates/lib/src/protocol/mux/h2.rs:5166-5179
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -769,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5219-5225
+```rust crates/lib/src/protocol/mux/h2.rs:5217-5223
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -809,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3855-3856
+```rust crates/lib/src/protocol/mux/h2.rs:3853-3854
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1162,7 +1163,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9866-9870
+```rust crates/lib/src/protocol/mux/h2.rs:9864-9868
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1351,7 +1352,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10048-10052
+```rust crates/lib/src/protocol/mux/h2.rs:10046-10050
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1851,7 +1852,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9358
+```rust crates/lib/src/protocol/mux/h2.rs:9356
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2049,11 +2050,11 @@ by design.
 
 ### Fallible write_all() pattern
 
-All HPACK decode callbacks in `pkawa.rs` use fallible writes to kawa storage.
+All HPACK decode callbacks of `kawa::h2::headers` use fallible writes to kawa storage.
 The helper that stores one regular header returns a typed rejection instead of
 writing past the buffer:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:632-634
+```rust crates/kawa/src/protocol/h2/headers.rs:605-607
 if kawa.storage.write_all(stored).is_err() {
     return Err(RejectReason::OversizedPseudoValue);
 }
@@ -2061,11 +2062,13 @@ if kawa.storage.write_all(stored).is_err() {
 
 This prevents buffer overflows when the decoded header block exceeds available
 storage. `write_regular_header` returns `Err(RejectReason)` for each validity
-rule it enforces; the caller passes it to `metric_reject`, which increments
-`h2.headers.rejected.<reason>` via `reject_metric_key!`, and then sets the
-`invalid_headers` flag. The flag is checked after decoding completes and
-triggers a stream reset (`H2Error::ProtocolError`) rather than a connection
-error.
+rule it enforces; the caller adds it to `FieldBlockReport::rejected` and sets
+the `invalid_headers` flag. The flag is checked after decoding completes and
+refuses the block with `FieldBlockError::Malformed`. `kawa` neither counts nor
+logs: `pkawa.rs` passes each reason to `metric_reject`, which increments
+`h2.headers.rejected.<reason>` via `reject_metric_key!`, logs the
+`FieldBlockError`, and answers with its code, a stream reset
+(`H2Error::ProtocolError`) rather than a connection error.
 
 ### invalid_headers flag
 
@@ -2097,7 +2100,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7788-7790
+```rust crates/lib/src/protocol/mux/h2.rs:7786-7788
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2105,7 +2108,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7802-7808
+```rust crates/lib/src/protocol/mux/h2.rs:7800-7806
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
@@ -2318,7 +2321,7 @@ two owned `Vec<u8>`.
 state is explicit: the dynamic table, the table-size bound, and one scratch
 buffer. Errors are the typed `DecoderError`, every variant a
 COMPRESSION_ERROR. The block must be complete: `kawa::h2::header_block`
-joins HEADERS and CONTINUATION fragments before `pkawa.rs` decodes them.
+joins HEADERS and CONTINUATION fragments before `kawa::h2::headers` decodes them.
 
 **Zero copy, zero allocation once warm.** The callback's two `Cow`s are
 always borrowed:

@@ -566,8 +566,8 @@ pub(super) fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, 
 /// and the SP stream is still reset by the `:path` check. Dropping SP from the
 /// bytes `check_rewritten_path` forbids reddens the (f) stream alone. Each
 /// counter is held to the check that refuses its streams: delete the SP
-/// clause of the `:path` check in `pkawa::handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) and the SP stream reaches the
+/// clause of the `:path` check in `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`) and the SP stream reaches the
 /// rewritten-path check, which answers it 400 and counts it in
 /// [`REFUSED_COUNTER`]: it is no longer reset, and no longer counted in
 /// [`INVALID_PATH_COUNTER`]. The two edits that redden the HTTP/1.1 test

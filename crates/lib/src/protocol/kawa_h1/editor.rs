@@ -1653,7 +1653,7 @@ pub fn is_trailer_spoof_vector(name: &[u8]) -> bool {
 /// RFC 9112 §7.1.2 lets a recipient "selectively retain or discard the
 /// received trailer fields". `pkawa::handle_trailer`
 /// (`crates/lib/src/protocol/mux/pkawa.rs`) elides them from an H2 request trailer
-/// block the same way (sozu-proxy/sozu#1714), once `classify_invalid_h2_header`
+/// block the same way (sozu-proxy/sozu#1714), once `kawa::h2::headers::decode_trailers`
 /// has refused the connection-specific ones as RFC 9113 §8.2.2 requires.
 pub const TRAILER_FORBIDDEN_FIELDS: [&[u8]; 25] = [
     // framing
@@ -2024,9 +2024,9 @@ impl HttpContext {
         // (`5, 5`), which RFC 9110 §8.6 lets a recipient either collapse or
         // reject, is rejected — kawa already refuses it. `005` is `1*DIGIT`
         // and is forwarded as sent, as the H2 path forwards it. Mirrors
-        // `RejectReason::DuplicateCl` on the H2 side
-        // (`pkawa::write_regular_header`), which is why this cannot fire for
-        // an H2 request.
+        // `RejectReason::DuplicateCl` on the H2 side (`write_regular_header`,
+        // `crates/kawa/src/protocol/h2/headers.rs`), which is why this cannot
+        // fire for an H2 request.
         if has_non_digit_content_length(request) {
             incr!(names::http::FRONTEND_CONTENT_LENGTH_INVALID);
             warn!(
@@ -2050,7 +2050,7 @@ impl HttpContext {
         // whole target is judged, not the path, so the absolute form
         // `http://host#/x` is refused too; `%23` is not a fragment and is
         // forwarded as sent. Mirrors `RejectReason::InvalidPath` on the H2
-        // side (`pkawa::handle_header`, `crates/lib/src/protocol/mux/pkawa.rs`),
+        // side (`kawa::h2::headers::decode_head`, `crates/kawa/src/protocol/h2/headers.rs`),
         // which refuses `#` in `:path` before calling this callback and builds
         // `uri` from that `:path`, which is why this cannot fire for an H2
         // request.
@@ -2083,8 +2083,8 @@ impl HttpContext {
         // before routing. The method is compared without case, as kawa's
         // `parse_url` does when it picks the authority form for the target.
         // Mirrors `RejectReason::ConnectMethod` on the H2 side
-        // (`pkawa::handle_header`, `crates/lib/src/protocol/mux/pkawa.rs`), which
-        // resets the stream before calling this callback, which is why this
+        // (`kawa::h2::headers::decode_head`, `crates/kawa/src/protocol/h2/headers.rs`),
+        // which refuses the block before calling this callback, which is why this
         // cannot fire for an H2 request.
         let method_is_connect = match &request.detached.status_line {
             kawa::StatusLine::Request { method, .. } => method
@@ -2170,7 +2170,7 @@ impl HttpContext {
         //
         // The `ParsingPhase::Body` conjunct is what confines this to kawa's
         // H1 parser, which set that phase before calling back (kawa 0.7.1).
-        // `pkawa::handle_header` calls this same callback for an H2 request
+        // `kawa::h2::headers::decode_head` calls this same callback for an H2 request
         // while its `body_size` is still `Empty` and its phase still the
         // initial one, then frames a request whose DATA follows as chunked
         // unless the callback terminated it: `Empty` alone would drop that
@@ -4123,7 +4123,8 @@ mod tests {
     /// it judges only the Content-Length that is forwarded.
     ///
     /// - `005` matches `1*DIGIT`: it is legal and forwarded as sent, exactly
-    ///   as the H2 path (`pkawa::write_regular_header`) forwards it.
+    ///   as the H2 path (`write_regular_header`,
+    ///   `crates/kawa/src/protocol/h2/headers.rs`) forwards it.
     /// - `+5` beside `Transfer-Encoding: chunked`: kawa elided the
     ///   Content-Length (RFC 9110 §6.3 — Transfer-Encoding overrides it)
     ///   without reading its value, so nothing non-canonical is forwarded.
@@ -6052,7 +6053,7 @@ mod tests {
         );
     }
 
-    /// `pkawa::handle_header` calls the same `on_headers` for an H2 request
+    /// `kawa::h2::headers::decode_head` calls the same `on_headers` for an H2 request
     /// BEFORE it resolves the framing: `body_size` is still `Empty` there
     /// for a request whose DATA frames follow, and it upgrades that to
     /// chunked afterwards unless the callback terminated the message. The

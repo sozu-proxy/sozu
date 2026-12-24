@@ -377,7 +377,7 @@ comes from the request line or from the one `Host` line there is: kawa 0.7.2
 routed on the first line and dropped the others without a trace. A request
 kawa refuses is answered 400 and a response 502, before any callback runs.
 The HTTP/2 path refuses a repeated `host` field itself
-(`pkawa::handle_header`, `crates/lib/src/protocol/mux/pkawa.rs`). Pinned by
+(`kawa::h2::headers::decode_head`, `crates/kawa/src/protocol/h2/headers.rs`). Pinned by
 `test_h1_multiple_host_headers`, `test_h1_empty_request_line_tokens`,
 `test_h1_empty_field_name` and `test_h1_empty_field_name_in_response`
 (`crates/testing/e2e/src/tests/h1_security_tests.rs`), all four red against kawa 0.7.2.
@@ -530,8 +530,8 @@ elided) while `+5` then `5` was rejected by this clause; kawa >= 0.7.2 judges
 every line against `1*DIGIT` first, so both orders are refused by kawa. The guard
 increments `names::http::FRONTEND_CONTENT_LENGTH_INVALID`, logs a `warn!`
 and errors the parse, like the predicate above. The clause cannot fire for an
-H2 request: `pkawa::write_regular_header` already refuses a non-digit
-`content-length` with `RejectReason::DuplicateCl` before this callback runs.
+H2 request: `write_regular_header` (`crates/kawa/src/protocol/h2/headers.rs`)
+already refuses a non-digit `content-length` with `RejectReason::DuplicateCl` before this callback runs.
 
 `on_response_headers` applies the same check first, before the 204/304/1xx
 override of `body_size`, and increments
@@ -570,7 +570,7 @@ rejected before it reaches routing. Note that `crate::protocol::http` is a
 consumers must search both spellings.
 
 Mirrors the equivalent HTTP/2 → H1 defense, `RejectReason::ClTeConflict`
-(`crates/lib/src/protocol/mux/pkawa.rs`).
+(`crates/kawa/src/protocol/h2/headers.rs`).
 
 #### Request-target fragment clause
 
@@ -599,7 +599,7 @@ parse, which is answered 400 before routing at both frontend parse sites of
 also counts `http.frontend_parse_errors`, and the keep-alive branch of
 `ConnectionH1::writable` that parses a pipelined request, which does not.
 
-The clause cannot fire for an H2 request: `pkawa::handle_header` already
+The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
 refuses a `:path` carrying `#` with `RejectReason::InvalidPath`
 (`h2.headers.rejected.invalid_path`) before this callback runs, and builds the
 status line's `uri` from that `:path`.
@@ -632,8 +632,8 @@ it turns its tests red. The guard increments
 which is answered 400 before routing at the same two parse sites as the
 request-target clause, with the same `http.frontend_parse_errors` accounting.
 
-The clause cannot fire for an H2 request: `pkawa::handle_header` already resets
-a stream whose `:method` is `CONNECT` with `RejectReason::ConnectMethod`
+The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
+refuses a stream whose `:method` is `CONNECT` with `RejectReason::ConnectMethod`
 (`h2.headers.rejected.connect_method`) before this callback runs, whether the
 request follows RFC 9113 §8.5 or carries `:scheme` and `:path`.
 
@@ -825,13 +825,13 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   keeps its own rules.
 
 The H2 frontend applies `TRAILER_FORBIDDEN_FIELDS` too (sozu-proxy/sozu#1714):
-`pkawa::handle_trailer` elides a request trailer field the list names while it
+`pkawa::handle_trailer` elides a request trailer field the list names while kawa
 decodes the trailer HEADERS frame, before a backend is chosen, so the set of
 trailer fields left for an H1 or an H2 backend is the same; this says nothing
 about how each backend protocol frames them. The connection-specific names the
 list shares with RFC 9113 §8.2.2 (`Connection`, `Keep-Alive`,
 `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and a `TE` other than
-`trailers`) never reach that check: `classify_invalid_h2_header` refuses them
+`trailers`) never reach that check: `kawa::h2::headers::decode_trailers` refuses them
 first and the stream is reset, as for a header block. Response trailers keep
 these fields on both frontends.
 
@@ -892,7 +892,7 @@ across every line (`kawa::field::has_list_element`). An HTTP/1.0 request
 never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
 `Upgrade` that `Connection` does not nominate asks for nothing (§7.6.1), and
 neither does `Connection: upgrade` without an `Upgrade` field. An H2 request is
-`Version::V20` and `pkawa::handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`)
+`Version::V20` and `kawa::h2::headers::decode_head` (`crates/kawa/src/protocol/h2/headers.rs`)
 refuses both fields in it (RFC 9113 §8.2.2), so it never asks.
 The answer is stored in `HttpContext::upgrade_requested` twice. `on_request_headers`
 records it after the shutdown merge, which withdraws an upgrade. The router's

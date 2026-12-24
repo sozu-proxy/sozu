@@ -38,7 +38,8 @@ implementation depending on what the frontend negotiated.
 | `parser.rs`                   | `crates/lib/src/protocol/mux/parser.rs`     | The parser above, with the `MUX-PARSER` log lines |
 | `kawa::h2::converter`         | `crates/kawa/src/protocol/h2/converter.rs` | kawa blocks → HEADERS, CONTINUATION and DATA frames |
 | `converter.rs`                | `crates/lib/src/protocol/mux/`        | The metrics and `MUX-CONV` log lines of that conversion |
-| `pkawa.rs`                    | `crates/lib/src/protocol/mux/`        | HPACK → kawa blocks                               |
+| `headers.rs`                  | `crates/kawa/src/protocol/h2/`        | HPACK → kawa blocks (`decode_head`)               |
+| `pkawa.rs`                    | `crates/lib/src/protocol/mux/`        | limits, trailer elisions, metrics and logs around it |
 | `h2_scheduler.rs`             | `crates/lib/src/protocol/mux/h2_scheduler.rs` | RFC 9218 priorities + the write-pass order/yield decision |
 | `h2_close.rs`                 | `crates/lib/src/protocol/mux/h2_close.rs` | Close and write-pass finalization decisions under TLS backpressure |
 | `h2_control_tx.rs`            | `crates/lib/src/protocol/mux/h2_control_tx.rs` | Proxy-emitted `RST_STREAM` queue and its pending bound |
@@ -2767,7 +2768,7 @@ block logs a `warn!` and increments `h2.trailers_dropped_no_body`; a
 `Content-Length`-framed one is still dropped and counted by
 `drop_length_framed_trailers` first.
 
-`pkawa::handle_header` gives a response with no content by definition no
+`kawa::h2::headers::decode_head` gives a response with no content by definition no
 framing: a response with a 1xx, 204 or 304 status, or to HEAD (which
 `HttpContext::on_response_headers` has already marked `Terminated`), whose
 header section arrives without END_STREAM gains no `Transfer-Encoding:
@@ -2800,13 +2801,14 @@ stream, so the client never saw it end. The backend's END_STREAM is what ends
 the response for every frontend: an H1 client reads the head alone, as above,
 and an H2 client receives the head without END_STREAM, then an empty DATA
 frame or the trailer HEADERS frame carrying it. A `:status 101` is malformed
-in HTTP/2 (RFC 9113 §8.6): `handle_header` refuses it as a stream error
+in HTTP/2 (RFC 9113 §8.6): `decode_head` refuses it as a stream error
 (PROTOCOL_ERROR), so the client gets a 502 rather than an upgrade attempt.
 Before sozu-proxy/sozu#1776 such a head gained `Transfer-Encoding: chunked`
 and chunked framing, and a 1xx never completed, so an H1 client read a chunked
 103 and never the final response. Pinned by
 `a_bodiless_h2_response_gains_no_transfer_encoding_towards_an_h1_client`
-(`h1.rs`), `a_101_response_is_a_stream_protocol_error` (`pkawa.rs`),
+(`h1.rs`), `a_101_response_is_a_stream_protocol_error`
+(`crates/kawa/src/protocol/h2/headers.rs`),
 `test_h2_bodiless_response_head_has_no_transfer_encoding`,
 `test_h2_bodiless_response_ends_the_h2_client_stream`,
 `test_h2_bodiless_response_end_keeps_the_backend_connection`,
@@ -4296,7 +4298,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     (`crates/testing/e2e/src/tests/h2_tests.rs`, all red before the change) and
     `a_draining_h2_session_waits_for_a_stream_awaiting_its_link`.
 32. **An H2 trailer block ends a chunked H1 body with the last chunk.**
-    Once it has accepted a trailer block, `pkawa::handle_trailer` queues
+    Once it has accepted a trailer block, `kawa::h2::headers::decode_trailers` queues
     `Flags { end_body: true }` in front of the trailer fields and closes them
     with `Flags { end_header, end_stream }`, the block shape kawa's H1 parser
     gives a chunked trailer section; a refused block adds no marker. kawa's
@@ -4313,7 +4315,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     field for a chunk-size line, which breaks the request framing on a
     keep-alive backend connection, and a block with no field left gave
     `5\r\nhello\r\n\r\n`, a body that never ends. Pinned by
-    `handle_trailer_follows_the_last_chunk_on_h1`,
+    `handle_trailer_follows_the_last_chunk_on_h1`
+    (`crates/kawa/src/protocol/h2/headers.rs`),
     `handle_trailer_with_every_field_elided_ends_the_chunked_body_on_h1`
     (`pkawa.rs`) and `test_h2_request_trailers_follow_last_chunk_h1_backend`
     (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`), all red before the

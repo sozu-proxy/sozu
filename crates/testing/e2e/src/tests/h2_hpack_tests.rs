@@ -499,7 +499,7 @@ fn test_h2_hpack_huffman_and_raw() {
 /// one-octet indexed fields. Sōzu refuses the stream with a RST_STREAM and
 /// keeps the connection. Which limit trips first is the stream buffer: its
 /// 16 KiB fill after four decoded copies, `decode_headers_with_budget`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) marks the headers invalid and stops
+/// (`crates/kawa/src/protocol/h2/headers.rs`) marks the headers invalid and stops
 /// counting, so the RST carries PROTOCOL_ERROR rather than the
 /// ENHANCE_YOUR_CALM of the 64 KiB budget — measured, and accepted here
 /// either way. Sōzu must still decode the whole block, because the block

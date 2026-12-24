@@ -725,8 +725,8 @@ pub enum ConfigError {
     /// text says so rather than promising the worst case for all of them:
     ///
     /// - `h2_max_header_list_size` and `h2_max_header_fields` are *also* the
-    ///   HPACK decode budget `crates/lib/src/protocol/mux/pkawa.rs`'s
-    ///   `decode_headers_with_budget` enforces. At `0` the first header field
+    ///   HPACK decode budget `kawa::h2::headers::decode_head`
+    ///   (`crates/kawa/src/protocol/h2/headers.rs`) enforces. At `0` the first header field
     ///   of every block already exceeds it (name + value + the 32-octet RFC
     ///   9113 §6.5.2 overhead), so every request on the listener is refused
     ///   with `ENHANCE_YOUR_CALM`. Immediate and universal. The frame it

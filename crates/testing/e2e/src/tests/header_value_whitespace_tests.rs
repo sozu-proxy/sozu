@@ -145,7 +145,7 @@ fn h1_status(front_address: SocketAddr, path: &str, header: Option<(&str, &[u8])
 }
 
 /// To SEE THIS RED: in `write_regular_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`), store `value` instead of
+/// (`crates/kawa/src/protocol/h2/headers.rs`), store `value` instead of
 /// `trim_ows(value)`; every padded HTTP/2 value then misses the deny
 /// frontend and is answered 200 by the backend, and the padded HTTP/2
 /// credentials are refused 401.

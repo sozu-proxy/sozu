@@ -6381,7 +6381,7 @@ fn test_forwarded_ipv6_brackets_via_proxy_v2() {
 /// trailer header and reach the backend unscrubbed.
 ///
 /// The §6.15 plumbing (`elide_x_real_ip` parameter on `handle_trailer`,
-/// early-return inside the HPACK decode closure when the trailer key
+/// which has the decoder of kawa leave the field out when the trailer key
 /// matches `x-real-ip`) closes that gap; this test pins the contract by
 /// driving the trailer-decode code path with `elide_x_real_ip = true`.
 ///
@@ -6405,7 +6405,7 @@ fn test_forwarded_ipv6_brackets_via_proxy_v2() {
 /// surface received trailers; per `pkawa.rs` the H1 serialiser does not
 /// even emit trailers when content-length is fixed (RFC 9110 §6.5).
 /// The unit-level invariant is the elision check inside
-/// `handle_trailer`'s decode closure; this e2e exercises that closure
+/// `handle_trailer`'s elision closure; this e2e exercises that closure
 /// is invoked end-to-end.
 fn try_x_real_ip_elide_h2_trailer() -> State {
     use std::io::Write;

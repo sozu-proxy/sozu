@@ -524,7 +524,7 @@ fn request_with_scheme(scheme: &[u8]) -> Vec<u8> {
 }
 
 /// RFC 9113 §8.3.1: `:scheme` must be `http` or `https`. FIX-4 hard-codes
-/// this in `pkawa::handle_pseudo_header` — any other value marks the stream
+/// this in `kawa::h2::headers::decode_head` — any other value marks the stream
 /// as `invalid_headers = true` and the decode loop reports
 /// `H2Error::ProtocolError`.
 ///
@@ -750,8 +750,8 @@ fn backend_stays_silent(backend: &mut SyncBackend) -> bool {
 /// case of the method, nothing reaches the backend, each is counted, and the
 /// connection goes on serving requests.
 ///
-/// TO SEE THIS RED: delete the CONNECT clause of `handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`), the one that counts
+/// TO SEE THIS RED: delete the CONNECT clause of `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`), the one that rejects with
 /// `RejectReason::ConnectMethod`.
 /// The two CONNECT with four pseudo-headers are then no longer reset: the
 /// CONNECT clause of `HttpContext::on_request_headers`
@@ -877,7 +877,7 @@ fn test_h2_connect_refused() {
 /// another value is still reset, and nothing of it is forwarded.
 ///
 /// TO SEE THIS RED: delete the `has_content_length` early return of
-/// `write_regular_header` (`crates/lib/src/protocol/mux/pkawa.rs`). In a build with
+/// `write_regular_header` (`crates/kawa/src/protocol/h2/headers.rs`). In a build with
 /// debug assertions the worker then stops on that function's post-condition,
 /// `a stored content-length must be the only one`, and the test fails on its
 /// command channel. Relax the post-condition as well and the backend reads
@@ -1352,8 +1352,8 @@ fn test_h2_bodiless_response_head_has_no_transfer_encoding() {
 /// response is complete: a second request on the same keep-alive H1 client
 /// connection is answered, without waiting for the backend to close.
 ///
-/// TO SEE THIS RED: in `pkawa::handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`), pick the parsing phase of a
+/// TO SEE THIS RED: in `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`), pick the parsing phase of a
 /// message that ends its stream from its framing alone.
 fn try_h2_response_ended_by_its_head_frees_the_h1_client(
     method: &str,
@@ -1567,8 +1567,8 @@ const BODILESS_CASES: [(&str, &str, BodilessEnd); 12] = [
 /// of its stream (RFC 9113 §8.1), so the H2 client must receive END_STREAM
 /// on stream 1, and no content, reset or GOAWAY.
 ///
-/// TO SEE THIS RED: have `pkawa::handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) mark every response without a body
+/// TO SEE THIS RED: have `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`) mark every response without a body
 /// `ParsingPhase::Terminated` at its head, not only a 1xx: the client
 /// stream is released after HEADERS and never ends.
 fn try_h2_bodiless_response_ends_the_h2_client_stream(
@@ -1926,8 +1926,8 @@ fn test_h2_backend_data_before_the_final_head_is_a_502() {
 /// 9113 §8.6): the response is malformed, the backend stream is reset and
 /// the H1 client gets a 502, on a session that stays open.
 ///
-/// TO SEE THIS RED: drop the `101` check of `pkawa::handle_header`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`): the response reaches the upgrade
+/// TO SEE THIS RED: drop the `101` check of `read_head`
+/// (`crates/kawa/src/protocol/h2/headers.rs`): the response reaches the upgrade
 /// branch of `ConnectionH1::readable`, which closes the session.
 fn try_h2_backend_101_is_a_bad_gateway() -> State {
     let (mut worker, backend, mut h1_backend, front_addr) =

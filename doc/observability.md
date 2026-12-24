@@ -688,7 +688,7 @@ escapes it: see [What a client can write in a line](#what-a-client-can-write-in-
 
 The values are the pseudo-header slices already written into the stream's
 front buffer, borrowed, so this adds no allocation either:
-`record_rejected_request` (`crates/lib/src/protocol/mux/pkawa.rs`) keeps them as a
+`record_rejected_request` (`crates/kawa/src/protocol/h2/headers.rs`) keeps them as a
 `Version::V20` request line and marks the front in error, and
 `rejected_request_line` reads them back.
 

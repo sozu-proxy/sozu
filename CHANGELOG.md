@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h2-headers -->
+
+### Added
+
+- `kawa::h2::headers` reads an HTTP/2 field block into a message: `decode_head` for a request or a response, `decode_trailers` for what follows its body. It checks every field, and tells why it refuses a block with a `FieldBlockError` and a `RejectReason` per field instead of logging or counting. The code was in `sozu-lib`, which still chooses the limits and the trailer fields to leave out, and turns each refusal into the same `h2.headers.rejected.*` and `h2.trailer.*` metrics and the same `MUX-PKAWA` log lines. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h2-converter -->
 
 ### Added

@@ -988,7 +988,8 @@ struct RejectedRequestLine<'a> {
 /// # HTTP/2
 ///
 /// An H2 request `handle_header` (`crates/lib/src/protocol/mux/pkawa.rs`) refused
-/// reaches here through `record_rejected_request` in the same file, which
+/// reaches here through `record_rejected_request`
+/// (`crates/kawa/src/protocol/h2/headers.rs`), which
 /// marks the front in error and keeps the pseudo-headers decoded before the
 /// refusal as a `Version::V20` line. Each is logged as stored, and a missing
 /// one as `-`: there is no request-target to split, and `:path` may be the
@@ -1730,7 +1731,7 @@ mod tests {
     /// logged.
     ///
     /// To SEE THIS RED: in `record_rejected_request`
-    /// (`crates/lib/src/protocol/mux/pkawa.rs`), delete the `status_line`
+    /// (`crates/kawa/src/protocol/h2/headers.rs`), delete the `status_line`
     /// assignment. The line then renders `- - - -`, as it did before.
     #[test]
     fn a_refused_h2_header_keeps_the_pseudo_headers_in_the_access_log() {

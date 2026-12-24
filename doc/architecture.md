@@ -305,8 +305,8 @@ stream there, and moved only by the backend connection. `Stream::split` and
                                    kawa.out ──write──▶ Socket
 ```
 
-- **Inbound**: `kawa::h2::parser` (nom) decodes binary frames. `pkawa.rs` decodes HPACK headers
-  into Kawa blocks. DATA payloads are zero-copy slices into the stream's storage buffer.
+- **Inbound**: `kawa::h2::parser` (nom) decodes binary frames. `kawa::h2::headers` decodes HPACK
+  headers into Kawa blocks, called by `pkawa.rs`. DATA payloads are zero-copy slices into the stream's storage buffer.
 - **Outbound**: `kawa::h2::converter::H2BlockConverter` encodes Kawa blocks into H2 frames.
   HPACK encoding uses `kawa::h2::hpack::Encoder`. Large header blocks are automatically split
   into HEADERS + CONTINUATION frames respecting `max_frame_size`.
@@ -321,6 +321,8 @@ crates/kawa/src/protocol/h2/
 │                            encoding, HEADERS/CONTINUATION split
 ├── header_block.rs          Owned accumulator for an in-progress HEADERS +
 │                            CONTINUATION field block
+├── headers.rs               Field block → Kawa message: HPACK decoding, pseudo-header
+│                            validation, trailers, RFC 9218 priority header parsing
 ├── hpack/                   Sans-io RFC 7541 codec: decoder, encoder, dynamic table,
 │                            Huffman state machine computed at compile time
 ├── parser.rs                H2 binary frame parser (nom), wire format constants
@@ -358,8 +360,9 @@ crates/lib/src/protocol/mux/
 ├── parser.rs                The frame parser of kawa, with the MUX-PARSER log lines
 ├── converter.rs             The converter of kawa, with its metric events and the
 │                            MUX-CONV log lines
-├── pkawa.rs                 H2 → Kawa converter, HPACK decoding, pseudo-header
-│                            validation, RFC 9218 priority header parsing
+├── pkawa.rs                 The field block decoder of kawa, with the limits of the
+│                            listener, the trailer elisions, the rejection metrics
+│                            and the MUX-PKAWA log lines
 ├── connection.rs            Connection enum dispatching H1/H2, plus the two
 │                            Endpoint adaptors
 ├── router.rs                Backend connection map, reuse strategy, and
@@ -401,7 +404,7 @@ system calls and allocations is in `doc/lifetime_of_a_session.md`, and how those
   `GlobalStreamId`. Each `ConnectionH2` maps its H2 stream IDs to global IDs via
   `BTreeMap<StreamId, GlobalStreamId>`. This allows H2 frontend and H2 backend to reference
   the same stream without shared ownership.
-- **HPACK safety**: Decode callbacks (`pkawa.rs`) use fallible `write_all()` calls and
+- **HPACK safety**: Decode callbacks (`kawa::h2::headers`) use fallible `write_all()` calls and
   validate headers per RFC 9113 §8.2 (no uppercase, no connection-specific headers,
   pseudo-header ordering). Invalid headers trigger a stream reset, not a connection error.
 - **GoAway drain**: When a GoAway frame is received, the connection enters `draining` mode.

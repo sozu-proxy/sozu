@@ -466,7 +466,7 @@ impl H2FloodConfig {
     /// check, it makes the first event its counter sees a violation, and how
     /// far that reaches depends on the knob: `max_header_list_size` and
     /// `max_header_fields` are also the HPACK decode budget
-    /// `pkawa::decode_headers_with_budget` enforces, so `0` refuses every
+    /// `kawa::h2::headers::decode_head` enforces, so `0` refuses every
     /// request on the listener with `ENHANCE_YOUR_CALM` — per stream for a
     /// header block that fits one HEADERS frame, and as a connection
     /// `GOAWAY` for one that spans CONTINUATION frames, where

@@ -3575,9 +3575,10 @@ mod tests {
     // ── The access log of a request the parse rejected (sozu-proxy/sozu#1085) ──
     //
     // DO NOT READ THESE TESTS AS COVERING H2. They drive a `Position::Server`
-    // `ConnectionH1` only. An H2 request whose field block `handle_header`
-    // (`crates/lib/src/protocol/mux/pkawa.rs`) refuses takes another path,
-    // `record_rejected_request` in the same file, and is covered by the
+    // `ConnectionH1` only. An H2 request whose field block
+    // `kawa::h2::headers::decode_head` refuses takes another path,
+    // `record_rejected_request`
+    // (`crates/kawa/src/protocol/h2/headers.rs`), and is covered by the
     // `h2` tests beside `rejected_request_line`
     // (`crates/lib/src/protocol/mux/stream.rs`).
 
@@ -6067,8 +6068,8 @@ mod tests {
     /// gains chunked framing.
     ///
     /// TO SEE THIS RED: drop the `no_content` guard of the chunked upgrade in
-    /// `pkawa::handle_header`, or its removal of a 1xx or 204
-    /// `content-length`.
+    /// `read_head` (`crates/kawa/src/protocol/h2/headers.rs`), or its removal
+    /// of a 1xx or 204 `content-length`.
     #[test]
     fn a_bodiless_h2_response_gains_no_transfer_encoding_towards_an_h1_client() {
         use crate::protocol::kawa_h1::parser::Method;
@@ -6159,7 +6160,8 @@ mod tests {
     /// H1 client unchanged, and the response is complete there, whatever
     /// `content-length` it states: it describes a body that never comes.
     ///
-    /// TO SEE THIS RED: in `pkawa::handle_header`, pick the parsing phase of a
+    /// TO SEE THIS RED: in `read_head`
+    /// (`crates/kawa/src/protocol/h2/headers.rs`), pick the parsing phase of a
     /// message that ends its stream from its framing alone.
     #[test]
     fn a_bodiless_h2_response_that_ends_its_stream_is_complete() {

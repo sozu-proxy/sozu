@@ -170,9 +170,7 @@ macro_rules! check_flood_or_return {
 
 // ── RFC 9113 §6.5.2 Settings Defaults ───────────────────────────────────────
 
-pub(super) use kawa::h2::settings::{
-    DEFAULT_INITIAL_WINDOW_SIZE, HEADER_FIELD_SIZE_OVERHEAD, MAX_HEADER_LIST_SIZE,
-};
+pub(super) use kawa::h2::settings::{DEFAULT_INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE};
 use kawa::h2::settings::{DEFAULT_MAX_CONCURRENT_STREAMS, H2Settings};
 
 // RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE valid range [2^14, 2^24)
@@ -17113,7 +17111,7 @@ pub(super) mod tests {
     /// outside the stream table, and the next valid request must still be
     /// accepted.
     ///
-    /// `:path /a#b` is malformed (RFC 9112 §3.2, `pkawa::handle_header`),
+    /// `:path /a#b` is malformed (RFC 9112 §3.2, `kawa::h2::headers::decode_head`),
     /// a stream error, so `ConnectionH2::handle_headers_frame` calls
     /// `ConnectionH2::reset_stream` then `ConnectionH2::remove_dead_stream`.
     /// The pool has the default limits, so if every reset slot keeps its two
