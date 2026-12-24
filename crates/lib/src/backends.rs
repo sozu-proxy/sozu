@@ -1466,10 +1466,7 @@ impl BackendMap {
             Some(config) => {
                 self.health_check_configs.insert(cluster_id.into(), config);
             }
-            None => {
-                self.health_check_configs.remove(cluster_id);
-                self.reset_cluster_health(cluster_id);
-            }
+            None => self.drop_health_check(cluster_id),
         }
         match headers {
             Some(headers) => {
@@ -1503,10 +1500,20 @@ impl BackendMap {
             Some(c) => {
                 self.health_check_configs.insert(cluster_id.into(), c);
             }
-            None => {
-                self.health_check_configs.remove(cluster_id);
-                self.reset_cluster_health(cluster_id);
-            }
+            None => self.drop_health_check(cluster_id),
+        }
+    }
+
+    /// Forget the health check of a cluster, if it has one, and what its probes
+    /// said of the backends.
+    fn drop_health_check(&mut self, cluster_id: &str) {
+        let had_check = self.health_check_configs.remove(cluster_id).is_some();
+        self.reset_cluster_health(cluster_id);
+        // The gauge follows the results of the probes, and none will come any
+        // more: without this it would hold the last count for good, `0` when
+        // the check was removed because it marked every backend DOWN.
+        if had_check && let Some(backend_list) = self.backends.get(cluster_id) {
+            backend_list.publish_healthy_backends(cluster_id);
         }
     }
 
@@ -2373,6 +2380,36 @@ impl BackendList {
         );
         debug_assert_eq!(total, self.backends.len(), "total must equal backend count");
         (available, total)
+    }
+
+    /// Publish the `health_check.healthy_backends` gauge of this cluster, `0`
+    /// included: it is the documented signal by which a dashboard sees that
+    /// every backend is down. An empty cluster publishes nothing.
+    ///
+    /// Returns `(healthy, total)`.
+    pub(crate) fn publish_healthy_backends(&self, cluster_id: &str) -> (usize, usize) {
+        let total = self.backends.len();
+        let healthy = self
+            .backends
+            .iter()
+            .filter(|b| b.borrow().health.is_healthy())
+            .count();
+        // Gauge pairing: the healthy count is a subset of the total, so the
+        // emitted gauge can never exceed the cluster size (it is a usize, but
+        // a gauge above `total` would be an accounting bug, not rounding).
+        debug_assert!(
+            healthy <= total,
+            "healthy backend count ({healthy}) must not exceed total ({total})"
+        );
+        if total > 0 {
+            gauge!(
+                names::health_check::HEALTHY_BACKENDS,
+                healthy,
+                Some(cluster_id),
+                None
+            );
+        }
+        (healthy, total)
     }
 
     /// Full invariant sweep over the backend list. Called as a `debug_assert!`
@@ -4596,6 +4633,66 @@ mod backends_test {
             backend_available_gauge(cluster_id, "never-down"),
             "a backend never marked DOWN holds no gauge for the reset to refresh"
         );
+    }
+
+    /// The `health_check.healthy_backends` gauge currently held for `cluster_id`
+    /// in this thread's metrics aggregator, if any.
+    fn healthy_backends_gauge(cluster_id: &str) -> Option<u64> {
+        use sozu_command_lib::proto::command::{
+            QueryMetricsOptions, filtered_metrics::Inner, response_content::ContentType,
+        };
+        let name = names::health_check::HEALTHY_BACKENDS;
+        let options = QueryMetricsOptions {
+            metric_names: vec![name.to_owned()],
+            cluster_ids: vec![cluster_id.to_owned()],
+            ..Default::default()
+        };
+        let response = crate::metrics::METRICS
+            .with(|m| m.borrow_mut().query(&options))
+            .expect("metrics query succeeds");
+        let Some(ContentType::WorkerMetrics(metrics)) = response.content_type else {
+            panic!("expected WorkerMetrics in the query response");
+        };
+        let metric = metrics.clusters.get(cluster_id)?.cluster.get(name)?;
+        match &metric.inner {
+            Some(Inner::Gauge(value)) => Some(*value),
+            other => panic!("{name} must be a gauge, got {other:?}"),
+        }
+    }
+
+    /// Only the results of a health check update
+    /// `health_check.healthy_backends`, so its removal must leave a count that
+    /// holds without them: every backend is healthy again. A check that marks
+    /// every backend DOWN by mistake is a likely one to remove, and the gauge
+    /// kept its `0` for good. A cluster that never had a check gets no gauge.
+    ///
+    /// To SEE THIS RED: publish nothing in `drop_health_check`, or publish
+    /// without looking at `had_check`.
+    #[test]
+    fn removing_a_health_check_counts_its_backends_as_healthy_again() {
+        let mut map = BackendMap::new();
+        let cluster_id = "c-hc-reset-healthy-backends";
+        map.add_backend(cluster_id, unhealthy_backend("b1", 9808));
+        map.add_backend(cluster_id, unhealthy_backend("b2", 9809));
+        map.set_health_check_config(cluster_id, None);
+        assert_eq!(None, healthy_backends_gauge(cluster_id));
+
+        let removed: fn(&mut BackendMap, &str) =
+            |map, cluster_id| map.set_health_check_config(cluster_id, None);
+        let aborted: fn(&mut BackendMap, &str) =
+            |map, cluster_id| map.restore_health_check(cluster_id, None, None);
+        for goes_away in [removed, aborted] {
+            map.set_health_check_config(cluster_id, Some(HealthCheckConfig::default()));
+            let backends = &map.backends[cluster_id];
+            for backend in backends.backends() {
+                assert!(backend.borrow_mut().health.record_failure(1));
+            }
+            backends.publish_healthy_backends(cluster_id);
+            assert_eq!(Some(0), healthy_backends_gauge(cluster_id));
+
+            goes_away(&mut map, cluster_id);
+            assert_eq!(Some(2), healthy_backends_gauge(cluster_id));
+        }
     }
 
     /// `backend.available` reads `1` only for a backend that takes requests:

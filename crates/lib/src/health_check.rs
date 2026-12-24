@@ -872,10 +872,8 @@ impl<N: Network> HealthChecker<N> {
             count!(names::health_check::FAILURE, 1);
         }
 
-        // Emit the healthy-backend gauge on every result update for clusters
-        // with at least one configured backend, including `healthy == 0`. The
-        // gauge is the only documented signal that lets dashboards detect
-        // universal-outage / fail-open. Previously it was gated on
+        // Emit the healthy-backend gauge on every result update, including
+        // `healthy == 0`. Previously it was gated on
         // `healthy > 0 && healthy * 2 <= total`, so when all backends went
         // unhealthy the gauge retained its last non-zero value and operators
         // could not see fail-open in dashboards.
@@ -883,35 +881,15 @@ impl<N: Network> HealthChecker<N> {
         // The "critically low" warning (≤50% healthy) keeps its original
         // condition — only the gauge emission is unconditional.
         drop(backend);
-        let total = backend_list.backends.len();
-        let healthy = backend_list
-            .backends
-            .iter()
-            .filter(|b| b.borrow().health.is_healthy())
-            .count();
-        // Gauge pairing: the healthy count is a subset of the total, so the
-        // emitted gauge can never exceed the cluster size (it is a usize, but
-        // a gauge above `total` would be an accounting bug, not rounding).
-        debug_assert!(
-            healthy <= total,
-            "healthy backend count ({healthy}) must not exceed total ({total})"
-        );
-        if total > 0 {
-            gauge!(
-                names::health_check::HEALTHY_BACKENDS,
+        let (healthy, total) = backend_list.publish_healthy_backends(cluster_id);
+        if healthy > 0 && healthy * 2 <= total {
+            warn!(
+                "{} cluster {} has only {}/{} healthy backends",
+                log_context!(),
+                cluster_id,
                 healthy,
-                Some(cluster_id),
-                None
+                total
             );
-            if healthy > 0 && healthy * 2 <= total {
-                warn!(
-                    "{} cluster {} has only {}/{} healthy backends",
-                    log_context!(),
-                    cluster_id,
-                    healthy,
-                    total
-                );
-            }
         }
         // Re-evaluate per-cluster availability so an `Available -> AllDown`
         // or `AllDown -> Available` transition driven purely by health-check

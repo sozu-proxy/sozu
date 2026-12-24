@@ -190,6 +190,8 @@ pub struct Cluster {
     fail_open: bool,
     limits: Limits,
     pub check: Option<HealthCheckConfig>,
+    /// Whether it had a check before its last change.
+    was_checked: bool,
     /// `udp.health`, unless it is off.
     udp: Option<UdpHealthConfig>,
     /// The values that the worker holds for the headers of its probes.
@@ -463,6 +465,15 @@ impl Model {
         self.gauge(cluster, &name, available.into());
     }
 
+    /// The worker counts the backends that no probe marked down.
+    fn count_healthy(&mut self, id: &str) {
+        let backends = &self.clusters[id].backends;
+        if !backends.is_empty() {
+            let healthy = backends.iter().filter(|one| one.up).count();
+            self.gauge(id, health_check::HEALTHY_BACKENDS, healthy);
+        }
+    }
+
     /// The worker looks at how many backends of a cluster are available.
     fn look(&mut self, id: &str) {
         let Some(cluster) = self.clusters.get(id) else {
@@ -543,11 +554,20 @@ impl Model {
         if check.is_none_or(|check| check.headers.is_empty()) || !cluster.has_secrets() {
             cluster.secrets.clear();
         }
+        let was_checked = std::mem::replace(&mut cluster.was_checked, cluster.check.is_some());
         if cluster.check.is_some() {
             return;
         }
         self.stop(id, Prober::Check);
-        // Nothing would bring its backends back.
+        self.reset(id);
+        if was_checked {
+            self.count_healthy(id);
+        }
+    }
+
+    /// Its check went away: nothing would bring its backends back, unless there
+    /// is another prober.
+    fn reset(&mut self, id: &str) {
         let cluster = self.clusters.get_mut(id).expect("a cluster");
         if cluster.policy(Prober::Udp).is_some() {
             sometimes!(cluster.backends.iter().any(|one| !one.up), KEPT);
@@ -853,9 +873,7 @@ impl Model {
             } else {
                 health_check::FAILURE
             });
-            let healthy = self.clusters[&id].backends.iter().filter(|one| one.up);
-            let healthy = healthy.count();
-            self.gauge(&id, health_check::HEALTHY_BACKENDS, healthy);
+            self.count_healthy(&id);
         } else if changed {
             self.count(udp::BACKEND_HEALTH);
         }

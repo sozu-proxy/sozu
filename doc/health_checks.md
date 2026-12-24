@@ -499,7 +499,8 @@ Stops health checking for the given cluster. All backends in the cluster are
 reset to healthy and resume receiving traffic immediately, including those a
 probe had marked DOWN; probes still in flight are dropped, so none can mark a
 backend DOWN after the reset. The `backend.available` gauge of such a backend
-returns to `1` with it, unless its retry policy still holds it down. Adding the
+returns to `1` with it, unless its retry policy still holds it down, and
+`health_check.healthy_backends` counts all the backends again. Adding the
 cluster again without a health check
 (`sozu cluster add` on the existing id) has the same effect. The protected
 header values held for the cluster are dropped with the health check. The
@@ -793,7 +794,7 @@ Sōzu exposes the following health check metrics:
 | `health_check.missing_secret`   | counter | Check cycles that sent no probe because the health check names [custom headers](#custom-request-headers) whose values this worker does not hold. Neither a success nor a failure.                                                                                                                                                                   |
 | `health_check.up`               | counter | Number of healthy transitions (unhealthy → healthy).                                                                                                                                                                                                                                                                                                |
 | `health_check.down`             | counter | Number of unhealthy transitions (healthy → unhealthy).                                                                                                                                                                                                                                                                                              |
-| `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open). The label was missing in earlier releases and per-cluster values overwrote each other. |
+| `health_check.healthy_backends` | gauge   | Healthy backends per cluster — labelled with `cluster_id`. Updated after every probe-result update for clusters with at least one configured backend (including `0` when all backends are unhealthy, so dashboards can detect universal-outage / fail-open), and once more when the health check is removed. The label was missing in earlier releases and per-cluster values overwrote each other. |
 
 The cross-cluster availability story (`cluster.available_backends`,
 `cluster.total_backends`, `cluster.no_available_backends`,
