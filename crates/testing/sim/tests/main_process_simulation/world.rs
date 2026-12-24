@@ -22,7 +22,8 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, STOP_GIVEN_UP, UNDONE_LATE, UPGRADED,
+    LEASED_BY_SOME, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, STOP_GIVEN_UP,
+    UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
     machine::{Event, Host, LAUNCH_PACE, LOOK_PACE, Machine, Sleep, Stage, TICK, is_inheritable},
@@ -436,6 +437,7 @@ impl World {
                 return Waiting::Upgrade(self.upgrade_of(*worker, now));
             }
             _ if self.has_unproven_exit() => return refusal,
+            RequestType::SetMetricDetail(_) => Kind::Lease,
             RequestType::LoadState(path) => return self.main_loads(path, now),
             RequestType::ReloadConfiguration(path) => {
                 let config = if path.is_empty() {
@@ -1010,6 +1012,27 @@ impl World {
                 let told = infos.map(|info| (info.id, info.run_state()));
                 assert_eq!(told.collect::<BTreeMap<_, _>>(), expected);
                 ResponseStatus::Ok
+            }
+            Kind::Lease => {
+                let taken = answers.map(|(worker, answer)| {
+                    let content = answer.content.to_owned();
+                    let Some(ContentType::WorkerMetricDetailStatus(theirs)) =
+                        content.and_then(|c| c.content_type)
+                    else {
+                        panic!("worker {worker} answered something else");
+                    };
+                    (worker.to_string(), theirs)
+                });
+                let taken: BTreeMap<_, _> = taken.collect();
+                let content = response.content.to_owned();
+                let Some(ContentType::MetricDetailStatus(told)) =
+                    content.and_then(|c| c.content_type)
+                else {
+                    panic!("the client is told {:?}", response.content);
+                };
+                assert_eq!(told.workers, taken, "the workers that took the lease");
+                sometimes!(tally.errors > 0 && !taken.is_empty(), LEASED_BY_SOME);
+                status
             }
             Kind::Change | Kind::Stop { .. } => status,
         }

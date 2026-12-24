@@ -7,8 +7,9 @@ use sozu::command::server::WorkerId;
 use sozu_command_lib::{
     channel::Channel,
     proto::command::{
-        ClusterHashes, HardStop, QueryClustersHashes, Request, RunState, SoftStop, Status,
-        UpgradeMain, WorkerRequest, request::RequestType, response_content::ContentType,
+        ClusterHashes, HardStop, MetricDetail, QueryClustersHashes, Request, RunState,
+        SetMetricDetail, SoftStop, Status, UpgradeMain, WorkerMetricDetailStatus, WorkerRequest,
+        request::RequestType, response_content::ContentType,
     },
 };
 
@@ -149,8 +150,8 @@ impl World {
         }
         let order = worker.inbox.pop_front().expect("an order");
         let request = order.content.request_type.as_ref().expect("an order");
-        let (_, task, _) = parts_of(&order.id);
-        let task = self.tasks[&task];
+        let (_, task_id, _) = parts_of(&order.id);
+        let task = self.tasks[&task_id];
         let fault = self.draw_fault(worker, task, request, may_fail);
         if !matches!(fault, None | Some(Fault::Repeats | Fault::Dawdles)) {
             worker.is_sound = false;
@@ -172,6 +173,14 @@ impl World {
                 Ok(Some(
                     ContentType::ClusterHashes(ClusterHashes { map }).into(),
                 ))
+            }
+            (_, RequestType::SetMetricDetail(_)) => {
+                let status = WorkerMetricDetailStatus {
+                    // No other answer of this worker has this number.
+                    active_lease_count: u32::try_from(task_id).expect("a small number"),
+                    ..WorkerMetricDetailStatus::default()
+                };
+                Ok(Some(ContentType::WorkerMetricDetailStatus(status).into()))
             }
             (_, RequestType::ReturnListenSockets(_)) => {
                 let is_repeated = fault == Some(Fault::Repeats);
@@ -318,10 +327,14 @@ impl World {
 
     pub fn client_asks(&mut self) {
         let mut rng = self.machine.rng.borrow_mut().fork();
-        let question = if rng.chance(1, 2) {
-            RequestType::QueryClustersHashes(QueryClustersHashes {})
-        } else {
-            RequestType::Status(Status {})
+        let question = match rng.below(3) {
+            0 => RequestType::QueryClustersHashes(QueryClustersHashes {}),
+            1 => RequestType::Status(Status {}),
+            _ => RequestType::SetMetricDetail(SetMetricDetail {
+                client_id: "top".to_owned(),
+                detail: Some(MetricDetail::DetailBackend.into()),
+                ..SetMetricDetail::default()
+            }),
         };
         self.client_sends(question, &mut rng);
     }

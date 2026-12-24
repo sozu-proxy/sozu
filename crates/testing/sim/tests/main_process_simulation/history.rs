@@ -103,6 +103,8 @@ pub enum Kind {
     Hashes(BTreeMap<String, u64>),
     /// Say that they are there. The main process knew this of them.
     Status(BTreeMap<WorkerId, RunState>),
+    /// Give more details in their metrics for a while, and say how many.
+    Lease,
     Stop {
         is_hard: bool,
     },
@@ -110,12 +112,13 @@ pub enum Kind {
 
 impl Kind {
     /// The tasks that the main process hands over to the one that replaces it.
-    pub const HANDED_OVER: [&str; 5] = [
+    pub const HANDED_OVER: [&str; 6] = [
         "sozu::command::requests::WorkerTask",
         "sozu::command::requests::LoadStateTask",
         "sozu::command::requests::LoadStaticConfigTask",
         "sozu::command::requests::QueryClustersTask",
         "sozu::command::requests::StatusTask",
+        "sozu::command::requests::SetMetricDetailTask",
     ];
 
     /// The task of the main process that gathers the answers.
@@ -126,6 +129,7 @@ impl Kind {
             Kind::Configuration => Kind::HANDED_OVER[2],
             Kind::Hashes(_) => Kind::HANDED_OVER[3],
             Kind::Status(_) => Kind::HANDED_OVER[4],
+            Kind::Lease => Kind::HANDED_OVER[5],
             Kind::Stop { .. } => STOP_TASK,
         }
     }

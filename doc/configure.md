@@ -6003,7 +6003,10 @@ configured value.
 The proto verb that exposes this surface is `SetMetricDetail` (request tag
 `55`); the response shape is `MetricDetailStatus` carrying the master's
 `(configured, effective, previous_effective)` triple plus a per-worker
-`WorkerMetricDetailStatus` map. Every apply, clear, and TTL expiry emits an
+`WorkerMetricDetailStatus` map. When a worker refuses the order, or does not
+answer in time, the response is a failure whose message says what each worker
+answered, and the map holds the workers that took it: the lease lives on there
+until it is cleared or expires. Every apply, clear, and TTL expiry emits an
 audit-log event of kind `MetricDetailChanged` (`EventKind::METRIC_DETAIL_CHANGED`,
 tag `30`) on the text and JSON sinks, with `lease_id=` and
 `metric_detail_reason=` as dedicated columns so operator-supplied strings

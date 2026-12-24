@@ -181,6 +181,12 @@
 
 - `sozu cluster list` marks a cluster as desynchronized when a worker has other UDP frontends for it than the main process. The hashes that it compares left these frontends out, so a difference stayed hidden. A worker that still runs an older version leaves them out: until it is upgraded too, every cluster with a UDP frontend is marked.
 
+<!-- changelog-slot:refused-metric-detail -->
+
+### Fixed
+
+- `SetMetricDetail`, the request by which `sozu top` leases more detailed metrics from the workers, is answered by a failure when a worker refused it or did not answer in time. It was a success, whose message alone said `completed with worker errors`. The failure says what each worker answered, and still tells which ones took the lease. `sozu top` keeps the lease on these, as before, and its status bar now says what the others answered.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

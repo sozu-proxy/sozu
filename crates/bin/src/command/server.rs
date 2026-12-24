@@ -239,6 +239,13 @@ pub trait MessageClient {
     /// return failure to the client
     fn finish_failure<T: Into<String>>(&mut self, message: T);
 
+    /// return failure to the client, with what a part of the workers did all the same
+    fn finish_failure_with_content<T: Into<String>>(
+        &mut self,
+        content: ResponseContent,
+        message: T,
+    );
+
     /// notify the client about an ongoing task
     fn return_processing<T: Into<String>>(&mut self, message: T);
 

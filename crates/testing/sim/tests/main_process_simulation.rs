@@ -97,6 +97,7 @@ const MAIN_KEPT: &str = "the new main process is ready, and the old one stays";
 const MAIN_STOPPED: &str = "the main process stops after its workers";
 const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
 const LOADED: &str = "a saved state is loaded";
+const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -241,6 +242,7 @@ impl Model for World {
             MAIN_STOPPED,
             STOP_GIVEN_UP,
             LOADED,
+            LEASED_BY_SOME,
         ]
     }
 }

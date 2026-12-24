@@ -153,6 +153,11 @@ tests = []
 gap = "The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix, and the simulation `main_process_simulation` after it."
 
 [[behaviour]]
+name = "A lease on the detail of the metrics is a failure when a worker does not take it, and names the workers that did"
+tests = []
+gap = "The initial state answered with a success. `a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders` and `the_owner_renews_a_lease_that_only_some_workers_hold` came with the fix, and the simulation `main_process_simulation` takes such leases since."
+
+[[behaviour]]
 name = "`status` and `READY=1` describe what the workers really do"
 tests = [
   "sozu::command::requests::status_tests::*",
