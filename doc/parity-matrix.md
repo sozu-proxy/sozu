@@ -25,7 +25,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 6 | 16 |  |  | 1 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
-| [Buffer pool](#buffer-pool) | 8 | 52 |  |  | 2 |
+| [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
 | [Request routing](#request-routing) | 14 | 214 | 51 |  | 1 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
@@ -44,7 +44,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP features](#http-features) | 9 | 144 | 76 |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 267 | 3458 | 955 | 45 | |
+| **Distinct tests** | 272 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -240,11 +240,16 @@ The Prometheus, Pulsar and PKI connectors. Neither work changes them; they are h
 | A buffer is checked out, given back on drop, and the pool says when it is empty<br><sub>`test::test_checkout_checkin`</sub><br><sub>`test::test_depleting_pool`</sub><br><sub>`test::test_multiple_checkouts`</sub><br><sub>`sozu_lib::pool::tests::test_pool_check*`</sub><br><sub>`doc:poule::*`</sub> | 6 |  |  |  |
 | The pool grows up to its maximum, and a value is reset or dropped as its type asks<br><sub>`test::test_growing`</sub><br><sub>`test::test_resetting_pool`</sub><br><sub>`test::test_works_with_drop_types`</sub><br><sub>`test::test_safe_when_init_panics`</sub><br><sub>`sozu_lib::pool::tests::test_pool_auto_grow`</sub><br><sub>`buffer::*`</sub> | 6 |  |  |  |
 | A pool that the system refuses to grow does with the buffers it has<br><sub>**Gap:** The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix.</sub> |  |  |  |  |
+| A pool that preallocates nothing lends up to its maximum<br><sub>**Gap:** The initial state never lends from such a pool, so a worker with `min_buffers = 0` closes every connection. `a_pool_that_preallocates_nothing_lends_up_to_its_maximum` came with the fix.</sub> |  |  |  |  |
+| A growth that is refused, or a value that cannot be built, changes nothing<br><sub>**Gap:** The initial state has no test of it. `test_refused_growth_changes_nothing`, `test_failed_init_changes_nothing` and `a_growth_without_memory_changes_nothing` came with `Slots`.</sub> |  |  |  |  |
+| Any thread can give a value back, even in the middle of a loan or of another return<br><sub>`doc:poule::*`</sub><br><sub>**Gap:** The only test of the initial state gives one value back, alone. `test_returns_from_other_threads` and `poule::slots::tests::a_slot_*` cover the returns that meet a loan or another return.</sub> | 1 |  |  |  |
+| A value that is still checked out outlives its pool<br><sub>**Gap:** The initial state has no test of it. `test_value_outlives_pool` came with `Slots`.</sub> |  |  |  |  |
 | A write past the arena hits a guard page<br><sub>`poule::mmap::tests::guard_page`</sub> | 1 |  |  |  |
 | A buffer given back keeps none of the bytes of its last session<br><sub>`sozu_lib::pool::tests::a_returned_buffer_*`</sub> | 2 |  |  |  |
 | Bytes are read, written, consumed and shifted without losing one<br><sub>`sozu_lib::pool::tests::test_checkout_read_trait`</sub><br><sub>`sozu_lib::pool::tests::test_checkout_write_*`</sub><br><sub>`sozu_lib::pool::tests::test_consume_*`</sub><br><sub>`sozu_lib::pool::tests::test_empty`</sub><br><sub>`sozu_lib::pool::tests::test_reset`</sub><br><sub>`sozu_lib::pool::tests::test_shift_*`</sub><br><sub>`sozu_lib::pool::tests::test_sync`</sub><br><sub>`sozu_lib::pool::tests::test_write_*`</sub><br><sub>`sozu_command_lib::buffer::fixed::tests::*`</sub> | 13 |  |  |  |
+| An empty buffer has room<br><sub>**Gap:** The initial state loses it once a full buffer is read through `Read`, which Sōzu never does. `a_buffer_that_was_full_has_room_once_it_is_read` came with the fix.</sub> |  |  |  |  |
 | A slice is replaced, inserted or deleted in place, or refused when it does not fit<br><sub>`sozu_lib::pool::tests::test_delete_*`</sub><br><sub>`sozu_lib::pool::tests::test_insert_*`</sub><br><sub>`sozu_lib::pool::tests::test_multiple_replace_operations`</sub><br><sub>`sozu_lib::pool::tests::test_replace_*`</sub><br><sub>`sozu_lib::pool::tests::test_slice_*`</sub> | 24 |  |  |  |
-| Growing to a size smaller than the current one changes nothing<br><sub>**Gap:** No test makes this call, and neither does Sōzu. The simulation of `poule` is to cover it.</sub> |  |  |  |  |
+| Growing to a size smaller than the current one changes nothing<br><sub>**Gap:** The initial state lowered the capacity below what was lent, and Sōzu never asks for it. `test_growing_to_less_changes_nothing` came with the fix.</sub> |  |  |  |  |
 
 ## Request routing
 
