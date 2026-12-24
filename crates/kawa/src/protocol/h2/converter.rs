@@ -110,8 +110,8 @@ pub struct H2BlockConverter<'a> {
     /// `Some(new_size)` when the peer's latest SETTINGS frame adjusted
     /// `SETTINGS_HEADER_TABLE_SIZE` and no field block has yet signalled the
     /// new capacity to its decoder. The first `Block::StatusLine` or
-    /// `Block::Header` takes it and writes it, and a block dropped after it was
-    /// encoded sets it again. What a pass has left of it is
+    /// `Block::Header` to be encoded takes it and writes it, and a block dropped
+    /// after it was encoded sets it again. What a pass has left of it is
     /// [`H2ConverterPass::pending_table_size_update`].
     pub pending_table_size_update: Option<u32>,
     /// `true` once this converter has actually written a size update, and
@@ -132,10 +132,13 @@ pub struct H2BlockConverter<'a> {
 impl H2BlockConverter<'_> {
     /// RFC 7541 §4.2 / §6.3: emit a dynamic-table-size-update HPACK field at
     /// the start of the next header block whenever the peer adjusted
-    /// `SETTINGS_HEADER_TABLE_SIZE`. Called at the top of every header-
-    /// producing `Block::*` arm. Only fires once per block (guarded by
-    /// `self.out.is_empty()`) and only when [`Self::pending_table_size_update`]
-    /// is `Some(_)`.
+    /// `SETTINGS_HEADER_TABLE_SIZE`. Called before a status line or a field is
+    /// encoded, never for a field that is left out: a block with an update and
+    /// no field behind it is an error for some decoders, ours included
+    /// (`DecoderError::SizeUpdateAtEnd`,
+    /// `crates/kawa/src/protocol/h2/hpack/mod.rs`). Only fires once per block
+    /// (guarded by `self.out.is_empty()`) and only when
+    /// [`Self::pending_table_size_update`] is `Some(_)`.
     ///
     /// Encoding per RFC 7541 §5.1 + §6.3: prefix bits `001`, 5-bit prefix
     /// integer carrying the new maximum table size. When the peer lowered the
@@ -495,9 +498,10 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter<'_> {
         // (or changed it in any direction), the very first header block we
         // emit afterwards MUST begin with a dynamic-table-size-update
         // signal. `emit_pending_size_update_if_new_block` no-ops on every
-        // block past the first of a header group (guard: `self.out.is_empty`)
-        // and on DATA / flag blocks (no header output to prepend).
-        if matches!(block, Block::StatusLine | Block::Header(_)) {
+        // block past the first of a header group (guard: `self.out.is_empty`).
+        // A field asks for it below, once it is known to be written: a trailer
+        // section of which no field is left has no block to carry the signal.
+        if matches!(block, Block::StatusLine) {
             self.emit_pending_size_update_if_new_block();
         }
         match block {
@@ -614,6 +618,7 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter<'_> {
                     self.events.push(ConverterEvent::InvalidFieldValue);
                     return true;
                 }
+                self.emit_pending_size_update_if_new_block();
                 self.encoder
                     .encode_header_into((&self.lowercase_buf, val), &mut self.out);
                 if !self.check_header_capacity() {
@@ -1247,6 +1252,61 @@ mod tests {
         // cleared.
         assert!(conv.size_update_emitted);
         assert!(conv.pending_table_size_update.is_none());
+    }
+
+    /// Trailers of which no field is left end the stream with an empty DATA
+    /// frame, and the size update waits for a block that has one. A field block
+    /// with nothing but the update in it is a COMPRESSION_ERROR for our own
+    /// decoder: a Sōzu on the other end closed the connection.
+    ///
+    /// REVERT: in `H2BlockConverter::call`, call
+    /// `emit_pending_size_update_if_new_block` for any `Block::Header(_)` again,
+    /// before `match block`. `left: ([(1, 5, [32])], None)`.
+    #[test]
+    fn a_size_update_waits_for_a_field() {
+        let mut encoder = Encoder::new();
+        encoder.change_max_table_size(0);
+        let mut conv = test_converter(&mut encoder);
+        conv.pending_table_size_update = Some(0);
+        let mut buf = vec![0u8; 4096];
+        let mut kawa = make_kawa(&mut buf, Kind::Response);
+        let mut send = |trailers: Vec<Block>| {
+            kawa.parsing_phase = ParsingPhase::Terminated;
+            kawa.blocks.extend(trailers);
+            kawa.push_block(Block::Flags(Flags {
+                end_body: true,
+                end_chunk: false,
+                end_header: true,
+                end_stream: true,
+            }));
+            kawa.prepare(&mut conv);
+            let frames = take_out_frames(&mut kawa);
+            (frames, conv.pending_table_size_update)
+        };
+        let elided = Block::Header(Pair {
+            key: Store::Empty,
+            val: Store::Static(b"1"),
+        });
+        let left_out = vec![
+            elided,
+            header(b"te", b"gzip"),
+            header(b"x a", b"1"),
+            header(b"x-a", b"\0"),
+        ];
+        let end = (0, parser::FLAG_END_STREAM, Vec::new());
+        assert_eq!(send(left_out), (vec![end], Some(0)));
+
+        let (frames, pending) = send(vec![header(b"te", b"gzip"), header(b"x-a", b"1")]);
+        assert_eq!(pending, None);
+        let [(1, 5, block)] = &frames[..] else {
+            panic!("one HEADERS frame that ends the stream: {frames:?}");
+        };
+        let mut fields = Vec::new();
+        let read = Decoder::new().decode_with_cb(block, |name, value| {
+            fields.push((name.into_owned(), value.into_owned()));
+        });
+        assert_eq!(read, Ok(()));
+        assert_eq!(fields, [(b"x-a".to_vec(), b"1".to_vec())]);
     }
 
     // ── Elided headers ──────────────────────────────────────────────────

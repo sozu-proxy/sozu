@@ -87,7 +87,9 @@ pub fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut Kawa<T>) -> bool {
     let out = std::mem::take(&mut kawa.out);
     let consumed = kawa.consumed;
     kawa.clear();
-    if out.is_empty() && !consumed {
+    if out.is_empty() {
+        // Nothing points into the storage any more, and the response may need
+        // all of it.
         kawa.storage.clear();
     }
     kawa.out = out;
@@ -260,6 +262,35 @@ mod tests {
         assert!(!reopen_behind_interim_head(&mut kawa), "no head at all");
         parse_into(&mut kawa, "HTTP/1.1 103 Early Hints\r\nLink: ");
         assert!(!reopen_behind_interim_head(&mut kawa), "a head in parts");
+    }
+
+    /// An interim head that is dropped gives its room back, even behind one that
+    /// the client took: a backend may send many of them to a client that stalls,
+    /// and the response still has to fit.
+    ///
+    /// TO SEE THIS RED: empty the storage only if nothing was consumed either;
+    /// 40 octets of the 128 are left behind the first head.
+    #[test]
+    fn the_room_of_a_dropped_interim_head_is_free_again() {
+        for taken in [false, true] {
+            let mut buf = [0; 128];
+            let mut kawa = make_kawa(&mut buf);
+            parse_into(&mut kawa, EARLY_HINTS);
+            if taken {
+                assert_eq!(queued(&mut kawa), EARLY_HINTS);
+                assert!(reopen_behind_interim_head(&mut kawa));
+                parse_into(&mut kawa, EARLY_HINTS);
+                kawa.consume(EARLY_HINTS.len());
+            }
+            assert_eq!(kawa.consumed, taken);
+            for _ in 0..8 {
+                assert!(kawa.out.is_empty() && !kawa.blocks.is_empty());
+                assert!(reopen_behind_interim_head(&mut kawa));
+                assert_eq!(kawa.storage.available_space(), 128, "taken={taken}");
+                parse_into(&mut kawa, EARLY_HINTS);
+            }
+            assert_eq!(queued(&mut kawa), EARLY_HINTS);
+        }
     }
 
     /// A client may wait for a 100 before it sends its body, and for no other

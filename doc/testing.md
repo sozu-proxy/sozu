@@ -1046,7 +1046,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   points before pricing the fix. Both sites are decoded now.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
-  (`crates/kawa/src/protocol/h2/converter.rs:143`, armed in
+  (`crates/kawa/src/protocol/h2/converter.rs`, armed in
   `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2451` (value 0) and

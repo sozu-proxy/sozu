@@ -5330,6 +5330,11 @@ value    = ""                      # empty value DELETES the header by name
                                    # (HAProxy `del-header` parity)
 ```
 
+An entry is about the header section. A trailer field, sent behind the body, is
+not a header (RFC 9110 §6.5.1): do not count on an entry that deletes a header
+to keep out a trailer of the same name. Sōzu forwards one that comes after the
+head, as HAProxy does, and a backend must not take it for the header.
+
 A request header named `Host` is not a header block: the backend's one `Host`
 (H1) or `:authority` (H2) is the request authority. A non-empty `Host` value
 therefore replaces that authority, the last such entry winning, unless the
