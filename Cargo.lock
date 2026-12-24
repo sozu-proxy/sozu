@@ -5762,6 +5762,7 @@ dependencies = [
  "mio",
  "moonpool-sim",
  "moonpool-walk",
+ "poule",
  "prost",
  "rand 0.10.5",
  "rusty_ulid",

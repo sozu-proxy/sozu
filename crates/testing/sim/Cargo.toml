@@ -54,5 +54,7 @@ sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }
 # upgrade gives to a session.
 prost = { workspace = true }
 serde_json = { workspace = true }
+# The buffer pool that `tests/pool_walk.rs` walks.
+poule = { workspace = true }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.
 tempfile = { workspace = true }

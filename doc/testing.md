@@ -493,6 +493,7 @@ Each harness is one file of `crates/testing/sim/tests/`, and one campaign:
 | `mutable_commands_simulation` | `MUTABLE_COMMANDS` | the 30 persisted mutation verbs of `ConfigState`: refusals change nothing, and `diff` replays from an empty state | 16 × 100 |
 | `timer_walk` | `TIMER` | the wheel that holds every timeout of a worker, `Timer` | 256 × 600 |
 | `command_channel_walk` | `COMMAND_CHANNEL` | the command channel, `Channel`: the sessions of the main process with a worker, a client, the command line or a reader of events, through hot upgrades | 256 × 1500 |
+| `pool_walk` | `POOL` | the buffer pool, `poule::Pool`, and its bookkeeping alone, `poule::slots::Slots` | 256 × 400 |
 
 What they share is the library of the crate, `crates/testing/sim/src/`: the
 variables of §3, the swarm draw, the registry of known seeds, the verdict, and a
@@ -526,6 +527,12 @@ spent on that stream while frame headers straddle reads.
 - **`moonpool-sim`** as soon as the code under test needs a network, a clock
   that moves by itself or `async` code. The harness implements `Workload`.
   `udp_simulation.rs`, below, is the example.
+
+Both run on one thread. When a core can be called from several, the harness plays
+the others: they act in the middle of a call, where the core reads or writes what
+it shares with them. `pool_walk.rs` does it through the links of the free list
+(`poule::slots::Links`). It explores how the calls interleave, not whether the
+memory orderings are strong enough.
 
 Code that waits on Tokio's own clock, as `sozu-client` and its pool do, runs
 inside a `Workload` on a Tokio runtime whose clock is paused: `client_sim.rs` is

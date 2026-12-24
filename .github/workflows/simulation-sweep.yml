@@ -123,6 +123,7 @@ jobs:
           - {harness: mutable_commands_simulation, knob: MUTABLE_COMMANDS, seeds: 1024, steps: 100}
           - {harness: timer_walk, knob: TIMER, seeds: 16384, steps: 600}
           - {harness: command_channel_walk, knob: COMMAND_CHANNEL, seeds: 8192, steps: 1500}
+          - {harness: pool_walk, knob: POOL, seeds: 65536, steps: 400}
     # Every value goes through an env var, the safe pattern for the inputs.
     env:
       HARNESS: ${{ matrix.harness }}
