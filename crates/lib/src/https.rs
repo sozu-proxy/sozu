@@ -68,7 +68,7 @@ use crate::{
         Pipe, SessionState,
         http::answers::HttpAnswers,
         http::parser::{Method, hostname_and_port},
-        mux::{self, Mux, MuxTls},
+        mux::{self, MuxTls},
         proxy_protocol::{expect::ExpectProxyProtocol, source::ProxySourceGate},
         rustls::TlsHandshake,
     },
@@ -718,10 +718,6 @@ impl HttpsSession {
             recv_memory,
             bytes_sent: 0,
         };
-        let router = mux::Router::new(
-            self.configured_backend_timeout,
-            self.configured_connect_timeout,
-        );
         let mut context = mux::Context::new(
             session_ulid,
             self.pool.clone(),
@@ -839,33 +835,23 @@ impl HttpsSession {
         context.tls_version = tls_version_label;
         context.tls_cipher = tls_cipher_label;
         context.tls_alpn = alpn_label;
-        let mut frontend = match alpn {
+        let setup = mux::MuxSetup {
+            frontend_token: self.frontend_token,
+            context,
+            timeout: handshake.container_frontend_timeout,
+            backends: Rc::clone(&self.proxy.borrow().backends),
+            configured_frontend_timeout: self.configured_frontend_timeout,
+            configured_backend_timeout: self.configured_backend_timeout,
+            configured_connect_timeout: self.configured_connect_timeout,
+        };
+        let mut mux = match alpn {
             AlpnProtocol::Http11 => {
                 incr!(names::http::ALPN_HTTP11);
-                context.create_stream(handshake.request_id, 1 << 16)?;
-                mux::Connection::new_h1_server(
-                    session_ulid,
-                    front_stream,
-                    handshake.container_frontend_timeout.duration(),
-                )
+                setup.http1(front_stream, handshake.request_id)?
             }
             AlpnProtocol::H2 => {
                 incr!(names::http::ALPN_H2);
-                let flood_config = self.listener.borrow().get_h2_flood_config();
-                let connection_config = self.listener.borrow().get_h2_connection_config();
-                let stream_idle_timeout = self.listener.borrow().get_h2_stream_idle_timeout();
-                let graceful_shutdown_deadline =
-                    self.listener.borrow().get_h2_graceful_shutdown_deadline();
-                mux::Connection::new_h2_server(
-                    session_ulid,
-                    front_stream,
-                    &mut *context.buffers,
-                    handshake.container_frontend_timeout.duration(),
-                    flood_config,
-                    connection_config,
-                    stream_idle_timeout,
-                    graceful_shutdown_deadline,
-                )?
+                setup.http2(front_stream)?
             }
         };
         // Arm the upgraded connection. With TLS 1.3 + NewSessionTicket, the
@@ -879,22 +865,22 @@ impl HttpsSession {
         // reading the preface to writing SETTINGS, causing a deadlock with
         // clients (like hyper) that wait for the server's SETTINGS before
         // proceeding.
-        frontend.readiness_mut().event.insert(frontend_events);
+        let events = &mut mux.frontend.readiness_mut().event;
+        events.insert(frontend_events);
 
         // Post-handoff: the mux frontend MUST be armed for WRITABLE, and for
         // READABLE whenever a read is due without a new edge, or the H2
         // preface→SETTINGS exchange deadlocks (see the comment above). This is
         // the structural guarantee the insert just made — assert it survived.
         debug_assert!(
-            frontend.readiness_mut().event.is_writable()
-                && (!frontend_events.is_readable() || frontend.readiness_mut().event.is_readable()),
+            events.is_writable() && (!frontend_events.is_readable() || events.is_readable()),
             "post-handshake mux frontend must be armed for WRITABLE, and READABLE when due"
         );
         // The two crate halves of the H2/H1 session reference streams by a shared
         // ulid; the handshake-derived ulid must thread through both the connection
         // and its context unchanged, otherwise per-stream lookups cross sessions.
         debug_assert_eq!(
-            context.session_ulid, session_ulid,
+            mux.context.session_ulid, session_ulid,
             "mux context and connection must share the handshake-derived session ulid"
         );
 
@@ -906,23 +892,7 @@ impl HttpsSession {
         // the same session out twice.
         gauge_add!(names::protocol::TLS_HANDSHAKE, -1);
         gauge_add!(names::protocol::HTTPS, 1);
-        Some(HttpsStateMachine::Mux(Mux {
-            configured_frontend_timeout: self.configured_frontend_timeout,
-            frontend_token: self.frontend_token,
-            frontend,
-            context,
-            router,
-            session_ulid,
-            // Carry the already-armed handshake entry into the adapter rather
-            // than dropping it and arming a fresh one: the session's request
-            // timeout started when the socket was accepted.
-            timeouts: mux::MuxTimeouts::new(handshake.container_frontend_timeout),
-            backend_registry: mux::BackendRegistry::default(),
-            // Read once, at the upgrade: the proxy is not borrowed while a
-            // session runs, and `HttpsProxy::backends` is never reassigned,
-            // so this is the map the session would have reached on every dial.
-            backends: Rc::clone(&self.proxy.borrow().backends),
-        }))
+        Some(HttpsStateMachine::Mux(mux))
     }
 
     fn upgrade_mux(&self, mut mux: MuxTls) -> Option<HttpsStateMachine> {

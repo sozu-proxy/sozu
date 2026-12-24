@@ -356,6 +356,7 @@ pub mod socket;
 pub mod timer;
 pub mod tls;
 pub mod transport;
+pub mod turn;
 
 /// Linux zero-copy TCP forwarder. Used by `protocol::pipe::Pipe` when
 /// the listener is `Protocol::TCP` and the `splice` feature is enabled.

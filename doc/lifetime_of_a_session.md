@@ -47,6 +47,10 @@ poller, then loops in `Server::run`:
 4. the gauges, the metrics flush, and — during a soft stop — one
    `shut_down_sessions` pass (§10).
 
+What a turn does with a session is in `crates/lib/src/turn.rs`, apart from the
+sockets, so that a simulated worker does the same: how long to wait, what a run
+or a deadline leaves to do, which sessions to come back to, how to close one.
+
 Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the worker's `Registry` instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn

@@ -316,7 +316,7 @@ Structured prefixes via per-protocol `log_context!` / `log_module_context!` /
   PROXY-protocol frontend it is the source the PROXY header advertised, so it
   names the client and agrees with the `HTTP`/`HTTPS` line for the same
   request id rather than naming the load balancer. (A `MUX-H2` frontend line
-  exists on a TLS frontend, where `Connection::new_h2_server` is called from
+  exists on a TLS frontend, where `MuxSetup::http2` is called from
   the ALPN branch of `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`),
   and on a cleartext listener only with `h2c_prior_knowledge`, from
   `HttpSession::upgrade_sniff` (`crates/lib/src/http.rs`). A `MUX-H1` frontend line

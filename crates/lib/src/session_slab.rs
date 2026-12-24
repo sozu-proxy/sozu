@@ -1,13 +1,10 @@
 //! The sessions of a worker, by the token of their sockets.
 
-use std::{cell::RefCell, ops::Deref, rc::Rc};
+use std::ops::Deref;
 
 use slab::{Slab, VacantEntry};
 
-use crate::{ProxySession, Token};
-
-/// A session as the slab holds it, once for each of its tokens.
-type SharedSession = Rc<RefCell<dyn ProxySession>>;
+use crate::{Token, turn::SharedSession};
 
 /// The sessions of a worker, by the token of their sockets in the epoll set.
 ///
@@ -133,6 +130,8 @@ impl Deref for SessionSlab {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use super::*;
     use crate::{Protocol, server::ListenSession};
 

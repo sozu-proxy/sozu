@@ -1075,8 +1075,8 @@ pub(super) fn tcp_info_reads() -> usize {
 /// peer sent its own.
 ///
 /// Under `cfg(test)` each shutdown actually issued bumps a thread-local
-/// counter, read back by [`shutdown_writes`].
-pub(crate) fn shutdown_write<S: transport::Transport>(
+/// counter, read back by `shutdown_writes`.
+pub fn shutdown_write<S: transport::Transport>(
     socket: &S,
     peer_closed: bool,
 ) -> std::io::Result<()> {
@@ -2107,6 +2107,86 @@ pub struct Mux<
     /// frontend connection can be reassembled (independent of the ephemeral
     /// per-stream request id used by access logs).
     pub session_ulid: Ulid,
+}
+
+/// What an HTTP session starts with, besides the socket of its client.
+pub struct MuxSetup<L: ListenerHandler + L7ListenerHandler> {
+    pub frontend_token: Token,
+    /// Without any stream yet. It names the session and holds its listener.
+    pub context: Context<L>,
+    /// Armed when the client connected, and carried into the session rather than
+    /// armed again: the time given to the first request runs from there.
+    pub timeout: TimeoutContainer,
+    /// The backends of the worker. `HttpProxy` and `HttpsProxy` never replace
+    /// theirs, so this is the one that every dial of the session would find.
+    pub backends: Rc<RefCell<BackendMap>>,
+    pub configured_frontend_timeout: Duration,
+    pub configured_backend_timeout: Duration,
+    pub configured_connect_timeout: Duration,
+}
+
+impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
+    /// Speak HTTP/1 with the client. The one stream is there before the first
+    /// request, which will be `request_id`. `None` when the pool has no buffer left
+    /// for it.
+    pub fn http1<Front, Back>(
+        mut self,
+        socket: Front,
+        request_id: Ulid,
+    ) -> Option<Mux<Front, L, Back>>
+    where
+        Front: transport::Transport,
+        Back: transport::Transport + std::fmt::Debug,
+    {
+        self.context.create_stream(request_id, 1 << 16)?;
+        let frontend =
+            Connection::new_h1_server(self.context.session_ulid, socket, self.timeout.duration());
+        Some(self.build(frontend))
+    }
+
+    /// Speak HTTP/2 with the client, within the limits that the listener sets. The
+    /// streams come with the requests. `None` when the pool has no buffer left for
+    /// the connection.
+    pub fn http2<Front, Back>(mut self, socket: Front) -> Option<Mux<Front, L, Back>>
+    where
+        Front: transport::Transport,
+        Back: transport::Transport + std::fmt::Debug,
+    {
+        let listener = Rc::clone(&self.context.listener);
+        let listener = listener.borrow();
+        let frontend = Connection::new_h2_server(
+            self.context.session_ulid,
+            socket,
+            &mut *self.context.buffers,
+            self.timeout.duration(),
+            listener.get_h2_flood_config(),
+            listener.get_h2_connection_config(),
+            listener.get_h2_stream_idle_timeout(),
+            listener.get_h2_graceful_shutdown_deadline(),
+        )?;
+        Some(self.build(frontend))
+    }
+
+    fn build<Front, Back>(self, frontend: Connection<Front>) -> Mux<Front, L, Back>
+    where
+        Front: transport::Transport,
+        Back: transport::Transport + std::fmt::Debug,
+    {
+        Mux {
+            configured_frontend_timeout: self.configured_frontend_timeout,
+            frontend_token: self.frontend_token,
+            frontend,
+            router: Router::with_timeouts(
+                self.configured_backend_timeout,
+                self.configured_connect_timeout,
+            ),
+            session_ulid: self.context.session_ulid,
+            context: self.context,
+            timeouts: MuxTimeouts::new(self.timeout),
+            backend_registry: BackendRegistry::default(),
+            backends: self.backends,
+        }
+    }
 }
 
 /// Answer the per-`(cluster, source-IP)` limit step the core paused at.

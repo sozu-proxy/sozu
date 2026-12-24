@@ -182,8 +182,8 @@ not enforced".
    nothing, so in both cases the preface is still unread and the steps below
    are identical; the h2c mux frontend is armed READABLE and WRITABLE at the
    upgrade because the peeked bytes raise no new edge.
-2. `Connection::new_h2_server` (`connection.rs`) constructs a `ConnectionH2`
-   pre-seeded with:
+2. `MuxSetup::http2` (`mod.rs`) builds the `Mux`, and `Connection::new_h2_server`
+   (`connection.rs`) its `ConnectionH2`, pre-seeded with:
    - `expect_read = Some((H2StreamId::Zero, CLIENT_PREFACE_SIZE))` — 24-byte
      preface + 9-byte SETTINGS header (see `h2.rs::CLIENT_PREFACE_SIZE`).
    - `readiness.interest = READABLE | HUP | ERROR`.

@@ -6,7 +6,7 @@ use std::{
     io::Error as IoError,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
-    rc::{Rc, Weak},
+    rc::Rc,
     str::FromStr,
     sync::LazyLock,
     time::{Duration, Instant},
@@ -54,6 +54,7 @@ use crate::{
     session_slab::SessionSlab,
     tcp,
     timer::Timer,
+    turn::{self, AfterRun, SessionQueue, SharedSession},
     udp,
 };
 
@@ -1923,19 +1924,13 @@ pub struct Server {
     /// session draining.
     drain_announced: bool,
     /// Sessions a `CloseSessions` request ordered to close that are still
-    /// finishing their in-flight HTTP work, keyed by frontend token.
-    ///
-    /// The `Weak` is what makes the token safe to hold: a session that closes
-    /// on its own frees its slab key, which a new session can take, and
-    /// `Server::drive_closing_sessions` only acts on a token whose slab entry
-    /// is still this very session.
-    closing_sessions: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>,
+    /// finishing their in-flight HTTP work. `Server::drive_closing_sessions` asks
+    /// them again.
+    closing_sessions: SessionQueue,
     /// Sessions whose last `ready` pass yielded at its iteration budget while
-    /// forwarding bytes (`ProxySession::yielded`), keyed by frontend token.
-    /// `Server::resume_yielded_sessions` runs them again after the next poll;
-    /// the `Weak` and the slab check guard against a session that closed and
-    /// whose key was reused in between, as for `closing_sessions`.
-    yielded_sessions: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>,
+    /// forwarding bytes (`ProxySession::yielded`).
+    /// `Server::resume_yielded_sessions` runs them again after the next poll.
+    yielded_sessions: SessionQueue,
     /// Set when `Server::create_sessions` kept the connection at the head of
     /// the accept queue for the next turn (`Admission::Defer`), cleared on its
     /// next pass. The next poll then does not block: the silent sessions the
@@ -1948,7 +1943,7 @@ pub struct Server {
     /// serving their client may take, keyed by frontend token.
     /// `Server::run_starved_sessions` runs them once every event of the same poll
     /// has been delivered.
-    starved_sessions: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>,
+    starved_sessions: SessionQueue,
     /// Whether no silent session holds a buffer: a look found none, and no
     /// session was created since. Spares a worker whose pool is short with no
     /// one to blame a walk of its slab at each event.
@@ -2221,10 +2216,10 @@ impl Server {
             shutting_down: None,
             soft_stop_at: None,
             drain_announced: false,
-            closing_sessions: Vec::new(),
-            yielded_sessions: Vec::new(),
+            closing_sessions: SessionQueue::default(),
+            yielded_sessions: SessionQueue::default(),
             admission_deferred: false,
-            starved_sessions: Vec::new(),
+            starved_sessions: SessionQueue::default(),
             no_silent_holder: false,
             gate_look_at: None,
             protected_health_check: ProtectedWorker::default(),
@@ -2654,51 +2649,16 @@ impl Server {
             (now - self.loop_start).as_millis()
         );
 
-        let mut timeout = match self.should_poll_at.as_ref() {
-            None => self.poll_timeout,
-            Some(i) => {
-                if *i <= now {
-                    self.poll_timeout
-                } else {
-                    let dur = *i - now;
-                    match self.poll_timeout {
-                        None => Some(dur),
-                        Some(t) => {
-                            if t < dur {
-                                Some(t)
-                            } else {
-                                Some(dur)
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        // A session ordered to close is re-asked every tick, during a soft stop
-        // or after a `CloseSessions` request, because nothing else wakes the
-        // loop when its in-flight work completes.
-        if self.shutting_down.is_some() || !self.closing_sessions.is_empty() {
-            let shutdown_tick = Duration::from_millis(100);
-            timeout = match timeout {
-                None => Some(shutdown_tick),
-                Some(current) => Some(current.min(shutdown_tick)),
-            };
-        }
-
-        // A yielded session has work no socket event will announce: poll
-        // without blocking, so the other descriptors get their turn and the
-        // yielded session is resumed right after.
-        if !self.yielded_sessions.is_empty() {
-            timeout = Some(Duration::ZERO);
-        }
-
-        // A deferred connection waits on sessions the next turn judges, and
-        // its listener is parked behind the closed accept gate: poll without
-        // blocking so that turn comes now, not a `poll_timeout` later.
-        if self.admission_deferred {
-            timeout = Some(Duration::ZERO);
-        }
+        let mut timeout = turn::wait(
+            now,
+            self.should_poll_at,
+            self.poll_timeout,
+            self.shutting_down.is_some() || !self.closing_sessions.is_empty(),
+            // A deferred connection waits on sessions the next turn judges, and
+            // its listener is parked behind the closed accept gate: that turn
+            // comes now, not a `poll_timeout` later.
+            !self.yielded_sessions.is_empty() || self.admission_deferred,
+        );
 
         // Connections wait behind the closed accept gate, and no event may
         // come to have it looked at again: wake up for the next look.
@@ -2841,62 +2801,7 @@ impl Server {
     /// Calls close on targeted sessions, yields the number of entries in the slab
     /// that were not properly removed
     fn shut_down_sessions_by_frontend_tokens(&self, tokens: HashSet<Token>) -> usize {
-        if tokens.is_empty() {
-            return 0;
-        }
-
-        // close the sessions associated with the tokens
-        for token in &tokens {
-            if self.sessions.borrow().slab.contains(token.0) {
-                let slab_before = self.sessions.borrow().slab.len();
-                let session = { self.sessions.borrow_mut().slab.remove(token.0) };
-                session.borrow_mut().close();
-                self.sessions.borrow_mut().decr();
-                // The removed token is truly gone afterwards. The slab may shrink
-                // by MORE than one: `close()` also frees the session's backend
-                // slab slot(s) (the multi-token pattern), so assert it shrank by
-                // at least the frontend slot we just removed, not exactly one.
-                debug_assert!(
-                    !self.sessions.borrow().slab.contains(token.0),
-                    "removed token must be absent from the slab"
-                );
-                debug_assert!(
-                    self.sessions.borrow().slab.len() < slab_before,
-                    "removing a present session must free at least its own slab slot"
-                );
-            }
-        }
-
-        // find the entries of closed sessions in the session manager (they should not be there)
-        let mut dangling_entries = HashSet::new();
-        for (entry_key, session) in self.sessions.borrow().slab.iter() {
-            if tokens.contains(&session.borrow().frontend_token()) {
-                dangling_entries.insert(entry_key);
-            }
-        }
-
-        // remove these from the session manager
-        let mut dangling_entries_count = 0;
-        for entry_key in dangling_entries {
-            let mut sessions = self.sessions.borrow_mut();
-            if sessions.slab.contains(entry_key) {
-                sessions.slab.remove(entry_key);
-                dangling_entries_count += 1;
-            }
-        }
-        // Postcondition: no surviving slab entry still references any of the
-        // closed frontend tokens — both the direct remove and the dangling
-        // sweep together leave the slab clean of these sessions.
-        debug_assert!(
-            !self
-                .sessions
-                .borrow()
-                .slab
-                .iter()
-                .any(|(_, session)| tokens.contains(&session.borrow().frontend_token())),
-            "no slab entry may reference a closed frontend token after teardown"
-        );
-        dangling_entries_count
+        turn::close(&self.sessions, &tokens)
     }
 
     /// Order sessions to shut down, check that they are all down.
@@ -3070,12 +2975,7 @@ impl Server {
                 to_close.insert(token);
             } else {
                 draining += 1;
-                let already_closing = self.closing_sessions.iter().any(|(_, pending)| {
-                    pending.upgrade().is_some_and(|p| Rc::ptr_eq(&p, &session))
-                });
-                if !already_closing {
-                    self.closing_sessions.push((token, Rc::downgrade(&session)));
-                }
+                self.closing_sessions.push(&session);
             }
         }
         let closed = to_close.len() as u64;
@@ -3093,64 +2993,49 @@ impl Server {
     /// can close now, and close those that can. Run once per loop tick while
     /// any is left.
     fn drive_closing_sessions(&mut self) {
-        let pending = std::mem::take(&mut self.closing_sessions);
         let mut to_close = HashSet::new();
-        for (token, weak) in pending {
-            let Some(session) = weak.upgrade() else {
-                continue;
-            };
-            // The session may have closed on its own and its key been reused.
-            let still_there = self
-                .sessions
-                .borrow()
-                .slab
-                .get(token.0)
-                .is_some_and(|entry| Rc::ptr_eq(entry, &session));
-            if !still_there {
-                continue;
-            }
-            if session.borrow_mut().shutting_down() {
-                to_close.insert(token);
-            } else {
-                self.closing_sessions.push((token, weak));
-            }
-        }
+        self.closing_sessions
+            .retain_open(&self.sessions, |token, session| {
+                let done = session.borrow_mut().shutting_down();
+                if done {
+                    to_close.insert(token);
+                }
+                !done
+            });
         // Post: a session is either closed now or still watched, never both.
         debug_assert!(
             self.closing_sessions
-                .iter()
-                .all(|(token, _)| !to_close.contains(token)),
+                .tokens()
+                .all(|token| !to_close.contains(&token)),
             "a session closed this tick must not stay watched"
         );
         self.shut_down_sessions_by_frontend_tokens(to_close);
     }
 
-    /// Queue `session` for `Server::resume_yielded_sessions` when its last
-    /// `ready` pass yielded (`ProxySession::yielded`), once.
-    fn queue_if_yielded(&mut self, session: &Rc<RefCell<dyn ProxySession>>) {
-        if !session.borrow_mut().yielded() {
-            return;
-        }
-        let queued = self
-            .yielded_sessions
-            .iter()
-            .any(|(_, weak)| weak.upgrade().is_some_and(|q| Rc::ptr_eq(&q, session)));
-        if !queued {
-            let token = session.borrow().frontend_token();
-            self.yielded_sessions.push((token, Rc::downgrade(session)));
+    /// Do what a session that just ran wants: see [`AfterRun`].
+    fn settle(&mut self, session: SharedSession, after: AfterRun) {
+        match after {
+            AfterRun::Wait => {}
+            AfterRun::Run => self.serve(session),
+            AfterRun::Resume => self.yielded_sessions.push(&session),
+            AfterRun::Close => {
+                debug!(
+                    "Server killing session: token={:?}, protocol={:?}",
+                    session.borrow().frontend_token(),
+                    session.borrow().protocol()
+                );
+                self.kill_session(session);
+            }
         }
     }
 
     /// Run `ready` again for the sessions that yielded before this turn's
     /// poll (`pending`, taken from `yielded_sessions` right after it), with
     /// the readiness they kept: no new event is merged in. A session that
-    /// closed since, its key possibly taken by another session, is skipped,
-    /// as `Server::drive_closing_sessions` skips one. A session that yields
+    /// closed since is skipped ([`SessionQueue::still_open`]), and one that yields
     /// again is queued for the next turn (sozu-proxy/sozu#1906).
-    fn resume_yielded_sessions(&mut self, pending: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>) {
-        for (token, weak) in pending {
-            self.resume(token, &weak);
-        }
+    fn resume_yielded_sessions(&mut self, pending: SessionQueue) {
+        self.resume(pending);
     }
 
     fn kill_session(&self, session: Rc<RefCell<dyn ProxySession>>) {
@@ -5829,18 +5714,11 @@ impl Server {
             // Whatever this event is: one of its backend, or room to write, may
             // have the session read a client it had stopped reading.
             if self.may_lack_buffers(&*session.borrow()) {
-                self.hold_back(&session);
+                self.starved_sessions.push(&session);
                 return;
             }
-            if session.borrow_mut().ready(session.clone()) {
-                debug!(
-                    "Server killing session from ready: token={:?}, protocol={:?}, events={:?}",
-                    token, protocol, events
-                );
-                self.kill_session(session);
-            } else {
-                self.queue_if_yielded(&session);
-            }
+            let after = turn::run(&session);
+            self.settle(session, after);
         }
     }
 
@@ -5860,15 +5738,6 @@ impl Server {
             && session.silent_since().is_none()
             && self.shutting_down.is_none()
             && (!self.no_silent_holder || self.evicts_active_sessions_for(session))
-    }
-
-    /// Leave `session` to [`Self::run_starved_sessions`], once, however many
-    /// events of the poll are for it or its backends.
-    fn hold_back(&mut self, session: &Rc<RefCell<dyn ProxySession>>) {
-        let token = session.borrow().frontend_token();
-        if !self.starved_sessions.iter().any(|(held, _)| *held == token) {
-            self.starved_sessions.push((token, Rc::downgrade(session)));
-        }
     }
 
     /// The most buffers that the next request of `session`'s client may take.
@@ -5897,31 +5766,19 @@ impl Server {
     /// for its silence. And before a new connection is accepted, which would
     /// take these buffers.
     fn run_starved_sessions(&mut self) {
-        for (token, weak) in std::mem::take(&mut self.starved_sessions) {
-            self.resume(token, &weak);
-        }
+        let held_back = std::mem::take(&mut self.starved_sessions);
+        self.resume(held_back);
         debug_assert!(
             self.starved_sessions.is_empty(),
             "a session run after the others must not wait again"
         );
     }
 
-    /// Run the session that was at `token`, unless it closed since, its key
-    /// possibly taken by another one.
-    fn resume(&mut self, token: Token, session: &Weak<RefCell<dyn ProxySession>>) {
-        let still_there = session.upgrade().filter(|session| {
-            self.sessions
-                .borrow()
-                .slab
-                .get(token.0)
-                .is_some_and(|entry| Rc::ptr_eq(entry, session))
-        });
-        match still_there {
-            Some(session) => self.serve(session),
-            None => trace!(
-                "PROXY\t{:?} not resuming a session that closed since",
-                token
-            ),
+    /// Run the sessions of `queue` that did not close since they were queued.
+    fn resume(&mut self, queue: SessionQueue) {
+        let sessions = Rc::clone(&self.sessions);
+        for (_, session) in queue.still_open(&sessions) {
+            self.serve(session);
         }
     }
 
@@ -5931,22 +5788,14 @@ impl Server {
     ///
     /// Not while the events of a poll are being delivered: see
     /// [`Self::run_starved_sessions`].
-    fn serve(&mut self, session: Rc<RefCell<dyn ProxySession>>) {
+    fn serve(&mut self, session: SharedSession) {
         // Asked again for one that was held back: the sessions run before it may
         // have closed, or left no one to close, and a stop may have been ordered.
         if self.may_lack_buffers(&*session.borrow()) {
             self.make_room_to_serve(&session);
         }
-        if session.borrow_mut().ready(session.clone()) {
-            debug!(
-                "Server killing session from a resumed ready: token={:?}, protocol={:?}",
-                session.borrow().frontend_token(),
-                session.borrow().protocol()
-            );
-            self.kill_session(session);
-        } else {
-            self.queue_if_yielded(&session);
-        }
+        let after = turn::run(&session);
+        self.settle(session, after);
     }
 
     /// Close sessions until the pool has the buffers that serving `session`'s
@@ -5990,20 +5839,8 @@ impl Server {
         let session_token = token.0;
         if self.sessions.borrow().slab.contains(session_token) {
             let session = self.sessions.borrow_mut().slab[session_token].clone();
-            if session.borrow_mut().timeout(token) {
-                debug!(
-                    "Server killing session from timeout: token={:?}, protocol={:?}",
-                    token,
-                    session.borrow().protocol()
-                );
-                self.kill_session(session);
-            } else if session.borrow().needs_ready_pass() {
-                // The timeout left work only `ready` can do, and no socket
-                // event will come to trigger it: a backend whose connect timed
-                // out must be counted as failed and its requests sent to
-                // another backend (sozu-proxy/sozu#1800).
-                self.serve(session);
-            }
+            let after = turn::expire(&session, token);
+            self.settle(session, after);
         }
     }
 
@@ -8084,8 +7921,8 @@ mod closing_sessions_tests {
     /// still held, so its `Weak` still upgrades) and an unrelated session
     /// takes the same key. Draining must not close it.
     ///
-    /// To SEE THIS RED: drop the `still_there` check from
-    /// `Server::drive_closing_sessions`, so a live `Weak` alone selects the
+    /// To SEE THIS RED: make `still_there` true in `open`
+    /// (`crates/lib/src/turn.rs`), so a live `Weak` alone selects the
     /// token -- the unrelated session is then closed and removed.
     #[test]
     fn a_draining_sessions_reused_slab_key_is_not_closed() {
@@ -8093,9 +7930,7 @@ mod closing_sessions_tests {
             super::accept_ready_tests::server_with_tcp_listener();
 
         let (token, draining, draining_closed) = insert_scripted(&server, true);
-        server
-            .closing_sessions
-            .push((token, Rc::downgrade(&draining)));
+        server.closing_sessions.push(&draining);
 
         // The draining session closed by itself; an unrelated one reuses its key.
         server.sessions.borrow_mut().slab.remove(token.0);
@@ -8130,9 +7965,7 @@ mod closing_sessions_tests {
             super::accept_ready_tests::server_with_tcp_listener();
 
         let (token, session, closed) = insert_scripted(&server, true);
-        server
-            .closing_sessions
-            .push((token, Rc::downgrade(&session)));
+        server.closing_sessions.push(&session);
 
         server.drive_closing_sessions();
 
@@ -8487,8 +8320,8 @@ mod yielded_sessions_tests {
     /// neither: no panic, no `ready` on a closed session, and none on the new
     /// tenant, which has no work queued.
     ///
-    /// To SEE THIS RED: drop the `still_there` check from
-    /// `Server::resume_yielded_sessions`. The closed session's `Weak` still
+    /// To SEE THIS RED: make `still_there` true in `open`
+    /// (`crates/lib/src/turn.rs`). The closed session's `Weak` still
     /// upgrades (this test holds its `Rc`), so its `ready` runs again.
     #[test]
     fn a_yielded_session_that_closed_before_its_resumption_is_not_resumed() {
@@ -15916,8 +15749,8 @@ mod silent_connection_tests {
     /// Whatever makes a session run, the pool has the buffers that what its
     /// client sent may take, for as long as silent sessions hold some.
     ///
-    /// To SEE THIS RED: call `ready` in place of `Server::serve`, in
-    /// `Server::resume` or in `Server::timeout`.
+    /// To SEE THIS RED: call `turn::run` in place of `Server::serve`, in
+    /// `Server::resume` or in `Server::settle`.
     #[test]
     fn a_session_finds_its_buffers_whatever_makes_it_run() {
         /// A session whose client opened a stream that it has not read yet. It
@@ -15969,8 +15802,9 @@ mod silent_connection_tests {
                 server.run_starved_sessions();
             }),
             ("a yield", |server, token| {
-                let session = Rc::downgrade(&server.sessions.borrow().slab[token.0]);
-                server.resume_yielded_sessions(vec![(token, session)]);
+                let mut yielded = SessionQueue::default();
+                yielded.push(&server.sessions.borrow().slab[token.0]);
+                server.resume_yielded_sessions(yielded);
             }),
             ("a timeout", |server, token| server.timeout(token)),
         ];
