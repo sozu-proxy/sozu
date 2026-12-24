@@ -1347,6 +1347,84 @@ fn test_h2_bodiless_response_head_has_no_transfer_encoding() {
     }
 }
 
+/// An H2 backend answers a `method` request with `:status` `status` and ends
+/// the stream with that HEADERS frame, then keeps the connection open. The
+/// response is complete: a second request on the same keep-alive H1 client
+/// connection is answered, without waiting for the backend to close.
+///
+/// TO SEE THIS RED: in `pkawa::handle_header`
+/// (`crates/lib/src/protocol/mux/pkawa.rs`), pick the parsing phase of a
+/// message that ends its stream from its framing alone.
+fn try_h2_response_ended_by_its_head_frees_the_h1_client(
+    method: &str,
+    status: &str,
+    content_length: Option<&str>,
+) -> State {
+    let (mut worker, backend, mut h1_backend, front_addr) =
+        setup_h1_front_with_raw_h2_backend(&format!("H2-BODILESS-HEAD-END-H1-{method}-{status}"));
+    backend.set_status(status);
+    if let Some(length) = content_length {
+        backend.push_header("content-length", length);
+    }
+    // Holds the connection open, for longer than this test waits.
+    backend.set_serve_second_stream(true);
+
+    let mut client = TcpStream::connect(front_addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    client
+        .write_all(format!("{method} / HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .unwrap();
+    let first = drain_client(&mut client);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: other\r\n\r\n")
+        .unwrap();
+    let second = drain_client(&mut client);
+
+    drop(client);
+    drop(backend);
+    h1_backend.stop_and_get_aggregator();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    let first_ok = first.starts_with(&format!("HTTP/1.1 {status} ")) && first.ends_with("\r\n\r\n");
+    let second_ok = second.starts_with("HTTP/1.1 200 ") && second.contains("pong");
+    if first_ok && second_ok && stopped {
+        State::Success
+    } else {
+        println!(
+            "bodiless head end {method} {status} FAIL — first={first:?} second={second:?} \
+             stopped={stopped}"
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_response_ended_by_its_head_frees_the_h1_client() {
+    for (method, status, content_length) in [
+        ("GET", "204", None),
+        ("GET", "304", None),
+        ("GET", "304", Some("12")),
+        ("HEAD", "200", Some("12")),
+    ] {
+        assert_eq!(
+            repeat_until_error_or(
+                2,
+                "H2->H1: a response that ends with its HEADERS frame is complete",
+                || try_h2_response_ended_by_its_head_frees_the_h1_client(
+                    method,
+                    status,
+                    content_length
+                )
+            ),
+            State::Success,
+            "{method} answered {status}, content-length {content_length:?}"
+        );
+    }
+}
+
 // ============================================================================
 // Responses without a body, interim and 101 responses from an H2 backend
 // ============================================================================
@@ -1433,17 +1511,31 @@ fn stream_data(frames: &[(u8, u8, u32, Vec<u8>)], stream_id: u32) -> Vec<u8> {
         .collect()
 }
 
-/// How the H2 backend ends a response whose HEADERS frame lacks END_STREAM.
+/// How the H2 backend ends a response without a body.
 #[derive(Clone, Copy, Debug)]
 enum BodilessEnd {
+    /// The HEADERS frame itself, flagged END_STREAM.
+    Head,
     /// A trailer HEADERS frame flagged END_STREAM.
     Trailers,
     /// An empty DATA frame flagged END_STREAM.
     EmptyData,
 }
 
-fn end_bodiless_response_with(backend: &RawH2ResponseBackend, end: BodilessEnd) {
+/// Make `backend` answer `method` with `status`, as one of
+/// [`BODILESS_CASES`].
+fn answer_without_body(
+    backend: &RawH2ResponseBackend,
+    method: &str,
+    status: &str,
+    end: BodilessEnd,
+) {
+    backend.set_status(status);
+    if (method, status) == ("GET", "200") {
+        backend.push_header("content-length", "0");
+    }
     match end {
+        BodilessEnd::Head => {}
         BodilessEnd::Trailers => {
             backend.set_trailers(Some(vec![(b"grpc-status".to_vec(), b"0".to_vec())]))
         }
@@ -1452,14 +1544,21 @@ fn end_bodiless_response_with(backend: &RawH2ResponseBackend, end: BodilessEnd) 
 }
 
 /// The requests and statuses of a response without a body (RFC 9110
-/// §6.4.1), crossed with the two ways an H2 backend ends its stream.
-const BODILESS_CASES: [(&str, &str, BodilessEnd); 6] = [
+/// §6.4.1), crossed with the ways an H2 backend ends its stream. The body of
+/// the last ones is empty rather than absent, as `content-length: 0` says.
+const BODILESS_CASES: [(&str, &str, BodilessEnd); 12] = [
+    ("GET", "204", BodilessEnd::Head),
+    ("GET", "304", BodilessEnd::Head),
+    ("HEAD", "200", BodilessEnd::Head),
     ("GET", "204", BodilessEnd::Trailers),
     ("GET", "204", BodilessEnd::EmptyData),
     ("GET", "304", BodilessEnd::Trailers),
     ("GET", "304", BodilessEnd::EmptyData),
     ("HEAD", "200", BodilessEnd::Trailers),
     ("HEAD", "200", BodilessEnd::EmptyData),
+    ("GET", "200", BodilessEnd::Head),
+    ("GET", "200", BodilessEnd::Trailers),
+    ("GET", "200", BodilessEnd::EmptyData),
 ];
 
 /// An H2 backend answers a `method` request with `:status` `status`, its
@@ -1480,8 +1579,7 @@ fn try_h2_bodiless_response_ends_the_h2_client_stream(
     let (mut worker, backend, front_port) = setup_h2_front_with_raw_h2_backend(&format!(
         "H2-BODILESS-END-H2-{method}-{status}-{end:?}"
     ));
-    backend.set_status(status);
-    end_bodiless_response_with(&backend, end);
+    answer_without_body(&backend, method, status, end);
 
     let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
     let mut tls = raw_h2_connection(front_addr);
@@ -1549,8 +1647,7 @@ fn try_h2_bodiless_response_end_keeps_the_backend_connection(
     let (mut worker, backend, front_port) = setup_h2_front_with_raw_h2_backend(&format!(
         "H2-BODILESS-SECOND-{method}-{status}-{end:?}"
     ));
-    backend.set_status(status);
-    end_bodiless_response_with(&backend, end);
+    answer_without_body(&backend, method, status, end);
     backend.set_serve_second_stream(true);
 
     let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();

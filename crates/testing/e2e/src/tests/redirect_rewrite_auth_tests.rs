@@ -19,7 +19,7 @@
 //!     diagonal so a bug in the H2 emission path (`mux/h2.rs::write_streams`
 //!     applying response edits before `kawa.prepare`) surfaces here.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sozu_command_lib::proto::command::{
     ActivateListener, Cluster, Header, HeaderPosition, ListenerType, RedirectPolicy,
@@ -1044,6 +1044,97 @@ pub fn try_response_header_delete_h1_h1() -> State {
 fn test_response_header_delete_h1_h1() {
     assert_eq!(
         repeat_until_error_or(2, "response delete H1↔H1", try_response_header_delete_h1_h1),
+        State::Success
+    );
+}
+
+/// A backend that sends a 103 before its response: the header the frontend
+/// removes reaches the client on neither, and the one it adds is on the
+/// response only.
+pub fn try_response_headers_around_an_interim_response_h1_h1() -> State {
+    let front_address = create_local_address();
+    let back_address = create_local_address();
+    let mut worker = spawn_worker_with_http_listener("RESP-103-H1H1", front_address);
+    worker.send_proxy_request(
+        RequestType::AddCluster(Worker::default_cluster("resp103_cluster")).into(),
+    );
+    let header = |key: &str, val: &str| Header {
+        position: HeaderPosition::Response as i32,
+        key: key.to_owned(),
+        val: val.to_owned(),
+    };
+    worker.send_proxy_request(
+        RequestType::AddHttpFrontend(RequestHttpFrontend {
+            headers: vec![
+                header("X-Cache-Backend", ""),
+                header("X-Sozu-Stamp", "served-by-sozu"),
+            ],
+            ..Worker::default_http_frontend("resp103_cluster", front_address)
+        })
+        .into(),
+    );
+    add_backend(
+        &mut worker,
+        "resp103_cluster",
+        "resp103_back_0",
+        back_address,
+    );
+    let mut backend = SyncBackend::new(
+        "resp103_back",
+        back_address,
+        "HTTP/1.1 103 Early Hints\r\nX-Cache-Backend: 10.0.0.7\r\nLink: </a.css>\r\n\r\n\
+         HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Cache-Backend: 10.0.0.7\r\n\r\npong",
+    );
+    backend.connect();
+    worker.read_to_last();
+
+    let mut client = Client::new(
+        "resp103_client",
+        front_address,
+        http_request("GET", "/", "ping", "localhost"),
+    );
+    client.connect();
+    client.send();
+    accept_with_retry(&mut backend, 0, SYNC_BACKEND_ACCEPT_BUDGET_MS);
+    let _ = backend.receive(0);
+    backend.send(0);
+    let mut received = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received.ends_with("pong") && Instant::now() < deadline {
+        received.push_str(&client.receive().unwrap_or_default());
+    }
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+
+    let lowered = received.to_ascii_lowercase();
+    let stamped = |head: &str| head.contains("x-sozu-stamp: served-by-sozu");
+    match lowered.split_once("\r\n\r\n") {
+        Some((interim, response))
+            if interim.starts_with("http/1.1 103 ")
+                && interim.contains("link: </a.css>")
+                && !stamped(interim)
+                && response.starts_with("http/1.1 200 ")
+                && stamped(response)
+                && response.ends_with("pong")
+                && !lowered.contains("x-cache-backend") =>
+        {
+            State::Success
+        }
+        _ => {
+            eprintln!("expected a clean 103 then a stamped 200, got:\n{received}");
+            State::Fail
+        }
+    }
+}
+
+#[test]
+fn test_response_headers_around_an_interim_response_h1_h1() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "response headers around a 103, H1↔H1",
+            try_response_headers_around_an_interim_response_h1_h1
+        ),
         State::Success
     );
 }

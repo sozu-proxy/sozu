@@ -209,6 +209,18 @@
 ### Security
 
 - An HTTP/2 client could smuggle a request to an HTTP/1.1 backend that answers before it has the whole request body. Sōzu resets a stream whose DATA does not add up to its `content-length` (RFC 9113 §8.1.1), but skipped that check as soon as the backend had sent a response with no content by definition: `100 Continue`, `103 Early Hints` or another 1xx, a `204` or a `304`. The exemption is meant for the body of such a response, and also applied to the request still being read. A client that announced `content-length: 5`, waited for the interim response, which it can ask for itself with `Expect: 100-continue`, then sent more DATA had all of it written to the backend. An HTTP/1.1 backend ends the body after five bytes and reads the rest as the next request on that connection: a request Sōzu had not routed, on which no path rule, `required_auth` or header edit had applied, and that no access log shows. A body shorter than announced was not refused either, and left the backend waiting for the missing bytes. Every release from 2.0.0 to 2.3.8 is affected, for a listener that accepts HTTP/2 in front of an HTTP/1.1 backend: an HTTPS listener with `h2` in its `alpn_protocols`, and from 2.3.4 an HTTP listener with `h2c_prior_knowledge = true`. An HTTP/1.1 client is not concerned, since its body is delimited by the parser. Sōzu now checks the `content-length` of a request whatever the backend has answered, and resets the stream with `PROTOCOL_ERROR`: the surplus never reaches the backend. No setting avoids the issue on an affected release, short of refusing HTTP/2: remove `h2` from the `alpn_protocols` of an HTTPS listener, and turn `h2c_prior_knowledge` off on an HTTP one. Covered by `a_response_status_never_exempts_the_request_from_its_content_length` and `test_h2_interim_response_keeps_the_request_content_length_check`.
+<!-- changelog-slot:interim-is-not-the-response -->
+
+### Fixed
+
+- A `204` or a `304` from an HTTP/2 backend (`http2 = true` on the cluster) is complete once its headers end the stream, the usual way to send one. Sōzu forwarded it but kept waiting for a body: an HTTP/1.1 client got no answer to its next request on the same connection, and an HTTP/2 client had the stream reset once the backend closed its connection. Covered by `test_h2_response_ended_by_its_head_frees_the_h1_client`, `test_h2_bodiless_response_ends_the_h2_client_stream` and `test_h2_bodiless_response_end_keeps_the_backend_connection`.
+- A response of an HTTP/2 backend that announces `content-length: 0` and ends its stream in a later frame no longer leaves the stream of an HTTP/2 client open for ever. Sōzu forwarded the headers, then never forwarded the end of the stream. Covered by `test_h2_bodiless_response_ends_the_h2_client_stream`.
+
+<!-- changelog-slot:response-edits-after-interim -->
+
+### Fixed
+
+- A response that follows an interim one (`100 Continue`, `103 Early Hints`) carries the response headers its frontend sets: `Strict-Transport-Security` from `hsts`, and the entries of `headers` whose `position` is `response`. Sōzu applied them once, to the first head the backend sent, so the interim response left with them and the final one without: a browser never saw the HSTS policy on a page that came with early hints, and a backend header the frontend removes was only removed from the interim response. The final response now takes all of them. An interim one takes none of the headers they add, and loses those they remove or replace, however many the backend sends. A `101 Switching Protocols` is a final response. Covered by `test_hsts_after_interim_responses` and `test_response_headers_around_an_interim_response_h1_h1`.
 
 <!-- changelog-slot:h2-unreadable-target -->
 

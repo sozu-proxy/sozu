@@ -1262,17 +1262,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // (writing the request to the backend) has already had its
         // edits applied in `Router::route_from_request`.
         //
-        // Drained via `mem::take` so the injection runs exactly once
-        // per response. H1 keep-alive can re-enter this writable path
-        // for the same stream when the backend response spans more
-        // than one TCP read; without the take, the second pass would
-        // re-insert the same headers (typically as duplicate STS lines
-        // on the wire — RFC 6797 §6.1 expects a single header). On H2
-        // the same multi-prepare-cycle pattern surfaces as a
+        // The head of the response drains them (`edit_response_head`), so the
+        // injection runs exactly once per response. H1 keep-alive can
+        // re-enter this writable path for the same stream when the backend
+        // response spans more than one TCP read; without the drain, the
+        // second pass would re-insert the same headers (typically as
+        // duplicate STS lines on the wire — RFC 6797 §6.1 expects a single
+        // header). On H2 the same multi-prepare-cycle pattern surfaces as a
         // `H2BlockConverter::finalize` "out buffer not empty" leak.
-        if matches!(self.position, Position::Server) && !parts.context.headers_response.is_empty() {
-            let edits = std::mem::take(&mut parts.context.headers_response);
-            super::shared::apply_response_header_edits(kawa, &edits);
+        if matches!(self.position, Position::Server) {
+            super::shared::edit_response_head(kawa, &mut parts.context.headers_response);
         }
         Self::drop_length_framed_trailers(kawa);
         if matches!(self.position, Position::Server) && Self::response_has_no_body(parts.context) {
@@ -5917,12 +5916,13 @@ mod tests {
     }
 
     /// What kawa's H1 serializer writes to an H1 client for the header
-    /// section `head` of an H2 backend response that arrived without
-    /// END_STREAM, to a `method` request, and whether the response was then
-    /// complete (`ParsingPhase::Terminated`).
+    /// section `head` of an H2 backend response to a `method` request, whose
+    /// HEADERS frame carries END_STREAM if `end_stream`, and whether the
+    /// response was then complete (`ParsingPhase::Terminated`).
     fn h1_head_of_an_h2_response(
         method: crate::protocol::kawa_h1::parser::Method,
         head: &[(&[u8], &[u8])],
+        end_stream: bool,
     ) -> (String, bool) {
         let mut pool = Pool::with_capacity(1, 1, 4096);
         let checkout = pool
@@ -5943,7 +5943,7 @@ mod tests {
             1,
             &mut kawa,
             &encoded,
-            false,
+            end_stream,
             &mut context,
             super::super::h2::MAX_HEADER_LIST_SIZE as u32,
             u32::MAX,
@@ -6050,7 +6050,7 @@ mod tests {
             ),
         ];
         for (method, head, status_and_fields, terminated) in cases {
-            let (bytes, complete) = h1_head_of_an_h2_response(method.clone(), head);
+            let (bytes, complete) = h1_head_of_an_h2_response(method.clone(), head, false);
             let bytes = bytes
                 .split("\r\n")
                 .filter(|line| !line.starts_with("Sozu-Id: "))
@@ -6061,6 +6061,41 @@ mod tests {
                 (format!("{status_and_fields}\r\n"), terminated),
                 "{method:?} {head:?}"
             );
+        }
+    }
+
+    /// The same head carried by a HEADERS frame flagged END_STREAM reaches an
+    /// H1 client unchanged, and the response is complete there, whatever
+    /// `content-length` it states: it describes a body that never comes.
+    ///
+    /// TO SEE THIS RED: in `pkawa::handle_header`, pick the parsing phase of a
+    /// message that ends its stream from its framing alone.
+    #[test]
+    fn a_bodiless_h2_response_that_ends_its_stream_is_complete() {
+        use crate::protocol::kawa_h1::parser::Method;
+        for (method, status) in [
+            (Method::Get, &b"204"[..]),
+            (Method::Get, b"304"),
+            (Method::Head, b"200"),
+        ] {
+            for length in [None, Some(&b"0"[..]), Some(b"5")] {
+                // RFC 9110 §8.6: a 204 has no `content-length`.
+                if status == b"204" && length.is_some() {
+                    continue;
+                }
+                let mut head = vec![(&b":status"[..], status)];
+                head.extend(length.map(|length| (&b"content-length"[..], length)));
+                let (open, _) = h1_head_of_an_h2_response(method.clone(), &head, false);
+                let (ended, complete) = h1_head_of_an_h2_response(method.clone(), &head, true);
+                let fields = |wire: &str| {
+                    wire.split("\r\n")
+                        .filter(|line| !line.starts_with("Sozu-Id: "))
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(fields(&ended), fields(&open), "{method:?} {head:?}");
+                assert!(complete, "{method:?} {head:?}");
+            }
         }
     }
 

@@ -21,6 +21,8 @@
 //!   is unreachable. Confirms the snapshot-copy hoist in `mux/router.rs`
 //!   and the `set_default_answer_with_retry_after` chokepoint both
 //!   thread the per-frontend HSTS edit through to the wire.
+//! - **HSTS on a response that follows interim (1xx) ones**: the header is on
+//!   the final head, whatever the backend sent before it.
 //! - **Listener-default HSTS written in a configuration file** reaches the
 //!   wire over HTTP/1.1 and HTTP/2 when written inside the listener, and a
 //!   bare `[hsts]` header (a root TOML table) is refused at load.
@@ -29,6 +31,8 @@
 //! `crates/lib/assets/`, the `build_h2_or_h1_client` Hyper client, and the
 //! `resolve_request_with_headers` helper so the assertion sees both
 //! the status line and the `Strict-Transport-Security` header.
+
+use std::time::{Duration, Instant};
 
 use sozu_command_lib::{
     config::{Config, ListenerBuilder},
@@ -47,6 +51,7 @@ use crate::{
             build_h2_client, build_h2_or_h1_client, build_https_client,
             resolve_request_with_headers,
         },
+        sync_backend::Backend as SyncBackend,
     },
     sozu::worker::Worker,
     tests::{
@@ -347,6 +352,131 @@ fn test_hsts_on_https_backend_200() {
             2,
             "HSTS on HTTPS backend-served 200",
             try_hsts_on_https_backend_200
+        ),
+        State::Success
+    );
+}
+
+/// The backend sends interim (1xx) heads before its response (RFC 9110
+/// §15.2). The frontend's response header edits belong to the response, so
+/// `Strict-Transport-Security` must be on the final 200, exactly once, for
+/// an HTTP/1.1 and an HTTP/2 client. Sōzu used to spend the edits on the
+/// first head it wrote: the 103 left with the header and the 200 without.
+///
+/// The interim heads reach Sōzu ahead of the response in one case and in the
+/// same write in the other, because those two take different paths through
+/// the parser.
+pub fn try_hsts_after_interim_responses() -> State {
+    const FINAL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npong-hsts";
+    const ONE: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+    const TWO: &str = "HTTP/1.1 102 Processing\r\n\r\n\
+                       HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+
+    let front_port = provide_port();
+    let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
+    let back_address = create_local_address();
+    let mut worker = spawn_https_worker("HSTS-HTTPS-INTERIM", front_address.clone());
+
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        "hsts_https_interim",
+    )));
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
+        hostname: "localhost".to_owned(),
+        hsts: Some(make_hsts_default()),
+        ..Worker::default_http_frontend("hsts_https_interim", front_address.clone().into())
+    }));
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "hsts_https_interim",
+        "hsts_https_interim-0",
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+
+    let mut backend = SyncBackend::new("BACKEND_INTERIM", back_address, FINAL);
+    backend.connect();
+
+    let uri: hyper::Uri = format!("https://localhost:{front_port}/")
+        .parse()
+        .expect("valid uri");
+    let mut failures = Vec::new();
+    let mut connection = 0;
+    for (protocol, http2) in [("HTTP/1.1", false), ("HTTP/2", true)] {
+        for (interim, one_write) in [(ONE, false), (ONE, true), (TWO, false), (TWO, true)] {
+            let client = if http2 {
+                build_h2_client()
+            } else {
+                build_https_client()
+            };
+            let uri = uri.clone();
+            let request =
+                std::thread::spawn(move || resolve_request_with_headers(&client, uri.clone()));
+
+            // Each client opens a session, which dials its own backend
+            // connection.
+            connection += 1;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !backend.accept(connection) && Instant::now() < deadline {}
+            while backend.receive(connection).is_none() && Instant::now() < deadline {}
+            if one_write {
+                backend.set_response(format!("{interim}{FINAL}"));
+                backend.send(connection);
+            } else {
+                backend.set_response(interim);
+                backend.send(connection);
+                // Long enough for Sōzu to have forwarded the interim heads
+                // before the response arrives; the check below holds
+                // whether or not it did.
+                std::thread::sleep(Duration::from_millis(100));
+                backend.set_response(FINAL);
+                backend.send(connection);
+            }
+
+            let response = request.join().expect("the client thread must not panic");
+            let sts = response.as_ref().map(|(status, headers, body)| {
+                (
+                    status.as_u16(),
+                    body.to_owned(),
+                    headers
+                        .get_all("strict-transport-security")
+                        .iter()
+                        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let expected = (
+                200,
+                "pong-hsts".to_owned(),
+                vec![EXPECTED_HSTS_VALUE.to_owned()],
+            );
+            if sts.as_ref() != Some(&expected) {
+                failures.push(format!(
+                    "{protocol} client, one_write={one_write}, interim={interim:?}: got {sts:?}"
+                ));
+            }
+        }
+    }
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    if stopped && failures.is_empty() {
+        State::Success
+    } else {
+        for failure in failures {
+            eprintln!("{failure}");
+        }
+        State::Fail
+    }
+}
+
+#[test]
+fn test_hsts_after_interim_responses() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "HSTS on the response that follows interim ones",
+            try_hsts_after_interim_responses
         ),
         State::Success
     );

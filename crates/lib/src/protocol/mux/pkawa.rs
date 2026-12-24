@@ -1547,7 +1547,14 @@ where
         return (events, Ok(()));
     }
 
-    if kawa.parsing_phase == ParsingPhase::Terminated {
+    // A message that ends its stream here is complete, whatever framing it
+    // declares: a 204 declares none, and the `Content-Length` of a 304 or of a
+    // response to HEAD describes a body that never comes. Read from its
+    // framing, the phase waited for that body: an H1 client got no further
+    // response on its connection, and the stream of an H2 client was reset
+    // when the backend closed.
+    if end_stream || kawa.parsing_phase == ParsingPhase::Terminated {
+        kawa.parsing_phase = ParsingPhase::Terminated;
         return (events, Ok(()));
     }
 
@@ -1556,12 +1563,16 @@ where
     // `BodySize::Empty` upgrade-to-chunked branch guarantees we never enter the
     // phase mapping with an unframed body when more bytes are coming.
     debug_assert!(
-        end_stream || kawa.body_size != BodySize::Empty,
+        kawa.body_size != BodySize::Empty,
         "a continuing stream must have a resolved body framing before phasing"
     );
     kawa.parsing_phase = match kawa.body_size {
         BodySize::Chunked => ParsingPhase::Chunks { first: true },
-        BodySize::Length(0) => ParsingPhase::Terminated,
+        // An empty body does not end the stream: like the 204 above, the
+        // response waits for the backend's END_STREAM, or an H2 client stream,
+        // retired once this head has left, would never see its own. A request
+        // is not retired there: its END_STREAM still goes out behind its head.
+        BodySize::Length(0) if kawa.kind == Kind::Request => ParsingPhase::Terminated,
         BodySize::Length(_) => ParsingPhase::Body,
         BodySize::Empty => ParsingPhase::Chunks { first: true },
     };

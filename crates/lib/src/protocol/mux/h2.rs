@@ -3666,7 +3666,7 @@ impl ConnectionH2 {
                         // H2 to a backend) is a request emission and was
                         // already mutated by Router::route_from_request.
                         //
-                        // The snapshot is **drained** via `mem::take` so the
+                        // The snapshot is **drained** by the final head, so the
                         // injection runs exactly once per response. Without
                         // this, a re-entry of `write_streams` for the same
                         // stream (multi-frame body, flow-control yield, or
@@ -3686,11 +3686,11 @@ impl ConnectionH2 {
                         // header, which is how the symptom surfaces in
                         // production once the listener-default HSTS reaches a
                         // non-trivial share of frontends.
-                        if matches!(self.position, super::Position::Server)
-                            && !parts.context.headers_response.is_empty()
-                        {
-                            let edits = std::mem::take(&mut parts.context.headers_response);
-                            super::shared::apply_response_header_edits(kawa, &edits);
+                        if matches!(self.position, super::Position::Server) {
+                            super::shared::edit_response_head(
+                                kawa,
+                                &mut parts.context.headers_response,
+                            );
                         }
                         // One converter for exactly this `prepare` call. It borrows
                         // the encoder out of `self.hpack`; keeping that borrow no
@@ -15491,8 +15491,8 @@ pub(super) mod tests {
     //      prepare of an errored kawa with no window gate whatsoever, so
     //      without that set a second visit would put a duplicate RST on the
     //      wire regardless of the send window;
-    //   4. `std::mem::take(&mut parts.context.headers_response)` drains the
-    //      response-header edits, so a re-entry cannot apply them twice.
+    //   4. `edit_response_head` (`crates/lib/src/protocol/mux/shared.rs`) drains
+    //      the response-header edits, so a re-entry cannot apply them twice.
     //
     // The RFC 9218 §4 incremental yield is the one path that stops a prepare
     // with BOTH window and blocks remaining: `H2BlockConverter`'s DATA arm

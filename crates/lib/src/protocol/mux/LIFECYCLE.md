@@ -2628,7 +2628,10 @@ backend sent no `content-length`. A 1xx is interim: like kawa's H1 parser,
 `handle_header` marks it complete (`ParsingPhase::Terminated`) at its head, and
 the final response follows on the same stream once the frontend has written
 it (`ConnectionH2::handle_1xx_reset` on an H2 frontend). A 204, a 304 or a
-response to HEAD stays open (`ParsingPhase::Body`) until the backend ends its
+response to HEAD whose HEADERS frame carries END_STREAM is complete there, like
+any message that ends its stream. Without END_STREAM, a 204, a
+304, a response to HEAD or any other response whose `content-length` is 0
+stays open (`ParsingPhase::Body`) until the backend ends its
 stream with an empty DATA frame or a trailer HEADERS frame (RFC 9113 §8.1):
 released at its head, the backend stream would be reset by
 `ConnectionH2::end_stream` while those frames were in flight, and the
@@ -2649,6 +2652,7 @@ and chunked framing, and a 1xx never completed, so an H1 client read a chunked
 `test_h2_bodiless_response_head_has_no_transfer_encoding`,
 `test_h2_bodiless_response_ends_the_h2_client_stream`,
 `test_h2_bodiless_response_end_keeps_the_backend_connection`,
+`test_h2_response_ended_by_its_head_frees_the_h1_client`,
 `test_h2_backend_interim_response_reaches_the_client`,
 `test_h2_backend_101_is_a_bad_gateway` and
 `test_h2_head_response_with_end_stream_keeps_the_backend_content_length`
