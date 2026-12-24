@@ -567,7 +567,11 @@
 
 ### Security
 
-- An HTTP/1.1 backend could answer requests meant for another cluster, those of other users included, behind a proxy or a client that reads some responses in another way than Sōzu. A response whose `Transfer-Encoding` names `chunked` without ending with it (`chunked, identity`, a line `chunked` followed by another line, `chunked,`) ends with the connection for Sōzu (RFC 9112 §6.3). nginx before 1.23, Varnish and curl end some or all of these at the last chunk, keep the connection, and send the next request on it. Sōzu was still forwarding whatever the backend sent, so a hostile or compromised backend could write the answer to that request; with nginx or Varnish in front of Sōzu it could be the request of another user, for another host, and Varnish cached the answer. Such a response now carries `Connection: close`, as one from an HTTP/1.0 backend already does, and a client sends nothing more on the connection. Its fields and its body are forwarded as before. HTTP/2 clients are not affected.
+- An HTTP/1.1 backend could answer requests meant for another cluster, those of other users included, behind a proxy or a client that ends some responses earlier than Sōzu does. Sōzu reads two kinds of response until the backend closes, as RFC 9112 §6.3 says, and forwarded them as they came:
+  - one whose `Transfer-Encoding` names `chunked` without ending with it (`chunked, identity`, a line `chunked` followed by another line, `chunked,`). nginx before 1.23, Varnish and curl end some or all of these at the last chunk;
+  - one with neither `Content-Length` nor `Transfer-Encoding` that asks for `Connection: keep-alive`. Varnish takes it for an empty response.
+
+  The client then kept the connection and sent its next request on it, while Sōzu was still forwarding whatever the backend sent: a hostile or compromised backend could write the answer. With nginx or Varnish in front of Sōzu it could be the answer to another user, for another host, and Varnish cached it. Both kinds now carry `Connection: close`, as a response from an HTTP/1.0 backend already does, and a client sends nothing more on the connection, which Sōzu closes after them as before. Their other fields and their body are unchanged. HTTP/2 clients are not affected.
 
 <!-- changelog-slot:h1-target-fragment -->
 

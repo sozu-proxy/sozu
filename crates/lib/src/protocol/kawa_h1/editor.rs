@@ -2998,18 +2998,17 @@ impl HttpContext {
         if close_delimited {
             self.keep_alive_backend = false;
         }
-        // Its `Transfer-Encoding` can still name `chunked` without being
-        // chunked: `chunked, identity`, a second line behind `chunked`, an
-        // empty element at the end. A client that reads such a field another
-        // way (`names_chunked_coding`) ends the response at the last chunk and
-        // sends its next request on the connection, where Sōzu still forwards
-        // whatever this backend sends: the backend would answer a request
-        // that another cluster has to answer and, behind a proxy that carries
-        // several users over one connection, the request of another user. The
-        // announced close holds every client to one request per connection
-        // (RFC 9112 §9.6), wherever it ends the body.
-        let may_end_too_early =
-            close_delimited && has_transfer_encoding && names_chunked_coding(response);
+        // Some clients end such a body before the close, on one of two signs:
+        // a `keep-alive` option, which Varnish takes for an empty body, and a
+        // `Transfer-Encoding` that names `chunked` without ending with it
+        // (`names_chunked_coding`). They then send their next request on the
+        // connection, where Sōzu still forwards whatever this backend sends:
+        // the backend would answer a request meant for another cluster and,
+        // behind a proxy that carries several users over one connection, the
+        // request of another user. The announced close holds every client to
+        // this one response (RFC 9112 §9.6), wherever it ends the body.
+        let may_end_too_early = close_delimited
+            && (asks_keep_alive || (has_transfer_encoding && names_chunked_coding(response)));
 
         // RFC 9110 §6.2: Sōzu answers in its own version, HTTP/1.1, whatever
         // the backend spoke. kawa serialises `Version::V10` as `HTTP/1.0` for
@@ -3030,7 +3029,7 @@ impl HttpContext {
         // close (RFC 9112 §9.6). An HTTP/1.1 close-delimited response is
         // forwarded as the backend sent it: its framing already tells the
         // client the body ends with the close, so no `Connection` header is
-        // added, unless that framing can be read another way
+        // added, unless a client may see an earlier end
         // (`may_end_too_early`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
@@ -6356,7 +6355,9 @@ mod tests {
     /// of its own, so its backend connection is not kept. Every response
     /// that has a length, or no body by definition (a 1xx, a 204, a 304, a
     /// response to HEAD), still keeps it, and the response is forwarded
-    /// without a `Connection` line the backend did not send.
+    /// without a `Connection` line the backend did not send. An unframed one
+    /// that asks for `keep-alive` is told apart, in
+    /// `an_unframed_response_that_asks_for_keep_alive_announces_the_close`.
     ///
     /// TO SEE THIS RED, restrict the `close_delimited` clearing of
     /// `HttpContext::on_response_headers` to `is_http10`: the unframed
@@ -6366,16 +6367,10 @@ mod tests {
     #[test]
     fn an_unframed_http11_response_is_close_delimited_and_a_framed_one_is_not() {
         // (label, response head and body, method, keeps the backend)
-        let cases: [(&str, &[u8], Method, bool); 11] = [
+        let cases: [(&str, &[u8], Method, bool); 10] = [
             (
                 "unframed",
                 b"HTTP/1.1 200 OK\r\n\r\nabcd",
-                Method::Get,
-                false,
-            ),
-            (
-                "unframed with a keep-alive option",
-                b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\nabcd",
                 Method::Get,
                 false,
             ),
@@ -6469,14 +6464,65 @@ mod tests {
         }
     }
 
+    /// An HTTP/1.1 response with neither `Content-Length` nor a chunked
+    /// `Transfer-Encoding` ends with the connection, whatever its `Connection`
+    /// field says. Varnish takes the `keep-alive` of one for an empty body and
+    /// reuses the connection, so the option gives way to the close that Sōzu
+    /// is about to make. It stays on every response that has a length.
+    ///
+    /// TO SEE THIS RED, drop `asks_keep_alive` from `may_end_too_early` in
+    /// `HttpContext::on_response_headers`.
+    #[test]
+    fn an_unframed_response_that_asks_for_keep_alive_announces_the_close() {
+        // (response, `Connection` lines forwarded, keeps the backend)
+        let cases: [(&str, &[&str], bool); 5] = [
+            (
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\nabcd",
+                &["Connection: close"],
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: x-custom, Keep-Alive\r\n\r\nabcd",
+                &["Connection: close"],
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nabcd",
+                &["Connection: keep-alive"],
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                &["Connection: keep-alive"],
+                true,
+            ),
+            (
+                "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+                &["Connection: keep-alive"],
+                true,
+            ),
+        ];
+        for (response, connection, keeps) in cases {
+            let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+            let (mut kawa, ctx) = parse_response(&mut pool, response.as_bytes());
+            assert_eq!(ctx.keep_alive_backend, keeps, "{response:?}: the backend");
+            let wire = serialized_request(&mut kawa);
+            assert_eq!(
+                connection_lines(&wire),
+                connection,
+                "{response:?}: forwarded as {wire:?}"
+            );
+        }
+    }
+
     /// A `Transfer-Encoding` that names `chunked` without ending with it
     /// leaves the body to the close (RFC 9112 §6.3 rule 4), and some clients
     /// still end it at the last chunk (`names_chunked_coding`). Each one is
     /// told that the connection closes, so none sends its next request where
     /// this backend can still answer.
     ///
-    /// TO SEE THIS RED, drop `may_end_too_early` from the condition that
-    /// announces the close in `HttpContext::on_response_headers`.
+    /// TO SEE THIS RED, drop `names_chunked_coding` from
+    /// `may_end_too_early` in `HttpContext::on_response_headers`.
     #[test]
     fn a_response_that_names_chunked_without_being_chunked_announces_the_close() {
         const BODY: &str = "4\r\nabcd\r\n0\r\n\r\n";
