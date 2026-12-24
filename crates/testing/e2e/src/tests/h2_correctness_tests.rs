@@ -30,6 +30,7 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr},
+    os::fd::AsRawFd,
     thread,
     time::{Duration, Instant},
 };
@@ -52,7 +53,12 @@ use crate::{
     tests::{
         State,
         h2_hpack_tests::{decode_responses, read_until_done},
+        h2_security_session::set_linger_zero,
         h2_utils::*,
+        interim_response_tests::{
+            BUDGET, GET, RawFrame, accept, body_of, finish, frames_until, receive, request, send,
+            setup,
+        },
         provide_port, repeat_until_error_or,
         tests::create_local_address,
     },
@@ -4745,6 +4751,73 @@ fn test_h2_http10_close_delimited_body_ends_stream_at_backend_close() {
                 "HTTP/1.0 200 OK\r\n\r\nabcd",
                 4,
             ),
+        ),
+        State::Success
+    );
+}
+
+/// A reset is not the end of a close-delimited body: such a response is
+/// "considered complete unless an error was indicated by the underlying
+/// connection" (RFC 9112 §8). The client got a clean END_STREAM, and could take
+/// half a file for the whole of it.
+///
+/// TO SEE THIS RED: in `H1Shell::readable`
+/// (`crates/lib/src/protocol/mux/h1.rs`), pass `false` in place of
+/// `self.socket.was_reset()`.
+fn try_h2_close_delimited_body_cut_by_a_reset_rsts() -> State {
+    let name = "H2-CLOSE-DELIM-RESET";
+    let (worker, mut backend, front) = setup(name);
+    let mut tls = raw_h2_connection(front);
+    h2_handshake(&mut tls);
+    let get = H2Frame::headers(1, request(GET, "/file"), true, true);
+    tls.write_all(&get.encode()).unwrap();
+    tls.flush().unwrap();
+    let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/file", BUDGET);
+    send(
+        &mut backend,
+        0,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhalf",
+    );
+    let half = frames_until(&mut tls, &|frames| body_of(frames, 1) == "half");
+    let upstream = backend.clients.remove(&0);
+    let upstream = upstream.expect("the backend holds the connection of the request");
+    set_linger_zero(upstream.as_raw_fd());
+    drop(upstream);
+    let is_ended = |frames: &[RawFrame]| {
+        frames
+            .iter()
+            .any(|(_, flags, id, _)| *id == 1 && flags & H2_FLAG_END_STREAM != 0)
+    };
+    let end = frames_until(&mut tls, &|frames| {
+        contains_rst_stream(frames) || is_ended(frames)
+    });
+    log_frames(name, &end);
+    drop(tls);
+    finish(
+        worker,
+        name,
+        &[
+            ("the backend got the request", asked),
+            ("the client got what came", body_of(&half, 1) == "half"),
+            (
+                "the response is not ended",
+                !is_ended(&half) && !is_ended(&end),
+            ),
+            (
+                "the stream is reset",
+                contains_rst_stream_with_error(&end, 1, H2_ERROR_INTERNAL_ERROR),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_h2_close_delimited_body_cut_by_a_reset_rsts() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a close-delimited body cut by a backend reset ends with RST_STREAM",
+            try_h2_close_delimited_body_cut_by_a_reset_rsts
         ),
         State::Success
     );

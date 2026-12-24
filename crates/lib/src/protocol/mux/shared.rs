@@ -155,9 +155,10 @@ pub(super) enum EndStreamAction {
     /// Backend already produced a fully terminated response — finish forwarding
     /// it and mark the stream `Unlinked`.
     ForwardTerminated,
-    /// Backend produced a partial response that the caller cannot finish (no
-    /// keep-alive AND no Content-Length); mark the response terminated so the
-    /// converter emits a final DATA frame with END_STREAM.
+    /// Backend produced a partial response, was to close behind it (no
+    /// keep-alive), and is gone without the EOF that would end it, which the
+    /// read of an H1 backend acts upon: what was read of it is forwarded, and
+    /// the response ends in error.
     CloseDelimited,
     /// Backend produced a partial response and went away mid-response: the
     /// connection is keep-alive (or otherwise expected to terminate cleanly),

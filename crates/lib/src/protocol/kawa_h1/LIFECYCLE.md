@@ -296,7 +296,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `ConnectionH1::terminate_close_delimited` (`crates/lib/src/protocol/mux/h1.rs`),
   where only a body with neither `Content-Length` nor chunked coding ends
   cleanly: a body the close cut short ends in `ParsingPhase::Error`,
-  RST_STREAM to an H2 client and a closed connection to an H1 one
+  RST_STREAM to an H2 client and a closed connection to an H1 one. So does any
+  body when the backend resets its connection (`ConnectionH1::cut_response`)
   (`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4). It is also what closes an H1
   client connection after the response, cleanly ended or not:
   `ConnectionH1::handle_write` keeps the connection only while both

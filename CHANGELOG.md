@@ -535,6 +535,12 @@
 
 - The answer that Sōzu gives to a request before it knows its cluster, such as the 404 of an unknown host, is no longer logged and counted under the cluster and the backend of the request before it on the same HTTP/1.1 connection. Their error counts included answers that they never gave.
 
+<!-- changelog-slot:body-cut-by-a-reset -->
+
+### Fixed
+
+- A response that its backend cut short with a reset no longer passes for a whole one. A body without `Content-Length` nor chunked encoding ends when the backend closes its connection, but not when that connection breaks (RFC 9112 §8), and Sōzu took the one for the other. An HTTP/2 client now gets `RST_STREAM(INTERNAL_ERROR)` in place of the end of the response, and `h1.backend_eof_before_message_complete` counts it. For an HTTP/1.1 client the connection closes, as it does behind a whole body of that kind: the protocol has no other word for it.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

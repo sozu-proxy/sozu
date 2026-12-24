@@ -74,6 +74,8 @@ pub(crate) const H2_FLAG_PADDED: u8 = 0x8;
 pub(crate) const H2_ERROR_NO_ERROR: u32 = 0x0;
 /// PROTOCOL_ERROR (0x1)
 pub(crate) const H2_ERROR_PROTOCOL_ERROR: u32 = 0x1;
+/// INTERNAL_ERROR (0x2)
+pub(crate) const H2_ERROR_INTERNAL_ERROR: u32 = 0x2;
 /// FLOW_CONTROL_ERROR (0x3)
 pub(crate) const H2_ERROR_FLOW_CONTROL_ERROR: u32 = 0x3;
 /// FRAME_SIZE_ERROR (0x6)

@@ -727,7 +727,8 @@ the client in one `writev(2)` per pass, over the frontend connection's own
 `io_slices`. A backend that ends a response early is handled per framing:
 close-delimited bodies end cleanly at the EOF, anything else is truncated and
 the client connection is closed (`ConnectionH1::terminate_close_delimited`,
-`mux/LIFECYCLE.md` §8.4).
+`mux/LIFECYCLE.md` §8.4). A reset is no EOF, and truncates them all
+(`ConnectionH1::cut_response`).
 
 ### 6.5 Access log
 

@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10039-10043
+```rust crates/lib/src/protocol/mux/h2.rs:10030-10034
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10221-10225
+```rust crates/lib/src/protocol/mux/h2.rs:10212-10216
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1879,7 +1879,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9529
+```rust crates/lib/src/protocol/mux/h2.rs:9520
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2238,12 +2238,11 @@ is resumed or gone:
   wakes the writer again, so the trailers go out whole. Waiting must always
   end: a block the next queued flags do not close was cut short and is dropped
   unencoded, and `ConnectionH2::end_stream`'s close-delimited arm ends a
-  chunked response its H1 backend closed mid-body, trailers included, or a
-  `Content-Length` response short of its length, with RST_STREAM (the
-  truncation `ConnectionH1::terminate_close_delimited` already reports the same
-  way, RFC 9112 §6.3 and §7.1) and drops its unencoded blocks. Only a body with
-  neither `Content-Length` nor chunked coding ends cleanly at the backend close
-  (sozu-proxy/sozu#1633).
+  response whose H1 backend was lost mid-body, trailers included, with
+  RST_STREAM (the truncation `ConnectionH1::cut_response` reports the same way,
+  RFC 9112 §6.3, §7.1 and §8) and drops its unencoded blocks. Only a body with
+  neither `Content-Length` nor chunked coding ends cleanly, at the EOF of the
+  backend (sozu-proxy/sozu#1633).
 - Every converter path that still throws encoded bytes away
   (`check_header_capacity`, the `StatusLine::Unknown` abort, `finalize`) goes
   through `H2BlockConverter::discard_encoded_block`, which calls
