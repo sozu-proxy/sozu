@@ -54,10 +54,12 @@ use super::h2_utils::{
     rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test, stream_status_matches,
     teardown, verify_sozu_alive,
 };
-use super::interim_response_tests::shrink_send_buffer;
+use super::{
+    h1_unsolicited_upgrade_tests::accept_within, interim_response_tests::shrink_send_buffer,
+};
 use crate::{
     mock::{
-        aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
+        EVENT_BUDGET, aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
         h2_backend::H2Backend, raw_h2_response_backend::RawH2ResponseBackend,
         sync_backend::Backend as SyncBackend,
     },
@@ -65,6 +67,9 @@ use crate::{
     sozu::worker::Worker,
     tests::{State, repeat_until_error_or, tests::create_local_address},
 };
+
+/// How long a backend waits for the connection of a request it must receive.
+const BACKEND_ARRIVAL: Duration = Duration::from_secs(5);
 
 // ============================================================================
 // HPACK header-block helpers (local — mirrors the literal-without-indexing
@@ -313,7 +318,7 @@ fn try_h2_host_authority_match_deduplicated() -> State {
     tls.write_all(&frame.encode()).unwrap();
     tls.flush().unwrap();
 
-    // Poll backend.accept up to 2 s — sozu needs a few epoll ticks to
+    // Poll backend.accept, 200 times at most: sozu needs a few epoll ticks to
     // connect to the backend after decoding the HEADERS frame.
     let accepted = (0..200).any(|_| {
         if backend.accept(0) {
@@ -409,14 +414,7 @@ fn h2_post_with_trailers_as_seen_by_h1_backend(name: &str, trailers: &[(&[u8], &
         .unwrap();
     tls.flush().unwrap();
 
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     // Read the whole window, not one segment: the request is complete only
     // once its trailer section is closed, which may arrive in a later read.
     let mut received = String::new();
@@ -903,7 +901,7 @@ fn test_h2_invalid_scheme_rejected() {
 
 /// Read what the backend receives on its connection `0` until a read
 /// returns nothing once something arrived. An empty read waits for the
-/// backend socket's 100 ms read timeout, so the loop does not spin.
+/// backend socket's read timeout, `EVENT_BUDGET`, so the loop does not spin.
 fn drain_backend(backend: &mut SyncBackend) -> String {
     let mut received = String::new();
     for _ in 0..5 {
@@ -948,14 +946,7 @@ fn try_h2_length_framed_request_trailers_keep_h1_backend_framing() -> State {
         .unwrap();
     tls.flush().unwrap();
 
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let first = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1030,9 +1021,9 @@ fn test_h2_length_framed_request_trailers_keep_h1_backend_framing() {
 /// refused CONNECT under.
 const CONNECT_COUNTER: &str = "h2.headers.rejected.connect_method";
 
-/// Whether nothing reaches `backend` for 300 ms: no new connection, and no
-/// byte on connection `0` when one is already open. Prints what a new
-/// connection carries.
+/// Whether nothing reaches `backend`: no new connection for three
+/// `EVENT_BUDGET`, and no byte for one more on connection `0` when one is
+/// already open. Prints what a new connection carries.
 fn backend_stays_silent(backend: &mut SyncBackend) -> bool {
     let mut silent = true;
     for _ in 0..3 {
@@ -1119,14 +1110,7 @@ fn try_h2_connect_refused() -> State {
     tls.write_all(&H2Frame::headers(stream_id, request_prefix_localhost(), true, true).encode())
         .unwrap();
     tls.flush().unwrap();
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let forwarded = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1210,14 +1194,7 @@ fn try_h2_repeated_content_length_reaches_an_h1_backend_once() -> State {
     tls.write_all(&H2Frame::data(1, b"hello".to_vec(), true).encode())
         .unwrap();
     tls.flush().unwrap();
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, BACKEND_ARRIVAL);
     let forwarded = if accepted {
         drain_backend(&mut backend)
     } else {
@@ -1347,8 +1324,8 @@ fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
             tls.write_all(&H2Frame::headers(stream_id, post.clone(), true, false).encode())
                 .unwrap();
             tls.flush().unwrap();
-            let accepted = (0..50).any(|_| backend.accept(case));
-            let head = (0..50)
+            let accepted = accept_within(&mut backend, case, BACKEND_ARRIVAL);
+            let head = (0..5)
                 .find_map(|_| backend.receive(case))
                 .unwrap_or_default();
             backend.set_response(interim);
@@ -1375,7 +1352,7 @@ fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
                     received,
                 )
             } else {
-                let received = (0..50)
+                let received = (0..5)
                     .find_map(|_| backend.receive(case))
                     .unwrap_or_default();
                 backend.set_response(
@@ -1516,7 +1493,8 @@ fn setup_h1_front_with(
 }
 
 /// Read what the client connection holds until a read returns nothing once
-/// something arrived, within about one second.
+/// something arrived: ten reads at most, each within the read timeout that the
+/// caller gave the socket.
 fn drain_client(client: &mut TcpStream) -> String {
     let mut received = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -2090,9 +2068,9 @@ fn try_h2_backend_interim_response_reaches_the_client(h2_client: bool) -> State 
         backend.push_interim("103");
         backend.set_body_with_delay(b"hello".to_vec(), Duration::ZERO);
         let mut client = TcpStream::connect(front_addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // `drain_client` stops at the first silence, which must not be the time
+        // between the interim response and the final one.
+        client.set_read_timeout(Some(EVENT_BUDGET)).unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();

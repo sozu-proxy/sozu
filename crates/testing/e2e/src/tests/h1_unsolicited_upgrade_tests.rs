@@ -198,15 +198,11 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
     let tcp = TcpStream::connect(front_address).expect("could not connect to sozu");
     tcp.set_write_timeout(Some(ARRIVAL))
         .expect("set write timeout");
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("set read timeout");
     match front {
-        Front::Http => {
-            tcp.set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("set read timeout");
-            Box::new(tcp)
-        }
+        Front::Http => Box::new(tcp),
         Front::Https => {
-            tcp.set_read_timeout(Some(ARRIVAL))
-                .expect("set read timeout");
             let mut config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
@@ -217,21 +213,15 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
             let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
                 .expect("the TLS client builds");
             let mut tls = rustls::StreamOwned::new(conn, tcp);
-            while tls.conn.is_handshaking() {
-                tls.conn
-                    .complete_io(&mut tls.sock)
-                    .expect("the TLS handshake with sozu completes");
-            }
-            tls.sock
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("set read timeout");
+            super::h2_utils::finish_tls_handshake(&mut tls)
+                .expect("the TLS handshake with sozu completes");
             Box::new(tls)
         }
     }
 }
 
 /// Accept one connection on `backend` as `client_id` before `within` elapses.
-/// Each `accept` blocks at most the listener's 100 ms `SO_RCVTIMEO`.
+/// Each `accept` blocks at most the listener's `SO_RCVTIMEO`, `EVENT_BUDGET`.
 pub(super) fn accept_within(backend: &mut SyncBackend, client_id: usize, within: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < within {
@@ -1099,7 +1089,7 @@ fn await_next_request(
     let mut pooled = Vec::new();
     let mut buffer = [0u8; 4096];
     while start.elapsed() < within {
-        // Connection 0 reads with a 100 ms timeout, `accept` waits as long.
+        // Connection 0 reads for at most `EVENT_BUDGET`, `accept` waits as long.
         if let Ok(n) = backend_stream(backend, 0).read(&mut buffer)
             && n > 0
         {

@@ -94,7 +94,7 @@ fn raw_read_all(stream: &mut TcpStream) -> String {
 /// elapses. Returns `true` if no connection arrived (attack was rejected
 /// before reaching the backend), `false` if sozu forwarded the attack.
 ///
-/// Each underlying `accept()` call already blocks up to 100 ms via the
+/// Each underlying `accept()` call already blocks up to `EVENT_BUDGET` via the
 /// listener's `SO_RCVTIMEO`, so this loop replaces the legacy
 /// `thread::sleep(200 ms)` + single `accept(0)` pattern with a deadline-
 /// based wait (CLAUDE.md: "Prefer `repeat_until_error_or` / explicit
@@ -119,7 +119,8 @@ fn assert_attack_not_forwarded(label: &str, backend: &mut SyncBackend, deadline:
 /// The full window is always drained rather than stopping at the first
 /// complete head, because these assertions are about bytes that must NOT
 /// appear: stopping early would let a late segment carry them past the test.
-/// Each `receive` costs at most the accepted stream's 100 ms read timeout.
+/// Each `receive` costs at most the accepted stream's read timeout, `EVENT_BUDGET`,
+/// so the drain may last that much longer than `window`.
 fn backend_drain(backend: &mut SyncBackend, client_id: usize, window: Duration) -> String {
     let start = Instant::now();
     let mut received = String::new();
@@ -4314,6 +4315,8 @@ fn try_h1_unframed_request_has_no_body(front: UnframedFront, target: UnframedTar
                     rustls::ClientConnection::new(std::sync::Arc::new(tls_config), server_name)
                         .expect("TLS client connection");
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
+                super::h2_utils::finish_tls_handshake(&mut tls)
+                    .expect("the TLS handshake with sozu completes");
                 unframed_request_case(&label, method, target, &mut tls, &mut backends)
             }
         };

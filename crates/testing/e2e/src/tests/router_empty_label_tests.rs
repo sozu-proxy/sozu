@@ -261,6 +261,7 @@ fn tls_h1(proxy: &Proxy, host: &str, authorization: Option<&str>) -> Answer {
     tcp.set_read_timeout(Some(Duration::from_millis(200)))
         .expect("set read timeout");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
     if tls
         .write_all(h1_request(host, authorization).as_bytes())
         .is_err()

@@ -422,18 +422,13 @@ jobs:
       # caches (cache key mismatch caused 30+ minute compile loops).
       #
       # The suite waits far more than it computes: its tests sleep, hold
-      # connections open until a timeout and repeat whole exchanges, so the
-      # libtest default of one thread per CPU leaves the runner idle. On the
-      # four vCPUs of `ubuntu-latest` this step took 1926 to 1987 s (run
-      # 47338301193, all nine cells), against about 1036 s on the
-      # self-hosted runners it left in #1948, which had more CPUs. Measured
-      # locally on four pinned CPUs (`taskset -c 0-3`),
-      # `tests::h2_correctness_tests::` (46 tests, 404 s in CI) took 410 s
-      # at 4 threads, 261 s at 8, 181 s at 16 and 149 s at 32, with the four
-      # CPUs 23 %, 36 %, 44 % and 55 % busy. The whole suite at 16 threads
-      # took 560 s with them 45 % busy, a peak RSS of 708 MiB and 1122 open
-      # descriptors. 16 keeps a margin under the timing budgets some tests
-      # assert; 32 was faster (342 s) but left the CPUs 67 % busy.
+      # connections open until a timeout and repeat whole exchanges. It takes
+      # about 1000 s of CPU time, so the libtest default of one thread per CPU
+      # leaves the machine idle. Hence four threads per CPU: 16 on the four CPUs
+      # of `ubuntu-latest`, 64 on the sixteen of a self-hosted runner, where the
+      # suite takes 232 s instead of 582 s at 16 threads. A thread can then wait a
+      # few hundred milliseconds for a CPU. If a test becomes unstable, look first
+      # for a wait of that order that it gives another thread, then at this number.
       #
       # `test_issue_810_timeout` is the exception: it times one soft stop
       # against a 300 ms budget, a hundred times in a row, without taking
@@ -446,7 +441,9 @@ jobs:
           # (`kawa_parser_is_tolerant` in `h1_security_tests.rs`).
           SOZU_E2E_REQUIRE_STRICT_H1_PARSER: "1"
         run: |
-          cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests:: --skip tests::tests::test_issue_810_timeout --test-threads=16
+          threads="$(( $(nproc) * 4 ))"
+          echo "$threads tests at a time"
+          cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --skip tests::fuzz_tests:: --skip tests::tests::test_issue_810_timeout --test-threads="$threads"
           cargo test -p sozu-e2e --locked ${{ matrix.flags }} --verbose -- --exact tests::tests::test_issue_810_timeout
 
   pipeline-full:

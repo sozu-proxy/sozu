@@ -69,7 +69,10 @@ use sozu_command_lib::proto::command::{
 
 use super::{h2_utils::setup_h2_listener_only, tests::create_local_address};
 use crate::{
-    mock::https_client::{HttpsClient, build_h2_client, format_error_chain},
+    mock::{
+        EVENT_BUDGET,
+        https_client::{HttpsClient, build_h2_client, format_error_chain},
+    },
     port_registry::bind_std_listener,
     sozu::worker::Worker,
 };
@@ -80,7 +83,7 @@ const ARRIVAL: Duration = Duration::from_secs(5);
 /// How long the backend waits, once a response is on the wire, before it
 /// writes out of turn: long enough for the worker to have forwarded the
 /// response and pooled the connection.
-const OUT_OF_TURN_DELAY: Duration = Duration::from_millis(150);
+const OUT_OF_TURN_DELAY: Duration = EVENT_BUDGET;
 
 /// The response nobody asked for.
 const STRAY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON";

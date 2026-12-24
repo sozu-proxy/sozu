@@ -290,6 +290,7 @@ fn try_header_predicate_silent_close_h1_and_h2() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(100)))
         .expect("set read timeout");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
     tls.write_all(
         format!(
             "GET / HTTP/1.1\r\nHost: localhost\r\n{DROP_HEADER}: {DROP_VALUE}\r\nConnection: keep-alive\r\n\r\n"

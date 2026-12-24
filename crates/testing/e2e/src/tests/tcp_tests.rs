@@ -1584,6 +1584,7 @@ fn try_tcp_soft_stop_with_active_sessions() -> State {
     // Backend: accept, read the client's request, send a response,
     // then linger briefly so the soft_stop arrives while the session
     // is still attached.
+    let (answered, has_answered) = mpsc::channel();
     let backend_handle = thread::spawn(move || {
         let listener = bind_std_listener(back_address, "softstop backend");
         let (mut stream, _) = listener.accept().expect("backend accept");
@@ -1597,6 +1598,7 @@ fn try_tcp_soft_stop_with_active_sessions() -> State {
         let n = stream.read(&mut buf).unwrap_or(0);
         if n > 0 {
             let _ = stream.write_all(b"backend-mid-stream-response");
+            let _ = answered.send(());
         }
         // Hold the socket open while the test triggers soft_stop.
         thread::sleep(Duration::from_millis(300));
@@ -1620,7 +1622,9 @@ fn try_tcp_soft_stop_with_active_sessions() -> State {
 
     // Let the data start flowing through the pipe in both directions
     // before the soft-stop hits.
-    thread::sleep(Duration::from_millis(150));
+    has_answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the backend must get the request before the soft stop");
 
     worker.soft_stop();
     let stopped = worker.wait_for_server_stop();

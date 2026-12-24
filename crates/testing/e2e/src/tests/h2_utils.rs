@@ -536,6 +536,23 @@ pub(crate) fn raw_h2_connection_with_sni(
     raw_h2_connection_over(tcp, sni)
 }
 
+/// Completes the TLS handshake of `tls` within five seconds, whatever the read
+/// timeout of its socket, which it then puts back.
+///
+/// For a client whose reads time out quickly. Left to its first write, the
+/// handshake runs under that timeout too, and the write fails as soon as the
+/// thread of the worker waits that long for a CPU.
+pub(crate) fn finish_tls_handshake(
+    tls: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) -> std::io::Result<()> {
+    let read_timeout = tls.sock.read_timeout()?;
+    tls.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    tls.sock.set_read_timeout(read_timeout)
+}
+
 /// Create a raw TLS connection with H2 ALPN over `tcp`, for a client that has
 /// to choose the options of its socket, as [`connect_with_small_receive_buffer`]
 /// does. See [`raw_h2_connection_with_sni`] for the rest.

@@ -136,7 +136,7 @@ where
     let Some(stream) = client.stream.as_mut() else {
         return ReadOutcome::Broken(String::from("the client is not connected"));
     };
-    // The stream carries a 100ms read timeout, so an idle loop paces itself.
+    // The stream carries a read timeout, so an idle loop paces itself.
     let deadline = Instant::now() + timeout;
     let mut accumulated = Vec::new();
     loop {
@@ -521,11 +521,11 @@ const RECONNECT_BUDGET: Duration = Duration::from_millis(RECONNECT_BUDGET_MS);
 /// How long the mock client waits on the reconnect before giving up.
 ///
 /// Derived from [`RECONNECT_BUDGET`] rather than written out, because the
-/// ordering is the point: `Client::connect` applies a 100 ms read timeout
-/// (`crates/testing/e2e/src/mock/client.rs`), exactly the budget, so a reconnect slow
-/// enough to breach the budget makes `receive` time out *first* and the
-/// comparison is never reached. The socket has to outlast the budget for the
-/// budget to be the thing that decides.
+/// ordering is the point: with a socket that gives up at the budget or before,
+/// a reconnect slow enough to breach the budget makes `receive` time out
+/// *first* and the comparison is never reached. The socket has to outlast the
+/// budget for the budget to be the thing that decides, whatever read timeout
+/// `Client::connect` (`crates/testing/e2e/src/mock/client.rs`) applies.
 ///
 /// It does not outlast every slow reconnect, and is not meant to: 10x the
 /// budget is 1 s, while `DEFAULT_REQUEST_TIMEOUT` is 10 s, so a reconnect
@@ -2772,12 +2772,11 @@ fn try_https_redirect() -> State {
 }
 
 /// How long `try_msg_close` waits for the keep-alive response. A second is
-/// what the sibling [`receive_with_deadline`] call sites in this module use;
-/// the read below is paced by the client's own 100ms socket timeout, so a
-/// tighter budget buys a handful of attempts and a flake.
+/// what the sibling [`receive_with_deadline`] call sites in this module use.
 const MSG_CLOSE_RESPONSE_BUDGET: Duration = Duration::from_secs(1);
 /// How long the keep-alive session must stay open and idle before `SoftStop`
-/// is sent. Three of the client's 100ms socket timeouts.
+/// is sent, at least: the client's own socket timeout, `EVENT_BUDGET`, is longer
+/// and paces the read.
 const MSG_CLOSE_IDLE_WINDOW: Duration = Duration::from_millis(300);
 /// How long `SoftStop` has to close that session.
 const MSG_CLOSE_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
@@ -3629,7 +3628,20 @@ pub fn try_head() -> State {
     State::Success
 }
 
+/// The head of the request arrives in ten pieces, the last with the first bytes
+/// of the body, then the rest of the body in two more. Sōzu opens no connection
+/// to the backend before the head is whole, and the client gets the backend's
+/// response.
+///
+/// The whole head must fit in the listener's `request_timeout`, ten seconds:
+/// none of its bytes moves that deadline, and past it the client gets a 408. So
+/// the pieces are 100 ms apart, and only the one that ends the head is given a
+/// whole `EVENT_BUDGET` for the connection to come.
 pub fn try_status_header_split() -> State {
+    /// The piece that ends the head.
+    const HEAD_END: usize = 9;
+    const GAP: Duration = Duration::from_millis(100);
+
     let front_address = create_local_address();
 
     let (config, listeners, state) = Worker::empty_config();
@@ -3666,6 +3678,16 @@ pub fn try_status_header_split() -> State {
         client.send();
         if !accepted {
             println!("accepting");
+            let head_is_whole = i >= HEAD_END;
+            if !head_is_whole {
+                thread::sleep(GAP);
+            }
+            backend
+                .listener
+                .as_ref()
+                .expect("the backend listens")
+                .set_nonblocking(!head_is_whole)
+                .expect("could not set the blocking mode of the backend");
             accepted = backend.accept(0);
             if accepted {
                 assert_eq!(i, 9);
@@ -3678,10 +3700,12 @@ pub fn try_status_header_split() -> State {
             println!("request: {request:?}");
         }
     }
+    assert!(accepted, "the request never reached the backend");
     backend.send(0);
     let response = client.receive();
     println!("response: {response:?}");
     assert!(response.is_some());
+    assert!(response.unwrap().starts_with("HTTP/1.1 200"));
 
     worker.hard_stop();
     worker.wait_for_server_stop();

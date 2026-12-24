@@ -223,9 +223,8 @@ fn try_tls_socket_log_peer_is_the_advertised_client() -> State {
     let tcp = TcpStream::connect(front_addr).expect("could not connect to the frontend");
     tcp.set_nodelay(true).expect("set TCP_NODELAY");
     // Short read timeout, same reason as `h2_tests::try_h2_with_proxy_protocol_v2`:
-    // rustls's `complete_io` blocks in `read_tls` after a write, and the
-    // default would let the server's SETTINGS-ACK watchdog expire before the
-    // client's ACK lands.
+    // `h2_handshake` sends the client's ACK once a read has timed out, and a
+    // long one would let the server's SETTINGS-ACK watchdog expire before.
     tcp.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("set read timeout");
     tcp.set_write_timeout(Some(Duration::from_secs(5)))
@@ -262,6 +261,7 @@ fn try_tls_socket_log_peer_is_the_advertised_client() -> State {
     let connection = rustls::ClientConnection::new(Arc::new(tls_config), server_name.to_owned())
         .expect("could not create the rustls client connection");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     // Reads the server's SETTINGS, so on return the session has left the TLS
     // handshake state and the mux holds a `FrontRustls`.
@@ -280,7 +280,7 @@ fn try_tls_socket_log_peer_is_the_advertised_client() -> State {
     // Let the worker read the record and write its line while the client
     // socket is still open — the whole point being that `getpeername(2)`
     // would succeed here.
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_secs(1));
 
     drop(tls);
     thread::sleep(Duration::from_millis(200));
@@ -397,7 +397,7 @@ fn try_tls_socket_log_peer_is_the_advertised_client() -> State {
 
 /// What `n = 3` costs and buys is on `repeat_until_error_or`'s doc comment in
 /// `crates/testing/e2e/src/tests/mod.rs`; this note keeps only what is local to this test.
-/// The capture depends on two fixed sleeps (300 ms for the worker to read the
+/// The capture depends on two fixed sleeps (one second for the worker to read the
 /// corrupt record and write its line, 200 ms after the client goes away), so a
 /// sufficiently loaded box could capture zero peer= slots and fail on the
 /// `peer_slot_lines.is_empty()` arm, whose message says exactly that. Measured
