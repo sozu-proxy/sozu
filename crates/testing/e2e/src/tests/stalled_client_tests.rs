@@ -106,8 +106,8 @@ fn spawn_backend(address: SocketAddr, pages: &[usize]) -> Arc<AtomicUsize> {
                 requests.push_str(&String::from_utf8_lossy(&buffer[..read]));
                 while let Some((request, rest)) = requests.split_once("\r\n\r\n") {
                     let page = request
-                        .strip_prefix("GET /")
-                        .and_then(|path| path.split(' ').next()?.parse().ok())
+                        .split_once(" /")
+                        .and_then(|(_method, path)| path.split(' ').next()?.parse().ok())
                         .expect("the path of each request is the size of its page");
                     requests = rest.to_owned();
                     asked.fetch_add(1, Ordering::SeqCst);
@@ -338,6 +338,74 @@ fn test_front_timeout_closes_a_tls_h1_client_that_stopped_reading() {
 #[test]
 fn test_front_timeout_closes_an_h2_client_that_stopped_reading() {
     front_timeout_closes_a_client_that_stopped_reading(Protocol::H2Tls);
+}
+
+/// Have clients hold back the last byte of a request until its response blocks
+/// Sōzu, then see whether Sōzu lets go of them. They read nothing, and stay
+/// connected all along.
+fn try_requests_that_end_behind_their_response(protocol: Protocol) -> State {
+    let (mut worker, front, asked) = setup("STALLED-LATE-END", protocol, Some(FRONT_TIMEOUT), None);
+    let clients: std::io::Result<Vec<_>> = protocol
+        .pages()
+        .into_iter()
+        .map(|page| {
+            let socket = connect_with_small_receive_buffer(front);
+            socket.set_read_timeout(Some(BUDGET))?;
+            socket.set_write_timeout(Some(BUDGET))?;
+            let mut client = client_of(protocol, socket);
+            // More than the socket buffers hold.
+            let page = page * 20;
+            let request =
+                format!("POST /{page} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n1");
+            client.write_all(request.as_bytes())?;
+            client.flush()?;
+            Ok(client)
+        })
+        .collect();
+    if let Err(error) = &clients {
+        println!("{protocol:?}: a client could not ask: {error}");
+    }
+    let state = match clients {
+        Ok(mut clients) if stalls(protocol, &asked) => {
+            for client in &mut clients {
+                // On a slow machine, Sōzu may have closed it already.
+                let _ = client.write_all(b"2").and_then(|()| client.flush());
+            }
+            let connections = names::client::CONNECTIONS;
+            let held = await_metric(&mut worker, connections, BUDGET, |held| held == 0);
+            println!("{protocol:?}: client.connections reads {held:?}");
+            if held == Some(0) {
+                State::Success
+            } else {
+                State::Fail
+            }
+        }
+        _ => State::Undecided,
+    };
+    if reap(worker) { state } else { State::Fail }
+}
+
+/// `front_timeout` closes such a client too when its request ends after its
+/// response has started. That end used to clear its deadline, and nothing
+/// armed another one.
+///
+/// TO SEE THIS RED: drop the `bound_client_that_holds_output` call from
+/// `Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`).
+fn front_timeout_closes_a_client_whose_request_ends_late(protocol: Protocol) {
+    let state = repeat_until_error_or(3, "front_timeout: a request that ends late", || {
+        try_requests_that_end_behind_their_response(protocol)
+    });
+    assert_eq!(state, State::Success, "{protocol:?}");
+}
+
+#[test]
+fn test_front_timeout_closes_a_plain_h1_client_whose_request_ends_late() {
+    front_timeout_closes_a_client_whose_request_ends_late(Protocol::H1);
+}
+
+#[test]
+fn test_front_timeout_closes_a_tls_h1_client_whose_request_ends_late() {
+    front_timeout_closes_a_client_whose_request_ends_late(Protocol::H1Tls);
 }
 
 /// A soft stop waits for a client that stopped reading no longer than

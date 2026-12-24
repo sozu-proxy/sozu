@@ -1464,6 +1464,12 @@ re-validates every delivery and puts an early one back — §7.6.
     byte cleared this deadline for good. A client that still sends the body of
     its request is active, whether it reads or not, and so is an H2 one that
     sends HEADERS or DATA.
+  - The end of an H1 request clears this deadline
+    (`ConnectionH1::readable`, `h1.rs`), because the backend usually owes the
+    next byte. It does not when the response came first, from a backend that did
+    not wait for the body or from the 408 of a late head, and the client already
+    holds it up: `Mux::bound_client_that_holds_output` then arms the deadline
+    again as the pass ends.
   - An H2 stream whose client granted no window is not concerned: nothing is
     pending on the connection, and the guards of §7.2 bound it.
 - Access-log discriminator: before each `set_default_answer` or
@@ -4346,8 +4352,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     wants, and a soft stop that never ends: an arm of `Mux::timeout_inner` that
     keeps the session for such output without setting `should_write`, and a path
     that moves, or clears, the deadline of a client that takes nothing and has
-    nothing left to send. Pinned by
+    nothing left to send. `Mux::ready` therefore ends each pass with a deadline
+    for a client that holds up its output. Pinned by
     `a_client_that_takes_nothing_is_closed_at_its_deadline`,
+    `a_request_that_ends_behind_a_held_up_response_leaves_its_client_a_deadline`,
     `a_client_that_takes_a_byte_is_kept_past_its_deadline`,
     `an_h2_client_that_takes_nothing_is_closed_at_its_deadline`,
     `an_early_delivery_keeps_what_the_client_had_taken`,
