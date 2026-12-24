@@ -28,6 +28,21 @@ tests = []
 gap = "The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix."
 
 [[behaviour]]
+name = "A growth that is refused, or a value that cannot be built, changes nothing"
+tests = []
+gap = "The initial state has no test of it. `test_refused_growth_changes_nothing`, `test_failed_init_changes_nothing` and `a_growth_without_memory_changes_nothing` came with `Slots`."
+
+[[behaviour]]
+name = "Any thread can give a value back, even in the middle of a loan or of another return"
+tests = ["doc:poule::*"]
+gap = "The only test of the initial state gives one value back, alone. `test_returns_from_other_threads` and `poule::slots::tests::a_slot_*` cover the returns that meet a loan or another return."
+
+[[behaviour]]
+name = "A value that is still checked out outlives its pool"
+tests = []
+gap = "The initial state has no test of it. `test_value_outlives_pool` came with `Slots`."
+
+[[behaviour]]
 name = "A write past the arena hits a guard page"
 tests = ["poule::mmap::tests::guard_page"]
 

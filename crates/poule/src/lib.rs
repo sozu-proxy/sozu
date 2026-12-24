@@ -1,16 +1,3 @@
-// Known clippy lints from the unsafe transmute-heavy pool internals.
-// These should be addressed in a future refactor replacing transmutes with proper pointer casts.
-#![allow(
-    clippy::len_without_is_empty,
-    clippy::legacy_numeric_constants,
-    clippy::missing_transmute_annotations,
-    clippy::mut_from_ref,
-    clippy::ptr_offset_with_cast,
-    clippy::transmute_ptr_to_ref,
-    clippy::unnecessary_cast,
-    clippy::useless_transmute
-)]
-
 //! # A store of pre-initialized values.
 //!
 //! Values can be checked out when needed, operated on, and will automatically
@@ -59,17 +46,18 @@
 //! The easiest way to have a single pool shared across many threads would be
 //! to wrap `Pool` in a mutex.
 pub use reset::{Dirty, Reset};
+use slots::{Links, Slots};
 use std::cell::UnsafeCell;
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicUsize, Ordering};
-use std::{mem, ops, ptr, usize};
+use std::{mem, ops, ptr, slice, thread};
 
 mod mmap;
 mod reset;
+pub mod slots;
 
 /// A pool of reusable values
 pub struct Pool<T: Reset> {
-    inner: Arc<UnsafeCell<PoolInner<T>>>,
+    inner: Arc<PoolInner<T>>,
 }
 
 impl<T: Reset> Pool<T> {
@@ -81,9 +69,8 @@ impl<T: Reset> Pool<T> {
     /// Creates a new pool that can contain up to `maximum` entries.
     /// each entry can have `extra` additional bytes to store data
     pub fn with_extra(maximum: usize, extra: usize) -> Pool<T> {
-        let inner = PoolInner::with_capacity(maximum, extra);
         Pool {
-            inner: Arc::new(UnsafeCell::new(inner)),
+            inner: Arc::new(PoolInner::with_capacity(maximum, extra)),
         }
     }
 
@@ -100,7 +87,9 @@ impl<T: Reset> Pool<T> {
     /// Like [`grow_to`](Self::grow_to), but tells why the pool cannot grow
     /// instead of panicking. The pool is then as it was.
     pub fn try_grow_to(&mut self, count: usize) -> Result<(), &'static str> {
-        self.inner_mut().grow_to(count)
+        // SAFETY: `&mut self` is the only handle on the pool, and nothing else
+        // grows it.
+        unsafe { self.inner.grow_to(count) }
     }
 
     /// Checkout a value from the pool. Returns `None` if the pool is currently
@@ -112,50 +101,36 @@ impl<T: Reset> Pool<T> {
     where
         F: Fn() -> T,
     {
-        let entry = match self.inner_mut().checkout() {
-            Some(e) => Some(e),
-            None => {
-                if self.inner_mut().initialize(init) {
-                    self.inner_mut().checkout()
-                } else {
-                    None
-                }
-            }
+        // SAFETY: `&mut self` is the only handle on the pool, and nothing else
+        // takes values out of it.
+        let entry = unsafe { self.inner.checkout(init) }?;
+        let mut checkout = Checkout {
+            entry,
+            inner: self.inner.clone(),
         };
-
-        entry
-            .map(|ptr| Checkout {
-                entry: ptr,
-                inner: self.inner.clone(),
-            })
-            .map(|mut checkout| {
-                checkout.reset();
-                checkout
-            })
-    }
-
-    fn inner_mut(&self) -> &mut PoolInner<T> {
-        unsafe { mem::transmute(self.inner.get()) }
+        checkout.reset();
+        Some(checkout)
     }
 
     pub fn capacity(&self) -> usize {
-        self.inner_mut().count
+        self.inner.slots.capacity()
     }
 
     pub fn maximum_capacity(&self) -> usize {
-        self.inner_mut().maximum
+        self.inner.slots.maximum_capacity()
     }
 
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.inner_mut().init
+        self.inner.slots.initialized()
     }
 
     pub fn memory_size(&self) -> usize {
-        self.inner_mut().count * self.inner_mut().entry_size
+        self.capacity() * self.inner.entries.entry_size
     }
 
     pub fn used(&self) -> usize {
-        self.inner_mut().used.load(Ordering::Relaxed)
+        self.inner.slots.used()
     }
 }
 
@@ -165,30 +140,38 @@ unsafe impl<T: Send + Reset> Send for Pool<T> {}
 /// be returned to the pool.
 pub struct Checkout<T> {
     entry: *mut Entry<T>,
-    inner: Arc<UnsafeCell<PoolInner<T>>>,
+    inner: Arc<PoolInner<T>>,
 }
 
 impl<T> Checkout<T> {
     /// Read access to the raw bytes
     pub fn extra(&self) -> &[u8] {
-        self.entry().extra()
+        // SAFETY: the entry is followed by that many bytes of the memory map,
+        // which belong to this handle like the entry itself.
+        unsafe { slice::from_raw_parts(self.extra_ptr(), self.entry().extra) }
     }
 
     /// Write access to the extra bytes
     pub fn extra_mut(&mut self) -> &mut [u8] {
-        self.entry_mut().extra_mut()
+        // SAFETY: as in `extra`, and `&mut self` is the only way to them.
+        unsafe { slice::from_raw_parts_mut(self.extra_ptr(), self.entry().extra) }
+    }
+
+    fn extra_ptr(&self) -> *mut u8 {
+        // SAFETY: the extra bytes start at the end of the entry, inside the
+        // memory map or, when there are none, one past its end at most.
+        unsafe { self.entry.add(1).cast() }
     }
 
     fn entry(&self) -> &Entry<T> {
-        unsafe { mem::transmute(self.entry) }
+        // SAFETY: an entry is initialized before it is lent, stays in place
+        // while `inner` keeps the memory map, and belongs to this handle.
+        unsafe { &*self.entry }
     }
 
     fn entry_mut(&mut self) -> &mut Entry<T> {
-        unsafe { mem::transmute(self.entry) }
-    }
-
-    fn inner(&self) -> &mut PoolInner<T> {
-        unsafe { mem::transmute(self.inner.get()) }
+        // SAFETY: as in `entry`, and `&mut self` is the only way to it.
+        unsafe { &mut *self.entry }
     }
 }
 
@@ -208,23 +191,20 @@ impl<T> ops::DerefMut for Checkout<T> {
 
 impl<T> Drop for Checkout<T> {
     fn drop(&mut self) {
-        self.inner().checkin(self.entry);
+        // SAFETY: the pool lent this entry, which is not used after this.
+        unsafe { self.inner.checkin(self.entry) }
     }
 }
 
 unsafe impl<T: Send> Send for Checkout<T> {}
 unsafe impl<T: Sync> Sync for Checkout<T> {}
 
+/// What the pool and the values it lent share: the bookkeeping of the entries,
+/// and the memory they live in.
 struct PoolInner<T> {
-    #[allow(dead_code)]
-    memory: mmap::GrowableMemoryMap, // Ownership of raw memory
-    next: AtomicUsize,  // Offset to next available value
-    ptr: *mut Entry<T>, // Pointer to first entry
-    init: usize,        // Number of initialized entries
-    count: usize,       // Total number of entries
-    maximum: usize,     // maximum number of entries
-    entry_size: usize,  // Byte size of each entry
-    used: AtomicUsize,  // Number of elements currently checked out
+    slots: Slots,
+    entries: Entries<T>,
+    memory: UnsafeCell<mmap::GrowableMemoryMap>, // Ownership of raw memory
 }
 
 // Max size of the pool
@@ -271,137 +251,102 @@ impl<T> PoolInner<T> {
 
         // Allocate the memory
         let memory = mmap::GrowableMemoryMap::new(size).expect("could not generate memory map");
-        let ptr = memory.ptr();
 
         PoolInner {
-            memory,
-            next: AtomicUsize::new(0),
-            ptr: ptr as *mut Entry<T>,
-            init: 0,
-            count: 0,
-            maximum: count,
-            entry_size,
-            used: AtomicUsize::new(0),
+            slots: Slots::new(count),
+            entries: Entries {
+                ptr: memory.ptr().cast(),
+                entry_size,
+            },
+            memory: UnsafeCell::new(memory),
         }
     }
 
-    fn grow_to(&mut self, count: usize) -> Result<(), &'static str> {
-        if count > self.maximum {
-            return Err("cannot grow larger than the maximum number of entries");
-        }
-
-        let size = count * self.entry_size;
-        self.memory.grow_to(size)?;
-        self.count = count;
-
-        Ok(())
+    /// # Safety
+    ///
+    /// One thread at a time can grow the pool or take values out of it.
+    unsafe fn grow_to(&self, count: usize) -> Result<(), &'static str> {
+        self.slots.grow_to(count, || {
+            // SAFETY: nothing else reaches the map: the entries are read and
+            // written through their own pointer.
+            let memory = unsafe { &mut *self.memory.get() };
+            memory.grow_to(count * self.entries.entry_size)
+        })
     }
 
-    fn initialize<F>(&mut self, initializer: F) -> bool
+    /// # Safety
+    ///
+    /// One thread at a time can grow the pool or take values out of it.
+    unsafe fn checkout<F>(&self, initializer: F) -> Option<*mut Entry<T>>
     where
         F: Fn() -> T,
     {
-        if self.init < self.count {
-            unsafe {
-                ptr::write(
-                    self.entry_mut(self.init),
-                    Entry {
-                        data: initializer(),
-                        next: self.init + 1,
-                        extra: self.entry_size - mem::size_of::<Entry<T>>(),
-                    },
-                );
-            }
-            self.init += 1;
-
-            true
-        } else {
-            false
-        }
+        let index = self.slots.checkout(&self.entries, |index| {
+            let entry = Entry {
+                data: initializer(),
+                next: 0, // `slots` writes the link
+                extra: self.entries.entry_size - mem::size_of::<Entry<T>>(),
+            };
+            // SAFETY: `slots` has memory for this entry, that nobody uses yet.
+            unsafe { self.entries.get(index).write(entry) }
+        })?;
+        Some(self.entries.get(index))
     }
 
-    fn checkout(&mut self) -> Option<*mut Entry<T>> {
-        let mut idx = self.next.load(Ordering::Acquire);
-
-        loop {
-            debug_assert!(idx <= self.count, "invalid index: {}", idx);
-
-            if idx == self.init {
-                // The pool is depleted
-                return None;
-            }
-
-            let nxt = self.entry_mut(idx).next;
-
-            debug_assert!(nxt <= self.init, "invalid next index: {}", idx);
-
-            match self
-                .next
-                .compare_exchange(idx, nxt, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(res) => {
-                    // Re-acquire the memory before trying again
-                    atomic::fence(Ordering::Acquire);
-                    idx = res;
-                }
-            }
-        }
-
-        self.used.fetch_add(1, Ordering::Relaxed);
-        Some(self.entry_mut(idx) as *mut Entry<T>)
-    }
-
-    fn checkin(&self, ptr: *mut Entry<T>) {
-        let idx;
-        let entry: &mut Entry<T>;
-
-        unsafe {
-            // Figure out the index
-            idx = ((ptr as usize) - (self.ptr as usize)) / self.entry_size;
-            entry = mem::transmute(ptr);
-        }
-
-        debug_assert!(idx < self.count, "invalid index; idx={}", idx);
-
-        let mut nxt = self.next.load(Ordering::Relaxed);
-
-        loop {
-            // Update the entry's next pointer
-            entry.next = nxt;
-
-            match self
-                .next
-                .compare_exchange(nxt, idx, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(actual) => nxt = actual,
-            }
-        }
-        self.used.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    fn entry(&self, idx: usize) -> &Entry<T> {
-        unsafe {
-            debug_assert!(idx < self.count, "invalid index");
-            let ptr = (self.ptr as usize + idx * self.entry_size as usize) as *mut Entry<T>;
-            mem::transmute(ptr)
-        }
-    }
-
-    #[allow(mutable_transmutes)]
-    fn entry_mut(&mut self, idx: usize) -> &mut Entry<T> {
-        unsafe { mem::transmute(self.entry(idx)) }
+    /// # Safety
+    ///
+    /// `entry` was lent by this pool, and its borrower does not use it any more.
+    unsafe fn checkin(&self, entry: *mut Entry<T>) {
+        self.slots
+            .checkin(self.entries.index_of(entry), &self.entries);
     }
 }
 
 impl<T> Drop for PoolInner<T> {
     fn drop(&mut self) {
-        for i in 0..self.init {
-            unsafe {
-                let _ = ptr::read(self.entry(i));
-            }
+        // Skipped while a panic unwinds, when a failed check would abort.
+        if cfg!(debug_assertions) && !thread::panicking() {
+            self.slots.check_invariants(&self.entries);
+            assert_eq!(self.slots.used(), 0, "every value is back in the pool");
         }
+
+        for index in 0..self.slots.initialized() {
+            // SAFETY: this entry is initialized, and nobody uses it any more.
+            unsafe { ptr::drop_in_place(self.entries.get(index)) }
+        }
+    }
+}
+
+/// The memory map, seen as an array of entries.
+struct Entries<T> {
+    ptr: *mut Entry<T>, // Pointer to first entry
+    entry_size: usize,  // Byte size of each entry
+}
+
+impl<T> Entries<T> {
+    fn get(&self, index: usize) -> *mut Entry<T> {
+        // SAFETY: the memory map is as large as the maximum number of entries,
+        // and `Slots` stays below it.
+        unsafe { self.ptr.byte_add(index * self.entry_size) }
+    }
+
+    fn index_of(&self, entry: *mut Entry<T>) -> usize {
+        (entry.addr() - self.ptr.addr()) / self.entry_size
+    }
+}
+
+/// The link of an entry is in the entry itself. [`Slots`] only asks for the one
+/// of an initialized entry that is free, or that is being lent or returned: no
+/// borrower uses it.
+impl<T> Links for Entries<T> {
+    fn next(&self, index: usize) -> usize {
+        // SAFETY: the entry is initialized, and nobody is writing to it.
+        unsafe { (*self.get(index)).next }
+    }
+
+    fn set_next(&self, index: usize, next: usize) {
+        // SAFETY: the entry is initialized, and nobody else is using it.
+        unsafe { (*self.get(index)).next = next }
     }
 }
 
@@ -409,22 +354,4 @@ struct Entry<T> {
     data: T,      // Keep first
     next: usize,  // Index of next available entry
     extra: usize, // Number of extra byts available
-}
-
-impl<T> Entry<T> {
-    fn extra(&self) -> &[u8] {
-        use std::slice;
-
-        unsafe {
-            let ptr: *const u8 = mem::transmute(self);
-            let ptr = ptr.offset(mem::size_of::<Entry<T>>() as isize);
-
-            slice::from_raw_parts(ptr, self.extra)
-        }
-    }
-
-    #[allow(mutable_transmutes)]
-    fn extra_mut(&mut self) -> &mut [u8] {
-        unsafe { mem::transmute(self.extra()) }
-    }
 }
