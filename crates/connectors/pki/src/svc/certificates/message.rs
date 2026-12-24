@@ -4,8 +4,12 @@
 
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
-use sozu_command_lib::proto::command::{
-    AddCertificate, CertificateAndKey, RemoveCertificate, ReplaceCertificate, request::RequestType,
+use sozu_command_lib::{
+    certificate::Fingerprint,
+    proto::command::{
+        AddCertificate, CertificateAndKey, RemoveCertificate, ReplaceCertificate,
+        request::RequestType,
+    },
 };
 use tracing::{Level, trace};
 
@@ -24,6 +28,21 @@ pub enum Error {
 
 // -------------------------------------------------------------------------------------
 // Helpers
+
+/// Create the message that removes a certificate from the given listener
+#[tracing::instrument(skip_all)]
+pub fn remove(https_listener: SocketAddr, fingerprint: &Fingerprint) -> RequestType {
+    trace!(
+        address = https_listener.to_string(),
+        fingerprint = fingerprint.to_string(),
+        "Create a message to delete certificate from proxy for the given listener"
+    );
+
+    RequestType::RemoveCertificate(RemoveCertificate {
+        address: https_listener.into(),
+        fingerprint: fingerprint.to_string(),
+    })
+}
 
 #[tracing::instrument(skip_all)]
 pub fn create(
@@ -69,17 +88,7 @@ pub fn create(
             .get(&deleted)
             .ok_or_else(|| Error::NoMetadataFor(deleted.to_owned()))?;
 
-        trace!(
-            address = https_listener.to_string(),
-            fingerprint = metadata.fingerprint.to_string(),
-            "Create a message to delete certificate from proxy for the given listener"
-        );
-
-        let request_type = RequestType::RemoveCertificate(RemoveCertificate {
-            address: https_listener.into(),
-            fingerprint: metadata.fingerprint.to_string(),
-        });
-
+        let request_type = remove(https_listener, &metadata.fingerprint);
         acc.push((deleted, request_type))
     }
 

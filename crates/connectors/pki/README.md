@@ -28,6 +28,18 @@ Set the values. You can set these things:
 - the path to Sōzu's configuration
 - the address of the HTTPS listener where Sōzu will load it's certificates
 
+## Updates
+
+At each `interval`, the connector sends Sōzu the certificates that were added,
+renewed or deleted in the pki directory since the last check. A request that
+Sōzu refuses is sent again at the next one.
+
+When Sōzu restarted since the last check, the connector sends it every
+certificate again, because a Sōzu without a saved state has lost them, and
+removes the ones deleted from the directory in the meantime. Until that check,
+HTTPS clients are served the default certificate of Sōzu. To avoid it, have
+Sōzu save its state (`saved_state` and `automatic_state_save`).
+
 ## Usage
 
 Once you have installed the `sozu-pki-connector` and followed the configuration indication,
