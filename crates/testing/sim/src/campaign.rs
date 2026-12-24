@@ -164,7 +164,8 @@ impl Campaign {
         report
     }
 
-    /// The line that says how to run `seed` again alone.
+    /// The line that says how to run `seed` again alone. The nightly sweep
+    /// looks for it (`.github/workflows/simulation-sweep.yml`).
     fn replay(&self, seed: u64, run: Run) -> String {
         format!(
             "== {} failed, replay it with: {}{}={seed:#x} {}={} \
@@ -384,5 +385,28 @@ mod tests {
     #[test]
     fn a_seed_alone_owes_no_coverage() {
         unreached::CAMPAIGN.simulate(vec![1], ALONE, budget(), unreached::Easy);
+    }
+
+    #[test]
+    fn every_harness_has_one_sweep_and_the_night_runs_it() {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let nightly = crate_dir.join("../../../.github/workflows/simulation-sweep.yml");
+        let nightly = std::fs::read_to_string(nightly).expect("the nightly workflow");
+        let mut harnesses = 0;
+        for file in std::fs::read_dir(crate_dir.join("tests")).expect("the harnesses") {
+            let file = file.expect("a harness").path();
+            let harness = file.file_stem().and_then(|stem| stem.to_str());
+            let harness = harness.expect("a harness has a plain name");
+            let source = std::fs::read_to_string(&file).expect("a harness");
+            // What selects it, here and in the command that replays a seed.
+            let sweeps = source.matches("_seed_sweep() {").count();
+            assert_eq!(sweeps, 1, "{harness} must have one *_seed_sweep test");
+            assert!(
+                nightly.contains(&format!("harness: {harness},")),
+                "{harness} is missing from the matrix of simulation-sweep.yml"
+            );
+            harnesses += 1;
+        }
+        assert!(harnesses >= 6, "found only {harnesses} harnesses");
     }
 }

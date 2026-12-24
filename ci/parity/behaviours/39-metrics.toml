@@ -31,7 +31,6 @@ tests = ["sozu_lib::metrics::tests::*"]
 [[behaviour]]
 name = "Leases keep their invariants under random clients and clocks (simulation)"
 tests = ["crates/testing/sim/tests/metrics_lease_sim.rs::*"]
-gap = "No pull request runs `metrics_lease_sim`: only the nightly sweep does."
 
 [[behaviour]]
 name = "The collector receives whole lines, after an outage too"
