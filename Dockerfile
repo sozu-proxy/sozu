@@ -60,7 +60,10 @@ WORKDIR /usr/src/sozu
 # there, and `-p` costs nothing.
 RUN mkdir -p .cargo
 RUN cargo vendor --locked >.cargo/config.toml
-RUN cargo build --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}
+
+# `-p sozu`: Cargo unifies features over the packages it builds together, and
+# `sozu-e2e`, another default member, turns on the test hooks of `sozu-lib`.
+RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}
 
 FROM alpine:${ALPINE_VERSION} AS bin
 

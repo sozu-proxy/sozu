@@ -50,14 +50,16 @@ BuildRoot:	%{_tmppath}/%{name}-%{version}-%{release}-root
 # rather than a system AWS-LC that OPENSSL_DIR or pkg-config would expose.
 export AWS_LC_SYS_USE_SYSTEM=0
 export AWS_LC_FIPS_SYS_USE_SYSTEM=0
+# `-p sozu`: built with the other default members, `sozu-lib` would carry the
+# test hooks that `sozu-e2e` turns on.
 %if %{with crypto_aws_lc_rs}
-cargo build --release --no-default-features --features jemallocator,crypto-aws-lc-rs
+cargo build -p sozu --release --no-default-features --features jemallocator,crypto-aws-lc-rs
 %endif
 %if %{with crypto_ring}
-cargo build --release --no-default-features --features jemallocator,crypto-ring
+cargo build -p sozu --release --no-default-features --features jemallocator,crypto-ring
 %endif
 %if %{with crypto_openssl}
-cargo build --release --no-default-features --features jemallocator,crypto-openssl
+cargo build -p sozu --release --no-default-features --features jemallocator,crypto-openssl
 %endif
 
 %install

@@ -1285,7 +1285,8 @@ recipes (`os-build/linux-rpm/sozu.spec`, `os-build/archlinux/PKGBUILD`,
 `Dockerfile`, `.github/workflows/release.yml`) and fails when one installs a
 private key of the fixture directories (`crates/lib/assets/`, `crates/command/assets/`,
 `crates/testing/e2e/assets/`), whether it names the file, globs it or takes its directory.
-Every one of those keys is public.
+Every one of those keys is public. It also fails when one builds anything but `-p sozu`, which
+would ship the test hooks of `sozu-lib`.
 
 ### Parity with the initial state
 
