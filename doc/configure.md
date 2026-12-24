@@ -2356,6 +2356,18 @@ load_metric = "REQUESTS"
   a peak-weighted moving average that rises at once on a slow connect and
   decays back over time, multiplied by one more than its open connections, so
   a slow or busy backend reads as loaded. HTTP, HTTPS and TCP all record it.
+- On a UDP cluster the load of a backend is the flows open on it, whatever the
+  metric: a UDP flow opens no connection, carries no request Sōzu can count and
+  has no connect time. The connections that the same cluster holds to the
+  backend for a TCP or HTTP frontend are added to its flows. A flow counts from
+  its first datagram until it ends, by the listener's idle timeout or by
+  `responses` or `requests` (see "UDP clusters"), so a short timeout makes the
+  count follow the clients that are really there. With `requests = 1` a flow ends
+  with the datagram that opens it, and no flow is ever open to count:
+  `LEAST_LOADED` then gives every datagram to the first healthy backend and
+  `POWER_OF_TWO` draws at random. Use `ROUND_ROBIN` there. A configuration file
+  declares a UDP cluster with `protocol = "tcp"`, so it refuses
+  `load_metric = "REQUESTS"` on it as on a TCP cluster: leave the key out.
 
 Each worker counts on its own: a load is what that worker holds to the
 backend, never a sum across workers. Every count is divided by the backend's
@@ -2480,7 +2492,7 @@ How it composes with the rest of selection:
   it already tried and those at their cap; when only a tried backend has room,
   it retries that one.
 - **UDP.** The cap does not apply to UDP clusters: a UDP flow opens no backend
-  connection and is not counted. Use `max_connections_per_ip` and the
+  connection and is not counted against it. Use `max_connections_per_ip` and the
   listener's `max_flows` to bound UDP load.
 
 Two counters, labelled with the cluster, report the cap at work:
@@ -2562,9 +2574,10 @@ also valid for HTTP, HTTPS and TCP clusters, see "Client affinity"):
 
 | `load_balancing` | Affinity | Notes                                                                                                                                  |
 | ---------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `ROUND_ROBIN`    | none     | Rotate through backends, each in proportion to `weight`. The existing default; no source affinity.                                     |
-| `HRW`            | yes      | Highest-Random-Weight / rendezvous hashing — the recommended UDP default. `O(N)` per selection, no precomputed table, so no rebuild stall on hot-reconfig and provably-minimal flow remapping when backends change. |
+| `ROUND_ROBIN`    | none     | Rotate through backends, each in proportion to `weight`. The default; no source affinity.                                     |
+| `HRW`            | yes      | Highest-Random-Weight / rendezvous hashing. Recommended for UDP, but not the default: set it explicitly. `O(N)` per selection, no precomputed table, so no rebuild stall on hot-reconfig and provably-minimal flow remapping when backends change. |
 | `MAGLEV`         | yes      | Maglev consistent hashing — `O(1)` per-packet table lookup, near-perfect balance, for large backend sets / high pps. The lookup table is rebuilt in the control-plane reconcile step on a backend-set change (not per-packet) and remaps ~2× more keys than HRW on churn. |
+| `LEAST_LOADED`, `POWER_OF_TWO` | none | Give each new flow to the backend with the fewest open flows per unit of `weight`: of the whole set, or of two backends drawn at random. See "Load metric". |
 
 > **Note:** the `load_balancing` enum is parsed in `SCREAMING_SNAKE_CASE`
 > (`"ROUND_ROBIN"`, `"HRW"`, `"MAGLEV"`, …) — the same casing as every other

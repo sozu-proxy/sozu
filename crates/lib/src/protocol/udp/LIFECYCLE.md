@@ -545,12 +545,33 @@ simulator substitute its own backend set.
 A single `key: Option<u64>` threaded through the LB trait selects the algorithm
 per cluster:
 
-- **Round-robin** — `key = None`.
-- **HRW / rendezvous (default)** — health-aware highest-random-weight; stable
-  under backend-set churn.
+- **Round-robin (the default)** — rotates over the backends and ignores the key.
+- **HRW / rendezvous (opt-in, recommended for UDP)** — health-aware
+  highest-random-weight; stable under backend-set churn.
 - **Maglev (opt-in)** — lookup table rebuilt **only on backend-set change**,
   never per datagram (a per-packet rebuild was a DoS amplifier caught in review
   — see the PR description and `CHANGELOG.md`).
+- **Random, least loaded, power of two (opt-in)** — accepted too, and they ignore
+  the key. The last two weigh the flows open on each backend.
+
+**The flows open on a backend are counted by the shell**, in
+`Backend::active_flows` (`crates/lib/src/backends.rs`), for the selections that
+read a load: `BackendMap::backend_from_cluster_id_with_key` selects in
+`RequestUnit::Flow` (`crates/lib/src/load_balancing.rs`), where every load metric
+reads that count plus the connections the backend carries for TCP and HTTP. The
+count stays apart from `Backend::active_connections`, so a flow neither uses up
+`max_connections` nor weighs in the selection of a TCP or HTTP backend.
+`UdpListenerSession::on_open_upstream` counts a flow once its upstream socket is
+registered and keeps the backend in `flow_backends`; `on_close_flow` takes it off
+the backend it finds there. `UdpListenerSession::check_flow_backends` holds, after
+each drain, that the counted flows are exactly those with an upstream socket.
+
+The entry is the backend, not its id, because a flow outlives the removal of its
+backend. A backend added again under the same id is another one, which starts at
+zero and is not charged for the end of the old flows
+(`a_removed_backend_is_announced_free_when_its_last_flow_ends`). It also keeps
+the removed backend alive until its last flow ends, which is when
+`Drop for Backend` sends `REMOVED_BACKEND_HAS_NO_CONNECTIONS`.
 
 Health-aware selection skips unhealthy backends but **fails open**: if every
 backend reads unhealthy, selection routes over the full set rather than
@@ -747,7 +768,9 @@ model.
    close — idle, responses/requests reached, drain, soft/hard-stop, listener
    remove/deactivate, and upstream-open failure (`UdpManager::abort_flow`, `manager.rs`;
    `on_close_flow`, `udp.rs`). Gauge underflow is a correctness bug, not a
-   rounding issue (repo `CLAUDE.md`).
+   rounding issue (repo `CLAUDE.md`). The flows counted on each backend (§9) are
+   taken off on the same paths
+   (`every_end_of_a_flow_takes_it_off_its_backend`).
 7. **`EMFILE`/`ENFILE` → shed, never panic.** `udp_connect` errors bubble up
    (`socket.rs`); the shell aborts the just-admitted flow
    (`on_open_upstream` failure path, `udp.rs`) rather than panicking,

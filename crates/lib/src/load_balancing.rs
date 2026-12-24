@@ -348,7 +348,7 @@ impl Hasher for FnvHasher {
 /// policy reading `LoadMetric::ConnectionTime` decays each average to: no
 /// policy reads a clock of its own (#1684). And it carries the
 /// [`RequestUnit`] of the datapath the selection serves, which decides what a
-/// policy reading `LoadMetric::Requests` counts (#1983).
+/// policy reading a [`LoadMetric`] counts (#1983).
 #[derive(Clone, Copy, Debug)]
 pub struct Candidates<'a> {
     backends: &'a [Rc<RefCell<Backend>>],
@@ -365,13 +365,13 @@ pub struct Candidates<'a> {
 /// `LoadMetric::Requests` counts (#1983).
 ///
 /// Only [`LeastLoaded`] and [`PowerOfTwo`] read a load metric, so only they
-/// read the unit, through [`Candidates::metric`].
+/// read the unit, through [`Candidates::metric`] and
+/// [`Candidates::connections`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RequestUnit {
     /// One HTTP request, or one WebSocket pipe. The HTTP and HTTPS datapaths
     /// count each in `Backend::active_requests` while it is in flight, so
-    /// `Requests` reads that count. Every selection but the TCP proxy's
-    /// counts in this unit.
+    /// `Requests` reads that count.
     #[default]
     Request,
     /// One whole session. The TCP proxy counts no request, so
@@ -381,15 +381,25 @@ pub enum RequestUnit {
     /// One TCP session being one request, `Requests` reads
     /// `Backend::active_connections` instead, as `Connections` does.
     Session,
+    /// One UDP flow. The UDP proxy opens no connection, counts no request and
+    /// measures no connect time, so none of the three metrics says anything
+    /// about its flows: read as they are, they tie every backend that serves
+    /// UDP only. It counts its flows in `Backend::active_flows`, and every
+    /// metric reads that count here, added to the connections the backend
+    /// carries for the other proxies.
+    Flow,
 }
 
 impl RequestUnit {
     /// The metric a policy configured with `configured` reads for a
     /// selection counted in this unit: `configured` itself, except
-    /// `Requests` in [`RequestUnit::Session`], read as `Connections`.
+    /// `Requests` in [`RequestUnit::Session`] and every metric in
+    /// [`RequestUnit::Flow`], read as `Connections`.
     pub fn metric(self, configured: LoadMetric) -> LoadMetric {
         let metric = match (self, configured) {
-            (RequestUnit::Session, LoadMetric::Requests) => LoadMetric::Connections,
+            (RequestUnit::Session, LoadMetric::Requests) | (RequestUnit::Flow, _) => {
+                LoadMetric::Connections
+            }
             _ => configured,
         };
         // Negative space: a session-counted selection never reads the
@@ -398,11 +408,12 @@ impl RequestUnit {
             self == RequestUnit::Request || metric != LoadMetric::Requests,
             "a selection counted in sessions must never read active_requests"
         );
-        // Positive space: the substitution touches `Requests` only, so
-        // `Connections` and `ConnectionTime` read the same on every datapath.
+        // Positive space: outside UDP the substitution touches `Requests`
+        // only, so `Connections` and `ConnectionTime` read the same on every
+        // datapath that opens connections.
         debug_assert!(
-            configured == LoadMetric::Requests || metric == configured,
-            "only LoadMetric::Requests is ever substituted"
+            self == RequestUnit::Flow || configured == LoadMetric::Requests || metric == configured,
+            "only LoadMetric::Requests is ever substituted for a connection"
         );
         metric
     }
@@ -443,6 +454,21 @@ impl<'a> Candidates<'a> {
     /// selection ([`RequestUnit::metric`]).
     pub fn metric(&self, configured: LoadMetric) -> LoadMetric {
         self.unit.metric(configured)
+    }
+
+    /// What `LoadMetric::Connections` counts on one backend for this
+    /// selection: its connections, and its UDP flows too when the selection
+    /// is for a flow. A TCP or HTTP selection never reads the flows, so it
+    /// picks the same backend whether or not the cluster serves UDP as well.
+    pub fn connections(&self) -> fn(&Backend) -> usize {
+        match self.unit {
+            RequestUnit::Request | RequestUnit::Session => |backend| backend.active_connections,
+            RequestUnit::Flow => |backend| {
+                backend
+                    .active_connections
+                    .saturating_add(backend.active_flows)
+            },
+        }
     }
 
     /// [`Candidates::new`] with the sibling ring of `backends` (see the
@@ -961,9 +987,10 @@ impl LoadBalancingAlgorithm for LeastLoaded {
                 })
                 .and_then(|(_, _, index)| backends.get(index))
         };
-        // A TCP selection reads `Requests` as `Connections` (#1983).
+        // A TCP selection reads `Requests` as `Connections` (#1983), and a UDP
+        // one reads every metric that way.
         let opt_b = match backends.metric(self.metric) {
-            LoadMetric::Connections => count(|b| b.active_connections),
+            LoadMetric::Connections => count(backends.connections()),
             LoadMetric::Requests => count(|b| b.active_requests),
             LoadMetric::ConnectionTime => {
                 let mut b: Option<(f64, u32, &Rc<RefCell<Backend>>)> = None;
@@ -1127,9 +1154,10 @@ impl PowerOfTwo {
                 weight(second),
             ))
         };
-        // A TCP selection reads `Requests` as `Connections` (#1983).
+        // A TCP selection reads `Requests` as `Connections` (#1983), and a UDP
+        // one reads every metric that way.
         match backends.metric(self.metric) {
-            LoadMetric::Connections => counts(|b| b.active_connections),
+            LoadMetric::Connections => counts(backends.connections()),
             LoadMetric::Requests => counts(|b| b.active_requests),
             LoadMetric::ConnectionTime => {
                 let first_load = backends[first]
@@ -1737,6 +1765,7 @@ mod test {
             retry_policy: RetryPolicyWrapper::ExponentialBackoff(ExponentialBackoffPolicy::new(1)),
             active_connections: connections.unwrap_or(0),
             active_requests: 0,
+            active_flows: 0,
             failures: 0,
             load_balancing_parameters: None,
             backup: false,
@@ -3284,6 +3313,97 @@ mod test {
             assert_eq!(backends[0].borrow().active_connections, 32, "seed {seed}");
             assert_eq!(backends[1].borrow().active_connections, 32, "seed {seed}");
         }
+    }
+
+    /// Every metric reads the open flows for a UDP selection, whatever the
+    /// configured one: UDP moves neither the request count nor the connect
+    /// time, so either of them ties all the backends of a UDP cluster.
+    #[test]
+    fn a_flow_reads_every_metric_as_a_count() {
+        for metric in [
+            LoadMetric::Connections,
+            LoadMetric::Requests,
+            LoadMetric::ConnectionTime,
+        ] {
+            assert_eq!(
+                RequestUnit::Flow.metric(metric),
+                LoadMetric::Connections,
+                "{metric:?}"
+            );
+        }
+    }
+
+    /// One backend carries three connections, the other only UDP flows. A UDP
+    /// selection takes the second while it has fewer flows than the first has
+    /// connections, and the first afterwards. A TCP or HTTP selection takes
+    /// the second whatever its flows.
+    ///
+    /// TO SEE THIS RED: make `Candidates::connections` read
+    /// `active_connections` for every unit; the UDP selection then still picks
+    /// the second backend with six flows on it.
+    #[test]
+    fn flows_weigh_in_a_udp_selection_and_in_no_other() {
+        let backends = weighted_backends(&[None, None]);
+        backends[0].borrow_mut().active_connections = 3;
+        backends[1].borrow_mut().active_flows = 2;
+        for metric in [
+            LoadMetric::Connections,
+            LoadMetric::Requests,
+            LoadMetric::ConnectionTime,
+        ] {
+            let mut policies: [Box<dyn LoadBalancingAlgorithm>; 2] = [
+                Box::new(LeastLoaded { metric }),
+                Box::new(PowerOfTwo::with_seed(DEFAULT_HASH_SEED, metric)),
+            ];
+            for policy in &mut policies {
+                for _ in 0..32 {
+                    assert_eq!(
+                        pick_in(&mut **policy, &backends, RequestUnit::Flow),
+                        1,
+                        "{policy:?}: two flows against three connections"
+                    );
+                }
+                backends[1].borrow_mut().active_flows = 6;
+                for _ in 0..32 {
+                    assert_eq!(
+                        pick_in(&mut **policy, &backends, RequestUnit::Flow),
+                        0,
+                        "{policy:?}: six flows against three connections"
+                    );
+                    if metric != LoadMetric::ConnectionTime {
+                        assert_eq!(
+                            pick_in(&mut **policy, &backends, RequestUnit::Session),
+                            1,
+                            "{policy:?}: a TCP selection must not see the flows"
+                        );
+                    }
+                }
+                backends[1].borrow_mut().active_flows = 2;
+            }
+        }
+        // An HTTP selection does not see them either.
+        backends[1].borrow_mut().active_flows = 6;
+        let mut policy = LeastLoaded {
+            metric: LoadMetric::Connections,
+        };
+        assert_eq!(pick_in(&mut policy, &backends, RequestUnit::Request), 1);
+    }
+
+    /// The flows are compared per unit of weight, as the connections are: a
+    /// backend of weight 200 takes two flows for each one of a backend of
+    /// weight 100.
+    #[test]
+    fn least_loaded_shares_flows_by_weight() {
+        let backends = weighted_backends(&[Some(200), Some(100)]);
+        let mut policy = LeastLoaded {
+            metric: LoadMetric::Connections,
+        };
+        for _ in 0..30 {
+            let picked = pick_in(&mut policy, &backends, RequestUnit::Flow);
+            backends[picked].borrow_mut().active_flows += 1;
+        }
+        assert_eq!(backends[0].borrow().active_flows, 20);
+        assert_eq!(backends[1].borrow().active_flows, 10);
     }
 
     /// `POWER_OF_TWO` orders count loads as integers: two loads that differ by

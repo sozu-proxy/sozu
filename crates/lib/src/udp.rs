@@ -54,7 +54,7 @@ use crate::metrics::names;
 use crate::{
     CachedTags, ListenerError, ListenerHandler, Protocol, ProxyError, ProxySession,
     SessionIsToBeClosed,
-    backends::BackendMap,
+    backends::{Backend, BackendMap},
     clock,
     pool::Pool,
     protocol::{
@@ -1567,6 +1567,12 @@ pub struct UdpListenerSession {
     flow_started: HashMap<FlowId, Instant>,
     /// `FlowId -> (client, backend)` for the close access log.
     flow_endpoints: HashMap<FlowId, (SocketAddr, Option<SocketAddr>)>,
+    /// `FlowId -> the backend that counts this flow` (`Backend::open_flow`):
+    /// the backend itself, so that a flow is taken off the one it was given,
+    /// even after that backend was removed and another one added under the
+    /// same id. As long as an entry is here the removed backend is not
+    /// dropped, and it is its drop that sends `RemovedBackendHasNoConnections`.
+    flow_backends: HashMap<FlowId, Rc<RefCell<Backend>>>,
     /// The client source whose datagram is currently being drained. Lets
     /// `on_send_to_backend` resolve the right per-flow upstream socket for an
     /// already-established flow (where no `OpenUpstream` precedes the send).
@@ -1632,6 +1638,7 @@ impl UdpListenerSession {
             flow_to_upstream: HashMap::new(),
             flow_started: HashMap::new(),
             flow_endpoints: HashMap::new(),
+            flow_backends: HashMap::new(),
             in_flight_client: None,
             in_flight_flow: None,
             client_key_to_flow: HashMap::new(),
@@ -1806,6 +1813,24 @@ impl UdpListenerSession {
                 Output::Drop(_) => {}
             }
         }
+        self.check_flow_backends();
+    }
+
+    /// A flow is counted on a backend exactly as long as it has an upstream
+    /// socket. Checked once the outputs of the manager are drained, when every
+    /// flow it closed is gone from the maps.
+    fn check_flow_backends(&self) {
+        debug_assert_eq!(
+            self.flow_backends.len(),
+            self.flow_to_upstream.len(),
+            "each flow with an upstream socket is counted on one backend"
+        );
+        debug_assert!(
+            self.flow_backends
+                .keys()
+                .all(|flow| self.flow_to_upstream.contains_key(flow)),
+            "a flow without an upstream socket is counted on no backend"
+        );
     }
 
     /// Say, at most once per [`TABLE_FULL_REPORT_INTERVAL`], that the flow
@@ -1947,8 +1972,40 @@ impl UdpListenerSession {
                 "client_key_to_flow points at flow {flow} with no live upstream token"
             );
         }
+        self.count_on_backend(flow);
         // This flow's first SendToBackend (if any) follows immediately.
         self.in_flight_flow = Some(flow);
+    }
+
+    /// Count a flow on the backend it was given, now that its upstream socket
+    /// is open, so that the next selections weigh it
+    /// (`crate::load_balancing::RequestUnit::Flow`). `on_close_flow` takes it
+    /// off.
+    fn count_on_backend(&mut self, flow: FlowId) {
+        let backend = {
+            let manager = self.manager.borrow();
+            let backends = self.backends.borrow();
+            manager.flow(flow).and_then(|flow| {
+                backends
+                    .backends
+                    .get(&flow.config.cluster)?
+                    .find_backend_by_identity(flow.backend_id.as_deref()?, &flow.backend_addr?)
+                    .cloned()
+            })
+        };
+        // With `requests = 1` the datagram that opens a flow also ends it: the
+        // manager has forgotten the flow already, and its `CloseFlow` comes
+        // later in this drain. There is nothing to count for the next
+        // selection, nor to take off at the close.
+        let Some(backend) = backend else {
+            return;
+        };
+        backend.borrow_mut().open_flow();
+        let counted_before = self.flow_backends.insert(flow, backend);
+        debug_assert!(
+            counted_before.is_none(),
+            "flow {flow} is counted on a backend already"
+        );
     }
 
     fn on_send_to_backend(&mut self, transmit: crate::protocol::udp::Transmit) {
@@ -2263,6 +2320,9 @@ impl UdpListenerSession {
                 "on_close_flow left flow_to_upstream entry for closed flow {flow}"
             );
         }
+        if let Some(backend) = self.flow_backends.remove(&flow) {
+            backend.borrow_mut().close_flow();
+        }
         if let Some(started) = self.flow_started.remove(&flow) {
             let duration = clock::now() - started;
             time!(names::udp::FLOW_DURATION, duration.as_millis());
@@ -2354,6 +2414,10 @@ impl UdpListenerSession {
         // `on_close_flow` (frees socket + slab slot + shell maps) per flow.
         self.manager.borrow_mut().close_all(now);
         self.drain_outputs(now);
+        debug_assert!(
+            self.flow_backends.is_empty(),
+            "no backend counts a flow once every flow is closed"
+        );
         // After `close_all`, the manager's flow table is empty and it armed no
         // new timer (an empty table has no deadline, so `reschedule` emits
         // nothing). Cancel any residual shell timer so it can't fire against a
@@ -3626,6 +3690,339 @@ mod tests {
             announced_through(&session, &client, &backend),
             (source, listener_address)
         );
+    }
+
+    /// Send one datagram from `client` through the listener, as one readable
+    /// event on the listener socket.
+    fn send_through(session: &Rc<RefCell<UdpListenerSession>>, client: &std::net::UdpSocket) {
+        let (listener_address, listener_token) = {
+            let session = session.borrow();
+            (session.address, session.listener_token)
+        };
+        client
+            .send_to(b"query", listener_address)
+            .expect("the client must reach the listener");
+        session
+            .borrow_mut()
+            .update_readiness(listener_token, Ready::READABLE);
+    }
+
+    /// The flows each backend of `cluster` counts, in the order they were
+    /// added.
+    fn counted_flows(session: &Rc<RefCell<UdpListenerSession>>, cluster: &str) -> Vec<usize> {
+        let session = session.borrow();
+        let backends = session.backends.borrow();
+        backends.backends[cluster]
+            .backends
+            .iter()
+            .map(|backend| backend.borrow().active_flows)
+            .collect()
+    }
+
+    /// A UDP cluster on `LEAST_LOADED` with the UDP settings `udp`.
+    fn least_loaded_cluster(
+        cluster_id: &str,
+        udp: sozu_command::proto::command::UdpClusterConfig,
+    ) -> Cluster {
+        Cluster {
+            cluster_id: cluster_id.to_owned(),
+            load_balancing: LoadBalancingAlgorithms::LeastLoaded as i32,
+            udp: Some(udp),
+            ..Default::default()
+        }
+    }
+
+    /// `LEAST_LOADED` gives each new client the backend with the fewest open
+    /// flows, whatever `load_metric` says: with three backends, three clients
+    /// reach the three of them. A client that sends again keeps its flow and
+    /// is counted once.
+    ///
+    /// To SEE THIS RED: make `BackendMap::backend_from_cluster_id_with_key`
+    /// select in `RequestUnit::Request`, or remove the call to
+    /// `count_on_backend` in `on_open_upstream`. Every client is then given
+    /// `backend-0`.
+    #[test]
+    fn least_loaded_spreads_the_clients_over_every_backend() {
+        const CLUSTER: &str = "udp-least-loaded";
+        for metric in [
+            None,
+            Some(LoadMetric::Connections),
+            Some(LoadMetric::Requests),
+            Some(LoadMetric::ConnectionTime),
+        ] {
+            let (mut proxy, session) = loopback_listener_session();
+            let cluster = Cluster {
+                load_metric: metric.map(|metric| metric as i32),
+                ..least_loaded_cluster(CLUSTER, Default::default())
+            };
+            route_to(&mut proxy, &session, cluster);
+            let backends: Vec<_> = (0..3)
+                .map(|id| add_loopback_backend(&session, CLUSTER, &format!("backend-{id}")))
+                .collect();
+            let clients: Vec<_> = (0..3).map(|_| loopback_client()).collect();
+            for _ in 0..2 {
+                for client in &clients {
+                    send_through(&session, client);
+                }
+            }
+            assert_eq!(counted_flows(&session, CLUSTER), [1, 1, 1], "{metric:?}");
+            for backend in &backends {
+                let mut buffer = [0u8; 16];
+                assert_eq!(
+                    backend.recv(&mut buffer).ok(),
+                    Some(b"query".len()),
+                    "{metric:?}: every backend serves one client"
+                );
+            }
+        }
+    }
+
+    /// Whatever ends a flow, the backend it was given stops counting it.
+    /// Three clients hold a flow each over two backends, then one event of the
+    /// control plane or of the clock ends them all.
+    #[test]
+    fn every_end_of_a_flow_takes_it_off_its_backend() {
+        use sozu_command::proto::command::{HardStop, SoftStop};
+
+        const CLUSTER: &str = "udp-flow-ends";
+        type Ending = fn(&mut UdpProxy, &Rc<RefCell<UdpListenerSession>>);
+        let endings: [(&str, Ending); 6] = [
+            ("the idle timeout", |_, session| {
+                let mut session = session.borrow_mut();
+                let token = session.listener_token;
+                session.timeout_at(token, Instant::now() + Duration::from_secs(3600));
+            }),
+            ("the removal of the listener", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                assert!(proxy.remove_listener(&key));
+            }),
+            ("the deactivation of the listener", |proxy, session| {
+                let key = session.borrow().listener.borrow().key();
+                proxy.give_back_listener(&key).expect("an active listener");
+            }),
+            ("a soft stop", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "soft-stop".to_owned(),
+                    content: RequestType::SoftStop(SoftStop {}).into(),
+                });
+            }),
+            ("a hard stop", |proxy, _| {
+                proxy.notify(WorkerRequest {
+                    id: "hard-stop".to_owned(),
+                    content: RequestType::HardStop(HardStop {}).into(),
+                });
+            }),
+            ("the close of the listener session", |_, session| {
+                session.borrow_mut().close();
+            }),
+        ];
+        for (ending, end) in endings {
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(
+                &mut proxy,
+                &session,
+                least_loaded_cluster(CLUSTER, Default::default()),
+            );
+            let _backends: Vec<_> = (0..2)
+                .map(|id| add_loopback_backend(&session, CLUSTER, &format!("backend-{id}")))
+                .collect();
+            let clients: Vec<_> = (0..3).map(|_| loopback_client()).collect();
+            for client in &clients {
+                send_through(&session, client);
+            }
+            assert_eq!(counted_flows(&session, CLUSTER), [2, 1], "before {ending}");
+
+            end(&mut proxy, &session);
+
+            assert_eq!(counted_flows(&session, CLUSTER), [0, 0], "after {ending}");
+            assert_eq!(
+                session.borrow().manager.borrow().flow_count(),
+                0,
+                "precondition: {ending} closes every flow"
+            );
+        }
+    }
+
+    /// A flow that reaches its `responses` or its `requests` is taken off its
+    /// backend too. With `requests = 1` the flow is over with the datagram
+    /// that opens it, and the backend never counts it.
+    #[test]
+    fn a_flow_that_reaches_its_responses_or_requests_is_taken_off_its_backend() {
+        use sozu_command::proto::command::UdpClusterConfig;
+
+        const CLUSTER: &str = "udp-flow-budget";
+        let route = |udp| {
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(&mut proxy, &session, least_loaded_cluster(CLUSTER, udp));
+            let backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+            (proxy, session, backend)
+        };
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            responses: Some(1),
+            ..Default::default()
+        });
+        let client = loopback_client();
+        let upstream = query_through(&session, &client, &backend, b"query");
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        reply_through(&session, &backend, upstream, &client, b"reply");
+        assert_eq!(counted_flows(&session, CLUSTER), [0], "responses reached");
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            requests: Some(2),
+            ..Default::default()
+        });
+        let client = loopback_client();
+        query_through(&session, &client, &backend, b"first");
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        query_through(&session, &client, &backend, b"second");
+        assert_eq!(counted_flows(&session, CLUSTER), [0], "requests reached");
+
+        let (_proxy, session, backend) = route(UdpClusterConfig {
+            requests: Some(1),
+            ..Default::default()
+        });
+        query_through(&session, &loopback_client(), &backend, b"only");
+        assert_eq!(
+            counted_flows(&session, CLUSTER),
+            [0],
+            "a flow of one datagram"
+        );
+        assert_eq!(session.borrow().manager.borrow().flow_count(), 0);
+    }
+
+    /// In a full table a new flow takes the slot and the id of another one:
+    /// the backend of the displaced flow counts one flow less, and that of the
+    /// new flow one more.
+    #[test]
+    fn a_displaced_flow_is_taken_off_its_backend() {
+        const CLUSTER: &str = "udp-flow-displaced";
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        session.borrow().manager.borrow_mut().handle_input(
+            ManagerInput::Config(ConfigEvent::SetMaxFlows(2)),
+            Instant::now(),
+        );
+        let _first = add_loopback_backend(&session, CLUSTER, "backend-0");
+        for expected in [[1].as_slice(), &[2], &[2], &[2]] {
+            send_through(&session, &loopback_client());
+            assert_eq!(counted_flows(&session, CLUSTER), expected);
+        }
+        // The backend is selected before the flow that leaves is chosen, so
+        // the newcomer goes to the empty one.
+        let _second = add_loopback_backend(&session, CLUSTER, "backend-1");
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [1, 1]);
+    }
+
+    /// A flow whose upstream socket cannot be opened is over before any
+    /// backend counts it. The kernel refuses to connect a datagram socket to
+    /// the broadcast address without `SO_BROADCAST`.
+    #[test]
+    fn a_flow_without_an_upstream_socket_is_counted_on_no_backend() {
+        const CLUSTER: &str = "udp-flow-refused";
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let unreachable = SocketAddr::from(([255, 255, 255, 255], 9));
+        assert!(
+            udp_connect(unreachable).is_err(),
+            "precondition: the upstream socket cannot be opened"
+        );
+        session.borrow().backends.borrow_mut().add_backend(
+            CLUSTER,
+            Backend::new("backend-0", unreachable, None, None, None),
+        );
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [0]);
+        assert_eq!(session.borrow().manager.borrow().flow_count(), 0);
+    }
+
+    /// A removed backend keeps its open flows until they end. Added again
+    /// under the same id and address, it starts at zero and is not charged for
+    /// the end of the flows of the removed one, and
+    /// `RemovedBackendHasNoConnections` is sent when the last of those ends.
+    ///
+    /// Before the flows were counted nothing held the removed backend, so the
+    /// event was sent at once: an operator who waits for it to stop the server
+    /// cut the clients that were still using it.
+    ///
+    /// To SEE THIS RED: store no backend in `flow_backends` and look it up by
+    /// id in `on_close_flow`.
+    #[test]
+    fn a_removed_backend_is_announced_free_when_its_last_flow_ends() {
+        use sozu_command::proto::command::{EventKind, response_content::ContentType};
+
+        const CLUSTER: &str = "udp-backend-removed";
+        let announced = || {
+            crate::server::QUEUE.with(|queue| {
+                queue
+                    .borrow()
+                    .iter()
+                    .filter_map(|response| response.content.as_ref()?.content_type.as_ref())
+                    .filter(|content| {
+                        matches!(content, ContentType::Event(event)
+                            if event.kind == EventKind::RemovedBackendHasNoConnections as i32
+                                && event.backend_id.as_deref() == Some("backend-0"))
+                    })
+                    .count()
+            })
+        };
+        let (mut proxy, session) = loopback_listener_session();
+        route_to(
+            &mut proxy,
+            &session,
+            least_loaded_cluster(CLUSTER, Default::default()),
+        );
+        let backend = add_loopback_backend(&session, CLUSTER, "backend-0");
+        let address = backend.local_addr().unwrap();
+        let old: Vec<_> = (0..2)
+            .map(|_| {
+                send_through(&session, &loopback_client());
+                session.borrow().in_flight_flow.expect("a new flow")
+            })
+            .collect();
+        assert_eq!(counted_flows(&session, CLUSTER), [2]);
+
+        {
+            let session = session.borrow();
+            let mut backends = session.backends.borrow_mut();
+            assert!(backends.remove_backend(CLUSTER, "backend-0", &address));
+            backends.add_backend(
+                CLUSTER,
+                Backend::new("backend-0", address, None, None, None),
+            );
+        }
+        assert_eq!(counted_flows(&session, CLUSTER), [0]);
+        send_through(&session, &loopback_client());
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+
+        let end = |flow| {
+            let mut session = session.borrow_mut();
+            let now = Instant::now();
+            session
+                .manager
+                .borrow_mut()
+                .abort_flow(flow, now, CloseReason::Idle);
+            session.drain_outputs(now);
+        };
+        end(old[0]);
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        assert_eq!(
+            announced(),
+            0,
+            "one flow is still open on the removed backend"
+        );
+        end(old[1]);
+        assert_eq!(counted_flows(&session, CLUSTER), [1]);
+        assert_eq!(announced(), 1, "the last flow has ended");
     }
 
     /// With the table at its cap, a new client is served in the slot of a

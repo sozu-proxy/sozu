@@ -2042,9 +2042,11 @@ enum ProxyProtocolConfig {
     RELAY_HEADER = 2;
 }
 
-// how sozu measures which backend is less loaded
+// how sozu measures which backend is less loaded. For a UDP flow the three
+// values read the same number: the UDP flows open on the backend, added to its
+// open connections
 enum LoadMetric {
-    // number of open connections to the backend, on every protocol
+    // number of open connections to the backend, on HTTP, HTTPS and TCP
     CONNECTIONS = 0;
     // number of HTTP requests in flight on the backend, plus its open
     // WebSocket connections. A TCP session counts no request: the
@@ -2363,6 +2365,8 @@ enum EventKind {
     BACKEND_DOWN = 0;
     BACKEND_UP = 1;
     NO_AVAILABLE_BACKENDS = 2;
+    // the last session, UDP flow or connection that used a removed backend
+    // has ended in this worker
     REMOVED_BACKEND_HAS_NO_CONNECTIONS = 3;
     // Control-plane mutation events (audit trail).
     // Emitted by the main process to clients subscribed via SubscribeEvents.

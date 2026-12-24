@@ -33,7 +33,7 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-use super::tests::create_local_address;
+use super::{backend_failover_tests::read_answer, tests::create_local_address};
 
 const CLUSTER: &str = "udp_cluster_0";
 /// Generous deadline for a single round trip on a quiet local loopback.
@@ -280,6 +280,57 @@ fn test_udp_round_robin_distribution() {
             5,
             "UDP round-robin: new flows spread across both backends",
             try_udp_round_robin_distribution,
+        ),
+        State::Success,
+    );
+}
+
+/// `LEAST_LOADED` gives a new client the backend with the fewest open flows:
+/// four clients that keep their flows are split evenly between two backends.
+///
+/// TO SEE THIS RED: make `BackendMap::backend_from_cluster_id_with_key`
+/// (`crates/lib/src/backends.rs`) select in `RequestUnit::Request`.
+fn try_udp_least_loaded_distribution() -> State {
+    let (mut worker, backends, front) = setup_udp_test(
+        "UDP-LEAST-LOADED",
+        udp_cluster(CLUSTER, LoadBalancingAlgorithms::LeastLoaded),
+        2,
+    );
+    let bk0 = UdpBackend::bind("BK0", backends[0], 1).spawn();
+    let bk1 = UdpBackend::bind("BK1", backends[1], 1).spawn();
+
+    let clients: Vec<_> = (0..4)
+        .map(|i| UdpClient::new(format!("C{i}"), front))
+        .collect();
+    let mut served: HashMap<String, usize> = HashMap::new();
+    for client in &clients {
+        if let Some(reply) = client.round_trip(b"query", RT)
+            && let Some((name, _)) = strip_reply_tag(&reply)
+        {
+            *served.entry(name).or_default() += 1;
+        }
+    }
+
+    bk0.stop();
+    bk1.stop();
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+
+    println!("LEAST_LOADED distribution: {served:?}");
+    if served.get("BK0") == Some(&2) && served.get("BK1") == Some(&2) && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_udp_least_loaded_distribution() {
+    assert_eq!(
+        repeat_until_error_or(
+            5,
+            "UDP least loaded: new flows go to the backend with the fewest",
+            try_udp_least_loaded_distribution,
         ),
         State::Success,
     );
@@ -1270,9 +1321,9 @@ fn udp_flow_metrics(worker: &mut Worker) -> (i64, i64, u64) {
         no_clusters: true,
         workers: false,
     }));
-    let response = worker
-        .read_proxy_response()
-        .expect("worker should respond to metrics query");
+    // A removed backend is announced free when its last flow ends, which can be
+    // between the query and its answer.
+    let response = read_answer(worker);
     assert_eq!(response.status, ResponseStatus::Ok as i32, "{response:?}");
     let Some(ContentType::WorkerMetrics(metrics)) =
         response.content.and_then(|content| content.content_type)

@@ -444,6 +444,12 @@ pub struct Backend {
     pub retry_policy: retry::RetryPolicyWrapper,
     pub active_connections: usize,
     pub active_requests: usize,
+    /// The UDP flows open on this backend in this worker, counted by
+    /// [`Self::open_flow`] and [`Self::close_flow`]. Apart from
+    /// `active_connections`, so that a flow neither uses up `max_connections`
+    /// nor weighs in the selection of a TCP or HTTP backend: only a UDP
+    /// selection (`RequestUnit::Flow`) reads it.
+    pub(crate) active_flows: usize,
     pub failures: usize,
     pub load_balancing_parameters: Option<LoadBalancingParams>,
     pub backup: bool,
@@ -572,6 +578,7 @@ impl Backend {
             retry_policy: desired_policy.into(),
             active_connections: 0,
             active_requests: 0,
+            active_flows: 0,
             failures: 0,
             load_balancing_parameters,
             backup: backup.unwrap_or(false),
@@ -1046,6 +1053,29 @@ impl Backend {
                 }
             }
         }
+    }
+
+    /// Count one more UDP flow on this backend.
+    ///
+    /// Whatever its status: a flow stays with the backend it was given after
+    /// that backend is removed, and is counted there until it ends.
+    pub(crate) fn open_flow(&mut self) {
+        debug_assert!(
+            self.active_flows < usize::MAX,
+            "a worker cannot hold that many flows"
+        );
+        self.active_flows = self.active_flows.saturating_add(1);
+        debug_assert!(self.active_flows > 0, "an open flow must be counted");
+    }
+
+    /// Count one UDP flow less on this backend: the flow that
+    /// [`Self::open_flow`] counted has ended.
+    pub(crate) fn close_flow(&mut self) {
+        debug_assert!(
+            self.active_flows > 0,
+            "a backend cannot close a flow that it never counted"
+        );
+        self.active_flows = self.active_flows.saturating_sub(1);
     }
 
     /// Reserve a connection on this backend for a dial about to start.
@@ -2060,7 +2090,10 @@ impl BackendMap {
     /// the shell via `socket::udp_connect`), so all the map needs to surface is
     /// the chosen endpoint identity. `key` is `Some(flow_hash)` so HRW/Maglev
     /// keep a client flow pinned to one backend; `None` behaves like the legacy
-    /// round-robin selection. Fail-open (all-unhealthy ⇒ LB over the full set)
+    /// round-robin selection. A policy that reads a load metric counts in
+    /// [`RequestUnit::Flow`]: the flows open on each backend, which the caller
+    /// keeps up to date (`Backend::open_flow`, `Backend::close_flow`).
+    /// Fail-open (all-unhealthy ⇒ LB over the full set)
     /// is inherited from [`BackendList::next_available_backend_with_key`], and
     /// so is its absence on a cluster whose `fail_open` resolves to `false`
     /// (`Cluster::effective_fail_open`, `crates/command/src/proto/mod.rs`): the flow
@@ -2086,7 +2119,8 @@ impl BackendMap {
             "keyed selection runs only on a non-empty backend list"
         );
 
-        let (picked, outcome) = cluster_backends.select_with_key(key, now);
+        let (picked, outcome, _capacity) =
+            cluster_backends.select_with_key_excluding(key, now, &[], RequestUnit::Flow);
         record_shard_outcome(cluster_id, outcome, picked.is_some());
         let next_backend = match picked {
             Some(nb) => nb,
@@ -7502,8 +7536,8 @@ mod max_connections_tests {
         );
     }
 
-    /// UDP flows open no backend connection and are not counted, so a cap
-    /// never binds on the UDP selection path.
+    /// UDP flows open no backend connection and are not counted against the
+    /// cap, so it never binds on the UDP selection path.
     #[test]
     fn udp_selection_ignores_the_cap() {
         let cluster = "maxconn-udp";
@@ -7524,6 +7558,57 @@ mod max_connections_tests {
                 .borrow()
                 .active_connections,
             0
+        );
+    }
+
+    /// The flows a UDP selection weighs do not use up `max_connections`: a
+    /// backend capped at one connection still takes a TCP or HTTP one with
+    /// flows open on it.
+    #[test]
+    fn open_flows_leave_the_connection_cap_alone() {
+        let list = list(LoadBalancingAlgorithms::LeastLoaded, 1);
+        let mut backend = list.backends[0].borrow_mut();
+        backend.max_connections = Some(1);
+        for _ in 0..3 {
+            backend.open_flow();
+        }
+        assert_eq!(backend.active_flows, 3);
+        assert_eq!(backend.active_connections, 0);
+        assert!(backend.has_connection_room(None));
+        // A removed backend keeps the flows it was given until they end.
+        backend.set_closing();
+        backend.close_flow();
+        assert_eq!(backend.active_flows, 2);
+    }
+
+    /// Two backend ids at one address are one server, so a UDP selection
+    /// weighs the flows of both, as `LEAST_LOADED` does for connections.
+    #[test]
+    fn a_udp_selection_adds_up_the_flows_of_the_ids_at_one_address() {
+        let cluster = "udp-shared-address";
+        let now = Instant::now();
+        let mut map = BackendMap::with_seed(1984);
+        map.set_load_balancing_policy_for_cluster(
+            cluster,
+            LoadBalancingAlgorithms::LeastLoaded,
+            None,
+        );
+        map.add_backend(cluster, backend(0));
+        map.add_backend(
+            cluster,
+            Backend::new("other-id", address(9300), None, None, None),
+        );
+        map.add_backend(cluster, backend(1));
+        for shared in &map.backends[cluster].backends[..2] {
+            shared.borrow_mut().open_flow();
+        }
+        map.backends[cluster].backends[2].borrow_mut().open_flow();
+        assert_eq!(
+            map.backend_from_cluster_id_with_key(cluster, None, now)
+                .map(|(_, address)| address)
+                .ok(),
+            Some(address(9301)),
+            "one flow against two at the shared address"
         );
     }
 }

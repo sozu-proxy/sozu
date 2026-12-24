@@ -813,6 +813,8 @@ load_balancing = "ROUND_ROBIN"
 #                     use CONNECTIONS or CONNECTION_TIME there.
 #   CONNECTION_TIME - its peak-EWMA connect time, times one more than its open
 #                     connections
+# On a UDP cluster the load is the flows open on the backend, whatever the metric.
+# Leave the key out there: its `protocol` is "tcp" too, so REQUESTS is refused.
 # See "Load metric" in doc/configure.md.
 # load_metric = "CONNECTIONS"
 # With HRW or MAGLEV on an HTTP cluster, key each client on the value of a
