@@ -858,7 +858,8 @@
   spelling (`bücher.test` or `xn--bcher-kva.test`), then the `POST` rules in that order, to a
   new worker, into a `sozu state save` file, and, from each worker's own state, into a listener
   added back. Removing a frontend and adding it again
-  numbers it last, as the running workers append it last. At start the clusters are sent sorted
+  numbers it last, as the running workers append it last. A frontend whose removal every worker
+  refuses, or none answers, keeps its number. At start the clusters are sent sorted
   by cluster id, each with its frontends in file order: when rules whose order matters route to
   different backends, name their clusters so that they sort in that order, for example `10-web`
   before `20-static`, since the ids sort bytewise (`10-x` before `9-x`).
@@ -896,23 +897,21 @@
   Sōzu from its configuration file, or remove its rules and add them again in the intended
   order; a frontend added outside the configuration file has no other record of its order.
 
-  **Still open.** A frontend removal every worker refuses, which happens only when no worker's
-  router holds the rule, puts the frontend back last: with the last listener of an address
-  removed, removing a protected `PRE` rule added before an open catch-all brings it back after
-  the catch-all (read in the code, not run).
-
   Covered by `the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_spellings_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`,
   `between_hostnames_the_trie_rules_keep_the_key_order`,
   `removing_a_cluster_forgets_the_order_of_its_frontends`,
   `a_state_without_its_counter_numbers_after_its_highest_number`,
-  `the_arrival_numbers_stay_out_of_the_state_hash` and
-  `a_removal_leaves_no_arrival_number_behind` (`command/src/state.rs`),
+  `the_arrival_numbers_stay_out_of_the_state_hash`,
+  `a_removal_leaves_no_arrival_number_behind` and
+  `a_frontend_whose_removal_is_taken_back_keeps_its_place` (`command/src/state.rs`),
   `clusters_are_generated_in_cluster_id_order_and_frontends_in_file_order`
   (`command/src/config.rs`), `test_a_worker_built_from_the_state_keeps_protecting_admin`,
-  `test_an_http_listener_added_back_keeps_protecting_admin` and
-  `test_an_https_listener_added_back_keeps_protecting_admin`
+  `test_an_http_listener_added_back_keeps_protecting_admin`,
+  `test_an_https_listener_added_back_keeps_protecting_admin`,
+  `test_a_refused_http_removal_keeps_protecting_admin` and
+  `test_a_refused_https_removal_keeps_protecting_admin`
   (`e2e/src/tests/state_replay_rule_order_tests.rs`).
 <!-- changelog-slot:ephemeral-default-certificate -->
 

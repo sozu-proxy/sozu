@@ -494,10 +494,16 @@ carries the tags the identity needs.
 Upsert verbs (`AddCluster`, `AddBackend`) stay deliberately uncovered: they keep
 the best-effort behaviour rather than risk a wrong revert. A file that Sōzu did not
 save can also remove a frontend. That entry is reverted as a live removal is:
-`apply_saved_entry` takes its inverse from `ConfigState::rollback_for`
+`apply_saved_entry` takes its inverse from `ConfigState::undo_for`
 (`crates/command/src/state.rs`) while the state still holds the frontend. A listener
 that no worker could open stays active in the state, so the workers that start later
 try again.
+
+The place of an HTTP or HTTPS frontend among the others decides which rule answers a
+request, and an add puts it last. The inverse of a removal therefore comes with the
+place that the frontend had (`Undo`, `crates/command/src/state.rs`), and
+`ConfigState::undo` gives it back. A worker does the same with its own state when it
+refuses the removal (`Server::finish_proxy_order`, `crates/lib/src/server.rs`).
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the
@@ -533,7 +539,8 @@ in flight also reaches workers that nobody sent the order to: one that starts fr
 it, and one that is made to listen on every active listener
 (`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
 revert goes to them as an order that no client waits for (`undo_on_carriers`,
-`requests.rs`). A replay that
+`requests.rs`). It is the inverse alone: such a worker has a frontend that comes back
+behind the others, until it is replaced. A replay that
 `load_state` cancels gives its claims back with `Server::cancel_task`. A main
 upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each
 task its claims, so the next main process undoes what is in flight as this one would

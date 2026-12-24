@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use sozu_command_lib::{
     proto::command::{Request, ResponseStatus, WorkerResponse, request::RequestType},
-    state::{rollback_key, rollback_request},
+    state::{Undo, rollback_key, rollback_request},
 };
 
 use crate::command::{
@@ -200,7 +200,7 @@ struct Owed {
     ticket: RollbackTicket,
     /// `None` when nothing undoes the order. It is there for the older ones on its
     /// object, which wait for its verdict.
-    inverse: Option<Request>,
+    inverse: Option<Undo>,
     verdict: Verdict,
     /// The workers that got the order from the state of the main process.
     carriers: Vec<WorkerId>,
@@ -210,7 +210,7 @@ struct Owed {
 /// main process state in the order returned.
 #[derive(Debug)]
 pub(crate) struct Unwind {
-    pub(crate) inverse: Request,
+    pub(crate) inverse: Undo,
     /// `true` when the inverse belongs to an older order than the one that
     /// settled, which had to wait for it
     pub(crate) deferred: bool,
@@ -279,15 +279,21 @@ impl RollbackLedger {
         })
     }
 
-    /// Register an order the main process state has just accepted, with the
-    /// inverse that restores the state as it was before the order.
+    /// Register an order the main process state has just accepted, with what
+    /// restores the state as it was before the order.
     ///
     /// Call this in the order the orders are applied to the state: the stack
     /// of an object is its history. `None` when the inverse names no object
     /// the ledger stacks; such an order reverts on its own.
+    pub(crate) fn owe_undo(&mut self, undo: Undo) -> Option<RollbackTicket> {
+        let key = rollback_key(&undo.request)?;
+        Some(self.stack(key, Some(undo)))
+    }
+
+    /// [`Self::owe_undo`], for an inverse that has no place to give back.
+    #[cfg(test)]
     pub(crate) fn owe(&mut self, inverse: Request) -> Option<RollbackTicket> {
-        let key = rollback_key(&inverse)?;
-        Some(self.stack(key, Some(inverse)))
+        self.owe_undo(inverse.into())
     }
 
     /// Register an order that the main process state has just accepted and that
@@ -297,7 +303,7 @@ impl RollbackLedger {
         self.stack(key, None)
     }
 
-    fn stack(&mut self, key: String, inverse: Option<Request>) -> RollbackTicket {
+    fn stack(&mut self, key: String, inverse: Option<Undo>) -> RollbackTicket {
         let ticket = RollbackTicket(self.next_ticket);
         self.next_ticket += 1;
         self.keys.insert(ticket, key.clone());
@@ -320,7 +326,7 @@ impl RollbackLedger {
     pub(crate) fn cluster_removed(&mut self, cluster_id: &str) {
         for owed in self.stacks.values_mut().flatten() {
             owed.inverse
-                .take_if(|inverse| adds_a_frontend_to(inverse, cluster_id));
+                .take_if(|inverse| adds_a_frontend_to(&inverse.request, cluster_id));
         }
     }
 
@@ -346,10 +352,8 @@ impl RollbackLedger {
     /// whose inverse satisfies `is_held`.
     fn carry(&mut self, worker_id: WorkerId, is_held: impl Fn(&Request) -> bool) {
         for owed in self.stacks.values_mut().flatten() {
-            if owed.verdict != Verdict::Keep
-                && owed.inverse.as_ref().is_some_and(&is_held)
-                && !owed.carriers.contains(&worker_id)
-            {
+            let is_held = (owed.inverse.as_ref()).is_some_and(|inverse| is_held(&inverse.request));
+            if owed.verdict != Verdict::Keep && is_held && !owed.carriers.contains(&worker_id) {
                 owed.carriers.push(worker_id);
             }
         }
@@ -373,7 +377,7 @@ impl RollbackLedger {
                 .filter(|_| revert)
                 .map(|inverse| {
                     vec![Unwind {
-                        inverse: inverse.clone(),
+                        inverse: inverse.clone().into(),
                         deferred: false,
                         carriers: Vec::new(),
                     }]
@@ -814,7 +818,10 @@ mod tests {
     }
 
     fn released(unwind: &[Unwind]) -> Vec<&Request> {
-        unwind.iter().map(|unwound| &unwound.inverse).collect()
+        unwind
+            .iter()
+            .map(|unwound| &unwound.inverse.request)
+            .collect()
     }
 
     /// An order alone on its object is undone at once and leaves no claim
@@ -915,7 +922,7 @@ mod tests {
     /// and each ticket still settles its own entry.
     ///
     /// TO SEE THIS RED: delete `self.next_ticket += 1;` from
-    /// `RollbackLedger::owe`, so that every order gets the same ticket: the
+    /// `RollbackLedger::stack`, so that every order gets the same ticket: the
     /// debug assertion `every live ticket sits in exactly one stack` fires
     /// (`left: 1, right: 2`).
     #[test]
@@ -992,7 +999,7 @@ mod tests {
     #[test]
     fn the_log_says_which_inverse_had_to_wait() {
         let note = |deferred| {
-            let inverse = undo_add("a.example.com");
+            let inverse = undo_add("a.example.com").into();
             Unwind {
                 inverse,
                 deferred,
@@ -1080,8 +1087,8 @@ mod tests {
 
     /// Orders on different objects never hold each other back.
     ///
-    /// TO SEE THIS RED: key every order the same in `RollbackLedger::owe`
-    /// (`let key = rollback_key(&inverse).map(|_| String::new())?;`): the
+    /// TO SEE THIS RED: key every order the same in `RollbackLedger::owe_undo`
+    /// (`let key = rollback_key(&undo.request).map(|_| String::new())?;`): the
     /// revert of the first order waits for the second and `an order in flight
     /// on another object does not hold the revert back` fails.
     #[test]
@@ -1105,8 +1112,8 @@ mod tests {
     /// An inverse that names no object is not stacked: the order reverts on
     /// its own.
     ///
-    /// TO SEE THIS RED: replace the `?` of `let key = rollback_key(&inverse)?;`
-    /// in `RollbackLedger::owe` with `.unwrap_or_default()`: the inverse of a
+    /// TO SEE THIS RED: replace the `?` of `let key = rollback_key(&undo.request)?;`
+    /// in `RollbackLedger::owe_undo` with `.unwrap_or_default()`: the inverse of a
     /// `Logging` request gets a ticket and `ledger.owe(..).is_none()` fails.
     #[test]
     fn an_inverse_without_an_object_is_not_stacked() {
@@ -2035,6 +2042,58 @@ mod order_tests {
                 assert_eq!(main.frontends(), 0, "the removal is in flight");
                 main.wait(TIMEOUT / 2);
                 assert_eq!(main.frontends(), 0);
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// The `PRE` rules of an address answer in the order in which they were added. The
+    /// removal of the first one is never answered, and the rule is back ahead of the
+    /// other one, for the next workers: whether a client or a file removed it, and when
+    /// the main process was replaced in the meantime.
+    ///
+    /// TO SEE THIS RED: in `WorkerTask::on_finish` or in `revert_unacknowledged`
+    /// (`crates/bin/src/command/requests.rs`), give the inverse alone to the state:
+    /// `server.state.dispatch(&unwound.inverse.request)`.
+    #[test]
+    fn a_frontend_whose_removal_is_undone_keeps_its_place() {
+        use sozu_command_lib::proto::command::RulePosition;
+
+        let rule = |hostname: &str| RequestHttpFrontend {
+            position: RulePosition::Pre.into(),
+            ..frontend(hostname)
+        };
+        let in_order = |main: &Supervised| -> Vec<String> {
+            let rules = main.hub.state.http_fronts_in_replay_order(None);
+            rules.map(|rule| rule.hostname.to_owned()).collect()
+        };
+        let ahead_and_behind = ["protected.example.com", "*.example.com"];
+        for replayed in [false, true] {
+            for upgraded in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                for hostname in ahead_and_behind {
+                    main.order(RequestType::add_http_frontend(rule(hostname)));
+                    main.answer(0, ResponseStatus::Ok);
+                }
+                assert_eq!(in_order(&main), ahead_and_behind);
+
+                let removal = RequestType::remove_http_frontend(rule(ahead_and_behind[0]));
+                if replayed {
+                    main.replay_as_written(&[removal]);
+                } else {
+                    main.order(removal);
+                }
+                assert_eq!(asked(&mut main, 0).len(), 1, "it is never answered");
+                assert_eq!(in_order(&main), ahead_and_behind[1..]);
+                if upgraded {
+                    main = main.upgraded();
+                }
+                main.wait(TIMEOUT + PER_ENTRY + TICK);
+                assert_eq!(
+                    in_order(&main),
+                    ahead_and_behind,
+                    "replayed: {replayed}, upgraded: {upgraded}"
+                );
                 assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             }
         }

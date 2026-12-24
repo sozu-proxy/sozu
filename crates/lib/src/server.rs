@@ -35,7 +35,7 @@ use sozu_command::{
     },
     ready::Ready,
     scm_socket::{Listeners, ScmSocket, ScmSocketError},
-    state::{ConfigState, StateError},
+    state::{ConfigState, StateError, Undo},
 };
 
 pub use crate::admission::{
@@ -2219,7 +2219,7 @@ impl Server {
             .content
             .request_type
             .as_ref()
-            .and_then(|request_type| self.config_state.rollback_for(request_type));
+            .and_then(|request_type| self.config_state.undo_for(request_type));
         let mut rollback = None;
         if let Err(e) = self.config_state.dispatch(&request.content) {
             if initial_replay {
@@ -2514,22 +2514,22 @@ impl Server {
 
     /// Queue a proxy response and restore the worker's persisted view when a
     /// single-plane runtime order was refused after `ConfigState::dispatch`.
-    fn finish_proxy_order(&mut self, rollback: &mut Option<Request>, response: WorkerResponse) {
+    fn finish_proxy_order(&mut self, rollback: &mut Option<Undo>, response: WorkerResponse) {
         if response.is_failure()
             && let Some(rollback) = rollback.take()
         {
             debug_assert!(
-                rollback.request_type.is_some(),
+                rollback.request.request_type.is_some(),
                 "a ConfigState rollback must carry one request"
             );
-            if let Err(error) = self.config_state.dispatch(&rollback) {
+            if let Err(error) = self.config_state.undo(&rollback) {
                 error!(
                     "Could not roll back worker config state after a proxy refused an order: {}",
                     error
                 );
             }
             debug_assert!(
-                rollback.request_type.is_some(),
+                rollback.request.request_type.is_some(),
                 "dispatching a rollback must not consume its request type"
             );
         }
@@ -9874,6 +9874,50 @@ mod remove_cluster_cascade_tests {
                 "a refused {protocol} removal must restore the complete stored frontend"
             );
         }
+    }
+
+    /// A listener added back gets the rules of its address in the order of the worker's
+    /// state, and the first `PRE` rule that matches answers. The worker refuses to remove
+    /// the first one while the listener is away: that rule stays ahead of the other one.
+    ///
+    /// TO SEE THIS RED: in `Server::finish_proxy_order`, give the inverse alone to the
+    /// state: `self.config_state.dispatch(&rollback.request)`.
+    #[test]
+    fn a_refused_frontend_removal_keeps_the_order_of_the_rules() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let rule = |hostname: &str| RequestHttpFrontend {
+            position: RulePosition::Pre.into(),
+            address,
+            ..http_front(None, hostname, "/")
+        };
+        let [ahead, behind] = ["protected.test", "*.test"].map(rule);
+        let mut server = bare_server();
+        for front in [&ahead, &behind] {
+            for add in [
+                RequestType::AddHttpFrontend(front.to_owned()),
+                RequestType::AddHttpsFrontend(front.to_owned()),
+            ] {
+                let stored = server.config_state.dispatch(&add.into());
+                stored.expect("the setup frontend must be stored");
+            }
+        }
+
+        for removal in [
+            RequestType::RemoveHttpFrontend(ahead.to_owned()),
+            RequestType::RemoveHttpsFrontend(ahead.to_owned()),
+        ] {
+            let responses = send(&mut server, "remove-ahead", removal);
+            let statuses: Vec<i32> = responses.iter().map(|response| response.status).collect();
+            assert_eq!(statuses, [ResponseStatus::Failure as i32], "{responses:?}");
+        }
+        let state = &server.config_state;
+        let http = state.http_fronts_in_replay_order(None);
+        let https = state.https_fronts_in_replay_order(None);
+        let http: Vec<&str> = http.map(|front| front.hostname.as_str()).collect();
+        let https: Vec<&str> = https.map(|front| front.hostname.as_str()).collect();
+        let expected = [ahead.hostname, behind.hostname];
+        assert_eq!(http, expected);
+        assert_eq!(https, expected);
     }
 
     /// A request-only inverse is safe only after the corresponding `Add`

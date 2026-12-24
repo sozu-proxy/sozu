@@ -40,7 +40,7 @@ use sozu_command_lib::{
     },
     ready::Ready,
     secret::ProtectedTransfer,
-    state::ConfigState,
+    state::{ConfigState, Undo},
     tags::ClusterTags,
 };
 
@@ -2414,9 +2414,9 @@ pub struct Server {
     startup_workers: HashSet<WorkerId>,
     /// The changes committed to `state` that no worker has answered yet, per
     /// object, so a revert of an unacknowledged order never runs ahead of a
-    /// newer order on the same object (`crates/bin/src/command/rollback.rs`). Not part
-    /// of a snapshot: a task restored by a main process upgrade holds no claim
-    /// and reverts on its own.
+    /// newer order on the same object (`crates/bin/src/command/rollback.rs`). The
+    /// upgrade of the main process hands it over with the tasks
+    /// (`RollbackLedger::snapshot`).
     pub(crate) rollbacks: RollbackLedger,
     /// Which requests that `command_allowed_uids` refuses write a line of the
     /// audit trail (`crates/bin/src/command/refusals.rs`). Not part of a
@@ -3053,10 +3053,10 @@ impl Server {
     pub(crate) fn claim_rollback(
         &mut self,
         request: &Request,
-        inverse: Option<Request>,
+        inverse: Option<Undo>,
     ) -> Option<RollbackTicket> {
         if let Some(inverse) = inverse {
-            return self.rollbacks.owe(inverse);
+            return self.rollbacks.owe_undo(inverse);
         }
         let request = request.request_type.as_ref()?;
         if let RequestType::RemoveCluster(cluster_id) = request {

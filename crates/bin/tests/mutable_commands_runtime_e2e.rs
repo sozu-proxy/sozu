@@ -2156,6 +2156,78 @@ fn http_frontend_and_listener_mutations_change_state_and_socket_behavior() {
     );
 }
 
+/// The first `PRE` rule that matches a request answers it. A worker cannot remove one
+/// while the listener is away: that rule still answers first once the listener is back,
+/// and on the worker that replaces this one.
+#[test]
+#[ignore = "process-level: removes a frontend while its listener is away, then replaces the worker"]
+fn a_frontend_that_no_worker_could_remove_still_answers_first() {
+    let (mut instance, _backend, listener_address, frontend) =
+        start_http_without_frontend(1, "removal-in-vain", "open");
+    let listener: SocketAddress = listener_address.into();
+    // A frontend without a cluster denies every request.
+    let denied = RequestHttpFrontend {
+        cluster_id: None,
+        position: RulePosition::Pre as i32,
+        ..frontend.to_owned()
+    };
+    let open = RequestHttpFrontend {
+        hostname: "*".to_owned(),
+        position: RulePosition::Pre as i32,
+        ..frontend
+    };
+    for rule in [&denied, &open] {
+        send_ok(&mut instance, RequestType::AddHttpFrontend(rule.to_owned()));
+    }
+    let assert_denied = |stage: &str| {
+        let answer = wait_until(stage, Duration::from_secs(10), || {
+            http_response(listener_address, HTTP_HOST)
+        });
+        assert!(answer.starts_with("HTTP/1.1 401"), "{stage}: {answer:?}");
+    };
+    assert_denied("with both rules");
+    let config = saved_http_listener(&mut instance, listener).expect("the listener");
+
+    send_ok(
+        &mut instance,
+        RequestType::DeactivateListener(DeactivateListener {
+            address: listener,
+            proxy: ListenerType::Http as i32,
+            to_scm: false,
+            interface: None,
+        }),
+    );
+    send_ok(
+        &mut instance,
+        RequestType::RemoveListener(RemoveListener {
+            address: listener,
+            proxy: ListenerType::Http as i32,
+            interface: None,
+        }),
+    );
+    let response = send_raw(
+        &mut instance.control,
+        RequestType::RemoveHttpFrontend(denied),
+        COMMAND_TIMEOUT,
+    );
+    assert_failure("RemoveHttpFrontend without a listener", &response);
+    send_ok(&mut instance, RequestType::AddHttpListener(config));
+    send_ok(
+        &mut instance,
+        RequestType::ActivateListener(ActivateListener {
+            address: listener,
+            proxy: ListenerType::Http as i32,
+            from_scm: false,
+            interface: None,
+        }),
+    );
+    assert_denied("once the listener is back");
+
+    let (worker_id, _) = worker_records(&mut instance)[0];
+    send_ok(&mut instance, RequestType::UpgradeWorker(worker_id));
+    assert_denied("on the next worker");
+}
+
 #[test]
 #[ignore = "process-level: occupies the listener port to force a real activation failure"]
 fn rejected_activate_listener_preserves_inactive_state_and_can_retry() {
