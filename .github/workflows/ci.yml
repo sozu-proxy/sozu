@@ -93,8 +93,8 @@ jobs:
   # │   benchmarks left out, so a change pays for it once: in the   │
   # │   merge queue, on the tree that lands.                        │
   # │                                                               │
-  # │   `short`  a pull request: the `msrv-full` cell and the jobs  │
-  # │            without a condition.                               │
+  # │   `short`  a pull request: the `msrv-full` cell, `lint` and   │
+  # │            the jobs without a condition.                      │
   # │   `full`   a merge group, a tag, and a push to `main` that no │
   # │            merge group tested.                                │
   # │   `none`   a push to `main` that the queue tested: the image, │
@@ -123,9 +123,10 @@ jobs:
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B — per-cell pipeline                                   │
-  # │   build → fmt(msrv) → doc(msrv) → lint(1.98.0) → test         │
+  # │   build → clippy(1.98.0) → test                               │
   # │   `pipeline` is the cell a pull request runs, `pipeline-full` │
-  # │   the eight others.                                           │
+  # │   the eight others. `lint` holds what one cell alone would    │
+  # │   run before its tests, so that a merge does not wait for it. │
   # └──────────────────────────────────────────────────────────────┘
   pipeline:
     name: ${{ matrix.cell }}
@@ -139,13 +140,13 @@ jobs:
       matrix:
         include:
           # `msrv-full` cell: full feature matrix (opentelemetry + splice
-          # + simd on top of default jemallocator). Hosts the
-          # workspace-wide fmt + doc steps; no bench. `msrv-bare` below
-          # is the bare-default baseline for feature-off breakage.
+          # + simd on top of default jemallocator). `lint` runs clippy
+          # with these flags; no bench. `msrv-bare` below is the
+          # bare-default baseline for feature-off breakage.
           - &msrv-full
             cell: msrv-full
             toolchain: '1.98.0'
-            flags: '--features opentelemetry,splice,simd'
+            flags: &msrv-full-flags '--features opentelemetry,splice,simd'
             experimental: false
             runner: ubuntu-latest
     steps: &pipeline-steps
@@ -171,15 +172,6 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
-
-      # rustfmt.toml uses the unstable `ignore = [...]` key, so the
-      # format check must run on nightly. Only the msrv-full cell
-      # hosts the fmt step (provider-agnostic, single run is enough).
-      - name: Install nightly rustfmt (msrv-full cell only)
-        if: matrix.cell == 'msrv-full'
-        run: |
-          rustup toolchain install nightly --profile minimal
-          rustup component add rustfmt --toolchain nightly
 
       - name: Cache cargo target
         id: rust-cache
@@ -213,105 +205,15 @@ jobs:
       - name: Build
         run: cargo build --locked ${{ matrix.flags }}
 
-      # Format and doc both run only on the msrv-full cell to avoid
-      # repeating provider-agnostic checks 5+ times in the matrix.
-      - name: Format check
-        if: matrix.cell == 'msrv-full'
-        run: cargo +nightly fmt --all -- --check
-
-      # `RUSTDOCFLAGS: -D warnings` is what makes this step a gate instead
-      # of a report. Without it rustdoc's diagnostics are emitted and then
-      # discarded by a green run: sozu#1482 took this exact command from 76
-      # warnings to 0, and every one of those 76 had been printed by a run
-      # that passed.
-      #
-      # What it guards: broken and private intra-doc links, bare URLs,
-      # redundant explicit links and invalid HTML in doc comments. The
-      # dominant form here is a `pub fn` whose docs link a target the reader
-      # cannot reach — `ConnectionH2` is publicly re-exported out of the
-      # private `mux::h2` module, so documentation on its public methods
-      # (`readable`) that links `Self::handle_read`, a private `fn`, is a
-      # `private_intra_doc_links` warning.
-      #
-      # Why a CLEAN merge reintroduces them: those fixes are doc-comment
-      # rewrites, so a branch forked before #1482 still carries the old
-      # text. On a hunk the other side never touched, git keeps the
-      # rewriting side — so the old links come back with ZERO conflicts and
-      # nothing for a reviewer to look at. Four branches forked before
-      # #1482 and touching `mux::h2` were each found to revert its fixes
-      # that way. Measured on one of them with `git merge-tree`, 13 links
-      # come back, naming `Self::handle_read`,
-      # `Self::flush_pending_control_frames`, `Self::poll_read_target`,
-      # `Self::enqueue_rst`, `Mux`, `h2_control_tx::H2ControlTx` and
-      # `h2_stream_table::H2StreamTable::collect_timed_out`. Every job on
-      # every one of them was green, because a warning is not a failure.
-      #
-      # Scope is deliberate on two axes. The `env:` is step-level, not
-      # job-wide: `cargo test` runs doctests through rustdoc, so a job-wide
-      # value would also gate the four test steps below. And the command is
-      # left byte-identical to what CI already ran:
-      # `--document-private-items` documents a far larger population and is
-      # NOT gated here.
-      - name: Build documentation
-        if: matrix.cell == 'msrv-full'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --all-features --locked
-
-      # `cargo doc --all-features` compiles every optional dependency into the
-      # shared `target`, including real-service test clients that the regular
-      # msrv-full test command does not enable. A lockfile cache miss starts
-      # this cell from an empty target, and retaining that documentation-only
-      # graph beside the later clippy and test artifacts exceeded the runner's
-      # 8Gi ephemeral-storage limit during `Test sozu-e2e`. The rustdoc gate is
-      # complete at this boundary; discard only the checkout-owned target and
-      # rebuild the actual matrix below. Cargo's registry/cache stays intact.
-      # The two bounded filesystem readings make future capacity changes
-      # attributable without a polling monitor or a wider cleanup.
-      - name: Measure and reset all-feature documentation target
-        if: matrix.cell == 'msrv-full'
-        run: |
-          du -sb target
-          df -B1 .
-          rm -rf -- target
-          test ! -e target
-          df -B1 .
-
-      # Lint runs on the 1.98.0 MSRV cell so feature-specific lints
-      # (e.g. only firing under `--features fips`) get caught.
+      # Lint runs on the 1.98.0 MSRV cells so feature-specific lints
+      # (e.g. only firing under `--features fips`) get caught. The `lint`
+      # job runs it for `msrv-full`, the longest cell.
       # Excluded on stable/beta/nightly because 1.95+ fires
       # `mismatched_lifetime_syntaxes` and a handful of other new
       # lints that have not been triaged across the workspace.
       - name: Lint (clippy)
-        if: matrix.toolchain == '1.98.0'
+        if: matrix.toolchain == '1.98.0' && matrix.cell != 'msrv-full'
         run: cargo clippy --all-targets --locked ${{ matrix.flags }} -- -D warnings
-
-      # The step above lints the dev profile only, where `debug_assertions` is
-      # on. An item used solely by `#[cfg(debug_assertions)]` code or by a
-      # `debug!`/`trace!` call, which release builds compile out, is dead or
-      # redundant in release and nothing reported it: on 2026-09-28
-      # `cargo clippy --all-targets --release -- -D warnings` failed on five
-      # such items in `crates/lib/src/protocol/mux/` and one `if_same_then_else` in
-      # `crates/bin/src/command/server.rs`. `debug_assertions` is orthogonal to the
-      # crypto provider, so one cell is enough.
-      #
-      # The step deletes `target/release` as soon as the lint passes. Its
-      # check artifacts weigh 0.90GB (`du -sb`, 1.93.1, these flags,
-      # CARGO_INCREMENTAL=0, line-tables-only), and kept they would add to the
-      # 5.46GB `target/` this cell reaches once the sozu-e2e tests are built,
-      # under the pod's 8Gi ephemeral-storage limit described at the top of
-      # this file. Kept, they got this cell's pod evicted during `Test
-      # sozu-e2e` ("Pod ephemeral local storage usage exceeds the total limit
-      # of containers 8Gi", 2026-09-28). Deleted here, the step peaks at
-      # 3.71GB, below the later test steps, and adds nothing to the cell's
-      # peak. Nothing else in this cell uses `target/release` (it runs no
-      # bench), and rust-cache therefore never stores it: every run re-checks
-      # the dependencies in release, about 55s, measured in CI and locally.
-      - name: Lint (clippy, release profile)
-        if: matrix.cell == 'msrv-full'
-        run: |
-          cargo clippy --all-targets --release --locked ${{ matrix.flags }} -- -D warnings
-          rm -rf target/release
 
       # `sozu-command-lib` was named in no workflow at all until this step:
       # CI tested `sozu-lib`, `sozu`, `sozu-e2e` and `sozu-sim`, and there is
@@ -364,10 +266,9 @@ jobs:
       # snapshots of every pane — are `#[cfg(feature = "tui")]`, and no matrix
       # cell's flags enable that feature, so the step above compiles them out.
       # A pane snapshot went stale unnoticed that way (sozu#1576). They run
-      # on the `msrv-full` cell only: that cell already resolves the `tui`
-      # dependencies for `cargo doc --all-features`, nothing in `top` varies by
-      # crypto provider, and `--lib` keeps the extra cost to one build of the
-      # `sozu` library test binary.
+      # on the `msrv-full` cell only: nothing in `top` varies by crypto
+      # provider, and `--lib` keeps the extra cost to one build of the `sozu`
+      # library test binary.
       - name: Test sozu top (unit and snapshot tests)
         if: matrix.cell == 'msrv-full'
         run: cargo test -p sozu --locked ${{ matrix.flags }} --features tui --lib --verbose
@@ -407,11 +308,10 @@ jobs:
           cargo test -p sozu --locked ${{ matrix.flags }} --test process_affinity_e2e -- --ignored
 
       # `sozu_top_e2e` adds the `tui` feature, so it runs on the `msrv-full`
-      # cell only: that cell already resolves `tui` for `cargo doc
-      # --all-features`, and one extra build of the `sozu` binary with it
-      # covers the TUI's entry point. No controlling terminal is needed:
-      # `sozu top --snapshot` takes no terminal control and renders
-      # fixed-size frames to stdout (sozu#1574).
+      # cell only, after the step above that built the `tui` dependencies: one
+      # extra build of the `sozu` binary with it covers the TUI's entry point.
+      # No controlling terminal is needed: `sozu top --snapshot` takes no
+      # terminal control and renders fixed-size frames to stdout (sozu#1574).
       - name: Test sozu top (process-level e2e)
         if: matrix.cell == 'msrv-full'
         run: cargo test -p sozu --locked ${{ matrix.flags }} --features tui --test sozu_top_e2e -- --include-ignored
@@ -524,6 +424,94 @@ jobs:
             experimental: true
             runner: ubuntu-latest
     steps: *pipeline-steps
+
+  # `lint` is what the `msrv-full` cell used to run before its first test:
+  # the format check, clippy with its flags, clippy in release and the
+  # documentation. On 2026-12-24 they took 187 s of the 964 s of that cell, the
+  # longest job of a merge group. The other 1.98.0 cells keep their own clippy
+  # step, because their features select other code.
+  #
+  # No cache: only a push to `main` saves one, and this job does not run on
+  # the push of a merge that the queue tested.
+  lint:
+    name: Lint and documentation
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      FLAGS: *msrv-full-flags
+    steps:
+      - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler cmake
+
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install rust 1.98.0
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      # rustfmt.toml uses the unstable `ignore = [...]` key, so the
+      # format check must run on nightly.
+      - name: Install nightly rustfmt
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup component add rustfmt --toolchain nightly
+
+      - name: Format check
+        run: cargo +nightly fmt --all -- --check
+
+      - name: Lint (clippy)
+        run: cargo clippy --all-targets --locked $FLAGS -- -D warnings
+
+      # The step above lints the dev profile only, where `debug_assertions` is
+      # on. An item used solely by `#[cfg(debug_assertions)]` code or by a
+      # `debug!`/`trace!` call, which release builds compile out, is dead or
+      # redundant in release and nothing reported it: on 2026-09-28
+      # `cargo clippy --all-targets --release -- -D warnings` failed on five
+      # such items in `crates/lib/src/protocol/mux/` and one `if_same_then_else` in
+      # `crates/bin/src/command/server.rs`. `debug_assertions` is orthogonal to the
+      # crypto provider, so one set of flags is enough.
+      - name: Lint (clippy, release profile)
+        run: cargo clippy --all-targets --release --locked $FLAGS -- -D warnings
+
+      # `RUSTDOCFLAGS: -D warnings` is what makes this step a gate instead
+      # of a report. Without it rustdoc's diagnostics are emitted and then
+      # discarded by a green run: sozu#1482 took this exact command from 76
+      # warnings to 0, and every one of those 76 had been printed by a run
+      # that passed.
+      #
+      # What it guards: broken and private intra-doc links, bare URLs,
+      # redundant explicit links and invalid HTML in doc comments. The
+      # dominant form here is a `pub fn` whose docs link a target the reader
+      # cannot reach — `ConnectionH2` is publicly re-exported out of the
+      # private `mux::h2` module, so documentation on its public methods
+      # (`readable`) that links `Self::handle_read`, a private `fn`, is a
+      # `private_intra_doc_links` warning.
+      #
+      # Why a CLEAN merge reintroduces them: those fixes are doc-comment
+      # rewrites, so a branch forked before #1482 still carries the old
+      # text. On a hunk the other side never touched, git keeps the
+      # rewriting side — so the old links come back with ZERO conflicts and
+      # nothing for a reviewer to look at. Four branches forked before
+      # #1482 and touching `mux::h2` were each found to revert its fixes
+      # that way. Measured on one of them with `git merge-tree`, 13 links
+      # come back, naming `Self::handle_read`,
+      # `Self::flush_pending_control_frames`, `Self::poll_read_target`,
+      # `Self::enqueue_rst`, `Mux`, `h2_control_tx::H2ControlTx` and
+      # `h2_stream_table::H2StreamTable::collect_timed_out`. Every job on
+      # every one of them was green, because a warning is not a failure.
+      #
+      # `--document-private-items` documents a far larger population and is
+      # NOT gated here.
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --all-features --locked
 
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group B'' — Criterion benches, one job per crypto provider    │
@@ -980,7 +968,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      # 1.98.0, like the `Lint (clippy)` step of `pipeline`: newer toolchains
+      # 1.98.0, like the `Lint (clippy)` step of `lint`: newer toolchains
       # fire additional untriaged lints across the workspace, and these
       # crates have never been through a `-D warnings` gate at all.
       - name: Install rust 1.98.0
@@ -1064,21 +1052,13 @@ jobs:
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘
   fuzz:
-    name: Fuzz (${{ matrix.part }}, nightly)
+    name: Fuzz (nightly)
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
-    # Two machines rather than one: in a single job the four targets took 26
-    # minutes, longer than any cell, and a merge waits for the longest job.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: H2
-            targets: fuzz_frame_parser fuzz_hpack_decoder
-          - part: UDP and TCP
-            targets: fuzz_udp_flow fuzz_tcp_clienthello
+    env:
+      TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -1100,27 +1080,47 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --locked
 
-      # Budget: 2 × 300 s of fuzzing, plus 4 min 30 s for the first
-      # `cargo +nightly fuzz run` to build the proxy with the sanitizer and a
-      # few seconds for the second. cargo-fuzz writes crash artefacts to
-      # `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
+      # The first target builds the proxy with the sanitizer, about 4 min 30 s;
+      # each of the others adds a few seconds.
+      - name: Build the targets
+        run: |
+          for target in $TARGETS; do
+            cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
+          done
+
+      # A target keeps one CPU busy, so the four run at the same time: one
+      # after the other they took 20 minutes, more than any cell, and a merge
+      # waits for the longest job. Each line of the log starts with its target.
+      # A target that finds a crash does not stop the others. cargo-fuzz writes
+      # crash artefacts to `crates/testing/fuzz/artifacts/<target>/`, picked up
+      # by the upload step.
       #
       # `-close_fd_mask=1` drops what the targets print on stdout: the code of
       # the proxy logs there each input it refuses, 2.1 GB per run for the
       # frame parser alone. libFuzzer and a panic write on stderr.
-      - name: Fuzz ${{ matrix.targets }} (300s each)
-        env:
-          TARGETS: ${{ matrix.targets }}
+      - name: Fuzz the targets (300 s each)
         run: |
+          set -o pipefail
+          declare -A running
           for target in $TARGETS; do
-            cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300
+            (cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
+              | sed -u "s/^/$target: /") &
+            running[$target]=$!
           done
+          failed=""
+          for target in $TARGETS; do
+            wait "${running[$target]}" || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::these targets failed:$failed"
+            exit 1
+          fi
 
       - name: Upload fuzz crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: fuzz-crashes-${{ strategy.job-index }}
+          name: fuzz-crashes
           path: crates/testing/fuzz/artifacts
           retention-days: 14
 
@@ -1863,6 +1863,7 @@ jobs:
       - plan
       - pipeline
       - pipeline-full
+      - lint
       - criterion
       - proc-observer-e2e
       - proc-observer-full
@@ -1899,7 +1900,7 @@ jobs:
             && 'criterion build-bombardier build-lagging_server build-bench-logger bench-bombardier bench-logs' || '' }}
             ${{ github.event_name == 'pull_request' && 'pipeline-full proc-observer-full fuzz build-sozu dockerhub' || '' }}
             ${{ github.event_name == 'push' && needs.plan.outputs.tests == 'none'
-            && 'pipeline pipeline-full proc-observer-full fuzz parity-tests' || '' }}
+            && 'pipeline pipeline-full lint proc-observer-full fuzz parity-tests' || '' }}
             ${{ startsWith(github.ref, 'refs/tags/') && 'dockerhub' || '' }}
         run: .github/scripts/merge_gate.sh .github/workflows/ci.yml
 ...
