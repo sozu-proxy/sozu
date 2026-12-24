@@ -85,7 +85,7 @@ const TRAILERS: [(&str, &str); 7] = [
 ];
 /// What HTTP/2 refuses, most of the time: in the head of a request, in that of a
 /// response, and in any field block.
-const WRONG_IN_A_REQUEST: [(&str, &str); 15] = [
+const WRONG_IN_A_REQUEST: [(&str, &str); 16] = [
     (":method", "G(T"),
     (":method", "CONNECT"),
     (":method", ""),
@@ -100,6 +100,7 @@ const WRONG_IN_A_REQUEST: [(&str, &str); 15] = [
     (":status", "200"),
     ("host", "other"),
     ("host", "a:81"),
+    ("host", "a\x01"),
     ("cookie", "a=\x01"),
 ];
 const WRONG_IN_A_RESPONSE: [(&str, &str); 7] = [
@@ -318,7 +319,10 @@ impl Draft {
                     // As in a request made from HTTP/1.1 (RFC 7540 §8.1.2.3).
                     block.retain(|(name, _)| !name.is(":authority"));
                 }
-                block.push(("host".into(), draw_host(authority(start), rng)));
+                // RFC 9112 §3.2: a second one is wrong, be it the same or not.
+                for _ in 0..=usize::from(rng.chance(1, 8)) {
+                    block.push(("host".into(), draw_host(authority(start), rng)));
+                }
             }
             let is_sized = match start {
                 Start::Response(100..=199 | 204) => rng.chance(1, 8),

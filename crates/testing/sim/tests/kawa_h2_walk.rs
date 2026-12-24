@@ -129,6 +129,7 @@ const LOST_TRAILERS: &str = "HTTP/1.1 has no place for trailers";
 const DISCARDED: &str = "a response to HEAD has a body, which is discarded";
 const NO_LENGTH: &str = "a Content-Length is removed from a head that has none";
 const HOST_ALONE: &str = "a Host says where a request goes";
+const TWO_HOSTS: &str = "a request with two Host is refused";
 const EDITS_WAIT: &str = "edits wait behind an interim head";
 const TRAILERS_THERE: &str = "a head is edited in front of its trailers";
 const NO_ROOM: &str = "a head is larger than the room there is";
@@ -707,6 +708,8 @@ impl Verdict {
         let has = |wanted| fields.iter().any(|(name, _)| name.is(wanted));
         let is_host_alone = has(":method") && has("host") && !has(":authority");
         sometimes!(is_host_alone && !is_refused, HOST_ALONE);
+        let hosts = fields.iter().filter(|(name, _)| name.is("host")).count();
+        sometimes!(why == Some(Why::Host) && hosts > 1, TWO_HOSTS);
 
         let is_wrong_alone = is_refused && why.is_none();
         if is_wrong_alone {
@@ -2190,6 +2193,7 @@ impl Model for Proxy {
                 DISCARDED,
                 NO_LENGTH,
                 HOST_ALONE,
+                TWO_HOSTS,
                 EDITS_WAIT,
                 TRAILERS_THERE,
                 NO_ROOM,

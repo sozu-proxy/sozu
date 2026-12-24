@@ -22,6 +22,10 @@
 //! 5. The buffer keeps what a [`Store`] names and what is not parsed yet. It
 //!    moves that to the front when more than half of it is free, or all of it,
 //!    or when it is full and nothing waits to leave.
+//! 6. The proxy forwards nothing of the connection that a message came on, and
+//!    never offers h2c (RFC 9110 §7.6.1, RFC 9113 §3.1). It knows whether a
+//!    request asks for another protocol, and whether a `101` agrees to one that
+//!    was offered (RFC 9110 §7.8).
 //!
 //! # How it is driven
 //!
@@ -45,7 +49,16 @@ use std::{
 
 use kawa::{
     AsBuffer, Block, BlockConverter, BodySize, Buffer, Chunk, Flags, Kawa, OutBlock, Pair,
-    ParsingPhase, StatusLine, Store, Version, h1, h1::ParserCallbacks,
+    ParsingPhase, StatusLine, Store, Version,
+    h1::{
+        self, ParserCallbacks,
+        connection::{
+            MAX_UPGRADE_OFFER_NAMES, keeps_connection_line, lists_field,
+            merge_connection_options_into_close, record_upgrade_offer, requests_upgrade,
+            strip_connection_nominated_fields, strip_h2c_upgrade,
+            switches_only_to_offered_protocols,
+        },
+    },
 };
 use moonpool_walk::{Cx, Model, Phase, Rng, Walk, sometimes};
 use sozu_sim::{
@@ -88,6 +101,16 @@ const TRAILERS: &str = "a message ends with trailers";
 const NO_HOST: &str = "a request without a Host is forwarded";
 const TWO_FRAMINGS: &str = "a Transfer-Encoding overrides a Content-Length";
 const EMPTY_CODING: &str = "the empty codings of a response are left out";
+const NAMED: &str = "a field goes with the option that names it";
+const FRAMING_NAMED: &str = "an option names the framing, which stays";
+const COOKIES_NAMED: &str = "an option names the cookies";
+const H2C: &str = "an upgrade to h2c is withdrawn";
+const NOT_H2C: &str = "another protocol stays without h2c";
+const ASKED: &str = "a request asks for another protocol";
+const MANY: &str = "a request offers more protocols than are kept";
+const AGREED: &str = "a response agrees to a protocol that was offered";
+const NOT_OFFERED: &str = "a response names a protocol that was not offered";
+const MISSPELT: &str = "a response names an offered protocol in no form of one";
 const REFUSALS: [(Why, &str); 13] = [
     (Why::Method, "a method is refused"),
     (Why::Target, "a target is refused"),
@@ -209,7 +232,19 @@ enum Edit {
     /// Add a field that names the bytes of another store: the `Host` of a
     /// request, or the status of a response.
     Quote(&'static str),
+    /// Remove what the options of `Connection` name, but [`OWN`].
+    Strip,
+    /// Remove the offer of h2c from a request.
+    Withdraw,
+    /// Say that the connection closes, and that it keeps its protocol or not.
+    Close { refuses_upgrade: bool },
 }
+
+/// The connection options that the proxy acts on itself.
+const OWN: [&str; 3] = ["close", "keep-alive", "upgrade"];
+
+/// What the proxy offered, for a response to agree to.
+const OFFER: &str = "websocket,b,";
 
 impl Edit {
     fn draw(rng: &mut Rng) -> Vec<Self> {
@@ -219,12 +254,17 @@ impl Edit {
         let value = |rng: &mut Rng| *rng.pick(&values).expect("not empty");
         let edits = rng.below(4);
         (0..edits)
-            .map(|_| match rng.below(6) {
+            .map(|_| match rng.below(12) {
                 0 => Edit::Drop(name(rng)),
                 1 => Edit::Set(name(rng), value(rng)),
                 2 => Edit::Add(name(rng), value(rng), rng.below(3)),
                 3 => Edit::Forget(rng.pick(&["a", "b", ""]).expect("not empty")),
                 4 => Edit::Capture(name(rng)),
+                5 | 6 => Edit::Strip,
+                7 | 8 => Edit::Withdraw,
+                9 | 10 => Edit::Close {
+                    refuses_upgrade: rng.chance(1, 2),
+                },
                 // Not one of `names`: to change a quote would change what it
                 // quotes.
                 _ => Edit::Quote("X-Quote"),
@@ -267,18 +307,222 @@ impl Edit {
                 };
                 head.extend(quoted.map(|value| Part::Field((*name).into(), value)));
             }
+            Edit::Strip => strip(head),
+            // A response offers nothing.
+            Edit::Withdraw if matches!(head[0], Part::Response { .. }) => {}
+            Edit::Withdraw => {
+                head.retain(|part| !is_field(part, "http2-settings"));
+                let had_h2c = listed(head, "upgrade").any(|protocol| name_of(protocol).is("h2c"));
+                if had_h2c {
+                    let is_kept = |protocol: &[u8]| !name_of(protocol).is("h2c");
+                    replace(head, "Upgrade", is_kept, None);
+                }
+                // Nothing is left to ask for: neither is the option that asks.
+                let is_over = had_h2c && listed(head, "upgrade").next().is_none();
+                sometimes!(is_over, H2C);
+                sometimes!(had_h2c && !is_over, NOT_H2C);
+                let is_kept = |option: &[u8]| {
+                    let option = Text::from(option);
+                    !option.is("http2-settings") && !(is_over && option.is("upgrade"))
+                };
+                if !listed(head, "connection").all(is_kept) {
+                    replace(head, "Connection", is_kept, None);
+                }
+            }
+            Edit::Close { refuses_upgrade } => {
+                if *refuses_upgrade {
+                    head.retain(|part| !is_field(part, "upgrade"));
+                }
+                let is_kept = |option: &[u8]| {
+                    let option = Text::from(option);
+                    let is_told = option.is("keep-alive") || option.is("close");
+                    !is_told && !(*refuses_upgrade && option.is("upgrade"))
+                };
+                replace(head, "Connection", is_kept, Some("close"));
+            }
+        }
+    }
+}
+
+fn is_field(part: &Part, name: &str) -> bool {
+    matches!(part, Part::Field(other, _) if other.is(name))
+}
+
+/// The elements of a list (RFC 9110 §5.6.1).
+fn elements(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let elements = list.split(|byte| *byte == b',').map(<[u8]>::trim_ascii);
+    elements.filter(|element| !element.is_empty())
+}
+
+/// The elements of all the fields of this name.
+fn listed<'a>(head: &'a [Part], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    let lists = head.iter().filter_map(move |part| match part {
+        Part::Field(other, list) if other.is(name) => Some(elements(list)),
+        _ => None,
+    });
+    lists.flatten()
+}
+
+/// Put one field in the place of all those of this name, with the elements to
+/// keep and a last one, or none if there is nothing to say.
+fn replace(head: &mut Vec<Part>, name: &str, is_kept: impl Fn(&[u8]) -> bool, last: Option<&str>) {
+    let kept = listed(head, name).filter(|element| is_kept(element));
+    let kept: Vec<_> = kept.chain(last.map(str::as_bytes)).collect();
+    let list = Text(kept.join(&b", "[..]));
+    head.retain(|part| !is_field(part, name));
+    if !list.is_empty() {
+        head.push(Part::Field(name.into(), list));
+    }
+}
+
+/// RFC 9110 §7.6.1: an intermediary removes the fields that `Connection` names,
+/// and `Connection` itself, or replaces it with its own options. Those that
+/// frame the message are not for a peer to remove.
+fn strip(head: &mut Vec<Part>) {
+    let is_own = |option: &&[u8]| OWN.iter().any(|own| Text::from(*option).is(own));
+    let mut named = Vec::new();
+    head.retain_mut(|part| match part {
+        Part::Field(name, list) if name.is("connection") => {
+            let (own, others): (Vec<_>, Vec<_>) = elements(list).partition(is_own);
+            let is_kept = !own.is_empty();
+            if !others.is_empty() {
+                named.extend(others.into_iter().map(|name| name.to_ascii_lowercase()));
+                *list = Text(own.join(&b", "[..]));
+            }
+            is_kept
+        }
+        _ => true,
+    });
+    let is_named = |name: &Text| named.contains(&name.to_ascii_lowercase());
+    let frames = |name: &Text| name.is("content-length") || name.is("transfer-encoding");
+    head.retain(|part| match part {
+        Part::Field(name, _) if frames(name) => {
+            sometimes!(is_named(name), FRAMING_NAMED);
+            true
+        }
+        Part::Field(name, _) if name.is("connection") => true,
+        Part::Field(name, _) => {
+            sometimes!(is_named(name), NAMED);
+            !is_named(name)
+        }
+        Part::Cookies(_) => {
+            sometimes!(is_named(&"cookie".into()), COOKIES_NAMED);
+            !is_named(&"cookie".into())
+        }
+        _ => true,
+    });
+}
+
+/// RFC 9110 §7.8: `protocol = protocol-name [ "/" protocol-version ]`.
+fn name_of(protocol: &[u8]) -> Text {
+    let name = protocol.split(|byte| *byte == b'/').next();
+    name.unwrap_or_default().trim_ascii().into()
+}
+
+/// RFC 9110 §5.6.2.
+fn is_token(text: &[u8]) -> bool {
+    let is_tchar = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
+    !text.is_empty() && text.iter().all(is_tchar)
+}
+
+/// What a head says of another protocol (RFC 9110 §7.8).
+#[derive(Debug, PartialEq)]
+enum Upgrade {
+    /// Whether a request asks for one, and which ones it names, whether it does
+    /// or not.
+    Request { asks: bool, offer: Text },
+    /// Whether a response names one, and none but those of [`OFFER`].
+    Response { agrees: bool },
+}
+
+impl Upgrade {
+    fn of(head: &[Part]) -> Self {
+        if let Part::Response { .. } = head[0] {
+            let is_offered = |name: Text| {
+                let mut offered = elements(OFFER.as_bytes());
+                offered.any(|offered| offered.eq_ignore_ascii_case(&name))
+            };
+            let is_protocol =
+                |protocol: &[u8]| protocol.splitn(2, |byte| *byte == b'/').all(is_token);
+            let named: Vec<_> = listed(head, "upgrade").collect();
+            let are_offered = named.iter().all(|named| is_offered(name_of(named)));
+            let are_protocols = named.iter().all(|named| is_protocol(named));
+            let agrees = !named.is_empty() && are_offered && are_protocols;
+            sometimes!(agrees, AGREED);
+            sometimes!(!are_offered, NOT_OFFERED);
+            sometimes!(are_offered && !are_protocols, MISSPELT);
+            return Upgrade::Response { agrees };
+        }
+        let mut offer: Vec<Text> = Vec::new();
+        let mut is_other = false;
+        for name in listed(head, "upgrade").map(name_of) {
+            is_other |= !name.is("h2c");
+            let is_known = |known: &Text| known.0.eq_ignore_ascii_case(&name);
+            if is_token(&name) && !name.is("h2c") && !offer.iter().any(is_known) {
+                offer.push(name);
+            }
+        }
+        sometimes!(offer.len() > MAX_UPGRADE_OFFER_NAMES, MANY);
+        offer.truncate(MAX_UPGRADE_OFFER_NAMES);
+        let is_named = listed(head, "connection").any(|option| Text::from(option).is("upgrade"));
+        let is_new = matches!(head[0], Part::Request { minor: 1, .. });
+        let asks = is_new && is_other && is_named;
+        sometimes!(asks, ASKED);
+        let offer = offer.into_iter().flat_map(|name| [name.0, b",".to_vec()]);
+        Upgrade::Request {
+            asks,
+            offer: Text(offer.flatten().collect()),
+        }
+    }
+
+    /// The same, as `kawa` answers it.
+    fn read(head: &Kawa<Memory>) -> Self {
+        if head.kind == kawa::Kind::Response {
+            let agrees = switches_only_to_offered_protocols(head, OFFER.as_bytes());
+            return Upgrade::Response { agrees };
+        }
+        let mut offer = b"what an older request offered".to_vec();
+        record_upgrade_offer(head, &mut offer);
+        Upgrade::Request {
+            asks: requests_upgrade(head),
+            offer: Text(offer),
         }
     }
 }
 
 /// The edits, as a caller of `kawa` makes them.
-struct Editor<'a>(&'a [Edit]);
+struct Editor<'a> {
+    edits: &'a [Edit],
+    /// What the edited head says of another protocol.
+    upgrade: Option<Upgrade>,
+}
+
+impl<'a> Editor<'a> {
+    fn new(edits: &'a [Edit]) -> Self {
+        Editor {
+            edits,
+            upgrade: None,
+        }
+    }
+}
 
 impl ParserCallbacks<Memory> for Editor<'_> {
     fn on_headers(&mut self, kawa: &mut Kawa<Memory>) {
-        for edit in self.0 {
+        for edit in self.edits {
             let buffer = kawa.storage.mut_buffer();
             match edit {
+                Edit::Strip => {
+                    let is_own = |option: &[u8]| OWN.iter().any(|own| Text::from(option).is(own));
+                    let is_foreign = |options: &[u8]| !keeps_connection_line(options, is_own);
+                    if lists_field(kawa, b"connection", is_foreign) {
+                        strip_connection_nominated_fields(kawa, is_own);
+                    }
+                }
+                Edit::Withdraw if kawa.kind == kawa::Kind::Response => {}
+                Edit::Withdraw => strip_h2c_upgrade(kawa),
+                Edit::Close { refuses_upgrade } => {
+                    merge_connection_options_into_close(kawa, *refuses_upgrade);
+                }
                 Edit::Drop(name) | Edit::Set(name, _) | Edit::Capture(name) => {
                     for block in &mut kawa.blocks {
                         let Block::Header(header) = block else {
@@ -335,6 +579,7 @@ impl ParserCallbacks<Memory> for Editor<'_> {
                 }
             }
         }
+        self.upgrade = Some(Upgrade::read(kawa));
     }
 }
 
@@ -820,6 +1065,7 @@ impl Proxy {
         let head = message.map(|message| {
             let mut parts = head_of(&message, came);
             forward(&mut parts, &self.edits);
+            let upgrade = Upgrade::of(&parts);
             sometimes!(
                 matches!(parts[0], Part::Request { host: None, .. }),
                 NO_HOST
@@ -831,7 +1077,9 @@ impl Proxy {
 
             let mut kawa = empty(self.kind, came.len());
             fill(&mut kawa, came);
-            h1::parse(&mut kawa, &mut Editor(&self.edits));
+            let mut editor = Editor::new(&self.edits);
+            h1::parse(&mut kawa, &mut editor);
+            assert_eq!(editor.upgrade, Some(upgrade), "another protocol");
             if self.closed {
                 close(&mut kawa);
             }
@@ -903,7 +1151,7 @@ impl Proxy {
         self.to += count;
         cx.record(Event::Read(count));
         if self.tunnel.is_none() {
-            h1::parse(&mut self.kawa, &mut Editor(&self.edits));
+            h1::parse(&mut self.kawa, &mut Editor::new(&self.edits));
             self.ask();
         }
     }
@@ -1357,6 +1605,16 @@ impl Model for Proxy {
                 NO_HOST,
                 TWO_FRAMINGS,
                 EMPTY_CODING,
+                NAMED,
+                FRAMING_NAMED,
+                COOKIES_NAMED,
+                H2C,
+                NOT_H2C,
+                ASKED,
+                MANY,
+                AGREED,
+                NOT_OFFERED,
+                MISSPELT,
             ];
             sites.extend(REFUSALS.map(|(_, site)| site));
             sites
@@ -1579,7 +1837,7 @@ impl Peer<'_> {
         let mut fields = Vec::new();
         let hosts = match self.rng.below(16) {
             0 | 1 => 0,
-            2 if !matches!(self.odd, Odd::Never) => 2,
+            2 | 3 if !matches!(self.odd, Odd::Never) => 2,
             _ => 1,
         };
         for _ in 0..hosts {
@@ -1658,11 +1916,73 @@ impl Peer<'_> {
             );
             fields.push((name, value.to_owned()));
         }
+        if self.rng.chance(1, 4) {
+            self.upgrade(&mut fields);
+        }
         for last in (1..fields.len()).rev() {
             let other = self.rng.index(last + 1).expect("not empty");
             fields.swap(last, other);
         }
         fields
+    }
+
+    /// What says how the connection goes on.
+    fn upgrade(&mut self, fields: &mut Vec<(&'static str, String)>) {
+        const OPTIONS: [&str; 12] = [
+            "Upgrade",
+            "upgrade",
+            "close",
+            "Keep-Alive",
+            "HTTP2-Settings",
+            "x-a",
+            "VIA",
+            "cookie",
+            "Content-Length",
+            "transfer-encoding",
+            "host",
+            "",
+        ];
+        const PROTOCOLS: [&str; 11] = [
+            "websocket",
+            "WebSocket/13",
+            "b/",
+            "b/1/2",
+            "h2c",
+            "H2C/1 ",
+            "h2c-14",
+            "TLS/1.0, b",
+            "",
+            "c,d,e,f,g,h",
+            "i /1",
+        ];
+        let lists = [
+            (
+                "Connection",
+                &OPTIONS[..],
+                &["a b", "connection", "\"x-a\""][..],
+            ),
+            (
+                "Upgrade",
+                &PROTOCOLS[..],
+                &["\"h2c\"", "h2c;q=1", "/1", "é"][..],
+            ),
+        ];
+        // One line with one element, more often than not.
+        let lines = [0, 1, 1, 1, 2];
+        let sizes = [0, 1, 1, 1, 1, 2, 3, 4];
+        for (name, usual, odd) in lists {
+            for _ in 0..*self.rng.pick(&lines).expect("not empty") {
+                let mut list = String::new();
+                for _ in 0..*self.rng.pick(&sizes).expect("not empty") {
+                    list += self.pick(usual, odd);
+                    list += self.pick(&[",", ", ", " ,\t"], &[" "]);
+                }
+                fields.push((name, list));
+            }
+        }
+        if self.rng.chance(1, 4) {
+            fields.push(("HTTP2-Settings", "AAMAAABkAARAAAAAAAIAAAAA".to_owned()));
+        }
     }
 
     fn field(&mut self, name: &str, value: &str) {
