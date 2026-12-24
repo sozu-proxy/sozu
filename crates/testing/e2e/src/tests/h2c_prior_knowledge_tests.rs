@@ -24,10 +24,14 @@
 //! 6. [`test_h2c_preface_rejected_without_prior_knowledge`] — knob off (the
 //!    default), the preface is answered `400 Bad Request`, as before the knob
 //!    existed.
+//! 7. [`test_h2c_reset_while_a_response_waits_for_its_window`] — knob on, a
+//!    client that resets its connection before it lets a response through takes
+//!    its session with it.
 
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    os::fd::AsRawFd,
     thread,
     time::{Duration, Instant},
 };
@@ -52,7 +56,12 @@ use crate::{
 };
 
 use super::{
-    h2_utils::{H2_FRAME_SETTINGS, H2Frame, parse_h2_frames, read_all_available},
+    h2_security_session::set_linger_zero,
+    h2_utils::{
+        H2_FRAME_DATA, H2_FRAME_HEADERS, H2_FRAME_SETTINGS, H2Frame, parse_h2_frames,
+        read_all_available,
+    },
+    silent_connection_tests::{await_metric, query_metric},
     tests::create_local_address,
 };
 
@@ -439,6 +448,69 @@ fn test_h2c_preface_rejected_without_prior_knowledge() {
             2,
             "h2c prior knowledge off: the preface is still answered 400",
             try_h2c_preface_rejected_without_prior_knowledge,
+        ),
+        State::Success
+    );
+}
+
+/// `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.5.2).
+const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
+
+/// The client opens no window for the body of the response, so the worker
+/// writes nothing to it after the reset, and learns from no write that the
+/// client is gone.
+fn try_h2c_reset_while_a_response_waits_for_its_window() -> State {
+    let (mut worker, backend, front_address) = setup("H2C-RESET", Some(true), false, false);
+
+    let mut client = TcpStream::connect(front_address).expect("connect to sozu");
+    let mut wire = PREFACE.to_vec();
+    wire.extend(H2Frame::settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]).encode());
+    // GET http://localhost/
+    let mut request = vec![0x82, 0x84, 0x86, 0x41, 9];
+    request.extend_from_slice(b"localhost");
+    wire.extend(H2Frame::headers(1, request, true, true).encode());
+    client.write_all(&wire).expect("send the request");
+    let of_the_response = |received: &[u8], frame_type: u8| {
+        parse_h2_frames(received)
+            .iter()
+            .any(|(kind, _, stream_id, _)| *kind == frame_type && *stream_id == 1)
+    };
+    let received = read_until(&mut client, EXCHANGE_BUDGET, |received| {
+        of_the_response(received, H2_FRAME_HEADERS)
+    });
+    let body_waits =
+        of_the_response(&received, H2_FRAME_HEADERS) && !of_the_response(&received, H2_FRAME_DATA);
+    set_linger_zero(client.as_raw_fd());
+    drop(client);
+
+    let sessions = await_metric(
+        &mut worker,
+        "client.connections",
+        Duration::from_secs(2),
+        |sessions| sessions == 0,
+    );
+    let spins = query_metric(&mut worker, "http.infinite_loop.error");
+    println!("H2C-RESET: body_waits={body_waits} sessions={sessions:?} spins={spins:?}");
+
+    let stopped = teardown(worker, backend);
+    if body_waits && sessions == Some(0) && spins == Some(0) && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+/// TO SEE THIS RED: in `Mux::delay_close_for_frontend_flush`
+/// (`crates/lib/src/protocol/mux/mod.rs`), drop the `Mux::client_is_gone`
+/// check. The loop of the session reaches its limit once, and the session is
+/// still there two seconds later.
+#[test]
+fn test_h2c_reset_while_a_response_waits_for_its_window() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "h2c prior knowledge: a client that resets behind its closed window leaves no session",
+            try_h2c_reset_while_a_response_waits_for_its_window,
         ),
         State::Success
     );
