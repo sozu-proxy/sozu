@@ -807,13 +807,20 @@ StreamState:     Idle  → Link → Linked(Token) → Unlinked → Recycle
   unless `EAGAIN`), and Envoy closes on data received with no active request
   (`CodecClient::onData`).
 
+  A response with both `Content-Length` and `Transfer-Encoding` holds that window
+  open: a proxy on its way may read it as longer than Sōzu does, and still have
+  the rest of it to relay when the next request is written. Its connection is
+  closed instead of pooled, whatever the socket holds, and not counted
+  (`HttpContext::on_content_length_overridden`,
+  `crates/lib/src/protocol/kawa_h1/LIFECYCLE.md` §2.1).
+
   Pinned by `a_backend_that_sent_bytes_past_its_response_is_not_pooled` and
   `a_pooled_connection_reports_what_its_backend_sent_while_idle` (`h1.rs`;
   both read the counter, and the first also holds the zero-system-call
   column), `only_a_408_status_line_is_read_as_a_timeout_notice` (`h1.rs`),
   `an_idle_backend_that_sends_bytes_is_closed_before_a_request_can_read_them`
   (`mod.rs`), `a_pooled_connection_with_unexamined_input_is_never_reused`
-  (`router.rs`), and the four e2e tests of
+  (`router.rs`), and the six e2e tests of
   `crates/testing/e2e/src/tests/h1_backend_unsolicited_data_tests.rs`, where an HTTP/1.1 and
   an HTTP/2 client were answered `POISON` for their next request before the
   change.

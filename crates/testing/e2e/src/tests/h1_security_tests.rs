@@ -4479,6 +4479,98 @@ fn test_h1_unframed_request_then_auth_gated_cluster_tls() {
 }
 
 // =========================================================================
+// Test: a request with two framings is the last one of its connection
+//
+// A request may carry both `Content-Length` and `Transfer-Encoding`. RFC 9112
+// §6.1 lets a server refuse it, or read it by its `Transfer-Encoding` alone:
+// "Regardless, the server MUST close the connection after responding to such
+// a request to avoid the potential attacks."
+//
+// Sōzu does the latter, and forwards it without its `Content-Length`. The
+// attack needs a proxy in front of it that reads the request by its length:
+// that proxy forwards what follows the last chunk as the rest of the body. On
+// a connection that stayed open, Sōzu took it for a request, which it routed
+// and answered although no proxy had checked it (CWE-444).
+// =========================================================================
+
+/// Send a request with two framings, and in the same write a request that only
+/// a reader of the last chunk can see. The first is served, its response
+/// announces the close, and nothing comes of the second.
+fn try_h1_two_framings_end_the_connection() -> State {
+    const LAST_CHUNK: &str = "0\r\n\r\n";
+    const HIDDEN: &str = "GET /b/hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let length = format!("Content-Length: {}\r\n", LAST_CHUNK.len() + HIDDEN.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    for (label, framing) in [
+        ("H1-LENGTH-THEN-CHUNKED", format!("{length}{chunked}")),
+        ("H1-CHUNKED-THEN-LENGTH", format!("{chunked}{length}")),
+    ] {
+        let front_address = create_local_address();
+        let back_addresses = [(); 3].map(|()| create_local_address());
+        let mut worker =
+            spawn_unframed_worker(label, UnframedFront::Clear, front_address, back_addresses);
+        let [mut first, mut hidden, _] = back_addresses.map(|address| {
+            let mut backend = SyncBackend::new(label, address, http_ok_response("pong"));
+            backend.connect();
+            backend
+        });
+
+        let request = format!(
+            "POST /a/first HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n{LAST_CHUNK}{HIDDEN}"
+        );
+        let mut client = Client::new(label, front_address, request);
+        client.connect();
+        client.send();
+        let is_served = backend_accepts_within(&mut first, 0, Duration::from_secs(5));
+        let forwarded = backend_drain(&mut first, 0, Duration::from_millis(200));
+        first.send(0);
+        let answer = client
+            .receive_until_eof(Duration::from_secs(5))
+            .unwrap_or_default();
+        let is_closed = !client.is_connected();
+        let is_hidden_served = backend_accepts_within(&mut hidden, 0, Duration::from_millis(300));
+        worker.soft_stop();
+        let is_stopped = worker.wait_for_server_stop();
+
+        let lower = forwarded.to_ascii_lowercase();
+        let is_forwarded_once = request_lines(&forwarded) == ["POST /a/first HTTP/1.1"]
+            && lower.contains("\r\ntransfer-encoding: chunked\r\n")
+            && !lower.contains("\r\ncontent-length:")
+            && forwarded.ends_with(&format!("\r\n\r\n{LAST_CHUNK}"));
+        let is_answered_once = answer.starts_with("HTTP/1.1 200 OK\r\n")
+            && answer.matches("HTTP/1.1 ").count() == 1
+            && answer.contains("\r\nConnection: close\r\n");
+        if !(is_served
+            && is_forwarded_once
+            && is_answered_once
+            && is_closed
+            && !is_hidden_served
+            && is_stopped)
+        {
+            println!(
+                "{label}: served={is_served} closed={is_closed} hidden={is_hidden_served} \
+                 stopped={is_stopped} forwarded={forwarded:?} answer={answer:?}"
+            );
+            return State::Fail;
+        }
+    }
+    State::Success
+}
+
+#[test]
+fn test_h1_two_framings_end_the_connection() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: a request with both Content-Length and Transfer-Encoding is \
+             answered, then its connection closes",
+            try_h1_two_framings_end_the_connection
+        ),
+        State::Success
+    );
+}
+
+// =========================================================================
 // Test: a request-target carrying `#` is refused before routing
 //
 // RFC 9112 §3.2: a request-target has no fragment, so it never holds a `#`.

@@ -1121,6 +1121,15 @@
 
   The client then kept the connection and sent its next request on it, while Sōzu was still forwarding whatever the backend sent: a hostile or compromised backend could write the answer. With nginx or Varnish in front of Sōzu it could be the answer to another user, for another host, and Varnish cached it. Both kinds now carry `Connection: close`, as a response from an HTTP/1.0 backend already does, and a client sends nothing more on the connection, which Sōzu closes after them as before. Their other fields and their body are unchanged. HTTP/2 clients are not affected.
 
+<!-- changelog-slot:h1-two-framings -->
+
+### Security
+
+- A client could send Sōzu a request that no proxy in front of it had seen, where that proxy reads a request with both `Content-Length` and `Transfer-Encoding` by the first and forwards the two. Sōzu reads such a request by its `Transfer-Encoding`, and forwards it with that field alone, but it kept the client connection: what follows the last chunk, which that proxy took for the rest of the body, was the next request. Sōzu routed it and answered it, and where that proxy carries several users over one connection, the answer could reach another one. The connection now closes behind the response, which says `Connection: close`, as RFC 9112 §6.1 requires.
+- In the same way, a backend connection carries no other request behind a response with both fields. A proxy between Sōzu and the backend that read the response by its `Content-Length` could still relay bytes of it, and Sōzu took them for the answer to the next request. The client connection is kept.
+
+  A client or a backend that sends both fields therefore uses a new connection for each message. One of the two is enough, and keeps the connection. `kawa` tells the programs that use it of such a message: `ParserCallbacks::on_content_length_overridden`, which does nothing by default.
+
 <!-- changelog-slot:h1-ascii-field-names -->
 
 ### Security

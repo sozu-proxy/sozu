@@ -490,6 +490,8 @@ mod tests {
         let http_ctx = HttpContext {
             keep_alive_backend: true,
             keep_alive_frontend: true,
+            request_has_two_framings: false,
+            response_has_two_framings: false,
             sticky_session_found: None,
             method: None,
             authority: None,
