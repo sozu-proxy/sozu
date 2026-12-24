@@ -403,24 +403,42 @@ version this workspace locks, resolve Transfer-Encoding identically):
 The guard therefore folds over every non-elided `Transfer-Encoding` header in
 `request.blocks` (the `te_count` fold at the top of
 `HttpContext::on_request_headers`, `crates/lib/src/protocol/kawa_h1/editor.rs`),
-producing `te_count` and `te_all_suffix_chunked` — the latter true only when EVERY such value's literal
-trailing bytes are `chunked` (`compare_no_case` over the last seven bytes). The
-rejection predicate is exactly (the `if` that follows the fold):
+producing `te_count`, `te_all_suffix_chunked` — true only when EVERY such value's literal
+trailing bytes are `chunked` (`compare_no_case` over the last seven bytes) — and
+`te_repeats_chunked`, true when an element listed before those seven bytes is the
+chunked coding already (`is_chunked_coding`, `editor.rs`: any case, any parameter).
+`is_http10` comes from the version of the request line. The rejection predicate is
+exactly (the `if` that follows the fold):
 
 ```rust
 te_count > 1
     || (te_count == 1
-        && (!te_all_suffix_chunked || request.body_size != kawa::BodySize::Chunked))
+        && (is_http10
+            || !te_all_suffix_chunked
+            || te_repeats_chunked
+            || request.body_size != kawa::BodySize::Chunked))
 ```
 
-which rejects three distinct shapes:
+which rejects five distinct shapes:
 
 - `te_count > 1` — more than one non-elided TE header. RFC 9112 §6.1 requires
   `chunked` be applied once and be the final coding; multiple TE field lines
   cannot be safely reconciled here, and forwarding them all hands the backend the
-  combining problem sōzu just declined to solve. **This is the only clause that
-  can fire on a request kawa >= 0.7.1 accepted**, in the `identity`-then-`chunked`
-  shape above;
+  combining problem sōzu just declined to solve. It fires on a request kawa
+  accepted, in the `identity`-then-`chunked` shape above;
+- a TE header in an HTTP/1.0 request (`is_http10`). `Transfer-Encoding` came with
+  HTTP/1.1, and RFC 9112 §6.1 has a recipient treat the framing of an HTTP/1.0
+  message that carries it as faulty, even with a `Content-Length` beside it. kawa
+  frames the body as chunked, whatever the version, and leaves the verdict to its
+  caller, so this clause is the only one that refuses it. The request used to be
+  forwarded as it came, `HTTP/1.0` included, on a backend connection Sōzu keeps
+  open: a backend that ignores `Transfer-Encoding` in HTTP/1.0, as Go's `net/http`
+  does, read an empty body and, under `Connection: keep-alive`, took the chunks for
+  its next request;
+- one TE header that lists `chunked` more than once (`te_repeats_chunked`),
+  e.g. `Transfer-Encoding: chunked, chunked`. A sender MUST NOT apply chunked twice
+  (RFC 9112 §6.1). kawa frames such a request on its final coding, once, and accepts
+  it, so this clause too is the only one that refuses it;
 - one surviving TE header whose final coding is not `chunked`
   (`!te_all_suffix_chunked`), e.g. `Transfer-Encoding: chunked, gzip`;
 - one surviving TE header while kawa did not adopt chunked framing
@@ -432,7 +450,10 @@ is chunked-final, or kawa already refused the request, and `body_size` is then
 either as closing a live hole, and do not delete them on that basis. The
 `not-final-coding` and `multi-line-chunked-then-identity` rows of `e2e`'s
 `TE_SMUGGLING_CASES` do still answer 400, but through kawa's own refusal rather
-than through this predicate.
+than through this predicate. Only this predicate refuses the HTTP/1.0 and the
+repeated-coding requests: `FAULTY_TE_CASES`, in the same file, sends them to a
+worker, and `an_http10_request_with_a_transfer_encoding_is_rejected` and
+`a_transfer_encoding_that_lists_chunked_twice_is_rejected` pin them in `editor.rs`.
 
 **An OWS-obfuscated coding is NOT rejected by this guard.** kawa >= 0.7.1
 excludes leading/trailing OWS from every field value (RFC 9112 §5), so
