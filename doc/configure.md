@@ -455,15 +455,27 @@ listeners.
 These answers are customizable:
 
 - 301 Moved Permanently
+- 302 Found
+- 308 Permanent Redirect
 - 400 Bad Request
 - 401 Unauthorized
+- 403 Forbidden
 - 404 Not Found
 - 408 Request Timeout
 - 413 Payload Too Large
+- 421 Misdirected Request
+- 429 Too Many Requests
+- 500 Internal Server Error
 - 502 Bad Gateway
 - 503 Service Unavailable
 - 504 Gateway Timeout
 - 507 Insufficient Storage
+
+Each of them can be set in the `answers` map of the listener. The section
+[Custom HTTP answer templates](#custom-http-answer-templates) describes that map
+and the one of a cluster. All but 302, 308, 403 and 500 also have a listener key
+of their own, the path of a file: `answer_404` for the 404. When a listener sets
+both for one status, the entry of the map wins.
 
 These answers are to be provided in plain text files of whichever extension (we
 recommend `.http` for clarity) and may look like this:
@@ -493,12 +505,11 @@ Sozu-Id: %REQUEST_ID
 
 <pre>
 {
-    \"route\": \"%ROUTE\",
-    \"request_id\": \"%REQUEST_ID\",
+    "route": "%ROUTE",
+    "request_id": "%REQUEST_ID",
 }
 </pre>
 <footer>This is an automatic answer by Sozu.</footer>
-",
 ```
 
 There are a number of available template variables, like `REQUEST_ID` or
@@ -517,6 +528,9 @@ symbol(s) you use.
 Then, for each listener, provide the absolute paths of each custom answer.
 
 ```toml
+[[listeners]]
+protocol = "http"
+address = "0.0.0.0:8080"
 # a 404 response is sent when sozu does not know about the requested domain or path
 answer_404 = "/path/to/my-404-answer.http"
 # a 503 response is sent if there are no backend servers available
@@ -542,11 +556,14 @@ cluster whose templates do not compile (one accepted while the worker had no
 listener of that kind) is logged and served the listener's own pages, and the
 listener is still added.
 
-If a frontend has a `sticky_session`, the sticky name is defined at the listener
-level.
+`sticky_session` is a key of the cluster (`sticky_session = true`); the name of
+the cookie is a key of the listener:
 
 ```toml
-# defines the sticky session cookie's name, if `sticky_session` is activated format
+[[listeners]]
+protocol = "http"
+address = "0.0.0.0:8080"
+# defines the sticky session cookie's name, if `sticky_session` is activated for
 # a cluster. Defaults to "SOZUBALANCEID"
 sticky_name = "SOZUBALANCEID"
 ```
@@ -1868,6 +1885,10 @@ protocol = "http"
 # force cluster to redirect http traffic to https
 # https_redirect = true
 
+# keep each client on the backend that answered it first, with a cookie named
+# by the `sticky_name` of the listener (HTTP clusters only)
+# sticky_session = true
+
 # when health checks mark every backend down, refuse (HTTP 503, TCP close,
 # no new UDP flow) instead of routing to them anyway. Defaults to true; see
 # "Fail-open and fail-closed" under "Backend health checks"
@@ -1882,7 +1903,7 @@ frontends = [
   { address = "0.0.0.0:8080", hostname = "lolcatho.st" },
   { address = "0.0.0.0:8443", hostname = "lolcatho.st", certificate = "../lib/assets/certificate.pem", key = "../lib/assets/key.pem", certificate_chain = "../lib/assets/certificate_chain.pem" }
 ]
-# additional options for frontends: sticky_session (boolean)
+# additional options for frontends:
 # position: "TREE" (default), "PRE" or "POST", in upper case — see
 # "Catch-all hostname" below for `hostname = "*"` with `position = "POST"`
 
@@ -2297,7 +2318,7 @@ before the key is derived, so keying on it falls back to the source IP.
 
 Three behaviours to know:
 
-- **A sticky session wins.** On a frontend with `sticky_session`, a cookie
+- **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured; the key decides only where a client
   without a usable sticky cookie lands.
 - **Connection reuse wins; the key applies only when a new backend connection
@@ -2405,7 +2426,7 @@ How it composes with the rest of selection:
   with a shard at least as large as the budget, that request exhausts its
   attempts inside the shard and is answered 503, and the next request, finding
   the members in back-off, spills over or is refused at once.
-- **A sticky session wins.** On a frontend with `sticky_session`, a cookie
+- **A sticky session wins.** On a cluster with `sticky_session`, a cookie
   naming a live backend is honoured even outside the client's shard; a client
   without a usable cookie selects inside its shard.
 - **Connection reuse wins.** As for the client key, a request that reuses a
@@ -3981,8 +4002,8 @@ ends one at a `#`, which would hand the router `#/../admin/secret.txt` for
 `GET http://example.com#/../admin/secret.txt`, but that target holds a `#` and
 is refused before routing, so this refusal is only a second line behind it
 there. No reading applies to such a path, a frontend whose `path` is omitted
-matches it, and the target would be forwarded as sent. A `CONNECT` request is
-routed on the path `/`, so it is unaffected.
+matches it, and the target would be forwarded as sent. A `CONNECT` request has
+no path to look up: Sōzu refuses it before routing.
 
 The canonical form follows RFC 3986 §6.2.2 and §5.2.4:
 
@@ -5032,13 +5053,16 @@ is not currently a Sōzu dependency.
 [#1222](https://github.com/sozu-proxy/sozu/issues/1222) tracks the discussion if
 look-around becomes a real operator constraint.
 
-### `send_proxy` and `expect_proxy` apply to TCP only
+### `send_proxy` applies to TCP clusters only
 
-The PROXY-protocol forwarding/expecting flags `send_proxy = true` and
-`expect_proxy = true` on a backend or frontend are valid **only** for clusters
-with `protocol = "tcp"`. HTTP/HTTPS clusters use the forwarding HTTP headers
-(`X-Forwarded-For`, `X-Real-IP` and RFC 7239 `Forwarded`, chosen per listener by
-`forwarded_headers`) instead.
+`send_proxy = true`, a key of the cluster, sends a PROXY protocol header to the
+backends of a cluster with `protocol = "tcp"`. HTTP/HTTPS clusters use the
+forwarding HTTP headers (`X-Forwarded-For`, `X-Real-IP` and RFC 7239
+`Forwarded`, chosen per listener by `forwarded_headers`) instead.
+
+`expect_proxy = true` is a key of the listener, and HTTP, HTTPS and TCP
+listeners all support it: Sōzu then reads a PROXY protocol header at the start
+of each connection the listener accepts.
 
 Setting `send_proxy = true` on an HTTP/HTTPS cluster is silently ignored at
 runtime. This contradicts a literal reading of
@@ -5088,8 +5112,8 @@ optional placeholders. Sōzu substitutes the placeholders at render time:
 | `%CLUSTER_ID`                                                | 429, 502, 503, 504, 507  | header & body | Cluster the request was routed to (or empty)                           |
 | `%BACKEND_ID`                                                | 502, 503, 504, 507       | header & body | Backend the request was forwarded to (or empty)                        |
 | `%REDIRECT_LOCATION`                                         | 301, 302, 308            | header & body | Resolved `Location` URL                                                |
-| `%WWW_AUTHENTICATE`                                          | 401                      | header only   | Realm string (header is elided when empty)                             |
-| `%RETRY_AFTER`                                               | 429                      | header only   | Seconds to wait before the next attempt (header is elided when empty)  |
+| `%WWW_AUTHENTICATE`                                          | 401                      | header only   | The cluster's `www_authenticate`, such as `Basic realm="MyCluster"` (header is elided when empty) |
+| `%RETRY_AFTER`                                               | 429                      | header only   | The cluster's `retry_after`, or the global one, in seconds (header is elided when it is `0`) |
 | `%MESSAGE`                                                   | 400, 413, 502, 503, 507  | body only     | One sentence on what went wrong                                        |
 | `%PHASE`                                                     | 400, 413, 502, 507       | header & body | Where the parser was in the request (400, 413) or in the response (502, 507): `StatusLine`, `Headers`, `Cookies`, `Body`, `Chunks`, `Trailers` or `Terminated` |
 | `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`      | 400, 502                 | body only     | The first line of the request, the octets of the header or cookie that the parser refused before the one at fault, and those from the fault to the end of its line. A long part keeps its first and its last 16 octets. `null` when no octet of the head is at fault, and always on a 502 |
@@ -5099,6 +5123,11 @@ optional placeholders. Sōzu substitutes the placeholders at render time:
 A placeholder that a status does not offer is left in the answer as it is
 written: `%DURATION` in a 503 reads `%DURATION`. One that is used outside its
 scope makes Sōzu refuse the template.
+
+`%REDIRECT_LOCATION`, `%WWW_AUTHENTICATE`, `%RETRY_AFTER` and `%MESSAGE` can be
+used once in a template: a template that repeats one is refused too. In a header,
+a placeholder must be the whole value: `X-Request: %REQUEST_ID` is replaced and
+`X-Request: id-%REQUEST_ID` is not.
 
 The page of a 502 says where the parser stopped and why, and shows no octet of
 the response: a client must not read there what the backend sent by mistake. The
@@ -5348,10 +5377,9 @@ absolute-form target on a frontend that rewrites no authority, where it names
 the same authority as `Host`. HTTP/2 requests have no absolute form and are
 unchanged.
 
-This does not cover `CONNECT`. Its target is in authority form, the client's
-authority and nothing else, and it still reaches the backend on the request
-line beside the rewritten `Host`, so a server that reads it (Go's `net/http`
-sets `r.Host` from it) still sees the client's name.
+A `CONNECT` request, whose target is an authority and nothing else, never
+reaches this step. Sōzu sets up no tunnel and refuses it before routing, with a
+400 in HTTP/1.1 and a stream reset in HTTP/2.
 
 The path `rewrite_path` produces is the request target sent to the backend and
 the path of the `Location` of a `permanent` / `found` / `permanent_redirect`
@@ -7450,6 +7478,7 @@ _Configuration:_
 
 ```toml
 [[listeners]]
+protocol = "http"
 address = "0.0.0.0:80"
 expect_proxy = true
 ```
@@ -7536,13 +7565,18 @@ _Configuration:_
 
 ```toml
 [[listeners]]
+protocol = "tcp"
 address = "0.0.0.0:81"
 
 [clusters]
 [clusters.NameOfYourTcpCluster]
+protocol = "tcp"
 send_proxy = true
 frontends = [
   { address = "0.0.0.0:81" }
+]
+backends = [
+  { address = "127.0.0.1:1026" }
 ]
 ```
 
@@ -7585,14 +7619,19 @@ expect mode, and will use the forwarding headers).
 
 ```toml
 [[listeners]]
+protocol = "tcp"
 address = "0.0.0.0:80"
 expect_proxy = true
 
 [clusters]
 
 [clusters.NameOfYourCluster]
+protocol = "tcp"
 send_proxy = true
 frontends = [
   { address = "0.0.0.0:80" }
+]
+backends = [
+  { address = "127.0.0.1:1026" }
 ]
 ```

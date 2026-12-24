@@ -8273,6 +8273,46 @@ mod tests {
         }
     }
 
+    /// The first TOML examples of these sections of `doc/configure.md` load
+    /// as they are printed, but for the files they name, which this test
+    /// writes and points them at.
+    ///
+    /// To SEE THIS RED: remove `protocol = "http"` from the first example of
+    /// "PROXY Protocol". The file is refused: its listener has no protocol.
+    #[test]
+    fn the_documented_configuration_examples_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = dir.path().to_str().expect("utf-8 path");
+        for name in ["my-404-answer.http", "my-503-answer.http"] {
+            std::fs::write(dir.path().join(name), name).expect("write an answer page");
+        }
+
+        for (heading, examples) in [
+            ("#### Options specific to HTTP and HTTPS listeners", 2),
+            ("### Clusters", 1),
+            ("## PROXY Protocol", 4),
+        ] {
+            let blocks = configure_md_toml_blocks(heading);
+            assert!(blocks.len() >= examples, "{heading}: {} left", blocks.len());
+            for block in &blocks[..examples] {
+                let block = block.replace("/path/to", files);
+                let table: toml::Table = toml::from_str(&block)
+                    .unwrap_or_else(|error| panic!("{block}\nmust be valid TOML: {error}"));
+                let config = build_file(&block)
+                    .0
+                    .unwrap_or_else(|error| panic!("{block}\nmust load, got {error}"));
+                let clusters = table.get("clusters").map_or(0, |clusters| {
+                    clusters.as_table().expect("a table of clusters").len()
+                });
+                assert_eq!(config.clusters.len(), clusters, "{block}");
+                assert!(
+                    clusters + config.http_listeners.len() + config.https_listeners.len() > 0,
+                    "{block}\nconfigures nothing"
+                );
+            }
+        }
+    }
+
     /// The ```toml blocks of the `heading` section of `doc/configure.md`, read
     /// from the file, up to the next heading of the same or a higher level.
     fn configure_md_toml_blocks(heading: &str) -> Vec<String> {

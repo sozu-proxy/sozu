@@ -44,7 +44,7 @@ reference, including defaults, mutability class, and metric impact:
 | `h2_stream_idle_timeout_seconds`       | http, https    | yes               | Slow-multiplex Slowloris defence                            |
 | `h2_max_header_table_size`             | http, https    | yes               | HPACK dynamic-table cap                                     |
 | `h2_stream_shrink_ratio`               | http, https    | yes               | Per-connection scratch-Vec shrink threshold                 |
-| `expect_proxy`                         | tcp            | yes               | PROXY-v2 ingress                                            |
+| `expect_proxy`                         | http, https, tcp | yes             | PROXY-v2 ingress; new connections only                      |
 | `proxy_protocol_trusted_sources`       | http, https, tcp | yes             | Who may send the PROXY-v2 header; new connections only. `--clear-proxy-protocol-trusted-sources` lets any peer in again |
 
 CLI-level flag-to-field mapping lives in

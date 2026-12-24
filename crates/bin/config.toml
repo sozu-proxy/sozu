@@ -361,15 +361,25 @@ address = "0.0.0.0:8080"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
 # and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
-# a 401 response is sent when a frontend has a Deny rule
+# a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
+# redirects a request permanently
+# answer_301 = "/absolute/path/to/custom_301.http"
+# a 400 response is sent when Sōzu refuses a request, malformed for instance
+# answer_400 = "/absolute/path/to/custom_400.http"
+# a 401 response is sent when a frontend refuses a request: a deny rule,
+# `redirect = "unauthorized"`, or Basic credentials that are missing or wrong
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path
 # answer_404 = "/absolute/path/to/custom_404.http"
-# a 408 response is sent when a frontend has a Deny rule (unusual)
+# a 408 response is sent when the head of a request does not arrive within
+# `request_timeout`
 # answer_408 = "/absolute/path/to/custom_408.http"
 # a 413 response is sent when the head of an HTTP/1.1 request (its first line and
 # its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
+# a 429 response is sent when a client holds more connections to a cluster than
+# `max_connections_per_ip` or `max_connections_per_subnet` allows
+# answer_429 = "/absolute/path/to/custom_429.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
 # a 503 response is sent if there are no backend servers available, or if
@@ -458,15 +468,28 @@ address = "0.0.0.0:8443"
 
 # For details about custom HTTP answers, see `doc/configure.md`,
 # and for defaults, check out `crates/lib/src/protocol/kawa_h1/answers.rs`
-# a 401 response is sent when a frontend has a Deny rule
+# a 301 response is sent when a frontend, or the `https_redirect` of its cluster,
+# redirects a request permanently
+# answer_301 = "/absolute/path/to/custom_301.http"
+# a 400 response is sent when Sōzu refuses a request, malformed for instance
+# answer_400 = "/absolute/path/to/custom_400.http"
+# a 401 response is sent when a frontend refuses a request: a deny rule,
+# `redirect = "unauthorized"`, or Basic credentials that are missing or wrong
 # answer_401 = "/absolute/path/to/custom_401.http"
 # a 404 response is sent when sozu does not know about the requested domain or path
 # answer_404 = "/absolute/path/to/custom_404.http"
-# a 408 response is sent when a frontend has a Deny rule (unusual)
+# a 408 response is sent when the head of a request does not arrive within
+# `request_timeout`
 # answer_408 = "/absolute/path/to/custom_408.http"
 # a 413 response is sent when the head of an HTTP/1.1 request (its first line and
 # its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
+# a 421 response is sent when a request names a host that the certificate of its
+# connection does not cover (see `strict_sni_binding`)
+# answer_421 = "/absolute/path/to/custom_421.http"
+# a 429 response is sent when a client holds more connections to a cluster than
+# `max_connections_per_ip` or `max_connections_per_subnet` allows
+# answer_429 = "/absolute/path/to/custom_429.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
 # a 503 response is sent if there are no backend servers available, or if

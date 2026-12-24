@@ -41,18 +41,20 @@ Two configuration knobs, additive across global → per-cluster:
 
 ```protobuf
 // crates/command/src/command.proto
-message Config {
+message ServerConfig {
   // Global default. 0 = disabled (no cap).
   optional uint64 max_connections_per_ip = 23 [default = 0];
+  // Global Retry-After value of a 429 (seconds). 0 omits the header:
+  // `Retry-After: 0` invites an immediate retry that defeats the cap.
+  optional uint32 retry_after            = 24 [default = 60];
 }
 
 message Cluster {
   // Per-cluster override. None = inherit global; Some(0) = explicit
   // unlimited for this cluster; Some(n) = override.
   optional uint64 max_connections_per_ip = 13;
-  // Optional Retry-After hint emitted on 429 (seconds). 0 / unset
-  // elides the header — `Retry-After: 0` invites an immediate retry
-  // that defeats the cap.
+  // Per-cluster override of `retry_after`. None = inherit global;
+  // Some(0) = omit the header for this cluster; Some(n) = override.
   optional uint32 retry_after            = 14;
   // Per-cluster override of the SUBNET cap. Same three-state
   // semantics. Independent of tag 13: both must admit.
@@ -81,7 +83,7 @@ together mean "10 per IP **and** 100 per subnet". Both gates are
 consulted on every admission and **both must admit**.
 
 ```protobuf
-message Config {
+message ServerConfig {
   // Global default for the subnet cap. 0 = disabled, and it IS the
   // default: the per-IP behaviour is strictly unchanged out of the box.
   optional uint64 max_connections_per_subnet = 26 [default = 0];
@@ -250,18 +252,24 @@ listener counts flows rather than connections.
 ### 3.4 Reject behaviour (HTTP / HTTPS)
 
 - Status: `429 Too Many Requests` (RFC 6585).
-- Header: `Retry-After: <cluster.retry_after>` if `Some(n > 0)`; elided otherwise.
+- Header: `Retry-After`, with the cluster's `retry_after`, or the global
+  one (60 seconds by default) when the cluster sets none
+  (`SessionManager::effective_retry_after`,
+  `crates/lib/src/admission/sessions.rs`). A value of `0` omits the header.
 - Body: `Answer429` variant in the unified template engine, alongside
-  the existing `Answer4xx` / `Answer5xx`. Operators can override per
-  cluster via `CustomHttpAnswers.answer_429` (proto tag 12).
+  the existing `Answer4xx` / `Answer5xx`. Operators can override it per
+  cluster with the `"429"` entry of `Cluster.answers`, and per listener
+  with the same entry of the listener's `answers` or the older
+  `CustomHttpAnswers.answer_429`.
 - Counter `connections.rejected_per_cluster_ip` (cluster-labelled)
   increments on every reject.
 
-The `Answer429` template supports `%RETRY_AFTER` substitution. The
-listener default emits a one-line response with `Connection: close`;
-custom templates can opt into keep-alive by omitting the
-`Connection: close` header and carrying a `Content-Length`: without a
-length, only the close ends the answer for an HTTP/1.1 client.
+The `Answer429` template supports `%RETRY_AFTER` as the value of a header.
+The built-in page (`default_429`, `crates/lib/src/protocol/kawa_h1/answers.rs`)
+is an HTML one, sent with `Connection: close`; custom templates can opt into
+keep-alive by omitting the `Connection: close` header and carrying a
+`Content-Length`: without a length, only the close ends the answer for an
+HTTP/1.1 client.
 
 ### 3.5 Reject behaviour (TCP)
 
@@ -386,12 +394,16 @@ per-LB-IP, not per-real-client.
 # Global default — applies to every cluster unless the cluster overrides.
 # `0` (default) disables the cap.
 max_connections_per_ip = 100
+# Retry-After of the 429, in seconds, for every cluster that sets none.
+# Defaults to 60; `0` omits the header.
+retry_after = 60
 
 [clusters."api-strict"]
 # Per-cluster override (proto tag 13). `Some(0)` = explicit unlimited;
 # omit to inherit the global default.
 max_connections_per_ip = 20
-# Retry-After hint on the emitted 429 (proto tag 14). `0` elides.
+# Per-cluster override (proto tag 14). `0` omits the header; omit the key
+# to inherit the global `retry_after`.
 retry_after = 5
 
 [clusters."api-internal"]
