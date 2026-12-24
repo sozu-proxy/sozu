@@ -2427,7 +2427,11 @@ mod tests {
         },
         response::{Backend, HttpFrontend},
     };
-    use crate::turn::{self, AfterRun};
+    use crate::{
+        protocol::proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
+        transport::{MemoryNetwork, MemoryTransport},
+        turn::{self, AfterRun},
+    };
 
     /// Regression for sozu-proxy/sozu#1418: `get_h2_flood_config` built
     /// `H2FloodConfig` with a raw struct literal, so `H2FloodConfig::new`'s
@@ -3326,17 +3330,21 @@ mod tests {
         assert_eq!(received, mux::test_support::SWITCH);
     }
 
-    /// A session needs nothing from the kernel. On a network held in memory it reads
-    /// the PROXY protocol header of its client, sees that no HTTP/2 preface follows,
-    /// dials its backend, relays both ways, and gives the backend's token back when it
-    /// closes.
-    #[test]
-    fn a_session_runs_on_a_network_held_in_memory() {
-        use crate::{
-            protocol::proxy_protocol::header::{Command, HeaderV2, ProxyProtocolHeader},
-            transport::{MemoryNetwork, MemoryTransport},
-        };
+    /// Whom the header of a [`SessionInMemory`] names.
+    const CLIENT: ([u8; 4], u16) = ([198, 51, 100, 1], 40_000);
 
+    /// A session on a network held in memory, whose client sent nothing yet.
+    struct SessionInMemory {
+        session: Rc<RefCell<HttpSession<MemoryNetwork>>>,
+        sessions: Rc<RefCell<SessionManager>>,
+        token: Token,
+        /// The PROXY protocol header that its client has to send.
+        header: Vec<u8>,
+    }
+
+    /// Its listener expects a PROXY protocol header, then looks for an HTTP/2 preface,
+    /// and gives ten seconds to the first request.
+    fn session_in_memory() -> SessionInMemory {
         let crate::testing::ServerParts {
             sessions,
             pool,
@@ -3351,6 +3359,7 @@ mod tests {
         let listener_token = sessions
             .borrow_mut()
             .insert_listener_slot(Protocol::HTTPListen);
+        // The proxy keeps the pool, for as long as the session lives.
         let held_pool = Rc::downgrade(&pool);
         let mut proxy = HttpProxy::new(MemoryNetwork, sessions.clone(), pool, backends.clone());
         let config = ListenerBuilder::new_http(address)
@@ -3373,10 +3382,6 @@ mod tests {
             .expect("the listener was just added");
 
         let balancer = SocketAddr::from(([203, 0, 113, 1], 443));
-        let client = SocketAddr::from(([198, 51, 100, 1], 40_000));
-        let header = HeaderV2::new(Command::Proxy, client, address.into());
-        let mut arrived = ProxyProtocolHeader::V2(header).into_bytes();
-        arrived.extend_from_slice(b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n");
         let front_token = Token(sessions.borrow().slab.vacant_key());
         let session = HttpSession::new(
             Duration::from_secs(30),
@@ -3391,7 +3396,6 @@ mod tests {
             backends,
             address.into(),
             MemoryTransport {
-                arrived,
                 room: 4_096,
                 peer: Some(balancer),
                 ..Default::default()
@@ -3403,6 +3407,29 @@ mod tests {
         .expect("test session must build");
         let session = Rc::new(RefCell::new(session));
         sessions.borrow_mut().slab.insert(session.clone());
+        let header = HeaderV2::new(Command::Proxy, CLIENT.into(), address.into());
+        SessionInMemory {
+            session,
+            sessions,
+            token: front_token,
+            header: ProxyProtocolHeader::V2(header).into_bytes(),
+        }
+    }
+
+    /// A session needs nothing from the kernel. On a network held in memory it reads
+    /// the PROXY protocol header of its client, sees that no HTTP/2 preface follows,
+    /// dials its backend, relays both ways, and gives the backend's token back when it
+    /// closes.
+    #[test]
+    fn a_session_runs_on_a_network_held_in_memory() {
+        let SessionInMemory {
+            session,
+            sessions,
+            token: front_token,
+            header: mut arrived,
+        } = session_in_memory();
+        arrived.extend_from_slice(b"GET / HTTP/1.1\r\nHost: memory.test\r\n\r\n");
+        session.borrow_mut().state.front_socket().arrived = arrived;
 
         /// The session's connection to its backend, and the token it has.
         fn backend_of(session: &mut HttpSession<MemoryNetwork>) -> (Token, &mut MemoryTransport) {
@@ -3447,6 +3474,45 @@ mod tests {
             !sessions.borrow().slab.contains(back_token.0),
             "a closed session gives the backend's token back"
         );
+    }
+
+    /// The time given to the first request runs since its client connected, whatever a
+    /// PROXY protocol header and the look for an HTTP/2 preface took of it.
+    ///
+    /// To SEE THIS RED: in `MuxSetup::build` (`crates/lib/src/protocol/mux/mod.rs`),
+    /// leave the connection the deadline that it was built with.
+    #[test]
+    fn what_comes_before_a_request_takes_from_its_time() {
+        let clock = clock::GivenClock::new(Instant::now(), std::time::SystemTime::now());
+        let connected = clock::now();
+        let SessionInMemory {
+            session,
+            sessions: _sessions,
+            token,
+            header,
+        } = session_in_memory();
+        let shared: turn::SharedSession = session.clone();
+        for arrived in [header, b"GET / HTTP/1.1\r\n".to_vec()] {
+            clock.advance(Duration::from_secs(4));
+            session.borrow_mut().state.front_socket().arrived = arrived;
+            let events = Ready::READABLE | Ready::WRITABLE;
+            session.borrow_mut().update_readiness(token, events);
+            assert_eq!(turn::run(&shared), AfterRun::Wait);
+        }
+        {
+            let session = session.borrow();
+            let HttpStateMachine::Mux(mux) = &session.state else {
+                panic!("a client that speaks HTTP/1.1 has a mux");
+            };
+            let deadline = mux.timeouts.frontend.deadline();
+            assert_eq!(deadline, Some(connected + Duration::from_secs(10)));
+        }
+
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(turn::expire(&shared, token), AfterRun::Wait);
+        let mut session = session.borrow_mut();
+        let answer = String::from_utf8_lossy(&session.state.front_socket().sent).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer:?}");
     }
 
     /// A closed session issues no `EPOLL_CTL_DEL` for its front socket: the

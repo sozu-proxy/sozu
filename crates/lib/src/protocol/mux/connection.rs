@@ -298,6 +298,14 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// Keep a deadline that was set before this connection was built.
+    pub(super) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Connection::H1(c) => c.core.timeout_deadline = deadline,
+            Connection::H2(c) => c.core.timeout_deadline = deadline,
+        }
+    }
+
     /// Ask for no timer at all. Replaces `timeout_container().cancel()`.
     pub fn clear_timeout(&mut self) {
         match self {

@@ -193,6 +193,12 @@
 
 - A client whose TLS handshake Sōzu refuses reads why. Sōzu closed the connection without sending the alert that rustls had ready, so the client could only report an unexpected end of stream, whether it had offered an old version of TLS, no cipher, group or ALPN protocol that the listener takes, or a certificate that the listener does not trust. RFC 8446 asks for this alert, and RFC 7301 requires it for ALPN.
 
+<!-- changelog-slot:first-request-timeout -->
+
+### Fixed
+
+- A client has `request_timeout` for its first request since it connected, as the documentation says, behind a PROXY protocol header (`expect_proxy`) and on an HTTP listener that looks for HTTP/2 (`h2c_prior_knowledge`) too. There, that time began again once the header was read, or once the first bytes told HTTP/1.1 from HTTP/2, so a slow client could take up to twice what the listener gives.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

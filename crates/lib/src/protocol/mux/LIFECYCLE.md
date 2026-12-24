@@ -1487,9 +1487,10 @@ re-validates every delivery and puts an early one back — §7.6.
   take the place of the next one. Pinned by
   `a_whole_response_waits_for_a_client_that_takes_the_one_before` (`mod.rs`).
 - The head of an H1 request has one deadline, and none of its bytes moves it
-  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first
-  request is `request_timeout` after its connection was built
-  (`Connection::new_h1_server`). That of a later one is `request_timeout` after
+  (`ConnectionH1::awaits_head`, `h1.rs`). That of the first request is
+  `request_timeout` after its client connected, or ended its TLS handshake: a
+  PROXY protocol header and the look for an HTTP/2 preface take from that time
+  (`MuxSetup::build`, `mod.rs`). That of a later one is `request_timeout` after
   its first byte (`ConnectionH1::arm_head_timeout`), or after the end of the
   response before it when it had started behind the request just answered;
   until then the connection is idle, and keeps the deadline armed when that
@@ -4627,14 +4628,15 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     end by `stalled_client_tests.rs`.
 
 35. **The bytes of an H1 request head move no deadline.** That deadline is set
-    once: when the connection is built for its first request, at the first byte
-    for a later one (§7.1). A frontend that awaits a head and arms its timeout
-    all the same, on a read or on a write pass, brings back a connection that
-    lasts as long as its client sends a byte now and then. Pinned by
-    `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
+    once: when the client connects, or ends its TLS handshake, for its first
+    request, at the first byte for a later one (§7.1). A frontend that awaits a
+    head and arms its timeout all the same, on a read or on a write pass, brings
+    back a connection that lasts as long as its client sends a byte now and
+    then. Pinned by `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
     `a_later_request_head_has_request_timeout_from_its_first_byte` and
-    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), and
-    end to end by `slow_request_tests.rs`.
+    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), by
+    `what_comes_before_a_request_takes_from_its_time` (`crates/lib/src/http.rs`),
+    and end to end by `slow_request_tests.rs`.
 
 ---
 

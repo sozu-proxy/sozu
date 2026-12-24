@@ -2133,8 +2133,9 @@ pub struct MuxSetup<L: ListenerHandler + L7ListenerHandler> {
     pub frontend_token: Token,
     /// Without any stream yet. It names the session and holds its listener.
     pub context: Context<L>,
-    /// Armed when the client connected, and carried into the session rather than
-    /// armed again: the time given to the first request runs from there.
+    /// Armed when the client connected, or ended its TLS handshake, and carried into
+    /// the session rather than armed again: the time given to the first request runs
+    /// from there.
     pub timeout: TimeoutContainer,
     /// The backends of the worker. `HttpProxy` and `HttpsProxy` never replace
     /// theirs, so this is the one that every dial of the session would find.
@@ -2186,11 +2187,13 @@ impl<L: ListenerHandler + L7ListenerHandler> MuxSetup<L> {
         Some(self.build(frontend))
     }
 
-    fn build<Front, Back>(self, frontend: Connection<Front>) -> Mux<Front, L, Back>
+    fn build<Front, Back>(self, mut frontend: Connection<Front>) -> Mux<Front, L, Back>
     where
         Front: transport::Transport,
         Back: transport::Transport + std::fmt::Debug,
     {
+        // What the stages before this one left of that time, and not all of it again.
+        frontend.set_deadline(self.timeout.deadline());
         Mux {
             configured_frontend_timeout: self.configured_frontend_timeout,
             frontend_token: self.frontend_token,

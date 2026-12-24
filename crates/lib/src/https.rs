@@ -857,10 +857,14 @@ impl<N: Network<Stream: HttpsStream> + 'static> HttpsSession<N> {
         context.tls_version = tls_version_label;
         context.tls_cipher = tls_cipher_label;
         context.tls_alpn = alpn_label;
+        // The client could not speak before now: the time for its first request runs
+        // from the end of the handshake.
+        let mut timeout = handshake.container_frontend_timeout;
+        timeout.reset();
         let setup = mux::MuxSetup {
             frontend_token: self.frontend_token,
             context,
-            timeout: handshake.container_frontend_timeout,
+            timeout,
             backends: Rc::clone(&self.proxy.borrow().backends),
             configured_frontend_timeout: self.configured_frontend_timeout,
             configured_backend_timeout: self.configured_backend_timeout,
