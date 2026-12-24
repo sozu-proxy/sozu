@@ -1430,7 +1430,7 @@ fn apply_udp_knobs(cfg: &mut ClusterConfig, udp: &sozu_command::proto::command::
 /// (`BackendMap::set_udp_health_prober`, `crates/lib/src/backends.rs`), so the reset
 /// of a cluster's backends that follows the loss of its HTTP/TCP health check
 /// leaves alone the `Backend.health` this prober writes.
-pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<UdpHealthSettings> {
+pub fn udp_health_settings(cluster: &Cluster) -> Option<UdpHealthSettings> {
     cluster.udp.as_ref().and_then(|udp| {
         udp.health.as_ref().and_then(|h| {
             let mode = h

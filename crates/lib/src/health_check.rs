@@ -27,15 +27,19 @@ use std::{
 
 use sozu_command::{
     config::HEALTH_CHECK_MAX_HPACK_BLOCK,
-    proto::command::{Event, EventKind, HealthCheckConfig, HealthCheckMode},
+    proto::command::{
+        Event, EventKind, HealthCheckConfig, HealthCheckMode, ProtectedHealthCheckPhase,
+        WorkerResponse, request::RequestType,
+    },
     secret::{ProtectedHeader, ProtectedHeaderSet, Zeroizing},
-    state::ClusterId,
+    state::{ClusterId, ConfigState},
 };
 
 use crate::metrics::names;
 use crate::{
     Interest, Token,
     backends::{Backend, BackendMap, PassiveTransition, publish_passive_outcome},
+    protected_health_check::ProtectedWorker,
     protocol::mux::{
         hpack::Representation,
         parser::{
@@ -931,6 +935,67 @@ impl<N: Network> HealthChecker<N> {
         backend_map.record_cluster_availability(cluster_id);
     }
 
+    /// Answer a protected health-check order through [`ProtectedWorker`], then
+    /// finish what an abort leaves to the prober. `None` when `request_type` is
+    /// no such order.
+    ///
+    /// The handler restores the `ConfigState` and the `BackendMap`, and resets
+    /// the backends the aborted configuration marked DOWN when it restores no
+    /// configuration at all, but it cannot reach the probes. An abort that
+    /// leaves a cluster without a health check leaves it without a prober too,
+    /// and the probes the aborted configuration launched (the poll that ends
+    /// the loop turn of the commit launches the first at once) are still in
+    /// flight: their verdicts would be recorded by
+    /// `Self::record_check_result`, which never consults the configurations,
+    /// and nothing could ever mark such a backend UP again. They are dropped
+    /// here, as [`Self::stop_checking`] does for every other removal of a
+    /// health check. A cluster that still has a configuration after the abort
+    /// keeps its prober, and the probes of the version it replaced drain as for
+    /// any change of policy.
+    pub fn handle_protected_order(
+        &mut self,
+        request_id: &str,
+        request_type: &mut RequestType,
+        protected: &mut ProtectedWorker,
+        state: &mut ConfigState,
+        backends: &mut BackendMap,
+    ) -> Option<WorkerResponse> {
+        let aborted = match request_type {
+            RequestType::ProtectedHealthCheckOrder(order)
+                if order.phase == ProtectedHealthCheckPhase::ProtectedHealthCheckAbort as i32 =>
+            {
+                Some(order.cluster_id.to_owned())
+            }
+            _ => None,
+        };
+        let response = protected.handle(request_id, request_type, state, backends);
+        if let Some(cluster_id) = aborted
+            && !backends
+                .health_check_configs
+                .contains_key(cluster_id.as_str())
+        {
+            self.remove_cluster(&cluster_id);
+        }
+        response
+    }
+
+    /// Stop health checking `cluster_id`: drop its in-flight probes, then
+    /// forget its configuration and reset every backend it marked DOWN, since
+    /// no probe will ever mark them UP again (#1811). Dropping the probes first
+    /// keeps one already in flight from marking a backend DOWN after the reset.
+    pub fn stop_checking(
+        &mut self,
+        cluster_id: &str,
+        protected: &mut ProtectedWorker,
+        backends: &mut BackendMap,
+    ) {
+        protected.forget_cluster(cluster_id);
+        self.remove_cluster(cluster_id);
+        backends.set_health_check_config(cluster_id, None);
+    }
+
+    /// Drop the probes in flight for `cluster_id`, and forget when it was last
+    /// probed.
     pub fn remove_cluster(&mut self, cluster_id: &str) {
         self.last_check_time.remove(cluster_id);
         self.in_flight

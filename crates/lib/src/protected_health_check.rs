@@ -14,13 +14,15 @@
 //!   preceded an applied one. Restoring *no* health check is a removal: the
 //!   backends the aborted configuration's probes marked DOWN are reset
 //!   ([`BackendMap::restore_health_check`]) and its probes in flight are dropped
-//!   (`Server::handle_protected_health_check`), as for `RemoveHealthCheck`;
+//!   ([`HealthChecker::handle_protected_order`]), as for `RemoveHealthCheck`;
 //! - *release* forgets that state once every worker applied the version.
 //!
 //! The `BackendMap` stays the single source the probes read. An ordinary change
 //! of the cluster (`AddCluster`, `RemoveCluster`, `SetHealthCheck`,
 //! `RemoveHealthCheck`) goes through [`ProtectedWorker::forget_cluster`], so
 //! the store never keeps a value the `BackendMap` dropped.
+//!
+//! [`HealthChecker::handle_protected_order`]: crate::health_check::HealthChecker::handle_protected_order
 
 use std::collections::HashMap;
 

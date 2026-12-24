@@ -4303,22 +4303,8 @@ impl Server {
         );
     }
 
-    /// Answer a protected health-check request through [`ProtectedWorker`],
-    /// then finish what an abort leaves to the server.
-    ///
-    /// The handler restores the `ConfigState` and the `BackendMap`, and resets
-    /// the backends the aborted configuration marked DOWN when it restores no
-    /// configuration at all, but the probes belong to the `HealthChecker`,
-    /// which it cannot reach. An abort that leaves a cluster without a health
-    /// check leaves it without a prober too, and the probes the aborted
-    /// configuration launched (the poll that ends the loop turn of the commit
-    /// launches the first at once) are still in flight: their verdicts would be
-    /// recorded by `record_check_result`, which never consults the
-    /// configurations, and nothing could ever mark such a backend UP again. They
-    /// are dropped here, as [`remove_health_check_state`](Self::remove_health_check_state)
-    /// does for every other removal of a health check. A cluster that still has
-    /// a configuration after the abort keeps its prober, and the probes of the
-    /// version it replaced drain as for any change of policy.
+    /// Answer a protected health-check order
+    /// ([`HealthChecker::handle_protected_order`]).
     ///
     /// Both entry points of a protected order go through here: the blocking
     /// handshake of `await_initial_status`, where no probe can exist yet, and
@@ -4328,42 +4314,22 @@ impl Server {
         request_id: &str,
         request_type: &mut RequestType,
     ) -> Option<WorkerResponse> {
-        let aborted = match request_type {
-            RequestType::ProtectedHealthCheckOrder(order)
-                if order.phase == ProtectedHealthCheckPhase::ProtectedHealthCheckAbort as i32 =>
-            {
-                Some(order.cluster_id.to_owned())
-            }
-            _ => None,
-        };
-        let response = self.protected_health_check.handle(
+        self.health_checker.handle_protected_order(
             request_id,
             request_type,
+            &mut self.protected_health_check,
             &mut self.config_state,
             &mut self.backends.borrow_mut(),
-        );
-        if let Some(cluster_id) = aborted
-            && !self
-                .backends
-                .borrow()
-                .health_check_configs
-                .contains_key(cluster_id.as_str())
-        {
-            self.health_checker.remove_cluster(&cluster_id);
-        }
-        response
+        )
     }
 
-    /// Stop health checking `cluster_id`: drop its in-flight probes, then
-    /// forget its configuration and reset every backend it marked DOWN, since
-    /// no probe will ever mark them UP again (#1811). Dropping the probes first
-    /// keeps one already in flight from marking a backend DOWN after the reset.
+    /// Stop health checking `cluster_id` ([`HealthChecker::stop_checking`]).
     fn remove_health_check_state(&mut self, cluster_id: &str) {
-        self.protected_health_check.forget_cluster(cluster_id);
-        self.health_checker.remove_cluster(cluster_id);
-        self.backends
-            .borrow_mut()
-            .set_health_check_config(cluster_id, None);
+        self.health_checker.stop_checking(
+            cluster_id,
+            &mut self.protected_health_check,
+            &mut self.backends.borrow_mut(),
+        );
     }
 
     fn remove_backend(&mut self, req_id: &str, backend: &RemoveBackend) -> WorkerResponse {
@@ -11113,7 +11079,7 @@ mod remove_health_check_tests {
             .is_healthy()
     }
 
-    /// TO SEE THIS RED: make `Server::remove_health_check_state` remove the
+    /// TO SEE THIS RED: make `HealthChecker::stop_checking` remove the
     /// cluster from `health_check_configs` directly instead of calling
     /// `set_health_check_config(cluster_id, None)`; the backend stays DOWN.
     #[test]

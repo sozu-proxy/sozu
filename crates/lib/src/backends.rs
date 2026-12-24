@@ -1436,7 +1436,8 @@ impl BackendMap {
     /// as [`set_health_check_config`](Self::set_health_check_config) does for a
     /// `RemoveHealthCheck`: the cluster is back to having no prober, and none
     /// would ever mark them UP again. The caller drops the probes still in
-    /// flight (`Server::handle_protected_health_check`), which only it can.
+    /// flight (`HealthChecker::handle_protected_order` in
+    /// `crates/lib/src/health_check.rs`), which only it can.
     pub fn restore_health_check(
         &mut self,
         cluster_id: &str,
