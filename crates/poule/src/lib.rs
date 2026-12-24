@@ -68,6 +68,11 @@ impl<T: Reset> Pool<T> {
 
     /// Creates a new pool that can contain up to `maximum` entries.
     /// each entry can have `extra` additional bytes to store data
+    ///
+    /// # Panics
+    ///
+    /// When the entries do not fit in memory, or need to be more aligned than a
+    /// memory page.
     pub fn with_extra(maximum: usize, extra: usize) -> Pool<T> {
         Pool {
             inner: Arc::new(PoolInner::with_capacity(maximum, extra)),
@@ -212,7 +217,7 @@ struct PoolInner<T> {
 const MAX: usize = usize::MAX >> 1;
 
 impl<T> PoolInner<T> {
-    fn with_capacity(count: usize, mut extra: usize) -> PoolInner<T> {
+    fn with_capacity(count: usize, extra: usize) -> PoolInner<T> {
         // The required alignment for the entry. The start of the entry must
         // align with this number
         let align = mem::align_of::<Entry<T>>();
@@ -223,18 +228,19 @@ impl<T> PoolInner<T> {
             align > 0,
             "something weird is up with the requested alignment"
         );
+        // The memory map starts on a page, and on nothing larger for sure.
+        assert!(align <= mmap::PAGE_SIZE, "requested alignment too big");
 
         let mask = align - 1;
 
-        // If the requested extra memory does not match with the align,
-        // increase it so that it does.
-        if extra & mask != 0 {
-            extra = (extra + align) & !mask;
-        }
-
-        // Calculate the size of each entry. Since the extra bytes are
-        // immediately after the entry, just add the sizes
-        let entry_size = mem::size_of::<Entry<T>>() + extra;
+        // Calculate the size of each entry. The extra bytes are immediately
+        // after the entry, and there are enough of them for the next entry to
+        // be aligned. A size that wrapped around would be smaller than the
+        // entry, and the entries would overlap.
+        let entry_size = extra
+            .checked_next_multiple_of(align)
+            .and_then(|extra| extra.checked_add(mem::size_of::<Entry<T>>()))
+            .expect("requested pool capacity too big");
 
         // This should always be true, but let's check it anyway
         assert!(entry_size & mask == 0, "entry size is not aligned");

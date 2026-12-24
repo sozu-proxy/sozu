@@ -169,6 +169,26 @@ pub fn test_refused_growth_changes_nothing() {
 }
 
 #[test]
+#[should_panic(expected = "requested pool capacity too big")]
+pub fn test_extra_bytes_that_cannot_be_rounded_up() {
+    Pool::<Dirty<usize>>::with_extra(2, usize::MAX);
+}
+
+#[test]
+#[should_panic(expected = "requested pool capacity too big")]
+pub fn test_extra_bytes_that_leave_no_room_for_the_value() {
+    Pool::<Dirty<usize>>::with_extra(2, usize::MAX - 7);
+}
+
+#[test]
+#[should_panic(expected = "requested alignment too big")]
+pub fn test_value_more_aligned_than_a_page() {
+    #[repr(align(8192))]
+    struct Aligned;
+    Pool::<Dirty<Aligned>>::with_capacity(1);
+}
+
+#[test]
 pub fn test_growing_to_less_changes_nothing() {
     let mut pool: Pool<Dirty<i32>> = Pool::with_capacity(6);
     pool.grow_to(5);
