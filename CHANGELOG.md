@@ -553,6 +553,12 @@
 
 - An HTTP/2 client that downloads while its worker stops, an upgrade included, gets the whole response. When the client took it more slowly than the backend gave it, the download could stand still in the middle, although client and backend were both ready to go on, until the worker cut it after `h2_graceful_shutdown_deadline_seconds`, 5 s by default. HTTP/1.1 clients are not concerned.
 
+<!-- changelog-slot:response-of-an-h2-backend-that-left -->
+
+### Fixed
+
+- A client that is slow to read gets the whole response of an HTTP/2 backend that closes its connection right behind it. Sōzu closed its side at once, with the rest of the response still to read there, and the client got `RST_STREAM` or a cut connection in place of that rest. The response of an HTTP/1.1 backend was already kept.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

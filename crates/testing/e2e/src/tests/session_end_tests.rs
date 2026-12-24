@@ -1,7 +1,8 @@
 //! How an HTTP session ends when its client has said its last word, or one
 //! word too many: a client that half-closed waits for one answer more, and a
 //! client that pipelined a request behind the last one still reads the
-//! response to that one.
+//! response to that one. And what a client that reads late gets of a response
+//! whose backend has left.
 
 use std::{
     io::{Read, Write},
@@ -15,10 +16,13 @@ use sozu_command_lib::proto::command::{Cluster, UpdateHttpsListenerConfig, reque
 use super::{
     h1_unsolicited_upgrade_tests::read_to_eof,
     h2_utils::{
-        H2Frame, h2_handshake, parse_h2_frames, raw_h2_connection, setup_h2_listener_only,
-        stream_status_matches,
+        H2_FLAG_END_STREAM, H2_FRAME_DATA, H2Frame, contains_rst_stream, h2_handshake,
+        h2_handshake_with_initial_window, parse_h2_frames, raw_h2_connection,
+        setup_h2_listener_only, stream_status_matches,
     },
-    interim_response_tests::{BUDGET, GET, accept, finish, receive, request, setup_http},
+    interim_response_tests::{
+        BUDGET, GET, accept, body_of, finish, frames_until, receive, request, setup_http,
+    },
     tests::create_local_address,
 };
 use crate::{
@@ -174,6 +178,90 @@ fn test_a_request_behind_the_last_one_does_not_cut_its_response() {
             3,
             "H1->H1: a request pipelined behind the last one of its connection",
             try_a_request_behind_the_last_one_does_not_cut_its_response
+        ),
+        State::Success
+    );
+}
+
+/// An HTTP/2 backend answers and closes its connection, and only then does the
+/// client open its window. The client gets the whole response: what had no room
+/// in the buffer of its stream has waited in the socket of the backend. Sōzu
+/// used to close that socket with the response in it, and the client got the
+/// start of the body, then a reset.
+///
+/// TO SEE THIS RED: in `Connection::has_buffer_pressure`
+/// (`crates/lib/src/protocol/mux/connection.rs`), answer `false` for HTTP/2.
+fn try_a_late_client_gets_the_response_of_an_h2_backend_that_left() -> State {
+    /// More than Sōzu keeps for a stream, less than the window it gives a backend.
+    const BODY: usize = 56 * 1024;
+
+    let (mut worker, port, _) = setup_h2_listener_only("LATE-CLIENT-BACKEND-LEFT");
+    let back = create_local_address();
+    worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
+        http2: Some(true),
+        ..Worker::default_cluster("cluster_0")
+    }));
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back,
+        None,
+    )));
+    worker.read_to_last();
+    let backend = RawH2ResponseBackend::new(back);
+    backend.set_body_with_delay(vec![b'x'; BODY], Duration::ZERO);
+    // It reads what Sōzu sends meanwhile: closing over unread bytes is a reset.
+    backend.set_hold(Duration::from_millis(100));
+
+    let mut tls = raw_h2_connection(([127, 0, 0, 1], port).into());
+    h2_handshake_with_initial_window(&mut tls, 0);
+    let get = H2Frame::headers(1, request(GET, "/late"), true, true);
+    tls.write_all(&get.encode()).expect("the client must ask");
+    tls.flush().expect("the client must ask");
+    let deadline = Instant::now() + BUDGET;
+    while backend.connections_closed() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let left = backend.connections_closed() == 1;
+    // For Sōzu to see that it left.
+    thread::sleep(Duration::from_millis(200));
+    let window = H2Frame::window_update(1, BODY as u32);
+    tls.write_all(&window.encode())
+        .expect("the client must read");
+    tls.flush().expect("the client must read");
+    let ended = |frames: &[(u8, u8, u32, Vec<u8>)]| {
+        frames
+            .iter()
+            .any(|(kind, flags, _, _)| *kind == H2_FRAME_DATA && flags & H2_FLAG_END_STREAM != 0)
+    };
+    let frames = frames_until(&mut tls, &|frames| {
+        ended(frames) || contains_rst_stream(frames)
+    });
+    let body = body_of(&frames, 1);
+    println!(
+        "the client got {} octets, ended: {}",
+        body.len(),
+        ended(&frames)
+    );
+    finish(
+        worker,
+        "a client that reads late, and a backend that left",
+        &[
+            ("the backend left", left),
+            ("the head", stream_status_matches(&frames, 1, 200)),
+            ("the whole body", body == "x".repeat(BODY)),
+            ("its end", ended(&frames) && !contains_rst_stream(&frames)),
+        ],
+    )
+}
+
+#[test]
+fn test_a_late_client_gets_the_response_of_an_h2_backend_that_left() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2->H2: a client that reads late, and a backend that left",
+            try_a_late_client_gets_the_response_of_an_h2_backend_that_left
         ),
         State::Success
     );

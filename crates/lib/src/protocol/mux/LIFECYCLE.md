@@ -1360,9 +1360,19 @@ take these brings that pass, but the pass has nothing left to write, and the
 backend slept behind it: a slow HTTP/2 download stood still in the middle of a
 soft stop, until the forced close cut it.
 
-Pinned by `a_backend_reads_on_behind_what_a_drain_wrote` (`mod.rs`), and end to
+A backend that closes behind its response while it waits for room is kept, since
+the rest of the response is in its socket (`Connection::has_buffer_pressure`),
+and gets no other request (`Router::decide_after_gate`). One that Sōzu drops
+(`ConnectionH2::force_disconnect`) is not kept.
+
+Pinned by `a_backend_reads_on_behind_what_a_drain_wrote`,
+`an_h2_backend_that_closed_is_kept_for_the_frames_that_wait_for_room` and
+`an_h2_backend_that_sozu_drops_does_not_wait_for_room` (`mod.rs`), by
+`a_connection_whose_h2_backend_closed_is_never_reused` (`router.rs`), and end to
 end by `test_a_download_goes_on_while_its_worker_stops`
-(`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
+(`crates/testing/e2e/src/tests/h2_drain_tests.rs`) and
+`test_a_late_client_gets_the_response_of_an_h2_backend_that_left`
+(`crates/testing/e2e/src/tests/session_end_tests.rs`).
 
 ---
 
