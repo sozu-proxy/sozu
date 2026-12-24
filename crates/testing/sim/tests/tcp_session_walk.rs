@@ -864,6 +864,7 @@ impl Worker {
         let peer = &world.peers[client];
         let because = match cause {
             Cause::Kill => "the worker was told to",
+            Cause::Stop(_) => unreachable!("nobody stops this worker"),
             Cause::Resume => unreachable!("a TCP session leaves no work for the next turn"),
             Cause::Timer(token) => {
                 let (deadline, because) = if token != session.token {

@@ -7,7 +7,9 @@
 //! one begins where no TCP session does: in the middle of a pass, on the buffers and the
 //! readiness that the multiplexer leaves, with bytes that no event will announce again.
 //! Some clients read a page first, so the upgrade finds a connection to a backend: its own
-//! one, or one of another cluster, that the multiplexer keeps and the upgrade releases.
+//! one, or one of another cluster, that the multiplexer keeps and the upgrade releases. Some
+//! requests have a body, and their backend may agree before it took the end of it, which
+//! then goes through the pipe.
 //!
 //! # What must hold
 //!
@@ -23,6 +25,8 @@
 //! 5. **Timeouts** close a pipe when they are due, not before, and not long after.
 //! 6. **Accounts.** Buffers, tokens, the connections and the requests of the backend,
 //!    gauges, the bytes of the access log and its lines follow the sessions.
+//! 7. **A soft stop** waits for the answer to a request under way, and leaves to a pipe,
+//!    those that begin after it included, the time that its listener gives and no more.
 //!
 //! # What is wanted, though a peer may not like it
 //!
@@ -62,7 +66,8 @@ use sozu_command_lib::{
     state::ClusterId,
 };
 use sozu_lib::{
-    Interest, L7Proxy, Protocol, ProxySession, SessionMetrics, SessionResult, StateResult, Token,
+    DrainedSession, Interest, L7Proxy, Protocol, ProxySession, SessionMetrics, SessionResult,
+    SoftStopDrain, StateResult, Token,
     backends::{Backend, BackendMap},
     clock,
     http::{HttpListener, HttpProxy},
@@ -110,9 +115,21 @@ const HOSTS: [(&str, (Ipv4Addr, u16)); 2] = [
     ("b", (Ipv4Addr::new(10, 0, 0, 2), 80)),
 ];
 
-/// The two heads of an upgrade, short enough for the smallest buffer.
-const REQUEST: &[u8] =
-    b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+/// How many bytes the body of an upgrade request has. Half of them have none.
+const BODIES: [usize; 4] = [0, 0, 100, 3_000];
+
+/// The head of a request for an upgrade, short enough for the smallest buffer, as is the
+/// one of its response.
+fn request(body: usize) -> String {
+    let length = match body {
+        0 => String::new(),
+        _ => format!("Content-Length: {body}\r\n"),
+    };
+    format!(
+        "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{length}\r\n"
+    )
+}
+
 const RESPONSE: &[u8] =
     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
 
@@ -385,7 +402,8 @@ impl World {
     fn meet(&mut self, id: ConnectionId) {
         let client = self.serving.expect("a dial is made for a session");
         let who = self.peers.len();
-        let is_upgrade = self.peers[client].says.first == REQUEST;
+        let request = String::from_utf8_lossy(&self.peers[client].says.first);
+        let is_upgrade = request.contains("Upgrade: ");
         let head = if is_upgrade { RESPONSE } else { PAGE };
         self.peers.push(Peer::new(id, client, who, head));
         self.introduce(client, who);
@@ -755,9 +773,15 @@ struct Session {
     proxy: Rc<RefCell<Proxy>>,
     /// The same one, for a pipe: it does not ask for connections any more.
     http: Rc<RefCell<HttpProxy>>,
+    /// How long a soft stop leaves to a pipe.
+    drain: Option<Duration>,
     seen: Rc<Cell<Seen>>,
+    /// How many bytes the body of the request has.
+    body: usize,
     /// What had passed when the pipe took over.
     before: Option<Passed>,
+    /// How many bytes behind the head of its client the backend was handed before.
+    uploaded: usize,
     /// Whether TLS held bytes for the client when the session was closed.
     held_records: bool,
     /// Whether the client ended TLS, and the pipe was not told.
@@ -783,20 +807,28 @@ impl Session {
         }
     }
 
-    /// Whether the upgrade goes through a connection that already served a request.
-    fn is_reused(&self) -> bool {
-        let proxy = self.proxy.borrow();
-        let world = proxy.world.borrow();
-        let backend = world.backend_of(self.client);
-        backend.is_some_and(|who| world.peers[who].first != (0, 0))
-    }
-
     /// Give the connections to a pipe.
     fn upgrade(&mut self) {
         let State::Mux(mut mux) = std::mem::replace(&mut self.state, State::Between) else {
             unreachable!("only a multiplexer lets an upgrade pass");
         };
         let before = self.passed();
+        let (asked, heard, is_reused) = {
+            let proxy = self.proxy.borrow();
+            let world = proxy.world.borrow();
+            let backend = world.backend_of(self.client).expect("somebody agreed");
+            let (client, backend) = (&world.peers[self.client], &world.peers[backend]);
+            let is_reused = backend.first != (0, 0);
+            (client.says.first.len(), backend.head.len(), is_reused)
+        };
+        // What passed behind the head of the request, which the backend heard whole before
+        // it agreed.
+        self.uploaded = before.back_written - heard;
+        let read = before.front_read - asked;
+        let is_halfway = read > self.uploaded && self.uploaded < self.body;
+        sometimes!(read > self.uploaded, EARLY_REQUEST);
+        sometimes!(is_halfway, HALFWAY);
+        sometimes!(is_halfway && read > self.body, HALFWAY_AND_EARLY);
         let front = mux.frontend.readiness().event;
         let is_told = front.is_readable() || front.is_hup();
         self.missed_the_end = mux.frontend.socket_handler_mut().is_ended() && !is_told;
@@ -804,8 +836,7 @@ impl Session {
         let back = backends().fold(Ready::EMPTY, |all, back| all | back.readiness().event);
         sometimes!(backends().any(puts_a_read_off), PUT_OFF);
         sometimes!(backends().count() > 1, KEPT);
-        sometimes!(self.is_reused(), REUSED);
-        sometimes!(before.front_read > REQUEST.len(), EARLY_REQUEST);
+        sometimes!(is_reused, REUSED);
         sometimes!(before.back_read > RESPONSE.len(), EARLY_RESPONSE);
         sometimes!(front.is_hup(), CLIENT_LEFT_FIRST);
         sometimes!(back.is_hup(), BACKEND_LEFT_FIRST);
@@ -935,7 +966,21 @@ impl ProxySession for Session {
     }
 
     fn shutting_down(&mut self) -> bool {
-        true
+        match &mut self.state {
+            State::Mux(mux) => mux.shutting_down(),
+            State::Pipe(pipe) => pipe.shutting_down(),
+            State::Between => unreachable!("nobody asks in the middle of an upgrade"),
+        }
+    }
+
+    fn soft_stop_drain(&mut self, since: Instant, now: Instant) -> SoftStopDrain {
+        if matches!(self.state, State::Pipe(_)) {
+            return SoftStopDrain::for_pipe(DrainedSession::WebSocket, self.drain, since, now);
+        }
+        match self.shutting_down() {
+            true => SoftStopDrain::Close,
+            false => SoftStopDrain::Busy,
+        }
     }
 }
 
@@ -955,6 +1000,8 @@ enum Action {
     Wait,
     /// The worker is told to close a session.
     Kill,
+    /// The worker is told to stop once its sessions are done.
+    Stop,
 }
 
 #[derive(Debug)]
@@ -967,6 +1014,7 @@ enum Event {
     Opened {
         client: usize,
         is_secure: bool,
+        body: usize,
         is_early: bool,
     },
     Dialed {
@@ -1026,7 +1074,8 @@ struct Live {
 /// What a session left behind.
 struct Closed {
     client: usize,
-    /// How many bytes its pipe handed to the client.
+    was_pipe: bool,
+    /// How many bytes its pipe handed to the client, which reads them.
     handed: Option<usize>,
     /// Whether nothing kept it from telling its client the end of TLS.
     tells_the_end: bool,
@@ -1051,6 +1100,7 @@ struct Worker {
     request_timeout: Duration,
     front_timeout: Duration,
     back_timeout: Duration,
+    drain: Option<Duration>,
     /// The chance, in percent, that the event loop turns right after a step.
     prompt: u64,
 
@@ -1059,6 +1109,8 @@ struct Worker {
 }
 
 const EARLY_REQUEST: &str = "a pipe begins with bytes of its client";
+const HALFWAY: &str = "a pipe begins in the middle of a request";
+const HALFWAY_AND_EARLY: &str = "a pipe begins with the end of a request, and what follows it";
 const EARLY_RESPONSE: &str = "a pipe begins with bytes of its backend";
 const PUT_OFF: &str = "a pipe begins, and a read of its backend waits for room";
 const KEPT: &str = "a pipe begins, and a connection was kept for another cluster";
@@ -1074,6 +1126,8 @@ const MISSED_THE_END: &str = "a client ended TLS with its request, and its pipe 
 const SLOW_CLIENT: &str = "the timer of a client elapses, and its 101 is on its way";
 const SLOW_FOR_BACKEND: &str = "the timer of a backend elapses, and its 101 waits for the client";
 const IDLE: &str = "a session closes because nothing moves";
+const LATE: &str = "a pipe begins in a worker that stops";
+const EXPIRED: &str = "a pipe used up the time that a soft stop leaves it";
 const DAMAGED: &str = "a session closes on a record that it cannot open";
 const TOLD: &str = "a client is told the end of TLS";
 const UNTOLD: &str = "a client is not told the end of TLS, because it has no room";
@@ -1092,7 +1146,7 @@ impl Worker {
 
     /// A client connects, and the worker opens its session.
     fn open(&mut self, cx: &mut Cx<'_, Self>) {
-        if self.live.len() == SESSIONS {
+        if self.live.len() == SESSIONS || self.event_loop.stops_since().is_some() {
             return;
         }
         let client = self.world.borrow().peers.len();
@@ -1106,6 +1160,7 @@ impl Worker {
 
         let name = Ulid::from(client as u128);
         let is_secure = cx.rng().chance(1, 2);
+        let body = *cx.rng().pick(&BODIES).expect("not empty");
         let (wire, tls) = match is_secure {
             false => (Wire::Plain(stream), None),
             true => {
@@ -1152,8 +1207,11 @@ impl Worker {
             metrics: SessionMetrics::new(None),
             proxy: Rc::clone(&self.proxy),
             http: Rc::clone(&self.http),
+            drain: self.drain,
             seen,
+            body,
             before: None,
+            uploaded: 0,
             held_records: false,
             missed_the_end: false,
         }));
@@ -1170,7 +1228,8 @@ impl Worker {
             },
         );
 
-        let mut peer = Peer::new(id, client, client, REQUEST);
+        let request = request(body);
+        let mut peer = Peer::new(id, client, client, request.as_bytes());
         peer.tls = tls;
         self.world.borrow_mut().peers.push(peer);
         // Most clients wait for the answer before they speak WebSocket.
@@ -1178,6 +1237,7 @@ impl Worker {
         cx.record(Event::Opened {
             client,
             is_secure,
+            body,
             is_early,
         });
         // The backends are likely to have come back from what the last client saw.
@@ -1188,10 +1248,12 @@ impl Worker {
         }
         if cx.rng().chance(1, 2) {
             let host = *cx.rng().pick(&HOSTS).expect("not empty");
-            self.read_page(client, host.0, cx);
+            self.read_page(client, host.0, request.as_bytes(), cx);
         }
 
         let mut world = self.world.borrow_mut();
+        world.peers[client].total += body;
+        world.peers[client].early += body;
         world.release(client);
         let peer = &mut world.peers[client];
         if is_early {
@@ -1202,9 +1264,9 @@ impl Worker {
     }
 
     /// A client that just connected asks for a page of this host. The multiplexer keeps the
-    /// connection to the backend that answers, and the upgrade takes it if it goes to the
-    /// same host.
-    fn read_page(&mut self, client: usize, host: &'static str, cx: &mut Cx<'_, Self>) {
+    /// connection to the backend that answers, and the upgrade that comes next takes it if
+    /// it goes to the same host.
+    fn read_page(&mut self, client: usize, host: &'static str, next: &[u8], cx: &mut Cx<'_, Self>) {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
         self.world.borrow_mut().peers[client].again(request.as_bytes(), &self.network);
         let mut turns = 0;
@@ -1221,7 +1283,7 @@ impl Worker {
             // the client heard a 503.
             return;
         };
-        world.peers[client].again(REQUEST, &self.network);
+        world.peers[client].again(next, &self.network);
         if host == HOSTS[0].0 {
             world.peers[backend].again(RESPONSE, &self.network);
             world.introduce(client, backend);
@@ -1317,6 +1379,8 @@ impl Worker {
         if is_pipe && (!was_pipe || self.raw_read(client) != read) {
             live.heard = self.now();
         }
+        let is_stopping = self.event_loop.stops_since().is_some();
+        sometimes!(is_pipe && !was_pipe && is_stopping, LATE);
         self.check_accounts(client, &live, was_pipe, over, cause);
         if over {
             self.judge(client, &live, was_pipe, cause, cx);
@@ -1359,7 +1423,8 @@ impl Worker {
                 session.passed().since(before),
                 "bytes that the pipe of client {client} counted, and those that passed"
             );
-            let lines = i64::from(!was_pipe) + i64::from(over && cause != Cause::Kill);
+            let is_told = matches!(cause, Cause::Kill | Cause::Stop(_));
+            let lines = i64::from(!was_pipe) + i64::from(over && !is_told);
             assert_eq!(
                 logs - self.logs,
                 lines,
@@ -1402,9 +1467,27 @@ impl Worker {
         let passed = session.passed();
         let since = session.before.map(|before| passed.since(before));
         let is_agreed = passed.back_read >= RESPONSE.len();
+        let is_refused = !is_agreed && (backend_left || passed.front_written > 0);
+        let is_gone = peer.is_over() || peer.damaged;
 
         let because = match (cause, since) {
             (Cause::Kill, _) => "the worker was told to",
+            (Cause::Stop(_), None) => {
+                assert!(
+                    passed.back_written == 0 || is_refused || is_gone,
+                    "a soft stop does not wait for the upgrade of client {client}"
+                );
+                "the worker stops, and nothing is under way"
+            }
+            (Cause::Stop(since), Some(_)) => {
+                let deadline = self.drain.map(|drain| since + drain);
+                assert!(
+                    deadline.is_none_or(|deadline| deadline <= self.now()),
+                    "a soft stop closes the pipe of client {client} before its time"
+                );
+                sometimes!(deadline.is_some(), EXPIRED);
+                "the worker stops"
+            }
             (Cause::Timer(token), None) => {
                 assert!(
                     token == session.token || !is_agreed,
@@ -1413,9 +1496,8 @@ impl Worker {
                 "nobody finished the upgrade"
             }
             (_, None) => {
-                let is_refused = backend_left || passed.front_written > 0;
                 assert!(
-                    peer.is_over() || peer.damaged || is_refused && !is_agreed,
+                    is_refused || is_gone,
                     "client {client} is closed before its pipe began, and did not leave"
                 );
                 "a peer left during the upgrade"
@@ -1455,7 +1537,7 @@ impl Worker {
             (_, Some(passed)) => {
                 assert!(peer.ended, "client {client} is closed, and nobody left");
                 assert_eq!(
-                    passed.back_written,
+                    session.uploaded + passed.back_written,
                     peer.sent_behind(),
                     "bytes that a backend was handed of client {client}, which only ended its \
                      stream"
@@ -1469,10 +1551,15 @@ impl Worker {
             !holds_records || no_room || peer.is_over(),
             "client {client} is closed with records that could leave: {front:?}"
         );
+        // The multiplexer ends TLS with a client that leaves in the middle of its request.
+        // The answer comes behind that end, where nobody reads.
+        let is_asked = peer.sent_behind() >= session.body;
+        let is_answered = since.filter(|_| is_asked || !peer.ended);
         cx.record(Event::Closed { client, because });
         self.closed.push(Closed {
             client,
-            handed: since.map(|passed| passed.front_written),
+            was_pipe: since.is_some(),
+            handed: is_answered.map(|passed| passed.front_written),
             tells_the_end: !holds_records && !gave_up && !matches!(session.state, State::Between),
         });
     }
@@ -1507,6 +1594,10 @@ impl Worker {
                 if who != left.client {
                     continue;
                 }
+                assert!(
+                    left.was_pipe || !peer.is_upgraded(),
+                    "client {who} has its 101, and its session closed without a pipe"
+                );
                 let lost = cut || peer.reset || peer.damaged;
                 let told = peer.tls.as_mut().map(TlsClient::is_told_the_end);
                 if let Some(told) = told {
@@ -1519,9 +1610,11 @@ impl Worker {
                 }
                 if let (Some(handed), true) = (left.handed, told.unwrap_or(!lost)) {
                     let heard = peer.heard.map(|heard| heard - RESPONSE.len());
+                    let head = String::from_utf8_lossy(&peer.head);
                     assert!(
                         heard == Some(handed) && !peer.refused,
-                        "client {who} heard {heard:?} of the {handed} bytes that it was handed"
+                        "client {who} heard {heard:?} of the {handed} bytes that it was handed \
+                         behind {head:?}"
                     );
                 }
             }
@@ -1543,7 +1636,8 @@ impl Worker {
             let Some(before) = session.before else {
                 let waits_for_room =
                     front.waits_for_room || back.as_ref().is_some_and(|back| back.waits_for_room);
-                let waits_for_request = peer.sent < REQUEST.len() && passed.front_read == peer.sent;
+                let is_asked = peer.sent >= peer.says.first.len();
+                let waits_for_request = !is_asked && passed.front_read == peer.sent;
                 let waits_for_response = backend.is_some_and(|says| {
                     says.sent < RESPONSE.len() && passed.back_read == says.sent && !says.is_over()
                 });
@@ -1565,7 +1659,7 @@ impl Worker {
             };
             let (backend, back) = backend.zip(back).expect("a pipe has a backend");
             let passed = passed.since(before);
-            let to_backend = peer.sent_behind() - passed.back_written;
+            let to_backend = peer.sent_behind() - session.uploaded - passed.back_written;
             let to_client = backend.sent_behind() - passed.front_written;
             assert!(
                 to_backend == 0 || back.waits_for_room || backend.is_over(),
@@ -1598,11 +1692,15 @@ impl Worker {
         }
     }
 
-    /// The timers of the pipes that are due were served.
+    /// The timers of the pipes that are due were served, and a worker that stops let go of
+    /// those whose time is up.
     fn check_missed_timeouts(&self) {
         let timeout = self.front_timeout.min(self.back_timeout);
+        let since = self.event_loop.stops_since();
+        let stop = since.map(|since| since + self.drain.unwrap_or_default());
         for (client, live) in &self.live {
             let deadline = live.served.max(live.heard) + timeout + TICK;
+            let deadline = stop.map_or(deadline, |stop| deadline.min(stop));
             assert!(
                 live.session.borrow().before.is_none() || self.now() < deadline,
                 "client {client} is still there at {:?}, and had until {deadline:?}",
@@ -1678,10 +1776,11 @@ impl Model for Worker {
 
     fn new(cx: &mut Cx<'_, Self>) -> Self {
         let rng = cx.rng();
-        // The wide networks hold more than TLS reads at once, 4,096 bytes.
+        // 100 bytes are too few for a `101` at once. The wide networks hold more than TLS
+        // reads at once, 4,096 bytes.
         let sizes: &[usize] = match rng.chance(1, 8) {
             true => &[5_000],
-            false => &[16, 64, 300, 300, 5_000],
+            false => &[16, 100, 300, 300, 5_000],
         };
         let mut size = || *rng.pick(sizes).expect("not empty");
         let (send_buffer, receive_buffer) = (size(), size());
@@ -1692,6 +1791,8 @@ impl Model for Worker {
         let record = *rng.pick(&[27, 100, 1_000, 16_384]).expect("not empty");
         let mut timeout = || Duration::from_secs(1 + rng.below(8));
         let (request_timeout, front_timeout, back_timeout) = (timeout(), timeout(), timeout());
+        let drain = timeout();
+        let drain = rng.chance(3, 4).then_some(drain);
 
         let every = [
             Move::Send,
@@ -1716,7 +1817,8 @@ impl Model for Worker {
         let config = format!(
             "{send_buffer} bytes to send, {receive_buffer} to receive, pool buffers of {buffer}, \
              records of {record}, request {request_timeout:?}, front {front_timeout:?}, back \
-             {back_timeout:?}, up to {amounts:?} bytes to say, {restless}% of {moves:?} in between"
+             {back_timeout:?}, drain {drain:?}, up to {amounts:?} bytes to say, {restless}% of \
+             {moves:?} in between"
         );
         let world = Rc::new(RefCell::new(World {
             rng: rng.fork(),
@@ -1797,6 +1899,7 @@ impl Model for Worker {
             request_timeout,
             front_timeout,
             back_timeout,
+            drain,
             prompt,
             event_loop,
         }
@@ -1813,6 +1916,7 @@ impl Model for Worker {
             Action::Move(Move::Keys),
             Action::Move(Move::Damage),
             Action::Kill,
+            Action::Stop,
             Action::Turn,
             Action::Wait,
             Action::Rest,
@@ -1823,8 +1927,8 @@ impl Model for Worker {
         match (action, phase) {
             (Action::Connect | Action::Greet, Stage::Chaos) => 8,
             (Action::Move(Move::Reset | Move::Keys) | Action::Kill, Stage::Chaos) => 2,
-            (Action::Move(Move::Damage), Stage::Chaos) => 1,
-            (Action::Connect | Action::Greet | Action::Kill, _) => 0,
+            (Action::Move(Move::Damage) | Action::Stop, Stage::Chaos) => 1,
+            (Action::Connect | Action::Greet | Action::Kill | Action::Stop, _) => 0,
             (Action::Move(Move::Reset | Move::Keys | Move::Damage), _) => 0,
             (Action::Move(Move::Send), _) => 30,
             (Action::Move(Move::Receive), _) => 18,
@@ -1848,6 +1952,10 @@ impl Model for Worker {
                     drop(session);
                     self.bury();
                 }
+            }
+            Action::Stop => {
+                self.event_loop.stop();
+                self.turn(cx);
             }
             Action::Turn => {
                 self.turn(cx);
@@ -1931,6 +2039,8 @@ impl Model for Worker {
     fn sometimes_sites() -> &'static [&'static str] {
         &[
             EARLY_REQUEST,
+            HALFWAY,
+            HALFWAY_AND_EARLY,
             EARLY_RESPONSE,
             PUT_OFF,
             KEPT,
@@ -1946,6 +2056,8 @@ impl Model for Worker {
             SLOW_CLIENT,
             SLOW_FOR_BACKEND,
             IDLE,
+            LATE,
+            EXPIRED,
             DAMAGED,
             TOLD,
             UNTOLD,
@@ -2009,7 +2121,8 @@ fn walk() -> Walk<Worker> {
         .deliver_weights(0, 0)
         .crash_weights(0, 0)
         .quiet_steps(100)
-        .settle_rounds(200)
+        // A client that has the smallest buffer reads a page of Sōzu in some hundreds.
+        .settle_rounds(1_000)
 }
 
 #[test]

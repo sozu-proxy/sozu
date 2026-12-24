@@ -318,6 +318,11 @@ impl SimNetwork {
         events
     }
 
+    /// Whether nothing woke a connection since the last [`Self::epoll_wait`].
+    pub fn is_quiet(&self) -> bool {
+        self.kernel.borrow().woken.is_empty()
+    }
+
     /// Run `step` before every call of the proxy that can meet a change: all but the
     /// addresses and the close. The rest of the world does not stop while a session
     /// works, and `step` can do anything that a harness can: send bytes between two

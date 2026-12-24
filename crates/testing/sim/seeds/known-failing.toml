@@ -15,21 +15,3 @@
 # commit = "0123abc"            # a commit where it fails
 # issue = "https://github.com/sozu-proxy/sozu/issues/1"
 # note = "what it found, in one line"
-
-[[seed]]
-harness = "websocket_pipe_walk"
-seed = "1252"
-steps = 400
-moonpool = "0.9.0"
-commit = "162cc366"
-issue = "https://github.com/sozu-proxy/sozu/pull/2109"
-note = "a debug build stopped on a lingering close that began with its time already up"
-
-[[seed]]
-harness = "websocket_pipe_walk"
-seed = "4290"
-steps = 400
-moonpool = "0.9.0"
-commit = "5d464072"
-issue = "https://github.com/sozu-proxy/sozu/pull/2109"
-note = "a tunnel that began with a timer lost what its backend had said behind the 101"
