@@ -65,6 +65,13 @@ concurrency:
 #     them carry `if: runner.environment == 'github-hosted'`.
 #   - The two environments do not share a libc, so every cache key ends with
 #     `runner.environment`.
+#   - Only a push to `main` saves a cache (`save-if`), because a run restores
+#     those of its own branch and of `main`. Every run saved its own before: 17
+#     GB, where GitHub keeps 10 for a repository by default, so 4 restores in 5
+#     found nothing, and saving took 29 minutes of machines per run. The cells
+#     do not run on the push of a merge that the queue tested, so they start
+#     cold. Over 120 runs, `msrv-full` had found a cache 12 times: it then took
+#     16 minutes instead of 19, and 2 to save one when it had not.
 #   - `parity-tests` and `merge-gate` are GitHub-hosted too: they compile
 #     nothing, and a full pool would delay the verdict. `merge-gate` needs the
 #     `yq` and `jq` of that image.
@@ -188,6 +195,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-${{ matrix.cell }}-${{ runner.environment }}
 
       # A partial restore brings back a `target/` built for a different
@@ -506,6 +514,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Bench (Criterion)
@@ -728,6 +737,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-proc-observer-${{ matrix.cell }}
 
       # One Cargo invocation compiles the four suites as the runner user. Its JSON
@@ -888,6 +898,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-vendored-crates-${{ runner.environment }}
           workspaces: . -> target/
 
@@ -977,6 +988,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-fuzz-${{ runner.environment }}
           workspaces: . -> target/
 
@@ -1049,6 +1061,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-audit-${{ runner.environment }}
           workspaces: . -> target/
 
@@ -1229,6 +1242,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: sim-pr-${{ runner.environment }}
           workspaces: . -> target/
 
@@ -1279,6 +1293,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: connectors-${{ runner.environment }}
 
       - name: Test sozu-prometheus-connector
@@ -1413,6 +1428,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: lagging_server-${{ runner.environment }}
 
       - name: Build lagging_server
@@ -1447,6 +1463,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-crypto-ring-${{ runner.environment }}
 
       - name: Build bench_logger
@@ -1503,6 +1520,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-release-${{ matrix.provider }}-${{ runner.environment }}
 
       - name: Build sozu (release, ${{ matrix.provider }})
@@ -1682,6 +1700,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-systemd-hardening-${{ runner.environment }}
 
       - name: Build sozu (release, default features)

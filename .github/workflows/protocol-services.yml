@@ -86,6 +86,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: protocol-service-${{ matrix.service }}
           workspaces: . -> target/
 
