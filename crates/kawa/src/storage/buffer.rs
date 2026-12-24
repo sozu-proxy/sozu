@@ -1,6 +1,6 @@
 use std::{
     cmp::{max, min},
-    io, ptr,
+    io,
 };
 
 /// AsBuffer is the trait used by Buffer to oparate on an arbitrary buffer.
@@ -203,13 +203,7 @@ impl<T: AsBuffer> io::Write for Buffer<T> {
 impl<T: AsBuffer> io::Read for Buffer<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let len = min(self.available_data(), buf.len());
-        unsafe {
-            ptr::copy(
-                self.buffer()[self.start..self.start + len].as_ptr(),
-                buf.as_mut_ptr(),
-                len,
-            );
-        }
+        buf[..len].copy_from_slice(&self.data()[..len]);
         Ok(self.consume(len))
     }
 }
