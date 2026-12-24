@@ -3082,6 +3082,12 @@ of any other status keeps it, as the same section allows. Pinned by
 `test_h1_a_response_without_content_says_no_transfer_encoding`
 (`crates/testing/e2e/src/tests/h1_security_tests.rs`).
 
+A client that speaks HTTP/1.0 knows neither interim responses nor chunks.
+`ConnectionH1::fit_http10_client`, the last call before `kawa.prepare`, takes both
+out of what it is sent, the chunks with
+`kawa::h1::framing::drop_chunked_framing`. What becomes of its connection is in
+`crates/lib/src/protocol/kawa_h1/LIFECYCLE.md`.
+
 `kawa::h2::headers::decode_head` gives a response with no content by definition no
 framing: a response with a 1xx, 204 or 304 status, or to HEAD (which
 `HttpContext::on_response_headers` has already marked `Terminated`), whose

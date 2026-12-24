@@ -1282,6 +1282,13 @@
 - A client that keeps its HTTP/1.1 connection to requests that Sōzu answers itself is no longer answered `408` once it has sent `buffer_size` bytes of them (16 393 by default). It took an answer page without `Connection: close`, which the default pages carry: Sōzu kept the requests it had answered in the buffer of the connection until no other fitted. Covered by `test_answers_go_on_past_the_size_of_the_buffer`.
 - A request sent behind two others at least, on the same HTTP/1.1 connection and before their answers, is answered whatever the size of its head, up to `buffer_size`. When the three filled the buffer, Sōzu stopped reading the connection, and answered `408` after `front_timeout`. Covered by `test_h1_large_head_behind_pipelined_requests_is_answered`.
 
+<!-- changelog-slot:http10-clients -->
+
+### Fixed
+
+- A client that speaks HTTP/1.0 no longer waits for `front_timeout` (60 seconds by default) behind a response. Such a client waits for the connection to close unless it sends `Connection: keep-alive`: `ab` without `-k` is one. Sōzu closed it only when the backend closed its own connection, so never with an HTTP/2 backend, nor with an HTTP/1.1 one that does not look at the version of the request, and the client then read a `408` page behind the response. Sōzu now closes the connection behind the response, which says so. A client that asked for `keep-alive` keeps it when the response has a length or no content, and the response says that too.
+- Such a client is no longer sent what HTTP/1.0 does not have: interim responses, `103 Early Hints` for one, which it took for the response, and the chunks that Sōzu makes of an HTTP/2 response without a length, whose sizes it took for content.
+
 <!-- changelog-slot:kawa-status-code-digits -->
 
 ### Fixed

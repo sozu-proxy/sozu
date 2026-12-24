@@ -52,8 +52,8 @@ let closes = request
 `kawa::response` tells an interim response (1xx) from the final one: `Kawa::is_terminated` holds for
 both, `holds_whole_response` for the final one only. `kawa::h1::framing::end_at_close` tells whether
 the close of a connection ends a response or truncates it. The rest of that module leaves out what
-HTTP/1.1 cannot carry in a message received over HTTP/2, and the `Transfer-Encoding` of a response
-whose status says that it has no content.
+HTTP/1.1 cannot carry in a message received over HTTP/2, the `Transfer-Encoding` of a response whose
+status says that it has no content, and the chunks that a client of HTTP/1.0 does not know.
 
 ## Reading a request target
 

@@ -380,6 +380,15 @@ pub(crate) fn set_default_answer_with_retry_after(
     if !keep_alive {
         context.keep_alive_frontend = false;
     }
+    // An HTTP/1.0 client waits for the close behind an answer that does not
+    // list `keep-alive`, whatever it asked for (RFC 9112 §9.3).
+    if context.client_is_http10
+        && !kawa::h1::connection::lists_field(&rendered, b"connection", |val| {
+            kawa::field::has_list_element(val, b"keep-alive")
+        })
+    {
+        context.keep_alive_frontend = false;
+    }
     copy_default_answer_to_stream(rendered, kawa);
     if head_request {
         drop_default_answer_content(kawa);
@@ -492,6 +501,7 @@ mod tests {
             keep_alive_frontend: true,
             request_has_two_framings: false,
             response_has_two_framings: false,
+            client_is_http10: false,
             sticky_session_found: None,
             method: None,
             authority: None,
@@ -591,6 +601,41 @@ mod tests {
         set_default_answer(&mut stream, &mut Readiness::new(), 502, &answers);
         assert_eq!(stream.context.status, Some(502));
         assert_eq!(stream.context.reason, None);
+    }
+
+    /// An HTTP/1.0 client that asked for `keep-alive` keeps its connection
+    /// behind an answer that lists the option too, and waits for the close
+    /// behind any other (RFC 9112 §9.3). An HTTP/1.1 client needs no option.
+    ///
+    /// To SEE THIS RED: delete the `client_is_http10` branch of
+    /// `set_default_answer_with_retry_after`
+    /// (`crates/lib/src/protocol/mux/answers.rs`).
+    #[test]
+    fn an_answer_without_keep_alive_closes_the_connection_of_an_http10_client() {
+        for (fields, kept_in_http10, kept_in_http11) in [
+            ("Content-Length: 4\r\n", false, true),
+            (
+                "Connection: Keep-Alive\r\nContent-Length: 4\r\n",
+                true,
+                true,
+            ),
+            ("Connection: close\r\nContent-Length: 4\r\n", false, false),
+        ] {
+            let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+                "503".to_owned(),
+                format!("HTTP/1.1 503 Busy\r\n{fields}\r\nbusy"),
+            )]))
+            .expect("the page must compile");
+            for (client_is_http10, is_kept) in [(true, kept_in_http10), (false, kept_in_http11)] {
+                let (_pool, mut stream) = make_stream();
+                stream.context.client_is_http10 = client_is_http10;
+                set_default_answer(&mut stream, &mut Readiness::new(), 503, &answers);
+                assert_eq!(
+                    stream.context.keep_alive_frontend, is_kept,
+                    "{fields:?}, HTTP/1.0: {client_is_http10}"
+                );
+            }
+        }
     }
 
     /// The answer to a HEAD request is the head of the answer to a GET, its

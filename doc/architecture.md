@@ -343,7 +343,8 @@ crates/kawa/src/protocol/h1/
 ├── converter.rs             Kawa → HTTP/1.1 bytes
 ├── framing.rs               What HTTP/1.1 cannot carry behind a head or a sized body,
 │                            the coding that a head without content does not say,
-│                            and whether a close ends a body or truncates it
+│                            what HTTP/1.0 cannot carry at all, and whether a close
+│                            ends a body or truncates it
 ├── parser/                  HTTP/1.1 bytes → Kawa blocks
 └── trailers.rs              Fields a parse added to the trailer section
 ```
