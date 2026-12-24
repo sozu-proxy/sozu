@@ -695,6 +695,15 @@ impl TaskTable {
         self.check_invariants();
     }
 
+    /// Whether a task queued since the last sweep waits for no answer: a finish
+    /// callback can queue an order that no worker is left to receive. No answer
+    /// and maybe no deadline would bring the event loop back to end it.
+    pub(super) fn has_finished_task(&mut self) -> bool {
+        self.queued_tasks
+            .values_mut()
+            .any(|task| task.job.get_gatherer().has_finished())
+    }
+
     /// The first deadline of a live task: `None` when no task has one.
     ///
     /// sozu#1826: this used to be the LAST deadline. A silent worker produces

@@ -371,7 +371,12 @@ pub(super) mod tests {
     use super::*;
     use crate::command::{
         requests::begin_stop,
-        server::MessageClient,
+        server::{MessageClient, Server},
+        sessions::OptionalClient,
+        tasks::{
+            DefaultGatherer, Gatherer, GatheringTask, TaskSnapshot, TaskSnapshotError,
+            TaskSnapshotTiming, Timeout,
+        },
         upgrade::{UPGRADE_PROTOCOL_V3, UpgradeCounts, UpgradeStage},
     };
 
@@ -694,6 +699,70 @@ pub(super) mod tests {
         assert!(!hub.run(), "the main process stops for good");
         assert_eq!(system.now() - stopped_at, FLUSH);
         assert_eq!(system.waits.borrow().last(), Some(&Some(FLUSH)));
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// Ends at once and queues another task, which waits for `next` answers.
+    #[derive(Debug)]
+    struct Relay {
+        next: Option<usize>,
+        ended: Rc<Cell<u32>>,
+        gatherer: DefaultGatherer,
+    }
+
+    impl GatheringTask for Relay {
+        fn client_token(&self) -> Option<Token> {
+            None
+        }
+
+        fn get_gatherer(&mut self) -> &mut dyn Gatherer {
+            &mut self.gatherer
+        }
+
+        fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+            Err(TaskSnapshotError::UnsupportedTestTask("Relay"))
+        }
+
+        fn on_finish(
+            mut self: Box<Self>,
+            server: &mut Server,
+            _client: &mut OptionalClient,
+            _timed_out: bool,
+        ) {
+            self.ended.set(self.ended.get() + 1);
+            if let Some(answers) = self.next.take() {
+                self.gatherer.inc_expected_responses(answers);
+                server.new_task(self, Timeout::Custom(HOUR));
+            }
+        }
+    }
+
+    /// A task that ends can queue an order for a worker that has left. Nobody
+    /// answers it and no event follows, so the loop does not sleep before it has
+    /// ended that order too. It does when somebody has to answer.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::turn`
+    /// (`crates/bin/src/command/server.rs`), leave `TaskTable::has_finished_task`
+    /// out of the reasons not to sleep, or have it count every task in the queue.
+    #[test]
+    fn a_task_that_waits_for_nobody_ends_without_an_event() {
+        for (answers, sleep) in [(0, Duration::ZERO), (1, HOUR)] {
+            let (system, mut hub) = scripted_hub(Config::default());
+            let ended = Rc::new(Cell::new(0));
+            let task = Relay {
+                next: Some(answers),
+                ended: Rc::clone(&ended),
+                gatherer: DefaultGatherer::default(),
+            };
+            hub.new_task(Box::new(task), Timeout::None);
+            assert!(hub.turn().is_continue());
+            assert_eq!(ended.get(), 1);
+            assert_eq!(*system.waits.borrow(), [Some(sleep)]);
+
+            hub.finish_ready_tasks(system.now());
+            assert_eq!(ended.get(), if answers == 0 { 2 } else { 1 });
+        }
     }
 
     #[test]

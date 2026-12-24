@@ -1952,11 +1952,17 @@ impl CommandHub {
                 .iter()
                 .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
         );
+        // A worker can be fenced with the end of its channel already reported,
+        // and mio does not report it twice: the orders that this worker still
+        // owes an answer to fail only once its close is handled.
         tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
+            let channel_open = Server::command_channel_open(session);
             let has_working_shutdown_channel =
-                self.server.shutdown_replacement(session.id).is_some()
-                    && Server::command_channel_open(session);
-            ((session.run_state != RunState::Stopped || has_working_shutdown_channel)
+                self.server.shutdown_replacement(session.id).is_some() && channel_open;
+            let owes_its_close = !channel_open && !session.channel_close_handled;
+            ((session.run_state != RunState::Stopped
+                || has_working_shutdown_channel
+                || owes_its_close)
                 && !self.server.listener_forwards.contains_key(token)
                 && wants_to_tick(&session.channel))
             .then_some(*token)
@@ -1974,8 +1980,12 @@ impl CommandHub {
             poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
         }
 
-        // if we have sessions to tick or workers to spawn, we don't want to block on poll
-        if !sessions_to_tick.is_empty() || workers_to_spawn > 0 || forward_finished {
+        // if we have sessions to tick, workers to spawn or tasks to end, we don't want to block on poll
+        if !sessions_to_tick.is_empty()
+            || workers_to_spawn > 0
+            || forward_finished
+            || self.server.task_table.has_finished_task()
+        {
             poll_timeout = Some(Duration::default());
         }
 

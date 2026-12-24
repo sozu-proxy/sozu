@@ -91,6 +91,12 @@
 
 - After `sozu upgrade`, the main process no longer keeps a core busy while the replaced workers exit. It shut the command channel of such a worker down each time the poll reported the end of that channel, and each shutdown made one more report. While one worker took a second to exit, the main process went 30,000 times around its event loop; it now looks ten times a second.
 
+<!-- changelog-slot:order-nobody-answers -->
+
+### Fixed
+
+- An order ends as soon as no worker is left to answer it. A worker that fails while it starts is stopped by the main process, which could then miss the end of its command channel: the orders of other clients that this worker had not answered waited for `worker_timeout`. And `sozu upgrade --worker` could wait without end, when the old worker crashed while its replacement started and no listener was active.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

@@ -1517,6 +1517,7 @@ mod tests {
     use super::*;
     use crate::command::{
         server::REAP_POLL_INTERVAL,
+        sessions::extract_messages,
         system::tests::{WORKER_PID, scripted_hub},
         tasks::DefaultGatherer,
     };
@@ -1555,6 +1556,8 @@ mod tests {
             worker_count: 1,
             worker_timeout: 10,
             worker_automatic_restart: true,
+            command_buffer_size: 4096,
+            max_command_buffer_size: 65536,
             ..Config::default()
         }
     }
@@ -1622,6 +1625,46 @@ mod tests {
         assert!(hub.turn().is_continue());
         assert!(hub.turn().is_continue());
         assert_eq!(system.launched.borrow().len(), 1, "it is replaced");
+    }
+
+    /// A worker that starts and fails is fenced on its first answer, which can come
+    /// with the end of its channel. The orders that it has not answered fail then,
+    /// and their clients do not wait for a deadline.
+    ///
+    /// TO SEE THIS RED: in `CommandHub::turn`
+    /// (`crates/bin/src/command/server.rs`), leave `owes_its_close` out of the
+    /// sessions to tick. The poll has reported the end of the channel once, before
+    /// the fence, and does not report it again: the order ends ten seconds later.
+    #[test]
+    fn the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once() {
+        let (system, mut hub) = scripted_hub(one_worker());
+        let (_peer, accepted) = UnixStream::pair().expect("a client");
+        hub.register_client(accepted);
+        let client = hub.only_client_token();
+        hub.launch_new_worker(None)
+            .expect("the system launches a worker");
+        let (server, client) = hub.get_client_mut(&client).expect("the client");
+        let cluster = RequestType::AddCluster(Cluster::default());
+        server.handle_client_request(client, cluster.into());
+        assert!(hub.turn().is_continue());
+
+        let (mut worker, _) = system.launched.borrow_mut().pop().expect("the worker");
+        worker.handle_events(Ready::READABLE | Ready::WRITABLE);
+        let orders = extract_messages(&mut worker);
+        assert_eq!(orders.len(), 2, "its first order, and that of the client");
+        let refusal = WorkerResponse::error(orders[0].id.to_owned(), "cannot start");
+        worker.write_message(&refusal).expect("the answer fits");
+        worker.run().expect("the answer leaves");
+        drop(worker);
+
+        let failed_at = system.now();
+        while !hub.task_table.is_empty() {
+            assert!(hub.turn().is_continue());
+            // An order ends once the clock is past its deadline.
+            system.advance(Duration::from_nanos(1));
+        }
+        let waited = system.now() - failed_at;
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
     }
 
     /// A worker can exit while the loop sleeps. The next order is judged on what is
