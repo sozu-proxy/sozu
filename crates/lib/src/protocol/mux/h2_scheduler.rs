@@ -6,7 +6,7 @@
 //! closed API [`super::hpack_state::HpackState`],
 //! [`super::h2_flow_control::H2FlowControl`],
 //! [`super::h2_stream_table::H2StreamTable`], [`super::h2_drain::H2DrainState`]
-//! and [`super::h2_header_reassembly::HeaderBlockAccumulator`] already use.
+//! and [`kawa::h2::header_block::HeaderBlockAccumulator`] already use.
 //! Every field below is private to this module; `ConnectionH2` reaches them
 //! only through the methods declared here.
 //!

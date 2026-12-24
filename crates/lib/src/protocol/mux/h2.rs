@@ -26,6 +26,7 @@ const _: () = assert!(
     "sozu requires at least 32-bit pointers"
 );
 
+use kawa::h2::header_block::HeaderBlockAccumulator;
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -40,8 +41,7 @@ use crate::{
         h2_control_tx,
         h2_drain::{self, GracefulDrainDecision},
         h2_flood_detector::{self, H2FloodConfig, H2FloodViolation},
-        h2_flow_control, h2_header_reassembly, h2_output, h2_scheduler, h2_stream_table,
-        h2_transmit,
+        h2_flow_control, h2_output, h2_scheduler, h2_stream_table, h2_transmit,
         h2_write_pass::{H2WritePass, H2WritePhase},
         hpack_state,
         parser::{self, Frame, FrameHeader, FrameType, H2Error, Headers, WindowUpdate},
@@ -170,10 +170,10 @@ macro_rules! check_flood_or_return {
 
 // ── RFC 9113 §6.5.2 Settings Defaults ───────────────────────────────────────
 
-const DEFAULT_HEADER_TABLE_SIZE: u32 = 4096;
-const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
-pub(super) const DEFAULT_INITIAL_WINDOW_SIZE: u32 = (1 << 16) - 1; // 65535
-const DEFAULT_MAX_FRAME_SIZE: u32 = 1 << 14; // 16384
+pub(super) use kawa::h2::settings::{
+    DEFAULT_INITIAL_WINDOW_SIZE, HEADER_FIELD_SIZE_OVERHEAD, MAX_HEADER_LIST_SIZE,
+};
+use kawa::h2::settings::{DEFAULT_MAX_CONCURRENT_STREAMS, H2Settings};
 
 // RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE valid range [2^14, 2^24)
 const MIN_MAX_FRAME_SIZE: u32 = 1 << 14; // 16384
@@ -261,16 +261,11 @@ pub const CLIENT_PREFACE_SIZE: usize = 24 + parser::FRAME_HEADER_SIZE;
 // `H2FloodDetector` itself moved into `h2_flood_detector.rs`, behind the same
 // closed-API shape `hpack_state.rs`, `h2_flow_control.rs` and
 // `h2_stream_table.rs` established in the three prior extraction steps.
-// `MAX_HEADER_LIST_SIZE` stays here: `converter.rs` and `pkawa.rs` reference
-// it directly (`h2::MAX_HEADER_LIST_SIZE`) as a general HPACK encode/decode
-// safety ceiling, independent of any one connection's configured
-// `H2FloodConfig::max_header_list_size` — moving it would widen this
-// extraction into two unrelated modules for no benefit.
+// `MAX_HEADER_LIST_SIZE` comes from `kawa::h2::settings`: `converter.rs` and
+// `pkawa.rs` use it (`h2::MAX_HEADER_LIST_SIZE`) as a general HPACK
+// encode/decode safety ceiling, independent of any one connection's configured
+// `H2FloodConfig::max_header_list_size`, whose default it also is.
 
-/// Maximum accumulated header block size across CONTINUATION frames (64KB).
-/// Also the compile-time default for `H2FloodConfig::max_header_list_size`
-/// (`h2_flood_detector.rs`).
-pub(super) const MAX_HEADER_LIST_SIZE: usize = 65536;
 /// Cumulative outbound progress (bytes) a window-stalled stream must drain to
 /// clear its flow-control-stall deadline (M2 cumulative-stall budget). Below
 /// this, a `WINDOW_UPDATE(+1)` drip that trickles a few bytes per idle period
@@ -282,11 +277,6 @@ pub(super) const MAX_HEADER_LIST_SIZE: usize = 65536;
 /// operator dial for slow-link tolerance, and coupling a second knob invites
 /// misconfiguration (high floor + low deadline = mass false reaps).
 const FC_STALL_CLEAR_FLOOR: usize = 16 * 1024;
-/// RFC 9113 §6.5.2: the size accounted against `SETTINGS_MAX_HEADER_LIST_SIZE`
-/// is the uncompressed name + value octets PLUS a 32-octet overhead per field.
-/// The per-field overhead is what bounds the field count under a fixed byte
-/// budget — omitting it lets a peer materialize ~33× more fields than intended.
-pub(super) const HEADER_FIELD_SIZE_OVERHEAD: usize = 32;
 
 /// RFC 9113 §5.1.2: threshold of `REFUSED_STREAM` emissions per
 /// [`BACKPRESSURE_WINDOW_DURATION`] that triggers back-pressure — at this
@@ -654,35 +644,6 @@ pub enum H2State {
     Discard,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct H2Settings {
-    pub settings_header_table_size: u32,
-    pub settings_enable_push: bool,
-    pub settings_max_concurrent_streams: u32,
-    pub settings_initial_window_size: u32,
-    pub settings_max_frame_size: u32,
-    pub settings_max_header_list_size: u32,
-    /// RFC 8441
-    pub settings_enable_connect_protocol: bool,
-    /// RFC 9218
-    pub settings_no_rfc7540_priorities: bool,
-}
-
-impl Default for H2Settings {
-    fn default() -> Self {
-        Self {
-            settings_header_table_size: DEFAULT_HEADER_TABLE_SIZE,
-            settings_enable_push: false,
-            settings_max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
-            settings_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
-            settings_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-            settings_max_header_list_size: MAX_HEADER_LIST_SIZE as u32,
-            settings_enable_connect_protocol: false,
-            settings_no_rfc7540_priorities: true,
-        }
-    }
-}
-
 /// Byte accounting for connection overhead attribution.
 pub struct H2ByteAccounting {
     /// Bytes read on the zero stream not yet attributed to a stream.
@@ -846,7 +807,7 @@ pub struct ConnectionH2 {
     /// input only: control frames are serialised into `Self::output`
     /// (#1604), and a HEADERS+CONTINUATION block is reassembled in
     /// `Self::header_reassembly`; see that field's doc and
-    /// `h2_header_reassembly.rs` for why, and LIFECYCLE.md invariant 24 for
+    /// `kawa::h2::header_block` for why, and LIFECYCLE.md invariant 24 for
     /// the bugs the two splits close.
     pub zero: GenericHttpStream,
     /// The single ordered output queue: every control frame, and the unsent
@@ -861,9 +822,9 @@ pub struct ConnectionH2 {
     /// block (`H2State::ContinuationHeader`/`ContinuationFrame`). Separated
     /// from [`Self::zero`] so a control-frame flush that clears and reuses
     /// `zero.storage` has no way to name — and therefore cannot corrupt —
-    /// the bytes reassembled so far. See `h2_header_reassembly.rs` and
+    /// the bytes reassembled so far. See `kawa::h2::header_block` and
     /// LIFECYCLE.md invariant 24.
-    header_reassembly: h2_header_reassembly::HeaderBlockAccumulator,
+    header_reassembly: HeaderBlockAccumulator,
     /// Byte accounting for connection overhead attribution.
     pub bytes: H2ByteAccounting,
     /// CVE-mitigation flood/abuse counters (Rapid Reset, MadeYouReset,
@@ -2143,7 +2104,7 @@ impl ConnectionH2 {
             zero: kawa::Kawa::new(kawa::Kind::Request, kawa::Buffer::new(buffer)),
             output: h2_output::H2Output::default(),
             reads_wait_for_output: false,
-            header_reassembly: h2_header_reassembly::HeaderBlockAccumulator::new(),
+            header_reassembly: HeaderBlockAccumulator::new(),
             bytes: H2ByteAccounting {
                 zero_bytes_read: 0,
                 overhead_bin: 0,
@@ -2714,7 +2675,7 @@ impl ConnectionH2 {
                 // contiguously after the accumulated fragment inside
                 // `zero.storage` itself — that trick existed only to serve
                 // the old design where the fragment lived here. It now
-                // lives in `self.header_reassembly` (h2_header_reassembly.rs),
+                // lives in `self.header_reassembly` (`kawa::h2::header_block`),
                 // so there is nothing left to stay contiguous with.
                 self.zero.storage.clear();
                 if stream_id != headers.stream_id {
@@ -3225,7 +3186,7 @@ impl ConnectionH2 {
                 // `zero.storage` immediately — from this point until the
                 // next CONTINUATION's bytes start arriving, `zero.storage`
                 // holds nothing belonging to this header block. See
-                // `h2_header_reassembly.rs` and LIFECYCLE.md invariant 24.
+                // `kawa::h2::header_block` and LIFECYCLE.md invariant 24.
                 self.header_reassembly.append(kawa.storage.data());
                 kawa.storage.clear();
                 let headers = headers.clone();
@@ -7345,7 +7306,7 @@ impl ConnectionH2 {
         // sequence fed this HEADERS (`header_reassembly.is_in_progress()`),
         // or straight out of `zero.storage` for the single-frame fast path
         // — the common case, which never touches the accumulator at all.
-        // See `h2_header_reassembly.rs`.
+        // See `kawa::h2::header_block`.
         let buffer: &[u8] = if self.header_reassembly.is_in_progress() {
             self.header_reassembly.data()
         } else {
@@ -22560,7 +22521,7 @@ pub(super) mod tests {
     /// `expect_read = Some((Zero, 9))`, waiting for the next CONTINUATION's
     /// header, with nothing of this block's history left in `zero.storage`
     /// to lose). Moving the accumulator out of `zero.storage` into
-    /// `self.header_reassembly` (`h2_header_reassembly.rs`) makes THIS
+    /// `self.header_reassembly` (`kawa::h2::header_block`) makes THIS
     /// scenario safe regardless of whether this stage is guarded: there is
     /// no accumulated history left in `zero.storage` for it to clobber.
     ///

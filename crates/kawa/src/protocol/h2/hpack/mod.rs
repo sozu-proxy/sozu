@@ -36,11 +36,10 @@
 //! - EOS inside a Huffman string, padding that is not all ones, or longer than
 //!   seven bits ([`HuffmanError`], §5.2).
 //!
-//! The decoded header-list size (RFC 9113 §6.5.2) is the caller's to enforce:
-//! `decode_headers_with_budget` (`crates/lib/src/protocol/mux/pkawa.rs`) counts every
-//! field the callback receives. The decoder still decodes the whole block past
-//! that budget, because the dynamic table must stay in step with the peer's
-//! encoder.
+//! The decoded header-list size (RFC 9113 §6.5.2) is the caller's to enforce,
+//! by counting every field the callback receives. The decoder still decodes the
+//! whole block past that budget, because the dynamic table must stay in step
+//! with the peer's encoder.
 //!
 //! # Provenance
 //!
@@ -49,7 +48,7 @@
 //! code table was also checked, octet by octet, against HAProxy's `ht` table
 //! (`src/hpack-huff.c`). No code comes from `loona-hpack` or `hpack-rs`, which
 //! this module replaces; the encoder only reproduces the representation policy
-//! `loona-hpack` applied, so that the bytes sozu sends do not change.
+//! `loona-hpack` applied, so that the bytes Sōzu sends did not change.
 
 mod decoder;
 mod encoder;
@@ -62,37 +61,59 @@ mod tests;
 pub use decoder::Decoder;
 pub use encoder::{Encoder, Representation};
 pub use huffman::HuffmanError;
+pub use table::DynamicTable;
 
 /// Why a header block could not be decoded. Every variant is a connection
 /// error of type COMPRESSION_ERROR (RFC 9113 §4.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderError {
     /// The block ends inside an integer or a string.
-    #[error("header block truncated")]
     Truncated,
     /// An integer takes more than five octets (RFC 7541 §5.1).
-    #[error("integer encoded on more than five octets")]
     IntegerOverflow,
     /// Index 0, or an index past the static and dynamic tables (§2.3.3).
-    #[error("index outside the static and dynamic tables")]
     InvalidIndex,
     /// A Huffman string is invalid (§5.2).
-    #[error("invalid Huffman string: {0}")]
     Huffman(HuffmanError),
     /// A size update exceeds the advertised `SETTINGS_HEADER_TABLE_SIZE`
     /// (§6.3).
-    #[error("dynamic table size update above SETTINGS_HEADER_TABLE_SIZE")]
     TableSizeTooLarge,
     /// A size update follows a field in the same block (§4.2).
-    #[error("dynamic table size update after a header field")]
     SizeUpdateNotAtStart,
     /// More than two size updates open the block (§4.2).
-    #[error("more than two dynamic table size updates")]
     TooManySizeUpdates,
     /// The block ends with a size update.
-    #[error("dynamic table size update at the end of a header block")]
     SizeUpdateAtEnd,
 }
+
+impl std::fmt::Display for DecoderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecoderError::Truncated => f.write_str("header block truncated"),
+            DecoderError::IntegerOverflow => {
+                f.write_str("integer encoded on more than five octets")
+            }
+            DecoderError::InvalidIndex => {
+                f.write_str("index outside the static and dynamic tables")
+            }
+            DecoderError::Huffman(error) => write!(f, "invalid Huffman string: {error}"),
+            DecoderError::TableSizeTooLarge => {
+                f.write_str("dynamic table size update above SETTINGS_HEADER_TABLE_SIZE")
+            }
+            DecoderError::SizeUpdateNotAtStart => {
+                f.write_str("dynamic table size update after a header field")
+            }
+            DecoderError::TooManySizeUpdates => {
+                f.write_str("more than two dynamic table size updates")
+            }
+            DecoderError::SizeUpdateAtEnd => {
+                f.write_str("dynamic table size update at the end of a header block")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecoderError {}
 
 /// Octets an integer may take: its prefix octet and four continuation octets,
 /// enough for 2^28 plus the prefix maximum, far above any length, index or

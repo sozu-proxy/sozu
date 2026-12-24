@@ -300,18 +300,27 @@ pub(super) const CODES: [(u32, u8); 257] = [
 const EOS: usize = 256;
 
 /// A Huffman string that RFC 7541 §5.2 requires the decoder to reject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HuffmanError {
     /// The string contains the EOS symbol.
-    #[error("EOS symbol inside a Huffman string")]
     Eos,
     /// The bits after the last symbol are not a prefix of EOS (all ones).
-    #[error("Huffman padding is not a prefix of EOS")]
     InvalidPadding,
     /// The bits after the last symbol are all ones but longer than 7 bits.
-    #[error("Huffman padding longer than 7 bits")]
     PaddingTooLong,
 }
+
+impl std::fmt::Display for HuffmanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            HuffmanError::Eos => "EOS symbol inside a Huffman string",
+            HuffmanError::InvalidPadding => "Huffman padding is not a prefix of EOS",
+            HuffmanError::PaddingTooLong => "Huffman padding longer than 7 bits",
+        })
+    }
+}
+
+impl std::error::Error for HuffmanError {}
 
 /// [`Transition::flags`] bit: a symbol completed inside this nibble.
 const EMIT: u8 = 1;

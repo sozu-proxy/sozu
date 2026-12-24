@@ -1,23 +1,42 @@
 //! H2 frame-header and control-frame serializer.
 //!
-//! Cookie-factory based encoders for the wire format defined in RFC 9113 §4
-//! and §6 (frame header, SETTINGS, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE).
-//! HEADERS / DATA bodies are assembled in `converter.rs`; this module owns
+//! Encoders for the wire format defined in RFC 9113 §4 and §6 (frame header,
+//! SETTINGS, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE), into a buffer of the
+//! caller. The bodies of HEADERS and DATA are the caller's; this module owns
 //! only the structural framing and the reserved-bit masking guard against
-//! malformed `StreamId` inputs.
+//! malformed stream identifiers.
 
-use cookie_factory::{
-    GenError,
-    bytes::{be_u8, be_u16, be_u24, be_u32},
-    combinator::slice,
-    r#gen,
-    sequence::tuple,
-};
-
-use crate::protocol::mux::{
-    h2::H2Settings,
+use super::{
     parser::{self, FrameHeader, FrameType, H2Error},
+    settings::H2Settings,
 };
+
+/// A frame that was not written whole. The buffer may already hold its header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenError {
+    /// The part being written, header or payload, needs this many bytes more
+    /// than the buffer has left. The whole frame may need more.
+    BufferTooSmall(usize),
+}
+
+impl std::fmt::Display for GenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for GenError {}
+
+/// Copies `bytes` to the start of `buf`, whole or not at all, and returns the
+/// rest of `buf` with the number of bytes written.
+fn put<'a>(buf: &'a mut [u8], bytes: &[u8]) -> Result<(&'a mut [u8], usize), GenError> {
+    if buf.len() < bytes.len() {
+        return Err(GenError::BufferTooSmall(bytes.len() - buf.len()));
+    }
+    let (written, rest) = buf.split_at_mut(bytes.len());
+    written.copy_from_slice(bytes);
+    Ok((rest, bytes.len()))
+}
 
 pub const H2_PRI: &str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const SETTINGS_ACKNOWLEDGEMENT: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
@@ -33,23 +52,23 @@ pub fn gen_frame_header<'a>(
     // a `StreamId`-typed `u32` with the reserved R-bit set, which would
     // otherwise leak verbatim into the frame header and risk peer rejection
     // or misrouting.
-    let serializer = tuple((
-        be_u24(frame.payload_len),
-        be_u8(serialize_frame_type(&frame.frame_type)),
-        be_u8(frame.flags),
-        be_u32(frame.stream_id & parser::STREAM_ID_MASK),
-    ));
+    let [_, length @ ..] = frame.payload_len.to_be_bytes();
+    let stream_id = (frame.stream_id & parser::STREAM_ID_MASK).to_be_bytes();
+    let mut header = [0; parser::FRAME_HEADER_SIZE];
+    header[..3].copy_from_slice(&length);
+    header[3] = serialize_frame_type(&frame.frame_type);
+    header[4] = frame.flags;
+    header[5..].copy_from_slice(&stream_id);
 
-    r#gen(serializer, buf).map(|(buf, size)| {
+    put(buf, &header).map(|(buf, size)| {
         // The header is the RFC 9113 §4.1 fixed-size envelope: on success it is
-        // always exactly 9 bytes, never more. (Failure short-circuits via the
-        // `Err` arm of `r#gen` and never reaches here.)
+        // always exactly 9 bytes, never more.
         debug_assert_eq!(
-            size as usize,
+            size,
             parser::FRAME_HEADER_SIZE,
             "a serialized H2 frame header is always exactly 9 bytes"
         );
-        (buf, size as usize)
+        (buf, size)
     })
 }
 
@@ -65,13 +84,11 @@ pub fn serialize_frame_type(f: &FrameType) -> u8 {
         FrameType::GoAway => 7,
         FrameType::WindowUpdate => 8,
         FrameType::Continuation => 9,
-        // RFC 9218 §7.1 PRIORITY_UPDATE. Sozu only ingests this frame
-        // (see `h2::ConnectionH2::handle_priority_update_frame`) and never
-        // emits one toward the peer, but the arm keeps the type-byte map
-        // round-trippable for tests / future use.
+        // RFC 9218 §7.1 PRIORITY_UPDATE. Only a client sends this frame: the
+        // arm keeps the type-byte map round-trippable.
         FrameType::PriorityUpdate => 0x10,
         // FrameType::Unknown is a parser-only variant used to ignore
-        // extension frames per RFC 9113 §5.5; sozu never emits them.
+        // extension frames per RFC 9113 §5.5.
         FrameType::Unknown(t) => t,
     }
 }
@@ -81,21 +98,19 @@ pub fn gen_ping_acknowledgement<'a>(
     payload: &[u8],
 ) -> Result<(&'a mut [u8], usize), GenError> {
     let payload_len = payload.len();
-    r#gen(
-        tuple((slice(PING_ACKNOWLEDGEMENT_HEADER), slice(payload))),
-        buf,
-    )
-    .map(|(buf, size)| {
-        // A PING ACK is the 9-byte canned header (whose length field encodes 8)
-        // followed by the opaque 8-byte payload echoed back verbatim. On success
-        // the emitted byte count is exactly header + payload.
-        debug_assert_eq!(
-            size as usize,
-            PING_ACKNOWLEDGEMENT_HEADER.len() + payload_len,
-            "PING ACK emits the 9-byte header plus the echoed payload"
-        );
-        (buf, size as usize)
-    })
+    put(buf, &PING_ACKNOWLEDGEMENT_HEADER)
+        .and_then(|(buf, header)| put(buf, payload).map(|(buf, size)| (buf, header + size)))
+        .map(|(buf, size)| {
+            // A PING ACK is the 9-byte canned header (whose length field encodes 8)
+            // followed by the opaque 8-byte payload echoed back verbatim. On success
+            // the emitted byte count is exactly header + payload.
+            debug_assert_eq!(
+                size,
+                PING_ACKNOWLEDGEMENT_HEADER.len() + payload_len,
+                "PING ACK emits the 9-byte header plus the echoed payload"
+            );
+            (buf, size)
+        })
 }
 
 pub fn gen_settings<'a>(
@@ -113,38 +128,57 @@ pub fn gen_settings<'a>(
         },
     )
     .and_then(|(buf, old_size)| {
-        r#gen(
-            tuple((
-                be_u16(parser::SETTINGS_HEADER_TABLE_SIZE),
-                be_u32(settings.settings_header_table_size),
-                be_u16(parser::SETTINGS_ENABLE_PUSH),
-                be_u32(settings.settings_enable_push as u32),
-                be_u16(parser::SETTINGS_MAX_CONCURRENT_STREAMS),
-                be_u32(settings.settings_max_concurrent_streams),
-                be_u16(parser::SETTINGS_INITIAL_WINDOW_SIZE),
-                be_u32(settings.settings_initial_window_size),
-                be_u16(parser::SETTINGS_MAX_FRAME_SIZE),
-                be_u32(settings.settings_max_frame_size),
-                be_u16(parser::SETTINGS_MAX_HEADER_LIST_SIZE),
-                be_u32(settings.settings_max_header_list_size),
-                be_u16(parser::SETTINGS_ENABLE_CONNECT_PROTOCOL),
-                be_u32(settings.settings_enable_connect_protocol as u32),
-                be_u16(parser::SETTINGS_NO_RFC7540_PRIORITIES),
-                be_u32(settings.settings_no_rfc7540_priorities as u32),
-            )),
-            buf,
-        )
-        .map(|(buf, size)| {
+        let entries: [(u16, u32); parser::SETTINGS_COUNT as usize] = [
+            (
+                parser::SETTINGS_HEADER_TABLE_SIZE,
+                settings.settings_header_table_size,
+            ),
+            (
+                parser::SETTINGS_ENABLE_PUSH,
+                settings.settings_enable_push as u32,
+            ),
+            (
+                parser::SETTINGS_MAX_CONCURRENT_STREAMS,
+                settings.settings_max_concurrent_streams,
+            ),
+            (
+                parser::SETTINGS_INITIAL_WINDOW_SIZE,
+                settings.settings_initial_window_size,
+            ),
+            (
+                parser::SETTINGS_MAX_FRAME_SIZE,
+                settings.settings_max_frame_size,
+            ),
+            (
+                parser::SETTINGS_MAX_HEADER_LIST_SIZE,
+                settings.settings_max_header_list_size,
+            ),
+            (
+                parser::SETTINGS_ENABLE_CONNECT_PROTOCOL,
+                settings.settings_enable_connect_protocol as u32,
+            ),
+            (
+                parser::SETTINGS_NO_RFC7540_PRIORITIES,
+                settings.settings_no_rfc7540_priorities as u32,
+            ),
+        ];
+        const ENTRY: usize = parser::SETTINGS_ENTRY_SIZE as usize;
+        let mut body = [0; ENTRY * parser::SETTINGS_COUNT as usize];
+        for (bytes, (identifier, value)) in body.chunks_exact_mut(ENTRY).zip(entries) {
+            bytes[..2].copy_from_slice(&identifier.to_be_bytes());
+            bytes[2..].copy_from_slice(&value.to_be_bytes());
+        }
+        put(buf, &body).map(|(buf, size)| {
             // The body we just emitted must be exactly the `payload_len` the
             // header advertised — SETTINGS_COUNT (8) entries × 6 bytes each.
             // A mismatch here would put a length on the wire that disagrees
             // with the bytes that follow it, desynchronizing the peer parser.
             debug_assert_eq!(old_size, parser::FRAME_HEADER_SIZE, "header is 9 bytes");
             debug_assert_eq!(
-                size as usize, payload_len as usize,
+                size, payload_len as usize,
                 "SETTINGS body length must match the advertised payload_len"
             );
-            (buf, (old_size + size as usize))
+            (buf, old_size + size)
         })
     })
 }
@@ -152,9 +186,7 @@ pub fn gen_settings<'a>(
 /// Serialize a fixed-payload control frame: write the 9-byte FrameHeader, then
 /// invoke `payload` to write the body, then return the combined byte count.
 ///
-/// Centralising this avoids the `old_size + size as usize` arithmetic being
-/// repeated (and accidentally rewritten as `hsz + psz as usize`) at every call
-/// site. The caller is responsible for ensuring `header.payload_len` matches
+/// The caller is responsible for ensuring `header.payload_len` matches
 /// the bytes that `payload` will emit.
 fn gen_control_frame<F>(
     buf: &mut [u8],
@@ -162,7 +194,7 @@ fn gen_control_frame<F>(
     payload: F,
 ) -> Result<(&mut [u8], usize), GenError>
 where
-    F: FnOnce(&mut [u8]) -> Result<(&mut [u8], u64), GenError>,
+    F: FnOnce(&mut [u8]) -> Result<(&mut [u8], usize), GenError>,
 {
     let declared_payload_len = header.payload_len as usize;
     gen_frame_header(buf, &header).and_then(|(buf, old_size)| {
@@ -177,10 +209,10 @@ where
         );
         payload(buf).map(|(buf, size)| {
             debug_assert_eq!(
-                size as usize, declared_payload_len,
+                size, declared_payload_len,
                 "emitted control-frame body must match the header's payload_len"
             );
-            (buf, old_size + size as usize)
+            (buf, old_size + size)
         })
     })
 }
@@ -198,7 +230,7 @@ pub fn gen_rst_stream(
             flags: 0,
             stream_id,
         },
-        |buf| r#gen(be_u32(error_code as u32), buf),
+        |buf| put(buf, &(error_code as u32).to_be_bytes()),
     )
 }
 
@@ -217,7 +249,7 @@ pub fn gen_window_update(
             flags: 0,
             stream_id,
         },
-        |buf| r#gen(be_u32(increment & parser::STREAM_ID_MASK), buf),
+        |buf| put(buf, &(increment & parser::STREAM_ID_MASK).to_be_bytes()),
     )
 }
 
@@ -235,16 +267,13 @@ pub fn gen_goaway(
             stream_id: 0,
         },
         |buf| {
-            r#gen(
-                tuple((
-                    // RFC 9113 §6.8: Last-Stream-ID is a 31-bit field; mask
-                    // the reserved R-bit defensively to mirror the frame-
-                    // header masking in `gen_frame_header`.
-                    be_u32(last_stream_id & parser::STREAM_ID_MASK),
-                    be_u32(error_code as u32),
-                )),
-                buf,
-            )
+            let mut body = [0; parser::GOAWAY_PAYLOAD_SIZE as usize];
+            // RFC 9113 §6.8: Last-Stream-ID is a 31-bit field; mask the
+            // reserved R-bit defensively to mirror the frame-header masking
+            // in `gen_frame_header`.
+            body[..4].copy_from_slice(&(last_stream_id & parser::STREAM_ID_MASK).to_be_bytes());
+            body[4..].copy_from_slice(&(error_code as u32).to_be_bytes());
+            put(buf, &body)
         },
     )
 }
@@ -252,7 +281,7 @@ pub fn gen_goaway(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::mux::parser;
+    use crate::h2::parser;
 
     /// Helper: serialize a FrameHeader into a fresh 9-byte buffer and return the bytes written.
     fn serialize_header(header: &parser::FrameHeader) -> ([u8; 9], usize) {
@@ -572,7 +601,7 @@ mod tests {
         assert_eq!(buf[2], 0x02);
         // Type: 1 byte
         assert_eq!(buf[3], 0x04); // Settings
-        // Flags: 1 byte
+                                  // Flags: 1 byte
         assert_eq!(buf[4], 0xAB);
         // Stream ID: 4 bytes big-endian
         assert_eq!(buf[5], 0x03);

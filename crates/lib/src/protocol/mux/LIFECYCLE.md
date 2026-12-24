@@ -34,20 +34,21 @@ implementation depending on what the frontend negotiated.
 | `h2.rs`                       | `crates/lib/src/protocol/mux/h2.rs`         | HTTP/2 connection state machine (the big one)     |
 | `stream.rs`                   | `crates/lib/src/protocol/mux/stream.rs`     | `Stream` and `StreamState`                        |
 | `router.rs`                   | `crates/lib/src/protocol/mux/router.rs`     | Backend selection / connection pooling            |
-| `parser.rs` / `serializer.rs` | idem                                 | RFC 9113 frame codec                              |
-| `converter.rs` / `pkawa.rs`   | idem                                 | HPACK ↔ kawa block conversion                     |
+| `kawa::h2::{parser, serializer}` | `crates/kawa/src/protocol/h2/`            | RFC 9113 frame codec                              |
+| `parser.rs`                   | `crates/lib/src/protocol/mux/parser.rs`     | The parser above, with the `MUX-PARSER` log lines |
+| `converter.rs` / `pkawa.rs`   | `crates/lib/src/protocol/mux/`        | HPACK ↔ kawa block conversion                     |
 | `h2_scheduler.rs`             | `crates/lib/src/protocol/mux/h2_scheduler.rs` | RFC 9218 priorities + the write-pass order/yield decision |
 | `h2_close.rs`                 | `crates/lib/src/protocol/mux/h2_close.rs` | Close and write-pass finalization decisions under TLS backpressure |
 | `h2_control_tx.rs`            | `crates/lib/src/protocol/mux/h2_control_tx.rs` | Proxy-emitted `RST_STREAM` queue and its pending bound |
 | `h2_drain.rs`                 | `crates/lib/src/protocol/mux/h2_drain.rs` | RFC 9113 §6.8 double-GOAWAY drain state and its transitions |
 | `h2_flood_detector.rs`        | `crates/lib/src/protocol/mux/h2_flood_detector.rs` | CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 mitigations, frame rate limits |
 | `h2_flow_control.rs`          | `crates/lib/src/protocol/mux/h2_flow_control.rs` | Connection-level send window, queued `WINDOW_UPDATE`s; the advertised receive window is not enforced |
-| `h2_header_reassembly.rs`     | `crates/lib/src/protocol/mux/h2_header_reassembly.rs` | Owned accumulator for an in-progress HEADERS + CONTINUATION block |
+| `kawa::h2::header_block`      | `crates/kawa/src/protocol/h2/header_block.rs` | Owned accumulator for an in-progress HEADERS + CONTINUATION block |
 | `h2_output.rs`                | `crates/lib/src/protocol/mux/h2_output.rs` | The connection's ordered output queue: control frames and the adopted rest of a cut stream frame (invariant 28) |
 | `h2_stream_table.rs`          | `crates/lib/src/protocol/mux/h2_stream_table.rs` | Wire `StreamId` → `GlobalStreamId` map, RST dedupe, liveness and stall caches |
 | `h2_transmit.rs`              | `crates/lib/src/protocol/mux/h2_transmit.rs` | Vectored `gather`/`confirm` of one stream's pending output, behind the output queue (`gather_after`), and `frame_tail` |
 | `h2_write_pass.rs`            | `crates/lib/src/protocol/mux/h2_write_pass.rs` | Owned state and phase of one `write_streams` pass |
-| `hpack/`                      | `crates/lib/src/protocol/mux/hpack/mod.rs` | Sans-io RFC 7541 codec: decoder, encoder, dynamic table, `const` Huffman machine |
+| `kawa::h2::hpack`             | `crates/kawa/src/protocol/h2/hpack/mod.rs` | Sans-io RFC 7541 codec: decoder, encoder, dynamic table, `const` Huffman machine |
 | `hpack_state.rs`              | `crates/lib/src/protocol/mux/hpack_state.rs` | RFC 7541 codec pair and its reusable scratch buffers |
 | `buffer_source.rs`            | `crates/lib/src/protocol/mux/buffer_source.rs` | Where the core takes every buffer; a refusal is not an error |
 | `answers.rs`                  | `crates/lib/src/protocol/mux/answers.rs` | Materialises a configured default answer into a stream's kawa |
@@ -316,7 +317,7 @@ Declared in `h2.rs` (`pub enum H2State`):
   `GOAWAY(COMPRESSION_ERROR)` per RFC 9113 §4.3.
 - **A non-refused `Continuation*` block must not be flushed out from under
   itself.** An accepted, in-progress header block accumulates in
-  `ConnectionH2::header_reassembly` (`h2_header_reassembly.rs`), a `Vec<u8>`
+  `ConnectionH2::header_reassembly` (`kawa::h2::header_block`), a `Vec<u8>`
   no write-side code has a field to reach — see invariant 24 for the full
   design and why this makes the accumulated history unclobberable BY
   CONSTRUCTION rather than merely guarded. The narrower window that
@@ -3463,7 +3464,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     replace re-implemented the arithmetic inline in the test body and could
     not have caught the scheduler getting it wrong.
 18. **RFC 9218 §7.1 PRIORITY_UPDATE is parsed and honoured.** Frame type `0x10`
-    is recognised at the parser (`parser.rs` `FrameType::PriorityUpdate` +
+    is recognised at the parser (`kawa::h2::parser` `FrameType::PriorityUpdate` +
     `priority_update_frame`) rather than swallowed as `FrameType::Unknown`.
     `frame_header` enforces `stream_id == 0` at receipt (RFC 9218 §7.1), and the
     handler (`h2.rs` `handle_priority_update_frame`) rejects a
@@ -3705,7 +3706,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       guard.
 
     **The design (this step, sozu-proxy/sozu#1425 successor).** The
-    reassembly accumulator is now [`HeaderBlockAccumulator`](h2_header_reassembly.rs)
+    reassembly accumulator is now [`HeaderBlockAccumulator`](../../../../kawa/src/protocol/h2/header_block.rs)
     — `ConnectionH2::header_reassembly`, a private field with a real owned
     `Vec<u8>` lifetime, encapsulated the same way
     [`H2DrainState`](h2_drain.rs), [`H2FlowControl`](h2_flow_control.rs),
@@ -3782,7 +3783,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       stream 1's stale 22-byte fragment, `context.path` corrupted) and
       green after. This is a debug/test-time and human-review discipline,
       not a compile-time guarantee: `begin`/`append`/`finish` are
-      `pub(super)` methods on a private field of the very struct whose
+      public methods of a `kawa` type, on a private field of the very struct whose
       methods must call them correctly — nothing in the type system stops
       a future early return from repeating this mistake, and their
       `debug_assert!`s compile out entirely in release.
@@ -4182,7 +4183,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       red on `d12c3299`), `an_unknown_status_line_keeps_the_size_update_signal`,
       `a_field_block_cut_short_never_stalls_its_stream`,
       `test_converter_finalize_clears_remaining_buffer` (`converter.rs`), `a_dropped_block_substitutes_fields_until_the_table_is_reset`
-      (`hpack/tests.rs`), `holds_header_frame_finds_a_block_behind_other_frames`
+      (`crates/kawa/src/protocol/h2/hpack/tests.rs`), `holds_header_frame_finds_a_block_behind_other_frames`
       (`h2_transmit.rs`) and the `fuzz_hpack_roundtrip` target.
     - **DATA prepared and dropped unsent gives its send credit back
       (sozu-proxy/sozu#1641).** `H2WritePhase::Prepare` debits the stream's

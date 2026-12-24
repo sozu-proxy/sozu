@@ -18,7 +18,7 @@
 
 use super::{
     encode_integer, huffman,
-    table::{DEFAULT_MAX_SIZE, DYNAMIC_TABLE_START, DynamicTable, STATIC_TABLE},
+    table::{DynamicTable, DEFAULT_MAX_SIZE, DYNAMIC_TABLE_START, STATIC_TABLE},
 };
 
 /// The representation [`Encoder::encode_field`] emits. Sozu itself only sends
@@ -133,14 +133,12 @@ impl Encoder {
     pub fn encode_size_updates_into(&mut self, last_size: usize, out: &mut Vec<u8>) -> usize {
         let pending = self.pending_size_update.take();
         debug_assert!(
-            pending.is_none_or(|pending| pending.last == last_size),
+            pending.map_or(true, |pending| pending.last == last_size),
             "the size the caller signals is the last one recorded"
         );
         let start = out.len();
         let mut updates = 0;
-        if let Some(pending) = pending
-            && pending.smallest < last_size
-        {
+        if let Some(pending) = pending.filter(|pending| pending.smallest < last_size) {
             encode_integer(pending.smallest, 5, 0x20, out);
             updates += 1;
         }
@@ -182,7 +180,7 @@ impl Encoder {
         self.change_max_table_size(0);
         self.change_max_table_size(max_size);
         debug_assert!(
-            self.table.len() == 0 && self.table.max_size() == max_size,
+            self.table.is_empty() && self.table.max_size() == max_size,
             "the table is empty and keeps its maximum size"
         );
         debug_assert_eq!(
@@ -196,8 +194,8 @@ impl Encoder {
         max_size
     }
 
-    #[cfg(test)]
-    pub(super) fn table(&self) -> &DynamicTable {
+    /// The dynamic table, as the blocks encoded so far left it.
+    pub fn table(&self) -> &DynamicTable {
         &self.table
     }
 
@@ -217,7 +215,6 @@ impl Encoder {
     }
 
     /// Encodes `headers` into a new block.
-    #[cfg(test)]
     pub fn encode<'a, I>(&mut self, headers: I) -> Vec<u8>
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8])>,

@@ -421,7 +421,7 @@ the same alerting bucket as `https.alpn.rejected.http11_disabled`.
 
 ### 5.6 `ensure_frame_size!` macro
 
-Source: `crates/lib/src/protocol/mux/parser.rs`.
+Source: `crates/kawa/src/protocol/h2/parser.rs`.
 
 Internal hardening note: the H2 frame parser previously open-coded the
 "is this fixed-size frame the right length?" check at every fixed-size

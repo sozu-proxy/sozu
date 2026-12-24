@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h2-wire-format -->
+
+### Added
+
+- `kawa::h2` reads and writes the frames of HTTP/2 (RFC 9113) and its HPACK field blocks (RFC 7541), with no I/O. The code was in `sozu-lib`, which now uses that of `kawa`. Nothing changes for the operators of Sōzu: same bytes, same limits, same log lines and metrics. `sozu_lib::protocol::mux::hpack` and `sozu_lib::protocol::mux::parser` still name the same items. The errors of the frame serializer are those of `kawa`, and `sozu-lib` no longer depends on `cookie-factory`.
+
 <!-- changelog-slot:kawa-field -->
 
 ### Added

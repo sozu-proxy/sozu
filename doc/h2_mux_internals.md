@@ -12,11 +12,11 @@ Source files covered by this document:
 | `crates/lib/src/protocol/mux/h2_flow_control.rs` | `H2FlowControl` — connection-level send window, receive-side byte accounting + pending WINDOW_UPDATE queue (RFC 9113 §6.9), closed API. There is no receive *window*: the advertised one is not enforced — see below |
 | `crates/lib/src/protocol/mux/h2_flood_detector.rs` | `H2FloodConfig`, `H2FloodViolation`, `H2FloodDetector` — CVE-2023-44487 / CVE-2024-27316 / CVE-2025-8671 flood/abuse detection, closed API |
 | `crates/lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
-| `crates/lib/src/protocol/mux/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
+| `crates/kawa/src/protocol/h2/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
 | `crates/lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
 | `crates/lib/src/protocol/mux/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`) |
-| `crates/lib/src/protocol/mux/parser.rs` | H2 binary frame parser (nom) |
-| `crates/lib/src/protocol/mux/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
+| `crates/kawa/src/protocol/h2/parser.rs` | H2 binary frame parser (nom); `crates/lib/src/protocol/mux/parser.rs` re-exports it with its log lines |
+| `crates/kawa/src/protocol/h2/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
 
 ---
 
@@ -102,8 +102,8 @@ ConnectionH2
  |                                         // control frame and the rest of the one stream
  |                                         // frame a partial write cut, each queued whole
  |-- reads_wait_for_output: bool           // READABLE withdrawn at the output read cap
- |-- header_reassembly: h2_header_reassembly::HeaderBlockAccumulator  // Closed API
- |                                         // (h2_header_reassembly.rs, private fields): the
+ |-- header_reassembly: kawa::h2::header_block::HeaderBlockAccumulator  // Closed API
+ |                                         // (private fields): the
  |                                         // owned HEADERS+CONTINUATION field-block accumulator,
  |                                         // decoupled from `zero` so a control-frame flush
  |                                         // cannot reach it — no write-side site names this
@@ -666,7 +666,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust crates/lib/src/protocol/mux/h2.rs:475-483
+```rust crates/lib/src/protocol/mux/h2.rs:465-473
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -743,7 +743,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5207-5220
+```rust crates/lib/src/protocol/mux/h2.rs:5168-5181
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -769,7 +769,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5258-5264
+```rust crates/lib/src/protocol/mux/h2.rs:5219-5225
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -809,7 +809,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3894-3895
+```rust crates/lib/src/protocol/mux/h2.rs:3855-3856
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -1162,7 +1162,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9905-9909
+```rust crates/lib/src/protocol/mux/h2.rs:9866-9870
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1344,14 +1344,14 @@ Key decisions in this method:
 Parses CONTINUATION frame headers, validates stream ID continuity, and tracks
 CONTINUATION flood counters (CVE-2024-27316). No longer touches
 `Headers.header_block_fragment`'s length: the accumulated field-block bytes
-live in `self.header_reassembly` (`h2_header_reassembly.rs`), appended by the
+live in `self.header_reassembly` (`kawa::h2::header_block`), appended by the
 `(H2State::ContinuationFrame(headers), _)` match arm in `handle_read()` once
 each CONTINUATION frame's payload has actually been read, not derived from a
 `(start, len)` window into `zero.storage`.
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10087-10091
+```rust crates/lib/src/protocol/mux/h2.rs:10048-10052
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1850,7 +1850,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9397
+```rust crates/lib/src/protocol/mux/h2.rs:9358
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2096,7 +2096,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7827-7829
+```rust crates/lib/src/protocol/mux/h2.rs:7788-7790
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2104,7 +2104,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7841-7847
+```rust crates/lib/src/protocol/mux/h2.rs:7802-7808
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
@@ -2306,7 +2306,7 @@ shrinking only those that individually exceed it.
 ### The sans-io codec (`hpack/`)
 
 The codec both coders of `HpackState` are built from lives in
-`crates/lib/src/protocol/mux/hpack/`, written from RFC 7541. It replaced the
+`crates/kawa/src/protocol/h2/hpack/`, written from RFC 7541. It replaced the
 `loona-hpack` crate (sozu-proxy/sozu#1616), whose decoder built a 257-entry
 `HashMap` for every Huffman-coded string and kept every dynamic-table entry as
 two owned `Vec<u8>`.
@@ -2316,7 +2316,7 @@ two owned `Vec<u8>`.
 `Encoder::encode_header_into` appends to a `Vec<u8>` the caller owns. The
 state is explicit: the dynamic table, the table-size bound, and one scratch
 buffer. Errors are the typed `DecoderError`, every variant a
-COMPRESSION_ERROR. The block must be complete: `h2_header_reassembly.rs`
+COMPRESSION_ERROR. The block must be complete: `kawa::h2::header_block`
 joins HEADERS and CONTINUATION fragments before `pkawa.rs` decodes them.
 
 **Zero copy, zero allocation once warm.** The callback's two `Cow`s are

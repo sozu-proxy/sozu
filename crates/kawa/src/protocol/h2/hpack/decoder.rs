@@ -10,8 +10,9 @@
 use std::borrow::Cow;
 
 use super::{
-    DecoderError, decode_integer, huffman,
-    table::{DEFAULT_MAX_SIZE, DYNAMIC_TABLE_START, DynamicTable, STATIC_TABLE},
+    decode_integer, huffman,
+    table::{DynamicTable, DEFAULT_MAX_SIZE, DYNAMIC_TABLE_START, STATIC_TABLE},
+    DecoderError,
 };
 
 /// RFC 7541 §4.2: at most two size updates open a block — the smallest size
@@ -79,8 +80,8 @@ impl Decoder {
         self.table.set_max_size(max_size);
     }
 
-    #[cfg(test)]
-    pub(super) fn table(&self) -> &DynamicTable {
+    /// The dynamic table, as the blocks decoded so far left it.
+    pub fn table(&self) -> &DynamicTable {
         &self.table
     }
 

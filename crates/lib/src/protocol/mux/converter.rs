@@ -4,7 +4,7 @@
 //! frames on top of `Stream`-owned Kawa buffers (zero-copy slices into stream
 //! storage). HEADERS payloads exceeding `max_frame_size` are split into a
 //! HEADERS prefix plus CONTINUATION frames per RFC 9113 §6.10. Final frame
-//! serialization is delegated to `serializer.rs`.
+//! serialization is delegated to `kawa::h2::serializer`.
 
 use std::cmp::min;
 
@@ -119,7 +119,7 @@ impl H2BlockConverter<'_> {
     /// 4096), the encoder first emits that smallest size (§4.2), so the peer's
     /// decoder evicts what our encoder evicted — see
     /// `Encoder::encode_size_updates_into`
-    /// (`crates/lib/src/protocol/mux/hpack/encoder.rs`).
+    /// (`crates/kawa/src/protocol/h2/hpack/encoder.rs`).
     fn emit_pending_size_update_if_new_block(&mut self) {
         if !self.out.is_empty() {
             return;
@@ -187,8 +187,8 @@ impl H2BlockConverter<'_> {
     /// none of it, so the encoder's table is emptied and the next block opens
     /// with `0`, then the maximum size, which empties the peer's table too
     /// and re-signals whatever size update the dropped bytes carried
-    /// (`Encoder::reset_table`, `crates/lib/src/protocol/mux/hpack/encoder.rs`). No
-    /// block encoded before this one can reach the wire after that next
+    /// (`Encoder::reset_table`, `crates/kawa/src/protocol/h2/hpack/encoder.rs`).
+    /// No block encoded before this one can reach the wire after that next
     /// block: a stream's own earlier frames go out before any other stream
     /// is prepared.
     fn discard_encoded_block(&mut self) {
@@ -223,7 +223,7 @@ impl H2BlockConverter<'_> {
     /// every length is at most `max_frame_size` (< 2^24). If it ever does,
     /// the block does not reach the peer whole, so the encoder's table is
     /// reset like for any dropped block (sozu-proxy/sozu#1627).
-    fn header_frame_failed(&mut self, error: cookie_factory::GenError) {
+    fn header_frame_failed(&mut self, error: crate::protocol::mux::serializer::GenError) {
         debug_assert!(
             false,
             "a 9-byte buffer always holds a frame header: {error:?}"

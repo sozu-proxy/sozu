@@ -147,18 +147,15 @@ mod h2_control_tx;
 mod h2_drain;
 mod h2_flood_detector;
 mod h2_flow_control;
-mod h2_header_reassembly;
 mod h2_output;
 mod h2_scheduler;
 mod h2_stream_table;
 pub mod h2_transmit;
 mod h2_write_pass;
-pub mod hpack;
 mod hpack_state;
 pub mod parser;
 mod pkawa;
 pub mod router;
-pub(crate) mod serializer;
 mod shared;
 pub mod stream;
 
@@ -207,6 +204,8 @@ pub use crate::protocol::mux::{
     router::Router,
     stream::{Stream, StreamParts, StreamState},
 };
+pub use kawa::h2::hpack;
+pub(crate) use kawa::h2::serializer;
 
 // ── Tuning Constants ─────────────────────────────────────────────────────────
 

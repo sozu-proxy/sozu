@@ -751,7 +751,7 @@ builds the same `ConnectionH2` over the cleartext socket
 (`HttpSession::upgrade_sniff`, `crates/lib/src/http.rs`); a byte that diverges from
 the preface builds the HTTP/1.1 frontend of §6. The shell holds the only
 OS handles; the connection core holds the wire state: HPACK encoder and decoder
-(the in-tree sans-io codec, `crates/lib/src/protocol/mux/hpack/`), flow-control
+(the in-tree sans-io codec, `crates/kawa/src/protocol/h2/hpack/`), flow-control
 windows, the GOAWAY/drain state and the flood detector. A `Context`
 (`crates/lib/src/protocol/mux/mod.rs`) owns the `Vec<Stream>` whose buffers carry each
 request and response; the two are linked by `GlobalStreamId = usize`.

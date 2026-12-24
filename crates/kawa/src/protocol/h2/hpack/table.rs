@@ -97,7 +97,8 @@ struct Entry {
     value_len: usize,
 }
 
-/// The dynamic table of one decoder or one encoder (RFC 7541 §2.3.2).
+/// The dynamic table of one decoder or one encoder (RFC 7541 §2.3.2), which
+/// only they change.
 ///
 /// Entries are appended to `bytes` in insertion order, so the oldest entry
 /// starts at `start` and eviction (§4.4) only moves `start` forward. When an
@@ -110,7 +111,7 @@ struct Entry {
 /// multiple of the maximum size, and a steady-state insertion allocates
 /// nothing. `entries` is bounded by `max_size / 32` (§4.1).
 #[derive(Debug)]
-pub(super) struct DynamicTable {
+pub struct DynamicTable {
     bytes: Vec<u8>,
     start: usize,
     /// Oldest entry at the front, newest at the back.
@@ -132,22 +133,29 @@ impl DynamicTable {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    /// The number of entries.
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn size(&self) -> usize {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The size of the table (§4.1): the length of each name and value, plus
+    /// 32 octets an entry.
+    pub fn size(&self) -> usize {
         self.size
     }
 
-    pub(super) fn max_size(&self) -> usize {
+    /// The size the table may not exceed (§4.2).
+    pub fn max_size(&self) -> usize {
         self.max_size
     }
 
     /// The entry at `index` from the newest one (0), as `(name, value)`.
-    pub(super) fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
-        let position = self.entries.len().checked_sub(index + 1)?;
+    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        let position = self.entries.len().checked_sub(index)?.checked_sub(1)?;
         let entry = self.entries[position];
         let value_start = entry.offset + entry.name_len;
         Some((
@@ -157,7 +165,7 @@ impl DynamicTable {
     }
 
     /// Iterates from the newest entry to the oldest.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         (0..self.entries.len()).filter_map(|index| self.get(index))
     }
 

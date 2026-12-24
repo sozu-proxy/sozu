@@ -8,10 +8,11 @@ use std::borrow::Cow;
 use quickcheck::{QuickCheck, TestResult};
 
 use super::{
-    Decoder, DecoderError, Encoder, HuffmanError, decode_integer, encode_integer,
+    decode_integer, encode_integer,
     encoder::Representation,
     huffman::{self, CODES},
     table::{DynamicTable, STATIC_TABLE},
+    Decoder, DecoderError, Encoder, HuffmanError,
 };
 use crate::test_allocations::allocations;
 
@@ -572,9 +573,19 @@ fn an_entry_larger_than_the_table_empties_it() {
     assert_eq!(decoder.table().len(), 0);
 }
 
+#[test]
+fn an_index_past_the_oldest_entry_names_no_entry() {
+    let mut decoder = Decoder::new();
+    assert_eq!(decoder.table().get(0), None);
+    decode(&mut decoder, &hex("4001610162")).expect("insert");
+    assert_eq!(decoder.table().get(0), Some((&b"a"[..], &b"b"[..])));
+    assert_eq!(decoder.table().get(1), None);
+    assert_eq!(decoder.table().get(usize::MAX), None);
+}
+
 /// A block split at any boundary, as HEADERS + CONTINUATION frames carry
 /// it, decodes to the same fields once the fragments are joined — which is
-/// what `h2_header_reassembly` does before decoding. A fragment alone either
+/// what `HeaderBlockAccumulator` is for. A fragment alone either
 /// decodes or fails cleanly; it never panics.
 #[test]
 fn a_block_split_at_any_boundary() {
@@ -646,7 +657,7 @@ fn size_updates(sizes: &[usize]) -> Vec<u8> {
 }
 
 /// Encodes `fields` into a block opened by the recorded size updates, the
-/// way `H2BlockConverter` opens its first block after a SETTINGS change,
+/// way a caller opens its first block after a SETTINGS change,
 /// decodes it, and checks both tables hold the same entries.
 fn exchange_after_size_changes(
     encoder: &mut Encoder,
@@ -762,96 +773,6 @@ fn a_smallest_size_equal_to_the_last_is_signalled_once() {
     assert_eq!(block, size_updates(&[0]));
     exchange_after_size_changes(&mut encoder, &mut decoder, 0, &dynamic_fields("zero"));
     assert!(entries(decoder.table()).is_empty());
-}
-
-/// Issue #1622 on the path the H2 connection takes, with only the calls
-/// `ConnectionH2::handle_settings_frame` and `ConnectionH2::write_streams`
-/// (`crates/lib/src/protocol/mux/h2.rs`) make: `HpackState::set_encoder_max_table_size`
-/// per SETTINGS, the last size mirrored into an `H2ConverterPass`, and one
-/// `H2BlockConverter` encoding the next response block.
-///
-/// To SEE THIS RED: restore `HpackState::set_encoder_max_table_size` to
-/// `Encoder::set_max_table_size` and `emit_pending_size_update_if_new_block`
-/// to the single `encode_integer` it made. The block opens with 4096 alone
-/// and the decoder keeps the first response's entry.
-#[test]
-fn the_h2_converter_signals_the_smallest_table_size_first() {
-    use kawa::{Block, BlockConverter, Buffer, Kawa, Kind, Pair, SliceBuffer, StatusLine, Store};
-
-    use crate::protocol::mux::{
-        buffer_source::PoolBufferSource, converter::H2ConverterPass, hpack_state::HpackState,
-    };
-
-    let mut source = PoolBufferSource::new(std::rc::Weak::new());
-    let mut hpack = HpackState::new(&mut source, 4096).expect("scratch buffers");
-    let mut decoder = Decoder::new();
-    decoder.set_max_allowed_table_size(4096);
-
-    let mut respond = |hpack: &mut HpackState, pending: Option<u32>, name: &'static [u8]| {
-        let mut pass = H2ConverterPass::new(
-            16384,
-            b"https",
-            false,
-            hpack.take_converter_buf(),
-            hpack.take_lowercase_buf(),
-            hpack.take_cookie_buf(),
-            pending,
-        );
-        let mut storage = vec![0u8; 1024];
-        let mut kawa = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut storage)));
-        kawa.detached.status_line = StatusLine::Response {
-            version: kawa::Version::V20,
-            code: 200,
-            status: Store::Static(b"200"),
-            reason: Store::Static(b"OK"),
-        };
-        // The closing flags are queued, as the converter requires before it
-        // encodes a field block; the block is read from `out` before them.
-        kawa.blocks.push_back(Block::Flags(kawa::Flags {
-            end_body: false,
-            end_chunk: false,
-            end_header: true,
-            end_stream: true,
-        }));
-        let mut converter = pass.converter(hpack.encoder_mut(), 1, 65535, false, 0);
-        assert!(converter.call(Block::StatusLine, &mut kawa));
-        assert!(converter.call(
-            Block::Header(Pair {
-                key: Store::Static(name),
-                val: Store::Static(b"sozu"),
-            }),
-            &mut kawa,
-        ));
-        let block = converter.out.clone();
-        pass.reclaim(converter, &mut Vec::new());
-        assert_eq!(pass.size_update_emitted(), pending.is_some());
-        let (out, lowercase, cookie) = pass.into_buffers();
-        hpack.put_converter_buf(out);
-        hpack.put_lowercase_buf(lowercase);
-        hpack.put_cookie_buf(cookie);
-        let decoded = decode(&mut decoder, &block).expect("the response block decodes");
-        assert_eq!(decoded[1], (name.to_vec(), b"sozu".to_vec()));
-        (block, entries(decoder.table()))
-    };
-
-    let (_, peer_table) = respond(&mut hpack, None, b"x-first");
-    assert_eq!(peer_table.len(), 1, "the first response fills the table");
-
-    // Two SETTINGS before the next block, as `handle_settings_frame` applies
-    // them: the connection's mirror ends up holding the last size only.
-    hpack.set_encoder_max_table_size(0);
-    hpack.set_encoder_max_table_size(4096);
-    let (block, peer_table) = respond(&mut hpack, Some(4096), b"x-second");
-    assert!(
-        block.starts_with(&size_updates(&[0, 4096])),
-        "the block opens with 0, then 4096: {block:02x?}"
-    );
-    assert_eq!(
-        peer_table,
-        entries(hpack.encoder_mut().table()),
-        "the peer's decoder holds what our encoder holds"
-    );
-    assert_eq!(peer_table.len(), 1);
 }
 
 /// The default policy keeps the bytes `loona-hpack` sent: a field found whole
