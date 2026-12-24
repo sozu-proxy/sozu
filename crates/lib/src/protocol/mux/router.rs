@@ -888,6 +888,15 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // fails after routing.
         let retried = stream.attempts > 0;
         stream.attempts += 1;
+        // A copy of the request belongs to the attempt that armed it
+        // (`ConnectionH1::start_stream`). A pooled connection lost before it
+        // took a byte leaves its copy armed and empty, and a dialled one
+        // copies nothing: past this point
+        // `Stream::can_replay_on_fresh_upstream` would take that copy for the
+        // bytes the dialled connection was sent, and replay an empty request.
+        // A replay has already taken its copy
+        // (`Stream::queue_upstream_replay`).
+        stream.forget_upstream_replay();
 
         // Borrow front mutably (so route_from_request can rewrite the request
         // line authority/path and inject request-side header edits before we
@@ -5207,6 +5216,7 @@ mod backend_selection_order_tests {
                 h2::H2ConnectionConfig,
                 h2_flood_detector::H2FloodConfig,
                 router::{ConnectPlan, ConnectStep, IpGateVerdict, RoutingView},
+                shared::{EndStreamAction, end_stream_decision},
             },
         },
         socket::SessionTcpStream,
@@ -7282,6 +7292,134 @@ mod backend_selection_order_tests {
                 "attempt {attempt}: the operator's `{KEY}` request header must reach the backend once"
             );
         }
+    }
+
+    /// A request on its first attempt, attached by [`Router::plan_connect`] to
+    /// the one pooled HTTP/1.1 connection of the router.
+    fn attached_to_a_pooled_connection(
+        fixture: &RoutingFixture,
+    ) -> (Router, Context<HttpListener>, usize, std::net::TcpStream) {
+        let mut context = Context::new(
+            Ulid::generate(),
+            Rc::downgrade(&fixture.pool),
+            fixture.listener.clone(),
+            None,
+            "127.0.0.1:80"
+                .parse()
+                .expect("test public address must parse"),
+        );
+        let stream_id = context
+            .create_stream(Ulid::generate(), 65_535)
+            .expect("the test pool must hand out a stream");
+        {
+            let stream = &mut context.streams[stream_id];
+            stream.state = StreamState::Link;
+            stream.context.authority = Some(H1_AUTHORITY.to_owned());
+            stream.context.path = Some("/".to_owned());
+            stream.context.method = Some(Method::Get);
+        }
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        let (connection, peer) = staged_backend(
+            &fixture.pool,
+            &Staged::KeepAliveH1,
+            &mut BackendRegistry::default(),
+        );
+        router.backends.insert(Token(LOWEST_TOKEN), connection);
+        let plan = plan_again(&mut router, &mut context, stream_id, fixture)
+            .expect("the first attempt must be planned");
+        assert!(
+            matches!(plan, ConnectPlan::Attached),
+            "premise: the pooled connection must be reused, got {plan:?}"
+        );
+        assert!(
+            context.streams[stream_id].retry_buffer.is_some(),
+            "premise: a request on a pooled connection is copied for a replay"
+        );
+        (router, context, stream_id, peer)
+    }
+
+    /// Plan one more attempt for `stream_id`, under the clusters of the proxy.
+    fn plan_again(
+        router: &mut Router,
+        context: &mut Context<HttpListener>,
+        stream_id: usize,
+        fixture: &RoutingFixture,
+    ) -> Result<ConnectPlan, BackendConnectionError> {
+        let proxy = fixture.proxy.borrow();
+        let view = RoutingView::new(proxy.clusters(), proxy.kind());
+        router.plan_connect(stream_id, context, &view).map(decided)
+    }
+
+    /// The pooled connection of [`attached_to_a_pooled_connection`] closes
+    /// without a response: put the stream back in `Link`, as
+    /// `ConnectionH1::end_stream` does, and return what it decided. The bytes
+    /// the connection took, `sent`, were copied before
+    /// (`ConnectionH1::capture_request`).
+    fn lose_the_pooled_connection(
+        router: &mut Router,
+        context: &mut Context<HttpListener>,
+        stream_id: usize,
+        sent: &[u8],
+    ) -> EndStreamAction {
+        assert!(router.backends.remove(&Token(LOWEST_TOKEN)).is_some());
+        context.unlink_stream(stream_id);
+        let stream = &mut context.streams[stream_id];
+        if !sent.is_empty() {
+            stream
+                .retry_buffer
+                .as_mut()
+                .expect("the pooled connection copies what it takes")
+                .extend_from_slice(sent);
+            stream.front.consumed = true;
+        }
+        let action = end_stream_decision(stream);
+        if action == EndStreamAction::ReplayOnFreshBackend {
+            assert_eq!(stream.queue_upstream_replay(), Some(sent.len()));
+        }
+        stream.state = StreamState::Link;
+        action
+    }
+
+    /// The copy of a request that a pooled connection keeps belongs to that
+    /// attempt. When the connection is lost before it took a byte, the copy is
+    /// empty and the request, untouched, is dialled elsewhere; a dialled
+    /// connection copies nothing (`ConnectionH1::capture_request`).
+    ///
+    /// The dialled backend then takes the request and closes without a
+    /// response: this is a `502`. The copy of the first attempt, still there,
+    /// made it a replay of that empty copy: a third backend was sent nothing,
+    /// and the client waited for its response until a timeout.
+    ///
+    /// To SEE THIS RED: remove `stream.forget_upstream_replay()` from
+    /// `Router::plan_connect`.
+    #[test]
+    fn a_copy_kept_for_a_replay_does_not_outlive_its_attempt() {
+        let fixture = routing_fixture();
+        let (mut router, mut context, stream_id, _peer) = attached_to_a_pooled_connection(&fixture);
+        assert_eq!(
+            lose_the_pooled_connection(&mut router, &mut context, stream_id, b""),
+            EndStreamAction::Reconnect,
+            "premise: a request that no backend took is linked to another one"
+        );
+
+        let plan = plan_again(&mut router, &mut context, stream_id, &fixture);
+        assert!(
+            matches!(plan, Ok(ConnectPlan::Dial { h2: false, .. })),
+            "premise: no connection is pooled any more, got {plan:?}"
+        );
+        let stream = &mut context.streams[stream_id];
+        assert!(
+            stream.retry_buffer.is_none(),
+            "a dialled connection copies nothing: no copy may be left from the attempt before"
+        );
+
+        // The dialled backend takes the request, then closes.
+        stream.front.consumed = true;
+        assert_eq!(
+            end_stream_decision(stream),
+            EndStreamAction::SendDefault(502),
+            "a request lost on a dialled connection is not replayed"
+        );
     }
 }
 

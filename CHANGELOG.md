@@ -359,6 +359,12 @@
 
 - An HTTP/2 client that never acknowledges Sōzu's SETTINGS frame is answered `GOAWAY(SETTINGS_TIMEOUT)` five seconds after that frame was sent, whether it sends anything else or not (RFC 9113 §6.5.3). The deadline was only checked when the connection read or wrote something, so a client that stayed silent after its own SETTINGS kept its connection until an idle timeout closed it. The frontend's timer now carries the deadline as well (`ConnectionH2::poll_timeout`), and `Mux::timeout_inner` sends the GOAWAY when it fires (`lib/src/protocol/mux/`). Backend connections are unchanged: their deadline is still checked on their reads and writes. New e2e test `test_h2_settings_ack_timeout_goaways_a_silent_frontend`.
 
+<!-- changelog-slot:replay-of-nothing -->
+
+### Fixed
+
+- A `GET`, or any other idempotent request, that two backends in a row failed to answer could wait for its response until a timeout. The first of them closed the connection that Sōzu had kept open and was about to send the request on, and the second one took the request on a new connection, then closed it without an answer. Sōzu keeps a copy of the request it sends on a kept connection, to send it again when that connection turns out to be closed; the copy of the first attempt, empty, was still there, and Sōzu sent it to a third backend: nothing at all. The client gets its `502` at once, as for any request lost on a new connection.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

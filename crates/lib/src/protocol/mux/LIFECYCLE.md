@@ -3018,6 +3018,15 @@ memory bound:
   wherever the capture is, including the `Stream` simply being dropped.
   `doc/configure.md`'s "Capture budget" carries the operator-facing version.
 
+The copy belongs to the attempt that armed it: `Router::plan_connect` drops
+what the attempt before left (`Stream::forget_upstream_replay`). A pooled
+connection lost before it took a byte leaves its copy armed and empty, its
+request is untouched (`Reconnect`), and the connection dialled next copies
+nothing. Kept, that copy made the request replayable once the dialled backend
+had taken it and closed: the replay sent nothing to a third backend, and the
+client waited for its response until a timeout. Pinned by
+`a_copy_kept_for_a_replay_does_not_outlive_its_attempt` (`router.rs`).
+
 The cluster's `max_connection_attempts` is what bounds how many times a replay
 may be RE-ISSUED, but it
 is no longer the only thing that decides whether a replay happens at all —
