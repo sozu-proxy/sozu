@@ -31,13 +31,13 @@ use sozu_command_lib::{
     parser::parse_several_requests,
     proto::command::{
         AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey,
-        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations, Event,
-        EventKind, FilteredMetrics, FrontendFilters, HardStop, MetricDetail, MetricDetailStatus,
-        MetricsConfiguration, QueryCertificatesFilters, QueryHealthChecks, QueryMetricsOptions,
-        Request, ResponseContent, ResponseStatus, RunState, SetMetricDetail, SoftStop, Status,
-        UpdateHttpListenerConfig, UpdateHttpsListenerConfig, UpdateTcpListenerConfig,
-        UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest, WorkerResponse,
-        WorkerResponses, request::RequestType, response_content::ContentType,
+        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations,
+        CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters, HardStop,
+        MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
+        QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
+        SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+        UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
+        WorkerResponse, WorkerResponses, request::RequestType, response_content::ContentType,
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
@@ -46,7 +46,7 @@ use sozu_command_lib::{
 use sozu_lib::{
     ListenerError,
     metrics::METRICS,
-    protocol::kawa_h1::answers::HttpAnswers,
+    protocol::kawa_h1::answers::{HttpAnswers, merge_legacy_into_map},
     router::{MAX_HOSTNAME_LENGTH, pattern_trie::TrieNode},
     tls::build_validated_certificate,
 };
@@ -4212,25 +4212,60 @@ fn validate_certificate_request(request: &RequestType) -> Result<(), String> {
 ///
 /// The HTTP and HTTPS workers merge the legacy `answer_503` field into the
 /// `answers` map, with the map winning on a `503` collision, immediately
-/// before publishing the templates in their live registries. Keep that exact
-/// precedence here and compile the result with the same [`HttpAnswers`]
-/// builder. Otherwise a rejected cluster upsert has already replaced the
-/// cluster in main and worker configuration state when the runtime discovers
-/// the malformed template.
+/// before publishing the templates in their live registries. [`answer_pages`]
+/// keeps that exact precedence, and the result is compiled here with the same
+/// [`HttpAnswers`] builder. Otherwise a rejected cluster upsert has already
+/// replaced the cluster in main and worker configuration state when the
+/// runtime discovers the malformed template.
 fn validate_cluster_request(request: &RequestType) -> Result<(), String> {
-    let RequestType::AddCluster(cluster) = request else {
+    if !matches!(request, RequestType::AddCluster(_)) {
         return Ok(());
-    };
-
-    let mut answers = cluster.answers.to_owned();
-    if let Some(answer_503) = cluster.answer_503.as_ref() {
-        answers
-            .entry("503".to_owned())
-            .or_insert_with(|| answer_503.to_owned());
     }
-    HttpAnswers::templates(&answers)
+
+    HttpAnswers::templates(&answer_pages(request))
         .map(|_| ())
         .map_err(|(name, error)| ListenerError::TemplateParse(name, error).to_string())
+}
+
+/// The custom answer pages a listener or a cluster order carries, by status,
+/// merged as the workers merge them: a legacy field (`answer_NNN` of a
+/// listener, `answer_503` of a cluster) gives the page of its status unless
+/// the `answers` map names that status too. Any other order carries none.
+///
+/// [`validate_cluster_request`] compiles those of a cluster, and `sozu config
+/// check` (`check_answer_pages` in `crates/bin/src/ctl/mod.rs`) both kinds. The
+/// gate of a listener, [`validate_listener_request`], merges them on its own
+/// in `sozu-lib` (`HttpListener::validate_config` in `crates/lib/src/http.rs`
+/// and its HTTPS twin): the test
+/// `config_check_compiles_the_pages_the_start_compiles` holds the two
+/// together.
+pub(crate) fn answer_pages(request: &RequestType) -> BTreeMap<String, String> {
+    let of_listener = |answers: &BTreeMap<String, String>, legacy: Option<&CustomHttpAnswers>| {
+        let mut pages = answers.to_owned();
+        if let Some(legacy) = legacy {
+            merge_legacy_into_map(&mut pages, legacy);
+        }
+        pages
+    };
+    match request {
+        RequestType::AddHttpListener(listener) => {
+            of_listener(&listener.answers, listener.http_answers.as_ref())
+        }
+        RequestType::AddHttpsListener(listener)
+        | RequestType::AddHttpsListenerWithClientAuth(listener) => {
+            of_listener(&listener.answers, listener.http_answers.as_ref())
+        }
+        RequestType::AddCluster(cluster) => {
+            let mut pages = cluster.answers.to_owned();
+            if let Some(answer_503) = &cluster.answer_503 {
+                pages
+                    .entry("503".to_owned())
+                    .or_insert_with(|| answer_503.to_owned());
+            }
+            pages
+        }
+        _ => BTreeMap::new(),
+    }
 }
 
 /// Salt every legacy Basic-auth entry of an `AddCluster` before the main
@@ -7522,13 +7557,13 @@ mod listener_validation_tests {
     //! process committed listener configs without validating them. The
     //! `is_err()` assertions below then fail.
     use super::{
-        RequestOrigin, validate_cluster_request, validate_h2_knob_floors,
-        validate_listener_request, validate_request,
+        HttpAnswers, RequestOrigin, answer_pages, validate_cluster_request,
+        validate_h2_knob_floors, validate_listener_request, validate_request,
     };
     use sozu_command_lib::{
         config::ListenerBuilder,
         proto::command::{
-            CertificateAndKey, Cluster, HttpsListenerConfig, ReplaceCertificate,
+            CertificateAndKey, Cluster, CustomHttpAnswers, HttpsListenerConfig, ReplaceCertificate,
             RequestTcpFrontend, RequestUdpFrontend, SocketAddress, request::RequestType,
         },
         state::{ConfigState, StateError},
@@ -7614,8 +7649,8 @@ mod listener_validation_tests {
     fn listener_patches_are_refused_by_the_main_process_exactly_when_a_worker_refuses_them() {
         use mio::Token;
         use sozu_command_lib::proto::command::{
-            AlpnProtocols, CustomHttpAnswers, HstsConfig, ProxyProtocolTrustedSources,
-            UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
+            AlpnProtocols, HstsConfig, ProxyProtocolTrustedSources, UpdateHttpListenerConfig,
+            UpdateHttpsListenerConfig,
         };
 
         const BAD: &str = "not a valid http response";
@@ -8058,6 +8093,79 @@ mod listener_validation_tests {
             validate_listener_request(&request).is_err(),
             "an unbuildable HTTP listener must be rejected before commit"
         );
+    }
+
+    /// `sozu config check` compiles the pages [`answer_pages`] gives it, and
+    /// the main process those its own gate reads: they are the same, whatever
+    /// the order that carries a page, the key it is written under, and which
+    /// of the two pages of one status does not compile.
+    ///
+    /// TO SEE THIS RED: in `answer_pages`, leave the legacy fields of a
+    /// listener out. Measured: `HTTP listener, answers: None, legacy:
+    /// Some(false)`, accepted by the check and refused by the start.
+    #[test]
+    fn config_check_compiles_the_pages_the_start_compiles() {
+        let page = |compiles: bool| {
+            match compiles {
+                true => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                false => "not a valid HTTP response template",
+            }
+            .to_owned()
+        };
+        let written = [None, Some(true), Some(false)];
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+
+        for map in written {
+            for legacy in written {
+                let answers: BTreeMap<String, String> = map
+                    .map(|compiles| ("503".to_owned(), page(compiles)))
+                    .into_iter()
+                    .collect();
+                let answer_503 = legacy.map(page);
+                let http_answers = Some(CustomHttpAnswers {
+                    answer_503: answer_503.to_owned(),
+                    ..Default::default()
+                });
+
+                let mut http = ListenerBuilder::new_http(address)
+                    .to_http(None)
+                    .expect("HTTP listener config");
+                http.answers = answers.to_owned();
+                http.http_answers = http_answers.to_owned();
+                let mut https = https_config(address, true);
+                https.answers = answers.to_owned();
+                https.http_answers = http_answers;
+                let cluster = Cluster {
+                    cluster_id: "pages".to_owned(),
+                    answers,
+                    answer_503,
+                    ..Default::default()
+                };
+
+                for (carrier, order) in [
+                    ("HTTP listener", RequestType::AddHttpListener(http)),
+                    (
+                        "HTTPS listener",
+                        RequestType::AddHttpsListener(https.to_owned()),
+                    ),
+                    (
+                        "HTTPS listener with client authentication",
+                        RequestType::AddHttpsListenerWithClientAuth(https),
+                    ),
+                    ("cluster", RequestType::AddCluster(cluster)),
+                ] {
+                    let case = format!("{carrier}, answers: {map:?}, legacy: {legacy:?}");
+                    let checked = HttpAnswers::templates(&answer_pages(&order)).is_ok();
+                    let started = validate_request(&order, RequestOrigin::Authored).is_ok();
+                    assert_eq!(checked, started, "{case}: the check and the start differ");
+                    assert_eq!(
+                        started,
+                        map.or(legacy).unwrap_or(true),
+                        "{case}: the page of the map wins"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

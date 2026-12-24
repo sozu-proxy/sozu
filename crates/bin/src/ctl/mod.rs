@@ -11,19 +11,21 @@ use std::time::Duration;
 use sozu_command_lib::{
     certificate::CertificateError,
     channel::{Channel, ChannelError},
-    config::{Config, ConfigError},
+    config::{ClusterConfig, Config, ConfigError, HttpFrontendConfig},
     logging::{
         LogError, check_target, eprint_line, setup_default_logging, setup_logging_with_config,
     },
     proto::{
         DisplayError,
-        command::{Request, Response},
+        command::{RedirectPolicy, Request, Response, request::RequestType},
     },
     secret::HeaderValueReadError,
 };
+use sozu_lib::protocol::kawa_h1::answers::HttpAnswers;
 
 use crate::{
     cli::{self, *},
+    command::answer_pages,
     util::{UtilError, get_config_file_path},
 };
 
@@ -79,6 +81,11 @@ pub enum CtlError {
     WrongResponse(Response),
     #[error("could not setup the logger: {0}")]
     SetupLogging(LogError),
+    /// Each of these pages is named on the standard error beforehand.
+    #[error(
+        "custom answer pages that do not compile: {0}. The proxy would start without the listeners and the clusters that carry them"
+    )]
+    AnswerPages(usize),
     #[error("could not read the password from standard input: {0}")]
     ReadPassword(std::io::Error),
     #[error("could not draw a Basic-auth salt: {0}")]
@@ -190,6 +197,7 @@ pub fn ctl(args: cli::Args) -> Result<(), CtlError> {
     } = args.cmd
     {
         check_log_targets(&config).map_err(CtlError::SetupLogging)?;
+        check_answer_pages(&config)?;
         println!("Configuration file is valid");
         std::process::exit(0);
     }
@@ -264,6 +272,84 @@ fn check_log_targets(config: &Config) -> Result<(), LogError> {
         Some(target) => check_target(target),
         None => Ok(()),
     }
+}
+
+/// What `config check` tells of the custom answer pages: it compiles every
+/// one, as the proxy does.
+///
+/// The outcome is the one the proxy has at its start. A listener or a cluster
+/// with a page that does not compile is left out while the others are served
+/// (`load_static_config` in `crates/bin/src/command/requests.rs`), so the
+/// configuration is not valid. A frontend whose `redirect_template` does not
+/// compile is served, and answers the page every other redirect of its status
+/// gets: the check names the template and still finds the configuration valid.
+fn check_answer_pages(config: &Config) -> Result<(), CtlError> {
+    let mut refused = 0;
+    for message in config
+        .generate_config_messages()
+        .map_err(CtlError::LoadConfig)?
+    {
+        let Some(request) = &message.content.request_type else {
+            continue;
+        };
+        let carrier = match request {
+            RequestType::AddHttpListener(listener) => format!("HTTP listener {}", listener.address),
+            RequestType::AddHttpsListener(listener)
+            | RequestType::AddHttpsListenerWithClientAuth(listener) => {
+                format!("HTTPS listener {}", listener.address)
+            }
+            RequestType::AddCluster(cluster) => format!("cluster {}", cluster.cluster_id),
+            _ => continue,
+        };
+        for (name, page) in answer_pages(request) {
+            if let Err((_, error)) = HttpAnswers::template(&name, &page) {
+                eprint_line(format_args!(
+                    "{carrier}: answer page {name:?} does not compile: {error}"
+                ));
+                refused += 1;
+            }
+        }
+    }
+
+    let mut clusters: Vec<_> = config.clusters.iter().collect();
+    clusters.sort_unstable_by_key(|(cluster_id, _)| *cluster_id);
+    for (cluster_id, cluster) in clusters {
+        let ClusterConfig::Http(cluster) = cluster else {
+            continue;
+        };
+        for frontend in &cluster.frontends {
+            if let Some((status, page)) = redirect_page(frontend)
+                && let Err((_, error)) = HttpAnswers::template(status, page)
+            {
+                eprint_line(format_args!(
+                    "frontend {cluster_id}/{} ({}): redirect_template does not compile: {error}, defaulting to the usual {status} page",
+                    frontend.hostname, frontend.path,
+                ));
+            }
+        }
+    }
+
+    match refused {
+        0 => Ok(()),
+        _ => Err(CtlError::AnswerPages(refused)),
+    }
+}
+
+/// The page a frontend redirects with, when it brings its own, and the status
+/// it answers it with. A policy that does not redirect never reads the
+/// template, and an empty template is none.
+fn redirect_page(frontend: &HttpFrontendConfig) -> Option<(&'static str, &str)> {
+    let status = match frontend.redirect? {
+        RedirectPolicy::Permanent => "301",
+        RedirectPolicy::Found => "302",
+        RedirectPolicy::PermanentRedirect => "308",
+        RedirectPolicy::Forward
+        | RedirectPolicy::Unauthorized
+        | RedirectPolicy::SilentClose
+        | RedirectPolicy::Answer => return None,
+    };
+    let page = frontend.redirect_template.as_deref()?;
+    (!page.is_empty()).then_some((status, page))
 }
 
 /// True for the subcommands that run as a service of their own, for as long
@@ -519,6 +605,60 @@ mod tests {
     #[test]
     fn non_zero_timeout_bounds_the_read() {
         assert_eq!(read_timeout(1_000), Some(Duration::from_secs(1)));
+    }
+
+    /// The template of a frontend counts for the policies that redirect, each
+    /// with its own status, and for no other.
+    #[test]
+    fn a_redirect_page_has_the_status_of_its_policy() {
+        use sozu_command_lib::proto::command::{PathRule, RulePosition};
+
+        let status = |redirect: Option<RedirectPolicy>, template: Option<&str>| {
+            let frontend = HttpFrontendConfig {
+                address: ([127, 0, 0, 1], 8080).into(),
+                hostname: "moved.test".to_owned(),
+                path: PathRule::prefix("/"),
+                method: None,
+                certificate: None,
+                key: None,
+                certificate_chain: None,
+                tls_versions: Vec::new(),
+                position: RulePosition::Tree,
+                tags: None,
+                redirect,
+                redirect_scheme: None,
+                redirect_template: template.map(ToOwned::to_owned),
+                rewrite_host: None,
+                rewrite_path: None,
+                rewrite_port: None,
+                required_auth: None,
+                headers: Vec::new(),
+                hsts: None,
+                header_predicates: Vec::new(),
+                answer_status: None,
+            };
+            redirect_page(&frontend).map(|(status, page)| (status, page.to_owned()))
+        };
+        let page = || "a page".to_owned();
+
+        for (policy, expected) in [
+            (RedirectPolicy::Permanent, Some(("301", page()))),
+            (RedirectPolicy::Found, Some(("302", page()))),
+            (RedirectPolicy::PermanentRedirect, Some(("308", page()))),
+            (RedirectPolicy::Forward, None),
+            (RedirectPolicy::Unauthorized, None),
+            (RedirectPolicy::SilentClose, None),
+            (RedirectPolicy::Answer, None),
+        ] {
+            assert_eq!(
+                status(Some(policy), Some("a page")),
+                expected,
+                "{policy:?} with a template"
+            );
+            assert_eq!(status(Some(policy), Some("")), None, "{policy:?}, empty");
+            assert_eq!(status(Some(policy), None), None, "{policy:?} without one");
+        }
+        assert_eq!(status(None, Some("a page")), None, "no policy forwards");
     }
 
     fn verifies(entry: &str, username: &str, password: &[u8]) -> bool {

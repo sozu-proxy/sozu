@@ -4958,6 +4958,26 @@ continue to work — they are merged into the new map at load time so existing
 state files round-trip cleanly. New configs should prefer the
 `[listeners.<name>.answers]` shape.
 
+`sozu config check` compiles every template of the configuration file, as the
+proxy does when it starts: the `answers` maps of the listeners and of the
+clusters, and their `answer_NNN` files. Each template that does not compile is
+named on the standard error, with its listener or its cluster and the reason,
+and the command fails:
+
+```
+HTTP listener 0.0.0.0:80: answer page "429" does not compile: template variable RETRY_AFTER is not allowed in body
+cluster MyCluster: answer page "503" does not compile: unexpected status code: 200
+```
+
+The proxy itself starts with such a file. It leaves out the whole listener or
+cluster that carries the template, logs `Skipping invalid config entry`, and
+serves the others. The packaged systemd units run the check before each start
+and ignore its result (`ExecStartPre=-`), so its report is in the journal and
+the service starts; a unit without the leading `-` refuses to start for one
+such template. A `redirect_template` that does not compile (see the next
+section) is named too, and the configuration stays valid: the frontend is
+served, with the usual page of its redirect.
+
 ## Frontend redirect, URL rewrite, and custom headers
 
 Each frontend can carry a routing decision richer than "forward to a cluster".
