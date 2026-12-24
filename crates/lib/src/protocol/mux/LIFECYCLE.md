@@ -358,8 +358,8 @@ Declared in `h2.rs` (`pub enum H2State`):
   `Linked` and non-quiesced `Unlinked` streams, so it closed the session as
   soon as the advisory GOAWAY was flushed — the request was lost and no final
   GOAWAY followed. `ConnectionH2::peer_header_block_in_progress` now holds the
-  session in either reassembly state, within the forced-close budget
-  (invariant 31).
+  session in either reassembly state, and while the rest of a HEADERS frame is
+  still to come, within the forced-close budget (invariant 31).
 
 ### 2.3 Entry points
 
@@ -4349,7 +4349,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 31. **A draining H2 session waits for a request still on its way to a
     backend, and a forced close is announced.** `Mux::shutting_down_inner`
     (`crates/lib/src/protocol/mux/mod.rs`) keeps an H2 frontend open while
-    `ConnectionH2::peer_header_block_in_progress` holds (the block's stream is
+    `ConnectionH2::peer_header_block_in_progress` holds (the rest of a HEADERS
+    frame or a CONTINUATION is still to come, the block's stream is
     still `StreamState::Idle`) and while any stream is `StreamState::Link` —
     the state a CONTINUATION read by `Mux::drive_frontend_shutdown_io` leaves,
     since only `Mux::ready` links it. The request is then served and
@@ -4371,7 +4372,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `test_h2_graceful_drain_deadline_mid_header_block_sends_final_goaway`,
     `test_h2_graceful_drain_deadline_with_a_linked_stream_sends_final_goaway`
     (`crates/testing/e2e/src/tests/h2_tests.rs`, all red before the change) and
-    `a_draining_h2_session_waits_for_a_stream_awaiting_its_link`.
+    `a_draining_h2_session_waits_for_a_stream_awaiting_its_link`. A HEADERS
+    frame cut by the network, without any CONTINUATION, was left out until
+    `a_drain_waits_for_the_rest_of_a_headers_frame`,
+    `test_h2_graceful_drain_waits_for_the_rest_of_a_headers_frame` and
+    `test_h2_graceful_drain_deadline_mid_headers_frame_sends_final_goaway`.
 32. **An H2 trailer block ends a chunked H1 body with the last chunk.**
     Once it has accepted a trailer block, `kawa::h2::headers::decode_trailers` queues
     `Flags { end_body: true }` in front of the trailer fields and closes them

@@ -5479,7 +5479,7 @@ impl<
         }
         // An H2 request that has not reached a backend yet still holds the
         // session, bounded by the forced-close deadline above: a field block
-        // still being reassembled (its stream is `StreamState::Idle`), and a
+        // still arriving (its stream is `StreamState::Idle`), and a
         // complete one awaiting `Mux::ready`'s link pass (`StreamState::Link`),
         // which is where a CONTINUATION read by `drive_frontend_shutdown_io`
         // leaves it. Closing on either loses a request the advisory GOAWAY
@@ -13335,6 +13335,91 @@ mod tests {
                 ended(&received),
                 "{case}: the drain ends with the final GOAWAY: {:?}",
                 h2_frames(&received)
+            );
+        }
+    }
+
+    /// A drain that lands in the middle of a HEADERS frame waits for its rest,
+    /// as for a CONTINUATION (sozu-proxy/sozu#1647): the request it opens is
+    /// served, and the final GOAWAY names it. When the rest does not come in
+    /// time, the GOAWAY of the forced close leaves that request out, so that
+    /// the client may send it again (RFC 9113 §6.8).
+    ///
+    /// Sōzu used to close at once. The client got the advisory GOAWAY alone,
+    /// and the reset that its next bytes met could cost it the end of the
+    /// response before.
+    ///
+    /// TO SEE THIS RED: drop the `H2State::Frame` arm of
+    /// `ConnectionH2::stream_of_the_arriving_header_block`.
+    #[test]
+    fn a_drain_waits_for_the_rest_of_a_headers_frame() {
+        use std::io::Write;
+
+        const BACKEND: Token = Token(1);
+        const NO_BODY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+        const ADVISORY: u32 = 0x7FFF_FFFF;
+
+        for completes in [true, false] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+            let request = h2_get_frame(&mut encoder, 1, b"/late");
+            // The frame header, and three octets of the field block.
+            let (first, rest) = request.split_at(9 + 3);
+            client.write_all(first).expect("the client must send");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(&mux.frontend, Connection::H2(h2)
+                if matches!(h2.core.state, H2State::Frame(_)))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "premise: sozu must read the frame header"
+                );
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                ready_pass(&mut mux);
+            }
+
+            assert!(
+                !mux.shutting_down(),
+                "the request that is arriving holds the session"
+            );
+            let last_stream = if completes {
+                let slots = read_h2_requests(&mut mux, &mut client, rest, 1);
+                let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+                backend_reads_request(&mut mux, &mut backend, "/late");
+                deliver_to_backend(&mut mux, BACKEND, &mut backend, NO_BODY);
+                1
+            } else {
+                mux.frontend.goaway_before_forced_close(&mux.context);
+                0
+            };
+
+            let goaways = |received: &[u8]| -> Vec<u32> {
+                h2_frames(received)
+                    .iter()
+                    .filter(|&&(kind, ..)| kind == 7)
+                    .map(|&(_, _, _, payload)| {
+                        u32::from_be_bytes(payload[..4].try_into().expect("a stream id"))
+                    })
+                    .collect()
+            };
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while goaways(&received).len() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "completes={completes}: the final GOAWAY must come, got {:?}",
+                    h2_frames(&received)
+                );
+                mux.frontend.readiness_mut().arm_writable();
+                counted_ready_pass(&mut mux);
+                drain_into(&mut client, &mut received);
+            }
+            assert_eq!(goaways(&received), [ADVISORY, last_stream]);
+            assert_eq!(
+                h2_stream_ended(&received, 1),
+                completes,
+                "a request that arrived whole is served"
             );
         }
     }

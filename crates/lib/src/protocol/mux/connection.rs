@@ -523,7 +523,7 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
-    /// True while an H2 peer's HEADERS block is still being reassembled.
+    /// True while a field block of an H2 peer is still arriving.
     /// H1 has no such state. See
     /// [`h2::ConnectionH2::peer_header_block_in_progress`].
     pub(super) fn peer_header_block_in_progress(&self) -> bool {

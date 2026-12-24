@@ -395,6 +395,12 @@
 
 - An HTTP/2 client that is still sending a request when it has the whole response keeps that response from a worker that is stopping too, that of an upgrade included. Sōzu does not wait for the rest of such a request. It now says so with `RST_STREAM(NO_ERROR)`, as RFC 9113 §8.1 has it. It used to say nothing, then to answer each frame the client went on sending with `RST_STREAM(STREAM_CLOSED)`: an error, for which a client may report a failure instead of the page that refused its upload. With no other request on the connection, and a backend that closed behind its response, Sōzu closed under the upload, which could cost the client the end of that response.
 
+<!-- changelog-slot:headers-frame-cut-by-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 request that had arrived in part when a worker began to stop, an upgrade included, is served. Sōzu waited for the rest of it only when it came in a CONTINUATION frame ([#1647](https://github.com/sozu-proxy/sozu/issues/1647)). When the network had cut the HEADERS frame itself, the connection closed at once, without the final GOAWAY that tells the client which requests it may send again, and the client could lose the end of the response before it as well. The wait ends with `h2_graceful_shutdown_deadline_seconds`, as it did for a CONTINUATION.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

@@ -6173,13 +6173,25 @@ impl ConnectionH2 {
         self.goaway_with_last_stream_id(error, last_stream_id)
     }
 
-    /// True while a peer HEADERS block is still being reassembled
-    /// (`H2State::ContinuationHeader` / `H2State::ContinuationFrame`).
+    /// True while a field block of the peer is still arriving: the rest of its
+    /// HEADERS frame, or a CONTINUATION.
     pub fn peer_header_block_in_progress(&self) -> bool {
-        matches!(
-            self.state,
-            H2State::ContinuationHeader(_) | H2State::ContinuationFrame(_)
-        )
+        self.stream_of_the_arriving_header_block().is_some()
+    }
+
+    /// The stream of the field block that is still arriving. Its HEADERS frame
+    /// header has been read, so `Self::create_stream` has run if the block opens
+    /// the stream.
+    fn stream_of_the_arriving_header_block(&self) -> Option<StreamId> {
+        match &self.state {
+            H2State::Frame(header) if header.frame_type == FrameType::Headers => {
+                Some(header.stream_id)
+            }
+            H2State::ContinuationHeader(headers) | H2State::ContinuationFrame(headers) => {
+                Some(headers.stream_id)
+            }
+            _ => None,
+        }
     }
 
     /// RFC 9113 §6.8: the final GOAWAY a draining connection sends when its
@@ -6188,7 +6200,7 @@ impl ConnectionH2 {
     /// leaves the peer holding only the advisory `2^31-1` GOAWAY, which says
     /// nothing about which streams were processed (sozu-proxy/sozu#1647).
     ///
-    /// A stream whose opening field block is still being reassembled is
+    /// A stream whose opening field block is still arriving is
     /// excluded: it is `StreamState::Idle`, it never reached a backend, and
     /// the peer may retry it. `create_stream` already counted it in
     /// `H2StreamTable::highest_peer_stream_id` when its HEADERS frame header
@@ -6214,15 +6226,15 @@ impl ConnectionH2 {
             return MuxResult::Continue;
         }
         let highest = self.stream_table.highest_peer_stream_id();
-        let last_stream_id = match &self.state {
-            H2State::ContinuationHeader(headers) | H2State::ContinuationFrame(headers)
+        let last_stream_id = match self.stream_of_the_arriving_header_block() {
+            Some(stream_id)
                 if self
                     .stream_table
-                    .get(headers.stream_id)
+                    .get(stream_id)
                     .and_then(|global_stream_id| context.streams.get(global_stream_id))
                     .is_some_and(|stream| stream.state == StreamState::Idle) =>
             {
-                headers.stream_id.saturating_sub(2)
+                stream_id.saturating_sub(2)
             }
             _ => highest,
         };
