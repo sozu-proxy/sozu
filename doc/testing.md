@@ -301,9 +301,9 @@ The other workflows run in full on a pull request and in the queue.
 
 | Event | Run | Left out |
 |---|---|---|
-| Pull request | `short`: the `msrv-full` cell (build, fmt, doc, clippy, tests), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image, the benchmarks |
+| Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image, the benchmarks |
 | Merge queue | `full` | the benchmarks |
-| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell | the nine cells, seven `proc-observer` cells, `fuzz`, `Parity (tests)` |
+| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
 
