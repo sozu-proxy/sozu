@@ -19,7 +19,7 @@ use std::{
         io::{AsRawFd, FromRawFd, RawFd},
         net::UnixStream as StdUnixStream,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mio::{event::Source, net::UnixStream as MioUnixStream};
@@ -426,13 +426,68 @@ fn rearms_readable(error: &ChannelError) -> bool {
     }
 }
 
+/// The byte stream under a [`Channel`], and all a channel knows of the system.
+///
+/// It is a Unix socket everywhere in Sōzu, which is why `MioUnixStream` is the
+/// default stream of [`Channel`]. A simulation gives the channel a stream of its
+/// own, and decides when a read is short, fails or finds nothing.
+///
+/// [`Read`] and [`Write`] have the contract of a socket: `Ok(0)` from a read
+/// means that the peer closed, `ErrorKind::WouldBlock` that nothing can move for
+/// now. [`AsRawFd`] only names the stream, in the errors and in the `Debug`
+/// output of the channel: a stream without a descriptor can answer any number.
+pub trait ChannelStream: Read + Write + AsRawFd {
+    /// Whether a read or a write waits instead of answering
+    /// `ErrorKind::WouldBlock`. Asking changes nothing.
+    fn is_blocking(&self) -> io::Result<bool>;
+
+    /// Choose between the two. On failure the mode is as it was.
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+
+    /// Bound the wait of each blocking read, which then answers
+    /// `ErrorKind::WouldBlock`; `None` removes the bound. On failure the bound
+    /// is as it was.
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+
+    /// The time, on the clock that the read timeout follows.
+    fn now(&self) -> Instant;
+}
+
+impl ChannelStream for MioUnixStream {
+    fn is_blocking(&self) -> io::Result<bool> {
+        // SAFETY: `self` owns a live descriptor for this call. F_GETFL only
+        // reads flags from its open file description and cannot change it:
+        // `Channel::restore_paused` gets here while the old main process still
+        // uses that description.
+        let flags = unsafe { libc::fcntl(self.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(flags & libc::O_NONBLOCK == 0)
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        with_std_view(self, |stream| stream.set_nonblocking(nonblocking))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        with_std_view(self, |stream| stream.set_read_timeout(timeout))
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 /// Channel meant for communication between Sōzu processes over a UNIX socket.
 /// It wraps a unix socket using the mio crate, and transmit prost messages
 /// by serializing them in a binary format, with a fix-sized delimiter.
 /// To function, channels must come in pairs, one for each agent.
 /// They can function in a blocking or non-blocking way.
-pub struct Channel<Tx, Rx> {
-    pub sock: MioUnixStream,
+///
+/// `S` is the stream, see [`ChannelStream`].
+pub struct Channel<Tx, Rx, S = MioUnixStream> {
+    pub sock: S,
     pub front_buf: Buffer,
     pub back_buf: Buffer,
     initial_buffer_size: usize,
@@ -452,13 +507,16 @@ pub struct Channel<Tx, Rx> {
 ///
 /// Keeping the active [`Channel`] private prevents the receiving process from
 /// reading or writing a shared socket before the upgrade handoff commits.
-pub struct PausedChannel<Tx, Rx> {
-    channel: Channel<Tx, Rx>,
+pub struct PausedChannel<Tx, Rx, S = MioUnixStream> {
+    channel: Channel<Tx, Rx, S>,
 }
 
-impl<Tx, Rx> PausedChannel<Tx, Rx> {
+impl<Tx, Rx, S> PausedChannel<Tx, Rx, S> {
     /// Returns the received descriptor for handoff bookkeeping.
-    pub fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd
+    where
+        S: AsRawFd,
+    {
         self.channel.sock.as_raw_fd()
     }
 
@@ -472,17 +530,20 @@ impl<Tx, Rx> PausedChannel<Tx, Rx> {
         registry: &Registry,
         token: Token,
         interests: Interest,
-    ) -> io::Result<()> {
+    ) -> io::Result<()>
+    where
+        S: Source,
+    {
         self.channel.sock.register(registry, token, interests)
     }
 
     /// Activate the restored channel after the upgrade handoff commits.
-    pub fn resume(self) -> Channel<Tx, Rx> {
+    pub fn resume(self) -> Channel<Tx, Rx, S> {
         self.channel
     }
 }
 
-impl<Tx, Rx> std::fmt::Debug for Channel<Tx, Rx> {
+impl<Tx, Rx, S: AsRawFd> std::fmt::Debug for Channel<Tx, Rx, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(&format!(
             "Channel<{}, {}>",
@@ -514,6 +575,17 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
 
     /// Creates a nonblocking channel, using a unix stream
     ///
+    /// The sizes are those of [`Channel::with_stream`].
+    pub fn new(sock: MioUnixStream, buffer_size: u64, max_buffer_size: u64) -> Channel<Tx, Rx> {
+        Channel::with_stream(sock, buffer_size, max_buffer_size)
+    }
+}
+
+impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: ChannelStream>
+    Channel<Tx, Rx, S>
+{
+    /// Creates a nonblocking channel, using any stream
+    ///
     /// `buffer_size` is clamped to `max_buffer_size` (sozu-proxy/sozu#1416):
     /// every growth/shrink path in this file — `grow_size`, `try_read_delimited_message`,
     /// `try_shrink_front_buf`/`try_shrink_back_buf` — reasons about `front_buf`/`back_buf`
@@ -523,7 +595,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     ///
     /// A clamp, not a fallible constructor, because `max_buffer_size` and
     /// `initial_buffer_size` are private fields with no external struct-literal path
-    /// around this function: `Channel::new` is the *only* place a `Channel` is built, so
+    /// around this function: `Channel::with_stream` is the *only* place a `Channel` is built, so
     /// unlike `H2FloodConfig::new` (sozu-proxy/sozu#1418, whose clamp is bypassed in
     /// production by a raw struct literal in `get_h2_flood_config`) this clamp cannot be
     /// routed around — it runs on every construction, including the dozen-plus call sites
@@ -533,7 +605,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     /// the structural backstop for any other direct caller that bypasses config
     /// validation (tests, examples, a future call site), so it logs instead of silently
     /// doing nothing observable.
-    pub fn new(sock: MioUnixStream, buffer_size: u64, max_buffer_size: u64) -> Channel<Tx, Rx> {
+    pub fn with_stream(sock: S, buffer_size: u64, max_buffer_size: u64) -> Channel<Tx, Rx, S> {
         let buffer_size = buffer_size as usize;
         let max_buffer_size = max_buffer_size as usize;
         let initial_buffer_size = min(buffer_size, max_buffer_size);
@@ -604,11 +676,11 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     /// The returned wrapper permits mio registration during PREPARED, but only
     /// [`PausedChannel::resume`] exposes the active channel after COMMIT.
     pub fn restore_paused(
-        sock: MioUnixStream,
+        sock: S,
         snapshot: ChannelSnapshot,
         expected_initial_buffer_size: usize,
         expected_max_buffer_size: usize,
-    ) -> Result<PausedChannel<Tx, Rx>, ChannelSnapshotError> {
+    ) -> Result<PausedChannel<Tx, Rx, S>, ChannelSnapshotError> {
         snapshot.validate()?;
 
         if snapshot.initial_buffer_size != expected_initial_buffer_size
@@ -622,18 +694,12 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
             });
         }
 
-        let fd = sock.as_raw_fd();
-        // SAFETY: `sock` owns a live descriptor for this call. F_GETFL only
-        // reads flags from its open file description and cannot change the
-        // descriptor shared with the old main process during PREPARED.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(ChannelSnapshotError::BlockingModeQuery {
-                fd,
-                error: io::Error::last_os_error().to_string(),
-            });
-        }
-        let fd_blocking = flags & libc::O_NONBLOCK == 0;
+        let fd_blocking =
+            sock.is_blocking()
+                .map_err(|error| ChannelSnapshotError::BlockingModeQuery {
+                    fd: sock.as_raw_fd(),
+                    error: error.to_string(),
+                })?;
         if snapshot.blocking != fd_blocking {
             return Err(ChannelSnapshotError::BlockingModeMismatch {
                 snapshot_blocking: snapshot.blocking,
@@ -679,7 +745,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
 
     pub fn into<Tx2: Debug + ProstMessage + Default, Rx2: Debug + ProstMessage + Default>(
         self,
-    ) -> Channel<Tx2, Rx2> {
+    ) -> Channel<Tx2, Rx2, S> {
         Channel {
             sock: self.sock,
             front_buf: self.front_buf,
@@ -700,12 +766,12 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     ///
     /// On failure the mode, the `blocking` flag and the socket are as they were.
     fn set_nonblocking(&mut self, nonblocking: bool) -> Result<(), ChannelError> {
-        with_std_view(&self.sock, |stream| stream.set_nonblocking(nonblocking)).map_err(
-            |error| ChannelError::BlockingStatus {
+        self.sock
+            .set_nonblocking(nonblocking)
+            .map_err(|error| ChannelError::BlockingStatus {
                 fd: self.sock.as_raw_fd(),
                 error: error.to_string(),
-            },
-        )?;
+            })?;
         self.blocking = !nonblocking;
         Ok(())
     }
@@ -714,12 +780,12 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     ///
     /// On failure the timeout and the socket are as they were.
     fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<(), ChannelError> {
-        with_std_view(&self.sock, |stream| stream.set_read_timeout(timeout)).map_err(|error| {
-            ChannelError::SetTimeout {
+        self.sock
+            .set_read_timeout(timeout)
+            .map_err(|error| ChannelError::SetTimeout {
                 fd: self.sock.as_raw_fd(),
                 error: error.to_string(),
-            }
-        })
+            })
     }
 
     /// set the channel to be blocking
@@ -1020,7 +1086,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<Rx, ChannelError> {
-        let now = std::time::Instant::now();
+        let start = self.sock.now();
 
         // 10 ms = 100 syscalls/sec on idle WouldBlock, pinning a CPU on
         // long blocking waits with no payload. 100 ms is
@@ -1031,7 +1097,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
 
         let status = loop {
             if let Some(timeout) = timeout
-                && now.elapsed() >= timeout
+                && self.sock.now().duration_since(start) >= timeout
             {
                 break Err(ChannelError::TimeoutReached(timeout));
             }
@@ -1612,8 +1678,8 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Cha
     }
 }
 
-impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Iterator
-    for Channel<Tx, Rx>
+impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default, S: ChannelStream>
+    Iterator for Channel<Tx, Rx, S>
 {
     type Item = Rx;
     fn next(&mut self) -> Option<Self::Item> {
@@ -1622,7 +1688,7 @@ impl<Tx: Debug + ProstMessage + Default, Rx: Debug + ProstMessage + Default> Ite
 }
 
 use mio::{Interest, Registry, Token};
-impl<Tx, Rx> Source for Channel<Tx, Rx> {
+impl<Tx, Rx, S: Source> Source for Channel<Tx, Rx, S> {
     fn register(
         &mut self,
         registry: &Registry,
@@ -1649,8 +1715,11 @@ impl<Tx, Rx> Source for Channel<Tx, Rx> {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
         io::Write,
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        rc::Rc,
         thread,
         time::Duration,
     };
@@ -3001,7 +3070,8 @@ mod tests {
     /// error before it released it, so the wrapper closed the socket under `self.sock`.
     /// The channel then read from whatever file was given that number next.
     ///
-    /// TO SEE THIS RED: give `Channel::set_timeout` its former body, which builds the
+    /// TO SEE THIS RED: give `ChannelStream::set_read_timeout`, as `MioUnixStream`
+    /// implements it, the former body of `Channel::set_timeout`, which builds the
     /// stream with `StdUnixStream::from_raw_fd`, returns on the error of
     /// `set_read_timeout` with `?`, and only then calls `into_raw_fd`. In a release build
     /// the identity below is `None`. In a debug build the standard library aborts the
@@ -3040,8 +3110,8 @@ mod tests {
     /// No system call that sets the mode fails on a live socket, so the descriptor here is
     /// one the kernel refuses every `ioctl(2)` on: a file opened with `O_PATH`.
     ///
-    /// TO SEE THIS RED: the same change in `Channel::set_nonblocking`, with the same two
-    /// outcomes.
+    /// TO SEE THIS RED: the same change in `ChannelStream::set_nonblocking`, with the
+    /// same two outcomes.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_blocking_mode_leaves_the_descriptor_to_the_channel() {
@@ -3073,5 +3143,136 @@ mod tests {
                 "a refused change must not move the blocking flag"
             );
         }
+    }
+
+    type Pipe = Rc<RefCell<VecDeque<u8>>>;
+
+    /// One end of two pipes held in memory. It moves at most three bytes a call,
+    /// and its clock only moves when a blocking read has nothing to return.
+    struct MemoryStream {
+        inbound: Pipe,
+        outbound: Pipe,
+        nonblocking: Cell<bool>,
+        read_timeout: Cell<Option<Duration>>,
+        now: Cell<Instant>,
+        waits: Cell<usize>,
+    }
+
+    impl MemoryStream {
+        fn pair() -> (MemoryStream, MemoryStream) {
+            let end = |inbound: &Pipe, outbound: &Pipe| MemoryStream {
+                inbound: inbound.clone(),
+                outbound: outbound.clone(),
+                nonblocking: Cell::new(true),
+                read_timeout: Cell::new(None),
+                now: Cell::new(Instant::now()),
+                waits: Cell::new(0),
+            };
+            let (one, other) = (Pipe::default(), Pipe::default());
+            (end(&one, &other), end(&other, &one))
+        }
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let mut inbound = self.inbound.borrow_mut();
+            if inbound.is_empty() {
+                if !self.nonblocking.get() {
+                    let wait = self.read_timeout.get().expect("nobody would end this wait");
+                    self.now.set(self.now.get() + wait);
+                    self.waits.set(self.waits.get() + 1);
+                    assert!(self.waits.get() < 100_000, "this wait never ends");
+                }
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            let step = bytes.len().min(3);
+            inbound.read(&mut bytes[..step])
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let step = bytes.len().min(3);
+            self.outbound.borrow_mut().write(&bytes[..step])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawFd for MemoryStream {
+        fn as_raw_fd(&self) -> RawFd {
+            -1
+        }
+    }
+
+    impl ChannelStream for MemoryStream {
+        fn is_blocking(&self) -> io::Result<bool> {
+            Ok(!self.nonblocking.get())
+        }
+
+        fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            self.nonblocking.set(nonblocking);
+            Ok(())
+        }
+
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.read_timeout.set(timeout);
+            Ok(())
+        }
+
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+    }
+
+    /// A channel needs nothing of a socket but [`ChannelStream`]: it writes,
+    /// reads and is restored over a pipe in memory.
+    #[test]
+    fn a_channel_runs_over_a_stream_that_is_not_a_socket() {
+        let (left, right) = MemoryStream::pair();
+        let mut writer: Channel<ProtobufMessage, ProtobufMessage, _> =
+            Channel::with_stream(left, 16, 64);
+        let mut reader: Channel<ProtobufMessage, ProtobufMessage, _> =
+            Channel::with_stream(right, 16, 64);
+
+        let messages = [1, 300, 70_000].map(|inner| ProtobufMessage { inner });
+        for message in &messages {
+            writer
+                .write_message(message)
+                .expect("could not queue a message");
+        }
+        writer.handle_events(Ready::WRITABLE);
+        writer.run().expect("could not flush the messages");
+
+        reader.handle_events(Ready::READABLE);
+        reader.run().expect("could not read the messages");
+        let snapshot = reader.snapshot();
+        assert!(snapshot.has_buffered_input());
+        let paused: PausedChannel<ProtobufMessage, ProtobufMessage, _> =
+            Channel::restore_paused(reader.sock, snapshot, 16, 64)
+                .expect("a channel over a pipe should restore");
+        assert_eq!(paused.fd(), -1);
+        assert_eq!(paused.resume().collect::<Vec<_>>(), messages);
+    }
+
+    /// The deadline of a blocking read follows the clock of the stream: an hour
+    /// passes here without a wait.
+    #[test]
+    fn a_blocking_read_times_out_on_the_clock_of_its_stream() {
+        let (end, _peer) = MemoryStream::pair();
+        let mut channel: Channel<ProtobufMessage, ProtobufMessage, _> =
+            Channel::with_stream(end, 16, 64);
+        channel.blocking().expect("could not block the channel");
+
+        let start = channel.sock.now();
+        let an_hour = Duration::from_secs(3600);
+        match channel.read_message_blocking_timeout(Some(an_hour)) {
+            Err(ChannelError::TimeoutReached(timeout)) => assert_eq!(timeout, an_hour),
+            other => panic!("expected the timeout to be reached, got {other:?}"),
+        }
+        assert_eq!(channel.sock.now() - start, an_hour);
+        assert_eq!(channel.sock.read_timeout.get(), None);
     }
 }
