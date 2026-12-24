@@ -4924,7 +4924,8 @@ written with. A template whose body is plain text should say
 `Content-Type: text/plain`, or a `&` in a route is shown as `&amp;`.
 
 The body is everything after the first empty line of the template, and it is
-always sent whole. When the template carries a `Content-Length: <N>` header, the
+always sent whole, except to a `HEAD` request, which gets the same headers
+without it. When the template carries a `Content-Length: <N>` header, the
 engine recomputes the value from the actual rendered body size after
 `%`-substitutions and the conversion of line endings to CRLF, so `<N>` can be
 any number: a literal value that drifted from the body length neither lands on
