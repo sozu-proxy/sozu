@@ -26,7 +26,7 @@ use sozu_command_lib::{
     basic_auth::salt_authorized_hashes,
     buffer::fixed::Buffer,
     certificate::{Fingerprint, parse_pem, parse_x509},
-    config::Config,
+    config::{Config, ConfigError},
     logging,
     parser::parse_several_requests,
     proto::command::{
@@ -221,6 +221,10 @@ pub(crate) enum RequestTaskSnapshot {
     LoadStaticConfig {
         gatherer: PerEntryGatherer,
         client_token: Option<usize>,
+        /// Absent from the snapshot of a main process that did not write how a
+        /// reload ended.
+        #[serde(default)]
+        audit: Option<ReloadAuditSnapshot>,
     },
     Worker(Box<WorkerTaskSnapshot>),
     SetMetricDetail {
@@ -321,9 +325,11 @@ impl RequestTaskSnapshot {
             Self::LoadStaticConfig {
                 gatherer,
                 client_token,
+                audit,
             } => Box::new(LoadStaticConfigTask {
                 gatherer,
                 client_token: client_token.map(Token),
+                audit: audit.map(|audit| audit.restore(timing)).transpose()?,
                 reload: None,
                 notify_ready: false,
             }),
@@ -2098,11 +2104,128 @@ struct LoadStaticConfigTask {
     /// reverted instead of staying in the main-process state.
     gatherer: PerEntryGatherer,
     client_token: Option<Token>,
+    /// `None` at startup, and when the task comes from a main process that did
+    /// not write how a reload ended.
+    audit: Option<ReloadAudit>,
     /// The protected header changes to make once the generic part succeeded.
     reload: Option<Box<super::protected::ReloadProtected>>,
     /// Whether this task owes systemd the `READY=1` that closes the window the
     /// reload opened.
     notify_ready: bool,
+}
+
+/// What the last audit line of a configuration reload needs, kept until the
+/// reload ends.
+#[derive(Debug)]
+pub(crate) struct ReloadAudit {
+    author: ClientIdentity,
+    started_at: Instant,
+    target: String,
+    extras: AuditExtras,
+}
+
+impl ReloadAudit {
+    /// Take in how the orders of the reload ended: what the workers answered,
+    /// why they refused some, and how many the main process undid because no
+    /// worker applied them.
+    fn orders_ended(
+        &mut self,
+        gatherer: &DefaultGatherer,
+        timed_out: bool,
+        refusals: &[String],
+        reverted: usize,
+    ) {
+        self.target.push_str(&format!(" reverted:{reverted}"));
+        self.extras
+            .complete(elapsed_ms(self.started_at), gatherer, timed_out, refusals);
+    }
+
+    /// The workers applied the orders, and what came after them failed.
+    pub(crate) fn fail(&mut self, error_code: AuditErrorCode, reason: String) {
+        self.extras.error_code = Some(error_code);
+        self.extras.reason = Some(reason);
+    }
+
+    /// Write the line. It raises no event: the first line of the reload did,
+    /// and an event does not say how a reload ended.
+    pub(crate) fn write(mut self, server: &mut Server) {
+        self.extras.elapsed_ms = Some(elapsed_ms(self.started_at));
+        let result = match self.extras.error_code {
+            None => AuditResult::Ok,
+            Some(_) => AuditResult::Err,
+        };
+        let entry = AuditEntry {
+            extras: self.extras,
+            ..AuditEntry::without_event(audit_verb!("configuration_reloaded"), self.target)
+        };
+        audit_emit(server, &self.author, entry, result);
+    }
+}
+
+/// A [`ReloadAudit`] on its way to a new main process, before any worker has
+/// given its last answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReloadAuditSnapshot {
+    author: ClientIdentity,
+    started_at: ElapsedSnapshot,
+    target: String,
+}
+
+impl ReloadAuditSnapshot {
+    fn capture(audit: &ReloadAudit, timing: TaskSnapshotTiming) -> Result<Self, TaskSnapshotError> {
+        Ok(Self {
+            author: audit.author.clone(),
+            started_at: ElapsedSnapshot::capture(audit.started_at, timing)?,
+            target: audit.target.to_owned(),
+        })
+    }
+
+    fn restore(self, timing: TaskRestoreTiming) -> Result<ReloadAudit, TaskSnapshotError> {
+        Ok(ReloadAudit {
+            author: self.author,
+            started_at: self.started_at.restore(timing)?,
+            target: self.target,
+            extras: AuditExtras::default(),
+        })
+    }
+}
+
+/// Write the only audit line of a reload that stops before it changes
+/// anything. At startup nobody asked for it, and there is no line.
+fn audit_refused_reload(
+    server: &mut Server,
+    client: &OptionalClient,
+    target: String,
+    error_code: AuditErrorCode,
+    reason: String,
+) {
+    let Some(author) = client.as_deref() else {
+        return;
+    };
+    let (verb, counter) = audit_verb!("configuration_reloaded");
+    audit_emit_inline(
+        server,
+        author,
+        EventKind::ConfigurationReloaded,
+        verb,
+        counter,
+        target,
+        AuditResult::Err,
+        AuditExtras {
+            error_code: Some(error_code),
+            reason: Some(reason),
+            ..Default::default()
+        },
+    );
+}
+
+/// Whether a configuration was refused for a file that cannot be read, or for
+/// what it says.
+fn config_error_code(error: &ConfigError) -> AuditErrorCode {
+    match error {
+        ConfigError::FileOpen { .. } | ConfigError::FileRead { .. } => AuditErrorCode::IoError,
+        _ => AuditErrorCode::InvalidInput,
+    }
 }
 
 #[cfg(test)]
@@ -2153,6 +2276,7 @@ pub fn load_static_config(
     mut client: OptionalClient,
     path: Option<&str>,
 ) -> bool {
+    let started_at = Instant::now();
     let new_config;
 
     let config = match path {
@@ -2172,19 +2296,13 @@ pub fn load_static_config(
                     // it, then fail that client and leave the fleet untouched.
                     let reason = format!("cannot load configuration from '{path}': {config_err}");
                     error!("{}", reason);
-                    if let Some(client_ref) = client.as_deref() {
-                        let (verb, counter) = audit_verb!("configuration_reloaded");
-                        audit_emit_inline(
-                            server,
-                            client_ref,
-                            EventKind::ConfigurationReloaded,
-                            verb,
-                            counter,
-                            format!("config:{path}"),
-                            AuditResult::Err,
-                            AuditExtras::default(),
-                        );
-                    }
+                    audit_refused_reload(
+                        server,
+                        &client,
+                        format!("config:{path}"),
+                        config_error_code(&config_err),
+                        config_err.to_string(),
+                    );
                     client.finish_failure(reason);
                     return false;
                 }
@@ -2229,22 +2347,15 @@ pub fn load_static_config(
             value_free_config = Some(without_header_files(config, cold));
         }
         Err(reason) => {
-            if let Some(client_ref) = client.as_deref() {
-                let (verb, counter) = audit_verb!("configuration_reloaded");
-                audit_emit_inline(
-                    server,
-                    client_ref,
-                    EventKind::ConfigurationReloaded,
-                    verb,
-                    counter,
-                    audit_target.clone(),
-                    AuditResult::Err,
-                    AuditExtras::default(),
-                );
-            }
-            client.finish_failure(format!(
-                "could not read the health check header values: {reason}"
-            ));
+            let reason = format!("could not read the health check header values: {reason}");
+            audit_refused_reload(
+                server,
+                &client,
+                audit_target,
+                AuditErrorCode::InvalidInput,
+                reason.to_owned(),
+            );
+            client.finish_failure(reason);
             return false;
         }
     }
@@ -2280,21 +2391,13 @@ pub fn load_static_config(
             // `expected_responses == 0` and answer the client a second time,
             // contradicting the failure below.
 
-            // Only attribute the audit event when a client triggered the
-            // reload — at startup (`client == None`) there is no actor.
-            if let Some(client_ref) = client.as_deref() {
-                let (verb, counter) = audit_verb!("configuration_reloaded");
-                audit_emit_inline(
-                    server,
-                    client_ref,
-                    EventKind::ConfigurationReloaded,
-                    verb,
-                    counter,
-                    audit_target.clone(),
-                    AuditResult::Err,
-                    AuditExtras::default(),
-                );
-            }
+            audit_refused_reload(
+                server,
+                &client,
+                audit_target,
+                config_error_code(&config_err),
+                config_err.to_string(),
+            );
             client.finish_failure(format!("could not generate new config: {config_err}"));
             return false;
         }
@@ -2308,6 +2411,12 @@ pub fn load_static_config(
         Box::new(LoadStaticConfigTask {
             gatherer: PerEntryGatherer::default(),
             client_token: client.as_ref().map(|c| c.token),
+            audit: client.as_ref().map(|c| ReloadAudit {
+                author: c.identity.clone(),
+                started_at,
+                target: audit_target.to_owned(),
+                extras: AuditExtras::default(),
+            }),
             reload,
             notify_ready: client.is_some(),
         }),
@@ -2407,6 +2516,8 @@ pub fn load_static_config(
         scatter_accepted_entry(server, request, task_id, request_index);
     }
 
+    // Attempt-time audit, as for any order that goes to the workers: `ok` says
+    // that the main process took the file. The task writes how it ended.
     if let Some(client_ref) = client.as_deref() {
         let (verb, counter) = audit_verb!("configuration_reloaded");
         audit_emit_inline(
@@ -2432,7 +2543,7 @@ impl GatheringTask for LoadStaticConfigTask {
         &mut self.gatherer
     }
 
-    fn snapshot(&self, _timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
         // The clear values of a reload have no wire form: a main upgrade waits.
         if self.reload.is_some() {
             return Err(TaskSnapshotError::ProtectedTransactionInFlight);
@@ -2441,6 +2552,11 @@ impl GatheringTask for LoadStaticConfigTask {
             RequestTaskSnapshot::LoadStaticConfig {
                 gatherer: self.gatherer.clone(),
                 client_token: self.client_token.map(|token| token.0),
+                audit: self
+                    .audit
+                    .as_ref()
+                    .map(|audit| ReloadAuditSnapshot::capture(audit, timing))
+                    .transpose()?,
             },
         )))
     }
@@ -2468,10 +2584,15 @@ impl GatheringTask for LoadStaticConfigTask {
         // counted error. Read only inside the post-loop assert (ungated, E0425).
         let errors_before = self.gatherer.inner.errors;
         let mut messages = vec![];
-        for (worker_id, response) in self.gatherer.inner.responses {
+        let mut refusals = vec![];
+        for (worker_id, response) in &self.gatherer.inner.responses {
             match ResponseStatus::try_from(response.status) {
                 Ok(ResponseStatus::Failure) => {
-                    messages.push(format!("worker {worker_id}: {}", response.message))
+                    messages.push(format!("worker {worker_id}: {}", response.message));
+                    // As in `worker_answers`: a `,` or a `=` of a worker cannot
+                    // forge a column of the line.
+                    let refusal = sanitize_for_audit_kv(&response.message);
+                    refusals.push(format!("{worker_id}: {refusal}"));
                 }
                 Ok(ResponseStatus::Ok) | Ok(ResponseStatus::Processing) => {}
                 Err(e) => warn!("error decoding response status: {}", e),
@@ -2487,10 +2608,17 @@ impl GatheringTask for LoadStaticConfigTask {
             errors_before,
             "LoadStaticConfig failure-message count must equal the gatherer error tally"
         );
+        let mut audit = self.audit.take();
+        if let Some(audit) = audit.as_mut() {
+            audit.orders_ended(&self.gatherer.inner, timed_out, &refusals, reverted);
+        }
 
         // A timeout is a failure, never a success: some workers were never
         // heard from, so the reload did not provably apply everywhere.
         if self.gatherer.inner.errors > 0 || timed_out {
+            if let Some(audit) = audit {
+                audit.write(server);
+            }
             client.finish_failure(format!(
                 "\nloading static configuration failed: {} OK, {} errors, timed_out: {}, \
                  reverted entries: {}:\n- {}",
@@ -2506,12 +2634,15 @@ impl GatheringTask for LoadStaticConfigTask {
                 self.gatherer.inner.ok, self.gatherer.inner.errors,
             );
             if let Some(mut reload) = self.reload.take() {
-                // The client and systemd hear nothing until every protected
-                // change is decided.
-                reload.set_summary(tally);
+                // The client, systemd and the audit trail hear nothing until
+                // every protected change is decided.
+                reload.orders_applied(tally, audit);
                 server.update_counts();
                 super::protected::begin_reload_protected(server, client, reload);
                 return;
+            }
+            if let Some(audit) = audit {
+                audit.write(server);
             }
             client.finish_ok(format!("Successfully loaded the config: {tally}"));
         }
@@ -9705,6 +9836,7 @@ mod load_state_rollback_tests {
             client_token: None,
             reload: None,
             notify_ready: false,
+            audit: None,
             gatherer: fan_out(
                 &mut hub.server,
                 vec![Fanout {
@@ -10517,6 +10649,7 @@ mod upgrade_task_snapshot_tests {
                 Box::new(LoadStaticConfigTask {
                     gatherer: PerEntryGatherer::default(),
                     client_token: Some(Token(12)),
+                    audit: None,
                     reload: None,
                     notify_ready: false,
                 }),

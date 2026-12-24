@@ -765,7 +765,8 @@ surfaces. The orders on backends are the exception
    `EventKind` and skip this surface: `health_check_set`,
    `health_check_removed`, `protected_health_check_set`,
    `max_connections_per_ip_changed`, `max_connections_per_subnet_changed`,
-   `max_connection_attempts_changed` and `sessions_closed`.
+   `max_connection_attempts_changed` and `sessions_closed`. A configuration
+   reload publishes its event once, with its first audit line.
 2. An `incr!("config.<verb>")` counter is bumped (e.g.
    `config.cluster_added`).
 3. A structured audit log line is emitted at `info!` level in the MUX-family
@@ -932,6 +933,16 @@ surfaces. The orders on backends are the exception
    Operators correlate the two via the `session_ulid` of the bracket and the
    `request_sha256` field (`lease_id` for `SetMetricDetail`), which both lines
    share. `request_ulid` names one line, not one order.
+
+   `ReloadConfiguration` emits these two lines for all the orders of the file
+   together. `target=config:<path>` puts them together, and the last one adds
+   `reverted:<n>`, the number of orders that no worker applied and that the
+   main process undid. Its `workers` counts one answer for each order and each
+   worker. When the file also sets protected health check headers, the last
+   line waits for them: `result=err` with `fanout=ok` says that the workers
+   applied the orders and that the headers failed. A file that the main process
+   does not take leaves one line, with `error_code=io_error` when it cannot be
+   read and `invalid_input` otherwise.
 
    ### Local-only verbs
 

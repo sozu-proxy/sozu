@@ -20,7 +20,7 @@ use sozu_command_lib::{
     channel::Channel,
     config::Config,
     proto::command::{
-        AddBackend, CloseSessions, Cluster, Event, HealthCheckConfig, MetricDetail,
+        AddBackend, CloseSessions, Cluster, Event, EventKind, HealthCheckConfig, MetricDetail,
         QueryClustersHashes, QueryHealthChecks, QueryMaxConnectionsPerIp,
         QueryMaxConnectionsPerSubnet, RemoveBackend, RequestHttpFrontend, ResponseStatus, RunState,
         SetHealthCheck, SetMetricDetail, SocketAddress, Status, WorkerRequest, WorkerResponse,
@@ -31,7 +31,10 @@ use sozu_command_lib::{
 };
 use sozu_lib::metrics::METRICS;
 
-use super::server::{CommandHub, TaskRestoreTiming, TaskSnapshot};
+use super::{
+    requests::load_static_config,
+    server::{CommandHub, TaskRestoreTiming, TaskSnapshot},
+};
 
 /// Name of the trail in the directory of a [`Rig`].
 const TRAIL: &str = "audit.jsonl";
@@ -470,6 +473,173 @@ fn what_leaves_no_line() {
     assert_eq!(rig.lines(), Vec::<Value>::new());
 }
 
+/// A configuration file that adds one cluster.
+const ONE_CLUSTER: &str = "[clusters.new]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n";
+
+/// The path of a configuration file that holds `text`, written in `dir`.
+fn configuration(dir: &Path, text: &str) -> String {
+    let path = dir.join("sozu.toml");
+    fs::write(&path, text).expect("a configuration file");
+    path.display().to_string()
+}
+
+/// A reload has the two lines of an order that goes to the workers: the first
+/// one alone says `ok` of a file that they refused. It raises one event, as it
+/// did before it had a second line.
+///
+/// TO SEE THIS RED: drop `ReloadAudit::write` from one end of
+/// `LoadStaticConfigTask::on_finish` (`crates/bin/src/command/requests.rs`).
+#[test]
+fn a_reload_is_on_the_trail_from_its_start_to_its_end() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // The orders are to add the listener, the only one that Sōzu undoes when
+    // no worker applies it, to add the cluster, and to activate the listener.
+    let listener = "[[listeners]]\nprotocol = \"http\"\naddress = \"127.0.0.1:8080\"\n";
+    let path = configuration(dir.path(), &format!("{listener}{ONE_CLUSTER}"));
+    let order = RequestType::ReloadConfiguration(path.to_owned());
+    let refused = ["0: no? result?ok"; 3].join(", ");
+    let ends = [
+        (
+            Some(ResponseStatus::Ok),
+            "ok".to_owned(),
+            0,
+            json!({"status": "ok", "workers_ok": 3, "workers_err": 0, "workers_expected": 3}),
+        ),
+        (
+            Some(ResponseStatus::Failure),
+            format!("err worker_failure {refused}"),
+            1,
+            json!({"status": "partial", "workers_ok": 0, "workers_err": 3, "workers_expected": 3}),
+        ),
+        (
+            None,
+            "err worker_timeout".to_owned(),
+            1,
+            json!({"status": "timeout", "workers_ok": 0, "workers_err": 0, "workers_expected": 3}),
+        ),
+    ];
+    for (answer, end, reverted, fanout) in ends {
+        let [waited, left] = [true, false].map(|waits| trail_of(&order, answer, waits));
+        assert_eq!(left, waited);
+        let (lines, events) = waited;
+        assert_eq!(
+            outcomes(&lines),
+            [
+                "configuration_reloaded ok".to_owned(),
+                format!("configuration_reloaded {end}")
+            ]
+        );
+        assert_eq!(lines[0]["target"], format!("config:{path}"));
+        assert_eq!(
+            lines[1]["target"],
+            format!("config:{path} reverted:{reverted}")
+        );
+        assert_eq!(lines[1]["extras"]["fanout"], fanout);
+        assert_eq!(lines[1]["extras"]["elapsed_ms"], "measured");
+        let events: Vec<_> = events.iter().map(Event::kind).collect();
+        assert_eq!(events, [EventKind::ConfigurationReloaded]);
+    }
+
+    // Nobody asked for the configuration that a main process starts with.
+    let mut rig = Rig::new();
+    load_static_config(&mut rig.hub.server, None, Some(&path));
+    rig.answer(ResponseStatus::Failure);
+    rig.end();
+    assert_eq!(rig.lines(), Vec::<Value>::new());
+}
+
+/// A file that the main process does not take leaves one line, which says
+/// why, and changes nothing.
+///
+/// TO SEE THIS RED: give one of the calls to `audit_refused_reload`
+/// (`crates/bin/src/command/requests.rs`) another code, or no reason.
+#[test]
+fn a_reload_that_stops_at_once_says_why() {
+    let header = "[clusters.new.health_check]\nuri = \"/\"\n\
+                  [[clusters.new.health_check.headers]]\n\
+                  name = \"x-token\"\nvalue_file = \"no-such-value\"\n";
+    let cases = [
+        (None, "io_error", "Could not read file"),
+        (
+            Some("[clusters".to_owned()),
+            "invalid_input",
+            "toml decoding error",
+        ),
+        (
+            Some(format!("{ONE_CLUSTER}{header}")),
+            "invalid_input",
+            "could not read the health check header values: cluster new: ",
+        ),
+    ];
+    for (text, error_code, reason) in cases {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = match text {
+            Some(text) => configuration(dir.path(), &text),
+            None => dir.path().join("no-such-file").display().to_string(),
+        };
+        let mut rig = Rig::new();
+        let state = rig.hub.server.state.hash_state();
+        let client = rig.connect();
+        rig.send(&client, RequestType::ReloadConfiguration(path.to_owned()));
+        assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+        let after = rig.hub.server.state.hash_state();
+        assert_eq!(after, state, "nothing applied");
+
+        let lines = rig.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["target"], format!("config:{path}"));
+        let outcome = outcomes(&lines).remove(0);
+        let expected = format!("configuration_reloaded err {error_code} {reason}");
+        assert!(outcome.starts_with(&expected), "{outcome}");
+        assert!(!outcome.contains("no-such-value"), "{outcome}");
+        assert_eq!(rig.hub.server.pending_audit_events.len(), 1);
+    }
+}
+
+/// The order that `rig` has in flight, as a main upgrade hands it over.
+fn handed_over(rig: &Rig) -> Value {
+    let mut snapshots = rig.hub.task_snapshot_results();
+    let snapshot = snapshots.pop().expect("a task").expect("its snapshot");
+    assert!(snapshots.is_empty(), "one order is one task");
+    serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take()
+}
+
+/// The fields of the task that was `handed` over.
+fn fields_of(handed: &mut Value) -> &mut serde_json::Map<String, Value> {
+    let tasks = handed["Request"].as_object_mut().expect("a task");
+    let fields = tasks.values_mut().next().expect("its variant");
+    fields.as_object_mut().expect("its fields")
+}
+
+/// The last line of the order `handed` over, whose workers never answer: the
+/// new main process, which took over in five seconds, writes it with its
+/// client `connected` or gone.
+fn taken_over(handed: &Value, connected: bool) -> Option<Value> {
+    let mut new = Rig::new();
+    let task = serde_json::from_value::<TaskSnapshot>(handed.to_owned())
+        .expect("the snapshot of the old main process")
+        .restore(TaskRestoreTiming {
+            now: Instant::now(),
+            handoff_elapsed: Duration::from_secs(5),
+        })
+        .expect("the task of the old main process");
+    if connected {
+        let client = new.connect();
+        let (server, client) = new.hub.get_client_mut(&client).expect("the client");
+        task.on_finish(server, &mut Some(client), true);
+    } else {
+        task.on_finish(&mut new.hub.server, &mut None, true);
+    }
+    let line = new.lines().pop();
+    if let Some(elapsed) = line
+        .as_ref()
+        .and_then(|line| line["extras"]["elapsed_ms"].as_u64())
+    {
+        assert!(elapsed >= 5_000, "{elapsed} ms without the upgrade");
+    }
+    line
+}
+
 /// A main upgrade hands over who sent the orders in flight, so the new main
 /// process signs their last line with their author, there or not. The main
 /// processes before this one kept no author: a client that is still there
@@ -490,51 +660,22 @@ fn a_new_main_process_signs_the_end_of_an_order_with_its_author() {
         let mut old = Rig::new();
         let client = old.connect();
         old.send(&client, order);
-        let mut snapshots = old.hub.task_snapshot_results();
-        let snapshot = snapshots.pop().expect("a task").expect("its snapshot");
-        assert!(snapshots.is_empty(), "one order is one task");
-        let handed =
-            serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take();
+        let handed = handed_over(&old);
         let mut unsigned = handed.to_owned();
-        let fields = unsigned["Request"].as_object_mut().expect("a task");
-        for fields in fields.values_mut() {
-            let author = fields.as_object_mut().expect("its fields").remove("author");
-            assert!(author.is_some(), "the snapshot names the author");
-        }
+        let author = fields_of(&mut unsigned).remove("author");
+        assert!(author.is_some(), "the snapshot names the author");
         old.end();
         let expected = old.lines().pop().expect("the last line of the order");
 
-        let upgrade = Duration::from_secs(5);
-        let take_over = |handed: &Value, connected: bool| {
-            let mut new = Rig::new();
-            let task = serde_json::from_value::<TaskSnapshot>(handed.to_owned())
-                .expect("the snapshot of the old main process")
-                .restore(TaskRestoreTiming {
-                    now: Instant::now(),
-                    handoff_elapsed: upgrade,
-                })
-                .expect("the task of the old main process");
-            if connected {
-                let client = new.connect();
-                let (server, client) = new.hub.get_client_mut(&client).expect("the client");
-                task.on_finish(server, &mut Some(client), true);
-            } else {
-                task.on_finish(&mut new.hub.server, &mut None, true);
-            }
-            new.lines().pop()
-        };
         let own = ["ts", "request_ulid"];
         let expected = without(expected, &own);
         for connected in [false, true] {
-            let line = take_over(&handed, connected).expect("the last line of the order");
-            if let Some(elapsed) = line["extras"]["elapsed_ms"].as_u64() {
-                assert!(elapsed >= 5_000, "{elapsed} ms without the upgrade");
-            }
+            let line = taken_over(&handed, connected).expect("the last line of the order");
             assert_eq!(without(line, &own), expected, "connected: {connected}");
         }
 
-        assert_eq!(take_over(&unsigned, false), None, "nobody to name");
-        let line = take_over(&unsigned, true).expect("the last line of the order");
+        assert_eq!(taken_over(&unsigned, false), None, "nobody to name");
+        let line = taken_over(&unsigned, true).expect("the last line of the order");
         assert_ne!(line["session_ulid"], expected["session_ulid"]);
         assert_eq!(outcomes(&[line]), outcomes(&[expected]));
     }
@@ -547,29 +688,41 @@ fn a_close_that_began_without_a_line_ends_without_one() {
     let mut old = Rig::new();
     let client = old.connect();
     old.send(&client, close_sessions(None, None));
-    let snapshot = old.hub.task_snapshot_results().pop().expect("a task");
-    let snapshot = snapshot.expect("its snapshot");
-    let mut handed =
-        serde_json::to_value(snapshot).expect("the snapshot on the wire")["job"].take();
-    let fields = handed["Request"]["CloseSessions"]
-        .as_object_mut()
-        .expect("its fields");
+    let mut handed = handed_over(&old);
+    let fields = fields_of(&mut handed);
     for field in ["started_at", "audit", "author"] {
         assert!(fields.remove(field).is_some(), "the snapshot has {field}");
     }
+    assert_eq!(taken_over(&handed, true), None);
+}
 
-    let mut new = Rig::new();
-    let client = new.connect();
-    let (server, client) = new.hub.get_client_mut(&client).expect("the client");
-    serde_json::from_value::<TaskSnapshot>(handed)
-        .expect("the snapshot of the old main process")
-        .restore(TaskRestoreTiming {
-            now: Instant::now(),
-            handoff_elapsed: Duration::ZERO,
-        })
-        .expect("the task of the old main process")
-        .on_finish(server, &mut Some(client), true);
-    assert_eq!(new.lines(), Vec::<Value>::new());
+/// A main upgrade does not cut the trail of a reload in flight: the new main
+/// process writes how it ended. The main processes before this one wrote no
+/// such line, and hand over nothing to write it with.
+///
+/// TO SEE THIS RED: leave `audit` out of the snapshot of
+/// `LoadStaticConfigTask` (`crates/bin/src/command/requests.rs`).
+#[test]
+fn a_new_main_process_writes_how_a_reload_ended() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut old = Rig::new();
+    let client = old.connect();
+    let path = configuration(dir.path(), ONE_CLUSTER);
+    old.send(&client, RequestType::ReloadConfiguration(path));
+    let handed = handed_over(&old);
+    let mut silent = handed.to_owned();
+    let audit = fields_of(&mut silent).remove("audit");
+    assert!(audit.is_some(), "the snapshot has what the line needs");
+    old.end();
+
+    let own = ["ts", "request_ulid"];
+    let expected = old.lines().pop().expect("the last line of the reload");
+    let expected = without(expected, &own);
+    for connected in [false, true] {
+        let line = taken_over(&handed, connected).expect("the last line of the reload");
+        assert_eq!(without(line, &own), expected, "connected: {connected}");
+        assert_eq!(taken_over(&silent, connected), None);
+    }
 }
 
 /// The ids that an order names are where a line begins. One that holds a line

@@ -59,12 +59,12 @@ use sozu_command_lib::{
 };
 
 use crate::command::{
-    requests::{AuditErrorCode, audit_protected_health_check},
+    requests::{AuditErrorCode, ReloadAudit, audit_protected_health_check},
     server::{
         Gatherer, GatheringTask, MessageClient, Server, TaskId, TaskSnapshot, TaskSnapshotError,
         TaskSnapshotTiming, Timeout, UNCONFIRMED_WORKER_EXIT, WorkerId,
     },
-    sessions::{ClientIdentity, ClientSession, OptionalClient},
+    sessions::{ClientIdentity, ClientSession, OptionalClient, sanitize_for_audit_kv},
 };
 
 /// Whether the public `SetProtectedHealthCheck` and
@@ -1080,8 +1080,9 @@ enum Origin {
 impl Origin {
     /// Put a failure that comes from now on down to `cause`.
     fn blame(&mut self, cause: AuditErrorCode) {
-        if let Self::Order(order) = self {
-            order.cause = cause;
+        match self {
+            Self::Order(order) => order.cause = cause,
+            Self::Reload(reload) => reload.cause = cause,
         }
     }
 }
@@ -1343,6 +1344,10 @@ pub(crate) struct ReloadProtected {
     applied: Vec<String>,
     /// The tally of the generic part of the reload.
     summary: String,
+    /// The last audit line of the reload, which waits for these changes.
+    audit: Option<ReloadAudit>,
+    /// What a failure is put down to, as in [`OrderAudit`].
+    cause: AuditErrorCode,
     /// The configuration the reload loaded: the source of the next reload once
     /// every change is confirmed, and not before. `None` at startup, where the
     /// loaded configuration already is the source.
@@ -1370,6 +1375,8 @@ impl ReloadProtected {
             current_cluster: None,
             applied: Vec::new(),
             summary: String::new(),
+            audit: None,
+            cause: AuditErrorCode::DispatchError,
             new_config: Some(new_config),
         }
     }
@@ -1382,19 +1389,27 @@ impl ReloadProtected {
             current_cluster: None,
             applied: Vec::new(),
             summary: String::new(),
+            audit: None,
+            cause: AuditErrorCode::DispatchError,
             new_config: None,
         }
     }
 
-    pub(crate) fn set_summary(&mut self, summary: String) {
+    /// Every worker applied the generic part of the reload.
+    pub(crate) fn orders_applied(&mut self, summary: String, audit: Option<ReloadAudit>) {
         self.summary = summary;
+        self.audit = audit;
     }
 
-    /// The single answer of the reload, and the end of its systemd window.
+    /// The single answer of the reload, its last audit line, and the end of
+    /// its systemd window.
     fn finish(self, server: &mut Server, client: &mut OptionalClient, result: Result<(), String>) {
         let Self {
             summary,
             applied,
+            current_cluster,
+            audit,
+            cause,
             new_config,
             ..
         } = self;
@@ -1422,6 +1437,13 @@ impl ReloadProtected {
             server.update_counts();
             return;
         };
+        if let Some(mut audit) = audit {
+            if let Err(reason) = &result {
+                let cluster = sanitize_for_audit_kv(current_cluster.as_deref().unwrap_or("-"));
+                audit.fail(cause, format!("cluster {cluster}: {reason}"));
+            }
+            audit.write(server);
+        }
         match result {
             Ok(()) => {
                 // Every change is confirmed: the reloaded file is now the
@@ -1491,6 +1513,7 @@ fn next_reload_step(
         Some(order) => {
             let token = reload.client_token;
             reload.current_cluster = Some(order.cluster_id.to_owned());
+            reload.cause = AuditErrorCode::DispatchError;
             begin_change(server, client, token, order, Origin::Reload(reload));
         }
         None => reload.finish(server, client, Ok(())),
@@ -4899,6 +4922,97 @@ mod tests {
         assert_eq!(rig.hub.server.config.config_path, path);
         let answers = format!("{:?}", rig.responses());
         assert!(!answers.contains("rolled back"), "{answers}");
+    }
+
+    /// The last audit line of a reload waits for the headers that come from
+    /// files, like the answer to its client. When they fail it says for which
+    /// cluster, and whether a worker refused them or was not even asked, which
+    /// the clusters before it do not change.
+    ///
+    /// TO SEE THIS RED: write the line in `begin_reload_protected`, or keep the
+    /// `cause` of a cluster for the next one in `next_reload_step`.
+    #[test]
+    fn the_last_audit_line_of_a_reload_waits_for_its_headers() {
+        type Break = fn(&mut Rig);
+        let cases: [(Break, Option<[&str; 2]>); 3] = [
+            (|_| {}, None),
+            (
+                |rig| {
+                    rig.workers[1].refuses =
+                        Some(ProtectedHealthCheckPhase::ProtectedHealthCheckPrepare)
+                },
+                Some(["worker_failure", "cluster app: "]),
+            ),
+            (
+                |rig| drop(rig.hub.server.state.clusters.remove("beta")),
+                Some(["dispatch_error", "cluster beta: the cluster does not exist"]),
+            ),
+        ];
+        for (break_rig, failure) in cases {
+            for waits in [true, false] {
+                let mut rig = running_rig(2);
+                let trail = rig._dir.path().join("audit.jsonl");
+                let file = File::create(&trail).expect("the audit trail");
+                rig.hub.server.audit_log_json_writer = Some(RefCell::new(file));
+                for worker in &mut rig.workers {
+                    worker.applies_add_cluster = true;
+                }
+                let lines = || -> Vec<serde_json::Value> {
+                    let trail = std::fs::read_to_string(&trail).expect("the audit trail");
+                    for hidden in [A_VALUE, B_ONE, "a.val", "b.val"] {
+                        assert!(!trail.contains(hidden), "{trail}");
+                    }
+                    trail
+                        .lines()
+                        .map(|line| serde_json::from_str(line).expect("a record"))
+                        .collect()
+                };
+                let dir = tempfile::tempdir().expect("a directory");
+                let clusters = [
+                    (CLUSTER, vec![("x-a", "a.val", A_VALUE.as_bytes())]),
+                    ("beta", vec![("x-b", "b.val", B_ONE.as_bytes())]),
+                ];
+                let path = write_reload_config(dir.path(), &clusters);
+
+                rig.workers[1].holds =
+                    Some(ProtectedHealthCheckPhase::ProtectedHealthCheckCapability);
+                rig.reload(&path);
+                rig.pump();
+                assert_eq!(lines().len(), 1, "the headers are not decided");
+                let wait = Duration::from_millis(20);
+                std::thread::sleep(wait);
+                break_rig(&mut rig);
+                rig.workers[1].release_held();
+                if !waits {
+                    let client = rig.client;
+                    rig.hub.forget_client(&client);
+                }
+                rig.pump();
+
+                let lines = lines();
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                for line in &lines {
+                    assert_eq!(line["verb"], "configuration_reloaded");
+                    assert_eq!(line["session_ulid"], lines[0]["session_ulid"]);
+                }
+                let line = &lines[1];
+                assert_eq!(line["target"], format!("config:{path} reverted:0"));
+                assert_eq!(line["extras"]["fanout"]["status"], "ok");
+                let elapsed = line["extras"]["elapsed_ms"].as_u64();
+                assert!(elapsed.is_some_and(|ms| u128::from(ms) >= wait.as_millis()));
+                let result = if failure.is_none() { "ok" } else { "err" };
+                assert_eq!(line["result"], result, "{line}");
+                let error_code = failure.map(|[error_code, _]| error_code);
+                assert_eq!(line["extras"]["error_code"].as_str(), error_code);
+                let reason = line["extras"]["reason"].as_str();
+                match failure {
+                    Some([_, expected]) => {
+                        assert!(reason.is_some_and(|reason| reason.starts_with(expected)))
+                    }
+                    None => assert_eq!(reason, None),
+                }
+            }
+        }
     }
 
     #[test]

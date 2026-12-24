@@ -880,6 +880,10 @@ machinery:
   ended: the `ClientIdentity` that `WorkerTask`, `SetMetricDetailTask`,
   `CloseSessionsTask` and `LoadStateTask` kept when they were created, and
   hand over in their snapshot at a main upgrade.
+- `ReloadAudit` (`requests.rs`) — the same for a configuration reload, whose
+  last line is written once: by `LoadStaticConfigTask`, or by
+  `ReloadProtected::finish` (`protected.rs`) when the file sets protected
+  health check headers.
 - `audit_protected_health_check` (`requests.rs`) — the only line of a
   `SetProtectedHealthCheck`, written when the change is decided. Its author
   waits in the `Origin` of the change (`protected.rs`), and the line has no
