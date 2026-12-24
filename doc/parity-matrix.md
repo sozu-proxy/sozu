@@ -25,7 +25,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 6 | 16 |  |  | 1 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
-| [Buffer pool](#buffer-pool) | 7 | 52 |  |  | 1 |
+| [Buffer pool](#buffer-pool) | 8 | 52 |  |  | 2 |
 | [Request routing](#request-routing) | 13 | 214 | 51 |  |  |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
@@ -44,7 +44,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP features](#http-features) | 9 | 144 | 76 |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 264 | 3458 | 955 | 45 | |
+| **Distinct tests** | 265 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -238,6 +238,7 @@ The Prometheus, Pulsar and PKI connectors. Neither work changes them; they are h
 |---|--:|--:|--:|--:|
 | A buffer is checked out, given back on drop, and the pool says when it is empty<br><sub>`test::test_checkout_checkin`</sub><br><sub>`test::test_depleting_pool`</sub><br><sub>`test::test_multiple_checkouts`</sub><br><sub>`sozu_lib::pool::tests::test_pool_check*`</sub><br><sub>`doc:poule::*`</sub> | 6 |  |  |  |
 | The pool grows up to its maximum, and a value is reset or dropped as its type asks<br><sub>`test::test_growing`</sub><br><sub>`test::test_resetting_pool`</sub><br><sub>`test::test_works_with_drop_types`</sub><br><sub>`test::test_safe_when_init_panics`</sub><br><sub>`sozu_lib::pool::tests::test_pool_auto_grow`</sub><br><sub>`buffer::*`</sub> | 6 |  |  |  |
+| A pool that the system refuses to grow does with the buffers it has<br><sub>**Gap:** The initial state panics, and the worker stops. `a_pool_that_cannot_grow_does_with_the_buffers_it_has` came with the fix.</sub> |  |  |  |  |
 | A write past the arena hits a guard page<br><sub>`poule::mmap::tests::guard_page`</sub> | 1 |  |  |  |
 | A buffer given back keeps none of the bytes of its last session<br><sub>`sozu_lib::pool::tests::a_returned_buffer_*`</sub> | 2 |  |  |  |
 | Bytes are read, written, consumed and shifted without losing one<br><sub>`sozu_lib::pool::tests::test_checkout_read_trait`</sub><br><sub>`sozu_lib::pool::tests::test_checkout_write_*`</sub><br><sub>`sozu_lib::pool::tests::test_consume_*`</sub><br><sub>`sozu_lib::pool::tests::test_empty`</sub><br><sub>`sozu_lib::pool::tests::test_reset`</sub><br><sub>`sozu_lib::pool::tests::test_shift_*`</sub><br><sub>`sozu_lib::pool::tests::test_sync`</sub><br><sub>`sozu_lib::pool::tests::test_write_*`</sub><br><sub>`sozu_command_lib::buffer::fixed::tests::*`</sub> | 13 |  |  |  |
