@@ -7265,6 +7265,14 @@ before any byte sent by the client is read from the socket.
 
 It is supported by HTTP, HTTPS and TCP proxies.
 
+The header may carry IPv4 or IPv6 addresses. A header of another address family,
+`AF_UNIX` included, closes the connection and is counted in
+`proxy_protocol.errors`, or in `tcp.sni_preread.rejected.proxy_header_invalid` on
+a TCP listener that reads the ClientHello for SNI. A header without an address
+(the family `AF_UNSPEC`, or the `LOCAL` command that a load balancer sends for
+its own health checks) is accepted on a TCP listener, where the client is then
+the peer of the connection. An HTTP or HTTPS listener closes the connection.
+
 _Configuration:_
 
 ```toml

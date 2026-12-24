@@ -36,9 +36,13 @@ Two wire versions exist:
   (`header.rs`) carries the parsed shape; `HeaderV2::into_bytes`
   (`header.rs`) emits it.
 
-Address families are modelled by `ProxyAddr` (`header.rs`): `Ipv4Addr`,
-`Ipv6Addr`, `UnixAddr` (108 bytes per side per the AF_UNIX socket-path
-limit), and `AfUnspec` for unknown/legacy.
+The parser accepts three address families, which `ProxyAddr` (`header.rs`)
+models as `Ipv4Addr`, `Ipv6Addr` and `AfUnspec`, a header that carries no
+address. Any other family, AF_UNIX included, is a parse error: the connection is
+closed and `proxy_protocol.errors` counts it, or
+`tcp.sni_preread.rejected.proxy_header_invalid` when the TCP SNI preread reads the
+header. `ProxyAddr::UnixAddr` (108 bytes per side) can only be serialised, and
+Sōzu never sends one.
 
 The v2 parser lives in `crates/lib/src/protocol/proxy_protocol/parser.rs`; the
 public entry point is `parse_v2_header` (`parser.rs`). It uses `nom` and
@@ -115,10 +119,10 @@ for it. See §4, rule 7.
 ### 2.1 `ExpectProxyProtocol`
 
 - Type: `ExpectProxyProtocol<Front: Transport>` (`expect.rs`).
-- Buffer: `frontend_buffer: [u8; 232]` — Sōzu's accepted v2-header capacity
-  (enough for the Unix-socket family, which carries 2 × 108 bytes of address
-  plus header overhead). It is hard-bounded to defend against a malicious peer
-  that opens TCP and never finishes the header.
+- Buffer: `frontend_buffer: [u8; 232]`, the longest v2 header Sōzu accepts. An
+  IPv6 header takes 52 bytes, and the rest leaves room for TLVs. It is
+  hard-bounded to defend against a malicious peer that opens TCP and never
+  finishes the header.
 - Entry point: `ExpectProxyProtocol::readable` (`expect.rs`).
   - `read_target` starts at the fixed 16-byte v2 prelude. Once the parser has
     validated that prelude and reports the address block incomplete, bytes
