@@ -2869,7 +2869,7 @@ pub enum EventSessionResult {
 /// - `CommandHub::generate_upgrade_data` refuses a main upgrade while any
 ///   client still has deferred responses. Applying that to readers would hand
 ///   a slow event consumer a veto over `sozu upgrade`.
-/// - `CommandHub::run`'s `Stopping` branch keeps the loop alive until every
+/// - `CommandHub::turn`'s `Stopping` branch keeps the loop alive until every
 ///   client has drained. A stalled reader is owed nothing, so it must not
 ///   delay shutdown.
 #[derive(Debug)]

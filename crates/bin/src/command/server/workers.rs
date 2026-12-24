@@ -75,7 +75,7 @@ pub(in crate::command) const UNCONFIRMED_WORKER_EXIT: &str = "worker exit is unc
 pub(super) const SPAWN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 impl Server {
-    /// Cold-start entry (`begin_main_process`): fork a worker, register it as
+    /// Cold-start entry (`CommandHub::boot`): fork a worker, register it as
     /// `NotAnswering` and queue a correlated headerless `Status` for it.
     ///
     /// The worker becomes `Running` only once that `Status` is answered `Ok`

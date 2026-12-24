@@ -29,12 +29,13 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
 3. Constructs the `Server` (`crates/bin/src/command/server.rs`) and binds the
    unix command socket (`UnixListener` per the configured `command_socket`
    path, then `chmod` to `command_socket_mode`, `0o600` by default).
-4. Forks the configured number of workers via `fork_main_into_worker`
-   (`crates/bin/src/worker.rs`). Each worker inherits a `Channel` pair plus an
-   `ScmSocket` for FD passing. The forked child is a copy of the whole
-   supervisor, so it never returns into the caller: it `exec`s the worker
-   binary or, when that fails, logs the error and ends with `_exit(1)`. The
-   supervisor drops its copies of the worker-side command and SCM endpoints
+4. `CommandHub::boot` forks the configured number of workers, then queues the
+   static configuration and the saved state. The fork itself is
+   `fork_main_into_worker` (`crates/bin/src/worker.rs`). Each worker inherits a
+   `Channel` pair plus an `ScmSocket` for FD passing. The forked child is a copy
+   of the whole supervisor, so it never returns into the caller: it `exec`s the
+   worker binary or, when that fails, logs the error and ends with `_exit(1)`.
+   The supervisor drops its copies of the worker-side command and SCM endpoints
    immediately after `fork`. It sees that worker's channel close, answers its
    in-flight requests with synthetic failures (§1.2), and, with
    `worker_automatic_restart` (the default), forks a replacement
@@ -66,7 +67,9 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
 
 ### 1.2 Main loop — `CommandHub::run`
 
-The supervisor is a single-threaded mio event loop. Each tick:
+The supervisor is a single-threaded mio event loop. `CommandHub::run` repeats
+`CommandHub::turn` until the process stops or hands over to a new one. Each
+turn:
 
 - polls registered tokens (the command socket, every connected client, and
   every worker channel);

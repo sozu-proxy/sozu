@@ -36,7 +36,7 @@ pub(crate) use self::requests::answer_pages;
 use self::server::{HubError, ServerError};
 use crate::{
     cli::Args,
-    command::{requests::load_static_config, server::CommandHub},
+    command::server::CommandHub,
     util::{
         UtilError, get_config_file_path, get_executable_path, setup_metrics,
         warn_on_slow_clocksource, write_pid_file,
@@ -164,10 +164,6 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
         }
     };
 
-    // Create a copy of the state path to load state later
-    let saved_state_path = config.saved_state.clone();
-    let worker_count = config.worker_count;
-
     info!("Creating command hub");
     let mut command_hub = CommandHub::new(unix_listener, events_listener, config, executable_path)
         .map_err(StartError::CreateCommandHub)?;
@@ -177,23 +173,7 @@ pub fn begin_main_process(args: &Args) -> Result<(), StartError> {
         .handle_sigterm()
         .map_err(StartError::HandleSigterm)?;
 
-    info!("Launching workers");
-    for _ in 0..worker_count {
-        command_hub
-            .launch_new_worker(None)
-            .map_err(StartError::LaunchWorker)?;
-    }
-
-    info!("Load static configuration");
-    load_static_config(&mut command_hub.server, None, None);
-
-    if let Some(path) = saved_state_path {
-        requests::load_state(&mut command_hub.server, None, &path);
-    }
-
-    // #228: systemd is told the master is ready (Type=notify) by the event
-    // loop, once the workers and the queued startup tasks have settled.
-    command_hub.arm_cold_ready();
+    command_hub.boot().map_err(StartError::LaunchWorker)?;
 
     let upgrading = command_hub.run();
 

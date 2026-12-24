@@ -403,7 +403,7 @@ pub(super) mod tests {
     /// until the next deadline: an hour here, for the flush of a client that
     /// stopped reading while the main process stops.
     ///
-    /// TO SEE THIS RED: make `CommandHub::run`
+    /// TO SEE THIS RED: make `CommandHub::turn`
     /// (`crates/bin/src/command/server.rs`) poll with `poll_timeout` before it
     /// waits through the system. The test then takes an hour.
     #[test]

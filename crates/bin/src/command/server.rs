@@ -14,7 +14,7 @@ use std::{
     fmt::{self, Debug},
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{Error as IoError, ErrorKind, Read, Write},
-    ops::{Deref, DerefMut},
+    ops::{ControlFlow, Deref, DerefMut},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -72,7 +72,10 @@ use crate::{
     command::{
         protected::ProtectedRuntime,
         refusals::RefusalLedger,
-        requests::{AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop},
+        requests::{
+            AuditExtras, AuditResult, ClientRequestOutcome, audit_emit_inline, begin_stop,
+            load_state, load_static_config,
+        },
         rollback::{RollbackLedger, RollbackTicket},
         sessions::{
             ClientResult, ClientSession, EventSession, EventSessionResult, PausedClientSession,
@@ -187,7 +190,7 @@ pub type WorkerId = u32;
 /// supervisor↔worker channels (`crate::worker`, `crate::upgrade`,
 /// `CommandHub::prepare_from_upgrade_data`) and the CLI's own end of this very
 /// connection (`crate::ctl::create_channel`). This is the many-per-process
-/// kind: `CommandHub::run`'s accept loop registers one client per `accept()`
+/// kind: `CommandHub::turn`'s accept loop registers one client per `accept()`
 /// with no connection cap, so whatever goes here is multiplied by the number
 /// of simultaneously connected same-UID processes.
 ///
@@ -219,7 +222,7 @@ pub type WorkerId = u32;
 /// FILLS its buffers. A 200-byte `status` request faults one page, and the
 /// same 2000 clients with 1 KiB touched in each buffer cost 28 MiB RSS at the
 /// 1 MB size, not the 3837 MiB above. Both multiply against
-/// `CommandHub::run`'s uncapped accept loop, and a client that never writes
+/// `CommandHub::turn`'s uncapped accept loop, and a client that never writes
 /// never reaches `command_allowed_uids` (`crate::command::requests`), which
 /// rejects at the REQUEST layer, after registration. Capping connections is
 /// the fix for that and is a separate change; raising this floor before the
@@ -348,8 +351,9 @@ pub(crate) fn bind_events_listener(config: &Config) -> Result<Option<UnixListene
 pub struct CommandHub {
     /// contains workers and the event loop
     pub server: Server,
-    /// keeps track of agents that contacted Sōzu on the UNIX socket
-    clients: HashMap<Token, ClientSession>,
+    /// keeps track of agents that contacted Sōzu on the UNIX socket, in the
+    /// order they were accepted
+    clients: BTreeMap<Token, ClientSession>,
     /// Path of the command socket we're accepting on, stamped into every
     /// accepted [`ClientIdentity::socket_path`]. Stored as `Arc<str>` so it
     /// clones cheaply per-session.
@@ -359,7 +363,7 @@ pub struct CommandHub {
     /// Sessions whose userspace buffers or worker pending queue already held
     /// work at the snapshot boundary. Mio cannot rediscover userspace bytes,
     /// so each token is ticked once immediately after COMMIT.
-    restored_session_ticks: HashSet<Token>,
+    restored_session_ticks: BTreeSet<Token>,
     /// Cold start only: the systemd `READY=1` is still owed. Armed by
     /// [`CommandHub::arm_cold_ready`] once the initial workers and the static
     /// and saved configuration are queued, disarmed by the one announcement.
@@ -370,9 +374,12 @@ pub struct CommandHub {
     /// Readers connected to the events socket. Kept apart from `clients`
     /// because they are owed nothing: they never dispatch a request, never
     /// hold up a main upgrade, and never delay shutdown.
-    event_readers: HashMap<Token, EventSession>,
+    event_readers: BTreeMap<Token, EventSession>,
     /// Path of the events socket, stamped into every accepted reader.
     events_socket_path: std::sync::Arc<str>,
+    /// The instant clients that still hold unflushed bytes stop being waited
+    /// for once the main is `Stopping`; set when the loop first sees that state.
+    stopping_flush_deadline: Option<Instant>,
 }
 
 /// The tests of the supervisor name the tasks and their routes as fields of the
@@ -404,7 +411,7 @@ pub struct PausedCommandHub {
     /// main instead of leaving a half-built one.
     events_listener: Option<UnixListener>,
     events_socket_path: std::sync::Arc<str>,
-    restored_session_ticks: HashSet<Token>,
+    restored_session_ticks: BTreeSet<Token>,
     restored_worker_tokens: HashSet<Token>,
     /// Read end of the SIGTERM self-pipe, installed during PREPARED so a
     /// failure to create it still rolls back to the old main.
@@ -510,7 +517,7 @@ impl PausedCommandHub {
     /// Cross the COMMIT boundary. This is the first point at which restored
     /// client and worker channels can perform data I/O.
     pub fn activate(mut self) -> Result<CommandHub, HubError> {
-        let mut clients = HashMap::with_capacity(self.clients.len());
+        let mut clients = BTreeMap::new();
         for client in self.clients.drain(..) {
             clients.insert(client.token(), client.resume());
         }
@@ -533,8 +540,9 @@ impl PausedCommandHub {
             // with deferred responses — would hand a slow consumer a veto over
             // `sozu upgrade`. They observe EOF and reconnect to the listener
             // the new main now owns, within one event-loop iteration.
-            event_readers: HashMap::new(),
+            event_readers: BTreeMap::new(),
             events_socket_path: self.events_socket_path,
+            stopping_flush_deadline: None,
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -746,6 +754,28 @@ impl CommandHub {
         }
     }
 
+    /// Launch the workers, then load the configuration and the saved state:
+    /// what a main process does before its event loop, unless it takes over
+    /// from another one.
+    pub fn boot(&mut self) -> Result<(), ServerError> {
+        info!("Launching workers");
+        for _ in 0..self.server.config.worker_count {
+            self.server.launch_new_worker(None)?;
+        }
+
+        info!("Load static configuration");
+        load_static_config(&mut self.server, None, None);
+
+        if let Some(path) = self.server.config.saved_state.clone() {
+            load_state(&mut self.server, None, &path);
+        }
+
+        // #228: systemd is told the master is ready (Type=notify) by the event
+        // loop, once the workers and the queued startup tasks have settled.
+        self.arm_cold_ready();
+        Ok(())
+    }
+
     /// Owe systemd the cold-start `READY=1`, to be announced by
     /// [`Self::announce_cold_ready`] once startup has settled.
     pub(crate) fn arm_cold_ready(&mut self) {
@@ -822,14 +852,15 @@ impl CommandHub {
         let mut hub = Self {
             server: Server::with_system(system, unix_listener, config, executable_path)
                 .map_err(HubError::CreateServer)?,
-            clients: HashMap::new(),
+            clients: BTreeMap::new(),
             command_socket_path,
             sigterm_receiver: None,
-            restored_session_ticks: HashSet::new(),
+            restored_session_ticks: BTreeSet::new(),
             cold_ready_pending: false,
             events_listener,
-            event_readers: HashMap::new(),
+            event_readers: BTreeMap::new(),
             events_socket_path,
+            stopping_flush_deadline: None,
         };
         hub.register_events_listener()?;
         Ok(hub)
@@ -1039,7 +1070,7 @@ impl CommandHub {
     /// drain is a hard stop. Each worker then leaves its event loop and flushes
     /// its log buffers. Bounding the drain is left to the supervisor: systemd
     /// sends `SIGKILL` once `TimeoutStopSec` expires. The flush of the command
-    /// clients that follows the drain is bounded by [`Self::run`] itself, at
+    /// clients that follows the drain is bounded by [`Self::turn`] itself, at
     /// one `worker_timeout`.
     ///
     /// The handler writes to a socket pair whose read end joins the event loop
@@ -1853,273 +1884,277 @@ impl CommandHub {
     /// distinction to decide whether to emit `STOPPING=1` to systemd.
     pub fn run(&mut self) -> bool {
         debug!("running the command hub: {:?}", self);
-        // The instant clients that still hold unflushed bytes stop being
-        // waited for once the main is `Stopping`; set when the loop first sees
-        // that state.
-        let mut stopping_flush_deadline: Option<Instant> = None;
-
         loop {
-            let now = self.now();
-
-            self.finish_ready_tasks(now);
-            let run_state = self.run_state;
-            let forward_finished = self.advance_listener_forwards();
-            // The completion of a task raises its audit event here, outside
-            // any request handler (`GatheringTask::on_finish` runs only from
-            // this sweep): serve the subscribers now, since no later client
-            // request is owed.
-            self.flush_pending_audit_events();
-            self.announce_cold_ready();
-            self.server.rebalance_worker_affinity();
-
-            // Confirm exit of stopped workers via child wait status or a
-            // transferred pidfd. The collector also waits for tasks and
-            // response routes to release a session before removing it.
-            let waiting_for_exit = self.server.observe_unconfirmed_stopped_workers();
-            self.collect_unreferenced_restored_stopped_workers();
-
-            let mut poll_timeout = self.next_poll_timeout(now);
-            // Process exit does not raise a mio event. Check again soon
-            // while a wait status or pidfd readiness is pending.
-            if waiting_for_exit {
-                poll_timeout = Some(poll_timeout.map_or(REAP_POLL_INTERVAL, |timeout| {
-                    timeout.min(REAP_POLL_INTERVAL)
-                }));
+            if let ControlFlow::Break(upgrading) = self.turn() {
+                return upgrading;
             }
+        }
+    }
 
-            if self.run_state == ServerState::Stopping {
-                debug_assert!(self.server.listener_handoff_replacements.is_empty());
-                debug_assert!(self.server.pending_stop.is_none());
-                // The flush of a client that holds unflushed responses ends at a
-                // deadline dated when this loop first sees `Stopping`: a peer
-                // that stopped reading with a full socket buffer raises no
-                // event and no retry, and the workers are gone, so nothing
-                // else would end the wait before the service manager does.
-                // Event readers are owed nothing — no request of theirs is in
-                // flight and no reply is pending — so they must not extend the
-                // drain. Dropped on the first `Stopping` pass; they see EOF
-                // and reconnect to whatever main comes next.
-                if !self.event_readers.is_empty() {
-                    let dropped: u64 = self.event_readers.values().map(EventSession::dropped).sum();
-                    info!(
-                        "stopping: closing {} events reader(s), {} event(s) dropped in total",
-                        self.event_readers.len(),
-                        dropped
-                    );
-                    for (_, mut reader) in self.event_readers.drain() {
-                        let _ = self.server.poll.registry().deregister(&mut reader.channel);
-                    }
-                    gauge!(names::events_socket::READERS, 0);
-                }
+    /// One turn of the event loop: end the tasks that are over, wait once
+    /// through [`System::wait`], then serve what is ready. `Break` when the
+    /// loop is over, with what [`Self::run`] returns.
+    pub fn turn(&mut self) -> ControlFlow<bool> {
+        let now = self.now();
 
-                let flush_deadline = *stopping_flush_deadline.get_or_insert_with(|| {
-                    now + Duration::from_secs(u64::from(self.server.config.worker_timeout.max(1)))
-                });
-                let flush_expired = now >= flush_deadline;
-                if flush_expired {
-                    let stuck = self
-                        .clients
-                        .values()
-                        .filter(|s| s.has_unflushed_responses())
-                        .count();
-                    if stuck > 0 {
-                        warn!(
-                            "stopping: closing {} client(s) still holding unflushed responses \
-                             after the flush deadline",
-                            stuck
-                        );
-                    }
-                }
-                // Close idle clients and all remaining clients at the deadline.
-                self.clients
-                    .retain(|_, s| !flush_expired && s.has_unflushed_responses());
-                // when all ClientSession are closed, the CommandServer stops
-                if self.clients.is_empty() {
-                    return self.server.upgrading;
-                }
-                // Nothing wakes the loop for a stuck client: wake it when the
-                // flush deadline passes.
-                let remaining = flush_deadline.saturating_duration_since(now);
-                poll_timeout =
-                    Some(poll_timeout.map_or(remaining, |timeout| timeout.min(remaining)));
-            }
+        self.finish_ready_tasks(now);
+        let run_state = self.run_state;
+        let forward_finished = self.advance_listener_forwards();
+        // The completion of a task raises its audit event here, outside
+        // any request handler (`GatheringTask::on_finish` runs only from
+        // this sweep): serve the subscribers now, since no later client
+        // request is owed.
+        self.flush_pending_audit_events();
+        self.announce_cold_ready();
+        self.server.rebalance_worker_affinity();
 
-            let mut tick_tokens = std::mem::take(&mut self.restored_session_ticks);
-            tick_tokens.extend(
-                self.clients
-                    .iter()
-                    .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
-            );
-            // Not optional: mio reports once that a socket has room again. A reader
-            // that fell behind and then catches up gets the rest of its backlog
-            // from this sweep.
-            tick_tokens.extend(
-                self.event_readers
-                    .iter()
-                    .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
-            );
-            tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
-                let has_working_shutdown_channel =
-                    self.server.shutdown_replacement(session.id).is_some()
-                        && Server::command_channel_open(session);
-                ((session.run_state != RunState::Stopped || has_working_shutdown_channel)
-                    && !self.server.listener_forwards.contains_key(token)
-                    && wants_to_tick(&session.channel))
-                .then_some(*token)
+        // Confirm exit of stopped workers via child wait status or a
+        // transferred pidfd. The collector also waits for tasks and
+        // response routes to release a session before removing it.
+        let waiting_for_exit = self.server.observe_unconfirmed_stopped_workers();
+        self.collect_unreferenced_restored_stopped_workers();
+
+        let mut poll_timeout = self.next_poll_timeout(now);
+        // Process exit does not raise a mio event. Check again soon
+        // while a wait status or pidfd readiness is pending.
+        if waiting_for_exit {
+            poll_timeout = Some(poll_timeout.map_or(REAP_POLL_INTERVAL, |timeout| {
+                timeout.min(REAP_POLL_INTERVAL)
             }));
-            let sessions_to_tick = tick_tokens
-                .into_iter()
-                .map(|token| (token, Ready::EMPTY))
-                .collect::<Vec<_>>();
+        }
 
-            let (workers_to_spawn, spawn_retry_wait) = self.paced_workers_to_spawn(now);
-            // The delay after a failed launch holds the spawn back, and with it
-            // the zero timeout below: wake up when it ends, since no event
-            // announces that.
-            if let Some(wait) = spawn_retry_wait {
-                poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
-            }
-
-            // if we have sessions to tick or workers to spawn, we don't want to block on poll
-            if !sessions_to_tick.is_empty() || workers_to_spawn > 0 || forward_finished {
-                poll_timeout = Some(Duration::default());
-            }
-
-            trace!("Tasks: count={}", self.server.task_table.tasks.len());
-            trace!("Sessions to tick: {:?}", sessions_to_tick);
-            trace!("Polling timeout: {:?}", poll_timeout);
-            let server = &mut self.server;
-            let events = match server.system.wait(&mut server.poll, poll_timeout) {
-                Ok(events) => events,
-                // a signal, `SIGTERM` included, interrupts the wait
-                Err(error) if error.kind() == ErrorKind::Interrupted => Vec::new(),
-                Err(error) => {
-                    error!("Error while polling: {:?}", error);
-                    Vec::new()
+        if self.run_state == ServerState::Stopping {
+            debug_assert!(self.server.listener_handoff_replacements.is_empty());
+            debug_assert!(self.server.pending_stop.is_none());
+            // The flush of a client that holds unflushed responses ends at a
+            // deadline dated when this loop first sees `Stopping`: a peer
+            // that stopped reading with a full socket buffer raises no
+            // event and no retry, and the workers are gone, so nothing
+            // else would end the wait before the service manager does.
+            // Event readers are owed nothing — no request of theirs is in
+            // flight and no reply is pending — so they must not extend the
+            // drain. Dropped on the first `Stopping` pass; they see EOF
+            // and reconnect to whatever main comes next.
+            if !self.event_readers.is_empty() {
+                let dropped: u64 = self.event_readers.values().map(EventSession::dropped).sum();
+                info!(
+                    "stopping: closing {} events reader(s), {} event(s) dropped in total",
+                    self.event_readers.len(),
+                    dropped
+                );
+                for mut reader in std::mem::take(&mut self.event_readers).into_values() {
+                    let _ = self.server.poll.registry().deregister(&mut reader.channel);
                 }
-            };
+                gauge!(names::events_socket::READERS, 0);
+            }
 
-            self.automatic_worker_spawn(workers_to_spawn);
+            let flush_deadline = *self.stopping_flush_deadline.get_or_insert_with(|| {
+                now + Duration::from_secs(u64::from(self.server.config.worker_timeout.max(1)))
+            });
+            let flush_expired = now >= flush_deadline;
+            if flush_expired {
+                let stuck = self
+                    .clients
+                    .values()
+                    .filter(|s| s.has_unflushed_responses())
+                    .count();
+                if stuck > 0 {
+                    warn!(
+                        "stopping: closing {} client(s) still holding unflushed responses \
+                             after the flush deadline",
+                        stuck
+                    );
+                }
+            }
+            // Close idle clients and all remaining clients at the deadline.
+            self.clients
+                .retain(|_, s| !flush_expired && s.has_unflushed_responses());
+            // when all ClientSession are closed, the CommandServer stops
+            if self.clients.is_empty() {
+                return ControlFlow::Break(self.server.upgrading);
+            }
+            // Nothing wakes the loop for a stuck client: wake it when the
+            // flush deadline passes.
+            let remaining = flush_deadline.saturating_duration_since(now);
+            poll_timeout = Some(poll_timeout.map_or(remaining, |timeout| timeout.min(remaining)));
+        }
 
-            for (token, ready) in sessions_to_tick.into_iter().chain(events) {
-                match token {
-                    Token(0) => {
-                        if run_state == ServerState::Stopping {
-                            // do not accept new clients when stopping
-                            continue;
-                        }
-                        if ready.is_readable() {
-                            while let Ok((stream, _addr)) = self.unix_listener.accept() {
-                                self.register_client(stream);
-                            }
+        let mut tick_tokens = std::mem::take(&mut self.restored_session_ticks);
+        tick_tokens.extend(
+            self.clients
+                .iter()
+                .filter_map(|(token, session)| session.wants_to_tick().then_some(*token)),
+        );
+        // Not optional: mio reports once that a socket has room again. A reader
+        // that fell behind and then catches up gets the rest of its backlog
+        // from this sweep.
+        tick_tokens.extend(
+            self.event_readers
+                .iter()
+                .filter_map(|(token, reader)| reader.wants_to_tick().then_some(*token)),
+        );
+        tick_tokens.extend(self.workers.iter().filter_map(|(token, session)| {
+            let has_working_shutdown_channel =
+                self.server.shutdown_replacement(session.id).is_some()
+                    && Server::command_channel_open(session);
+            ((session.run_state != RunState::Stopped || has_working_shutdown_channel)
+                && !self.server.listener_forwards.contains_key(token)
+                && wants_to_tick(&session.channel))
+            .then_some(*token)
+        }));
+        let sessions_to_tick = tick_tokens
+            .into_iter()
+            .map(|token| (token, Ready::EMPTY))
+            .collect::<Vec<_>>();
+
+        let (workers_to_spawn, spawn_retry_wait) = self.paced_workers_to_spawn(now);
+        // The delay after a failed launch holds the spawn back, and with it
+        // the zero timeout below: wake up when it ends, since no event
+        // announces that.
+        if let Some(wait) = spawn_retry_wait {
+            poll_timeout = Some(poll_timeout.map_or(wait, |timeout| timeout.min(wait)));
+        }
+
+        // if we have sessions to tick or workers to spawn, we don't want to block on poll
+        if !sessions_to_tick.is_empty() || workers_to_spawn > 0 || forward_finished {
+            poll_timeout = Some(Duration::default());
+        }
+
+        trace!("Tasks: count={}", self.server.task_table.tasks.len());
+        trace!("Sessions to tick: {:?}", sessions_to_tick);
+        trace!("Polling timeout: {:?}", poll_timeout);
+        let server = &mut self.server;
+        let events = match server.system.wait(&mut server.poll, poll_timeout) {
+            Ok(events) => events,
+            // a signal, `SIGTERM` included, interrupts the wait
+            Err(error) if error.kind() == ErrorKind::Interrupted => Vec::new(),
+            Err(error) => {
+                error!("Error while polling: {:?}", error);
+                Vec::new()
+            }
+        };
+
+        self.automatic_worker_spawn(workers_to_spawn);
+
+        for (token, ready) in sessions_to_tick.into_iter().chain(events) {
+            match token {
+                Token(0) => {
+                    if run_state == ServerState::Stopping {
+                        // do not accept new clients when stopping
+                        continue;
+                    }
+                    if ready.is_readable() {
+                        while let Ok((stream, _addr)) = self.unix_listener.accept() {
+                            self.register_client(stream);
                         }
                     }
-                    EVENTS_LISTENER_TOKEN => {
-                        if run_state == ServerState::Stopping {
-                            continue;
+                }
+                EVENTS_LISTENER_TOKEN => {
+                    if run_state == ServerState::Stopping {
+                        continue;
+                    }
+                    if ready.is_readable() {
+                        // Collected first: `events_listener` is an
+                        // `Option` field, so holding `&self` across
+                        // `register_event_reader(&mut self)` would not
+                        // borrow-check the way the `Token(0)` arm does.
+                        let mut accepted = Vec::new();
+                        if let Some(listener) = self.events_listener.as_ref() {
+                            while let Ok((stream, _addr)) = listener.accept() {
+                                accepted.push(stream);
+                            }
                         }
-                        if ready.is_readable() {
-                            // Collected first: `events_listener` is an
-                            // `Option` field, so holding `&self` across
-                            // `register_event_reader(&mut self)` would not
-                            // borrow-check the way the `Token(0)` arm does.
-                            let mut accepted = Vec::new();
-                            if let Some(listener) = self.events_listener.as_ref() {
-                                while let Ok((stream, _addr)) = listener.accept() {
-                                    accepted.push(stream);
-                                }
-                            }
-                            for stream in accepted {
-                                self.register_event_reader(stream);
-                            }
+                        for stream in accepted {
+                            self.register_event_reader(stream);
                         }
                     }
-                    SIGTERM_TOKEN => self.on_sigterm(),
-                    token => {
-                        trace!("{:?} is ready: {:?}", token, ready);
-                        let mut upgrade_requested = false;
-                        let mut handled_request = false;
-                        if let Some((server, client)) = self.get_client_mut(&token) {
-                            client.update_readiness(ready);
-                            match client.ready() {
-                                ClientResult::NothingToDo => {}
-                                ClientResult::NewRequest(request) => {
-                                    debug!("Received new request: {:?}", request);
-                                    handled_request = true;
-                                    upgrade_requested = server
-                                        .handle_client_request(client, request)
-                                        == ClientRequestOutcome::UpgradeMain;
-                                }
-                                ClientResult::CloseSession => {
-                                    info!("Closing client {}", client.id);
-                                    debug!("closing client {:?}", client);
-                                    self.event_subscribers.remove(&token);
-                                    self.clients.remove(&token);
-                                    if let Some(stop) = self.server.pending_stop.as_mut() {
-                                        stop.clients.remove(&token);
-                                    }
+                }
+                SIGTERM_TOKEN => self.on_sigterm(),
+                token => {
+                    trace!("{:?} is ready: {:?}", token, ready);
+                    let mut upgrade_requested = false;
+                    let mut handled_request = false;
+                    if let Some((server, client)) = self.get_client_mut(&token) {
+                        client.update_readiness(ready);
+                        match client.ready() {
+                            ClientResult::NothingToDo => {}
+                            ClientResult::NewRequest(request) => {
+                                debug!("Received new request: {:?}", request);
+                                handled_request = true;
+                                upgrade_requested = server.handle_client_request(client, request)
+                                    == ClientRequestOutcome::UpgradeMain;
+                            }
+                            ClientResult::CloseSession => {
+                                info!("Closing client {}", client.id);
+                                debug!("closing client {:?}", client);
+                                self.event_subscribers.remove(&token);
+                                self.clients.remove(&token);
+                                if let Some(stop) = self.server.pending_stop.as_mut() {
+                                    stop.clients.remove(&token);
                                 }
                             }
-                        } else if let Some(worker) = self.server.workers.get_mut(&token) {
-                            if run_state == ServerState::Stopping {
-                                // do not read responses from workers when stopping
-                                continue;
-                            }
-                            worker.update_readiness(ready);
-                            if self.server.listener_forwards.contains_key(&token) {
-                                // Save the readiness edge while the FIFO is parked.
-                                continue;
-                            }
-                            let worker_id = worker.id;
-                            let result = worker.ready();
-                            let channel_closed = !Server::command_channel_open(worker);
-                            match result {
-                                WorkerResult::NothingToDo => {}
-                                WorkerResult::NewResponses(responses) => {
-                                    for response in responses {
-                                        self.handle_worker_response(worker_id, response);
-                                    }
-                                    // Process EOF before a task sweep can act on an
-                                    // activation reply drained in the same event.
-                                    if channel_closed
-                                        && (self.server.shutdown_replacement(worker_id).is_some()
-                                            || self
-                                                .server
-                                                .replacement_needs_exit_on_channel_close(worker_id))
-                                    {
-                                        self.on_worker_channel_closed(&token, worker_id);
-                                    }
+                        }
+                    } else if let Some(worker) = self.server.workers.get_mut(&token) {
+                        if run_state == ServerState::Stopping {
+                            // do not read responses from workers when stopping
+                            continue;
+                        }
+                        worker.update_readiness(ready);
+                        if self.server.listener_forwards.contains_key(&token) {
+                            // Save the readiness edge while the FIFO is parked.
+                            continue;
+                        }
+                        let worker_id = worker.id;
+                        let result = worker.ready();
+                        let channel_closed = !Server::command_channel_open(worker);
+                        match result {
+                            WorkerResult::NothingToDo => {}
+                            WorkerResult::NewResponses(responses) => {
+                                for response in responses {
+                                    self.handle_worker_response(worker_id, response);
                                 }
-                                WorkerResult::CloseSession => {
+                                // Process EOF before a task sweep can act on an
+                                // activation reply drained in the same event.
+                                if channel_closed
+                                    && (self.server.shutdown_replacement(worker_id).is_some()
+                                        || self
+                                            .server
+                                            .replacement_needs_exit_on_channel_close(worker_id))
+                                {
                                     self.on_worker_channel_closed(&token, worker_id);
                                 }
                             }
-                        } else if self.event_readers.contains_key(&token) {
-                            // After the client and worker branches on purpose:
-                            // the control plane's hot paths must not pay a
-                            // lookup for a socket that is usually empty.
-                            self.drive_event_reader(token, ready);
-                        } else if let Some(forward) = self
-                            .server
-                            .listener_forwards
-                            .values_mut()
-                            .find(|forward| forward.scm_token == token)
-                        {
-                            // A peer close also wakes sendmsg to report its error.
-                            forward.writable = true;
-                        }
-                        if upgrade_requested {
-                            upgrade_main(self, token);
-                            if self.server.upgrading {
-                                return true;
+                            WorkerResult::CloseSession => {
+                                self.on_worker_channel_closed(&token, worker_id);
                             }
-                        } else if handled_request {
-                            self.flush_pending_audit_events();
                         }
+                    } else if self.event_readers.contains_key(&token) {
+                        // After the client and worker branches on purpose:
+                        // the control plane's hot paths must not pay a
+                        // lookup for a socket that is usually empty.
+                        self.drive_event_reader(token, ready);
+                    } else if let Some(forward) = self
+                        .server
+                        .listener_forwards
+                        .values_mut()
+                        .find(|forward| forward.scm_token == token)
+                    {
+                        // A peer close also wakes sendmsg to report its error.
+                        forward.writable = true;
+                    }
+                    if upgrade_requested {
+                        upgrade_main(self, token);
+                        if self.server.upgrading {
+                            return ControlFlow::Break(true);
+                        }
+                    } else if handled_request {
+                        self.flush_pending_audit_events();
                     }
                 }
             }
         }
+
+        ControlFlow::Continue(())
     }
 
     /// How long the event loop may block in `poll` before a task deadline
@@ -2279,7 +2314,7 @@ pub enum ServerState {
 pub(super) struct PendingStop {
     pub(super) task_id: TaskId,
     pub(super) hard: bool,
-    pub(super) clients: HashMap<Token, usize>,
+    pub(super) clients: BTreeMap<Token, usize>,
     /// Failed worker stops retain their exit evidence until the shared attempt
     /// settles, even if the soft stop task is superseded.
     pub(super) failed_workers: BTreeSet<WorkerId>,
@@ -2301,7 +2336,7 @@ pub(super) struct StopOutcome {
 pub struct Server {
     pub config: Config,
     /// Sōzu clients that subscribed to events
-    pub event_subscribers: HashSet<Token>,
+    pub event_subscribers: BTreeSet<Token>,
     /// Publication counter stamped into every `BackendEvent` on the events
     /// socket, so a reader can tell a gap (events it missed) from a restart
     /// (the counter going backwards). Strictly increasing across all readers.
@@ -2489,7 +2524,7 @@ impl Server {
 
         Ok(Self {
             config,
-            event_subscribers: HashSet::new(),
+            event_subscribers: BTreeSet::new(),
             events_sequence: 0,
             executable_path,
             system,
@@ -7107,7 +7142,7 @@ pub(super) mod tests {
         crate::command::requests::READY_NOTIFICATIONS.with(|count| count.get())
     }
 
-    /// One event-loop sweep, as `CommandHub::run` runs it.
+    /// One event-loop sweep, as `CommandHub::turn` runs it.
     fn cold_ready_sweep(hub: &mut CommandHub) {
         hub.finish_ready_tasks(Instant::now());
         hub.announce_cold_ready();
@@ -7270,6 +7305,72 @@ pub(super) mod tests {
             kinds(drain_worker_requests(&mut server, &mut running_side)),
             ["AddCluster"]
         );
+    }
+
+    /// A main process starts its workers, then sends them the static
+    /// configuration, then the saved state. systemd hears that it is ready once
+    /// they have applied everything.
+    ///
+    /// TO SEE THIS RED: in [`CommandHub::boot`], load the saved state before the
+    /// static configuration, or do not call [`CommandHub::arm_cold_ready`].
+    #[test]
+    fn a_main_process_boots_its_workers_then_its_configuration_then_its_saved_state() {
+        use sozu_command_lib::proto::command::HttpListenerConfig;
+
+        use crate::command::system::tests::scripted_hub;
+
+        let dir = tempfile::tempdir().expect("Could not create temp dir");
+        let saved_state = dir.path().join("saved.state");
+        let mut saved = ConfigState::new();
+        saved
+            .dispatch(
+                &RequestType::AddCluster(Cluster {
+                    cluster_id: "saved-cluster".to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+            )
+            .expect("the saved state holds the cluster");
+        saved
+            .write_requests_to_file(&mut File::create(&saved_state).expect("a state file"))
+            .expect("the state is saved");
+
+        let (system, mut hub) = scripted_hub(Config {
+            worker_count: 2,
+            worker_timeout: 10,
+            http_listeners: vec![HttpListenerConfig::default()],
+            saved_state: Some(saved_state.display().to_string()),
+            ..Config::default()
+        });
+        hub.boot().expect("the system launches the workers");
+        assert_eq!(system.launched.borrow().len(), 2);
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+
+        for (worker_side, _scm) in system.launched.borrow_mut().iter_mut() {
+            worker_side.handle_events(Ready::READABLE);
+            let requests = crate::command::sessions::extract_messages(worker_side);
+            let kinds: Vec<_> = requests
+                .iter()
+                .map(|request| match request.content.request_type {
+                    Some(RequestType::Status(_)) => "Status",
+                    Some(RequestType::AddHttpListener(_)) => "AddHttpListener",
+                    Some(RequestType::AddCluster(_)) => "AddCluster",
+                    _ => "other",
+                })
+                .collect();
+            assert_eq!(kinds, ["Status", "AddHttpListener", "AddCluster"]);
+            for request in requests {
+                worker_side
+                    .write_message(&status_answer(&request.id, ResponseStatus::Ok))
+                    .expect("the answer is queued");
+            }
+            worker_side.handle_events(Ready::WRITABLE);
+            worker_side.writable().expect("the answer leaves");
+        }
+        assert_eq!(hub.turn(), ControlFlow::Continue(()));
+        assert_eq!(cold_ready_notifications(), 0, "the answers were just read");
+        cold_ready_sweep(&mut hub);
+        assert_eq!(cold_ready_notifications(), 1);
     }
 
     #[test]
@@ -7503,7 +7604,7 @@ pub(super) mod tests {
     ///
     /// `command_buffer_size` sizes the one-or-few channel kinds — the
     /// supervisor↔worker channels and the CLI's own end of this very
-    /// connection. This kind is many-per-process: `CommandHub::run`'s accept
+    /// connection. This kind is many-per-process: `CommandHub::turn`'s accept
     /// loop registers one client per `accept()` and caps nothing. The value is
     /// an address-space floor per client, and a resident one for every page a
     /// client touches, because `try_shrink_front_buf` / `try_shrink_back_buf`
@@ -8510,7 +8611,7 @@ pub(super) mod tests {
     /// scheduling latitude cannot make waiting until B look like waiting for A.
     ///
     /// To see this pass under a controlled mutation, select the minimum task
-    /// deadline at the `CommandHub::run` poll calculation. Restore the maximum
+    /// deadline at the `CommandHub::turn` poll calculation. Restore the maximum
     /// selector to see the A+B run stop around B and leave no B task pending.
     #[test]
     fn poll_wakes_for_the_earliest_silent_worker_task_deadline() {
@@ -8610,7 +8711,7 @@ pub(super) mod tests {
     /// get the event is for the loop to serve the queue itself.
     ///
     /// TO SEE THIS RED: delete the call to `flush_pending_audit_events` right
-    /// after `self.finish_ready_tasks(now)` in `CommandHub::run`: the
+    /// after `self.finish_ready_tasks(now)` in `CommandHub::turn`: the
     /// assertion "subscriber never received ..." fires.
     #[test]
     fn task_completion_audit_event_reaches_subscribers_without_a_later_request() {
@@ -8703,7 +8804,7 @@ pub(super) mod tests {
     /// that gave up from one that was let go. `worker_timeout` is one second,
     /// the deadline the audit proposes for the flush.
     ///
-    /// TO SEE THIS RED: make the `Stopping` branch of `CommandHub::run`
+    /// TO SEE THIS RED: make the `Stopping` branch of `CommandHub::turn`
     /// retain every client with `back_buf` data again regardless of its
     /// deadline: "the main was still waiting ..." fires after 5 seconds. For
     /// the lower bound, make that `retain` closure return `false` for every
@@ -9079,7 +9180,7 @@ pub(super) mod tests {
                 .scatter_on(RequestType::Status(Status {}).into(), task_id, 1, None);
             task_ids.push(task_id);
         }
-        // What the top of `run` does once per iteration: queued tasks migrate
+        // What the top of `turn` does once per iteration: queued tasks migrate
         // into the hub's task map.
         let queued = std::mem::take(&mut hub.server.queued_tasks);
         hub.tasks.extend(queued);
@@ -10896,7 +10997,7 @@ pub(super) mod tests {
         );
 
         hub.on_worker_channel_closed(&worker.token, 0);
-        // `CommandHub::run` sweeps at the top of the iteration that follows
+        // `CommandHub::turn` sweeps at the top of the iteration that follows
         // the close, usually before the `SIGKILL` has landed: a reaper that
         // looks only once, at that sweep, leaves the zombie behind.
         hub.collect_unreferenced_restored_stopped_workers();
