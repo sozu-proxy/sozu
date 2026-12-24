@@ -588,6 +588,37 @@ fn snapshot_h2_120x40() {
     insta::assert_snapshot!(out);
 }
 
+/// The streams table and the flow-control table are drawn whole, also on a small
+/// terminal, where the flood mitigations keep their first row.
+#[test]
+fn the_h2_pane_cuts_no_row_of_its_first_two_tables() {
+    let mut app = fixture_app();
+    app.active_tab = ActiveTab::H2;
+    for (width, height) in [(120, 40), (80, 24)] {
+        let out = render_frame(width, height, &app);
+        for label in [
+            "active H2 streams",
+            "active streams",
+            "H2 connections accepted",
+            "HTTP/1.1 accepted",
+            "client.connections (gauge)",
+            "connection.window_bytes",
+            "pending_window_updates",
+            "flow_control_stall",
+            "frames.tx.window_update",
+            "frames.tx.rst_stream",
+            "frames.tx.goaway",
+            "headers.rejected.budget_overrun",
+            "rst_stream_pre_response_lifet",
+        ] {
+            assert!(
+                out.contains(label),
+                "{label} at {width}x{height}, got:\n{out}"
+            );
+        }
+    }
+}
+
 // ── EVENTS pane (empty) ───────────────────────────────────────────────
 
 #[test]

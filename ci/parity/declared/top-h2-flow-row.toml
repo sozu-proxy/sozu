@@ -1,0 +1,10 @@
+# The flow-control table of the H2 pane of `sozu top` had one line less than its
+# rows, so `headers.rejected.budget_overrun` was built and never drawn. The new
+# picture has this row, and no longer the blank line above the table.
+
+[[verdict]]
+was = "bb63899911"
+text = "snapshot 8ac04bd9baab51b3"
+now = "snapshot 3666e63419b4fd0d"
+reason = "`snapshot_h2_120x40.snap` gains the row `headers.rejected.budget_overrun` and loses one blank line."
+agreed = "Florentin Dubois, who accepted this change on a decision card (2026-12-25)"
