@@ -6312,6 +6312,8 @@ impl GatheringTask for LoadStateTask {
             ));
             return;
         }
+        // `was_loaded` (`crates/connectors/pulsar/src/svc/messaging/connector.rs`)
+        // reads this text to tell a refusal from a deadline.
         client.finish_failure(format!(
             "loading state: {ok} ok messages, {errors} errors, timed out: {timed_out}, \
              reverted entries: {reverted}"
@@ -9785,6 +9787,42 @@ mod load_state_rollback_tests {
         assert!(
             last.message.contains("timed out: true"),
             "the failure must name the deadline: {}",
+            last.message
+        );
+    }
+
+    /// The Pulsar connector acknowledges a batch that workers refused in part,
+    /// and consumes again one that a worker did not answer for in time. It
+    /// tells the two apart by the text of the answer: `was_loaded`
+    /// (`crates/connectors/pulsar/src/svc/messaging/connector.rs`).
+    #[test]
+    fn a_replay_refused_by_workers_reads_as_the_pulsar_connector_expects() {
+        let (mut hub, _dir) = create_test_hub();
+        let (mut client, _peer) = test_client();
+        let task = LoadStateTask {
+            client_token: Some(client.token),
+            author: None,
+            gatherer: fan_out(
+                &mut hub.server,
+                vec![Fanout {
+                    request_id: 1,
+                    request: RequestType::AddHttpFrontend(frontend("refused.example.com", 8080)),
+                    expected: 2,
+                    ok: 0,
+                    errors: 2,
+                }],
+            ),
+            path: "/tmp/replayed.state".to_owned(),
+        };
+        Box::new(task).on_finish(&mut hub.server, &mut Some(&mut client), false);
+
+        let responses = queued_responses(&client);
+        let last = responses.last().expect("the client must be answered");
+        assert_eq!(last.status, ResponseStatus::Failure as i32);
+        assert!(
+            last.message.starts_with("loading state: ")
+                && last.message.contains("timed out: false"),
+            "the connector would consume this batch forever: {}",
             last.message
         );
     }

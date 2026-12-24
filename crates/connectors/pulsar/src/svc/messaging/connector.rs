@@ -11,7 +11,7 @@ use std::{
 use magnetar::{
     ClientBuilder, PulsarClient, PulsarError,
     proto::{
-        IncomingMessage, OperationRetryConfig, TokenAuth,
+        IncomingMessage, MessageId, OperationRetryConfig, TokenAuth,
         pb::command_subscribe::{InitialPosition, SubType},
     },
     runtime_tokio::{ClientError, Consumer},
@@ -53,6 +53,14 @@ static REQUEST_EMITTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
     .expect("'pulsar_connector_request_emitted' to not be already registered")
 });
+
+// -----------------------------------------------------------------------------
+// Constants
+
+/// Size of the buffer through which Sōzu reads a batch file when its
+/// `max_command_buffer_size` is lower, see `load_state_from`
+/// (`crates/bin/src/command/requests.rs`)
+const MIN_LOAD_STATE_BUFFER_SIZE: u64 = 200_000;
 
 // -----------------------------------------------------------------------------
 // ConnectorError
@@ -153,6 +161,11 @@ pub struct PulsarConnector {
     last_sent_idx: u64,
     /// size of the current batch, in bytes
     current_batch_size: u64,
+    /// Size of the largest record that Sōzu reads in a batch file, in bytes
+    max_record_size: u64,
+    /// Last message handled, that is written to a batch or left out of it on
+    /// purpose, while the broker still has to be told
+    unacknowledged: Option<MessageId>,
     /// Next tick to respect interval of time between to load state.
     instant: Instant,
     /// the temporary directory in which the batch file will be created
@@ -315,6 +328,10 @@ impl PulsarConnector {
             requests_sent: 0,
             last_sent_idx: 0,
             current_batch_size: 0,
+            max_record_size: sozu_config
+                .max_command_buffer_size
+                .max(MIN_LOAD_STATE_BUFFER_SIZE),
+            unacknowledged: None,
             instant,
             temp_dir,
             path,
@@ -324,12 +341,12 @@ impl PulsarConnector {
 
     #[tracing::instrument(skip_all)]
     pub fn should_send_batch(&self) -> bool {
-        (matches!(self.batching_state, BatchingState::Ticked)
-            && self.last_sent_idx != self.requests_sent)
-            || self
-                .requests_sent
-                .is_multiple_of(self.config.sozu.batch.max_requests)
-            || self.current_batch_size >= self.config.sozu.batch.max_size
+        let batched = self.requests_sent - self.last_sent_idx;
+
+        batched > 0
+            && (matches!(self.batching_state, BatchingState::Ticked)
+                || batched >= self.config.sozu.batch.max_requests
+                || self.current_batch_size >= self.config.sozu.batch.max_size)
     }
 
     #[tracing::instrument(skip_all)]
@@ -337,11 +354,6 @@ impl PulsarConnector {
         &mut self,
         request: &Request,
     ) -> Result<(), ConnectorError> {
-        if let Some(request_type) = &request.request_type {
-            let request_kind = format_request_type(request_type);
-            REQUEST_EMITTED.with_label_values(&[request_kind]).inc();
-        }
-
         let worker_request = WorkerRequest {
             id: format!("{}-{}", env!("CARGO_PKG_NAME"), self.requests_sent).to_uppercase(),
             content: request.to_owned(),
@@ -351,12 +363,32 @@ impl PulsarConnector {
             blocking(move || serde_json::to_string(&worker_request).map_err(ConnectorError::Serde))
                 .await??;
 
+        let record = format!("{payload}\n\0");
+        let record_size = record.len() as u64;
+        if record_size > self.max_record_size {
+            // Sōzu stops reading a batch file at such a record, on every
+            // attempt, so the messages after it would never be applied.
+            error!(
+                request = request.short_name(),
+                size = record_size,
+                limit = self.max_record_size,
+                "Received a request larger than what Sōzu reads in a batch, skipping..."
+            );
+            return Ok(());
+        }
+
         self.writer
-            .write_all(format!("{payload}\n\0").as_bytes())
+            .write_all(record.as_bytes())
             .await
             .map_err(ConnectorError::Write)?;
 
-        self.current_batch_size += (payload.len() + 2) as u64;
+        if let Some(request_type) = &request.request_type {
+            let request_kind = format_request_type(request_type);
+            REQUEST_EMITTED.with_label_values(&[request_kind]).inc();
+        }
+
+        self.current_batch_size += record_size;
+        self.requests_sent += 1;
         Ok(())
     }
 
@@ -404,6 +436,103 @@ impl PulsarConnector {
         Ok(())
     }
 
+    /// Send the current batch to Sōzu, if it holds a request, then acknowledge
+    /// the messages it was made of.
+    ///
+    /// The order matters: the broker forgets a message once it is
+    /// acknowledged, and sends the others again to the next connection. A batch
+    /// that did not reach Sōzu, or that a stop of the connector cuts short, is
+    /// therefore consumed again when the connector starts.
+    #[tracing::instrument(skip_all)]
+    async fn settle_batch(&mut self) -> Result<(), ConnectorError> {
+        if self.requests_sent == self.last_sent_idx {
+            self.acknowledge().await;
+            return Ok(());
+        }
+
+        let sent = self.send_batched_requests_to_sozu().await;
+        if sent.as_ref().map_or_else(was_loaded, |()| true) {
+            self.acknowledge().await;
+        }
+        sent?;
+
+        self.recreate_batch_file().await?;
+        self.current_batch_size = 0;
+        self.last_sent_idx = self.requests_sent;
+
+        Ok(())
+    }
+
+    /// Acknowledge every message handled so far.
+    ///
+    /// The acknowledgement is cumulative, which a failover subscription
+    /// allows. What the broker sends again is then always the end of the
+    /// topic, in order, and consuming it twice leads to the same
+    /// configuration; a message sent again alone, after newer ones, could undo
+    /// them. It also makes up for a previous acknowledgement that failed,
+    /// which is why a failure is not retried here.
+    #[tracing::instrument(skip_all)]
+    async fn acknowledge(&mut self) {
+        let Some(message_id) = self.unacknowledged.take() else {
+            return;
+        };
+
+        if let Err(err) = self.consumer.ack_cumulative(message_id).await {
+            error!(
+                error = err.to_string(),
+                message = message_id.to_string(),
+                "Could not acknowledge messages"
+            )
+        }
+    }
+
+    /// Write the request that a message carries to the batch file, unless it
+    /// has no place there.
+    #[tracing::instrument(skip_all)]
+    async fn handle_message(&mut self, message: &IncomingMessage) -> Result<(), ConnectorError> {
+        let result = RequestMessage::decode_payload(&message.payload);
+
+        trace!("Received request {:?}", result);
+
+        self.requests_received += 1;
+        let request = match result {
+            Ok(RequestMessage {
+                inner:
+                    Request {
+                        request_type: Some(request_type),
+                    },
+            }) => Request::from(request_type),
+            Ok(_) => {
+                warn!("Received a request that do not have content, skipping...");
+                return Ok(());
+            }
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    "Received a request that we are unable to parse, skipping..."
+                );
+                return Ok(());
+            }
+        };
+
+        if !is_batchable(&request) {
+            warn!(
+                request = request.short_name(),
+                "Received an order on running workers, which a batch of state cannot carry, skipping..."
+            );
+            return Ok(());
+        }
+
+        // Check if the request is legit and write it on the batch file if it is the case.
+        // if the state returns an error when dispatching a request,
+        // it most probably means the request is redundant
+        if self.config.sozu.deduplicate && self.config_state.dispatch(&request).is_err() {
+            return Ok(());
+        }
+
+        self.write_request_on_batch_file(&request).await
+    }
+
     /// Consume the pulsar topic, batch the requests by writing them in a temporary file
     /// and periodically tell Sōzu to load this file as state
     #[tracing::instrument(skip_all)]
@@ -438,88 +567,44 @@ impl PulsarConnector {
 
             // -----------------------------------------------------------------
             // either send a batch
-            if self.should_send_batch() {
-                self.send_batched_requests_to_sozu().await?;
-                self.recreate_batch_file().await?;
-
-                self.current_batch_size = 0;
-                self.last_sent_idx = self.requests_sent;
+            // (a tick also settles messages that were all left out of the batch)
+            if self.should_send_batch() || matches!(self.batching_state, BatchingState::Ticked) {
+                self.settle_batch().await?;
             }
 
             // -----------------------------------------------------------------
             // or add the received request to the current batch
-            if let BatchingState::Receiving(message) = &self.batching_state {
-                let result = match message {
-                    Some(message) => {
-                        // Acknowledge the message. `magnetar` acknowledges by
-                        // message id, which is `Copy`, where `pulsar` took the
-                        // message itself.
-                        if let Err(err) = self.consumer.ack(message.message_id).await {
-                            error!(
-                                error = err.to_string(),
-                                // `effective_partition_key` rather than the raw
-                                // metadata: it reads a batch member's own key
-                                // before falling back to the batch's.
-                                message = message.effective_partition_key(),
-                                "Could not acknowledge message"
-                            )
-                        }
-
-                        RequestMessage::decode_payload(&message.payload)
-                    }
-                    None => {
-                        // send the remaining requests and exit the loop
-                        self.send_batched_requests_to_sozu().await?;
-                        return Ok(());
-                    }
-                };
-
-                trace!("Received request {:?}", result);
-
-                self.requests_received += 1;
-                let request = match result {
-                    Ok(RequestMessage {
-                        inner:
-                            Request {
-                                request_type: Some(request_type),
-                            },
-                    }) => Request::from(request_type),
-                    Ok(_) => {
-                        warn!("Received a request that do not have content, skipping...");
-                        continue;
-                    }
-                    Err(err) => {
-                        error!(
-                            error = err.to_string(),
-                            "Received a request that we are unable to parse, skipping..."
-                        );
-                        continue;
-                    }
-                };
-
-                if !is_batchable(&request) {
-                    warn!(
-                        request = request.short_name(),
-                        "Received an order on running workers, which a batch of state cannot carry, skipping..."
-                    );
-                    continue;
+            match std::mem::take(&mut self.batching_state) {
+                BatchingState::Receiving(Some(message)) => {
+                    self.handle_message(&message).await?;
+                    self.unacknowledged = Some(message.message_id);
                 }
-
-                if self.config.sozu.deduplicate {
-                    // Check if the request is legit and write it on the batch file if it is the case.
-                    // if the state returns an error when dispatching a request,
-                    // it most probably means the request is redundant
-                    if self.config_state.dispatch(&request).is_ok() {
-                        self.write_request_on_batch_file(&request).await?;
-                        self.requests_sent += 1;
-                    }
-                } else {
-                    self.write_request_on_batch_file(&request).await?;
-                    self.requests_sent += 1;
+                BatchingState::Receiving(None) => {
+                    // send the remaining requests and exit the loop
+                    return self.settle_batch().await;
                 }
+                BatchingState::Ticked | BatchingState::WaitingForConnection => {}
             }
         }
     }
+}
+
+/// Whether Sōzu loaded the batch file although it answered with a failure,
+/// because workers refused some of its requests.
+///
+/// Sōzu has then applied the rest of the batch and would refuse the same
+/// requests again, so consuming the batch another time leads nowhere. Every
+/// other failure (Sōzu is unreachable, it may not read the file, a worker did
+/// not answer in time) may pass, and leaves the batch to be consumed again.
+/// The text is the answer of `LoadStateTask::on_finish`
+/// (`crates/bin/src/command/requests.rs`).
+fn was_loaded(error: &ConnectorError) -> bool {
+    matches!(
+        error,
+        ConnectorError::Send(sozu_client::Error::Failure(_, _, response))
+            if response.message.starts_with("loading state: ")
+                && response.message.contains("timed out: false")
+    )
 }
 
 /// Whether a request consumed from the topic goes into the batch file.

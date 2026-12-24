@@ -5737,6 +5737,7 @@ dependencies = [
  "hostname",
  "magnetar-driver",
  "mime",
+ "mio",
  "paw",
  "prometheus",
  "prost",

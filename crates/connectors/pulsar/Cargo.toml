@@ -47,6 +47,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# The fake Sōzu of `tests/batch_delivery.rs` answers over a `sozu-command-lib`
+# channel, which is built from a mio socket.
+mio = { workspace = true, features = ["net", "os-poll"] }
 # A local TLS broker for the certificate-verification tests. `aws-lc-rs`
 # matches the provider `magnetar` already selects, so it adds no crate.
 rustls = { workspace = true, features = ["aws-lc-rs"] }

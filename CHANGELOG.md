@@ -32,6 +32,12 @@
 
 - `sozu-pki-connector` sends every certificate again after a restart of Sōzu. It only sent what had changed on disk since its last check, so a Sōzu that restarted without a saved state served its default certificate for every name until the connector was restarted too. A certificate renewed in the meantime was not loaded either: Sōzu refuses to replace a certificate that it does not hold, and the connector asked for the same replacement at each check. The connector now keeps an idle connection to the command socket, which ends with the Sōzu that accepted it, and starts over at the next check, `interval` milliseconds later at most. It also removes the certificates that left the disk while Sōzu was down, from a Sōzu that loaded them back from its `saved_state`. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
 
+<!-- changelog-slot:pulsar-connector-acknowledgement -->
+
+### Fixed
+
+- `sozu-pulsar-connector` acknowledges the messages of a batch once Sōzu has loaded it, and no longer when it receives them. The broker forgets a message once it is acknowledged, so every message waiting in the current batch was lost when the connector stopped, or when Sōzu restarted or could not be reached: up to `max-requests` messages, or what came in during `max-wait-time`. They are now consumed again, in order, when the connector starts. A batch that workers refused in part is acknowledged, since Sōzu has applied the rest of it and would refuse the same requests again; the connector still stops with the error, as before. A request larger than what Sōzu reads in a state file (`max_command_buffer_size`, 200 kB at least) is logged and left out of the batch, where it would block every message after it. The connector also no longer sends empty batches. No release of Sōzu contains the connector yet; the standalone `sozu-pulsar-connector` 0.3.0 has the defect.
+
 <!-- changelog-slot:timer-wheel-past-date -->
 
 ### Security
