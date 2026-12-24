@@ -1352,6 +1352,15 @@ impl<S: ChannelStream> WorkerSession<S> {
     pub fn ready(&mut self) -> WorkerResult {
         let status = self.channel.writable();
         trace!("Worker writable: {:?}", status);
+        if matches!(
+            status,
+            Err(ChannelError::Write(_) | ChannelError::NoByteWritten)
+        ) {
+            // The worker left, and a failed write shuts the channel for
+            // reading too. Its last answers are still in the socket.
+            self.channel.interest.insert(Ready::READABLE);
+            self.channel.readiness.insert(Ready::READABLE);
+        }
         let mut failures = Vec::new();
         self.flush_pending(&mut failures);
         let mut responses = extract_messages(&mut self.channel);
@@ -2285,6 +2294,44 @@ mod tests {
         assert_eq!(ids, ["one", "two"]);
         assert!(matches!(worker.ready(), WorkerResult::NothingToDo));
         assert!(!wants_to_tick(&worker.channel));
+    }
+
+    /// A worker answers, then leaves while the main process has a request for it, at
+    /// the end of a stop or in a crash. The request cannot be written, but the answers
+    /// are in the socket. The main process must read them before it closes the session,
+    /// or it reports as failed what the worker has done.
+    ///
+    /// TO SEE THIS RED: remove what `WorkerSession::ready` does after a failed write.
+    /// The session closes, and no response is delivered.
+    #[test]
+    fn worker_session_delivers_the_last_responses_of_a_worker_that_left() {
+        let (channel, mut peer): (
+            Channel<WorkerRequest, WorkerResponse>,
+            Channel<WorkerResponse, WorkerRequest>,
+        ) = Channel::generate_nonblocking(64, 256).expect("could not generate the channels");
+        let (scm, _scm_peer) = StdUnixStream::pair().expect("could not create the SCM socket");
+        let scm = ScmSocket::new(scm.as_raw_fd()).expect("could not wrap the SCM socket");
+        let mut worker = WorkerSession::new(channel, 17, 0, Token(91), scm);
+
+        for id in ["one", "two"] {
+            peer.write_message(&WorkerResponse::ok(id))
+                .expect("could not queue a response");
+        }
+        peer.handle_events(Ready::WRITABLE);
+        peer.writable().expect("could not send the responses");
+        drop(peer);
+
+        worker
+            .send(&worker_request("three"))
+            .expect("could not queue the request");
+        worker.update_readiness(Ready::READABLE | Ready::WRITABLE | Ready::HUP);
+        let WorkerResult::NewResponses(responses) = worker.ready() else {
+            panic!("the worker answered before it left");
+        };
+        let ids: Vec<&str> = responses.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"]);
+        assert!(wants_to_tick(&worker.channel));
+        assert!(matches!(worker.ready(), WorkerResult::CloseSession));
     }
 
     fn worker_request(id: &str) -> WorkerRequest {
