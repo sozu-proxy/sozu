@@ -115,6 +115,12 @@
 
 - `sozu cluster list` no longer marks a cluster as desynchronized once its last backend, or its last TCP frontend, was removed and another worker started since. The two workers had the same configuration, but the older one kept an empty list where the newer one had none, and the comparison counted that list.
 
+<!-- changelog-slot:cluster-list-columns -->
+
+### Fixed
+
+- `sozu cluster list` shows what each worker has under this worker. When one of them did not have a cluster, the hashes of the next workers moved one column to the left, and the cluster was not marked as desynchronized if the other workers agreed. With `--id` or `--domain`, the marks of the frontends and of the backends moved the same way. The clusters are also sorted by their identifier.
+
 <!-- changelog-slot:closed-channel-loop -->
 
 ### Fixed

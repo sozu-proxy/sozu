@@ -21,7 +21,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
 | [Main process](#main-process) | 29 | 232 | 32 |  | 9 |
 | [Hot upgrade](#hot-upgrade) | 10 | 106 | 40 |  | 3 |
-| [Command line](#command-line) | 9 | 49 | 13 |  |  |
+| [Command line](#command-line) | 10 | 49 | 13 |  | 1 |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1323 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1324 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -234,6 +234,7 @@ The arguments of `sozu`, and the requests they build. Every argument is also fol
 | `--timeout` bounds the wait for an answer, and zero disables it<br><sub>`sozu::ctl::tests::*timeout*`</sub> | 2 |  |  |  |
 | A header value file is opened only after every worker confirmed the feature, and never printed<br><sub>`health_check_header_cli_e2e::*`</sub> |  | 12 |  |  |
 | The main process accepts the arguments an older or newer one starts it with<br><sub>`sozu::cli::tests::main_upgrade_accepts_*`</sub> | 1 |  |  |  |
+| `sozu cluster list` shows under each worker what it has, and marks a cluster that one of them lacks<br><sub>**Gap:** The initial state left the cell out when a worker had nothing, so the next ones moved to the left, and it compared only the workers that had the cluster. `a_worker_without_a_cluster_keeps_its_column_and_marks_the_row` and `a_frontend_is_marked_under_the_workers_that_have_it` came with the fix.</sub> |  |  |  |  |
 
 ## `sozu top`
 
