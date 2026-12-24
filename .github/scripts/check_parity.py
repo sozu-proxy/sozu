@@ -106,7 +106,7 @@
 #   check_parity.py --self-test
 #   check_parity.py source [--base <revision>]      everything but the CI logs
 #   check_parity.py matrix --write                  regenerate the document
-#   check_parity.py tests --workflow CI --run-id N --repo owner/name
+#   check_parity.py tests --workflow CI --run-id N --repo owner/name [--short]
 #   check_parity.py record --repo owner/name --run "CI=N" …   once, at the start
 
 import argparse
@@ -562,8 +562,12 @@ def rename(source, target, name):
 # --------------------------------------------------------------------------
 
 
-def compare_tests(baseline, declared, results, workflow):
-    """Return the losses against the initial state, as printable lines."""
+def compare_tests(baseline, declared, results, workflow, short=False):
+    """Return the losses against the initial state, as printable lines.
+
+    A `short` run leaves out jobs of the initial state on purpose. Those it has
+    are held to it, and the others wait for a full run.
+    """
     errors = []
     prefix = workflow + "/"
     expected = {}
@@ -578,6 +582,8 @@ def compare_tests(baseline, declared, results, workflow):
             if not job.startswith(prefix):
                 continue
             result = results.get(job[len(prefix) :])
+            if result is None and short:
+                continue
             if result is None or (
                 not result.passed and result.conclusion != "success"
             ):
@@ -1527,8 +1533,13 @@ def command_tests(paths, arguments):
     if not wanted:
         raise ParityError(f"no test of the initial state ran in the workflow {prefix[:-1]!r}")
     results = fetch_jobs(arguments.repo, arguments.run_id, wanted.__contains__)
-    errors = compare_tests(baseline, declared, results, arguments.workflow)
-    summary = render_summary(paths, baseline, declared, results, arguments.workflow, errors)
+    if not results:
+        raise ParityError(f"no job of the initial state ran in the run {arguments.run_id}")
+    left_out = sorted(wanted - set(results)) if arguments.short else []
+    errors = compare_tests(baseline, declared, results, arguments.workflow, arguments.short)
+    summary = render_summary(
+        paths, baseline, declared, results, arguments.workflow, errors, left_out
+    )
     if arguments.summary:
         with open(arguments.summary, "a", encoding="utf-8") as file:
             file.write(summary)
@@ -1536,10 +1547,11 @@ def command_tests(paths, arguments):
     return errors, (
         f"{len(ran)} tests pass in the {len(results)} jobs of {arguments.workflow}, and none of "
         f"the initial state is missing"
+        + (f" there; a full run also has {', '.join(left_out)}" if left_out else "")
     )
 
 
-def render_summary(paths, baseline, declared, results, workflow, errors):
+def render_summary(paths, baseline, declared, results, workflow, errors, left_out):
     """The matrix of this run next to the initial one, for the job summary."""
     rule = layer_rule(Tree(paths.root))
     current = {}
@@ -1550,7 +1562,7 @@ def render_summary(paths, baseline, declared, results, workflow, errors):
     initial = {
         test: layer
         for test, (layer, jobs) in baseline.tests.items()
-        if any(job.startswith(prefix) for job in jobs)
+        if any(job.startswith(prefix) and job[len(prefix) :] not in left_out for job in jobs)
     }
     # A declared move keeps a test in its behaviour under its new name.
     origin = {}
@@ -1562,6 +1574,7 @@ def render_summary(paths, baseline, declared, results, workflow, errors):
         f"## Parity with `{baseline.commit[:12]}`: {workflow}",
         "",
         f"**{len(errors)} losses**" if errors else "**No loss.**",
+        *(["", f"A short run: {', '.join(left_out)} wait for a full one."] if left_out else []),
         "",
         "| Family | Unit | E2E | Simulation |",
         "|---|--:|--:|--:|",
@@ -1665,6 +1678,9 @@ def main(argv=None):
     tests.add_argument("--run-id", required=True)
     tests.add_argument("--repo", required=True)
     tests.add_argument("--summary", help="file to append a Markdown summary to")
+    tests.add_argument(
+        "--short", action="store_true", help="the run leaves out jobs of the initial state"
+    )
     matrix = commands.add_parser("matrix", help="check or write doc/parity-matrix.md")
     matrix.add_argument("--write", action="store_true")
     record = commands.add_parser("record", help="write the initial state, once")
@@ -1928,12 +1944,13 @@ def self_test():
     baseline.commit = "0" * 40
     baseline.tests = {test: ("unit", where) for test in FIXTURE_TESTS}
 
-    def losses(result, *documents, workflow="CI", job="cell"):
+    def losses(result, *documents, workflow="CI", job="cell", short=False):
         return compare_tests(
             baseline,
             Declared([("d.toml", document) for document in documents]),
             {job: result} if result else {},
             workflow,
+            short,
         )
 
     expect("the initial state has no loss against itself", losses(job), [])
@@ -1967,6 +1984,17 @@ def self_test():
         "a job that did not run proves nothing",
         losses(None),
         ["CI/cell: missing from this run, so 8 tests of the initial state are unproven"],
+    )
+    expect("a job that a short run leaves out is no loss", losses(None, short=True), [])
+    expect(
+        "a job that a short run has is held to the initial state",
+        losses(gone, short=True),
+        ["unit::a::kept: does not run in CI/cell"],
+    )
+    expect(
+        "a job that a short run cancelled is not left out",
+        losses(JobResult("cancelled"), short=True),
+        ["CI/cell: cancelled, so 8 tests of the initial state are unproven"],
     )
     expect(
         "another workflow answers for its own jobs only",
@@ -2222,6 +2250,10 @@ def self_test_commands():
         base = git("rev-parse", "HEAD")
         run("an unchanged tree passes", 0, "keeps every verdict", "source", "--base", base)
         run("an unchanged run passes", 0, "8 tests pass", *tests)
+        run("an unchanged short run passes", 0, "8 tests pass", *tests, "--short")
+        write("stub/jobs", json.dumps({"jobs": []}))
+        run("a short run with none of the jobs proves nothing", 2, "no job of", *tests, "--short")
+        write("stub/jobs", json.dumps(jobs))
         stub_gh("")
         run("an older gh is not given a flag it rejects", 0, "8 tests pass", *tests)
         write("stub/log", fixture_log().replace("test a::kept ... ok", "test a::gone ... ok"))

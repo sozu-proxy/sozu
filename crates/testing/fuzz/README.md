@@ -429,7 +429,8 @@ ClusterFuzzLite itself is **not** wired up: there is no `.clusterfuzzlite/`
 directory at the repository root and no
 `google/clusterfuzzlite/actions/run_fuzzers` job. CI does, however, run a
 dedicated `fuzz` job (`.github/workflows/ci.yml`, nightly Rust toolchain,
-`timeout-minutes: 45`) on every push and pull request: it installs
+`timeout-minutes: 30`, two machines) in the merge queue, on a tag and on a push to `main` that the
+queue did not test, but not on a pull request (`doc/testing.md` §3): it installs
 `cargo-fuzz` and runs each of the four *originally-wired* targets for
 `-max_total_time=300` seconds, uploading `crates/testing/fuzz/artifacts/` on failure.
 Those four harnesses are therefore exercised in three places: that CI job,
@@ -475,7 +476,7 @@ the work is roughly:
 Until ClusterFuzzLite is added, the existing safety nets are:
 
 - CI's dedicated `fuzz` job (§6.1), running the four originally-wired
-  targets for 300 s each on every push and pull request;
+  targets for 300 s each before a merge, in the merge queue;
 - the local `cargo +nightly fuzz run` workflow documented in §3, run by
   reviewers when touching `crates/lib/src/protocol/mux/parser.rs`,
   `crates/lib/src/protocol/mux/pkawa.rs`, `crates/lib/src/protocol/mux/serializer.rs`,

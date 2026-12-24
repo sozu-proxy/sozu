@@ -82,6 +82,8 @@ Rules every change is expected to follow:
   `main` had on 2026-12-23 ([`doc/parity-matrix.md`](./doc/parity-matrix.md)). Moving code needs one line; changing
   an existing assertion or removing a configuration key, a metric or a test needs a declaration that a maintainer
   accepted (`doc/testing.md`, *Parity with the initial state*). The check prints what to write.
+- **The whole matrix runs in the merge queue, not on the pull request.** A pull request gets one cell of it and the
+  cheap jobs (`doc/testing.md`, *What CI runs, and when*). If the queue takes yours out, read its `merge_group` run.
 - **Docs are code:** a change to a public metric, config key, or CLI flag updates its documentation in the same
   changeset.
 

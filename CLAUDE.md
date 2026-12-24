@@ -52,7 +52,7 @@ cargo test -p sozu-e2e -- h2_                   # filter to H2 e2e tests (~181 t
 cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser  # requires cargo-fuzz + nightly
 ```
 
-CI does gate clippy and fmt — the `pipeline` job runs `cargo clippy --all-targets -- -D warnings` on the 1.98.0 cells (plus a release-profile pass) and `cargo +nightly fmt --all -- --check` on `msrv-full`, and `vendored-crates` and `udp-simulation` cover the six crates `default-members` leaves out. Run both locally anyway: a red CI run is a slow way to learn about a missing semicolon. CI (`.github/workflows/ci.yml`) matrixes stable/beta/nightly build + test; nightly is allowed to fail. The benchmark workflow builds `bombardier` and `lagging_server` from upstream repos — don't expect it to work in a fresh clone.
+CI does gate clippy and fmt — the `pipeline` and `pipeline-full` jobs run `cargo clippy --all-targets -- -D warnings` on their 1.98.0 cells (plus a release-profile pass) and `cargo +nightly fmt --all -- --check` on `msrv-full`, and `vendored-crates` and `udp-simulation` cover the six crates `default-members` leaves out. Run both locally anyway: a red CI run is a slow way to learn about a missing semicolon. CI (`.github/workflows/ci.yml`) runs `msrv-full` and the cheap jobs on a pull request, and the whole matrix (four crypto providers, stable/beta/nightly, fuzz, release builds) in the merge queue and on a push to `main` that the queue did not test: a job added to `ci.yml` goes in the `needs` of `merge-gate`, and `doc/testing.md` §3 has the table. Nightly is allowed to fail. The benchmark workflow builds `bombardier` and `lagging_server` from upstream repos — don't expect it to work in a fresh clone.
 
 # Feature flags
 

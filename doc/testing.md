@@ -76,7 +76,7 @@ catching.
 | **Unit (connector)** | `#[cfg(test)] mod tests` in `crates/connectors/prometheus/src/**`; the route-level ones of `svc/http/server/handler.rs` run `/metrics` against a stand-in for Sōzu on a unix socket | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `connectors` CI job (`cargo test -p sozu-prometheus-connector`) | yes |
 | **Integration / e2e** | `crates/testing/e2e/src/tests/*` (registered in `crates/testing/e2e/src/tests/mod.rs`), mocks in `crates/testing/e2e/src/mock/*` | spawns real workers + mock clients/backends; `h2spec` for one conformance test | `cargo test -p sozu-e2e` | yes |
 | **Real gRPC e2e** | `crates/testing/e2e/src/tests/grpc_tests.rs` + `crates/testing/e2e/proto/lifecycle_grpc.proto` | Tonic client/server; HTTPS frontend negotiates ALPN `h2` to an h2c cluster, or raw TCP carries h2c unchanged; real Tonic deadline and cancellation release their stream resources | dedicated `gRPC E2E` workflow; `grpc-e2e` feature | yes |
-| **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target on every push/PR); `#[ignore]`-style runtime skip when prereqs absent | yes (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
+| **Fuzz** | `crates/testing/fuzz/fuzz_targets/*` (out-of-workspace `sozu-fuzz` crate) | nightly toolchain + `cargo-fuzz` | `fuzz` CI job (nightly toolchain, 300 s/target in every full run, see §3); `#[ignore]`-style runtime skip when prereqs absent | no: in the merge queue (300 s/target); daily 900 s sweep in `simulation-sweep.yml` |
 | **Deterministic simulation** | `crates/testing/sim/tests/*.rs` (`sozu-sim`), one file per harness; §5 lists them | nothing beyond `protoc` + toolchain; the crate is outside `default-members`, so name it with `-p` | `cargo test -p sozu-sim`: every harness on every PR (`udp-simulation` CI job, seeds `0..n`) and every night (`simulation-sweeps` matrix of `simulation-sweep.yml`, from a fresh seed base) | yes |
 | **Regression guards** | `crates/lib/tests/log_layout.rs`, and `crates/lib/tests/sans_io.rs`: no other file of `crates/lib/src/` may read the clock or name `mio` (§5) | nothing | run in `cargo test -p sozu-lib`; `log_layout.rs` also echoes as `cargo:warning=` from `crates/lib/build.rs` | yes |
 
@@ -266,8 +266,8 @@ Notes:
   returns clean) when the nightly toolchain or `cargo-fuzz` is missing, so the
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
   tests::fuzz_tests::`) and runs real fuzzing in the dedicated `fuzz` job
-  (nightly toolchain, 300 s per target on every push/PR), which has a step for
-  each of the four targets, including `fuzz_tcp_clienthello` (see §6). A fifth
+  (nightly toolchain, 300 s per target in every full run, §3), which runs the
+  four targets two by two, including `fuzz_tcp_clienthello` (see §6). A fifth
   target, `fuzz_command_channel` (the command-channel IPC framing, see §6), is
   not yet wired into either the wrapper or the CI job -- that wiring is
   proposed, not added, alongside this target's introduction.
@@ -291,6 +291,27 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo clippy -p sozu-sim --all-targets --locked -- -D warnings  # outside default-members
 cargo test --workspace --exclude kawa --locked  # unit + simulation + regression guards + e2e
 ```
+
+### What CI runs, and when
+
+The whole matrix fills the self-hosted pool for a quarter of an hour, so CI runs it once per change, on the tree
+that lands on `main`: a merge queue tests each pull request on top of `main` and merges it if the run passes. The
+`plan` job of `.github/workflows/ci.yml` chooses the size of a run, and `.github/scripts/ci_plan.sh` holds the rules.
+The other workflows run in full on a pull request and in the queue.
+
+| Event | Run | Left out |
+|---|---|---|
+| Pull request | `short`: the `msrv-full` cell (build, fmt, doc, clippy, tests), the `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit, Docker | the eight other cells, `fuzz`, the release builds, the benchmarks |
+| Merge queue | `full` | the benchmarks |
+| Push to `main` that the queue tested | `none`: the benchmarks, the Docker image, and the jobs a pull request has beside its cell | the nine cells, `fuzz`, `Parity (tests)` |
+| Push to `main` that the queue did not test | `full` | nothing |
+| Tag | `full` | the Docker image, which `release.yml` builds |
+
+A pull request can therefore be green and fail in the queue, on another crypto provider or another toolchain for
+example. The queue then takes it out, and the failed job is in the run of the `merge_group` event. To see such a
+failure before the queue does, run the cell locally with its flags, which are in the matrix of `pipeline-full`.
+`Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
+which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
 
 ### Targeted runs
 
@@ -777,7 +798,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
 toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs all four
 *originally-wired* targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
-`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — for 300 s each on every push/PR,
+`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — for 300 s each in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. The per-cell pipeline
 skips the e2e `fuzz_tests` wrapper to avoid rebuilding the fuzz crate under
 every crypto-provider cache; the wrapper's 10 s smoke runs (§2),
@@ -1267,8 +1288,8 @@ this is the testing contract layered on top.
   maintainer (§8, *Parity with the initial state*).
 - **The full validation chain is green before pushing:** `cargo clippy
   --all-targets -- -D warnings`, `cargo +nightly fmt --all -- --check`, and
-  `cargo test --workspace --exclude kawa --locked`. No CI clippy/fmt gate runs automatically on
-  the per-PR path — run both locally.
+  `cargo test --workspace --exclude kawa --locked`. CI gates the three on every pull request, with
+  the features of the `msrv-full` cell; the other cells wait for the merge queue (§3).
 
 If a change touches a network-facing path, ask the TigerStyle question: *what
 must always be true here, and what must never be?* Then assert both — and, if the

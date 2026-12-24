@@ -12,7 +12,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each push has a group of its own: see `ci.yml`.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.sha || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
@@ -37,6 +38,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: ci-grpc-e2e-${{ runner.environment }}
 
       - name: Run real gRPC routes
