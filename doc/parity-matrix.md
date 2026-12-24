@@ -33,7 +33,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
 | [UDP](#udp) | 8 | 78 | 18 | 7 |  |
-| [Admission, limits and timers](#admission-limits-and-timers) | 6 | 55 | 16 |  |  |
+| [Admission, limits and timers](#admission-limits-and-timers) | 8 | 55 | 16 |  | 2 |
 | [Listeners and shutdown](#listeners-and-shutdown) | 7 | 128 | 38 |  |  |
 | [Metrics](#metrics) | 7 | 69 | 15 | 5 |  |
 | [Logs](#logs) | 5 | 43 | 3 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1313 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1315 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -430,6 +430,8 @@ Which connection a worker takes, which one it closes to make room, and when a de
 |---|--:|--:|--:|--:|
 | The accept gate closes when a resource runs out, and reopens once it is back<br><sub>`sozu_lib::server::accept_ready_tests::*`</sub><br><sub>`sozu_lib::server::tests::*gate*`</sub><br><sub>`sozu_lib::http::tests::an_accept_refused_for_buffers_*`</sub><br><sub>`sozu_e2e::tests::tests::test_max_connections`</sub> | 15 | 1 |  |  |
 | At the connection cap or with a dry pool, silent connections make room, oldest first<br><sub>`sozu_lib::server::silent_connection_tests::*`</sub><br><sub>`sozu_lib::server::eviction_tests::*`</sub><br><sub>`sozu_lib::frontend_silence_tests::*`</sub><br><sub>`sozu_e2e::tests::silent_connection_tests::*`</sub><br><sub>`sozu_e2e::tests::eviction_tests::*`</sub> | 15 | 8 |  |  |
+| Nobody waits while a worker has room, or may close sessions to make some<br><sub>**Gap:** No test of the initial state. The simulation `admission_walk` proves it since.</sub> |  |  |  |  |
+| A client already accepted finds the buffers it needs while silent connections hold some<br><sub>**Gap:** No test of the initial state. `silent_connection_tests::*` came with the fix, and the simulation `admission_walk` after it.</sub> |  |  |  |  |
 | A source holds no more connections to a cluster than its limit, and is told so<br><sub>`sozu_lib::server::tests::*`</sub><br><sub>`sozu_e2e::tests::cluster_ip_limit_tests::*`</sub><br><sub>`sozu_e2e::tests::tcp_sni_tests::test_tcp_sni_per_ip_limiter_*`</sub> | 6 | 7 |  |  |
 | The timer wheel fires each deadline once, up to half a tick early, never for a successor<br><sub>`sozu_lib::timer::test::*`</sub> | 11 |  |  |  |
 | An event reaches the session it was meant for, and a yielded session is resumed without one<br><sub>`sozu_lib::readiness_tests::*`</sub><br><sub>`sozu_lib::server::event_owner_tests::*`</sub><br><sub>`sozu_lib::server::yielded_sessions_tests::*`</sub> | 6 |  |  |  |

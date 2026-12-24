@@ -57,7 +57,8 @@ rand = { workspace = true }
 rusty_ulid = { workspace = true }
 # The `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
 rustls = { workspace = true }
-# The table of the sessions of a worker, which `tests/tcp_session_walk.rs` builds.
+# The table of the sessions of a worker, which `tests/tcp_session_walk.rs` and
+# `tests/admission_walk.rs` build.
 slab = { workspace = true }
 # The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
 # jemalloc nor a second rustls provider: the harnesses share one build.

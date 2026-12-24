@@ -130,6 +130,7 @@ jobs:
           - {harness: router_walk, knob: ROUTER, seeds: 512, steps: 150}
           - {harness: health_check_walk, knob: HEALTH_CHECK, seeds: 4096, steps: 600}
           - {harness: tcp_session_walk, knob: TCP_SESSION, seeds: 8192, steps: 400}
+          - {harness: admission_walk, knob: ADMISSION, seeds: 4096, steps: 600}
     # Every value goes through an env var, the safe pattern for the inputs.
     env:
       HARNESS: ${{ matrix.harness }}
