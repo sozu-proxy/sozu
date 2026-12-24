@@ -907,6 +907,33 @@ fn a_request_without_host_is_written_without_host() {
 }
 
 #[test]
+fn a_status_code_is_three_digits() {
+    // RFC 9112 §4. `u16::from_str` also accepts a leading '+', so `+20` used to
+    // be the code 20, and was forwarded as it came.
+    for status in ["+20", "-20", "20 ", " 20", "2 0", "0x5", "2e2", "2\u{b2}"] {
+        let response = format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            phase_after(Kind::Response, response.as_bytes()).marker(),
+            ParsingPhaseMarker::Error,
+            "{status:?}"
+        );
+    }
+    for (status, expected) in [("200", 200), ("099", 99), ("000", 0), ("999", 999)] {
+        let response = format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n");
+        let mut buffer = vec![0; 4096];
+        let mut res = Kawa::new(Kind::Response, Buffer::new(SliceBuffer(&mut buffer[..])));
+        res.storage.write_all(response.as_bytes()).expect("write");
+        h1::parse(&mut res, &mut h1::NoCallbacks);
+        assert!(res.is_terminated(), "{status:?}");
+        assert!(
+            matches!(res.detached.status_line, StatusLine::Response { code, .. } if code == expected),
+            "{status:?}: {:?}",
+            res.detached.status_line
+        );
+    }
+}
+
+#[test]
 fn a_cookie_line_goes_with_its_last_crumb() {
     // A proxy elides the crumbs that are its own. The line used to stay when
     // they were the only ones, as a `Cookie: ` with nothing behind it.

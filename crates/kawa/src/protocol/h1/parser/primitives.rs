@@ -204,9 +204,13 @@ fn http_version(i: &[u8]) -> IResult<&[u8], Version> {
 #[inline]
 fn http_status(i: &[u8]) -> IResult<&[u8], (&[u8], u16)> {
     let (i, status) = take(3usize).parse(i)?;
-    let code = std::str::from_utf8(status)
-        .ok()
-        .and_then(|status| status.parse::<u16>().ok());
+    // RFC 9112 §4: status-code = 3DIGIT. `u16::from_str` also accepts a leading
+    // '+', and the status is forwarded with its original spelling.
+    let code = status.iter().try_fold(0, |code, digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| code * 10 + u16::from(digit - b'0'))
+    });
     match code {
         Some(code) => Ok((i, (status, code))),
         None => Err(error_position(i, NomErrorKind::MapRes)),
