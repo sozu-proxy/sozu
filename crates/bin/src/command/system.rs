@@ -1,36 +1,36 @@
 //! What the main process asks of the operating system: the time, the wait of its
-//! event loop, and the life of its worker processes.
+//! event loop, the life of its worker processes, the signal that stops it, and
+//! the main process that replaces it.
 //!
 //! `CommandHub` and `Server` (`crates/bin/src/command/server.rs`) open their own
 //! sockets, which any program can do. They go through [`System`] for what a test
-//! cannot decide otherwise: the time it is, how long a wait lasts, and how a
-//! worker process starts, dies and is collected. [`Kernel`] is the
+//! cannot decide otherwise: the time it is, how long a wait lasts, and how
+//! another process starts, answers, dies and is collected. [`Kernel`] is the
 //! implementation Sōzu runs on.
 //!
 //! The wall-clock dates of the audit log and of the events are only labels: no
-//! decision reads them, and they do not go through here. Nor does the handshake
-//! of a main upgrade (`upgrade_main`, `crates/bin/src/command/upgrade.rs`),
-//! which blocks on another process.
+//! decision reads them, and they do not go through here.
 
 use std::{
     cell::RefCell,
     io::Error as IoError,
-    os::fd::OwnedFd,
+    os::fd::{IntoRawFd, OwnedFd, RawFd},
+    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
 use libc::pid_t;
-use mio::{Events, Poll, Token};
+use mio::{Events, Interest, Poll, Token, net::UnixStream};
 use nix::{
     errno::Errno,
     sys::{
-        signal::{Signal, kill},
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::Pid,
 };
 use sozu_command_lib::{
-    channel::Channel,
+    channel::{Channel, ChannelError},
     config::Config,
     proto::command::{WorkerRequest, WorkerResponse},
     ready::Ready,
@@ -38,14 +38,22 @@ use sozu_command_lib::{
     state::ConfigState,
 };
 
-pub use crate::worker::WorkerError;
 use crate::{
     command::{
-        server::{CommandHub, HubError, WorkerId},
-        upgrade::{UpgradeDataError, monotonic_nanos},
+        server::{CommandHub, HubError, ServerError, WorkerId},
+        upgrade::{UpgradeData, UpgradeDataError, UpgradeHandshake, monotonic_nanos},
     },
-    util::kill_and_reap_child,
+    upgrade::{fork_main_into_new_main, probe_main_upgrade_candidate, send_upgrade_transfer},
+    util::{ensure_waitable_children, kill_and_reap_child},
     worker::{ListenerBootstrap, fork_main_into_worker},
+};
+// `PreparedMain` is the other end of a main upgrade: the simulator runs it. The
+// binary compiles this module as its own and does not use this path.
+#[allow(unused_imports)]
+pub use crate::upgrade::PreparedMain;
+pub use crate::{
+    upgrade::{NewMain, UpgradeError, UpgradePayload},
+    worker::WorkerError,
 };
 
 /// The operating system, as the main process sees it.
@@ -96,9 +104,45 @@ pub trait System {
     /// Ask for the wait status of the worker process `pid`, without blocking.
     fn reap_worker(&self, pid: pid_t) -> Result<WaitStatus, Errno>;
 
-    /// Kill the worker process `pid`, which no session owns yet, and wait for
+    /// Kill the child process `pid`, which nothing else watches, and wait for
     /// its end. `description` names it in the log.
-    fn kill_and_reap_worker(&self, pid: pid_t, description: &str);
+    fn kill_and_reap(&self, pid: pid_t, description: &str);
+
+    /// Have each `SIGTERM` this process receives write one byte to a pair of
+    /// sockets, and return the end to read, registered in `poll` under `token`.
+    /// Called once per process.
+    fn watch_sigterm(&self, poll: &Poll, token: Token) -> Result<UnixStream, ServerError>;
+
+    /// Ask the executable at `executable_path` if it can take over from this
+    /// main process, which has not changed anything yet.
+    fn probe_new_main(&self, executable_path: &str) -> Result<(), UpgradeError>;
+
+    /// Start the main process that will take over from this one. It inherits
+    /// the descriptors `upgrade_data` names, and waits for the payload. A failed
+    /// launch leaves no process and no open descriptor behind.
+    fn launch_new_main(
+        &self,
+        executable_path: &str,
+        upgrade_data: &UpgradeData,
+    ) -> Result<NewMain, UpgradeError>;
+
+    /// Send `payload` and the exit handles of the workers to the new main
+    /// process, before `deadline`. The payload is wiped, whatever the outcome.
+    fn send_payload(
+        &self,
+        new_main: &mut NewMain,
+        payload: &mut UpgradePayload,
+        exit_handles: &[RawFd],
+        deadline: Instant,
+    ) -> Result<(), UpgradeError>;
+
+    /// Wait for the next message of the other main process, for `timeout` at
+    /// most.
+    fn read_handshake(
+        &self,
+        channel: &mut Channel<UpgradeHandshake, UpgradeHandshake>,
+        timeout: Duration,
+    ) -> Result<UpgradeHandshake, ChannelError>;
 }
 
 /// What a worker process starts from.
@@ -213,9 +257,86 @@ impl System for Kernel {
         waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG))
     }
 
-    fn kill_and_reap_worker(&self, pid: pid_t, description: &str) {
+    fn kill_and_reap(&self, pid: pid_t, description: &str) {
         kill_and_reap_child(pid, description);
     }
+
+    fn watch_sigterm(&self, poll: &Poll, token: Token) -> Result<UnixStream, ServerError> {
+        let (sender, mut receiver) = UnixStream::pair().map_err(ServerError::SigtermPipe)?;
+        poll.registry()
+            .register(&mut receiver, token, Interest::READABLE)
+            .map_err(ServerError::SigtermPipe)?;
+        let previous = SIGTERM_WRITE_FD.swap(sender.into_raw_fd(), Ordering::Relaxed);
+        debug_assert_eq!(
+            previous, -1,
+            "the SIGTERM handler is installed once per process"
+        );
+
+        let action = SigAction::new(
+            SigHandler::Handler(sigterm_handler),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        // SAFETY: `sigterm_handler` only performs async-signal-safe operations.
+        unsafe { sigaction(Signal::SIGTERM, &action) }.map_err(ServerError::SigtermHandler)?;
+        Ok(receiver)
+    }
+
+    fn probe_new_main(&self, executable_path: &str) -> Result<(), UpgradeError> {
+        // The protocol probe and the replacement main both need waitable status.
+        ensure_waitable_children().map_err(UpgradeError::ResetSigchld)?;
+        probe_main_upgrade_candidate(executable_path)
+    }
+
+    fn launch_new_main(
+        &self,
+        executable_path: &str,
+        upgrade_data: &UpgradeData,
+    ) -> Result<NewMain, UpgradeError> {
+        fork_main_into_new_main(executable_path.to_owned(), upgrade_data)
+    }
+
+    fn send_payload(
+        &self,
+        new_main: &mut NewMain,
+        payload: &mut UpgradePayload,
+        exit_handles: &[RawFd],
+        deadline: Instant,
+    ) -> Result<(), UpgradeError> {
+        send_upgrade_transfer(&mut new_main.transfer, payload, exit_handles, deadline)
+    }
+
+    fn read_handshake(
+        &self,
+        channel: &mut Channel<UpgradeHandshake, UpgradeHandshake>,
+        timeout: Duration,
+    ) -> Result<UpgradeHandshake, ChannelError> {
+        channel.read_message_blocking_timeout(Some(timeout))
+    }
+}
+
+/// Write end of the `SIGTERM` self-pipe, `-1` until [`System::watch_sigterm`]
+/// installs the handler. The descriptor is never closed, so the handler can
+/// never write into a recycled one.
+static SIGTERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// `SIGTERM` handler of the main process. It only wakes the event loop, which
+/// turns the signal into a stop (`CommandHub::on_sigterm`). Everything here is
+/// async-signal-safe: an atomic load and one non-blocking `send(2)`, with
+/// `errno` restored for the code the signal interrupted. A full socket buffer
+/// drops the byte, which is harmless: the loop has a wake-up pending anyway.
+extern "C" fn sigterm_handler(_signal: libc::c_int) {
+    let errno = Errno::last_raw();
+    let fd = SIGTERM_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `fd` is the write end of the self-pipe, which stays open for
+        // the life of the process, and `byte` outlives the call.
+        unsafe {
+            libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL);
+        }
+    }
+    Errno::set_raw(errno);
 }
 
 #[cfg(test)]
@@ -248,11 +369,16 @@ pub(super) mod tests {
     };
 
     use super::*;
-    use crate::command::{requests::begin_stop, server::MessageClient};
+    use crate::command::{
+        requests::begin_stop,
+        server::MessageClient,
+        upgrade::{UPGRADE_PROTOCOL_V3, UpgradeCounts, UpgradeStage},
+    };
 
     /// The pid of the scripted worker, which no process can have: a call that
     /// goes past the system finds nobody.
     pub(in crate::command) const WORKER_PID: pid_t = pid_t::MAX;
+    pub(in crate::command) const NEW_MAIN_PID: pid_t = WORKER_PID - 1;
 
     /// A system without a real process, whose clock moves when the test says so
     /// and whose wait never sleeps: the clock jumps to its end.
@@ -265,6 +391,13 @@ pub(super) mod tests {
         pub(in crate::command) killed: RefCell<Vec<pid_t>>,
         /// What a worker process is found to be.
         pub(in crate::command) status: Cell<WaitStatus>,
+        /// The other end of the pair that tells of a `SIGTERM`.
+        pub(in crate::command) sigterm: RefCell<Option<UnixStream>>,
+        pub(in crate::command) upgrade_failure: Cell<Option<UpgradeFailure>>,
+        /// The new main process: its end of the handshake, and what it was sent.
+        new_main: RefCell<Option<(Channel<UpgradeHandshake, UpgradeHandshake>, UpgradeCounts)>>,
+        /// Whether it has been asked for PREPARED.
+        prepared: Cell<bool>,
         kernel: Kernel,
     }
 
@@ -280,7 +413,7 @@ pub(super) mod tests {
         }
 
         fn monotonic_nanos(&self) -> Result<u64, UpgradeDataError> {
-            unreachable!("no main process is upgraded")
+            Ok(0)
         }
 
         fn wait(
@@ -330,20 +463,147 @@ pub(super) mod tests {
             Ok(self.status.get())
         }
 
-        fn kill_and_reap_worker(&self, _pid: pid_t, _description: &str) {
-            unreachable!("every launched worker is registered")
+        fn kill_and_reap(&self, pid: pid_t, _description: &str) {
+            assert_eq!(pid, NEW_MAIN_PID, "every launched worker is registered");
+            self.killed.borrow_mut().push(pid);
+        }
+
+        fn watch_sigterm(&self, poll: &Poll, token: Token) -> Result<UnixStream, ServerError> {
+            let (sender, mut receiver) = UnixStream::pair().expect("a pair of sockets");
+            poll.registry()
+                .register(&mut receiver, token, Interest::READABLE)
+                .expect("the pair joins the poll");
+            assert!(self.sigterm.replace(Some(sender)).is_none());
+            Ok(receiver)
+        }
+
+        fn probe_new_main(&self, _executable_path: &str) -> Result<(), UpgradeError> {
+            match self.upgrade_failure.get() {
+                Some(UpgradeFailure::Probe) => Err(UpgradeError::ProbeTimeout(Duration::ZERO)),
+                _ => Ok(()),
+            }
+        }
+
+        fn launch_new_main(
+            &self,
+            _executable_path: &str,
+            upgrade_data: &UpgradeData,
+        ) -> Result<NewMain, UpgradeError> {
+            if self.upgrade_failure.get() == Some(UpgradeFailure::Launch) {
+                return Err(UpgradeError::Fork(Errno::EAGAIN));
+            }
+            let (confirmation, mut candidate) =
+                Channel::generate(4096, 65536).expect("a pair of channels");
+            candidate.blocking().expect("a blocking channel");
+            let (transfer, _) = std::os::unix::net::UnixStream::pair().expect("a pair of sockets");
+            self.new_main
+                .replace(Some((candidate, upgrade_data.counts())));
+            Ok(NewMain {
+                pid: NEW_MAIN_PID,
+                confirmation,
+                transfer,
+            })
+        }
+
+        fn send_payload(
+            &self,
+            _new_main: &mut NewMain,
+            _payload: &mut UpgradePayload,
+            _exit_handles: &[RawFd],
+            deadline: Instant,
+        ) -> Result<(), UpgradeError> {
+            match self.upgrade_failure.get() {
+                Some(UpgradeFailure::Payload) => return Err(UpgradeError::TransferTruncated),
+                Some(UpgradeFailure::SlowPayload) => self.now.set(deadline),
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn read_handshake(
+            &self,
+            channel: &mut Channel<UpgradeHandshake, UpgradeHandshake>,
+            timeout: Duration,
+        ) -> Result<UpgradeHandshake, ChannelError> {
+            let mut new_main = self.new_main.borrow_mut();
+            let Some((candidate, counts)) = new_main.as_mut() else {
+                // This is the new main process: the old one has said all it will.
+                return channel.read_message();
+            };
+            let prepared = self.prepared.replace(true);
+            let failure = self.upgrade_failure.get();
+            match failure {
+                Some(UpgradeFailure::Prepared) if !prepared => {
+                    self.advance(timeout);
+                    return Err(ChannelError::TimeoutReached(timeout));
+                }
+                Some(UpgradeFailure::Activated) if prepared => {
+                    self.advance(timeout);
+                    return Err(ChannelError::TimeoutReached(timeout));
+                }
+                Some(UpgradeFailure::SlowPrepared) => self.advance(timeout),
+                Some(UpgradeFailure::Sigterm) => {
+                    let mut sigterm = self.sigterm.borrow_mut();
+                    let sender = sigterm.as_mut().expect("the signal is watched");
+                    sender.write_all(&[1]).expect("the signal is noted");
+                }
+                _ => {}
+            }
+            let answer = if prepared {
+                UpgradeHandshake::new(UpgradeStage::Activated, UPGRADE_PROTOCOL_V3)
+            } else {
+                if failure == Some(UpgradeFailure::Counts) {
+                    counts.clients += 1;
+                }
+                UpgradeHandshake::prepared(*counts, UPGRADE_PROTOCOL_V3, 0)
+            };
+            candidate.write_message(&answer).expect("the answer leaves");
+            channel.read_message()
+        }
+    }
+
+    /// Where the upgrade of the main process fails, in the order of its steps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::command) enum UpgradeFailure {
+        /// The executable cannot take over.
+        Probe,
+        /// No process starts.
+        Launch,
+        /// The payload does not reach the new process.
+        Payload,
+        /// The payload takes all the time there is.
+        SlowPayload,
+        /// The new process does not answer PREPARED.
+        Prepared,
+        /// It restored another number of sessions.
+        Counts,
+        /// This process is asked to stop while it waits for PREPARED.
+        Sigterm,
+        /// PREPARED takes all the time that is left.
+        SlowPrepared,
+        /// The new process does not answer COMMIT.
+        Activated,
+    }
+
+    impl Default for Scripted {
+        fn default() -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+                waits: RefCell::default(),
+                launched: RefCell::default(),
+                killed: RefCell::default(),
+                status: Cell::new(WaitStatus::StillAlive),
+                sigterm: RefCell::default(),
+                upgrade_failure: Cell::default(),
+                new_main: RefCell::default(),
+                prepared: Cell::default(),
+                kernel: Kernel::default(),
+            }
         }
     }
 
     pub(in crate::command) fn scripted_hub(config: Config) -> (Rc<Scripted>, CommandHub) {
-        let system = Rc::new(Scripted {
-            now: Cell::new(Instant::now()),
-            waits: RefCell::default(),
-            launched: RefCell::default(),
-            killed: RefCell::default(),
-            status: Cell::new(WaitStatus::StillAlive),
-            kernel: Kernel::default(),
-        });
+        let system = Rc::new(Scripted::default());
         let dir = tempfile::tempdir().expect("a temporary directory");
         let listener = UnixListener::bind(dir.path().join("sozu.sock")).expect("a command socket");
         let hub = CommandHub::with_system(

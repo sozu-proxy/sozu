@@ -188,7 +188,7 @@ impl Server {
                 );
             }
             if pid > 0 {
-                self.system.kill_and_reap_worker(pid, "unregistered worker");
+                self.system.kill_and_reap(pid, "unregistered worker");
             }
             return Err(error);
         }

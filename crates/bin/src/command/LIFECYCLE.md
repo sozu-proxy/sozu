@@ -157,12 +157,11 @@ worker takes orders after its end and that nothing waits for a worker that has
 no session (`Server::check_worker_invariants`).
 
 The `Server` asks the operating system for the time, for the one wait of the
-loop and for the life of its worker processes (launch, exit handle, `SIGKILL`,
-wait status) through the `System` trait (`crates/bin/src/command/system.rs`).
-`Kernel` is the implementation Sōzu runs on, and `CommandHub::with_system`
-takes another one in a test. The handshake of a main upgrade (`upgrade_main`,
-`crates/bin/src/command/upgrade.rs`) does not go through it: it blocks on
-another process and reads the clock itself.
+loop, for the life of its worker processes (launch, exit handle, `SIGKILL`,
+wait status), for the `SIGTERM` it receives and for the main process that
+replaces it (probe, launch, payload, handshake) through the `System` trait
+(`crates/bin/src/command/system.rs`). `Kernel` is the implementation Sōzu runs
+on, and `CommandHub::with_system` takes another one in a test.
 
 ### 1.3 Shutdown and re-exec
 
@@ -171,15 +170,16 @@ Soft / hard stops are dispatched from `requests.rs::stop`
 `StopTask` (`requests.rs`).
 
 `SIGTERM` reaches the same path without a client. `CommandHub::handle_sigterm`
-(`server.rs`), called from `begin_main_process` and `begin_new_main_process`,
-installs a handler that writes one byte to a socket pair whose read end the
-event loop polls under `SIGTERM_TOKEN`. `CommandHub::on_sigterm` drains it and
-calls `begin_stop` once per signal: a soft stop while `Running`, a hard stop
-while `WorkersStopping`, nothing once `Stopping`. Workers ignore `SIGTERM`
-(`begin_worker_process`, `crates/bin/src/worker.rs`), so a `SIGTERM` sent to the whole
-control group, as systemd does for a unit without `ExecStop=`, leaves the
-workers to the main process's soft stop. A worker whose main process dies
-still leaves: its channel closes and its event loop returns.
+(`server.rs`), called from `begin_main_process` and, for a replacement, from
+`PreparedMain::prepare` (`crates/bin/src/upgrade.rs`), installs a handler that
+writes one byte to a socket pair whose read end the event loop polls under
+`SIGTERM_TOKEN`. `CommandHub::on_sigterm` drains it and calls `begin_stop` once
+per signal: a soft stop while `Running`, a hard stop while `WorkersStopping`,
+nothing once `Stopping`. Workers ignore `SIGTERM` (`begin_worker_process`,
+`crates/bin/src/worker.rs`), so a `SIGTERM` sent to the whole control group, as
+systemd does for a unit without `ExecStop=`, leaves the workers to the main
+process's soft stop. A worker whose main process dies still leaves: its channel
+closes and its event loop returns.
 
 On entering `WorkersStopping`, the stop task takes over every retained
 handoff replacement. An additional stop joins the active attempt. The first
@@ -594,7 +594,7 @@ replay of its commands:
    write command or worker data. It then runs every fallible preparation that
    touches nothing shared with the old main: it restores `CLOEXEC` on the
    inherited descriptors, installs its `SIGTERM` handler and opens its PID
-   file without changing its content (`begin_new_main_process`,
+   file without changing its content (`PreparedMain::prepare`,
    `crates/bin/src/upgrade.rs`). A failure there still rolls back. It replies
    `PREPARED` with counts covering sessions, tasks, routes, buffered work and
    validated worker exit handles.
@@ -609,24 +609,25 @@ replay of its commands:
    post-commit handoff never resumes the old event loop. The old main exits,
    and its workers return from their event loops once their command channels
    close, so a replacement that fails after `COMMIT` stops the whole proxy.
-5. After receiving the complete `COMMIT`, the replacement activates the Hub,
-   ticks every restored session once so userspace-only buffered frames make
-   progress, publishes its PID and systemd `MAINPID`/`READY`, queues the
-   initiating client's terminal response, then sends `ACTIVATED`. Activation
-   is the only step left that can fail, because restoring a worker's SCM socket
-   changes the blocking mode of a file description the old main shares; a
-   failure to write the PID file, queue the terminal response or send
-   `ACTIVATED` is logged and the replacement keeps running. The old main stays
-   fenced until that acknowledgement or its failure, and then exits. A full client back buffer delays the terminal response without
-   losing or duplicating it. The snapshot preserves existing termination
+5. After receiving the complete `COMMIT`, the replacement
+   (`PreparedMain::take_over`) activates the Hub, ticks every restored session
+   once so userspace-only buffered frames make progress, publishes its PID and
+   systemd `MAINPID`/`READY`, queues the initiating client's terminal response,
+   then sends `ACTIVATED`. Activation is the only step left that can fail,
+   because restoring a worker's SCM socket changes the blocking mode of a file
+   description the old main shares; a failure to write the PID file, queue the
+   terminal response or send `ACTIVATED` is logged and the replacement keeps
+   running. The old main stays fenced until that acknowledgement or its failure,
+   and then exits. A full client back buffer delays the terminal response
+   without losing or duplicating it. The snapshot preserves existing termination
    proof for stopped workers. An older snapshot without that field leaves
    termination unconfirmed. A proven stopped session and its descriptors are
    retained until its last upgrade task or response route releases it. The
-   replacement main inherits worker sockets, routing state and the pidfds
-   of workers that still need exit observation. Successful SIGKILL delivery
-   fences local routing while the child remains pending. A main upgrade
-   proceeds only after exit proof for all stopped workers.
-   Historical PIDs carry no child ownership in the replacement main.
+   replacement main inherits worker sockets, routing state and the pidfds of
+   workers that still need exit observation. Successful SIGKILL delivery fences
+   local routing while the child remains pending. A main upgrade proceeds only
+   after exit proof for all stopped workers. Historical PIDs carry no child
+   ownership in the replacement main.
 
 A v2 or older v3 snapshot with workers lacking exit proof and pidfds fails
 before `PREPARED`. Historical transactional senders abort with a numeric

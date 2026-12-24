@@ -16,12 +16,11 @@ use std::{
     io::{Error as IoError, ErrorKind, Read, Write},
     ops::{ControlFlow, Deref, DerefMut},
     os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     rc::Rc,
-    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -30,10 +29,7 @@ use mio::{
     Interest, Poll, Token,
     net::{UnixListener, UnixStream},
 };
-use nix::{
-    errno::Errno,
-    sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
-};
+use nix::errno::Errno;
 use sozu_command_lib::{
     channel::Channel,
     config::Config,
@@ -123,30 +119,6 @@ const EVENTS_SOCKET_KINDS: [EventKind; 6] = [
     EventKind::ClusterRecovered,
 ];
 
-/// Write end of the `SIGTERM` self-pipe, `-1` until
-/// [`CommandHub::handle_sigterm`] installs the handler. The descriptor is never
-/// closed, so the handler can never write into a recycled one.
-static SIGTERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// `SIGTERM` handler of the main process. It only wakes the event loop, which
-/// turns the signal into a stop (`CommandHub::on_sigterm`). Everything here is
-/// async-signal-safe: an atomic load and one non-blocking `send(2)`, with
-/// `errno` restored for the code the signal interrupted. A full socket buffer
-/// drops the byte, which is harmless: the loop has a wake-up pending anyway.
-extern "C" fn sigterm_handler(_signal: libc::c_int) {
-    let errno = Errno::last_raw();
-    let fd = SIGTERM_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1u8;
-        // SAFETY: `fd` is the write end of the self-pipe, which stays open for
-        // the life of the process, and `byte` outlives the call.
-        unsafe {
-            libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL);
-        }
-    }
-    Errno::set_raw(errno);
-}
-
 fn descriptor_has_pending_byte(fd: i32) -> Result<bool, IoError> {
     let mut byte = 0u8;
     loop {
@@ -188,7 +160,7 @@ pub type WorkerId = u32;
 ///
 /// `command_buffer_size` sizes the one-or-few channel kinds: the
 /// supervisor↔worker channels (`crate::worker`, `crate::upgrade`,
-/// `CommandHub::prepare_from_upgrade_data`) and the CLI's own end of this very
+/// `CommandHub::prepare_with_system`) and the CLI's own end of this very
 /// connection (`crate::ctl::create_channel`). This is the many-per-process
 /// kind: `CommandHub::turn`'s accept loop registers one client per `accept()`
 /// with no connection cap, so whatever goes here is multiplied by the number
@@ -232,7 +204,7 @@ pub type WorkerId = u32;
 /// than assumed: `f0ecc544` introduced it as the only commit of PR #1060,
 /// which carries zero inline review comments, zero issue comments, and a body
 /// that mentions neither `4096` nor a buffer nor a capacity. In that same
-/// commit `from_upgrade_data` (now `CommandHub::prepare_from_upgrade_data`)
+/// commit `from_upgrade_data` (now `CommandHub::prepare_with_system`)
 /// already passed `command_buffer_size` — so the author had the configured
 /// values in hand and diverged here, plausibly for one page per connection.
 /// The `usize::MAX` ceiling it was paired with rules out a CEILING defence,
@@ -317,7 +289,7 @@ pub enum HubError {
 /// Called on a cold start, and on an upgrade **only** when the snapshot
 /// carries no `events_socket_fd` — that is, when the replacement is taking
 /// over from a main that predates the feature. A normal upgrade inherits the
-/// descriptor instead (`prepare_from_upgrade_data`), which is what keeps a
+/// descriptor instead (`CommandHub::prepare_with_system`), which is what keeps a
 /// rollback safe: a failed upgrade leaves the OLD main running, and a path
 /// this function had already unlinked would strand that main's listener on a
 /// deleted inode with no way to re-bind it. Binding fresh is safe in the
@@ -431,29 +403,6 @@ impl DerefMut for CommandHub {
     }
 }
 
-/// Create the SIGTERM self-pipe, register its read end on `poll` under
-/// `SIGTERM_TOKEN`, then install the handler that writes to it.
-fn install_sigterm_handler(poll: &Poll) -> Result<UnixStream, ServerError> {
-    let (sender, mut receiver) = UnixStream::pair().map_err(ServerError::SigtermPipe)?;
-    poll.registry()
-        .register(&mut receiver, SIGTERM_TOKEN, Interest::READABLE)
-        .map_err(ServerError::SigtermPipe)?;
-    let previous = SIGTERM_WRITE_FD.swap(sender.into_raw_fd(), Ordering::Relaxed);
-    debug_assert_eq!(
-        previous, -1,
-        "the SIGTERM handler is installed once per process"
-    );
-
-    let action = SigAction::new(
-        SigHandler::Handler(sigterm_handler),
-        SaFlags::SA_RESTART,
-        SigSet::empty(),
-    );
-    // SAFETY: `sigterm_handler` only performs async-signal-safe operations.
-    unsafe { sigaction(Signal::SIGTERM, &action) }.map_err(ServerError::SigtermHandler)?;
-    Ok(receiver)
-}
-
 /// Set CLOEXEC on every descriptor, trying them all and reporting the first
 /// failure.
 fn enable_cloexec_on(fds: impl IntoIterator<Item = i32>) -> Result<(), ServerError> {
@@ -485,7 +434,11 @@ impl PausedCommandHub {
     /// with `SO_RCVTIMEO` is never restarted, even under `SA_RESTART`), so the
     /// signal cannot fail the handoff. See [`CommandHub::handle_sigterm`].
     pub fn handle_sigterm(&mut self) -> Result<(), ServerError> {
-        self.sigterm_receiver = Some(install_sigterm_handler(&self.server.poll)?);
+        self.sigterm_receiver = Some(
+            self.server
+                .system
+                .watch_sigterm(&self.server.poll, SIGTERM_TOKEN)?,
+        );
         Ok(())
     }
 
@@ -1077,10 +1030,14 @@ impl CommandHub {
     /// under `SIGTERM_TOKEN`; the loop does the actual work
     /// (`CommandHub::on_sigterm`). Call it once per process, from the two entry
     /// points that run the loop: `begin_main_process` here, and
-    /// `begin_new_main_process` through [`PausedCommandHub::handle_sigterm`]
+    /// `PreparedMain::prepare` through [`PausedCommandHub::handle_sigterm`]
     /// before PREPARED.
     pub fn handle_sigterm(&mut self) -> Result<(), ServerError> {
-        self.sigterm_receiver = Some(install_sigterm_handler(&self.server.poll)?);
+        self.sigterm_receiver = Some(
+            self.server
+                .system
+                .watch_sigterm(&self.server.poll, SIGTERM_TOKEN)?,
+        );
         Ok(())
     }
 
@@ -1481,7 +1438,8 @@ impl CommandHub {
         }
     }
 
-    /// Recreate and register the command Hub without consuming any data.
+    /// Recreate and register the command Hub, on the operating system `system`,
+    /// without consuming any data.
     ///
     /// The returned wrapper deliberately exposes no event loop or sessions.
     /// Registration validates descriptors during PREPARED; only `activate`
@@ -1491,20 +1449,6 @@ impl CommandHub {
     /// hand-over carries; it is imported only once the snapshot's own
     /// configuration names exactly what it holds. Protocol 2 and the legacy
     /// reader carry none and start from an empty runtime.
-    pub fn prepare_from_upgrade_data(
-        upgrade_data: UpgradeData,
-        protected: Option<ProtectedTransfer>,
-        exit_handles: Vec<OwnedFd>,
-    ) -> Result<PausedCommandHub, HubError> {
-        Self::prepare_with_system(
-            Rc::new(Kernel::default()),
-            upgrade_data,
-            protected,
-            exit_handles,
-        )
-    }
-
-    /// [`Self::prepare_from_upgrade_data`] on the operating system `system`.
     pub fn prepare_with_system(
         system: Rc<dyn System>,
         upgrade_data: UpgradeData,
@@ -1869,6 +1813,21 @@ impl CommandHub {
             restored_worker_tokens,
             sigterm_receiver: None,
         })
+    }
+
+    /// [`Self::prepare_with_system`] on the kernel.
+    #[cfg(test)]
+    pub(crate) fn prepare_from_upgrade_data(
+        upgrade_data: UpgradeData,
+        protected: Option<ProtectedTransfer>,
+        exit_handles: Vec<OwnedFd>,
+    ) -> Result<PausedCommandHub, HubError> {
+        Self::prepare_with_system(
+            Rc::new(Kernel::default()),
+            upgrade_data,
+            protected,
+            exit_handles,
+        )
     }
 
     /// contains the main event loop
@@ -2343,9 +2302,9 @@ pub struct Server {
     pub(super) events_sequence: u64,
     /// path to the executable binary of Sōzu (for upgrading)
     pub executable_path: String,
-    /// gives the time, waits for the sockets, starts and ends the worker
+    /// gives the time, waits for the sockets, starts and ends the other
     /// processes
-    system: Rc<dyn System>,
+    pub(super) system: Rc<dyn System>,
     /// keep track of the tasks, and of the answers the workers owe them
     task_table: TaskTable,
     next_client_id: ClientId,
@@ -3368,7 +3327,7 @@ impl Debug for Server {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::net::Shutdown;
+    use std::{net::Shutdown, os::fd::IntoRawFd};
 
     use mio::unix::SourceFd;
 
@@ -3384,7 +3343,7 @@ pub(super) mod tests {
     };
     use nix::{
         sys::{
-            signal::kill,
+            signal::{SigHandler, Signal, kill},
             wait::{WaitPidFlag, WaitStatus, waitpid},
         },
         unistd::Pid,

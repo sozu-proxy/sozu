@@ -465,6 +465,12 @@ main's notifications are dropped, and a real unit stays `reloading` until
 systemd's reload timeout; `os-build/systemd/test-hardening.sh` checks the same
 under a real systemd.
 
+`a_main_upgrade_without_a_worker_ends_ready` does the same with no worker, and
+under a launcher that ignores `SIGCHLD`. The launch of a worker resets
+`SIGCHLD`, and its upgrade sends another `READY=1`. Without a worker, only the
+old main's own reset lets it wait for the protocol probe, and only the new
+main's own `READY=1` closes the reload window.
+
 ```bash
 cargo test -p sozu --test upgrade_keeps_draining_worker_e2e --locked \
   upgrade_main_preserves_in_flight_worker_command_and_original_client_response \
