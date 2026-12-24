@@ -510,6 +510,7 @@
 - `sozu-pki-connector` no longer removes from Sōzu a certificate whose directory it cannot load. A check that fell while a renewal was writing the files, or after a wrong `chmod`, sent `RemoveCertificate` for a certificate that was still valid, and the clients of its names were served the default one until the next good check. The certificate now stays until its directory can be loaded, is removed, or holds neither the `.crt` nor the `.key` any more.
 - `sozu-pki-connector` skips the directory that has an invalid certificate in its chain. That one directory stopped every check, so that no certificate at all was added, renewed or removed until it was repaired, and the log named the pki directory, not the faulty one.
 - `sozu-pki-connector` logs as errors a directory that it cannot load, with its path and the cause, and a check that failed as a whole, because Sōzu does not answer for instance. They were warnings, which the packaged systemd unit does not show.
+- `sozu-pki-connector` sends Sōzu a change of `options.json`, the TLS versions of a certificate, when nothing else changes in the directory. It compared the certificate, its names and its chain only, so that the change waited for the next renewal or the next restart of Sōzu. Sōzu keeps these versions and does not apply them, as said above. An `options.json` that cannot be parsed is logged as an error and leaves the versions Sōzu was given; a new certificate is still loaded without any.
 
 <!-- changelog-slot:vendored-crates-ci -->
 

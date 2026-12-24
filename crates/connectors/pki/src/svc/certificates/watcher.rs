@@ -258,7 +258,7 @@ impl Watcher {
             certificates,
             mut metadata,
             unusable,
-        } = certificates::find(&self.config.sozu.pki)
+        } = certificates::find(&self.config.sozu.pki, &self.metadata)
             .await
             .map_err(|err| Error::FindCertificates(self.config.sozu.pki.to_owned(), err))?;
 
@@ -602,6 +602,17 @@ mod tests {
                 .certificates
                 .values()
                 .flat_map(|certificates| certificates.keys().cloned())
+                .collect()
+        }
+
+        /// The TLS versions that Sōzu holds with each of its certificates.
+        fn versions(&self) -> Vec<Vec<i32>> {
+            self.run()
+                .state
+                .certificates
+                .values()
+                .flat_map(|certificates| certificates.values())
+                .map(|certificate| certificate.versions.to_owned())
                 .collect()
         }
 
@@ -959,6 +970,50 @@ mod tests {
         assert_eq!(
             bench.held(),
             HashSet::from([fingerprint(FIRST), fingerprint(SECOND)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_options_alone_is_sent() {
+        const TLS_1_2: i32 = 4;
+        const TLS_1_3: i32 = 5;
+        capture::start();
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+        bench.requests();
+        assert_eq!(bench.versions(), [Vec::<i32>::new()]);
+
+        bench.write_options("first", &format!("[{TLS_1_2}, {TLS_1_3}]"));
+        bench.lookup().await;
+        assert_eq!(bench.versions(), [[TLS_1_2, TLS_1_3]]);
+
+        bench.write_options("first", &format!("[{TLS_1_3}]"));
+        bench.lookup().await;
+        assert_eq!(bench.versions(), [[TLS_1_3]]);
+        assert_eq!(
+            bench.requests(),
+            accepted(&["ReplaceCertificate", "ReplaceCertificate"])
+        );
+
+        // Half written, for instance.
+        bench.write_options("first", "[5");
+        bench.lookup().await;
+        assert_eq!(bench.requests(), []);
+        let logged = capture::logged();
+        let error = logged
+            .lines()
+            .find(|line| line.contains("Could not deserialize TLS versions"));
+        assert!(
+            error.is_some_and(|line| line.contains("ERROR") && line.contains("options.json")),
+            "an operator must know which file, got {error:?}"
+        );
+
+        bench.write("second", SECOND);
+        bench.write_options("second", "not a list");
+        bench.lookup().await;
+        assert_eq!(
+            bench.held(),
+            HashSet::from([fingerprint(FIRST), fingerprint(SECOND)]),
+            "a new certificate is loaded all the same"
         );
     }
 

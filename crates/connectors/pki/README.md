@@ -49,7 +49,9 @@ Sōzu save its state (`saved_state` and `automatic_state_save`).
 
 An `options.json` beside a certificate, a list of TLS versions, has no effect:
 the TLS versions are those of the HTTPS listener (`tls_versions` in the
-configuration of Sōzu). The connector warns of it when it sends the certificate.
+configuration of Sōzu). The connector sends the list with the certificate, and
+again when it changes alone, and warns of it each time. If the file cannot be
+parsed, the connector logs an error and leaves the list Sōzu was given.
 
 ## Metrics
 

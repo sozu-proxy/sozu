@@ -65,6 +65,8 @@ pub struct Metadata {
     pub names: HashSet<String>,
     pub path: PathBuf,
     pub chain_fingerprints: HashSet<Fingerprint>,
+    /// The TLS versions of `options.json`
+    pub versions: Vec<i32>,
 }
 
 impl Metadata {
@@ -74,12 +76,14 @@ impl Metadata {
         fingerprint: Fingerprint,
         names: HashSet<String>,
         chain_fingerprints: HashSet<Fingerprint>,
+        versions: Vec<i32>,
     ) -> Self {
         Self {
             path,
             names,
             fingerprint,
             chain_fingerprints,
+            versions,
         }
     }
 }
@@ -104,8 +108,11 @@ pub struct Pki {
 // Helpers
 
 /// Read every directory of the pki at `path`.
-#[tracing::instrument]
-pub async fn find(path: &Path) -> Result<Pki, Error> {
+///
+/// `accepted` are the certificates that Sōzu has, whose TLS versions stay when
+/// `options.json` cannot be parsed.
+#[tracing::instrument(skip(accepted))]
+pub async fn find(path: &Path, accepted: &HashMap<PathBuf, Metadata>) -> Result<Pki, Error> {
     let mut scanner = fs::read_dir(path)
         .await
         .map_err(|err| Error::ReadDir(path.to_owned(), err))?;
@@ -136,7 +143,7 @@ pub async fn find(path: &Path) -> Result<Pki, Error> {
             "Found certificate directory"
         );
 
-        match load(&path).await {
+        match load(&path, accepted.get(&path)).await {
             Ok(Some((certificate_and_key, metadata))) => {
                 pki.certificates
                     .insert(path.to_owned(), certificate_and_key);
@@ -165,8 +172,11 @@ pub async fn find(path: &Path) -> Result<Pki, Error> {
 }
 
 /// Read the certificate of one directory, and what tells it from another.
-async fn load(path: &Path) -> Result<Option<(CertificateAndKey, Metadata)>, Error> {
-    let Some(certificate_and_key) = read(path).await? else {
+async fn load(
+    path: &Path,
+    accepted: Option<&Metadata>,
+) -> Result<Option<(CertificateAndKey, Metadata)>, Error> {
+    let Some(certificate_and_key) = read(path, accepted).await? else {
         return Ok(None);
     };
     let metadata = metadata(path.to_owned(), &certificate_and_key)?;
@@ -176,8 +186,11 @@ async fn load(path: &Path) -> Result<Option<(CertificateAndKey, Metadata)>, Erro
 
 /// Read the certificate, the key and the options of one directory. `None` when
 /// it holds neither the first nor the second.
-#[tracing::instrument]
-pub async fn read(path: &Path) -> Result<Option<CertificateAndKey>, Error> {
+#[tracing::instrument(skip(accepted))]
+pub async fn read(
+    path: &Path,
+    accepted: Option<&Metadata>,
+) -> Result<Option<CertificateAndKey>, Error> {
     // ---------------------------------------------------------------------------------
     // Retrieve name of the current directory
     let name = path
@@ -217,10 +230,10 @@ pub async fn read(path: &Path) -> Result<Option<CertificateAndKey>, Error> {
                 error!(
                     error = err.to_string(),
                     path = tls_path.display().to_string(),
-                    "Could not deserialize TLS versions, skip it.."
+                    "Could not deserialize TLS versions, keep the previous ones if any"
                 );
 
-                vec![]
+                accepted.map_or_else(Vec::new, |metadata| metadata.versions.to_owned())
             }
         },
         Err(err) if err.kind() == ErrorKind::NotFound => vec![],
@@ -269,7 +282,13 @@ pub fn metadata(path: PathBuf, certificate_and_key: &CertificateAndKey) -> Resul
         );
     }
 
-    Ok(Metadata::new(path, fingerprint, names, chain_fingerprints))
+    Ok(Metadata::new(
+        path,
+        fingerprint,
+        names,
+        chain_fingerprints,
+        certificate_and_key.versions.to_owned(),
+    ))
 }
 
 // -------------------------------------------------------------------------------------
@@ -328,7 +347,9 @@ mod tests {
         let mut versions = Vec::new();
         let mut logs = Vec::new();
         for _ in 0..2 {
-            let pki = find(directory.path()).await.expect("the pki is read");
+            let pki = find(directory.path(), &known)
+                .await
+                .expect("the pki is read");
             for (_, request) in message::create(listener, &known, &pki.metadata, &pki.certificates)
                 .expect("the requests")
             {
