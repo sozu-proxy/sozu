@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 14 | 176 | 12 | 6 | 3 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 24 | 232 | 32 |  | 4 |
+| [Main process](#main-process) | 26 | 232 | 32 |  | 6 |
 | [Hot upgrade](#hot-upgrade) | 9 | 106 | 40 |  | 2 |
 | [Command line](#command-line) | 9 | 49 | 13 |  |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1315 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1317 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -175,6 +175,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A change no worker accepted is reverted; one acknowledgement keeps it<br><sub>`sozu::command::requests::rollback_predicate_tests::*`</sub><br><sub>`sozu::command::rollback::tests::*`</sub><br><sub>`sozu::command::server::tests::*unwind*`</sub><br><sub>`sozu::command::server::tests::stacked_unacknowledged_orders_*`</sub><br><sub>`sozu::command::server::tests::cancelling_*`</sub> | 21 |  |  |  |
 | The undo of an order leaves alone what a worker accepted since<br><sub>**Gap:** The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix.</sub> |  |  |  |  |
 | An order that is undone is undone on the workers that started with it too<br><sub>**Gap:** The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix.</sub> |  |  |  |  |
+| A removal that a state file holds is undone as a live one is<br><sub>**Gap:** The initial state kept it, and undid the older orders on the same frontend as if it did not exist. `a_removal_that_a_file_holds_is_undone_like_a_live_one`, `a_removal_that_a_file_holds_outlives_the_undo_of_older_orders` and `an_add_is_undone_on_its_worker_after_a_file_removed_it_in_vain` came with the fix.</sub> |  |  |  |  |
 | A gathered answer is a success only when every worker answered it<br><sub>`sozu::command::requests::query_clusters_completion_tests::*`</sub><br><sub>`sozu::command::requests::close_sessions_outcome_tests::*`</sub><br><sub>`sozu::command::requests::replayed_runtime_order_tests::*`</sub><br><sub>`sozu::command::requests::mutating_verb_policy_tests::*`</sub><br><sub>`sozu::command::server::tests::only_the_destination_worker_can_answer_*`</sub><br><sub>`sozu::command::server::tests::handle_finishing_task_*`</sub><br><sub>`sozu::command::server::tests::a_request_that_cannot_be_queued_*`</sub><br><sub>`sozu::command::server::tests::reversible_ops_*`</sub><br><sub>`soft_stop_waits_for_drain_e2e::*`</sub> | 22 | 1 |  |  |
 | An order ends as soon as no worker is left to answer it<br><sub>**Gap:** The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix.</sub> |  |  |  |  |
 | The failure of an order says how many workers did not answer in time<br><sub>**Gap:** The initial state only told what the others had answered. `a_client_is_told_how_many_workers_did_not_answer_in_time` came with the fix.</sub> |  |  |  |  |
@@ -187,6 +188,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A dead worker is reaped, removed and replaced, at a bounded pace<br><sub>`sozu::command::server::tests::a_*worker*`</sub><br><sub>`sozu::command::server::tests::a_failed_*`</sub><br><sub>`sozu::command::server::tests::clos*`</sub><br><sub>`sozu::command::server::tests::the_spawn_delay_*`</sub><br><sub>`sozu::command::server::tests::unconfirmed_*`</sub><br><sub>`sozu::command::server::tests::an_*`</sub><br><sub>`sozu::command::server::tests::terra_regression_*`</sub><br><sub>`sozu::command::server::tests::regression_*`</sub><br><sub>`sozu::command::server::tests::a_successful_kill_request_*`</sub><br><sub>`sozu::command::server::tests::a_state_file_cannot_give_orders_*`</sub><br><sub>`sozu::command::sessions::tests::new_worker_session_*`</sub><br><sub>`sozu::command::sessions::tests::dropping_paused_worker_*`</sub><br><sub>`broken_stdout_e2e::*`</sub> | 35 | 1 |  |  |
 | Task deadlines wake the main process and are charged for the time a handoff takes<br><sub>`sozu::command::server::tests::poll_*`</sub><br><sub>`sozu::command::server::tests::task_*`</sub><br><sub>`sozu::command::server::tests::stalled_listener_forward_*`</sub><br><sub>`sozu::command::server::tests::zero_worker_timeout_*`</sub><br><sub>`sozu::command::requests::load_state_rollback_tests::a_bulk_replay_*`</sub> | 9 |  |  |  |
 | A stop answers every waiting client, soft or hard, and ends the workers<br><sub>`sozu::command::server::tests::shutdown_*`</sub><br><sub>`sozu::command::server::tests::reversible_shutdown_*`</sub><br><sub>`sozu::command::server::tests::dispatched_stop_task_*`</sub><br><sub>`sigterm_soft_stop_e2e::*`</sub> | 10 | 1 |  |  |
+| A client whose order is in flight when the main process stops gets an answer too<br><sub>**Gap:** The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix.</sub> |  |  |  |  |
 | `status` and `READY=1` describe what the workers really do<br><sub>`sozu::command::requests::status_tests::*`</sub><br><sub>`sozu::command::server::tests::cold_*`</sub><br><sub>`sozu::command::server::tests::update_counts_*`</sub> | 5 |  |  |  |
 | A worker launch that fails leaves no descriptor, no child and no half-made worker<br><sub>`sozu::worker::tests::*`</sub> | 7 |  |  |  |
 | A worker process is hardened: no core dump, not dumpable<br><sub>`sozu::util::tests::*hardened*`</sub> | 3 |  |  |  |
