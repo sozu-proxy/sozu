@@ -110,8 +110,13 @@ impl<A: Aggregator + Send + Sync + 'static> BackendHandle<A> {
                     aggregator = handler(client, &thread_name, aggregator);
                 }
                 match stop_rx.try_recv() {
-                    Ok(_) => break,
-                    _ => continue,
+                    Ok(()) => break,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    // The test dropped the handle and did not stop the
+                    // backend. The waker is at EOF from then on, `poll` never
+                    // blocks again, and the loop would take a CPU from the
+                    // tests that follow, to the end of the run.
+                    Err(mpsc::TryRecvError::Closed) => return,
                 }
             }
             drop(listener);
