@@ -10310,8 +10310,26 @@ mod tests {
         Mux<mio::net::TcpStream, test_support::TestListener>,
         std::net::TcpStream,
     ) {
+        let (mut mux, front_peer) = h2_mux_to_greet(pool, 9);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        h2.core.state = H2State::Header;
+        (mux, front_peer)
+    }
+
+    /// An H2 frontend on a live loopback socket whose client has sent nothing
+    /// yet, not even its preface, and the client end of that socket. Its first
+    /// read asks for `expected` octets.
+    fn h2_mux_to_greet(
+        pool: &Rc<RefCell<Pool>>,
+        expected: usize,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+    ) {
         let (socket, front_peer) = connected_socket();
-        let mut h2 = h2::H2Shell::new(
+        let h2 = h2::H2Shell::new(
             Ulid::generate(),
             socket,
             Position::Server,
@@ -10321,12 +10339,11 @@ mod tests {
             STAGED_BACK_TIMEOUT,
             None,
             STAGED_FRONT_TIMEOUT,
-            Some((h2::H2StreamId::Zero, 9)),
+            Some((h2::H2StreamId::Zero, expected)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        h2.core.state = H2State::Header;
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
@@ -13968,6 +13985,96 @@ mod tests {
                 completes,
                 "a request that arrived whole is served"
             );
+        }
+    }
+
+    /// Run the session of a worker that stops, its passes and its looks at the
+    /// drain, until `done` or until it closes. Answers whether it closed.
+    fn drain_until(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        received: &mut Vec<u8>,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(received) {
+            assert!(
+                Instant::now() < deadline,
+                "the drain must go on, the client has {:?}",
+                h2_frames(received)
+            );
+            let readiness = mux.frontend.readiness_mut();
+            readiness.event.insert(Ready::READABLE | Ready::WRITABLE);
+            let (result, _) = counted_ready_pass(mux);
+            let closed = result == SessionResult::Close || mux.shutting_down();
+            std::thread::sleep(Duration::from_millis(1));
+            drain_into(client, received);
+            if closed {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The last stream and the error code of each GOAWAY that `wire` carries.
+    fn h2_goaways(wire: &[u8]) -> Vec<(u32, u32)> {
+        let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four octets"));
+        h2_frames(wire)
+            .iter()
+            .filter(|&&(kind, ..)| kind == 7)
+            .map(|&(_, _, _, payload)| (number(&payload[..4]), number(&payload[4..8])))
+            .collect()
+    }
+
+    /// The SETTINGS of a server come before anything else that it sends (RFC
+    /// 9113 §3.4), and Sōzu sends its own once it has those of the client. A
+    /// drain that comes before says goodbye to a client that was not greeted:
+    /// it sends the SETTINGS too, then the final GOAWAY at once, since it read
+    /// no request.
+    ///
+    /// The client used to get the advisory GOAWAY as the first frame of the
+    /// connection, which is a connection error to it.
+    ///
+    /// TO SEE THIS RED: drop the arm on `awaits_client_settings` of
+    /// `ConnectionH2::graceful_goaway`.
+    #[test]
+    fn a_drain_greets_an_h2_client_before_it_says_goodbye() {
+        use std::io::Write;
+
+        // The preface, then the header of a SETTINGS frame without its payload.
+        let preface = [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &[0, 0, 6, 4, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        for said in [&[][..], &preface[..]] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_to_greet(&pool, h2::CLIENT_PREFACE_SIZE);
+            client.write_all(said).expect("the client must send");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !said.is_empty()
+                && matches!(&mux.frontend, Connection::H2(h2)
+                    if matches!(h2.core.state, H2State::ClientPreface))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "premise: sozu must read the preface"
+                );
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                ready_pass(&mut mux);
+            }
+
+            let mut received = Vec::new();
+            assert!(!mux.shutting_down(), "the client was told nothing yet");
+            drain_until(&mut mux, &mut client, &mut received, |wire| {
+                !h2_goaways(wire).is_empty()
+            });
+            let kinds: Vec<(u8, u8)> = h2_frames(&received)
+                .iter()
+                .map(|&(kind, flags, ..)| (kind, flags))
+                .collect();
+            assert_eq!(kinds, [(4, 0), (7, 0)], "SETTINGS, then GOAWAY");
+            assert_eq!(h2_goaways(&received), [(0, H2Error::NoError as u32)]);
         }
     }
 

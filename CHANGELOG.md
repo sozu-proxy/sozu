@@ -467,6 +467,12 @@
 
 - Sōzu acknowledges the new settings of an HTTP/2 peer behind the frames it had made under the old ones. While the peer's socket was full, the acknowledgement overtook them. A peer that has just shrunk its windows or its header table holds what comes behind the acknowledgement to the new values (RFC 9113 §6.5.3), and could close the connection over a frame that was right when Sōzu made it.
 
+<!-- changelog-slot:greeting-of-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client whose connection has just begun when its worker stops, an upgrade included, is told that it can send its requests again. Sōzu sent a GOAWAY alone, in front of the SETTINGS frame that must come first (RFC 9113 §3.4), so the client reported a protocol error and could not know what had become of its requests. It now gets its SETTINGS, then a GOAWAY that says that Sōzu took none of them.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

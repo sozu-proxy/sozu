@@ -3105,24 +3105,9 @@ impl ConnectionH2 {
                     }
                     Err(_) => return self.force_disconnect(),
                 };
-                let local_settings = &self.local_settings;
-                match self.output.push_frames(SETTINGS_FRAME_SIZE, |buf| {
-                    serializer::gen_settings(buf, local_settings).map(|(_, size)| size)
-                }) {
-                    Ok(_) => {
-                        self.metric_events.push(MetricEvent::SettingsFrameSent);
-                        // RFC 9113 §6.5: start tracking SETTINGS ACK timeout
-                        self.settings_sent_at = Some(self.now);
-                    }
-                    Err(error) => {
-                        error!(
-                            "{} Could not serialize SettingsFrame: {:?}",
-                            log_context!(self),
-                            error
-                        );
-                        return self.force_disconnect();
-                    }
-                };
+                if !self.queue_settings() {
+                    return self.force_disconnect();
+                }
                 // Enlarge the connection-level receive window beyond the RFC
                 // default of 65 535 bytes, in the same output flush as the
                 // SETTINGS above and the ACK `handle_frame` appends below: one
@@ -5113,24 +5098,9 @@ impl ConnectionH2 {
                     "nothing may be queued ahead of the client connection preface"
                 );
                 self.output.push(serializer::H2_PRI.as_bytes());
-                let local_settings = &self.local_settings;
-                match self.output.push_frames(SETTINGS_FRAME_SIZE, |buf| {
-                    serializer::gen_settings(buf, local_settings).map(|(_, size)| size)
-                }) {
-                    Ok(_) => {
-                        self.metric_events.push(MetricEvent::SettingsFrameSent);
-                        // RFC 9113 §6.5: start tracking SETTINGS ACK timeout
-                        self.settings_sent_at = Some(self.now);
-                    }
-                    Err(error) => {
-                        error!(
-                            "{} Could not serialize SettingsFrame: {:?}",
-                            log_context!(self),
-                            error
-                        );
-                        return H2WritableStateTarget::Done(self.force_disconnect());
-                    }
-                };
+                if !self.queue_settings() {
+                    return H2WritableStateTarget::Done(self.force_disconnect());
+                }
 
                 self.state = H2State::ClientSettings;
                 self.readiness.signal_pending_write();
@@ -6438,11 +6408,51 @@ impl ConnectionH2 {
         match self.drain.begin_graceful_drain(now) {
             // Second GOAWAY: send with the real last_stream_id.
             GracefulDrainDecision::AlreadyDraining => self.goaway(H2Error::NoError),
+            // The SETTINGS of a server come before anything else that it sends (RFC 9113
+            // §3.4), and they wait for the ones of the client. No request was read before
+            // those, so the final GOAWAY comes at once: the client may ask for everything
+            // again on another connection.
+            GracefulDrainDecision::SendInitial if self.awaits_client_settings() => {
+                if !self.queue_settings() {
+                    return self.force_disconnect();
+                }
+                self.goaway(H2Error::NoError)
+            }
             // First GOAWAY: advertise MAX stream ID so the peer knows we are
             // draining but does not yet know the cutoff. This gives in-flight
             // requests a chance to arrive before we commit to a final
             // last_stream_id.
             GracefulDrainDecision::SendInitial => self.send_initial_goaway(),
+        }
+    }
+
+    /// True until a client gave its preface and its SETTINGS, which this side answers with
+    /// its own.
+    fn awaits_client_settings(&self) -> bool {
+        self.position.is_server()
+            && matches!(self.state, H2State::ClientPreface | H2State::ClientSettings)
+    }
+
+    /// Queue the SETTINGS of this side, and wait for their acknowledgement from now on
+    /// (RFC 9113 §6.5). `false` when they do not serialize: the caller disconnects.
+    fn queue_settings(&mut self) -> bool {
+        let local_settings = &self.local_settings;
+        match self.output.push_frames(SETTINGS_FRAME_SIZE, |buf| {
+            serializer::gen_settings(buf, local_settings).map(|(_, size)| size)
+        }) {
+            Ok(_) => {
+                self.metric_events.push(MetricEvent::SettingsFrameSent);
+                self.settings_sent_at = Some(self.now);
+                true
+            }
+            Err(error) => {
+                error!(
+                    "{} Could not serialize SettingsFrame: {:?}",
+                    log_context!(self),
+                    error
+                );
+                false
+            }
         }
     }
 

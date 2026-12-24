@@ -2108,7 +2108,16 @@ Two GOAWAY frames in `ConnectionH2::graceful_goaway` (`h2.rs`):
 1. **Initial GOAWAY** — send GOAWAY with `last_stream_id = 0x7FFFFFFF`
    (`STREAM_ID_MAX`, `h2.rs`); keep `READABLE` so in-flight request bodies
    can still arrive. Called first time from `Mux::shutting_down_inner`
-   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set.
+   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set. A client whose
+   SETTINGS are still to come (`ConnectionH2::awaits_client_settings`) gets the
+   final GOAWAY instead, behind Sōzu's own SETTINGS, which a server sends before
+   anything else (RFC 9113 §3.4). It names stream 0: no request was read, so
+   the client may send every one of them again elsewhere. Alone, the advisory
+   GOAWAY was the first frame of the connection, which is a connection error for
+   the client. Pinned by
+   `a_drain_greets_an_h2_client_before_it_says_goodbye` (`mod.rs`) and
+   `test_a_drain_greets_a_client_before_it_says_goodbye`
+   (`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
 2. **Final GOAWAY** — on the second invocation (draining already true), call
    `goaway(NoError)` (`ConnectionH2::goaway`, `h2.rs`) with the actual `highest_peer_stream_id`,
    remove `READABLE` interest (same function), transition to `H2State::GoAway`.
