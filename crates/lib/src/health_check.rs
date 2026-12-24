@@ -43,6 +43,7 @@ use crate::{
         publish_passive_outcome,
     },
     probe_schedule::ProbeSchedule,
+    probe_tokens::ProbeTokens,
     protected_health_check::ProtectedWorker,
     protocol::mux::{
         hpack::Representation,
@@ -80,7 +81,7 @@ macro_rules! log_context {
 const HEALTH_CHECK_TOKEN_BASE: usize = 1 << 24;
 /// Maximum number of concurrent in-flight health-check sockets. The
 /// allocator wraps modulo this capacity and skips slots that are still
-/// in flight (see `HealthChecker::allocate_token`); exceeding it is a
+/// in flight (see [`ProbeTokens::lend`]); exceeding it is a
 /// programmer error and emits an `error!` rather than silently colliding.
 const HEALTH_CHECK_TOKEN_CAPACITY: usize = 1 << 16;
 
@@ -162,7 +163,8 @@ pub struct HealthChecker<N: Network> {
     in_flight: Vec<InFlightCheck<N::Stream>>,
     /// The clusters of `BackendMap::health_check_configs`, as of the last poll.
     schedule: ProbeSchedule,
-    next_token_id: usize,
+    /// The tokens of `in_flight`.
+    tokens: ProbeTokens,
     ready_tokens: HashSet<Token>,
 }
 
@@ -177,66 +179,34 @@ impl<N: Network> HealthChecker<N> {
         HealthChecker {
             in_flight: Vec::new(),
             schedule: ProbeSchedule::default(),
-            next_token_id: 0,
+            tokens: ProbeTokens::new(HEALTH_CHECK_TOKEN_BASE, HEALTH_CHECK_TOKEN_CAPACITY),
             ready_tokens: HashSet::new(),
         }
     }
 
-    /// Pick the next free slot offset modulo `HEALTH_CHECK_TOKEN_CAPACITY`,
-    /// skipping offsets that match an in-flight check. Returns `None` when
-    /// the entire capacity is occupied — caller must surface the error
-    /// rather than silently colliding with another in-flight stream's
-    /// readiness events.
+    /// Lend a token to a new probe. Returns `None` when the entire capacity is
+    /// occupied — caller must surface the error rather than silently colliding
+    /// with another in-flight stream's readiness events.
     fn allocate_token(&mut self) -> Option<Token> {
-        let in_flight: HashSet<usize> = self
-            .in_flight
-            .iter()
-            .map(|c| c.token.0 - HEALTH_CHECK_TOKEN_BASE)
-            .collect();
-        // Invariant: every in-flight token sits inside the reserved namespace,
-        // so subtracting the base above never underflows and every offset is a
-        // valid slot index. Mirrors the bound enforced by `owns_token`.
+        let token = self.tokens.lend();
+        // Pair assertions: a lent token is owned by this namespace, and none is
+        // missing while there is room.
         debug_assert!(
-            in_flight.iter().all(|&o| o < HEALTH_CHECK_TOKEN_CAPACITY),
-            "every in-flight token offset must fall within the slot capacity"
+            token.is_none_or(|token| self.owns_token(token)),
+            "allocated token must fall inside the health-check namespace"
         );
         debug_assert!(
-            in_flight.len() <= HEALTH_CHECK_TOKEN_CAPACITY,
-            "cannot have more in-flight checks than the token slot capacity"
-        );
-
-        for _ in 0..HEALTH_CHECK_TOKEN_CAPACITY {
-            let offset = self.next_token_id % HEALTH_CHECK_TOKEN_CAPACITY;
-            self.next_token_id = self.next_token_id.wrapping_add(1);
-            if !in_flight.contains(&offset) {
-                let token = Token(HEALTH_CHECK_TOKEN_BASE + offset);
-                // Post-condition: a freshly allocated token is owned by this
-                // namespace and does not collide with any in-flight stream.
-                debug_assert!(
-                    self.owns_token(token),
-                    "allocated token must fall inside the health-check namespace"
-                );
-                debug_assert!(
-                    !in_flight.contains(&offset),
-                    "allocated offset must not already be in flight"
-                );
-                return Some(token);
-            }
-        }
-        // Exhaustion: the slot table is full. This is graceful (returns None),
-        // never a panic — the caller records the probe as failed. The table is
-        // only full when every slot is occupied.
-        debug_assert_eq!(
-            in_flight.len(),
-            HEALTH_CHECK_TOKEN_CAPACITY,
+            token.is_some() || self.in_flight.len() == HEALTH_CHECK_TOKEN_CAPACITY,
             "allocation only fails when every slot is occupied"
         );
-        error!(
-            "{} token-table full ({} in-flight checks); refusing to allocate a new probe slot",
-            log_context!(),
-            in_flight.len()
-        );
-        None
+        if token.is_none() {
+            error!(
+                "{} token-table full ({} in-flight checks); refusing to allocate a new probe slot",
+                log_context!(),
+                self.in_flight.len()
+            );
+        }
+        token
     }
 
     /// Number of probes in flight, for tests that must prove none started.
@@ -297,6 +267,9 @@ impl<N: Network> HealthChecker<N> {
         }
         self.initiate_checks(backends, network, now);
         self.progress_checks(backends, network, now);
+        #[cfg(debug_assertions)]
+        self.tokens
+            .check_held(self.in_flight.iter().map(|check| check.token));
     }
 
     /// Whether a probe can be sent to `backend` now. One is in flight at a time per
@@ -439,6 +412,7 @@ impl<N: Network> HealthChecker<N> {
                             continue;
                         };
                         if let Err(e) = network.register(&mut stream, token, interest) {
+                            self.tokens.give_back(token);
                             debug!(
                                 "{} failed to register socket for {} ({}) in cluster {}: {}",
                                 log_context!(),
@@ -479,6 +453,7 @@ impl<N: Network> HealthChecker<N> {
                                     cluster_id
                                 );
                                 let _ = network.deregister(&mut stream);
+                                self.tokens.give_back(token);
                                 Self::record_check_result(
                                     backends,
                                     &cluster_id,
@@ -722,6 +697,7 @@ impl<N: Network> HealthChecker<N> {
                 "swap_remove must drop exactly one in-flight check"
             );
             let _ = network.deregister(&mut check.stream);
+            self.tokens.give_back(check.token);
             Self::record_check_result(
                 backends,
                 &check.cluster_id,
@@ -986,8 +962,10 @@ impl<N: Network> HealthChecker<N> {
     /// probed.
     pub fn remove_cluster(&mut self, cluster_id: &str) {
         self.schedule.restart(cluster_id);
-        self.in_flight
-            .retain(|check| *check.cluster_id != *cluster_id);
+        let dropped = |check: &mut InFlightCheck<_>| *check.cluster_id == *cluster_id;
+        for check in self.in_flight.extract_if(.., dropped) {
+            self.tokens.give_back(check.token);
+        }
         // Post-condition: no in-flight probe references the removed cluster.
         debug_assert!(
             self.in_flight.iter().all(|c| *c.cluster_id != *cluster_id),
@@ -2696,6 +2674,41 @@ mod tests {
                 .is_none(),
             "one byte over the frame is refused, never truncated"
         );
+    }
+
+    /// A probe whose request does not fit one frame fails without sending anything, and
+    /// leaves its token to the next probe: [`HealthChecker::poll`] checks that no token
+    /// is kept without a probe.
+    #[test]
+    fn an_h2c_probe_too_large_for_one_frame_fails_and_keeps_no_token() {
+        const CLUSTER: &str = "too-large-cluster";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let headers = vec![header("x-pad", &"v".repeat(HEALTH_CHECK_MAX_HPACK_BLOCK))];
+        let config = HealthCheckConfig {
+            headers: metadata(&headers),
+            unhealthy_threshold: 1,
+            ..h2c_config(0)
+        };
+        let mut backend_map = BackendMap::new();
+        backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+        backend_map.cluster_http2.insert(CLUSTER.into(), true);
+        backend_map
+            .health_check_configs
+            .insert(CLUSTER.into(), config);
+        backend_map
+            .protected_health_check_headers
+            .insert(CLUSTER.into(), ProtectedHeaderSet::new(headers));
+        let backends = Rc::new(RefCell::new(backend_map));
+        let poll = mio::Poll::new().unwrap();
+        let mut checker = HealthChecker::new();
+
+        checker.poll(&backends, poll.registry(), Instant::now());
+
+        assert_eq!(checker.in_flight_len(), 0, "nothing is sent");
+        let backends = backends.borrow();
+        let backend = backends.backends[CLUSTER].backends[0].borrow();
+        assert!(!backend.health.is_healthy(), "the probe failed");
     }
 
     #[test]

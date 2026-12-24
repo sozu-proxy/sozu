@@ -349,6 +349,7 @@ pub mod http;
 pub mod load_balancing;
 pub mod pool;
 mod probe_schedule;
+mod probe_tokens;
 pub mod protected_health_check;
 pub mod protocol;
 pub mod retry;

@@ -57,6 +57,7 @@ use sozu_command::{
 use crate::backends::{Backend, BackendMap, publish_availability};
 use crate::metrics::names;
 use crate::probe_schedule::ProbeSchedule;
+use crate::probe_tokens::ProbeTokens;
 use crate::transport::{Network, Transport};
 use crate::{Interest, Token};
 
@@ -226,7 +227,8 @@ pub struct UdpHealthChecker<N: UdpProbeNetwork> {
     in_flight: Vec<InFlightProbe<N>>,
     /// The clusters of `settings`.
     schedule: ProbeSchedule,
-    next_token_id: usize,
+    /// The tokens of `in_flight`.
+    tokens: ProbeTokens,
     ready_tokens: HashSet<Token>,
 }
 
@@ -236,7 +238,7 @@ impl<N: UdpProbeNetwork> Default for UdpHealthChecker<N> {
             settings: HashMap::new(),
             in_flight: Vec::new(),
             schedule: ProbeSchedule::default(),
-            next_token_id: 0,
+            tokens: ProbeTokens::new(UDP_HEALTH_TOKEN_BASE, UDP_HEALTH_TOKEN_CAPACITY),
             ready_tokens: HashSet::new(),
         }
     }
@@ -282,6 +284,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 for mut probe in self.in_flight.drain(..) {
                     if *probe.cluster_id == *cluster_id {
                         probe.socket.deregister(network);
+                        self.tokens.give_back(probe.token);
                     } else {
                         kept.push(probe);
                     }
@@ -307,39 +310,24 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         self.ready_tokens.insert(token);
     }
 
-    /// Pick the next free probe token offset, skipping in-flight slots.
+    /// Lend a token to a new probe, or refuse the probe when all are in flight.
     fn allocate_token(&mut self) -> Option<Token> {
-        let in_flight: HashSet<usize> = self
-            .in_flight
-            .iter()
-            .map(|p| p.token.0 - UDP_HEALTH_TOKEN_BASE)
-            .collect();
-        for _ in 0..UDP_HEALTH_TOKEN_CAPACITY {
-            let offset = self.next_token_id % UDP_HEALTH_TOKEN_CAPACITY;
-            self.next_token_id = self.next_token_id.wrapping_add(1);
-            if !in_flight.contains(&offset) {
-                let token = Token(UDP_HEALTH_TOKEN_BASE + offset);
-                // A freshly allocated probe token must fall in the reserved
-                // health namespace (so the proxy demuxes its readiness back to
-                // the health checker) and must not collide with an in-flight
-                // probe (which would alias two probes onto one socket slot).
-                debug_assert!(
-                    self.owns_token(token),
-                    "allocate_token returned a token outside the health namespace"
-                );
-                debug_assert!(
-                    !self.in_flight.iter().any(|p| p.token == token),
-                    "allocate_token returned a token already in flight"
-                );
-                return Some(token);
-            }
-        }
-        error!(
-            "{} token table full ({} in-flight); refusing new probe slot",
-            log_context!(),
-            in_flight.len()
+        let token = self.tokens.lend();
+        // A freshly allocated probe token must fall in the reserved health
+        // namespace (so the proxy demuxes its readiness back to the health
+        // checker).
+        debug_assert!(
+            token.is_none_or(|token| self.owns_token(token)),
+            "allocate_token returned a token outside the health namespace"
         );
-        None
+        if token.is_none() {
+            error!(
+                "{} token table full ({} in-flight); refusing new probe slot",
+                log_context!(),
+                self.in_flight.len()
+            );
+        }
+        token
     }
 
     /// Whether [`Self::poll`] has nothing to do: no cluster has health
@@ -358,6 +346,9 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         }
         self.initiate(backends, network, now);
         self.progress(backends, network, now);
+        #[cfg(debug_assertions)]
+        self.tokens
+            .check_held(self.in_flight.iter().map(|probe| probe.token));
     }
 
     /// Whether a probe can be sent to `backend` now. One is in flight at a time per
@@ -484,6 +475,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             .register(&mut stream, token, Interest::WRITABLE)
             .is_err()
         {
+            self.tokens.give_back(token);
             return record_failure();
         }
         self.in_flight.push(InFlightProbe {
@@ -545,6 +537,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             return record_failure();
         };
         if network.register_datagram(&mut socket, token).is_err() {
+            self.tokens.give_back(token);
             return record_failure();
         }
         self.in_flight.push(InFlightProbe {
@@ -598,6 +591,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         for (idx, success) in completed {
             let mut probe = self.in_flight.swap_remove(idx);
             probe.socket.deregister(network);
+            self.tokens.give_back(probe.token);
             Self::record(
                 backends,
                 &probe.cluster_id,

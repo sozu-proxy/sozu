@@ -472,6 +472,13 @@ response). Both write paths built that vector per pass.
   1 000 clusters under an HTTP or TCP check and 1.3 ms → 34 ns with 10 000; 43 µs →
   26 ns and 0.9 ms → 25 ns under `udp.health`. A worker without any health check
   executes the same instructions as before.
+- **A probe finds its token without a look at the others.** A probe in flight holds a
+  token of the event loop. To find a free one, both checkers collected the tokens of
+  all the probes in flight, again for each new probe, so that a turn that probes N
+  clusters cost the square of N. They now remember which tokens are lent
+  (`ProbeTokens`, `crates/lib/src/probe_tokens.rs`). The first turn of a worker, which
+  probes every cluster, measured with the same bench: **0.75 s → 23 ms** with
+  10 000 clusters.
 
 ### 3.11 Session setup
 
