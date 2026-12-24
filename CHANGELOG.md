@@ -121,6 +121,12 @@
 
 - The main process answers every request on its command socket. One that it does not know, because a later version of Sōzu brings it, got no answer: its client waited until it gave up. The same went for the two requests that only Sōzu itself may send, `LaunchWorker` and `ReturnListenSockets`. They are now refused at once, with a message that says why.
 
+<!-- changelog-slot:order-out-of-time -->
+
+### Fixed
+
+- An order that fails because a worker did not answer in time says so. The failure only told what the other workers had answered, `0: OK` for example, or was empty when there was none. It now ends with the number of workers that did not answer: `0: OK, 1 of 2 workers did not answer in time`.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

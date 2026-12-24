@@ -54,6 +54,11 @@ tests = []
 gap = "The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix."
 
 [[behaviour]]
+name = "The failure of an order says how many workers did not answer in time"
+tests = []
+gap = "The initial state only told what the others had answered. `a_client_is_told_how_many_workers_did_not_answer_in_time` came with the fix."
+
+[[behaviour]]
 name = "Certificates are found by domain, with the wildcard and expiration rules of the workers"
 tests = ["sozu::command::requests::certificate_domain_filter_tests::*"]
 

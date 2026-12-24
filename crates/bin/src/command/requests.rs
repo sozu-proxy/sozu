@@ -4967,7 +4967,7 @@ impl GatheringTask for WorkerTask {
             "responses log must hold at least one entry per accounted ok/err"
         );
 
-        let messages = worker_answers(&self.gatherer.responses);
+        let mut messages = worker_answers(&self.gatherer.responses);
 
         let errors = self.gatherer.errors;
         let ok = self.gatherer.ok;
@@ -5061,6 +5061,12 @@ impl GatheringTask for WorkerTask {
         }
         undo_on_carriers(server, undone);
 
+        if timed_out {
+            let silent = expected.saturating_sub(ok + errors);
+            messages.push(format!(
+                "{silent} of {expected} workers did not answer in time"
+            ));
+        }
         if errors > 0 || timed_out {
             client.finish_failure(messages.join(", "));
         } else {

@@ -1426,6 +1426,29 @@ mod order_tests {
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
     }
 
+    /// The time of a live order is over: its client is told what each worker said, and
+    /// how many said nothing. A failure used to read `0: OK`, or nothing at all, since
+    /// it was only about the workers that had answered.
+    ///
+    /// TO SEE THIS RED: count the workers that answered in the message that
+    /// `WorkerTask::on_finish` (`crates/bin/src/command/requests.rs`) adds, or drop
+    /// it.
+    #[test]
+    fn a_client_is_told_how_many_workers_did_not_answer_in_time() {
+        let mut main = Supervised::with_workers(4);
+        main.order(add("a.example.com"));
+        main.answer(0, ResponseStatus::Ok);
+        main.answer(1, ResponseStatus::Failure);
+        main.wait(TIMEOUT + TICK);
+
+        let answer = main.last_answer();
+        assert_eq!(answer.status, ResponseStatus::Failure as i32);
+        assert_eq!(
+            answer.message,
+            "0: OK, 1: , 2 of 4 workers did not answer in time"
+        );
+    }
+
     /// The verdict on a live order: undone as soon as every worker refused it,
     /// kept as soon as one worker accepted it. Its client is told that it failed
     /// in both cases, and nothing waits for the order any more.
