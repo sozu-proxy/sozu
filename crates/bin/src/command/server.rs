@@ -3336,7 +3336,7 @@ impl Debug for Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::Shutdown;
 
     use mio::unix::SourceFd;
@@ -3465,7 +3465,7 @@ mod tests {
     }
 
     /// Helper to read a gauge value from the thread-local METRICS
-    fn read_gauge(key: &str) -> Option<u64> {
+    pub(in crate::command) fn read_gauge(key: &str) -> Option<u64> {
         METRICS.with(|metrics| {
             let mut m = metrics.borrow_mut();
             let proxy_metrics = m.dump_local_proxy_metrics();

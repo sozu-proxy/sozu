@@ -260,7 +260,8 @@ pub(super) mod tests {
         now: Cell<Instant>,
         waits: RefCell<Vec<Option<Duration>>>,
         /// The worker's ends of the two sockets of each launch.
-        launched: RefCell<Vec<(Channel<WorkerResponse, WorkerRequest>, UnixStream)>>,
+        pub(in crate::command) launched:
+            RefCell<Vec<(Channel<WorkerResponse, WorkerRequest>, UnixStream)>>,
         pub(in crate::command) killed: RefCell<Vec<pid_t>>,
         /// What a worker process is found to be.
         pub(in crate::command) status: Cell<WaitStatus>,
@@ -268,7 +269,7 @@ pub(super) mod tests {
     }
 
     impl Scripted {
-        fn advance(&self, duration: Duration) {
+        pub(in crate::command) fn advance(&self, duration: Duration) {
             self.now.set(self.now.get() + duration);
         }
     }
