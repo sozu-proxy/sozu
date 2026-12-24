@@ -7060,9 +7060,9 @@ behind each reject reason.
 > writing a large request in one go — kept the frontend selected as readable
 > while its backend was still connecting, even though a routed preread
 > deliberately reads nothing more. The event loop re-entered that dispatch
-> until the 10 000-iteration safety breaker tripped: the worker logged
-> `Handling session went through 10000 iterations, there's a probable infinite
-> loop bug`, incremented `tcp.infinite_loop.error`, and closed a healthy
+> until the limit of 100 000 passes was reached: the worker logged
+> `Handling session went through 100000 iterations, there's a probable infinite
+> loop bug, closing the connection`, incremented `tcp.infinite_loop.error`, and closed a healthy
 > connection that had delivered none of the client's bytes. The symptom is a
 > `tcp.infinite_loop.error` rising in step with `tcp.sni_preread.routed` while
 > `tcp.read.error` and `tcp.write.error` stay flat. Nothing to configure: the fix is in the datapath,
