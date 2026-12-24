@@ -169,9 +169,9 @@ const SNAPSHOT_CAP: usize = 1;
 /// 4. on `Err(_)`: `eprintln!` and keep going (a transient socket error
 ///    never kills the thread; the next tick reconnects via the shared
 ///    `Channel` retry path inside `poll`)
-/// 5. wait out the remainder of `interval` on `wake` if the round-trip was
-///    faster; `run_top` dropping the wake sender ends the wait and the thread
-///    at once, instead of after up to a whole interval
+/// 5. wait out the remainder of `interval` on `wake`; `run_top` dropping the
+///    wake sender ends the wait and the thread at once, instead of after up to
+///    a whole interval
 ///
 /// The events thread (`spawn_events`) has a different shape (single
 /// `SubscribeEvents` write + open-ended drain loop) and intentionally does
@@ -207,13 +207,12 @@ fn poll_loop<T, F>(
         // than `interval`, fire the next one immediately. The wait is on the
         // wake channel, not `thread::sleep`: nothing is ever sent on it, so
         // the only early return is `Disconnected`, when `run_top` drops the
-        // sender on its way out and is about to join this thread.
-        let elapsed = started.elapsed();
-        if elapsed < interval {
-            match wake.recv_timeout(interval - elapsed) {
-                Err(RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            }
+        // sender on its way out and is about to join this thread. Look at the
+        // channel even without time left to wait: when the main process does
+        // not answer, every poll outlasts a short interval.
+        match wake.recv_timeout(interval.saturating_sub(started.elapsed())) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -802,6 +801,77 @@ fn unwrap_event(resp: Response) -> Option<Event> {
     match resp.content?.content_type? {
         ContentType::Event(ev) => Some(ev),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod poll_loop_tests {
+    use super::*;
+    use crate::ctl::top::cardinality::new_status_slot;
+
+    /// Every poll of a main process that does not answer lasts as long as the
+    /// read timeout, more than the interval. The collector must stop all the
+    /// same, since `run_top` joins it.
+    ///
+    /// TO SEE THIS RED: look at the wake channel only when the poll was faster
+    /// than the interval.
+    #[test]
+    fn a_collector_whose_polls_outlast_the_interval_stops() {
+        let (ours, _main) =
+            sozu_command_lib::channel::Channel::<Request, Response>::generate(4096, 65536)
+                .expect("a pair of channels");
+        let (tx, _rx) = bounded::<()>(1);
+        let (wake, wake_rx) = bounded::<()>(0);
+        drop(wake);
+
+        let mut polls = 0;
+        poll_loop(
+            "test",
+            Duration::ZERO,
+            tx,
+            new_status_slot(),
+            wake_rx,
+            ours,
+            |_| {
+                polls += 1;
+                assert_eq!(
+                    polls, 1,
+                    "the collector goes on after the end of `sozu top`"
+                );
+                Err("no answer".to_owned())
+            },
+        );
+        assert_eq!(polls, 1);
+    }
+
+    /// Without a word from `run_top`, it polls again at once.
+    #[test]
+    fn a_collector_whose_polls_outlast_the_interval_goes_on() {
+        let (ours, _main) =
+            sozu_command_lib::channel::Channel::<Request, Response>::generate(4096, 65536)
+                .expect("a pair of channels");
+        let (tx, _rx) = bounded::<()>(1);
+        let (wake, wake_rx) = bounded::<()>(0);
+        let mut wake = Some(wake);
+
+        let mut polls = 0;
+        poll_loop(
+            "test",
+            Duration::ZERO,
+            tx,
+            new_status_slot(),
+            wake_rx,
+            ours,
+            |_| {
+                polls += 1;
+                assert!(polls <= 3, "the collector goes on after its end");
+                if polls == 3 {
+                    wake = None;
+                }
+                Err("no answer".to_owned())
+            },
+        );
+        assert_eq!(polls, 3);
     }
 }
 

@@ -331,3 +331,31 @@ fn sozu_top_sleeps_between_two_snapshots() {
          loop must wait when it has nothing to draw",
     );
 }
+
+/// `sozu top` leaves when it is asked to, also when the main process does not
+/// answer: its collectors, which it waits for, used to poll for ever.
+#[test]
+#[ignore = "process-level: spawns a real main process and a worker; run from the dedicated CI step or with --ignored (see module docs)"]
+fn sozu_top_leaves_a_main_process_that_does_not_answer() {
+    let main = RunningMain::start();
+    // The kernel still accepts the connections of a stopped process.
+    let pid = libc::pid_t::try_from(main.process.id()).expect("a process id");
+    // SAFETY: a plain signal to a child of this test, which `main` still owns.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+
+    let mut top = main
+        .top(&["--snapshot", "1", "--refresh-ms", "100"])
+        .spawn()
+        .expect("spawn sozu top");
+    // The lease, the first metrics and the poll under way each time out
+    // after 5 s.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while top.try_wait().expect("wait for sozu top").is_none() {
+        if Instant::now() > deadline {
+            let _ = top.kill();
+            let _ = top.wait();
+            panic!("sozu top was still there after 40 s");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
