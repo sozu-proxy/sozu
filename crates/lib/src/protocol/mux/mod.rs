@@ -5472,33 +5472,10 @@ impl<
             return false;
         }
         // The write pass keeps a stream whose response is complete until the
-        // client ends its request. A drain does not wait for the rest of an
-        // upload the backend took and answered, but it does for the one a
-        // response still depends on: marked before that response is complete,
-        // the stream refused the client's next DATA as STREAM_CLOSED.
-        if matches!(self.frontend, Connection::H2(_)) && self.frontend.is_draining() {
-            for stream in &mut self.context.streams {
-                if stream.front_received_end_of_stream {
-                    continue;
-                }
-                if !matches!(stream.state, StreamState::Linked(_) | StreamState::Unlinked) {
-                    continue;
-                }
-                let answered = stream.back.is_completed()
-                    && (holds_whole_response(&stream.back) || stream.back.is_error());
-                if answered
-                    && stream.front.consumed
-                    && stream.front.storage.is_empty()
-                    && stream.front.is_completed()
-                {
-                    stream.front_received_end_of_stream = true;
-                    self.frontend
-                        .readiness_mut()
-                        .interest
-                        .insert(Ready::WRITABLE);
-                    self.frontend.readiness_mut().signal_pending_write();
-                }
-            }
+        // client ends its request. A drain does not wait for that.
+        if self.frontend.is_draining() {
+            self.frontend
+                .refuse_the_rest_of_answered_requests(&self.context.streams);
         }
         // An H2 request that has not reached a backend yet still holds the
         // session, bounded by the forced-close deadline above: a field block
@@ -5536,7 +5513,7 @@ impl<
                 _ => {}
             }
         }
-        if self.frontend.has_pending_write() {
+        if self.frontend.has_pending_write() || self.frontend.has_pending_control_write() {
             return false;
         }
         if can_stop {
@@ -13195,6 +13172,173 @@ mod tests {
         );
     }
 
+    /// The client opens stream 1 with an upload whose body does not come, and
+    /// receives the whole response of a backend that does not wait for it.
+    /// `backend_closes` tells whether that backend closes its connection
+    /// behind the response, which leaves the stream `Unlinked`, or keeps it.
+    /// Answers the HPACK encoder of the client and the backend's end of its
+    /// connection.
+    fn answered_upload(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        backend_closes: bool,
+    ) -> (crate::protocol::mux::hpack::Encoder, std::net::TcpStream) {
+        const BACKEND: Token = Token(1);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const LAST_RESPONSE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(mux, client, &upload, 1);
+        let mut backend = link_to_new_h1_backend(mux, slots[0], BACKEND);
+        backend_reads_request(mux, &mut backend, "/upload");
+        let response = if backend_closes {
+            LAST_RESPONSE
+        } else {
+            RESPONSE
+        };
+        deliver_to_backend(mux, BACKEND, &mut backend, response);
+        if backend_closes {
+            backend
+                .shutdown(std::net::Shutdown::Both)
+                .expect("the backend must be able to close");
+        }
+        let mut received = Vec::new();
+        for _ in 0..2000 {
+            if let Some(connection) = mux.router.backends.get_mut(&BACKEND)
+                && backend_closes
+            {
+                connection
+                    .readiness_mut()
+                    .event
+                    .insert(Ready::READABLE | Ready::HUP);
+            }
+            mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            ready_pass(mux);
+            drain_into(client, &mut received);
+            if h2_stream_ended(&received, 1)
+                && mux.router.backends.contains_key(&BACKEND) != backend_closes
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            h2_stream_data(&received, 1),
+            b"ok",
+            "premise: the client has its whole response"
+        );
+        let state = mux.context.streams[slots[0]].state;
+        let expected = if backend_closes {
+            StreamState::Unlinked
+        } else {
+            StreamState::Linked(BACKEND)
+        };
+        assert_eq!(state, expected, "premise: the request is still open");
+        (encoder, backend)
+    }
+
+    /// The error codes of the RST_STREAM frames `wire` carries on `stream_id`.
+    fn h2_reset_codes(wire: &[u8], stream_id: u32) -> Vec<u32> {
+        h2_frames(wire)
+            .iter()
+            .filter(|&&(kind, _, id, _)| kind == 3 && id == stream_id)
+            .map(|&(_, _, _, code)| u32::from_be_bytes(code.try_into().expect("a code")))
+            .collect()
+    }
+
+    /// A drain does not wait for the rest of an upload that is answered. It
+    /// tells the client so with RST_STREAM(NO_ERROR), as RFC 9113 §8.1 has it
+    /// behind a complete response, then ends the connection as any other
+    /// drain. What the client had sent before it read that is ignored.
+    ///
+    /// Sōzu used to retire the stream without a word. The next DATA of the
+    /// client was refused with RST_STREAM(STREAM_CLOSED), which a client
+    /// reports as an error, for a request it has the response to; or the
+    /// session closed at once, under the upload, when nothing else held it.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, set
+    /// `front_received_end_of_stream` on such a stream in place of the call of
+    /// `Connection::refuse_the_rest_of_answered_requests`, or drop the
+    /// `has_pending_control_write` clause.
+    #[test]
+    fn a_drain_refuses_the_rest_of_an_answered_upload_without_error() {
+        use std::io::Write;
+
+        const OTHER: Token = Token(2);
+        const NO_BODY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+        for (backend_closes, other_in_flight) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let case = format!("backend_closes={backend_closes} other={other_in_flight}");
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(6, 12, 16384)));
+            let (mut mux, mut client) = h2_mux_past_preface(&pool);
+            let (mut encoder, _backend) = answered_upload(&mut mux, &mut client, backend_closes);
+            let mut other = other_in_flight.then(|| {
+                let request = h2_get_frame(&mut encoder, 3, b"/other");
+                let slots = read_h2_requests(&mut mux, &mut client, &request, 1);
+                let mut other = link_to_new_h1_backend(&mut mux, slots[0], OTHER);
+                backend_reads_request(&mut mux, &mut other, "/other");
+                other
+            });
+
+            assert!(
+                !mux.shutting_down(),
+                "{case}: the client was told nothing yet"
+            );
+            let last_stream = if other_in_flight { 3u32 } else { 1 };
+            // The final GOAWAY names the last stream: the drain is over.
+            let ended = |received: &[u8]| {
+                h2_frames(received).iter().any(|&(kind, _, _, payload)| {
+                    kind == 7 && payload.starts_with(&last_stream.to_be_bytes())
+                })
+            };
+            let mut received = Vec::new();
+            let mut stopped = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stopped && !ended(&received) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: the drain must end, got {:?}",
+                    h2_frames(&received)
+                );
+                // The client goes on with its upload.
+                let _ = client.write(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'u']);
+                std::thread::sleep(Duration::from_millis(1));
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                let (result, _) = counted_ready_pass(&mut mux);
+                stopped = result == SessionResult::Close || mux.shutting_down();
+                drain_into(&mut client, &mut received);
+                if !h2_reset_codes(&received, 1).is_empty()
+                    && let Some(mut other) = other.take()
+                {
+                    deliver_to_backend(&mut mux, OTHER, &mut other, NO_BODY);
+                }
+            }
+            assert_eq!(
+                h2_reset_codes(&received, 1),
+                [H2Error::NoError as u32],
+                "{case}: the client keeps the rest of its request, without error: {:?}",
+                h2_frames(&received)
+            );
+            assert_eq!(
+                h2_stream_ended(&received, 3),
+                other_in_flight,
+                "{case}: the other request has its response: {:?}",
+                h2_frames(&received)
+            );
+            assert!(
+                ended(&received),
+                "{case}: the drain ends with the final GOAWAY: {:?}",
+                h2_frames(&received)
+            );
+        }
+    }
+
     /// The rest of an upload that is already answered is read and dropped: it
     /// moves nothing out. A client that sends it in small frames, thousands of
     /// which wait in its socket, gives a pass more to read than the loop budget
@@ -13229,42 +13373,7 @@ mod tests {
             .set_send_buffer_size(4 << 20)
             .expect("the client send buffer must be settable");
 
-        // A request whose body is still to come: END_HEADERS alone.
-        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
-        let mut upload = h2_get_frame(&mut encoder, 1, b"/upload");
-        upload[4] = parser::FLAG_END_HEADERS;
-        let slots = read_h2_requests(&mut mux, &mut front_peer, &upload, 1);
-        let backend_token = Token(1);
-        let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend_token);
-        backend_reads_request(&mut mux, &mut back_peer, "/upload");
-
-        // The backend answers without waiting for the body, and closes: there
-        // is no one left to send the rest to.
-        back_peer
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .expect("the backend must be able to answer");
-        drop(back_peer);
-        let mut received = Vec::new();
-        for _ in 0..2000 {
-            let Some(backend) = mux.router.backends.get_mut(&backend_token) else {
-                break;
-            };
-            backend
-                .readiness_mut()
-                .event
-                .insert(Ready::READABLE | Ready::HUP);
-            ready_pass(&mut mux);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            mux.router.backends.is_empty(),
-            "premise: the backend is gone"
-        );
-        drain_into(&mut front_peer, &mut received);
-        assert!(
-            h2_stream_ended(&received, 1) && h2_stream_data(&received, 1) == b"ok",
-            "premise: the client has its whole response"
-        );
+        let (mut encoder, _backend) = answered_upload(&mut mux, &mut front_peer, true);
         let bytes_out = mux.context.stream_bytes_out;
 
         // The client had sent all of its body before it read the response.

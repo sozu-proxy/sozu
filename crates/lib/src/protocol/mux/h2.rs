@@ -576,6 +576,12 @@ fn waits_for_window(kawa: &GenericHttpStream, window: i32) -> bool {
     }
 }
 
+/// Whether the client was sent the whole response of `stream`. Its request
+/// may still be on its way.
+fn is_answered(stream: &Stream) -> bool {
+    kawa::response::holds_whole_response(&stream.back) && stream.back.is_completed()
+}
+
 /// Iteration core of [`any_stream_has_pending_back`], split out so the
 /// invariant-16 dispatch is unit-testable without a full [`Stream`] fixture
 /// (the existing test module only covers `H2FloodDetector`).
@@ -5621,6 +5627,40 @@ impl ConnectionH2 {
         // Writable arming is already done by enqueue_rst -> arm_writable in
         // the loop above; the trailing pair was redundant after the chokepoint
         // routing landed.
+    }
+
+    /// Tell the client to keep what it has not sent of the requests that are
+    /// answered: RST_STREAM(NO_ERROR) behind a complete response (RFC 9113
+    /// §8.1). The write pass that sends it retires the stream
+    /// ([`Self::try_recycle_server_stream`]), and what the client sent before
+    /// it read it is ignored (§5.1).
+    ///
+    /// For a drain, which does not wait for the rest of an upload the backend
+    /// took and answered. It does wait for the one a response still depends
+    /// on, and until the backend has all that was received so far.
+    pub(super) fn refuse_the_rest_of_answered_requests(&mut self, streams: &[Stream]) {
+        let answered: Vec<StreamId> = self
+            .stream_table
+            .streams()
+            .iter()
+            .filter(|&(&stream_id, &gid)| {
+                let stream = &streams[gid];
+                !stream.front_received_end_of_stream
+                    && matches!(stream.state, StreamState::Linked(_) | StreamState::Unlinked)
+                    && is_answered(stream)
+                    && stream.front.consumed
+                    && stream.front.storage.is_empty()
+                    && stream.front.is_completed()
+                    && !self.stream_table.was_reset_locally(stream_id)
+            })
+            .map(|(&stream_id, _)| stream_id)
+            .collect();
+        for stream_id in answered {
+            // Like the reaper of idle streams, best effort: a local reset
+            // trips no flood cap, and `flush_pending_control_frames` escalates
+            // a queue that overflows.
+            let _ = self.enqueue_rst(stream_id, H2Error::NoError, RstOrigin::Local);
+        }
     }
 
     /// Queue a `RST_STREAM` frame for serialisation by

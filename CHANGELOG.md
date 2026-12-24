@@ -389,6 +389,12 @@
 
 - An HTTP/2 client that stops sending while a response waits for one of its flow-control windows has its connection closed at once. No `WINDOW_UPDATE` can follow, so the rest of that response could never leave; Sōzu kept the connection, its buffers and its connection to the backend until a timeout. The client's other requests, if Sōzu received them whole, are still answered first.
 
+<!-- changelog-slot:no-error-behind-a-complete-response -->
+
+### Fixed
+
+- An HTTP/2 client that is still sending a request when it has the whole response keeps that response from a worker that is stopping too, that of an upgrade included. Sōzu does not wait for the rest of such a request. It now says so with `RST_STREAM(NO_ERROR)`, as RFC 9113 §8.1 has it. It used to say nothing, then to answer each frame the client went on sending with `RST_STREAM(STREAM_CLOSED)`: an error, for which a client may report a failure instead of the page that refused its upload. With no other request on the connection, and a backend that closed behind its response, Sōzu closed under the upload, which could cost the client the end of that response.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

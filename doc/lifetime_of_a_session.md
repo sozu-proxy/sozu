@@ -1216,6 +1216,10 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   that awaits its backend link (`StreamState::Link`,
   [#1647](https://github.com/sozu-proxy/sozu/issues/1647)); when they have
   drained, the final GOAWAY carries the real `last_stream_id` (RFC 9113 §6.8).
+  A request that is answered while its client is still sending it does not hold
+  the session: `ConnectionH2::refuse_the_rest_of_answered_requests` ends its
+  stream with `RST_STREAM(NO_ERROR)`, which leaves the client its response
+  (RFC 9113 §8.1).
   The `h2_graceful_shutdown_deadline_seconds` budget (5 s by default, `0` for
   no bound of its own) bounds the wait. When it elapses, the session is not
   closed silently: `ConnectionH2::goaway_before_forced_close` queues a final

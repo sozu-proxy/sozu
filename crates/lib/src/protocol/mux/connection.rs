@@ -588,6 +588,22 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// Whether an HTTP/2 connection still has RST_STREAM frames to send.
+    pub(super) fn has_pending_control_write(&self) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.has_pending_control_write(),
+        }
+    }
+
+    /// [`h2::ConnectionH2::refuse_the_rest_of_answered_requests`]. An
+    /// HTTP/1.1 connection closes instead, with a linger.
+    pub(super) fn refuse_the_rest_of_answered_requests(&mut self, streams: &[Stream]) {
+        if let Connection::H2(c) = self {
+            c.core.refuse_the_rest_of_answered_requests(streams);
+        }
+    }
+
     /// Whether the response of `stream` waits for the client to open an
     /// HTTP/2 window ([`h2::ConnectionH2::waits_for_window`]).
     pub(super) fn waits_for_window(&self, stream: &Stream) -> bool {

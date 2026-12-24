@@ -2370,16 +2370,24 @@ shutdown or listener reload. It:
    already-draining path, which never reaches `graceful_goaway`. Without that
    unconditional refresh a silent draining session would freeze `now` at its
    last `ready()` pass and the budget would never expire.
-4. Marks `front_received_end_of_stream` on streams whose response is complete
-   and written, and whose request, forwarded so far, may still be uploading:
-   the backend answered it, and nobody waits for the rest. A stream whose
-   response is still to come is not marked: the next DATA frame would find a
-   half-closed stream and be refused with RST_STREAM(STREAM_CLOSED), and the
-   upload cut in the middle of the drain. Pinned by
-   `test_a_drain_lets_a_slow_h2_upload_finish`.
+4. Resets with NO_ERROR the streams whose response is complete and written, and
+   whose request, forwarded so far, may still be uploading
+   (`ConnectionH2::refuse_the_rest_of_answered_requests`, `h2.rs`): the backend
+   answered it, and nobody waits for the rest. RFC 9113 §8.1 has that code
+   behind a complete response, so the client keeps the response. The write pass
+   that sends the reset retires the stream, and what the client still sends on
+   it is ignored. The drain used to retire such a stream without a word: the
+   next DATA frame found a closed stream and was refused with
+   RST_STREAM(STREAM_CLOSED), an error for a request the client had the
+   response to. Pinned by
+   `a_drain_refuses_the_rest_of_an_answered_upload_without_error` and
+   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A stream whose
+   response is still to come is left alone: the upload would be cut in the
+   middle of the drain. Pinned by `test_a_drain_lets_a_slow_h2_upload_finish`.
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,
-   and, on an H2 frontend, no peer header block is in progress and no stream
-   awaits its link (`StreamState::Link`) — invariant 31.
+   and, on an H2 frontend, no peer header block is in progress, no stream
+   awaits its link (`StreamState::Link`) — invariant 31 — and no RST_STREAM
+   waits to be sent (`ConnectionH2::has_pending_control_write`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which
