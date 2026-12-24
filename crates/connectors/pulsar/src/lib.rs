@@ -34,7 +34,7 @@ use tracing::{error, info};
 use crate::svc::{
     config::{self, ConnectorConfiguration},
     http,
-    logging::{self, LoggingInitGuard},
+    logging::{self, Output},
     messaging,
 };
 
@@ -79,28 +79,23 @@ async fn terminate() -> std::io::Result<()> {
 /// Owns its tokio runtime, so a caller that must stay free of `async fn` —
 /// `crates/bin/`, for `sozu connector pulsar` (#2002) — only parses arguments and
 /// calls this. The standalone `sozu-pulsar-connector` binary calls it too, so
-/// there is one implementation rather than two that drift.
-pub fn run(config_path: Option<PathBuf>, verbosity: usize) -> Result<(), Error> {
+/// there is one implementation rather than two that drift. `output` is what
+/// differs: the first has the logger of Sōzu, the second none of its own.
+pub fn run(config_path: Option<PathBuf>, output: Output) -> Result<(), Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(Error::Runtime)?
-        .block_on(consume(config_path, verbosity))
+        .block_on(consume(config_path, output))
 }
 
-async fn consume(config_path: Option<PathBuf>, verbosity: usize) -> Result<(), Error> {
+async fn consume(config_path: Option<PathBuf>, output: Output) -> Result<(), Error> {
     let config = Arc::new(match config_path {
         Some(path) => ConnectorConfiguration::try_from(path).map_err(Error::Configuration)?,
         None => ConnectorConfiguration::try_new().map_err(Error::Configuration)?,
     });
 
-    let _guard = match &config.sentry {
-        Some(sentry_ctx) => logging::initialize_with_sentry(verbosity, sentry_ctx.to_owned())
-            .map_err(Error::Logging)?,
-        None => logging::initialize(verbosity)
-            .map(|_| LoggingInitGuard::default())
-            .map_err(Error::Logging)?,
-    };
+    let _guard = logging::start(output, config.sentry.to_owned()).map_err(Error::Logging)?;
 
     info!(
         path = config.sozu.configuration.display().to_string(),

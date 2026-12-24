@@ -239,7 +239,9 @@ write that directory can make Sōzu append its log to another file.
 The `sozu` commands (`sozu status`, `sozu state save`, …) never open these
 targets: a command writes its own log lines to its standard output, at
 `log_level`. `sozu connector pulsar` and `sozu exporter pulsar` run as
-services and do use them.
+services and do use them, with `--json` too. Their errors, warnings and
+information lines go there as `log_level` says; their debug and trace lines are
+never written, even with `log_level = "trace"`.
 
 `sozu config check` reads the two targets without opening them, so it creates
 no file and connects to no collector. It tells what the proxy will do at its
