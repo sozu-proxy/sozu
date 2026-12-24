@@ -120,6 +120,7 @@ jobs:
           - {harness: metrics_lease_sim, knob: METRICS_LEASE, seeds: 4096, steps: 1200}
           - {harness: backend_selection_sim, knob: BACKEND_SELECTION, seeds: 8192, steps: 400}
           - {harness: mutable_commands_simulation, knob: MUTABLE_COMMANDS, seeds: 1024, steps: 100}
+          - {harness: timer_walk, knob: TIMER, seeds: 16384, steps: 600}
     # Every value goes through an env var, the safe pattern for the inputs.
     env:
       HARNESS: ${{ matrix.harness }}

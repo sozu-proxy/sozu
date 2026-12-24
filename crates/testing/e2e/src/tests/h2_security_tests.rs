@@ -42,16 +42,17 @@
 //! - CONTINUATION without preceding HEADERS (RFC 9113 §6.10)
 //! - Padded DATA frame body integrity + flow-control credit accounting (RFC 9113 §6.1, §6.9)
 //! - Stream errors reset one stream and spare the others (RFC 9113 §5.1, §5.4.2, §6.3, §8.1.1)
+//! - A refused SETTINGS_MAX_FRAME_SIZE is never used to write (RFC 9113 §6.5.2)
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use http_body_util::BodyExt;
@@ -64,20 +65,23 @@ use sozu_command_lib::{
 };
 
 use super::h2_utils::{
-    H2_ERROR_ENHANCE_YOUR_CALM, H2_ERROR_FRAME_SIZE_ERROR, H2_ERROR_PROTOCOL_ERROR,
-    H2_ERROR_REFUSED_STREAM, H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_HEADERS,
-    H2_FRAME_SETTINGS, H2Frame, collect_response_frames, contains_goaway,
+    H2_CLIENT_PREFACE, H2_ERROR_ENHANCE_YOUR_CALM, H2_ERROR_FRAME_SIZE_ERROR,
+    H2_ERROR_PROTOCOL_ERROR, H2_ERROR_REFUSED_STREAM, H2_FLAG_END_STREAM, H2_FRAME_DATA,
+    H2_FRAME_GOAWAY, H2_FRAME_HEADERS, H2_FRAME_SETTINGS, H2Frame, advance_one_frame,
+    collect_response_frames, connect_with_small_receive_buffer, contains_goaway,
     contains_goaway_with_error, contains_headers_response, contains_rst_stream,
     contains_rst_stream_with_error, extract_rst_streams, goaway_error_code, h2_handshake,
     h2_handshake_with_initial_window, log_frames, parse_h2_frames, raw_h2_connection,
-    read_all_available, rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test,
-    stream_status_matches, teardown, verify_sozu_alive,
+    raw_h2_connection_over, read_all_available, rejected_with_goaway_or_rst,
+    setup_h2_listener_only, setup_h2_test, stream_status_matches, teardown, verify_sozu_alive,
 };
 use crate::{
     mock::{
         aggregator::SimpleAggregator,
         async_backend::BackendHandle as AsyncBackend,
-        https_client::{build_h2_client, resolve_post_request, resolve_request},
+        https_client::{
+            build_h2_client, resolve_post_request, resolve_request, resolve_request_timeout,
+        },
     },
     port_registry::bind_std_listener,
     sozu::worker::Worker,
@@ -4145,6 +4149,265 @@ fn e2e_h2_flood_settings_entries_cap() {
             3,
             "H2 flood: SETTINGS frame with > 64 entries \u{2192} FRAME_SIZE_ERROR",
             try_h2_flood_settings_entries_cap
+        ),
+        State::Success
+    );
+}
+
+// ----------------------------------------------------------------------------
+// A refused SETTINGS_MAX_FRAME_SIZE is never used to write
+// ----------------------------------------------------------------------------
+
+/// Field block of `GET https://localhost{path}`, with `priority: u=0` when
+/// `urgent`.
+fn get_header_block(path: &str, urgent: bool) -> Vec<u8> {
+    let mut block = vec![
+        0x82, // :method GET (static index 2)
+        0x87, // :scheme https (static index 7)
+    ];
+    // :path, name at static index 4, literal value, not indexed.
+    block.extend([0x04, path.len() as u8]);
+    block.extend_from_slice(path.as_bytes());
+    // :authority, name at static index 1, literal value, not indexed.
+    block.extend([0x01, 9]);
+    block.extend_from_slice(b"localhost");
+    if urgent {
+        block.extend([0x00, 8]);
+        block.extend_from_slice(b"priority");
+        block.push(3);
+        block.extend_from_slice(b"u=0");
+    }
+    block
+}
+
+/// HTTP/1.1 backend, one thread per connection: 8 MiB on `/big`, `pong` on
+/// any other path. Returns its stop flag and how many `pong` it has written.
+fn spawn_big_and_small_backend(address: SocketAddr) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let pongs = Arc::new(AtomicUsize::new(0));
+    let listener = bind_std_listener(address, "big and small backend");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let (stopped, written) = (stop.clone(), pongs.clone());
+    thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let written = written.clone();
+            thread::spawn(move || {
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(20))).ok();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                    if !request.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    let big = request.starts_with(b"GET /big ");
+                    request.clear();
+                    let body = if big {
+                        vec![b'z'; 8 * 1024 * 1024]
+                    } else {
+                        b"pong".to_vec()
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if stream.write_all(head.as_bytes()).is_err()
+                        || stream.write_all(&body).is_err()
+                    {
+                        return;
+                    }
+                    if !big {
+                        written.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    (stop, pongs)
+}
+
+/// Read frames until one makes `done` true. False when the connection ends or
+/// `timeout` passes before that. What follows that frame stays in `carry`.
+fn read_frames_until(
+    stream: &mut impl Read,
+    carry: &mut Vec<u8>,
+    timeout: Duration,
+    mut done: impl FnMut(&(u8, u8, u32, Vec<u8>)) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        while let Some(frame) = advance_one_frame(carry) {
+            if done(&frame) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => carry.extend_from_slice(&buf[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// What a client saw that left a large response unread, then sent
+/// `SETTINGS_MAX_FRAME_SIZE = 0`.
+#[derive(Debug)]
+struct RefusedFrameSize {
+    /// The head of the large response came.
+    answered: bool,
+    /// The backend answered the second request while the client was not
+    /// reading.
+    waiting: bool,
+    /// Error code of the GOAWAY.
+    error_code: Option<u32>,
+    /// The head of the second response came behind the GOAWAY: the pass that
+    /// ends the parked response wrote it, after the refusal.
+    resumed: bool,
+}
+
+/// Stop reading a large response, ask for a second one whose head then waits,
+/// send `SETTINGS_MAX_FRAME_SIZE = 0`, and read again. The second request has
+/// the highest urgency, so that its head is the first thing a pass writes.
+///
+/// Linux grows the send buffer of a full socket when the next segment of its
+/// peer comes in. The pings use that growth up: the second request would do it
+/// otherwise, and its head would leave before the setting.
+fn refuse_a_max_frame_size(front_address: SocketAddr, pongs: &AtomicUsize) -> RefusedFrameSize {
+    let tcp = connect_with_small_receive_buffer(front_address);
+    let mut tls = raw_h2_connection_over(tcp, "localhost");
+
+    // Windows wide open, so that only the socket holds the response back.
+    const MAX_WINDOW: u32 = 0x7FFF_FFFF;
+    let mut opening = H2_CLIENT_PREFACE.to_vec();
+    opening.extend(H2Frame::settings(&[(0x4, MAX_WINDOW)]).encode());
+    opening.extend(H2Frame::window_update(0, MAX_WINDOW - 65_535).encode());
+    opening.extend(H2Frame::headers(1, get_header_block("/big", false), true, true).encode());
+    tls.write_all(&opening).expect("the opening of the client");
+    tls.flush().expect("the opening of the client");
+
+    let mut carry = Vec::new();
+    let answered = read_frames_until(&mut tls, &mut carry, Duration::from_secs(5), |frame| {
+        frame.0 == H2_FRAME_HEADERS && frame.2 == 1
+    });
+
+    // The client stops reading, and Sōzu fills what the pings make room for.
+    thread::sleep(Duration::from_millis(300));
+    for ping in 0..3 {
+        tls.write_all(&H2Frame::ping([ping; 8]).encode())
+            .expect("a ping");
+        tls.flush().expect("a ping");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Its second response waits behind the first.
+    let already = pongs.load(Ordering::Relaxed);
+    let mut second = H2Frame::settings_ack().encode();
+    second.extend(H2Frame::headers(3, get_header_block("/small", true), true, true).encode());
+    tls.write_all(&second).expect("the second request");
+    tls.flush().expect("the second request");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pongs.load(Ordering::Relaxed) == already && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let waiting = pongs.load(Ordering::Relaxed) == already + 1;
+
+    tls.write_all(&H2Frame::settings(&[(0x5, 0)]).encode())
+        .expect("the refused SETTINGS");
+    tls.flush().expect("the refused SETTINGS");
+    thread::sleep(Duration::from_millis(200));
+
+    let mut error_code = None;
+    let resumed = read_frames_until(&mut tls, &mut carry, Duration::from_secs(10), |frame| {
+        if frame.0 == H2_FRAME_GOAWAY && frame.3.len() >= 8 {
+            error_code = Some(u32::from_be_bytes(frame.3[4..8].try_into().unwrap()));
+        }
+        error_code.is_some() && frame.0 == H2_FRAME_HEADERS && frame.2 == 3
+    });
+    RefusedFrameSize {
+        answered,
+        waiting,
+        error_code,
+        resumed,
+    }
+}
+
+/// A `SETTINGS_MAX_FRAME_SIZE` outside 2^14..=2^24-1 is a connection error
+/// (RFC 9113 §6.5.2), and Sōzu answers it with `GOAWAY(PROTOCOL_ERROR)`. It
+/// must not cut frames with that value in the meantime.
+///
+/// A connection that has sent its GOAWAY still finishes the stream a full
+/// socket parked, in a pass that also writes whatever the other streams hold.
+/// [`refuse_a_max_frame_size`] makes both happen, but the kernel decides how
+/// much a full socket still takes. If it takes the head of the second response
+/// before the setting, the client proves nothing. Another client then tries,
+/// and the next one must be served after each.
+///
+/// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`
+/// (`crates/lib/src/protocol/mux/h2.rs`), store the value before its range is
+/// checked. The worker then panics on `chunk size must be non-zero`, and the
+/// client that comes next has no answer. Verified 2026-12-24. Do not take the
+/// urgency away at the same time: the pass then starts with the body of
+/// `/big`, and writes empty DATA frames until the memory runs out.
+fn try_h2_refused_max_frame_size_is_never_used() -> State {
+    const CLIENTS: usize = 10;
+    let (mut worker, front_port, front_address) = setup_h2_listener_only("H2-REFUSED-FRAME-SIZE");
+    let back_address = create_local_address();
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "cluster_0",
+        "cluster_0-0",
+        back_address,
+        None,
+    )));
+    worker.read_to_last();
+    let (backend_stop, pongs) = spawn_big_and_small_backend(back_address);
+
+    let mut proven = false;
+    for client in 1..=CLIENTS {
+        let seen = refuse_a_max_frame_size(SocketAddr::from(front_address), &pongs);
+        let uri: hyper::Uri = format!("https://localhost:{front_port}/small")
+            .parse()
+            .unwrap();
+        let next = resolve_request_timeout(&build_h2_client(), uri, Duration::from_secs(5));
+        println!("client {client} saw {seen:?}, the next one got {next:?}");
+        let served = next.is_some_and(|(status, body)| status.is_success() && body == "pong");
+        let refused =
+            seen.answered && seen.waiting && seen.error_code == Some(H2_ERROR_PROTOCOL_ERROR);
+        proven = refused && served && seen.resumed;
+        if proven || !refused || !served {
+            break;
+        }
+    }
+
+    backend_stop.store(true, Ordering::Relaxed);
+    worker.soft_stop();
+    if worker.wait_for_server_stop() && proven {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn e2e_h2_refused_max_frame_size_is_never_used() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: a refused SETTINGS_MAX_FRAME_SIZE is never used to write",
+            try_h2_refused_max_frame_size_is_never_used
         ),
         State::Success
     );
