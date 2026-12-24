@@ -95,14 +95,13 @@ pub struct RenderConfig {
     /// Optional `--glyphs` clap override. `None` runs `GlyphMode::resolve`
     /// auto-detect against `TERM` / `LC_ALL` / `LC_CTYPE` / `LANG`.
     pub glyphs: Option<crate::cli::TopGlyphs>,
-    /// Pre-seed for `App.status`. The caller threads any
-    /// terminal-entry-time diagnostic (e.g. lease elevation failure)
-    /// through here so the renderer surfaces it on the first frame
-    /// instead of writing to `stderr` (which the alt-screen wipes).
-    pub initial_status: Option<String>,
+    /// What went wrong before the first frame (e.g. a lease that was
+    /// refused). The status bar shows it, since the alt-screen wipes what
+    /// is written to `stderr`.
+    pub startup_notes: Vec<String>,
     /// Shared status slot the lease renewer (and, in the future, the
     /// four transport collectors) push degraded-mode notes into. The
-    /// render loop drains it once per tick and feeds `App::status` so
+    /// render loop drains it once per tick into `App::set_status` so
     /// the operator sees the message on the F-key bar instead of the
     /// wiped alt-screen. See `cardinality::StatusSlot` for the type.
     pub lease_status: crate::ctl::top::cardinality::StatusSlot,
@@ -165,21 +164,17 @@ pub fn run(
     let (skin, skin_status) = Skin::resolve(cfg.skin.as_deref());
     let glyphs = GlyphMode::resolve(cfg.glyphs);
     app.glyphs = glyphs;
-    // Status-bar precedence: an `--skin` parse failure is a direct
-    // response to the operator's explicit override and overrides the
-    // pre-seeded lease diagnostic; otherwise the lease-elevation note
-    // wins. Either way we never reach `enable_raw_mode` without a
-    // chance to surface the message on frame one.
-    // Precedence: skin status > lease-elevation note > signal-handler
-    // diagnostic. Status-bar real estate is one line; we surface the
-    // signal-handler issue only when nothing more operator-relevant is
-    // queued.
-    if let Some(msg) = skin_status {
-        app.status = msg;
-    } else if let Some(msg) = cfg.initial_status {
-        app.status = msg;
-    } else if let Some(msg) = signal_handler_status {
-        app.status = msg;
+    // The status bar is one line and a narrow terminal cuts it, so what
+    // answers an option of the operator comes first, and what costs nothing
+    // to miss comes last.
+    let notes: Vec<String> = skin_status
+        .into_iter()
+        .chain(cfg.startup_notes)
+        .chain(crate::ctl::top::cardinality::take_status(&cfg.lease_status))
+        .chain(signal_handler_status)
+        .collect();
+    if !notes.is_empty() {
+        app.set_status(notes.join(" · "));
     }
 
     let _guard = if snapshot_mode {
@@ -236,8 +231,7 @@ pub fn run(
         // operator sees the resulting message on the F-key bar instead
         // of the wiped alt-screen.
         if let Some(msg) = crate::ctl::top::cardinality::take_status(&cfg.lease_status) {
-            app.status = msg;
-            app.mark_dirty();
+            app.set_status(msg);
         }
 
         // Poll for input or sleep until the next frame is due, which also
@@ -268,8 +262,11 @@ pub fn run(
         // something to draw. Synchronized output wraps the draw to give tmux
         // a single atomic frame.
         if frame_clock.due(Instant::now()) {
-            // Before the dirty check: a pulse that ends is a change to draw.
-            app.tick_pulses(Instant::now());
+            // Before the dirty check: a pulse or a message that ends is a
+            // change to draw.
+            let now = Instant::now();
+            app.tick_pulses(now);
+            app.tick_notice(now);
             // Dirty-gate: skip the synchronized-update + draw when nothing
             // visible changed. `take_dirty` is read-and-clear so the flag
             // won't strand for the next frame.
@@ -337,6 +334,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.help_visible = false;
             app.mark_dirty();
         }
+        KeyCode::Esc if app.notice().is_some() => app.dismiss_notice(),
         KeyCode::Char('?') | KeyCode::F(1) => {
             app.help_visible = !app.help_visible;
             app.mark_dirty();
@@ -687,27 +685,59 @@ fn draw_fkey_bar(f: &mut ratatui::Frame<'_>, area: Rect, app: &App, skin: &Skin)
         spans.push(Span::styled(format!(" {a} "), skin.fkey_action()));
     }
     spans.push(Span::raw("  "));
-    if let Some(err) = app.palette_error.as_ref() {
-        spans.push(Span::styled(
-            format!(" {err} "),
-            Style::default().fg(skin.hot).add_modifier(Modifier::BOLD),
-        ));
+    spans.push(Span::styled(
+        " : palette ",
+        Style::default()
+            .fg(skin.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    // The strip is wider than a common terminal: what changes gets its own
+    // columns on the right, and the strip what remains.
+    let right = right_of_the_bar(app, skin, area.width);
+    let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
+    let [strip, side] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(spans)), strip);
+    f.render_widget(Paragraph::new(right), side);
+}
+
+/// The right-hand end of the function-key bar: the message of
+/// [`App::notice`], else the sort column of a pane that sorts, else nothing.
+/// At most `width - 1` columns, the ellipsis of a message cut short included.
+fn right_of_the_bar(app: &App, skin: &Skin, width: u16) -> Line<'static> {
+    let Some(notice) = app.notice() else {
+        let label = match app.active_tab {
+            ActiveTab::Clusters => app.cluster_sort.label(),
+            ActiveTab::Backends => app.backend_sort.label(),
+            _ => return Line::default(),
+        };
+        return Line::styled(
+            format!(" sort: {label} "),
+            Style::default()
+                .fg(skin.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+    };
+
+    let color = if app.palette_error.is_some() {
+        skin.hot
     } else {
-        spans.push(Span::styled(
-            " : palette ",
-            Style::default()
-                .fg(skin.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" sort: {} ", app.cluster_sort.label()),
-            Style::default()
-                .fg(skin.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
+        skin.warm
+    };
+    // One column for the strip and one on each side of the message, which may
+    // quote a file or the answer of another process.
+    let room = usize::from(width).saturating_sub(3);
+    let printable = |c: char| if c.is_control() { ' ' } else { c };
+    let mut text: String = notice.chars().map(printable).take(room).collect();
+    if notice.chars().nth(room).is_some() || Span::raw(text.as_str()).width() > room {
+        while Span::raw(text.as_str()).width() >= room && text.pop().is_some() {}
+        text.push('…');
     }
-    let para = Paragraph::new(Line::from(spans)).alignment(Alignment::Left);
-    f.render_widget(para, area);
+    Line::styled(
+        format!(" {text} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )
 }
 
 fn draw_palette(f: &mut ratatui::Frame<'_>, area: Rect, app: &App, skin: &Skin) {
@@ -911,6 +941,18 @@ mod tests {
         handle_key(&mut app, press(KeyCode::Esc));
         assert!(!app.help_visible, "Esc must never open the help overlay");
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_removes_the_message_of_the_status_bar() {
+        let mut app = settled_app();
+        app.set_status("no lease".to_owned());
+        app.help_visible = true;
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert_eq!(app.notice(), Some("no lease"), "the help closes first");
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert_eq!(app.notice(), None);
+        assert!(app.take_dirty(), "removing it must repaint the frame");
     }
 
     #[test]

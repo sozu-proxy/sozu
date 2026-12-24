@@ -63,8 +63,8 @@ use super::CtlError;
 
 /// Shared status slot used by background threads (renewer, transport
 /// collectors) to surface error / degraded-mode notes to the operator.
-/// The render loop drains it once per tick and copies the most recent
-/// message into `App::status` so the F-key bar shows it on the next
+/// The render loop drains it once per tick and hands the most recent
+/// message to `App::set_status` so the F-key bar shows it on the next
 /// frame. Wrapped in `Arc<Mutex<...>>` because the writers (background
 /// threads) and the reader (render-loop thread) live in different
 /// scheduling contexts; contention is rare (one write on error, one
@@ -354,7 +354,8 @@ fn spawn_owner(
                                 publish_status(
                                     &status,
                                     format!(
-                                        "renewer dropped: {e}; cardinality lapses in ≤ {ttl_seconds}s"
+                                        "metric detail lease not renewed, ends within {ttl_seconds} s: {}",
+                                        why(&e)
                                     ),
                                 );
                                 return;
@@ -468,6 +469,15 @@ fn send_set_detail(
     }
 }
 
+/// What to show in the status bar for `error`. It has a few dozen columns, and
+/// an answer of the main process tells enough with its message.
+pub(super) fn why(error: &CtlError) -> String {
+    match error {
+        CtlError::WrongResponse(answer) => answer.message.to_owned(),
+        other => other.to_string(),
+    }
+}
+
 fn some_worker_did_it(answer: &Response) -> bool {
     matches!(
         &answer.content,
@@ -496,8 +506,7 @@ fn some_worker_did_it(answer: &Response) -> bool {
 ///
 /// On total entropy failure (`getrandom` returned `-1` AND the
 /// `/dev/urandom` read failed) the function falls back to
-/// `SystemTime::now().subsec_nanos()` and the caller observes the
-/// degraded mode via the `app.status` line surfaced by `DetailGuard`.
+/// `SystemTime::now().subsec_nanos()`.
 /// Cryptographic strength is not required — the value only needs to be
 /// unguessable enough to avoid lease-id collisions across concurrent
 /// `sozu top` instances on the same host.
@@ -709,6 +718,8 @@ mod tests {
                 matches!(outcome, Err(CtlError::WrongResponse(_))),
                 "{outcome:?}"
             );
+            let error = outcome.expect_err("checked above");
+            assert_eq!(why(&error), "0: OK, 1: unknown request type");
         }
     }
 }

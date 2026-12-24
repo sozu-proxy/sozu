@@ -28,7 +28,7 @@ use sozu_command_lib::proto::command::{
 };
 use sozu_lib::metrics::names;
 
-use super::app::{App, SPARKLINE_DEPTH};
+use super::app::{ActiveTab, App, SPARKLINE_DEPTH};
 use super::panes;
 use super::render;
 use super::theme::Skin;
@@ -591,4 +591,81 @@ fn snapshot_help_overlay_80x24() {
     let mut app = fixture_app();
     app.help_visible = true;
     insta::assert_snapshot!(render_frame(80, 24, &app));
+}
+
+// ── Status bar (last line of the full frame) ──────────────────────────
+
+fn last_line(width: u16, app: &App) -> String {
+    let out = render_frame(width, 24, app);
+    out.lines().last().expect("at least one line").to_owned()
+}
+
+#[test]
+fn the_status_bar_shows_what_the_operator_should_know() {
+    let mut app = fixture_app();
+    let quiet = last_line(80, &app);
+    app.set_status("skin `x` not found; using default".to_owned());
+    for width in [80, 120, 200] {
+        let line = last_line(width, &app);
+        assert!(line.contains("skin `x` not found; using default"), "{line}");
+        assert!(line.contains("F1  Help"), "the keys keep the left: {line}");
+    }
+    app.dismiss_notice();
+    assert_eq!(last_line(80, &app), quiet);
+}
+
+#[test]
+fn an_unknown_palette_command_shows_at_80_columns_and_before_the_status() {
+    let mut app = fixture_app();
+    app.set_status("no lease".to_owned());
+    app.open_palette();
+    app.palette_input = tui_input::Input::new("nope".to_owned());
+    app.apply_palette();
+    let line = last_line(80, &app);
+    assert!(line.contains("unknown command: :nope"), "{line}");
+    assert!(!line.contains("no lease"), "{line}");
+}
+
+/// The message may quote a file or another process: it keeps to its line, to
+/// the width of the terminal and to printable characters.
+#[test]
+fn a_message_that_does_not_fit_is_cut() {
+    let mut app = fixture_app();
+    app.set_status(format!("first\nsecond\u{1b}[31m {}", "宽".repeat(300)));
+    for width in [0u16, 1, 2, 3, 4, 5, 20, 80, 81, 200] {
+        let out = render_frame(width.max(1), 24, &app);
+        let line = out.lines().last().expect("at least one line");
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        if width >= 20 {
+            assert!(line.contains("first second"), "{line:?}");
+            assert!(line.trim_end().ends_with('…'), "{line:?}");
+        }
+    }
+}
+
+/// The bar names the sort column of the pane on the screen, and none on a pane
+/// that does not sort.
+#[test]
+fn the_status_bar_names_the_sort_column_of_the_active_pane() {
+    let mut app = fixture_app();
+    app.backend_sort = app.backend_sort.cycle();
+    assert_ne!(app.backend_sort.label(), app.cluster_sort.label());
+    for width in [80, 140] {
+        for (tab, label) in [
+            (ActiveTab::Clusters, Some(app.cluster_sort.label())),
+            (ActiveTab::Backends, Some(app.backend_sort.label())),
+            (ActiveTab::Overview, None),
+            (ActiveTab::H2, None),
+        ] {
+            app.active_tab = tab;
+            let line = last_line(width, &app);
+            match label {
+                Some(label) => assert!(
+                    line.trim_end().ends_with(&format!("sort: {label}")),
+                    "{tab:?} at {width}: {line}"
+                ),
+                None => assert!(!line.contains("sort: "), "{tab:?} at {width}: {line}"),
+            }
+        }
+    }
 }

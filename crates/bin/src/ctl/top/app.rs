@@ -44,6 +44,9 @@ pub const EVENT_RING_DEPTH: usize = 200;
 /// transition, and how long the row of one that is gone stays in its table.
 pub const PULSE_DURATION: Duration = Duration::from_secs(4);
 
+/// How long a message stays in the status bar, unless `Esc` removes it first.
+pub const NOTICE_DURATION: Duration = Duration::from_secs(10);
+
 /// Top-level pane selector mirrored to numbered tabs at the top of the
 /// screen. Numbers match the keymap (`1 OVERVIEW`, `2 CLUSTERS`, …) so
 /// muscle memory from hatop / btop / k9s carries over.
@@ -570,7 +573,12 @@ pub struct App {
     /// Polled every 30 s — cert mutations flow through the EVENTS pane
     /// in real time, so the slow refresh is fine for the inventory view.
     pub last_certs: Option<CertsSnapshot>,
-    pub status: String,
+    /// What the operator should know, for instance a skin that does not load
+    /// or a poll that fails; empty when there is nothing. See
+    /// [`App::notice`].
+    status: String,
+    /// When the message returned by [`App::notice`] was first on the screen.
+    notice_since: Option<Instant>,
     pub should_quit: bool,
     pub help_visible: bool,
     /// Cluster-table sort column. Default surfaces unhealthy/error-rate
@@ -705,6 +713,7 @@ impl App {
             last_listeners: None,
             last_certs: None,
             status: String::new(),
+            notice_since: None,
             should_quit: false,
             help_visible: false,
             cluster_sort: ClusterSortKey::ErrorRate,
@@ -732,12 +741,50 @@ impl App {
         std::mem::replace(&mut self.is_dirty, false)
     }
 
-    /// Force the next frame to redraw. Used by the render loop when it
-    /// drains an out-of-band status message (renewer error) into
-    /// `App::status` and the operator needs the F-key bar repainted on
-    /// the next tick even though no snapshot landed.
+    /// Force the next frame to redraw, even though no snapshot landed.
     pub fn mark_dirty(&mut self) {
         self.is_dirty = true;
+    }
+
+    /// The message to show in the status bar: the error of the palette, which
+    /// answers what the operator just typed, else the status.
+    pub fn notice(&self) -> Option<&str> {
+        let status = (!self.status.is_empty()).then_some(self.status.as_str());
+        self.palette_error.as_deref().or(status)
+    }
+
+    /// Show `message` in the status bar, in place of the previous one. The same
+    /// message again starts its time again: a failure that lasts stays on the
+    /// screen.
+    pub fn set_status(&mut self, message: String) {
+        self.status = message;
+        if self.palette_error.is_none() {
+            self.notice_since = None;
+        }
+        self.is_dirty = true;
+    }
+
+    /// Remove the message of the status bar. A status that waited behind the
+    /// error of the palette takes its place.
+    pub fn dismiss_notice(&mut self) {
+        if self.palette_error.take().is_none() {
+            self.status.clear();
+        }
+        self.notice_since = None;
+        self.is_dirty = true;
+    }
+
+    /// Remove the message of the status bar once it has been there for
+    /// [`NOTICE_DURATION`]. Called by the render loop at every frame. The time
+    /// does not run while the palette covers the bar.
+    pub fn tick_notice(&mut self, now: Instant) {
+        if self.palette_open || self.notice().is_none() {
+            return;
+        }
+        let since = *self.notice_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= NOTICE_DURATION {
+            self.dismiss_notice();
+        }
     }
 
     /// Fold an inbound transport `Snapshot` into the ring buffers. Called by
@@ -1057,6 +1104,7 @@ impl App {
         self.palette_open = true;
         self.palette_input = tui_input::Input::default();
         self.palette_error = None;
+        self.notice_since = None;
         self.is_dirty = true;
     }
 
@@ -1095,6 +1143,7 @@ impl App {
                 "" => {} // empty command — just close the palette
                 other => {
                     self.palette_error = Some(format!("unknown command: :{other}"));
+                    self.notice_since = None;
                     self.palette_open = false;
                     // Clear the input on the unknown-command path too so
                     // the next `:` keypress opens a fresh palette rather
@@ -1676,6 +1725,56 @@ mod tests {
             Some(PulseKind::WentDown),
             "it is still down"
         );
+    }
+
+    #[test]
+    fn a_status_stays_for_ten_seconds() {
+        let mut app = App::new();
+        app.set_status("no lease".to_owned());
+        let shown = Instant::now();
+        app.tick_notice(shown);
+        let _ = app.take_dirty();
+
+        app.tick_notice(shown + Duration::from_millis(9_900));
+        assert_eq!(app.notice(), Some("no lease"));
+        assert!(!app.take_dirty(), "nothing changed on the screen");
+        app.tick_notice(shown + NOTICE_DURATION);
+        assert_eq!(app.notice(), None);
+        assert!(app.take_dirty(), "the frame without the message is to draw");
+    }
+
+    #[test]
+    fn a_status_that_repeats_itself_stays() {
+        let mut app = App::new();
+        let start = Instant::now();
+        for second in 0..30 {
+            app.set_status("snapshot poll error".to_owned());
+            app.tick_notice(start + Duration::from_secs(second));
+            assert_eq!(app.notice(), Some("snapshot poll error"));
+        }
+    }
+
+    /// An error of the palette comes first, goes like any other message, and
+    /// the status behind it then has its ten seconds.
+    #[test]
+    fn a_palette_error_does_not_hide_the_status_for_good() {
+        let mut app = App::new();
+        let start = Instant::now();
+        app.set_status("no lease".to_owned());
+        app.tick_notice(start);
+        app.open_palette();
+        app.palette_input = tui_input::Input::new("nope".to_owned());
+        app.apply_palette();
+        assert_eq!(app.notice(), Some("unknown command: :nope"));
+
+        let typed = start + Duration::from_secs(5);
+        app.tick_notice(typed);
+        app.tick_notice(typed + NOTICE_DURATION);
+        assert_eq!(app.notice(), Some("no lease"));
+        app.tick_notice(typed + NOTICE_DURATION);
+        assert_eq!(app.notice(), Some("no lease"), "its time starts now");
+        app.dismiss_notice();
+        assert_eq!(app.notice(), None);
     }
 
     #[test]

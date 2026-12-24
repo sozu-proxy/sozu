@@ -81,7 +81,7 @@ scrollback and screen readers.
 | `F2` | Cycle the glyph mode (Block, Braille, TTY). |
 | `:` / `F3` / `F4` | Open the command palette. |
 | `?` / `F1` | Toggle the help overlay: a popup listing these key bindings and the palette commands, drawn over the active pane. |
-| `Esc` | Close the help overlay; with the palette open, cancel the palette first. |
+| `Esc` | Cancel the palette, else close the help overlay, else remove the message of the status bar. |
 | `q` / `Q` / `Ctrl-C` / `F10` | Quit. SIGINT / SIGTERM also restore the terminal cleanly. |
 
 The command palette (`:`) accepts `:overview`, `:cluster`, `:backend`,
@@ -94,7 +94,14 @@ window.
 The bottom function-key bar (`F1 Help · F2 Glyphs · F3 Find · F4 Filter
 · F5 Pause · F6 Sort · F7 · F8 · F9 · F10 Quit`) leaves `F7`-`F9` as
 reserved slots that do nothing yet; `F3` and `F4` both open the command
-palette. The currently active sort column appears on the right of the bar.
+palette. On CLUSTERS and BACKENDS the right of the bar names the active
+sort column.
+
+The bar is also the status bar. A message takes its right-hand part for
+10 seconds, or until `Esc`: an unknown palette command, a skin that does
+not load, a metric detail lease that was refused, a poll that failed. A
+poll that keeps failing says so at each attempt. Several messages at
+startup share the line, and a narrow terminal cuts what does not fit.
 
 ## Cardinality (`SetMetricDetail` lease)
 
