@@ -11,7 +11,7 @@
 //! routes, past Sōzu's per-frontend routing, `required_auth` and path rules,
 //! header edits and access log: h2c smuggling.
 //!
-//! `strip_h2c_upgrade` (`crates/lib/src/protocol/kawa_h1/editor.rs`) now removes the
+//! `strip_h2c_upgrade` (`crates/kawa/src/protocol/h1/connection.rs`) now removes the
 //! h2c protocol from `Upgrade`, every `HTTP2-Settings` field, and the options
 //! of `Connection` that nominated them, so the backend answers in HTTP/1.1,
 //! the fallback the h2c upgrade was designed around. `requests_upgrade`
@@ -19,8 +19,8 @@
 //! that answers 101 anyway, or an operator request-header edit that puts
 //! `Upgrade: h2c` back, gets the 502 of an unsolicited 101
 //! (`crates/testing/e2e/src/tests/h1_unsolicited_upgrade_tests.rs`), whose two-cluster probe
-//! these tests reuse. `HttpContext::on_response_headers` (same file as the
-//! strip) also refuses a 101 whose own `Upgrade` lists h2c, even to a request
+//! these tests reuse. `HttpContext::on_response_headers`
+//! (`crates/lib/src/protocol/kawa_h1/editor.rs`) also refuses a 101 whose own `Upgrade` lists h2c, even to a request
 //! that asked: a lenient spelling of h2c the strip leaves in place, or an
 //! operator edit offering h2c beside WebSocket, cannot open an h2c tunnel.
 //!
@@ -361,7 +361,7 @@ fn test_an_operator_edit_that_adds_an_h2c_upgrade_cannot_open_a_tunnel() {
     assert_refused(label, &observation);
 }
 
-/// `is_h2c_protocol` (`crates/lib/src/protocol/kawa_h1/editor.rs`) matches whole
+/// `is_h2c_protocol` (`crates/kawa/src/protocol/h1/connection.rs`) matches whole
 /// `Upgrade` elements, so a lenient spelling of h2c survives the strip and
 /// the request asks for an upgrade. A backend that reads it as h2c anyway
 /// and answers a 101 naming h2c is refused by

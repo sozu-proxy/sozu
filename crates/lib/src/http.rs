@@ -1025,14 +1025,15 @@ pub type Hostname = String;
 /// - No `Upgrade: h2c` handler, ever: Sōzu never responds `101 Switching
 ///   Protocols` with an HTTP/2 connection preface itself, and it does not
 ///   forward the upgrade either. `strip_h2c_upgrade`
-///   (`crates/lib/src/protocol/kawa_h1/editor.rs`) removes the `h2c` protocol from
+///   (`crates/kawa/src/protocol/h1/connection.rs`) removes the `h2c` protocol from
 ///   `Upgrade`, every `HTTP2-Settings` field and the `Connection` options
 ///   that nominated them, so the backend answers in HTTP/1.1; other
 ///   `Upgrade` protocols, such as `websocket`, are forwarded, and a backend
 ///   101 must name only protocols the forwarded request offered. A backend 101
 ///   to an upgrade request offering only h2c (`requests_upgrade`, same
 ///   file), or one whose own `Upgrade` lists h2c
-///   (`HttpContext::on_response_headers`, same file), is refused with a
+///   (`HttpContext::on_response_headers`,
+///   `crates/lib/src/protocol/kawa_h1/editor.rs`), is refused with a
 ///   502, because it would hand the client
 ///   connection to that backend as a raw HTTP/2 tunnel past routing (h2c
 ///   smuggling). RFC 9113 deprecates the mechanism.

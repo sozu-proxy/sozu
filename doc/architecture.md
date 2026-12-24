@@ -334,7 +334,18 @@ crates/kawa/src/protocol/h2/
                              walk over the frames they hold
 ```
 
-The multiplexer that uses it is in `sozu-lib`:
+So are the edits of an HTTP/1.1 message that RFC 9110 §7.6.1 and §7.8 ask of an
+intermediary, which `HttpContext` (`crates/lib/src/protocol/kawa_h1/editor.rs`) runs:
+
+```
+crates/kawa/src/protocol/h1/
+├── connection.rs            Connection and the fields it nominates, Upgrade, h2c strip
+├── converter.rs             Kawa → HTTP/1.1 bytes
+├── parser/                  HTTP/1.1 bytes → Kawa blocks
+└── trailers.rs              Fields a parse added to the trailer section
+```
+
+The multiplexer that uses the HTTP/2 part is in `sozu-lib`:
 
 ```
 crates/lib/src/protocol/mux/

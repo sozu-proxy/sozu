@@ -8337,7 +8337,7 @@ mod upgrade_request_tests {
     /// (h2c smuggling, RFC 9113 §3.1).
     ///
     /// TO SEE THIS RED: let `requests_upgrade`
-    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`) accept any non-empty
+    /// (`crates/kawa/src/protocol/h1/connection.rs`) accept any non-empty
     /// `Upgrade` again.
     #[test]
     fn an_operator_edit_that_adds_an_h2c_upgrade_does_not_ask_for_one() {

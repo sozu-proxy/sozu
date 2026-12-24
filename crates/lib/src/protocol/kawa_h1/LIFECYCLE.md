@@ -119,7 +119,10 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   (`editor.rs`) acts as the intermediary RFC 9110 §7.6.1 describes: every
   field a `Connection` option nominates is elided, wherever it lies, and
   `Connection` keeps only the options Sōzu acts on itself, `close`,
-  `keep-alive` and `upgrade` (`is_own_connection_option`, `editor.rs`). A
+  `keep-alive` and `upgrade` (`is_own_connection_option`, `editor.rs`). The
+  rewrite itself is `kawa::h1::connection::strip_connection_nominated_fields`
+  (`crates/kawa/src/protocol/h1/connection.rs`), which takes those options as a
+  parameter. A
   line whose options are all Sōzu's own is left as the client spelled it,
   one that loses an option is rewritten in place, and one that loses them
   all, an empty line included, is elided. Forwarded verbatim, a client's
@@ -135,7 +138,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   walk because the walk records a client `X-Forwarded-For`, `Forwarded`,
   `X-Forwarded-Proto` or `X-Forwarded-Port` and then skips synthesising
   Sōzu's own. `Host`, `Content-Length` and `Transfer-Encoding` never go on
-  a client's say-so (`survives_nomination`, `editor.rs`): only the option
+  a client's say-so (`survives_nomination`,
+  `crates/kawa/src/protocol/h1/connection.rs`): only the option
   naming them is dropped, so the framing and the authority Sōzu read are the
   ones it forwards. A nominated `Cookie` empties the cookie jar, so no
   cookie, the sticky one included, is read or forwarded. The fields named
@@ -193,7 +197,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `Mux::shutting_down_inner`, `crates/lib/src/protocol/mux/mod.rs`),
   `ConnectionH1::writable` closes the client connection after the response
   whatever the flags say, and the request announces it (sozu-proxy/sozu#1690):
-  `merge_connection_options_into_close` (`editor.rs`) elides every
+  `merge_connection_options_into_close`
+  (`crates/kawa/src/protocol/h1/connection.rs`) elides every
   `Connection` line and pushes one that lists the remaining options
   followed by a single `close`, dropping the `keep-alive` the close
   contradicts. Only Sōzu's own options remain by then: the others went
@@ -740,7 +745,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   list, so the two frontends drop the same names. Each elided H1 field
   increments `http.trailer.spoof_vector_elided`.
 - **Header-only fields.** Every field named in `TRAILER_FORBIDDEN_FIELDS`
-  (`editor.rs`), compared without case, is elided and increments
+  (`crates/kawa/src/protocol/field.rs`), compared without case, is elided and increments
   `http.trailer.forbidden_field_elided`. `pkawa::handle_trailer` reads the
   same list for an H2 request trailer block and counts each drop in
   `h2.trailer.forbidden_field_elided` (sozu-proxy/sozu#1714). RFC 9110
@@ -884,9 +889,10 @@ host, path, cluster or cookies, past routing, header editing,
 9113 §8.6).
 
 RFC 9110 §7.8 lets a server send 101 only to a request that asked to switch.
-`requests_upgrade` (`editor.rs`) decides that from the request as forwarded:
+`requests_upgrade` (`crates/kawa/src/protocol/h1/connection.rs`) decides that
+from the request as forwarded:
 it is HTTP/1.1, it carries an `Upgrade` field offering a protocol other
-than h2c (`offers_upgrade_protocol`, `editor.rs`; §2.5), and a `Connection`
+than h2c (`offers_upgrade_protocol`, same file; §2.5), and a `Connection`
 line lists the `upgrade` option, matched as a case-insensitive list token
 across every line (`kawa::field::has_list_element`). An HTTP/1.0 request
 never asks, since a server MUST ignore `Upgrade` in one (§7.8). An
@@ -910,9 +916,10 @@ speaking HTTP/1.1, and the tunnel carried the client's next requests to it
 unrouted, past `required_auth` and the deny frontends of the same backend.
 Both recording points therefore go through `HttpContext::record_upgrade_request`
 (`editor.rs`), which stores the flag and, only when it is set, the names the
-request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`:
+request's non-elided `Upgrade` lines offer, in `HttpContext::upgrade_offer`
+(`record_upgrade_offer`, `crates/kawa/src/protocol/h1/connection.rs`):
 the part of each element before any `/version`, trimmed
-(`upgrade_protocol_name`, `editor.rs`, which `is_h2c_protocol` also reads),
+(`upgrade_protocol_name`, same file, which `is_h2c_protocol` also reads),
 kept once whatever its case, in offer order, each followed by a comma. A name
 that is not a token, or h2c, is left out, since no forwarded 101 can name it;
 the request itself is still forwarded as the client wrote it. A request that
@@ -920,16 +927,16 @@ asks for nothing leaves the offer empty and allocates nothing for it. The
 offer is read from the request as forwarded, after the h2c strip and the
 shutdown merge, and again after operator edits, which can replace it;
 `HttpContext::reset` clears it with the flag and keeps its capacity.
-`switches_only_to_offered_protocols` (`editor.rs`) then requires the 101's
+`switches_only_to_offered_protocols` (same file) then requires the 101's
 `Upgrade` lines, across comma lists and several lines, to name at least one
 protocol; every element to have the form `protocol-name ["/"
 protocol-version]` with both parts tokens (`is_upgrade_protocol`,
-`editor.rs`); and its name to match a recorded one without ASCII case.
+same file); and its name to match a recorded one without ASCII case.
 Versions are not compared, so `websocket/13` answers a `WebSocket` offer and
 `SPDY/3.1` answers `SPDY/3.1`, while RFC 2817's `TLS/1.0, HTTP/1.1` to a
 `TLS/1.0` offer names `HTTP`, which was not offered, and is refused.
 
-The comparison is bounded. At most `MAX_UPGRADE_OFFER_NAMES` (`editor.rs`,
+The comparison is bounded. At most `MAX_UPGRADE_OFFER_NAMES` (same file,
 eight) distinct names are recorded, so each element of a 101's `Upgrade` costs
 at most eight comparisons, each of which `compare_no_case` ends at once on a
 length mismatch: a request and a 101 each carrying a 16 KiB `Upgrade` of
@@ -1021,12 +1028,12 @@ straight to that backend. Every stream it opened reached the backend at
 whatever authority and path it named, past the per-frontend routing,
 `required_auth` and path rules, header edits and access log: h2c smuggling.
 
-`strip_h2c_upgrade` (`editor.rs`) closes it in `on_request_headers`, just
-before the shutdown merge of §2.4, whatever the version and whether or not
+`strip_h2c_upgrade` (`crates/kawa/src/protocol/h1/connection.rs`) closes it in
+`on_request_headers`, just before the shutdown merge of §2.4, whatever the version and whether or not
 `Connection` nominates the fields:
 
 - every `HTTP2-Settings` field is elided;
-- when an `Upgrade` line lists h2c (`is_h2c_protocol`, `editor.rs`: the
+- when an `Upgrade` line lists h2c (`is_h2c_protocol`, same file: the
   protocol name before any `/version`, matched without case and with
   optional whitespace trimmed), every `Upgrade` line is elided and the
   protocols that are not h2c are pushed back in order on one line, or on
@@ -1043,7 +1050,7 @@ before the shutdown merge of §2.4, whatever the version and whether or not
   (`a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`,
   unit, in `editor.rs`).
 
-Both rebuilds go through `rebuild_list_field` (`editor.rs`), the
+Both rebuilds go through `rebuild_list_field` (same file), the
 elide-and-push of the shutdown merge (`merge_connection_options_into_close`
 uses it too). A request that offers no h2c and carries no `HTTP2-Settings` is
 left byte for byte and allocates nothing more. The backend therefore sees a

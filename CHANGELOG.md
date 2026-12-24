@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h1-connection -->
+
+### Added
+
+- `kawa::h1::connection` edits the fields of one connection in an HTTP/1.1 head: it removes what `Connection` nominates, merges its options into a `close`, reads what `Upgrade` offers and answers, and removes the `h2c` upgrade. The caller gives the connection options that it acts on itself. `kawa::h1::trailers::filter_new_trailers` leaves out trailer fields as they are parsed, `kawa::field::TRAILER_FORBIDDEN_FIELDS` lists those that a request trailer cannot carry, and `kawa::h2::parser::classify_preface` tells an HTTP/2 client from an HTTP/1.x one by its first bytes. The code was in `sozu-lib`, which still decides when to use it and what to refuse. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h2-body -->
 
 ### Added

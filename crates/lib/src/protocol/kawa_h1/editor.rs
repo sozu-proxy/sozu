@@ -15,8 +15,20 @@ use std::{
     sync::Arc,
 };
 
-use kawa::field::{
-    cmp_no_case, compare_no_case, has_list_element, is_tchar, is_token, list_elements,
+/// The names both frontends keep out of a request trailer section, beside
+/// [`TRAILER_SPOOF_VECTOR_HEADERS`]: [`HttpContext::filter_request_trailers`]
+/// elides them from an H1 chunked section, and `pkawa::handle_trailer`
+/// (`crates/lib/src/protocol/mux/pkawa.rs`) from an H2 trailer block
+/// (sozu-proxy/sozu#1714), once `kawa::h2::headers::decode_trailers` has refused
+/// the connection-specific ones as RFC 9113 §8.2.2 requires.
+pub use kawa::field::{TRAILER_FORBIDDEN_FIELDS, is_trailer_forbidden_field};
+use kawa::{
+    field::{compare_no_case, has_list_element, is_crlf_free, is_tchar, list_elements},
+    h1::connection::{
+        is_h2c_protocol, lists_field, merge_connection_options_into_close, record_upgrade_offer,
+        requests_upgrade, strip_h2c_upgrade, switches_only_to_offered_protocols,
+    },
+    h1::trailers::filter_new_trailers,
 };
 use rusty_ulid::Ulid;
 use sozu_command_lib::{
@@ -128,212 +140,6 @@ fn names_chunked_coding(response: &GenericHttpStream) -> bool {
     })
 }
 
-/// The name of `protocol`, one element of an `Upgrade` list
-/// (`protocol-name ["/" protocol-version]`, RFC 9110 §7.8): what precedes
-/// any `/`, optional whitespace trimmed. The one reading both
-/// `is_h2c_protocol` and `switches_only_to_offered_protocols` compare.
-fn upgrade_protocol_name(protocol: &[u8]) -> &[u8] {
-    protocol
-        .split(|byte| *byte == b'/')
-        .next()
-        .unwrap_or_default()
-        .trim_ascii()
-}
-
-/// Whether `protocol`, one element of an `Upgrade` list, names h2c, in
-/// any case and with any version: the cleartext HTTP/2 upgrade RFC 9113
-/// §3.1 deprecates and Sōzu never forwards (`strip_h2c_upgrade`).
-fn is_h2c_protocol(protocol: &[u8]) -> bool {
-    compare_no_case(upgrade_protocol_name(protocol), b"h2c")
-}
-
-/// Whether `protocol`, one trimmed element of an `Upgrade` list, has the
-/// RFC 9110 §7.8 form `protocol-name ["/" protocol-version]`, both parts
-/// tokens. `/` is not a `tchar`, so a second one fails the version.
-fn is_upgrade_protocol(protocol: &[u8]) -> bool {
-    match protocol.iter().position(|byte| *byte == b'/') {
-        Some(slash) => is_token(&protocol[..slash]) && is_token(&protocol[slash + 1..]),
-        None => is_token(protocol),
-    }
-}
-
-/// The most distinct protocol names `HttpContext::record_upgrade_request`
-/// keeps from one request's `Upgrade` offer, in offer order. A 101 is judged
-/// by comparing each element of its own `Upgrade` against those names
-/// (`switches_only_to_offered_protocols`), and `compare_no_case` returns at
-/// once on a length mismatch, so this bounds the work to eight comparisons
-/// per element of the 101, however long either field is: unbounded, a
-/// request and a 101 each carrying a 16 KiB `Upgrade` of one-byte names
-/// would cost some 8k × 8k comparisons. Recording dedups names the same
-/// way, so it is bounded by the same product on the request side. A
-/// protocol first named after the eighth distinct name is not recorded,
-/// and a 101 that switches to it is refused; real offers name one or two.
-const MAX_UPGRADE_OFFER_NAMES: usize = 8;
-
-/// Whether the `Upgrade` lines of `response`, a 101, name at least one
-/// protocol and only protocols `offer` names. `offer` holds the names the
-/// forwarded request offered (`HttpContext::upgrade_offer`). RFC 9110 §7.8
-/// has a server that sends 101 send `Upgrade` naming the protocol(s) it
-/// switches to, and never switch to one the client did not indicate. Each
-/// element must have the `protocol-name ["/" protocol-version]` form with
-/// both parts tokens (`is_upgrade_protocol`), so a 101 echoing a lenient
-/// spelling (`"h2c"`, `h2c;q=1`) names nothing; its name is then compared
-/// without case and without its version, so a `websocket/13` answer matches
-/// a `WebSocket` offer. A 101 with no `Upgrade` line, or only empty ones,
-/// names nothing and does not switch to an offered protocol.
-fn switches_only_to_offered_protocols(response: &GenericHttpStream, offer: &[u8]) -> bool {
-    debug_assert!(
-        list_elements(offer).count() <= MAX_UPGRADE_OFFER_NAMES,
-        "the offer holds at most MAX_UPGRADE_OFFER_NAMES names"
-    );
-    let mut names_a_protocol = false;
-    for (key, val) in response.header_lines() {
-        if compare_no_case(key, b"upgrade") {
-            for protocol in list_elements(val) {
-                let offered = is_upgrade_protocol(protocol)
-                    && list_elements(offer)
-                        .any(|offered| compare_no_case(offered, upgrade_protocol_name(protocol)));
-                if !offered {
-                    return false;
-                }
-                names_a_protocol = true;
-            }
-        }
-    }
-    // Post: a switch is only ever accepted to something the client offered.
-    debug_assert!(
-        !names_a_protocol || !offer.is_empty(),
-        "a named protocol can only match a non-empty offer"
-    );
-    names_a_protocol
-}
-
-/// Whether an `Upgrade` field value offers a protocol other than h2c. The
-/// one predicate both `strip_h2c_upgrade` and `requests_upgrade` read, so
-/// they cannot disagree on case, whitespace, empty elements or versions.
-fn offers_upgrade_protocol(value: &[u8]) -> bool {
-    list_elements(value).any(|protocol| !is_h2c_protocol(protocol))
-}
-
-/// Whether `request`, as it stands, asks its recipient to switch protocols:
-/// it is HTTP/1.1, carries an `Upgrade` field offering a protocol other than
-/// h2c (`offers_upgrade_protocol`), and a `Connection` line lists the
-/// `upgrade` option. An offer of h2c alone asks for nothing: Sōzu strips it
-/// from the client's request (`strip_h2c_upgrade`), and an operator
-/// request-header edit that puts it back must not license a 101 that would
-/// hand the client connection to the backend as a raw HTTP/2 tunnel (h2c
-/// smuggling). RFC 9110 §7.8 lets a server answer 101
-/// only to such a request: `Upgrade` is meaningful only when `Connection`
-/// nominates it (§7.6.1), and a server MUST ignore `Upgrade` in an HTTP/1.0
-/// request. An H2 request is `Version::V20` and never carries either field
-/// (`pkawa::handle_header` refuses connection-specific fields, RFC 9113
-/// §8.2.2), so it never asks. Only non-elided lines are read: they are the
-/// ones the H1 serializer forwards. Read twice per request, by
-/// `HttpContext::on_request_headers` and again by
-/// `apply_request_rewrites_and_headers` (`crates/lib/src/protocol/mux/router.rs`)
-/// once operator request-header edits have run, so the answer describes the
-/// request the backend receives.
-pub(crate) fn requests_upgrade(request: &GenericHttpStream) -> bool {
-    debug_assert!(
-        request.kind == kawa::Kind::Request,
-        "only a request can ask for a protocol upgrade"
-    );
-    let is_http11 = matches!(
-        request.detached.status_line,
-        kawa::StatusLine::Request {
-            version: kawa::Version::V11,
-            ..
-        }
-    );
-    if !is_http11 {
-        return false;
-    }
-    let mut has_upgrade_field = false;
-    let mut nominates_upgrade = false;
-    for (key, val) in request.header_lines() {
-        if compare_no_case(key, b"upgrade") {
-            has_upgrade_field |= offers_upgrade_protocol(val);
-        } else if compare_no_case(key, b"connection") {
-            nominates_upgrade |= has_list_element(val, b"upgrade");
-        }
-    }
-    let asks = has_upgrade_field && nominates_upgrade;
-    // Post: only an HTTP/1.1 request can ask (RFC 9110 §7.8 has a server
-    // ignore `Upgrade` in HTTP/1.0, and HTTP/2 has no 101).
-    debug_assert!(
-        !asks || is_http11,
-        "only an HTTP/1.1 request can ask for a protocol upgrade"
-    );
-    asks
-}
-
-/// Elide every line of the list field `name` in `message` and push one line
-/// in their place carrying their elements in order, minus the empty ones and
-/// those `dropped` rejects, then `last` when given. With no element left and
-/// no `last`, nothing is pushed: the field is gone. Returns whether a line
-/// was pushed. Allocates only to join two or more elements, or one beside
-/// `last`; a lone `last` is static.
-fn rebuild_list_field(
-    message: &mut GenericHttpStream,
-    name: &'static [u8],
-    dropped: impl Fn(&[u8]) -> bool,
-    last: Option<&'static [u8]>,
-) -> bool {
-    debug_assert!(
-        !name.is_empty() && last.is_none_or(|last| !last.is_empty() && is_crlf_free(last)),
-        "a rebuilt list field needs a name, and a non-empty CR/LF-free last element"
-    );
-    let buf = message.storage.buffer();
-    let mut elements = Vec::new();
-    for block in &mut message.blocks {
-        if let kawa::Block::Header(header) = block
-            && !header.is_elided()
-            && compare_no_case(header.key.data(buf), name)
-        {
-            // An empty value may be stored empty: `data_opt` never panics.
-            for element in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
-                if !dropped(element) {
-                    elements.extend_from_slice(element);
-                    elements.extend_from_slice(b", ");
-                }
-            }
-            header.elide();
-        }
-    }
-    let val = match last {
-        // A lone `last` needs no allocation: the common shutdown case of a
-        // message that listed no other option.
-        Some(last) if elements.is_empty() => kawa::Store::Static(last),
-        Some(last) => {
-            elements.extend_from_slice(last);
-            kawa::Store::from_vec(elements)
-        }
-        None if elements.is_empty() => return false,
-        None => {
-            elements.truncate(elements.len() - b", ".len());
-            kawa::Store::from_vec(elements)
-        }
-    };
-    debug_assert!(
-        is_crlf_free(val.data(message.storage.buffer())),
-        "a rebuilt list field must be CR/LF-free (anti-injection)"
-    );
-    message.push_block(kawa::Block::Header(kawa::Pair {
-        key: kawa::Store::Static(name),
-        val,
-    }));
-    // Post: exactly the one pushed line of `name` survives.
-    debug_assert_eq!(
-        message
-            .header_lines()
-            .filter(|(key, _)| compare_no_case(key, name))
-            .count(),
-        1,
-        "a rebuilt list field must leave exactly one line"
-    );
-    true
-}
-
 /// Whether `option`, one element of a `Connection` list, is one Sōzu acts on
 /// itself and so forwards as its own: `close` (RFC 9112 §9.6), `keep-alive`
 /// (RFC 9112 §9.3, Appendix C.2.2) and `upgrade` (RFC 9110 §7.8), matched
@@ -344,348 +150,27 @@ fn is_own_connection_option(option: &[u8]) -> bool {
         || compare_no_case(option, b"upgrade")
 }
 
-/// Whether the field `name` stays in a message whose `Connection` nominates
-/// it. `Host`, `Content-Length` and `Transfer-Encoding` carry the routing
-/// and the framing Sōzu already applied: removing one on the peer's say-so
-/// would forward a message whose framing or authority differs from the one
-/// Sōzu read (kawa has already moved `Host` into the authority, so only its
-/// option goes). `Connection` is the field the strip rewrites itself.
-fn survives_nomination(name: &[u8]) -> bool {
-    compare_no_case(name, b"host")
-        || compare_no_case(name, b"content-length")
-        || compare_no_case(name, b"transfer-encoding")
-        || compare_no_case(name, b"connection")
-}
-
-/// Whether a `Connection` line is forwarded as the peer spelled it: it
-/// lists at least one option and only Sōzu's own
-/// (`is_own_connection_option`). `strip_connection_nominated_fields`
-/// rewrites every other line, an empty one included. The callbacks test it
-/// inside a header walk they already make, so a message that needs no strip
-/// pays no pass for it.
+/// Whether a `Connection` line is forwarded as the peer spelled it: it lists at
+/// least one option and only Sōzu's own (`is_own_connection_option`). The
+/// callbacks test it inside a header walk they already make.
 fn keeps_connection_line(val: &[u8]) -> bool {
-    let mut options = list_elements(val).peekable();
-    options.peek().is_some() && options.all(is_own_connection_option)
+    kawa::h1::connection::keeps_connection_line(val, is_own_connection_option)
 }
 
-/// Act as the intermediary RFC 9110 §7.6.1 describes on an HTTP/1.x
-/// message: remove every field its `Connection` lines nominate, and forward
-/// `Connection` with only the options Sōzu itself acts on
-/// (`is_own_connection_option`). Forwarded verbatim, a peer's `Connection`
-/// reads as Sōzu's own to the next hop, which then deletes the fields it
-/// names. On a request, those are the forwarding headers
-/// `HttpContext::on_request_headers` pushes after this strip and the
-/// operator's request edits, appended later at routing; on a response, the
-/// `Sozu-Id` pushed after it and the response edits and HSTS that
+/// Act as the intermediary RFC 9110 §7.6.1 describes on an HTTP/1.x message
+/// with a `Connection` line that `keeps_connection_line` refuses: remove every
+/// field its `Connection` lines nominate, and forward `Connection` with only the
+/// options Sōzu itself acts on (`is_own_connection_option`).
+///
+/// Forwarded verbatim, a peer's `Connection` reads as Sōzu's own to the next
+/// hop, which then deletes the fields it names. On a request, those are the
+/// forwarding headers `HttpContext::on_request_headers` pushes after this strip
+/// and the operator's request edits, appended later at routing; on a response,
+/// the `Sozu-Id` pushed after it and the response edits and HSTS that
 /// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) adds after the
-/// callback.
-///
-/// Called only for a message with a `Connection` line that
-/// `keeps_connection_line` refuses. Each such line is rewritten in place
-/// with Sōzu's own options as the peer
-/// spelled them, or elided when none remains, an empty line included; a
-/// line listing only Sōzu's own options is kept as sent. A field named by a
-/// dropped option is elided wherever it lies, unless it
-/// `survives_nomination`, and a nominated `Cookie` empties the cookie jar,
-/// where kawa keeps request cookies apart from the header blocks. Fields
-/// named by a kept option (`Keep-Alive`, `Upgrade`) stay nominated for the
-/// next hop: `strip_h2c_upgrade` and the shutdown merge decide the upgrade.
-///
-/// The peer chooses how many options and fields it sends, bounded only by
-/// the buffer, so no work is their product: the names are copied into one
-/// arena sized beforehand, sorted and de-duplicated without case
-/// (`cmp_no_case`), and each header name is looked up by binary search.
-/// With k nominated options, that is O((name bytes + header-name bytes) ×
-/// log k) byte comparisons, both byte counts bounded by the head. Whatever
-/// k, the strip allocates the arena and its index, each only when a field
-/// is nominated, and one buffer per rewritten line that keeps an option,
-/// sized before it is filled.
+/// callback. `strip_h2c_upgrade` and the shutdown merge decide the upgrade.
 fn strip_connection_nominated_fields(message: &mut GenericHttpStream) {
-    // Pre: the caller's folded test found a line to rewrite.
-    debug_assert!(
-        lists_field(message, b"connection", |val| !keeps_connection_line(val)),
-        "only a message with a Connection line to rewrite is stripped"
-    );
-    let buf = message.storage.buffer();
-    // The forwarded `Host`, `Content-Length` and `Transfer-Encoding` lines.
-    let framing_lines = |message: &GenericHttpStream| {
-        let buf = message.storage.buffer();
-        message
-            .blocks
-            .iter()
-            .filter(|block| match block {
-                kawa::Block::Header(header) if !header.is_elided() => {
-                    let key = header.key.data(buf);
-                    survives_nomination(key) && !compare_no_case(key, b"connection")
-                }
-                _ => false,
-            })
-            .count()
-    };
-    // Only read by the postcondition: no header walk in a release build.
-    let framing_lines_at_entry = if cfg!(debug_assertions) {
-        framing_lines(message)
-    } else {
-        0
-    };
-    // An option of a rewritten line that names a field to remove.
-    let nominates_field =
-        |option: &[u8]| !is_own_connection_option(option) && !survives_nomination(option);
-
-    // Sized first, so the arena and its index never grow.
-    let (arena_len, names_len) = message
-        .header_lines()
-        .filter(|(key, val)| compare_no_case(key, b"connection") && !keeps_connection_line(val))
-        .flat_map(|(_, val)| list_elements(val))
-        .filter(|option| nominates_field(option))
-        .fold((0, 0), |(bytes, names), option| {
-            (bytes + option.len(), names + 1)
-        });
-    // Copied, not borrowed: a value may live in its own store, which the
-    // rewrite replaces.
-    let mut arena = Vec::with_capacity(arena_len);
-    let mut names: Vec<(usize, usize)> = Vec::with_capacity(names_len);
-    for block in &mut message.blocks {
-        if let kawa::Block::Header(header) = block
-            && !header.is_elided()
-            && compare_no_case(header.key.data(buf), b"connection")
-        {
-            let val = header.val.data_opt(buf).unwrap_or_default();
-            if keeps_connection_line(val) {
-                continue;
-            }
-            // The kept options joined by ", ", sized first: no allocation
-            // when none is kept, exactly one otherwise.
-            let kept_len = list_elements(val)
-                .filter(|option| is_own_connection_option(option))
-                .map(|option| option.len() + b", ".len())
-                .sum::<usize>()
-                .saturating_sub(b", ".len());
-            let mut kept = Vec::with_capacity(kept_len);
-            for option in list_elements(val) {
-                if is_own_connection_option(option) {
-                    if !kept.is_empty() {
-                        kept.extend_from_slice(b", ");
-                    }
-                    kept.extend_from_slice(option);
-                } else if nominates_field(option) {
-                    names.push((arena.len(), option.len()));
-                    arena.extend_from_slice(option);
-                }
-            }
-            debug_assert_eq!(
-                kept.len(),
-                kept_len,
-                "a rewritten Connection line fills exactly the buffer sized for it"
-            );
-            if kept.is_empty() {
-                header.elide();
-            } else {
-                // The kept options are elements of a value kawa parsed.
-                debug_assert!(
-                    is_crlf_free(&kept),
-                    "a rewritten Connection line must be CR/LF-free (anti-injection)"
-                );
-                header.val = kawa::Store::from_vec(kept);
-            }
-        }
-    }
-    // Exactly as sized: neither the arena nor its index reallocated.
-    debug_assert!(
-        arena.len() == arena_len && names.len() == names_len,
-        "the nominated names fill the arena and the index sized for them"
-    );
-    let name = |&(start, len): &(usize, usize)| &arena[start..start + len];
-    names.sort_unstable_by(|left, right| cmp_no_case(name(left), name(right)));
-    names.dedup_by(|left, right| compare_no_case(name(left), name(right)));
-    let nominates = |key: &[u8]| {
-        names
-            .binary_search_by(|named| cmp_no_case(name(named), key))
-            .is_ok()
-    };
-    if !names.is_empty() {
-        for block in &mut message.blocks {
-            if let kawa::Block::Header(header) = block
-                && !header.is_elided()
-                && nominates(header.key.data(buf))
-            {
-                header.elide();
-            }
-        }
-        if nominates(b"cookie") {
-            message.detached.jar.clear();
-        }
-    }
-
-    // Post: every `Connection` line left lists Sōzu's own options only...
-    debug_assert!(
-        !lists_field(message, b"connection", |val| !keeps_connection_line(val)),
-        "a forwarded Connection line lists only close, keep-alive or upgrade"
-    );
-    // ...the names are sorted and distinct, which the search relies on...
-    debug_assert!(
-        names
-            .windows(2)
-            .all(|pair| cmp_no_case(name(&pair[0]), name(&pair[1])).is_lt()),
-        "the nominated names are sorted without case and de-duplicated"
-    );
-    // ...no field a dropped option named is forwarded...
-    debug_assert!(
-        message.blocks.iter().all(|block| match block {
-            kawa::Block::Header(header) if !header.is_elided() => {
-                !nominates(header.key.data(message.storage.buffer()))
-            }
-            _ => true,
-        }) && (!nominates(b"cookie") || message.detached.jar.is_empty()),
-        "a field nominated by a dropped connection option is never forwarded"
-    );
-    // ...and no framing field went with them.
-    debug_assert_eq!(
-        framing_lines(message),
-        framing_lines_at_entry,
-        "a connection option never removes Host, Content-Length or Transfer-Encoding"
-    );
-}
-
-/// Announce that the connection closes after `message` (RFC 9112 §9.6).
-/// `strip_connection_nominated_fields` has already left only the options
-/// Sōzu acts on itself. Every `Connection` line is elided and their options
-/// merged into one pushed line ending in a single `close`
-/// (`rebuild_list_field`); the `keep-alive` the close contradicts, and a
-/// `close` already listed, are dropped. With `refuse_upgrade`, the
-/// `upgrade` option goes too, with every `Upgrade` field it nominates, so
-/// the message requests no protocol switch.
-fn merge_connection_options_into_close(message: &mut GenericHttpStream, refuse_upgrade: bool) {
-    if refuse_upgrade {
-        // Every element dropped: the lines are elided and none is pushed.
-        let pushed = rebuild_list_field(message, b"Upgrade", |_| true, None);
-        debug_assert!(!pushed, "a refused upgrade leaves no Upgrade line");
-    }
-    let pushed = rebuild_list_field(
-        message,
-        b"Connection",
-        |option| {
-            compare_no_case(option, b"keep-alive")
-                || compare_no_case(option, b"close")
-                || (refuse_upgrade && compare_no_case(option, b"upgrade"))
-        },
-        Some(b"close"),
-    );
-    debug_assert!(pushed, "the close is always announced");
-}
-
-/// Never forward the cleartext HTTP/2 upgrade (h2c smuggling). RFC 9113
-/// §3.1 deprecates the `h2c` upgrade token, and Sōzu never answers it
-/// itself (`HttpListener`, `crates/lib/src/http.rs`). Forwarded, it let an
-/// h2c-capable backend answer 101 and switch the client connection to a
-/// raw tunnel (`HttpSession::upgrade_mux`, `crates/lib/src/http.rs`), over which
-/// the client then spoke HTTP/2 straight to that backend and reached any of
-/// its routes, past Sōzu's routing, `required_auth` and path rules, header
-/// edits and access log.
-///
-/// The h2c protocol leaves every `Upgrade` line (`is_h2c_protocol`), the
-/// others staying in order on one rebuilt line, every `HTTP2-Settings`
-/// field is elided, and `Connection` loses `http2-settings` and, when no
-/// protocol is left to switch to, `upgrade` (`rebuild_list_field`). This
-/// holds whether or not `Connection` nominates them, and for any version.
-/// The backend then answers in HTTP/1.1, which RFC 9110 §7.8 lets it do and
-/// which is the fallback the h2c upgrade was designed around, while a
-/// WebSocket offered beside h2c still upgrades. A request that offers no
-/// h2c and carries no `HTTP2-Settings` is left byte for byte.
-fn strip_h2c_upgrade(request: &mut GenericHttpStream) {
-    debug_assert!(
-        request.kind == kawa::Kind::Request,
-        "only a request offers a protocol upgrade"
-    );
-    let buf = request.storage.buffer();
-    let mut offers_h2c = false;
-    let mut lists_http2_settings = false;
-    let mut lists_upgrade = false;
-    for block in &mut request.blocks {
-        if let kawa::Block::Header(header) = block
-            && !header.is_elided()
-        {
-            let key = header.key.data(buf);
-            let val = header.val.data_opt(buf).unwrap_or_default();
-            if compare_no_case(key, b"http2-settings") {
-                header.elide();
-            } else if compare_no_case(key, b"upgrade") {
-                offers_h2c |= list_elements(val).any(is_h2c_protocol);
-            } else if compare_no_case(key, b"connection") {
-                // Never true from `HttpContext::on_request_headers`, where
-                // `strip_connection_nominated_fields` has already dropped
-                // the `http2-settings` option. Kept as defence in depth: this
-                // function states its own guarantee, whatever ran before it,
-                // and `a_connection_http2_settings_option_is_dropped_by_the_h2c_strip_alone`
-                // holds it to that.
-                lists_http2_settings |= has_list_element(val, b"http2-settings");
-                lists_upgrade |= has_list_element(val, b"upgrade");
-            }
-        }
-    }
-    if offers_h2c {
-        rebuild_list_field(request, b"Upgrade", is_h2c_protocol, None);
-    }
-    // Only read when h2c was offered: a request without it pays no extra
-    // header scan, and `drops_upgrade` needs `offers_h2c` anyway.
-    let protocol_left = offers_h2c && lists_field(request, b"upgrade", offers_upgrade_protocol);
-    let drops_upgrade = offers_h2c && lists_upgrade && !protocol_left;
-    if lists_http2_settings || drops_upgrade {
-        rebuild_list_field(
-            request,
-            b"Connection",
-            |option| {
-                compare_no_case(option, b"http2-settings")
-                    || (drops_upgrade && compare_no_case(option, b"upgrade"))
-            },
-            None,
-        );
-    }
-    // Post: nothing of the h2c upgrade is forwarded...
-    debug_assert!(
-        !lists_field(request, b"http2-settings", |_| true)
-            && !lists_field(request, b"upgrade", |val| {
-                list_elements(val).any(is_h2c_protocol)
-            })
-            && !lists_field(request, b"connection", |val| {
-                has_list_element(val, b"http2-settings")
-            }),
-        "no h2c protocol, HTTP2-Settings field or http2-settings option may be forwarded"
-    );
-    // ...and `Connection` nominates `upgrade` only beside a protocol left
-    // to switch to, unless the client sent it without offering h2c.
-    debug_assert!(
-        !offers_h2c
-            || protocol_left
-            || !lists_field(request, b"connection", |val| {
-                has_list_element(val, b"upgrade")
-            }),
-        "a withdrawn h2c upgrade must not leave the upgrade option behind"
-    );
-}
-
-/// Whether a non-elided line of field `name` in `message` has a value
-/// `holds` accepts.
-fn lists_field(message: &GenericHttpStream, name: &[u8], holds: impl Fn(&[u8]) -> bool) -> bool {
-    message
-        .header_lines()
-        .any(|(key, val)| compare_no_case(key, name) && holds(val))
-}
-
-/// `true` when `bytes` contains no CR or LF — the anti-injection
-/// invariant for any header value Sōzu serialises onto the wire. A value
-/// carrying a raw CR/LF could split one header into two (request/response
-/// smuggling, CWE-93/CWE-113).
-///
-/// Compiled in EVERY profile (HARD RULE 2): it is referenced inside plain
-/// `debug_assert!` calls whose arguments still compile with
-/// `debug_assertions` OFF, so a `#[cfg(debug_assertions)]` gate would break
-/// the release build with E0425. In release it is only reached from
-/// optimised-out `debug_assert!` bodies, so the optimiser drops it — hence
-/// `#[allow(dead_code)]` to keep `-D warnings` clean.
-#[allow(dead_code)]
-fn is_crlf_free(bytes: &[u8]) -> bool {
-    !bytes.iter().any(|b| *b == b'\r' || *b == b'\n')
+    kawa::h1::connection::strip_connection_nominated_fields(message, is_own_connection_option);
 }
 
 /// Write the ";for=..;by=.." portion of a Forwarded header into `buf`
@@ -1616,88 +1101,6 @@ pub fn is_trailer_spoof_vector(name: &[u8]) -> bool {
         .any(|spoofed| compare_no_case(name, spoofed))
 }
 
-/// Header names RFC 9110 §6.5.1 keeps out of a trailer section, in lower
-/// case: fields "whose evaluation is necessary prior to receiving the
-/// content, such as those that describe message framing, routing,
-/// authentication, request modifiers, response controls, or content
-/// format", plus the connection-specific fields of RFC 9110 §7.6.1.
-///
-/// RFC 9110 names only the categories. The concrete names are the ones its
-/// predecessor, RFC 7230 §4.1.2, gave as examples for each category, read
-/// on the request side:
-///
-/// - framing: `Content-Length`, `Transfer-Encoding`;
-/// - routing: `Host`;
-/// - request modifiers, "controls and conditionals in Section 5 of
-///   \[RFC7231\]": `Cache-Control`, `Expect`, `Max-Forwards`, `Pragma`,
-///   `Range`, `TE` (RFC 7231 §5.1) and `If-Match`, `If-None-Match`,
-///   `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` (RFC 7231 §5.2);
-/// - authentication, "see \[RFC7235\] and \[RFC6265\]": `Authorization`,
-///   `Proxy-Authorization`, `Cookie`;
-/// - how to process the content: `Content-Encoding`, `Content-Type`,
-///   `Content-Range`, `Trailer`.
-///
-/// Response control data (RFC 7231 §7.1) describes a response, and has no
-/// request-side meaning to protect. The connection-specific fields
-/// `Connection`, `Keep-Alive`, `Proxy-Connection` and `Upgrade` are added
-/// because RFC 9110 §7.6.1 has an intermediary remove them before
-/// forwarding, trailer or not, and a trailer copy never reaches the
-/// header-block handling that does so. `TE` and `Transfer-Encoding` are in
-/// that §7.6.1 list too.
-///
-/// RFC 7230 §4.1.2 says why a recipient must not act on them: "A recipient
-/// MUST ignore (or consider as an error) any fields that are forbidden to be
-/// sent in a trailer, since processing them as if they were present in the
-/// header section might bypass external security filters."
-/// [`HttpContext::filter_request_trailers`] ignores them by eliding them:
-/// RFC 9112 §7.1.2 lets a recipient "selectively retain or discard the
-/// received trailer fields". `pkawa::handle_trailer`
-/// (`crates/lib/src/protocol/mux/pkawa.rs`) elides them from an H2 request trailer
-/// block the same way (sozu-proxy/sozu#1714), once `kawa::h2::headers::decode_trailers`
-/// has refused the connection-specific ones as RFC 9113 §8.2.2 requires.
-pub const TRAILER_FORBIDDEN_FIELDS: [&[u8]; 25] = [
-    // framing
-    b"content-length",
-    b"transfer-encoding",
-    // routing
-    b"host",
-    // request modifiers: controls
-    b"cache-control",
-    b"expect",
-    b"max-forwards",
-    b"pragma",
-    b"range",
-    b"te",
-    // request modifiers: conditionals
-    b"if-match",
-    b"if-none-match",
-    b"if-modified-since",
-    b"if-unmodified-since",
-    b"if-range",
-    // authentication
-    b"authorization",
-    b"proxy-authorization",
-    b"cookie",
-    // how to process the content
-    b"content-encoding",
-    b"content-type",
-    b"content-range",
-    b"trailer",
-    // connection-specific
-    b"connection",
-    b"keep-alive",
-    b"proxy-connection",
-    b"upgrade",
-];
-
-/// Returns true if `name`, in any case, is one of
-/// [`TRAILER_FORBIDDEN_FIELDS`].
-pub fn is_trailer_forbidden_field(name: &[u8]) -> bool {
-    TRAILER_FORBIDDEN_FIELDS
-        .iter()
-        .any(|forbidden| compare_no_case(name, forbidden))
-}
-
 /// What [`HttpContext::filter_request_trailers`] did to the trailer fields
 /// the last parse appended.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1795,8 +1198,9 @@ impl HttpContext {
     }
 
     /// Record whether `request`, as Sōzu forwards it, asks to switch
-    /// protocols (`requests_upgrade`) and, when it does, the protocols its
-    /// `Upgrade` lines offer (`Self::upgrade_offer`), which a 101 must name
+    /// protocols (`kawa::h1::connection::requests_upgrade`) and, when it does,
+    /// the protocols its `Upgrade` lines offer
+    /// (`kawa::h1::connection::record_upgrade_offer`), which a 101 must name
     /// (`Self::on_response_headers`). Called by `on_request_headers` once
     /// the h2c strip and the shutdown merge have run, and again by
     /// `apply_request_rewrites_and_headers` (`crates/lib/src/protocol/mux/router.rs`)
@@ -1810,47 +1214,12 @@ impl HttpContext {
         self.upgrade_requested = requests_upgrade(request);
         self.upgrade_offer.clear();
         if self.upgrade_requested {
-            let buf = request.storage.buffer();
-            let mut recorded = 0;
-            'lines: for block in &request.blocks {
-                if let kawa::Block::Header(header) = block
-                    && !header.is_elided()
-                    && compare_no_case(header.key.data(buf), b"upgrade")
-                {
-                    for protocol in list_elements(header.val.data_opt(buf).unwrap_or_default()) {
-                        let name = upgrade_protocol_name(protocol);
-                        // A 101 that names h2c, or a name that is not a
-                        // token, is refused whatever was offered, and a
-                        // name already recorded adds nothing.
-                        if !is_token(name)
-                            || compare_no_case(name, b"h2c")
-                            || list_elements(&self.upgrade_offer)
-                                .any(|known| compare_no_case(known, name))
-                        {
-                            continue;
-                        }
-                        if recorded == MAX_UPGRADE_OFFER_NAMES {
-                            break 'lines;
-                        }
-                        self.upgrade_offer.extend_from_slice(name);
-                        self.upgrade_offer.push(b',');
-                        recorded += 1;
-                    }
-                }
-            }
+            record_upgrade_offer(request, &mut self.upgrade_offer);
         }
-        // Post: an offer is recorded only when the request asks, and it then
-        // holds at most `MAX_UPGRADE_OFFER_NAMES` distinct token names, none
-        // of them h2c.
+        // Post: an offer is recorded only when the request asks.
         debug_assert!(
             self.upgrade_requested || self.upgrade_offer.is_empty(),
             "a request that asks for no upgrade offers nothing"
-        );
-        debug_assert!(
-            list_elements(&self.upgrade_offer).count() <= MAX_UPGRADE_OFFER_NAMES
-                && list_elements(&self.upgrade_offer)
-                    .all(|name| is_token(name) && !compare_no_case(name, b"h2c")),
-            "the recorded offer holds at most MAX_UPGRADE_OFFER_NAMES token names, none h2c"
         );
     }
 
@@ -3116,35 +2485,12 @@ impl HttpContext {
     ///   400 (or cuts a response that already started), and
     ///   `http.trailer.field_limit_exceeded` is incremented.
     ///
-    /// kawa's H1 parser has no trailer callback: its `ParsingPhase::Trailers`
-    /// arm pushes each trailer field as a `Block::Header` after the `Flags`
-    /// block that carries `end_body` (the last chunk), then closes the
-    /// section with a `Flags` block carrying `end_header` and `end_stream`.
-    /// Call this after each `kawa::h1::parse` of a frontend request, with
+    /// `kawa::h1::trailers::filter_new_trailers` walks the fields: call this
+    /// after each `kawa::h1::parse` of a frontend request, with
     /// `first_new_block` set to `kawa.blocks.len()` read just before that
-    /// parse. It walks back from the end of the queue over the closing block
-    /// and the trailer fields, and stops at the first other block (the
-    /// `end_body` marker) or at `first_new_block`. It never reaches the
-    /// header block, which ends with its own `end_header` marker before the
-    /// chunks.
-    ///
-    /// Stopping at `first_new_block` keeps the total walk linear in the
-    /// number of trailer fields: every field queued before that parse was
-    /// already examined, and counted in `trailer_fields`, by the call that
-    /// followed the parse which queued it, so a client that trickles one
-    /// trailer line per segment while the backend is not writable does not
-    /// make each call re-walk the whole section. Parsing only appends
-    /// blocks, and `prepare` only drains them from the front between parses,
-    /// so the fields past `first_new_block` are exactly the new ones even
-    /// when earlier trailer fields were already forwarded. That is also why
-    /// the count lives in `trailer_fields` rather than in the queue.
-    ///
-    /// An elided field is skipped by kawa's H1 converter and by the H2 one,
-    /// so the last chunk and the closing empty line are still written: the
-    /// chunk framing stays valid even when every trailer field is dropped.
-    /// A request that is not chunked, or has not reached its trailer
-    /// section, returns before touching a block, so the walk costs nothing
-    /// and allocates nothing on the common path.
+    /// parse, so that each field is examined and counted once. The count of the
+    /// section lives in `trailer_fields` rather than in the queue, which
+    /// `prepare` empties between parses.
     ///
     /// Only requests are filtered: a response trailer travels towards the
     /// client, which does not take client attribution from it.
@@ -3154,63 +2500,32 @@ impl HttpContext {
         first_new_block: usize,
     ) -> TrailerFilterOutcome {
         let mut outcome = TrailerFilterOutcome::default();
-        if !matches!(kawa.kind, kawa::Kind::Request)
-            || kawa.body_size != kawa::BodySize::Chunked
-            || !matches!(
-                kawa.parsing_phase,
-                kawa::ParsingPhase::Trailers | kawa::ParsingPhase::Terminated
-            )
-        {
+        if !matches!(kawa.kind, kawa::Kind::Request) {
             return outcome;
         }
-        // Pre: the caller read the length before a parse, which only appends.
-        debug_assert!(
-            first_new_block <= kawa.blocks.len(),
-            "first_new_block must be a block count read before the parse"
-        );
+        let fields = filter_new_trailers(kawa, first_new_block, |name| {
+            if is_trailer_spoof_vector(name) {
+                outcome.spoof_vectors += 1;
+                incr!(names::http::TRAILER_SPOOF_VECTOR_ELIDED);
+                true
+            } else if is_trailer_forbidden_field(name) {
+                outcome.forbidden += 1;
+                incr!(names::http::TRAILER_FORBIDDEN_FIELD_ELIDED);
+                true
+            } else {
+                false
+            }
+        });
+        if fields == 0 {
+            return outcome;
+        }
         // Pre: the count never passes the limit, the field that would have
         // passed it turned the request into an error, which stops parsing.
         debug_assert!(
             self.trailer_fields <= self.max_trailer_fields,
             "an admitted trailer section fits max_trailer_fields"
         );
-        let first_new_block = first_new_block.min(kawa.blocks.len());
-        let buf = kawa.storage.buffer();
-        let mut fields: u32 = 0;
-        for block in kawa.blocks.range_mut(first_new_block..).rev() {
-            match block {
-                kawa::Block::Flags(kawa::Flags {
-                    end_body: false,
-                    end_chunk: false,
-                    end_header: true,
-                    end_stream: true,
-                }) => {}
-                kawa::Block::Header(pair) => {
-                    fields = fields.saturating_add(1);
-                    if pair.is_elided() {
-                        continue;
-                    }
-                    let key = pair.key.data(buf);
-                    if is_trailer_spoof_vector(key) {
-                        pair.elide();
-                        outcome.spoof_vectors += 1;
-                        incr!(names::http::TRAILER_SPOOF_VECTOR_ELIDED);
-                    } else if is_trailer_forbidden_field(key) {
-                        pair.elide();
-                        outcome.forbidden += 1;
-                        incr!(names::http::TRAILER_FORBIDDEN_FIELD_ELIDED);
-                    }
-                    // Post: no spoof-vector or forbidden field survives.
-                    debug_assert!(
-                        pair.is_elided()
-                            || !(is_trailer_spoof_vector(pair.key.data(buf))
-                                || is_trailer_forbidden_field(pair.key.data(buf))),
-                        "a spoof-vector or forbidden trailer field must be elided"
-                    );
-                }
-                _ => break,
-            }
-        }
+        let fields = u32::try_from(fields).unwrap_or(u32::MAX);
         self.trailer_fields = self.trailer_fields.saturating_add(fields);
         if self.trailer_fields > self.max_trailer_fields {
             outcome.over_limit = true;
@@ -3218,11 +2533,11 @@ impl HttpContext {
             kawa.parsing_phase
                 .error("trailer section exceeds max_trailer_fields".into());
         }
-        // Post: only blocks appended by the last parse are touched, and a
-        // section over the limit never leaves the request forwardable.
+        // Post: each new field is elided for one reason at most, and a section
+        // over the limit never leaves the request forwardable.
         debug_assert!(
-            outcome.spoof_vectors + outcome.forbidden <= kawa.blocks.len() - first_new_block,
-            "only blocks appended by the last parse are elided"
+            outcome.spoof_vectors.saturating_add(outcome.forbidden) <= fields as usize,
+            "only the fields of the last parse are elided"
         );
         debug_assert!(
             !outcome.over_limit || kawa.is_error(),

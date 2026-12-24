@@ -3061,7 +3061,7 @@ section because its evaluation is needed before the content: framing
 `Cookie`), content processing (`Content-Encoding`, `Content-Type`,
 `Content-Range`, `Trailer`) and the connection-specific `Connection`,
 `Keep-Alive`, `Proxy-Connection` and `Upgrade` (RFC 9110 §7.6.1), the list
-`TRAILER_FORBIDDEN_FIELDS` (`crates/lib/src/protocol/kawa_h1/editor.rs`). RFC 7230
+`TRAILER_FORBIDDEN_FIELDS` (`crates/kawa/src/protocol/field.rs`). RFC 7230
 §4.1.2 has a recipient ignore such a field "since processing them as if they
 were present in the header section might bypass external security filters",
 and RFC 9112 §7.1.2 lets it discard any trailer field, so the request is still

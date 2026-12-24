@@ -104,6 +104,87 @@ pub fn has_list_element(value: &[u8], element: &[u8]) -> bool {
     list_elements(value).any(|listed| compare_no_case(listed, element))
 }
 
+/// Whether `bytes` has neither CR nor LF. In the value of a header written on
+/// the wire, either one would end the line, and what follows would read as
+/// another header (CWE-93, CWE-113).
+pub fn is_crlf_free(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+}
+
+/// The names that RFC 9110 §6.5.1 keeps out of the trailer section of a
+/// request, in lower case: fields "whose evaluation is necessary prior to
+/// receiving the content, such as those that describe message framing, routing,
+/// authentication, request modifiers, response controls, or content format",
+/// plus the connection-specific fields of RFC 9110 §7.6.1.
+///
+/// RFC 9110 names only the categories. The concrete names are the ones its
+/// predecessor, RFC 7230 §4.1.2, gave as examples for each category, read on the
+/// request side:
+///
+/// - framing: `Content-Length`, `Transfer-Encoding`;
+/// - routing: `Host`;
+/// - request modifiers, "controls and conditionals in Section 5 of \[RFC7231\]":
+///   `Cache-Control`, `Expect`, `Max-Forwards`, `Pragma`, `Range`, `TE`
+///   (RFC 7231 §5.1) and `If-Match`, `If-None-Match`, `If-Modified-Since`,
+///   `If-Unmodified-Since`, `If-Range` (RFC 7231 §5.2);
+/// - authentication, "see \[RFC7235\] and \[RFC6265\]": `Authorization`,
+///   `Proxy-Authorization`, `Cookie`;
+/// - how to process the content: `Content-Encoding`, `Content-Type`,
+///   `Content-Range`, `Trailer`.
+///
+/// Response control data (RFC 7231 §7.1) describes a response, and has no
+/// request-side meaning to protect. The connection-specific fields `Connection`,
+/// `Keep-Alive`, `Proxy-Connection` and `Upgrade` are here because RFC 9110
+/// §7.6.1 has an intermediary remove them before forwarding, trailer or not.
+/// `TE` and `Transfer-Encoding` are in that §7.6.1 list too.
+///
+/// RFC 7230 §4.1.2 says why a recipient must not act on them: "A recipient MUST
+/// ignore (or consider as an error) any fields that are forbidden to be sent in a
+/// trailer, since processing them as if they were present in the header section
+/// might bypass external security filters." RFC 9112 §7.1.2 lets a recipient
+/// "selectively retain or discard the received trailer fields".
+pub const TRAILER_FORBIDDEN_FIELDS: [&[u8]; 25] = [
+    // framing
+    b"content-length",
+    b"transfer-encoding",
+    // routing
+    b"host",
+    // request modifiers: controls
+    b"cache-control",
+    b"expect",
+    b"max-forwards",
+    b"pragma",
+    b"range",
+    b"te",
+    // request modifiers: conditionals
+    b"if-match",
+    b"if-none-match",
+    b"if-modified-since",
+    b"if-unmodified-since",
+    b"if-range",
+    // authentication
+    b"authorization",
+    b"proxy-authorization",
+    b"cookie",
+    // how to process the content
+    b"content-encoding",
+    b"content-type",
+    b"content-range",
+    b"trailer",
+    // connection-specific
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"upgrade",
+];
+
+/// Whether `name`, in any case, is one of [`TRAILER_FORBIDDEN_FIELDS`].
+pub fn is_trailer_forbidden_field(name: &[u8]) -> bool {
+    TRAILER_FORBIDDEN_FIELDS
+        .iter()
+        .any(|forbidden| compare_no_case(name, forbidden))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +257,25 @@ mod tests {
         assert!(has_list_element(b"CLOSE", b"close"));
         assert!(!has_list_element(b"closed, not-close", b"close"));
         assert!(!has_list_element(b"", b"close"));
+    }
+
+    #[test]
+    fn a_line_end_is_found_wherever_it_is() {
+        assert!(is_crlf_free(b""));
+        assert!(is_crlf_free(b"a\tb\0\x0b\xff"));
+        for bytes in [&b"\ra"[..], b"a\n", b"a\r\nb"] {
+            assert!(!is_crlf_free(bytes), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_forbidden_trailer_is_known_in_any_case() {
+        for name in TRAILER_FORBIDDEN_FIELDS {
+            assert!(is_token(name) && !name.iter().any(u8::is_ascii_uppercase));
+            assert!(is_trailer_forbidden_field(&name.to_ascii_uppercase()));
+        }
+        for name in [&b""[..], b"grpc-status", b"x-host", b"hos", b"digest"] {
+            assert!(!is_trailer_forbidden_field(name), "{name:?}");
+        }
     }
 }

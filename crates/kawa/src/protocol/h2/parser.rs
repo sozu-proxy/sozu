@@ -248,6 +248,48 @@ pub fn preface(i: &[u8]) -> IResult<&[u8], &[u8]> {
     tag(&CLIENT_PREFACE_MAGIC[..])(i)
 }
 
+/// What the first bytes of a cleartext connection say about its protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefaceVerdict {
+    /// The full 24-byte HTTP/2 preface: serve the connection as HTTP/2.
+    H2,
+    /// A byte diverged from the preface: serve the connection as HTTP/1.x.
+    Http1,
+    /// Every byte so far matches the preface, but fewer than 24 arrived.
+    NeedMore,
+}
+
+/// Classify the first bytes of a cleartext connection.
+///
+/// Only the length of [`CLIENT_PREFACE_MAGIC`] is considered; anything after the
+/// preface (the client SETTINGS frame) is the H2 connection's business. An empty
+/// slice is [`PrefaceVerdict::NeedMore`]: end of stream is the caller's to
+/// detect, from the read that returned nothing.
+pub fn classify_preface(peeked: &[u8]) -> PrefaceVerdict {
+    const LEN: usize = CLIENT_PREFACE_MAGIC.len();
+    let seen = peeked.len().min(LEN);
+    let verdict = if peeked[..seen] != CLIENT_PREFACE_MAGIC[..seen] {
+        PrefaceVerdict::Http1
+    } else if seen == LEN {
+        PrefaceVerdict::H2
+    } else {
+        PrefaceVerdict::NeedMore
+    };
+    // H2 exactly when the whole preface was seen and matched.
+    debug_assert_eq!(
+        verdict == PrefaceVerdict::H2,
+        seen == LEN && peeked[..seen] == CLIENT_PREFACE_MAGIC[..],
+        "H2 iff all {LEN} preface bytes were seen and matched"
+    );
+    // NeedMore never hides a divergence, and never fires on a full preface.
+    debug_assert!(
+        verdict != PrefaceVerdict::NeedMore
+            || (seen < LEN && peeked[..seen] == CLIENT_PREFACE_MAGIC[..seen]),
+        "NeedMore only for a strict, matching prefix of the preface"
+    );
+    verdict
+}
+
 /// `if !$cond { return FrameSizeError; }` wrapping macro for the seven
 /// fixed-size H2 frame validators in `frame_body`. Pure dispatch — the
 /// nom Err / ParserError construction stays here so callers read like
@@ -1805,6 +1847,67 @@ mod tests {
         input.extend_from_slice(b"extra stuff");
         let (remaining, _) = preface(&input).expect("should parse preface");
         assert_eq!(remaining, b"extra stuff");
+    }
+
+    #[test]
+    fn full_preface_is_h2() {
+        assert_eq!(
+            classify_preface(&CLIENT_PREFACE_MAGIC[..]),
+            PrefaceVerdict::H2
+        );
+    }
+
+    #[test]
+    fn preface_followed_by_settings_is_h2() {
+        let mut wire = CLIENT_PREFACE_MAGIC.to_vec();
+        // An empty SETTINGS frame header: what every client sends next.
+        wire.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(classify_preface(&wire), PrefaceVerdict::H2);
+    }
+
+    #[test]
+    fn every_strict_prefix_needs_more() {
+        for len in 0..CLIENT_PREFACE_MAGIC.len() {
+            assert_eq!(
+                classify_preface(&CLIENT_PREFACE_MAGIC[..len]),
+                PrefaceVerdict::NeedMore,
+                "a {len}-byte prefix of the preface must wait for more"
+            );
+        }
+    }
+
+    #[test]
+    fn a_divergence_at_any_byte_is_http1() {
+        for at in 0..CLIENT_PREFACE_MAGIC.len() {
+            let mut wire = CLIENT_PREFACE_MAGIC.to_vec();
+            wire[at] ^= 0x20;
+            // The divergence decides as soon as it is seen, short or full.
+            for len in (at + 1)..=CLIENT_PREFACE_MAGIC.len() {
+                assert_eq!(
+                    classify_preface(&wire[..len]),
+                    PrefaceVerdict::Http1,
+                    "a divergence at byte {at} must decide HTTP/1.x after {len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http1_requests_are_http1() {
+        for request in [
+            &b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+            b"POST /upload HTTP/1.1\r\n",
+            b"PUT",
+            b"PRI * HTTP/1.1\r\n\r\n",
+            b"PRI / HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ] {
+            assert_eq!(
+                classify_preface(request),
+                PrefaceVerdict::Http1,
+                "{:?} must be served as HTTP/1.x",
+                String::from_utf8_lossy(request)
+            );
+        }
     }
 
     // ---- Frame header basic parsing ----
