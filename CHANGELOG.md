@@ -465,6 +465,10 @@
 
 - `sozu top` writes each cluster name in a colour of the `categorical` list of the skin, on the CLUSTERS and BACKENDS panes. A name always gets the same colour, so the eye follows it from one pane to the other and when the rows change places. The list was read from the skin file and used nowhere. A row with a critical or a pulse tint keeps that tint.
 
+### Changed
+
+- `sozu top --lease-ttl-seconds` refuses a value above 300 on the command line. The help and the pages said that the server lowered such a value to 300; the workers refuse it, so the dashboard started without its lease and the BACKENDS pane stayed empty. With `0`, the default of the workers, the lease is renewed every 30 seconds instead of every second.
+
 ### Fixed
 
 - `sozu top` waits between two snapshots. When nothing had changed on the screen, its loop looked for something to draw without a pause, so on a quiet proxy it kept a processor core busy until the next snapshot.

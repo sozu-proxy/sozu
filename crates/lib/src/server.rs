@@ -1833,10 +1833,10 @@ impl Server {
                 // proto contract on `SetMetricDetail.ttl_seconds` says the
                 // worker rejects values larger than `LEASE_TTL_MAX` so a
                 // stuck operator-side renewer (or a buggy third-party client)
-                // cannot lock the worker into elevated cardinality. The
-                // `Aggregator::lease_apply` clamp is still in place as a
-                // defence-in-depth net for code paths that bypass this
-                // dispatch (proto fuzzing, future internal callers).
+                // cannot lock the worker into elevated cardinality.
+                // `Aggregator::lease_apply` refuses them too, for code paths
+                // that bypass this dispatch (proto fuzzing, future internal
+                // callers).
                 if let Some(t) = req.ttl_seconds
                     && u64::from(t) > crate::metrics::LEASE_TTL_MAX.as_secs()
                 {

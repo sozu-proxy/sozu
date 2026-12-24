@@ -582,7 +582,7 @@ Common flags:
 |------|--------|
 | `--refresh-ms <N>` | Data poll cadence in milliseconds (default `1000`). |
 | `--detail <DETAIL>` | Cardinality lease level (`process|frontend|cluster|backend`, default `backend`). |
-| `--lease-ttl-seconds <N>` | Lease TTL; auto-renewed at half-TTL (default `60`, server clamps at `300`). |
+| `--lease-ttl-seconds <N>` | Lease TTL, at most `300` (default `60`); auto-renewed at half-TTL. `0` uses the default of the workers. A larger value is an error of the command line. |
 | `--skin <NAME>` | Resolve `$XDG_CONFIG_HOME/sozu/skins/<NAME>.toml` (`SOZU_TOP_SKIN` env wins). |
 | `--glyphs <MODE>` | Force a glyph mode (`braille|block|tty`); auto-detect by default. |
 | `--no-mouse` | Disable SGR mouse capture (helps with multiplexers that mis-route mouse events). |

@@ -322,9 +322,14 @@ pub enum SubCmd {
         /// (auto-elevate, lease self-expires server-side).
         #[clap(long = "detail", value_enum)]
         detail: Option<TopDetail>,
-        /// Lease TTL in seconds; the renewer halves this for renewals.
-        /// Server clamps at 300s.
-        #[clap(long = "lease-ttl-seconds", default_value_t = 60)]
+        /// Lease TTL in seconds, at most 300; renewed at half of it. 0 uses
+        /// the default of the workers.
+        #[clap(
+            long = "lease-ttl-seconds",
+            default_value_t = 60,
+            value_parser = clap::value_parser!(u32)
+                .range(..=sozu_lib::metrics::LEASE_TTL_MAX.as_secs() as i64)
+        )]
         lease_ttl_seconds: u32,
         /// Render N frames to stdout and exit (test affordance, no terminal
         /// control). The first frame waits for metrics, and the command fails
@@ -2576,6 +2581,37 @@ mod tests {
             parsed.cmd,
             super::SubCmd::UpgradeProbe { protocol: 2 }
         ));
+    }
+
+    /// The workers refuse a longer lease, so the command line does too, before
+    /// `sozu top` starts without the metrics of the backends.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn top_refuses_a_lease_that_the_workers_refuse() {
+        use clap::{CommandFactory, Parser};
+
+        let ttl = |value: &str| {
+            super::Args::try_parse_from(["sozu", "top", "--lease-ttl-seconds", value]).map(|args| {
+                match args.cmd {
+                    super::SubCmd::Top {
+                        lease_ttl_seconds, ..
+                    } => lease_ttl_seconds,
+                    other => panic!("expected the top subcommand, got {other:?}"),
+                }
+            })
+        };
+        let max = sozu_lib::metrics::LEASE_TTL_MAX.as_secs();
+        assert_eq!(ttl(&max.to_string()).expect("the longest lease"), 300);
+        assert_eq!(ttl("0").expect("the default of the workers"), 0);
+        let error = ttl(&(max + 1).to_string()).expect_err("longer than the longest");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let help = super::Args::command()
+            .find_subcommand_mut("top")
+            .expect("the top subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains(&format!("at most {max};")), "{help}");
     }
 
     #[test]

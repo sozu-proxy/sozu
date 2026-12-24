@@ -55,6 +55,7 @@ use sozu_command_lib::{
         SetMetricDetail, request::RequestType, response_content::ContentType,
     },
 };
+use sozu_lib::metrics::LEASE_TTL_DEFAULT;
 
 use crate::cli::TopDetail;
 use crate::ctl::create_channel;
@@ -175,6 +176,7 @@ impl DetailGuard {
         reason: impl Into<String>,
         status: StatusSlot,
     ) -> Result<Self, CtlError> {
+        let ttl_seconds = lease_ttl_seconds(ttl_seconds);
         let client_id = format!("top:{}:{}", process::id(), short_random_suffix());
         let proto_detail = match detail {
             TopDetail::Process => MetricDetail::DetailProcess,
@@ -283,6 +285,15 @@ impl Drop for DetailGuard {
         if let Some(handle) = self.owner_handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// The duration that the workers give to a lease of `asked` seconds: 0 asks for
+/// their default. The renewer has to know it, to send a renewal at half of it.
+fn lease_ttl_seconds(asked: u32) -> u32 {
+    match asked {
+        0 => u32::try_from(LEASE_TTL_DEFAULT.as_secs()).unwrap_or(u32::MAX),
+        _ => asked,
     }
 }
 
@@ -583,6 +594,15 @@ mod tests {
     use super::*;
     use sozu_command_lib::proto::command::WorkerMetricDetailStatus;
     use std::time::Instant;
+
+    /// TO SEE THIS RED: return `asked` as it is: a lease of 60 seconds is then
+    /// renewed every second.
+    #[test]
+    fn a_lease_without_a_duration_has_the_one_of_the_workers() {
+        assert_eq!(lease_ttl_seconds(0), 60);
+        assert_eq!(lease_ttl_seconds(1), 1);
+        assert_eq!(lease_ttl_seconds(300), 300);
+    }
 
     /// `ttl_seconds = 2` minimum (clamped by `ttl_seconds.max(2)`) yields
     /// a 1 s renewer cadence. The first `Renew` should land on the
