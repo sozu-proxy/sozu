@@ -18,7 +18,10 @@ use crate::{
     pool::Checkout,
     protocol::{
         pipe::{Pipe, WebSocketContext},
-        proxy_protocol::{expect::V2_FIXED_HEADER_LEN, header::ProxyAddr, parser::parse_v2_header},
+        proxy_protocol::{
+            header::ProxyAddr,
+            parser::{declared_len, parse_v2_header},
+        },
     },
     socket::{SocketHandler, SocketResult},
     sozu_command::ready::Ready,
@@ -201,21 +204,16 @@ impl<S: Transport> RelayProxyProtocol<S> {
                     // timer; reject it as `ExpectProxyProtocol::readable`
                     // does (`crates/lib/src/protocol/proxy_protocol/expect.rs`).
                     // Below that, bytes are still missing: keep reading.
-                    if data_len >= V2_FIXED_HEADER_LEN {
-                        let declared_total = V2_FIXED_HEADER_LEN
-                            + usize::from(u16::from_be_bytes([
-                                self.frontend_buffer.data()[V2_FIXED_HEADER_LEN - 2],
-                                self.frontend_buffer.data()[V2_FIXED_HEADER_LEN - 1],
-                            ]));
-                        if data_len >= declared_total {
-                            error!(
-                                "{} proxy protocol header is incomplete at its declared length ({} bytes), closing the connection",
-                                log_context!(self),
-                                declared_total
-                            );
-                            incr!(names::proxy_protocol::ERRORS);
-                            return SessionResult::Close;
-                        }
+                    if let Some(declared_total) = declared_len(self.frontend_buffer.data())
+                        && data_len >= declared_total
+                    {
+                        error!(
+                            "{} proxy protocol header is incomplete at its declared length ({} bytes), closing the connection",
+                            log_context!(self),
+                            declared_total
+                        );
+                        incr!(names::proxy_protocol::ERRORS);
+                        return SessionResult::Close;
                     }
                     return SessionResult::Continue;
                 }

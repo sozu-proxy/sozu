@@ -67,6 +67,12 @@
 
 - A client of a TCP listener that sends its first bytes while a backend refuses the connection is sent to another backend. When a worker learned of both in the same turn of its event loop, the bytes first, Sōzu wrote them on the refused connection, took the refusal for the end of the backend and closed the client's connection. It called no other backend, and did not count the failure against the one that refused. The bytes now wait until the connection is made. The simulation `tcp_session_walk` found it.
 
+<!-- changelog-slot:tcp-short-proxy-header -->
+
+### Fixed
+
+- On a TCP listener that routes on the server name and expects the PROXY protocol, a client is disconnected at once when its PROXY header is too short for the addresses that it announces, and `tcp.sni_preread.rejected.proxy_header_invalid` counts it. The header was complete, and nothing that came later could mend it, but Sōzu waited for the rest until `sni_preread_timeout`, then counted `tcp.sni_preread.rejected.fragmented`. The simulation `tcp_session_walk` found it.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

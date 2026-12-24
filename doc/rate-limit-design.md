@@ -353,8 +353,9 @@ against the socket peer:
   (`crates/lib/src/protocol/proxy_protocol/relay.rs`) — they set
   `Pipe::session_address`, which `effective_session_address` then returns for
   the post-upgrade `Pipe` state.
-- the SNI preread's `proxy_source` (`crates/lib/src/protocol/tcp_preread/mod.rs:284`,
-  resolved against the socket in `TcpSession::build_pipe_from_preread`).
+- the SNI preread's `proxy_source` (`SniPrereadCore::on_bytes`,
+  `crates/lib/src/protocol/tcp_preread/mod.rs`, resolved against the socket in
+  `TcpSession::build_pipe_from_preread`).
 
 The two HTTP consumers do not:
 `HttpSession::upgrade_expect` (`crates/lib/src/http.rs`) and

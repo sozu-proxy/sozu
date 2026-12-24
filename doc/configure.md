@@ -6946,7 +6946,7 @@ teardown). A bare TCP health check (connect then close, zero bytes sent) is
 | `tcp.sni_preread.rejected.ech_outer_absent`        | counter | proxy | Encrypted Client Hello (`0xfe0d`) was present with no usable outer SNI — distinct from `no_sni` |
 | `tcp.sni_preread.rejected.sni_unmatched`           | counter | proxy | The normalized SNI matched no configured `hostname` on this listener                    |
 | `tcp.sni_preread.rejected.alpn_unmatched`          | counter | proxy | The SNI matched a route but no entry's `alpn` accepted the client's offer (and no catch-all was present) |
-| `tcp.sni_preread.rejected.proxy_header_invalid`    | counter | proxy | The inbound PROXY-v2 header (on an `expect_proxy` listener) failed to parse            |
+| `tcp.sni_preread.rejected.proxy_header_invalid`    | counter | proxy | The inbound PROXY-v2 header (on an `expect_proxy` listener) failed to parse, or is too short for the addresses it announces |
 | `tcp.sni_preread.rejected.front_closed`            | counter | proxy | The frontend closed before a decision was reached (bytes were seen; a bare zero-byte health check is silent, not counted here) |
 
 See `crates/lib/src/protocol/tcp_preread/LIFECYCLE.md` for the full state lifecycle,

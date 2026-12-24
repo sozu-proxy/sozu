@@ -36,7 +36,10 @@ use std::{
 use nom::Err as NomErr;
 use sozu_command::state::ClusterId;
 
-use crate::{protocol::proxy_protocol::parser::parse_v2_header, router::pattern_trie::TrieNode};
+use crate::{
+    protocol::proxy_protocol::parser::{declared_len, parse_v2_header},
+    router::pattern_trie::TrieNode,
+};
 
 /// How a route entry's cluster accepts the client's ALPN offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +285,13 @@ impl SniPrereadCore {
                         "a parsed PROXY-v2 header cannot consume more than the buffer holds"
                     );
                     (consumed, header.addr.source())
+                }
+                // All there, and too short for the addresses of its family: no
+                // later byte can complete it.
+                Err(NomErr::Incomplete(_))
+                    if declared_len(buf).is_some_and(|declared| declared <= buf.len()) =>
+                {
+                    return self.decide(Output::Reject(RejectReason::ProxyHeaderInvalid));
                 }
                 Err(NomErr::Incomplete(_)) => {
                     return self.need_more_or_too_large(cfg, buf, deadline);
@@ -1012,6 +1022,42 @@ mod tests {
         // 12-byte signature tag, but not a valid PROXY-v2 header.
         let out = feed(&mut core, &proxy_cfg, &[0xAAu8; 16]);
         assert_eq!(out, Output::Reject(RejectReason::ProxyHeaderInvalid));
+    }
+
+    /// A header whose bytes are all there, and too few for the addresses of its
+    /// family: nothing that comes later completes it, so its client gets an answer
+    /// at once.
+    ///
+    /// To SEE THIS RED: delete the arm of `SniPrereadCore::on_bytes` that calls
+    /// `declared_len`. The core then asks for more bytes until its deadline.
+    #[test]
+    fn a_proxy_header_too_short_for_its_addresses_is_invalid() {
+        let mut routes = TrieNode::root();
+        routes.domain_insert(
+            b"example.com".to_vec(),
+            vec![(AlpnMatcher::Any, "cluster-a".into())],
+        );
+        let mut proxy_cfg = cfg(&routes);
+        proxy_cfg.inbound_proxy = true;
+
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 51234);
+        let mut header = HeaderV2::new(Command::Proxy, address, address).into_bytes();
+        // Two IPv4 addresses and their ports take 12 bytes. It says 11.
+        header.truncate(16 + 11);
+        header[15] = 11;
+        let behind = [&header[..], &hello_no_alpn("example.com")].concat();
+        for wire in [&header, &behind] {
+            assert_eq!(
+                feed(&mut SniPrereadCore::new(), &proxy_cfg, wire),
+                Output::Reject(RejectReason::ProxyHeaderInvalid)
+            );
+        }
+
+        let on_its_way = &header[..header.len() - 1];
+        assert!(matches!(
+            feed(&mut SniPrereadCore::new(), &proxy_cfg, on_its_way),
+            Output::NeedMore { .. }
+        ));
     }
 
     #[test]
