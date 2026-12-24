@@ -16,10 +16,11 @@
 //!    process waits for the answers that are due, and for no other one.
 //! 5. It sleeps when it has nothing left to do, and wakes up for its next deadline at
 //!    the latest.
-//! 6. A worker that dies is replaced, one second after a launch that failed at the
-//!    earliest. There are never more workers than the configuration says, but for the
-//!    replacements under way. A new worker gets the listening sockets of the one that
-//!    it replaces, and no other descriptor.
+//! 6. A worker that dies is replaced at once. After a launch that failed, or a worker
+//!    that ended before it was ready, the next launch waits, twice as long each time
+//!    that no worker could start, until one is ready. There are never more workers than
+//!    the configuration says, but for the replacements under way. A new worker gets the
+//!    listening sockets of the one that it replaces, and no other descriptor.
 //! 7. A worker is replaced on order: the new one listens, then the old one leaves. This
 //!    fails for a reason only, and the old one then listens again.
 //! 8. A new main process knows all that the old one had to see through. If it does
@@ -98,6 +99,7 @@ const MAIN_STOPPED: &str = "the main process stops after its workers";
 const STOP_GIVEN_UP: &str = "the main process stays because a worker does not end";
 const LOADED: &str = "a saved state is loaded";
 const LEASED_BY_SOME: &str = "some workers take a lease that another one refuses";
+const NONE_STARTS: &str = "the main process waits longest before it launches a worker again";
 
 /// More turns than the main process ever needs before it sleeps.
 const PATIENCE: usize = 200;
@@ -124,7 +126,7 @@ pub enum Action {
     /// The system stops the service.
     SystemStops,
     WorkerDies,
-    /// The next workers do not start.
+    /// The next workers are not launched, or cannot start.
     LaunchesFail,
     TimePasses,
 }
@@ -197,8 +199,13 @@ impl Model for World {
                 Action::SystemStops => self.system_stops(),
                 Action::WorkerDies => self.worker_dies(is_settling),
                 Action::LaunchesFail => {
-                    let failures = 1 + self.machine.rng.borrow_mut().below(3);
-                    self.machine.launch_failures.set(failures as u32);
+                    let mut rng = self.machine.rng.borrow_mut();
+                    let which = if rng.chance(1, 2) {
+                        &self.machine.launch_failures
+                    } else {
+                        &self.machine.false_starts
+                    };
+                    which.set(1 + rng.below(8) as u32);
                 }
                 Action::TimePasses => self.time_passes(is_settling),
             }
@@ -217,6 +224,7 @@ impl Model for World {
 
     fn calm(&mut self, _cx: &mut Cx<'_, Self>) {
         self.machine.launch_failures.set(0);
+        self.machine.false_starts.set(0);
     }
 
     fn deliver(&mut self, message: Infallible, _cx: &mut Cx<'_, Self>) {
@@ -243,6 +251,7 @@ impl Model for World {
             STOP_GIVEN_UP,
             LOADED,
             LEASED_BY_SOME,
+            NONE_STARTS,
         ]
     }
 }

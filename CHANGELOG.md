@@ -187,6 +187,12 @@
 
 - `SetMetricDetail`, the request by which `sozu top` leases more detailed metrics from the workers, is answered by a failure when a worker refused it or did not answer in time. It was a success, whose message alone said `completed with worker errors`. The failure says what each worker answered, and still tells which ones took the lease. `sozu top` keeps the lease on these, as before, and its status bar now says what the others answered.
 
+<!-- changelog-slot:worker-that-cannot-start -->
+
+### Fixed
+
+- A worker that cannot start, because the memory for its buffers is missing for example, is launched again after a pause: one second, then twice as long each time, up to 30 seconds. The main process launched another one at once, tens of times per second: it kept a core busy and filled the log. The pause ends as soon as a worker is ready. A worker that ends after it was ready is still replaced at once.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

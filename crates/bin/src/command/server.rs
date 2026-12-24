@@ -2457,10 +2457,14 @@ pub struct Server {
     /// is refused while it is not empty. Never part of a snapshot.
     pub(crate) bootstrapping_workers: HashSet<WorkerId>,
     /// When automatic restart may launch a worker again after a launch failed
-    /// ([`Self::automatic_worker_spawn_with`]); cleared by the next launch that
-    /// succeeds. Past its instant it holds nothing back. Never part of a
-    /// snapshot: a new main process starts without a delay.
+    /// ([`Self::automatic_worker_spawn_with`]) or a worker ended before it was
+    /// ready ([`Self::pace_failed_start`]); cleared by the next launch that
+    /// succeeds, and by a worker that is ready. Past its instant it holds nothing
+    /// back. Never part of a snapshot: a new main process starts without a delay.
     spawn_retry_at: Option<Instant>,
+    /// How many pauses in a row followed a worker that was not ready when it ended:
+    /// each one is longer. Never part of a snapshot either.
+    failed_starts: u32,
 }
 
 /// What a main process still has to see through ([`Server::unsettled`]): the
@@ -2574,6 +2578,7 @@ impl Server {
             listener_handoff_replacements: BTreeMap::new(),
             bootstrapping_workers: HashSet::new(),
             spawn_retry_at: None,
+            failed_starts: 0,
         })
     }
 

@@ -22,11 +22,14 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    LEASED_BY_SOME, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, STOP_GIVEN_UP,
-    UNDONE_LATE, UPGRADED,
+    LEASED_BY_SOME, LOADED, MAIN_STOPPED, MAIN_UPGRADED, NEVER_ANSWERED, NONE_STARTS,
+    STOP_GIVEN_UP, UNDONE_LATE, UPGRADED,
     files::{self, CONFIGURATION, SAVED_STATE, read_records},
     history::{History, Kind, STOP_TASK, Tally},
-    machine::{Event, Host, LAUNCH_PACE, LOOK_PACE, Machine, Sleep, Stage, TICK, is_inheritable},
+    machine::{
+        Event, Host, LAUNCH_PACE, LONGEST_PAUSE, LOOK_PACE, Machine, Sleep, Stage, TICK,
+        is_inheritable,
+    },
     objects::{active_listeners, assert_same, clusters, hashes, label, object, whole},
     worker::{Exit, read_all},
 };
@@ -37,6 +40,8 @@ const SIGTERM: Token = Token(usize::MAX);
 const UNDO_TASK: &str = "sozu::command::requests::UndoTask";
 /// The one that replaces a worker.
 const UPGRADE_TASK: &str = "sozu::command::upgrade::UpgradeWorkerTask";
+/// The one that waits for the first answer of any other worker.
+const START_TASK: &str = "sozu::command::server::workers::WorkerReadinessTask";
 
 /// What a task of the main process is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +119,10 @@ pub struct World {
     /// The orders of its own that the main process sent to its workers since then.
     upkeep: BTreeSet<String>,
     pub stop: Option<Stop>,
+    /// Until when the main process launches no worker by itself.
+    pause: Option<Duration>,
+    /// How many pauses in a row are due to workers that could not start.
+    false_starts: u32,
     /// The workers that took orders, and had not left, when the last turn ended.
     were_there: BTreeSet<WorkerId>,
     /// The workers that a client had replaced since the last rest, and how many
@@ -168,6 +177,8 @@ impl World {
             tasks: BTreeMap::new(),
             next_task: 0,
             stop: None,
+            pause: None,
+            false_starts: 0,
             were_there: BTreeSet::new(),
             upkeep: BTreeSet::new(),
             upgraded: BTreeMap::new(),
@@ -237,6 +248,7 @@ impl World {
         self.tasks.clear();
         self.upkeep.clear();
         self.stop = None;
+        self.has_a_start();
         self.upgraded.clear();
         self.excused.clear();
         self.has_booted();
@@ -259,6 +271,7 @@ impl World {
         self.machine.woke_at.set(None);
         let flow = self.hub.turn();
         self.doubts = std::mem::replace(&mut self.unsettled, self.hub.unsettled());
+        self.check_pace(began);
         self.has_moved |= self.history.conclude(began, &self.machine);
         let successor = (flow == ControlFlow::Break(true)).then(|| self.replace_main());
         for fd in self.machine.handed_over.take() {
@@ -327,6 +340,7 @@ impl World {
         self.history.hand_over(self.machine.restored_at.get());
         self.machine.note(Event::TookOver);
         self.machine.next_generation(false);
+        self.has_a_start();
         // The numbers that it handed over are free again.
         self.machine.handed_over.take();
         new_main.client
@@ -864,6 +878,54 @@ impl World {
         );
     }
 
+    /// The main process has no reason to believe that the next worker will not start.
+    fn has_a_start(&mut self) {
+        self.pause = None;
+        self.false_starts = 0;
+    }
+
+    /// The pace at which the main process launches workers by itself. At the top of its
+    /// turn, which began at `began`, it learns that a worker will never be ready. It
+    /// launches the missing ones, then reads what the others say.
+    fn check_pace(&mut self, began: Duration) {
+        let (before, after) = (&self.doubts, &self.unsettled);
+        let has_done = |worker, order| {
+            let workers = self.machine.workers.borrow();
+            workers[&self.machine.number(worker)].done.contains(order)
+        };
+        let (mut is_one_lost, mut is_one_ready) = (false, false);
+        for order in &self.upkeep {
+            let (worker, task, index) = parts_of(order);
+            let is_awaited = before.unanswered.contains(order);
+            if after.tasks.contains_key(&task) {
+                is_one_ready |= index == 0
+                    && before.unready_workers.contains(&worker)
+                    && is_awaited
+                    && !after.unanswered.contains(order)
+                    && has_done(worker, order);
+            } else if before.tasks.get(&task) == Some(&START_TASK) {
+                is_one_lost |= is_awaited || !has_done(worker, order);
+            }
+        }
+        if is_one_lost && self.pause.is_none_or(|end| end <= began) {
+            let pause = LAUNCH_PACE * 2u32.pow(self.false_starts.min(5));
+            self.pause = Some(began + pause.min(LONGEST_PAUSE));
+            self.false_starts += 1;
+            sometimes!(pause > LONGEST_PAUSE, NONE_STARTS);
+        }
+        if let Some((at, has_failed)) = self.machine.replacement.take() {
+            assert!(
+                self.pause.is_none_or(|end| end <= at),
+                "a worker is launched at {at:?}, and none was to be until {:?}",
+                self.pause
+            );
+            self.pause = has_failed.then(|| at + LAUNCH_PACE);
+        }
+        if is_one_ready {
+            self.has_a_start();
+        }
+    }
+
     /// Read all that the main process wrote.
     fn collect(&mut self) {
         let mut replaced = Vec::new();
@@ -1099,13 +1161,11 @@ impl World {
         let present = sessions.filter(|session| {
             session.run_state != RunState::Stopped || unproven.contains(&session.id)
         });
-        if let Some(failed_at) = self.machine.launch_failed_at.get()
-            && self.stop.is_none()
-            && present.count() < usize::from(self.config.worker_count)
-        {
+        if self.stop.is_none() && present.count() < usize::from(self.config.worker_count) {
             assert!(
-                is_early(failed_at + LAUNCH_PACE),
-                "a launch failed at {failed_at:?}, and it sleeps until {:?}",
+                self.pause.is_some_and(is_early),
+                "a worker is missing, none is to be launched until {:?}, and it sleeps until {:?}",
+                self.pause,
                 sleep.deadline
             );
         }

@@ -72,7 +72,13 @@ pub(in crate::command) const UNCONFIRMED_WORKER_EXIT: &str = "worker exit is unc
 /// exhaustion (`fork`, descriptors, the disk behind the state file), which
 /// retrying at once only repeats: each attempt writes and syncs a state file,
 /// and the event loop would not block in `poll` meanwhile.
+///
+/// Also the first of the pauses that follow the workers that were launched and
+/// ended before they were ready ([`Server::pace_failed_start`]).
 pub(super) const SPAWN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest of these pauses.
+pub(super) const SPAWN_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Server {
     /// Cold-start entry (`CommandHub::boot`): fork a worker, register it as
@@ -388,6 +394,9 @@ impl Server {
         if promoted {
             self.startup_workers.remove(&worker_id);
             self.bootstrapping_workers.remove(&worker_id);
+            // A worker can start: nothing holds the missing ones back any more.
+            self.failed_starts = 0;
+            self.spawn_retry_at = None;
         }
         #[cfg(debug_assertions)]
         self.check_worker_invariants();
@@ -594,6 +603,7 @@ impl GatheringTask for WorkerReadinessTask {
                 self.worker_id
             );
         }
+        server.pace_failed_start();
     }
 }
 
@@ -1162,7 +1172,7 @@ impl Server {
     /// its slot, since its process can still act. A protected bootstrap
     /// occupies its slot until its own completion path releases it.
     pub fn workers_to_spawn(&self) -> u16 {
-        if self.config.worker_automatic_restart && self.run_state == ServerState::Running {
+        if self.replaces_workers() {
             let occupied = self
                 .workers
                 .values()
@@ -1189,11 +1199,17 @@ impl Server {
         }
     }
 
+    /// Whether a worker that is missing is replaced.
+    fn replaces_workers(&self) -> bool {
+        self.config.worker_automatic_restart && self.run_state == ServerState::Running
+    }
+
     /// [`Self::workers_to_spawn`] as the event loop acts on it at `now`, and
     /// how long `poll` may block when that is not at once.
     ///
-    /// While the delay that follows a failed launch runs
-    /// ([`SPAWN_RETRY_INTERVAL`]) the count is `0`, so the loop neither spawns
+    /// While the delay runs that follows a failed launch
+    /// ([`SPAWN_RETRY_INTERVAL`]) or a failed start
+    /// ([`Self::pace_failed_start`]) the count is `0`, so the loop neither spawns
     /// nor polls with a zero timeout, and the second value is the time left:
     /// the longest `poll` may block, since nothing else wakes the loop when the
     /// delay ends. It is `None` whenever no delay holds a spawn back.
@@ -1247,6 +1263,36 @@ impl Server {
                 return;
             }
             self.spawn_retry_at = None;
+        }
+    }
+
+    /// Hold the next automatic launch back, because a worker ended, or was fenced,
+    /// before it was ready.
+    ///
+    /// What ended it most likely ends the next one too: too little memory for its
+    /// buffers, a state that it cannot load. The pause is of
+    /// [`SPAWN_RETRY_INTERVAL`], then twice as long each time, up to
+    /// [`SPAWN_RETRY_MAX_INTERVAL`]. The first worker that is ready ends it
+    /// ([`Self::mark_worker_ready`]).
+    ///
+    /// A worker that was ready is replaced at once when it ends: a request that
+    /// crashes a worker must not keep the next one from serving.
+    fn pace_failed_start(&mut self) {
+        let now = self.now();
+        if self.spawn_retry_at.is_some_and(|retry_at| now < retry_at) {
+            // It started along with the worker that this pause is about.
+            return;
+        }
+        let pause = 2u32
+            .checked_pow(self.failed_starts)
+            .and_then(|factor| SPAWN_RETRY_INTERVAL.checked_mul(factor))
+            .map_or(SPAWN_RETRY_MAX_INTERVAL, |pause| {
+                pause.min(SPAWN_RETRY_MAX_INTERVAL)
+            });
+        self.failed_starts = self.failed_starts.saturating_add(1);
+        self.spawn_retry_at = Some(now + pause);
+        if self.replaces_workers() {
+            warn!("no worker is launched for {:?}", pause);
         }
     }
 }
@@ -1519,7 +1565,7 @@ mod tests {
     use crate::command::{
         server::REAP_POLL_INTERVAL,
         sessions::extract_messages,
-        system::tests::{WORKER_PID, scripted_hub},
+        system::tests::{Scripted, WORKER_PID, scripted_hub},
         tasks::DefaultGatherer,
     };
 
@@ -1626,6 +1672,90 @@ mod tests {
         assert!(hub.turn().is_continue());
         assert!(hub.turn().is_continue());
         assert_eq!(system.launched.borrow().len(), 1, "it is replaced");
+    }
+
+    /// Run the loop until the main process has launched `count` workers and sent them
+    /// their first order, and take them.
+    fn launched(
+        (system, hub): &mut (Rc<Scripted>, CommandHub),
+        count: usize,
+    ) -> Vec<Channel<WorkerResponse, WorkerRequest>> {
+        while system.launched.borrow().len() < count {
+            assert!(hub.turn().is_continue());
+        }
+        assert!(hub.turn().is_continue());
+        let workers = system.launched.take().into_iter();
+        workers.map(|(channel, _)| channel).collect()
+    }
+
+    /// Have a worker say that it is ready.
+    fn say_ready(worker: &mut Channel<WorkerResponse, WorkerRequest>) {
+        worker.handle_events(Ready::READABLE | Ready::WRITABLE);
+        let first_order = extract_messages(worker).remove(0);
+        worker
+            .write_message(&WorkerResponse::ok(first_order.id))
+            .expect("the answer fits");
+        worker.run().expect("the answer leaves");
+    }
+
+    /// What ended a worker before it was ready most likely ends the next one too. The
+    /// main process waits longer and longer before it launches one, where it launched
+    /// hundreds of them in ten seconds. The workers that it launches together make it
+    /// wait once.
+    ///
+    /// TO SEE THIS RED: in `WorkerReadinessTask::on_finish`, delete the call of
+    /// `Server::pace_failed_start`. For the workers launched together, have that
+    /// function ignore the pause that runs.
+    #[test]
+    fn workers_that_cannot_start_are_replaced_later_and_later() {
+        let mut main_process = scripted_hub(Config {
+            worker_count: 2,
+            ..one_worker()
+        });
+        let system = Rc::clone(&main_process.0);
+        system.status.set(exited());
+        let mut pauses = Vec::new();
+        for _ in 0..8 {
+            let since = system.now();
+            drop(launched(&mut main_process, 2));
+            pauses.push((system.now() - since).as_secs());
+        }
+        assert_eq!(pauses, [0, 1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// Once a worker is ready, the main process knows that they can start: it launches
+    /// at once the one that it held back, and the next failure starts with the shortest
+    /// pause again. It replaces at once a worker that ends after it was ready.
+    ///
+    /// TO SEE THIS RED: in `Server::mark_worker_ready`, delete the reset of
+    /// `spawn_retry_at`, or that of `failed_starts`.
+    #[test]
+    fn a_worker_that_is_ready_ends_the_pause_between_two_launches() {
+        let mut main_process = scripted_hub(Config {
+            worker_count: 2,
+            ..one_worker()
+        });
+        let system = Rc::clone(&main_process.0);
+        system.status.set(exited());
+        let since = system.now();
+        let waited = || (system.now() - since).as_secs();
+
+        let mut workers = launched(&mut main_process, 2);
+        drop(workers.pop());
+        assert!(main_process.1.turn().is_continue());
+        say_ready(&mut workers[0]);
+        let held_back = launched(&mut main_process, 1);
+        assert_eq!(waited(), 0, "a worker is ready");
+
+        drop(held_back);
+        workers.extend(launched(&mut main_process, 1));
+        assert_eq!(waited(), 1, "one more could not start");
+
+        say_ready(&mut workers[1]);
+        assert!(main_process.1.turn().is_continue());
+        drop(workers);
+        launched(&mut main_process, 2);
+        assert_eq!(waited(), 1, "both had been ready");
     }
 
     /// A worker that starts and fails is fenced on its first answer, which can come

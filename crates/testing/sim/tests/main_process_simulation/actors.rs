@@ -252,6 +252,15 @@ impl World {
         may_fail: bool,
     ) -> Option<Fault> {
         let may_leave = self.has_read_requests();
+        let false_starts = self.machine.false_starts.get();
+        if may_fail && !worker.is_ready && false_starts > 0 {
+            self.machine.false_starts.set(false_starts - 1);
+            return Some(if may_leave {
+                Fault::Dies
+            } else {
+                Fault::Refuses
+            });
+        }
         let mut rng = self.machine.rng.borrow_mut();
         // A real worker loses the answers that it did not send before it reads that
         // it must stop at once (`Server::read_channel_messages_and_notify`,

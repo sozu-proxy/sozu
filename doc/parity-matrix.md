@@ -19,7 +19,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 15 | 176 | 12 | 6 | 4 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 28 | 232 | 32 |  | 8 |
+| [Main process](#main-process) | 29 | 232 | 32 |  | 9 |
 | [Hot upgrade](#hot-upgrade) | 9 | 106 | 40 |  | 2 |
 | [Command line](#command-line) | 9 | 49 | 13 |  |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1320 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1321 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -192,6 +192,7 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A stop answers every waiting client, soft or hard, and ends the workers<br><sub>`sozu::command::server::tests::shutdown_*`</sub><br><sub>`sozu::command::server::tests::reversible_shutdown_*`</sub><br><sub>`sozu::command::server::tests::dispatched_stop_task_*`</sub><br><sub>`sigterm_soft_stop_e2e::*`</sub> | 10 | 1 |  |  |
 | A client whose order is in flight when the main process stops gets an answer too<br><sub>**Gap:** The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix, and the simulation `main_process_simulation` after it.</sub> |  |  |  |  |
 | A lease on the detail of the metrics is a failure when a worker does not take it, and names the workers that did<br><sub>**Gap:** The initial state answered with a success. `a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders` and `the_owner_renews_a_lease_that_only_some_workers_hold` came with the fix, and the simulation `main_process_simulation` takes such leases since.</sub> |  |  |  |  |
+| A worker that cannot start is launched again later and later, until one is ready<br><sub>**Gap:** The initial state launched another one at once, for ever. `workers_that_cannot_start_are_replaced_later_and_later` and `a_worker_that_is_ready_ends_the_pause_between_two_launches` came with the fix, and the simulation `main_process_simulation` holds the main process to that pace since.</sub> |  |  |  |  |
 | `status` and `READY=1` describe what the workers really do<br><sub>`sozu::command::requests::status_tests::*`</sub><br><sub>`sozu::command::server::tests::cold_*`</sub><br><sub>`sozu::command::server::tests::update_counts_*`</sub> | 5 |  |  |  |
 | A worker launch that fails leaves no descriptor, no child and no half-made worker<br><sub>`sozu::worker::tests::*`</sub> | 7 |  |  |  |
 | A worker process is hardened: no core dump, not dumpable<br><sub>`sozu::util::tests::*hardened*`</sub> | 3 |  |  |  |

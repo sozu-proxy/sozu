@@ -158,6 +158,11 @@ tests = []
 gap = "The initial state answered with a success. `a_lease_that_a_worker_does_not_take_is_a_failure_that_names_the_holders` and `the_owner_renews_a_lease_that_only_some_workers_hold` came with the fix, and the simulation `main_process_simulation` takes such leases since."
 
 [[behaviour]]
+name = "A worker that cannot start is launched again later and later, until one is ready"
+tests = []
+gap = "The initial state launched another one at once, for ever. `workers_that_cannot_start_are_replaced_later_and_later` and `a_worker_that_is_ready_ends_the_pause_between_two_launches` came with the fix, and the simulation `main_process_simulation` holds the main process to that pace since."
+
+[[behaviour]]
 name = "`status` and `READY=1` describe what the workers really do"
 tests = [
   "sozu::command::requests::status_tests::*",

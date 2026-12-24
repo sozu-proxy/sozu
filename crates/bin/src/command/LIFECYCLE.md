@@ -62,6 +62,14 @@ Entry point: `begin_main_process` (`crates/bin/src/command/mod.rs`), called from
    count of workers to spawn is zero, so `poll` is not given a zero timeout,
    and it blocks for at most the time left. A launch that succeeds ends the
    delay.
+
+   A worker that ends, or is fenced, before it was ready holds the next launch
+   back too (`Server::pace_failed_start`), because what ended it most likely ends
+   the next one: one second the first time, then twice as long each time, up to
+   `SPAWN_RETRY_MAX_INTERVAL` (thirty seconds). The workers that were launched
+   together make one pause. The first worker that is ready ends it
+   (`Server::mark_worker_ready`), and the count starts again. A worker that ends
+   after it was ready is replaced at once.
 5. Enters the master event loop via `CommandHub::run`
    (`crates/bin/src/command/server.rs`).
 

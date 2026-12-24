@@ -50,8 +50,11 @@ use crate::{
 pub const TICK: Duration = Duration::from_micros(1);
 /// `epoll` counts in milliseconds, and `mio` rounds up.
 const KERNEL_TICK: Duration = Duration::from_millis(1);
-/// The main process does not start a worker again before, once a launch failed.
+/// The main process does not launch a worker again before, once a launch failed or a
+/// worker could not start.
 pub const LAUNCH_PACE: Duration = Duration::from_secs(1);
+/// It waits twice as long each time that a worker could not start, up to this.
+pub const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// The main process looks again at least this often at what gives no event, the end of
 /// a process above all.
 pub const LOOK_PACE: Duration = Duration::from_millis(100);
@@ -211,8 +214,11 @@ pub struct Machine {
     pub launches: Cell<u32>,
     /// How many of the next launches fail.
     pub launch_failures: Cell<u32>,
-    /// When the main process failed to replace a worker that it had lost.
-    pub launch_failed_at: Cell<Option<Duration>>,
+    /// How many of the next workers cannot start.
+    pub false_starts: Cell<u32>,
+    /// The last launch of this turn that the main process decided by itself: when, and
+    /// whether it failed.
+    pub replacement: Cell<Option<(Duration, bool)>>,
     pub faults: RefCell<Vec<Fault>>,
     /// How many times something went wrong: an order can fail for that reason only.
     pub troubles: Cell<usize>,
@@ -303,7 +309,8 @@ impl Machine {
             numbers: RefCell::default(),
             launches: Cell::default(),
             launch_failures: Cell::default(),
-            launch_failed_at: Cell::default(),
+            false_starts: Cell::default(),
+            replacement: Cell::default(),
             faults: RefCell::new(faults),
             troubles: Cell::default(),
             generation: Cell::default(),
@@ -426,11 +433,10 @@ impl Machine {
         self.handlers
             .borrow_mut()
             .retain(|generation, _| *generation >= next);
-        // It does not know that a launch failed.
-        self.launch_failed_at.set(None);
         if is_fresh {
             self.numbers.borrow_mut().clear();
             self.launch_failures.set(0);
+            self.false_starts.set(0);
             self.signals.set(0);
             self.is_stopping.set(false);
             self.asleep.set(None);
@@ -624,22 +630,18 @@ impl System for Host {
             "worker {} gets other sockets than those of the one that it replaces",
             launch.id
         );
+        let failures = machine.launch_failures.get();
         // One that a client had replaced starts before the wait.
-        let is_automatic = machine.woke_at.get().is_some();
-        let now = machine.clock.get();
-        if is_automatic {
-            let failed_at = machine.launch_failed_at.take();
+        if machine.woke_at.get().is_some() {
+            let this = Some((machine.clock.get(), failures > 0));
+            let last = machine.replacement.replace(this);
             assert!(
-                failed_at.is_none_or(|failed_at| now >= failed_at + LAUNCH_PACE),
-                "a launch failed at {failed_at:?}, and here is another one at {now:?}"
+                last.is_none_or(|(_, has_failed)| !has_failed),
+                "a launch failed, and here is another one"
             );
         }
-        let failures = machine.launch_failures.get();
         if failures > 0 {
             machine.launch_failures.set(failures - 1);
-            if is_automatic {
-                machine.launch_failed_at.set(Some(now));
-            }
             machine.go_wrong();
             machine.note(Event::LaunchFailed(launch.id));
             return Err(WorkerError::Fork(Errno::EAGAIN));
