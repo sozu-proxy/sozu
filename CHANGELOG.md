@@ -139,6 +139,12 @@
 
 - Through a WebSocket (`ws` or `wss`), a client that is slow to read gets the whole first message of its backend. When the client had no room for the `101`, and the backend sent more than a buffer (`buffer_size`) behind it before it fell silent, Sōzu handed over the first buffer and forgot the rest: the message stayed cut until the backend spoke again, or until the session timed out. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:websocket-untold-room -->
+
+### Fixed
+
+- A `wss` session closes as soon as its backend leaves, also when the client had no room for the `101` at first and nobody spoke since. Sōzu went on waiting for room that the client already had, so the session, and the connection of the client, stayed open until they timed out. The simulation of a WebSocket session found it.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

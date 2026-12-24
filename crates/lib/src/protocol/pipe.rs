@@ -435,9 +435,19 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         }
     }
 
+    /// Go on with the events that the state before was given and did not use: nobody
+    /// gives them again.
     pub fn restore_readiness_events(&mut self, frontend_event: Ready, backend_event: Ready) {
         self.frontend_readiness.event = frontend_event;
         self.backend_readiness.event = backend_event;
+        // A new pipe waits for the room of its client, and `writable` ends that wait
+        // when there is nothing to send. It takes a WRITABLE event, and the mux may have
+        // spent the last one on the records of a `101`. The kernel gives another only to
+        // who was refused a write, and `ready` leaves a backend that hung up alone until
+        // then.
+        if self.backend_buffer.available_data() == 0 && !self.frontend.socket_wants_write() {
+            self.frontend_readiness.interest.remove(Ready::WRITABLE);
+        }
         self.arm_inherited_buffer_writes();
     }
 
@@ -2491,6 +2501,30 @@ mod tests {
             assert_eq!(result, SessionResult::Continue);
             assert_eq!(String::from_utf8_lossy(&pipe.frontend.sent), handed);
         }
+    }
+
+    /// The client has its `101`, whose last record took the only WRITABLE event with it,
+    /// and nothing else is there for it. The backend leaves without a word: the session
+    /// closes at once, and does not wait for a room that nobody will announce.
+    ///
+    /// To SEE THIS RED: keep the interest in `restore_readiness_events`.
+    #[test]
+    fn a_pipe_with_nothing_for_its_client_closes_when_its_backend_leaves() {
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let client = transport::MemoryTransport::default();
+        let backend = transport::MemoryTransport::default();
+        let mut pipe = pipe_between(&mut pool, Protocol::HTTPS, client, backend);
+        pipe.restore_readiness_events(Ready::EMPTY, Ready::WRITABLE);
+        let (session, proxy) = unused_handles();
+        let result = pipe.ready(session, proxy, &mut metrics);
+        assert_eq!(result, SessionResult::Continue);
+
+        pipe.back_socket_mut().expect("a backend").ended = true;
+        pipe.update_readiness(Token(1), Ready::READABLE | Ready::HUP);
+        let (session, proxy) = unused_handles();
+        let result = pipe.ready(session, proxy, &mut metrics);
+        assert_eq!(result, SessionResult::Close);
     }
 
     #[test]
