@@ -479,7 +479,14 @@ pub fn parse<T: AsBuffer, C: ParserCallbacks<T>>(kawa: &mut Kawa<T>, callbacks: 
         }
         // it is absolutely essential that this line is called at the end of a parsing phase
         // do not for any reason short circuit this line
-        kawa.storage.head = buf.offset(unparsed_buf);
+        let parsed = buf.offset(unparsed_buf);
+        debug_assert!(
+            kawa.storage.head <= parsed && parsed <= kawa.storage.end,
+            "the parser stops outside of what it was given"
+        );
+        kawa.storage.head = parsed;
+        #[cfg(debug_assertions)]
+        kawa.check_invariants();
         if need_processing {
             process_headers(kawa);
             if kawa.is_error() {

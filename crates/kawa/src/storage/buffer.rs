@@ -75,6 +75,17 @@ impl<T: AsBuffer> Buffer<T> {
         }
     }
 
+    /// `start`, `head` and `end` are in that order, inside the buffer. Checked after every
+    /// change, and compiled out in release.
+    #[cfg(debug_assertions)]
+    fn check_invariants(&self) {
+        let (start, head, end, capacity) = (self.start, self.head, self.end, self.capacity());
+        debug_assert!(
+            start <= head && head <= end && end <= capacity,
+            "start {start}, head {head} and end {end} are out of order, in {capacity} bytes"
+        );
+    }
+
     pub fn meter(&self, half: usize) -> String {
         let size = half * 2 + 1;
         let len = self.capacity();
@@ -122,6 +133,8 @@ impl<T: AsBuffer> Buffer<T> {
     pub fn fill(&mut self, count: usize) -> usize {
         let count = min(count, self.available_space());
         self.end += count;
+        #[cfg(debug_assertions)]
+        self.check_invariants();
         count
     }
 
@@ -130,6 +143,8 @@ impl<T: AsBuffer> Buffer<T> {
         self.start += count;
         // Bytes that leave without being parsed are not to be parsed any more.
         self.head = max(self.head, self.start);
+        #[cfg(debug_assertions)]
+        self.check_invariants();
         count
     }
 
@@ -180,6 +195,8 @@ impl<T: AsBuffer> Buffer<T> {
             self.head -= start;
             self.end = end - start;
         }
+        #[cfg(debug_assertions)]
+        self.check_invariants();
         start
     }
 }

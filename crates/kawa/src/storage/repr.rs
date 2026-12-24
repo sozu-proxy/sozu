@@ -55,6 +55,53 @@ impl<T: AsBuffer> Kawa<T> {
         }
     }
 
+    /// Every Store that reads from the Buffer reads bytes that it holds: none that was
+    /// released, and none that is still to come. Checked after every change, and compiled out in
+    /// release.
+    #[cfg(debug_assertions)]
+    pub(crate) fn check_invariants(&self) {
+        let (from, to) = (self.storage.start, self.storage.end);
+        let check = |store: &Store| {
+            if let Store::Slice(slice) | Store::Detached(slice) = store {
+                let start = slice.start as usize;
+                let end = start + slice.len();
+                debug_assert!(
+                    from <= start && end <= to,
+                    "a Store reads bytes {start}..{end} of a Buffer that holds {from}..{to}"
+                );
+            }
+        };
+        for block in &self.out {
+            if let OutBlock::Store(store) = block {
+                check(store);
+            }
+        }
+        for block in &self.blocks {
+            match block {
+                Block::Header(Pair { key, val }) => [key, val].into_iter().for_each(check),
+                Block::ChunkHeader(ChunkHeader { length }) => check(length),
+                Block::Chunk(Chunk { data }) => check(data),
+                Block::StatusLine | Block::Cookies | Block::Flags(_) => {}
+            }
+        }
+        for Pair { key, val } in &self.detached.jar {
+            [key, val].into_iter().for_each(check);
+        }
+        match &self.detached.status_line {
+            StatusLine::Request {
+                method,
+                authority,
+                path,
+                uri,
+                ..
+            } => [method, authority, path, uri].into_iter().for_each(check),
+            StatusLine::Response { status, reason, .. } => {
+                [status, reason].into_iter().for_each(check)
+            }
+            StatusLine::Unknown => {}
+        }
+    }
+
     /// Synchronize back every Store that reads from the Buffer with its underlying data.
     /// This is necessary after a Buffer::shift.
     ///
@@ -74,6 +121,8 @@ impl<T: AsBuffer> Kawa<T> {
             crumb.push_left(amount);
         }
         self.detached.status_line.push_left(amount);
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     /// Convert Kawa representation from Blocks to a protocol specific representation in out.
@@ -94,6 +143,8 @@ impl<T: AsBuffer> Kawa<T> {
             }
         }
         converter.finalize(self);
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     /// The header lines still in blocks, in order, as name and value. Elided lines are left out,
@@ -178,6 +229,8 @@ impl<T: AsBuffer> Kawa<T> {
         } else {
             self.make_room();
         }
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
     /// Make room in a full Buffer, unless the next write is about to. `consume` does it, and a
