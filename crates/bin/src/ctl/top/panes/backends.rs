@@ -23,11 +23,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         .title(format!(
             " BACKENDS · sort: {} {} · {} backend{} ",
             app.backend_sort.label(),
-            if app.backend_sort_reverse {
-                "asc"
-            } else {
-                "desc"
-            },
+            app.backend_sort_direction().label(),
             count,
             if count == 1 { "" } else { "s" },
         ))
@@ -47,21 +43,31 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         return;
     }
 
-    let reverse = app.backend_sort_reverse;
+    let direction = app.backend_sort_direction();
     let active = |key: BackendSortKey| app.backend_sort == key;
     let header = Row::new(vec![
-        sort_header("cluster", active(BackendSortKey::ClusterId), reverse, skin),
-        sort_header("backend", active(BackendSortKey::BackendId), reverse, skin),
+        sort_header(
+            "cluster",
+            active(BackendSortKey::ClusterId),
+            direction,
+            skin,
+        ),
+        sort_header(
+            "backend",
+            active(BackendSortKey::BackendId),
+            direction,
+            skin,
+        ),
         sort_header(
             "bw down/up Mbps",
             active(BackendSortKey::Bandwidth),
-            reverse,
+            direction,
             skin,
         ),
-        sort_header("conn", active(BackendSortKey::Connections), reverse, skin),
-        sort_header("p50", active(BackendSortKey::LatencyP99), reverse, skin),
-        sort_header("p99", active(BackendSortKey::LatencyP99), reverse, skin),
-        sort_header("req", active(BackendSortKey::Requests), reverse, skin),
+        sort_header("conn", active(BackendSortKey::Connections), direction, skin),
+        sort_header("p50", active(BackendSortKey::LatencyP99), direction, skin),
+        sort_header("p99", active(BackendSortKey::LatencyP99), direction, skin),
+        sort_header("req", active(BackendSortKey::Requests), direction, skin),
     ])
     .style(
         Style::default()

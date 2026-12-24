@@ -642,6 +642,46 @@ pub struct App {
     pub paused: bool,
 }
 
+/// Direction of a sorted table, as its title and its header show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    fn reversed_if(self, reverse: bool) -> Self {
+        match (self, reverse) {
+            (direction, false) => direction,
+            (Self::Ascending, true) => Self::Descending,
+            (Self::Descending, true) => Self::Ascending,
+        }
+    }
+
+    /// `ordering`, that of two values from the smallest to the largest, in
+    /// this direction.
+    fn apply(self, ordering: std::cmp::Ordering) -> std::cmp::Ordering {
+        match self {
+            Self::Ascending => ordering,
+            Self::Descending => ordering.reverse(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascending => "asc",
+            Self::Descending => "desc",
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Ascending => "▲",
+            Self::Descending => "▼",
+        }
+    }
+}
+
 /// Columns the CLUSTERS pane can sort by. Cycled with `s`; reversed with
 /// `S`. Default: `ErrorRate` desc → unhealthy clusters surface first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -669,6 +709,16 @@ impl ClusterSortKey {
             Self::ErrorRate => "err%",
             Self::LatencyP99 => "p99",
             Self::BackendsAvailable => "backends",
+        }
+    }
+
+    /// The direction that puts first what the operator looks for: the ids in
+    /// order, the cluster with the fewest backends, and the largest value of
+    /// the other columns.
+    fn natural_direction(self) -> SortDirection {
+        match self {
+            Self::ClusterId | Self::BackendsAvailable => SortDirection::Ascending,
+            Self::Rps | Self::ErrorRate | Self::LatencyP99 => SortDirection::Descending,
         }
     }
 
@@ -868,30 +918,37 @@ impl App {
             .map(|(id, cm)| cluster_row(id, cm, self.cluster_rps.get(id).copied().unwrap_or(0)))
             .chain(self.pulse.gone_clusters().cloned())
             .collect();
+        let direction = self.cluster_sort_direction();
         rows.sort_by(|a, b| {
-            use std::cmp::Ordering;
-            let ord = match self.cluster_sort {
+            let ascending = match self.cluster_sort {
                 ClusterSortKey::ClusterId => a.cluster_id.cmp(&b.cluster_id),
-                ClusterSortKey::Rps => a.rps.cmp(&b.rps).reverse(),
-                ClusterSortKey::ErrorRate => a
-                    .error_rate_pct
-                    .partial_cmp(&b.error_rate_pct)
-                    .unwrap_or(Ordering::Equal)
-                    .reverse(),
-                ClusterSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms).reverse(),
+                ClusterSortKey::Rps => a.rps.cmp(&b.rps),
+                ClusterSortKey::ErrorRate => a.error_rate_pct.total_cmp(&b.error_rate_pct),
+                ClusterSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms),
                 ClusterSortKey::BackendsAvailable => {
                     a.backends_available.cmp(&b.backends_available)
                 }
             };
-            let ord = if self.cluster_sort_reverse {
-                ord.reverse()
-            } else {
-                ord
-            };
             // Rows of equal rank keep one order from frame to frame.
-            ord.then_with(|| a.cluster_id.cmp(&b.cluster_id))
+            direction
+                .apply(ascending)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
         });
         rows
+    }
+
+    /// The direction the CLUSTERS table is sorted in.
+    pub fn cluster_sort_direction(&self) -> SortDirection {
+        self.cluster_sort
+            .natural_direction()
+            .reversed_if(self.cluster_sort_reverse)
+    }
+
+    /// The direction the BACKENDS table is sorted in.
+    pub fn backend_sort_direction(&self) -> SortDirection {
+        self.backend_sort
+            .natural_direction()
+            .reversed_if(self.backend_sort_reverse)
     }
 
     /// Build the per-backend rows for the BACKENDS pane. Flattens every
@@ -916,30 +973,22 @@ impl App {
             })
             .chain(self.pulse.gone_backends().cloned())
             .collect();
+        let direction = self.backend_sort.natural_direction();
         rows.sort_by(|a, b| {
-            use std::cmp::Ordering;
-            let ord = match self.backend_sort {
-                BackendSortKey::ClusterId => a
-                    .cluster_id
-                    .cmp(&b.cluster_id)
-                    .then(a.backend_id.cmp(&b.backend_id)),
+            let ascending = match self.backend_sort {
+                BackendSortKey::ClusterId => a.cluster_id.cmp(&b.cluster_id),
                 BackendSortKey::BackendId => a.backend_id.cmp(&b.backend_id),
                 BackendSortKey::Bandwidth => {
-                    let abw = a.bw_in_bps + a.bw_out_bps;
-                    let bbw = b.bw_in_bps + b.bw_out_bps;
-                    abw.partial_cmp(&bbw).unwrap_or(Ordering::Equal).reverse()
+                    (a.bw_in_bps + a.bw_out_bps).total_cmp(&(b.bw_in_bps + b.bw_out_bps))
                 }
-                BackendSortKey::Connections => a.connections.cmp(&b.connections).reverse(),
-                BackendSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms).reverse(),
-                BackendSortKey::Requests => a.requests_total.cmp(&b.requests_total).reverse(),
+                BackendSortKey::Connections => a.connections.cmp(&b.connections),
+                BackendSortKey::LatencyP99 => a.p99_ms.cmp(&b.p99_ms),
+                BackendSortKey::Requests => a.requests_total.cmp(&b.requests_total),
             };
-            // `Ordering::reverse` chains nicely with `.then()` above; if all
-            // primary keys tie we drop to (cluster_id, backend_id) lex order
-            // for a deterministic on-screen layout. The comparator MUST
-            // return `Equal` on full-tie; the reverse direction is applied
-            // by `rows.reverse()` after the sort. Returning `Greater` on
-            // self-comparison would violate strict-weak-ordering.
-            ord.then_with(|| a.cluster_id.cmp(&b.cluster_id))
+            // Rows of equal rank keep one order from frame to frame.
+            direction
+                .apply(ascending)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
                 .then_with(|| a.backend_id.cmp(&b.backend_id))
         });
         if self.backend_sort_reverse {
@@ -1422,6 +1471,17 @@ impl BackendSortKey {
         }
     }
 
+    /// The direction that puts first what the operator looks for: the ids in
+    /// order, and the largest value of the other columns.
+    fn natural_direction(self) -> SortDirection {
+        match self {
+            Self::ClusterId | Self::BackendId => SortDirection::Ascending,
+            Self::Bandwidth | Self::Connections | Self::LatencyP99 | Self::Requests => {
+                SortDirection::Descending
+            }
+        }
+    }
+
     pub fn cycle(self) -> Self {
         let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
@@ -1725,6 +1785,99 @@ mod tests {
             Some(PulseKind::WentDown),
             "it is still down"
         );
+    }
+
+    /// Two clusters and two backends of which every sortable value differs, so
+    /// that each column has one ascending order.
+    fn sortable_app() -> App {
+        let count = |value| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Count(value)),
+        };
+        let gauge = |value| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Gauge(value)),
+        };
+        let percentiles = |p_99| FilteredMetrics {
+            inner: Some(filtered_metrics::Inner::Percentiles(
+                sozu_command_lib::proto::command::Percentiles {
+                    p_99,
+                    ..Default::default()
+                },
+            )),
+        };
+        let mut app = App::new();
+        let start = Instant::now();
+        for tick in 0..2 {
+            let mut metrics = AggregatedMetrics::default();
+            for (id, rank) in [("a", 1), ("b", 2)] {
+                let values = [
+                    (names::backend::REQUESTS, count(rank * 10 * tick)),
+                    (names::backend::BYTES_IN, count(rank * 1_000 * tick)),
+                    (names::backend::RESPONSE_TIME, percentiles(rank as u64)),
+                    (names::backend::CONNECTIONS_PER_BACKEND, gauge(rank as u64)),
+                ];
+                let backend = BackendMetrics {
+                    backend_id: format!("{id}1"),
+                    metrics: values.map(|(k, v)| (k.to_owned(), v)).into(),
+                };
+                let cluster = [
+                    (names::http_status::S500, count(rank * rank)),
+                    (names::cluster::TOTAL_BACKENDS, gauge(2)),
+                    (names::cluster::AVAILABLE_BACKENDS, gauge(rank as u64)),
+                ];
+                metrics.clusters.insert(
+                    id.to_owned(),
+                    ClusterMetrics {
+                        cluster: cluster.map(|(k, v)| (k.to_owned(), v)).into(),
+                        backends: vec![backend],
+                    },
+                );
+            }
+            app.ingest_snapshot(&Snapshot {
+                metrics,
+                received_at: start + Duration::from_secs(tick as u64),
+            });
+        }
+        app
+    }
+
+    /// The title and the arrow of a table say in which direction it is sorted,
+    /// for each column and once reversed.
+    #[test]
+    fn the_direction_of_a_table_is_the_one_of_its_rows() {
+        let mut app = sortable_app();
+        // "a" has the smallest value of every column.
+        let direction_of = |first: &str| match first {
+            "a" => SortDirection::Ascending,
+            _ => SortDirection::Descending,
+        };
+        for reverse in [false, true] {
+            for &key in ClusterSortKey::ALL {
+                app.cluster_sort = key;
+                app.cluster_sort_reverse = reverse;
+                let rows = app.cluster_rows();
+                assert_eq!(
+                    app.cluster_sort_direction(),
+                    direction_of(&rows[0].cluster_id),
+                    "clusters by {}, reverse: {reverse}",
+                    key.label()
+                );
+            }
+            for &key in BackendSortKey::ALL {
+                app.backend_sort = key;
+                app.backend_sort_reverse = reverse;
+                let rows = app.backend_rows();
+                assert_eq!(
+                    app.backend_sort_direction(),
+                    direction_of(&rows[0].cluster_id),
+                    "backends by {}, reverse: {reverse}",
+                    key.label()
+                );
+            }
+        }
+        app.cluster_sort = ClusterSortKey::ClusterId;
+        app.cluster_sort_reverse = false;
+        assert_eq!(app.cluster_sort_direction().label(), "asc");
+        assert_eq!(app.cluster_sort_direction().arrow(), "▲");
     }
 
     #[test]

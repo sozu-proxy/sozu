@@ -23,11 +23,7 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         .title(format!(
             " CLUSTERS · sort: {} {} · {} cluster{} ",
             app.cluster_sort.label(),
-            if app.cluster_sort_reverse {
-                "asc"
-            } else {
-                "desc"
-            },
+            app.cluster_sort_direction().label(),
             count,
             if count == 1 { "" } else { "s" },
         ))
@@ -47,23 +43,23 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         return;
     }
 
-    let reverse = app.cluster_sort_reverse;
+    let direction = app.cluster_sort_direction();
     let active = |key: ClusterSortKey| app.cluster_sort == key;
     let header = Row::new(vec![
         sort_header(
             "cluster_id",
             active(ClusterSortKey::ClusterId),
-            reverse,
+            direction,
             skin,
         ),
-        sort_header("rps", active(ClusterSortKey::Rps), reverse, skin),
-        sort_header("err %", active(ClusterSortKey::ErrorRate), reverse, skin),
-        sort_header("p50", active(ClusterSortKey::LatencyP99), reverse, skin),
-        sort_header("p99", active(ClusterSortKey::LatencyP99), reverse, skin),
+        sort_header("rps", active(ClusterSortKey::Rps), direction, skin),
+        sort_header("err %", active(ClusterSortKey::ErrorRate), direction, skin),
+        sort_header("p50", active(ClusterSortKey::LatencyP99), direction, skin),
+        sort_header("p99", active(ClusterSortKey::LatencyP99), direction, skin),
         sort_header(
             "backends",
             active(ClusterSortKey::BackendsAvailable),
-            reverse,
+            direction,
             skin,
         ),
     ])
