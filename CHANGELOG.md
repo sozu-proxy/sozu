@@ -29,6 +29,11 @@
 ### Security
 
 - A `PRE` or `POST` frontend whose hostname has a label that is not ASCII beside a regex, such as `/[a-z]+/.bücher.example`, matched no request. A host always comes in ASCII (`shop.xn--bcher-kva.example`), but these two positions compared it with the label as it was written. A frontend that refuses such hosts, or asks them for credentials, therefore protected nothing. It answers now, as a `TREE` frontend and a hostname without a regex already did, and a label that IDNA cannot write in ASCII is refused as there. Affects 0.14.1 to 2.3.8, where writing the label in ASCII (`xn--bcher-kva`) avoids the issue. Before you upgrade, check what such a frontend does: at `PRE`, it now answers before the `TREE` frontends. Found by the simulation `router_walk`.
+<!-- changelog-slot:stranded-worker-response -->
+
+### Fixed
+
+- The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
 
 <!-- changelog-slot:kawa-api-cleanup -->
 

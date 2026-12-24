@@ -1,0 +1,374 @@
+family = "HTTP, logs and metrics"
+note = "Access logs, error logs and counters."
+
+[[behaviour]]
+name = "Each request writes exactly one access-log line, refused ones included"
+tests = ["sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column"]
+
+[[behaviour]]
+name = "A request is logged and counted once, even if its close waits for a TLS flush or its backend is gone"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_after_an_interim_response_logs_the_request_once",
+  "sozu_lib::protocol::mux::h1::tests::a_deferred_tls_close_completes_the_response_once",
+  "sozu_lib::protocol::mux::h1::tests::an_interim_response_whose_backend_is_gone_is_logged_once",
+]
+
+[[behaviour]]
+name = "Client-controlled values (host, method, path, user agent) stay escaped inside their own access-log column over HTTP/1.1 and HTTP/2"
+tests = [
+  "sozu_e2e::tests::access_log_tests::test_access_log_client_values_stay_in_their_column",
+  "sozu_e2e::tests::access_log_tests::the_trace_column_is_compared_as_none",
+]
+
+[[behaviour]]
+name = "A request rejected for its headers is logged with its method and path, and never with a Host that was not validated"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_cl_te_rejection_keeps_the_whole_request_line_in_the_access_log",
+  "sozu_lib::protocol::mux::h1::tests::a_header_parse_error_keeps_the_method_and_path_in_the_access_log",
+  "sozu_lib::protocol::mux::h1::tests::a_header_parse_error_logs_the_authority_an_absolute_form_carries",
+]
+
+[[behaviour]]
+name = "A request is logged with the tags of the frontend that served it, wildcard frontends included"
+tests = [
+  "sozu_lib::protocol::mux::router::tests::a_wildcard_frontends_tags_reach_the_access_log_of_a_concrete_authority",
+]
+
+[[behaviour]]
+name = "A request no frontend served is not logged with the tags of an earlier request or of a removed frontend"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_keep_alive_request_refused_before_routing_does_not_log_the_previous_requests_tags",
+  "sozu_lib::protocol::mux::router::tests::removing_one_twin_drops_its_tags_for_both_spellings",
+]
+
+[[behaviour]]
+name = "The status of a refused 101 is never recorded for the access log"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_101_switching_to_no_offered_protocol_is_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_101_to_a_request_that_did_not_ask_for_an_upgrade_is_refused",
+]
+
+[[behaviour]]
+name = "The status of a default answer is recorded for the access log and the metrics"
+tests = [
+  "sozu_lib::protocol::mux::answers::tests::every_frontend_answer_status_renders_and_records_that_status",
+]
+
+[[behaviour]]
+name = "A request closed silently is logged exactly once, as status 444 with the message silent_close"
+tests = [
+  "sozu_lib::protocol::mux::answers::tests::a_silent_close_writes_nothing_and_logs_444_silent_close",
+]
+
+[[behaviour]]
+name = "The reason phrase of a response is logged exactly as the backend sent it"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_response_reason_is_borrowed_when_standard_and_copied_otherwise",
+]
+
+[[behaviour]]
+name = "A request is logged with the round-trip times of the client and backend connections that carried it"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::keep_alive_requests_read_tcp_info_once_per_connection",
+  "sozu_lib::protocol::mux::h1::tests::the_h1_access_log_carries_the_frontend_rtt",
+  "sozu_lib::protocol::mux::tests::endpoint_client_peer_rtt_is_keyed_by_token",
+  "sozu_lib::protocol::mux::tests::endpoint_server_peer_rtt_ignores_the_token",
+]
+
+[[behaviour]]
+name = "The round-trip time is measured at most once per connection, and only when a request is logged"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::keep_alive_requests_read_tcp_info_once_per_connection",
+  "sozu_lib::protocol::mux::tests::a_mux_pass_keeps_the_connection_sample_and_reads_none_without_a_log",
+  "sozu_lib::protocol::mux::tests::mux_close_reads_the_frontend_rtt_only_for_a_stream_it_logs",
+]
+
+[[behaviour]]
+name = "The backend's time to headers is taken when its response headers end, not when its response ends"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::the_h1_backend_header_instant_lands_on_the_headers_not_the_response_end",
+]
+
+[[behaviour]]
+name = "Log lines show the client address the PROXY protocol advertised, not the load balancer's"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::debug_renders_the_proxy_advertised_peer_not_the_transport_socket",
+  "sozu_lib::protocol::mux::h1::tests::log_context_renders_the_proxy_advertised_peer_not_the_load_balancer",
+  "sozu_lib::protocol::mux::h1::tests::log_context_stream_renders_the_snapshot_not_a_live_lookup",
+  "sozu_lib::protocol::mux::tests::log_context_lite_renders_the_snapshotted_peer_not_a_live_lookup",
+  "sozu_lib::protocol::mux::tests::log_context_renders_the_snapshotted_peer_not_a_live_lookup",
+]
+
+[[behaviour]]
+name = "Log lines show the peer address even when the socket is not connected yet or no longer"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::log_context_renders_the_backend_peer_while_the_connect_is_in_flight",
+  "sozu_lib::protocol::mux::h1::tests::log_context_renders_the_peer_when_the_live_lookup_fails",
+]
+
+[[behaviour]]
+name = "The peer address shown in log lines is read from the socket once per connection"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::log_context_reads_the_peer_address_once_per_connection",
+]
+
+[[behaviour]]
+name = "Log lines about routing give the size of client-supplied names, never their content"
+tests = [
+  "sozu_lib::protocol::mux::router::tests::a_refused_rewritten_host_is_logged_by_its_length_not_its_bytes",
+  "sozu_lib::protocol::mux::router::tests::routing_runtime_logs_bound_method_authority_sni_and_certificate_names",
+]
+
+[[behaviour]]
+name = "An unknown method is rendered in debug output by its length, never by its content"
+tests = ["sozu_lib::protocol::kawa_h1::parser::custom_method_debug_is_bounded"]
+
+[[behaviour]]
+name = "The hexadecimal dump used for debugging prints a buffer even when a mark lies beyond its end"
+tests = ["sozu_lib::protocol::kawa_h1::parser::test_view_out_of_bound"]
+
+[[behaviour]]
+name = "http.active_requests counts an HTTP/1.1 request from its headers to its completed response"
+tests = ["sozu_e2e::tests::mux_tests::test_h1_active_requests_balances_over_one_request"]
+
+[[behaviour]]
+name = "A connection timed out before any request leaves http.active_requests unchanged"
+tests = ["sozu_e2e::tests::mux_tests::test_idle_timeout_no_underflow"]
+
+[[behaviour]]
+name = "A malformed request leaves http.active_requests unchanged"
+tests = ["sozu_e2e::tests::mux_tests::test_malformed_request_no_underflow"]
+
+[[behaviour]]
+name = "An interim 100 Continue keeps the request counted in http.active_requests until its final response"
+tests = ["sozu_e2e::tests::mux_tests::test_100_continue_no_double_decrement"]
+
+[[behaviour]]
+name = "A response that ends or is cut with its connection releases the request from http.active_requests"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_h1_client_connection_close_option_in_a_list_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response",
+  "sozu_e2e::tests::mux_tests::test_h1_close_delimited_body_read_with_the_eof_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_complete_then_backend_close_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_truncated_after_forwarded_head_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_content_length_truncated_by_backend_close_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_close_delimited_response_read_with_the_eof_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_http10_content_length_response_is_forwarded_as_http11",
+  "sozu_e2e::tests::mux_tests::test_h1_keep_alive_backend_dying_mid_body_closes_client",
+]
+
+[[behaviour]]
+name = "A backend status below 100 is counted as an \"other\" status in the metrics, without a crash"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_backend_status_line_below_100_is_bucketed_not_asserted",
+]
+
+[[behaviour]]
+name = "A request refused for a # in its target is counted once in http.frontend.request_target_fragment"
+tests = [
+  "sozu_lib::protocol::mux::router::request_target_rewrite_tests::an_absolute_form_target_with_a_fragment_is_refused_before_the_rewrite",
+]
+
+[[behaviour]]
+name = "Each refused CONNECT is counted once in http.frontend.connect_method"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_connect_method_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_connect_request_is_rejected",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_method_that_is_not_connect_is_forwarded",
+]
+
+[[behaviour]]
+name = "Each reason to refuse a request path or a rewritten host has its own counter and log line"
+tests = [
+  "sozu_lib::protocol::mux::router::tests::divergence_then_rewritten_path_then_rewritten_host_each_with_its_own_counter",
+  "sozu_lib::protocol::mux::router::tests::each_path_refusal_keeps_its_own_counter_and_log_line",
+]
+
+[[behaviour]]
+name = "Each client forwarding header line that Sōzu removes, as malformed or because the listener says so, is counted once in the metrics"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_malformed_client_forwarded_elision_is_counted_once_per_line",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_removed_client_forwarding_header_is_counted_once_per_line",
+]
+
+[[behaviour]]
+name = "Each refused 101 is counted exactly once in http.backend.unsolicited_upgrade"
+tests = [
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_naming_h2c_to_a_lenient_h2c_spelling_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_h2c_upgrade_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_h2c_upgrade_over_tls_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_h2c_upgrade_with_a_pipelined_request_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_h2c_upgrade_with_whitespace_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_101_to_an_upper_case_h2c_upgrade_is_refused",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_h2c_upgrade_not_nominated_by_connection_is_stripped",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_operator_edit_offering_h2c_beside_websocket_cannot_open_an_h2c_tunnel",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_an_operator_edit_that_adds_an_h2c_upgrade_cannot_open_a_tunnel",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_http2_settings_without_upgrade_is_stripped",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_101_to_a_connection_upgrade_without_upgrade_field_is_refused",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_101_to_an_upgrade_field_not_nominated_by_connection_is_refused",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_across_two_backend_writes_never_reaches_the_client",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_split_behind_an_interim_response_never_reaches_the_client",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_to_a_plain_request_after_an_upgrade_request_answered_200_is_refused",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_an_unsolicited_101_after_an_interim_response_is_answered_502",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_cross_host_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_cross_host_single_write_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_over_tls_single_write_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_path_routed_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_unsolicited_101_path_routed_single_write_does_not_capture_the_connection",
+  "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_a_protocol_not_offered_cannot_reach_protected_paths",
+  "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_bare_101_to_an_upgrade_request_cannot_reach_protected_paths",
+]
+
+[[behaviour]]
+name = "A requested upgrade, or a 101 head cut before its end, is not counted in http.backend.unsolicited_upgrade"
+tests = [
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::test_a_websocket_offered_beside_h2c_still_tunnels",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_101_head_cut_by_a_backend_close_never_reaches_the_client",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_split_101_head_to_an_upgrade_request_is_released_whole",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_a_websocket_upgrade_pipelined_behind_a_plain_request_still_tunnels",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_requested_upgrade_over_tls_still_tunnels",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_requested_upgrade_still_tunnels",
+  "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::test_a_101_naming_the_offered_protocol_still_tunnels_and_echoes",
+]
+
+[[behaviour]]
+name = "A backend connection closed for out-of-turn bytes is counted once in backend.unsolicited_data"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_backend_that_writes_past_its_response_is_not_reused",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_bytes_a_backend_sends_while_idle_never_answer_the_next_request",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h2_bytes_an_h1_backend_sends_while_idle_never_answer_the_next_stream",
+  "sozu_lib::protocol::mux::h1::tests::a_backend_that_sent_bytes_past_its_response_is_not_pooled",
+]
+
+[[behaviour]]
+name = "A 408 notice from a backend timing out an idle connection is not counted in backend.unsolicited_data"
+tests = [
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::test_h1_timeout_notice_on_an_idle_connection_is_closed_and_not_counted",
+  "sozu_lib::protocol::mux::h1::tests::a_backend_that_sent_bytes_past_its_response_is_not_pooled",
+  "sozu_lib::protocol::mux::h1::tests::only_a_408_status_line_is_read_as_a_timeout_notice",
+]
+
+[[behaviour]]
+name = "The number of requests held for replay, and of those refused for lack of room, are published as metrics"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_non_idempotent_request_is_never_charged_to_the_capture_budget",
+  "sozu_lib::protocol::mux::stream::tests::the_armed_gauge_and_the_declined_counter_track_the_capture_budget",
+]
+
+[[behaviour]]
+name = "The server.drain TCP and WebSocket gauges count the sessions still draining"
+tests = [
+  "sozu_e2e::tests::drain_tests::test_drain_closes_a_tcp_session_at_its_deadline",
+  "sozu_e2e::tests::drain_tests::test_drain_closes_a_websocket_session_at_its_deadline",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_backend_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_tcp_session_until_the_client_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_websocket_session_until_the_backend_closes",
+  "sozu_e2e::tests::drain_tests::test_drain_keeps_a_wss_session_until_the_client_closes",
+  "sozu_e2e::tests::drain_tests::test_hard_stop_cuts_a_draining_tcp_session_at_once",
+  "sozu_e2e::tests::drain_tests::test_upgrade_drains_the_old_worker_tcp_session",
+]
+
+[[behaviour]]
+name = "A large transfer that keeps progressing leaves http.infinite_loop.error at zero"
+tests = [
+  "sozu_e2e::tests::large_response_tests::test_large_download_backend_pause_longer_than_front_timeout_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_backend_closes_tls_h2_alpn",
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_bursty_client_tls_h2_alpn",
+  "sozu_e2e::tests::large_response_tests::test_large_download_client_pause_longer_than_back_timeout_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_eager_client_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_download_eager_client_tls_h1_alpn",
+  "sozu_e2e::tests::large_response_tests::test_large_download_eager_client_tls_h2_alpn",
+  "sozu_e2e::tests::large_response_tests::test_large_upload_plain",
+  "sozu_e2e::tests::large_response_tests::test_large_upload_tls_h2_alpn",
+]
+
+[[behaviour]]
+name = "Reuses and openings of backend connections are counted in backend.pool.hit and backend.pool.miss"
+tests = []
+gap = "No test reads either counter."
+
+[[behaviour]]
+name = "A request that used up its backend connection attempts is counted in backend.connect.retries_exhausted"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "A request sent again after a kept backend connection had closed is counted in backend.retry.stale_upstream"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "Requests and responses that do not parse are counted in http.frontend_parse_errors and http.backend_parse_errors"
+tests = []
+gap = "No test reads either counter."
+
+[[behaviour]]
+name = "A response cut short by the backend is counted in h1.backend_eof_before_message_complete"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "A client connection Sōzu closes because the response completed before the request was received whole is counted in http.close.request_incomplete"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "Requests refused for an ambiguous Transfer-Encoding are counted in http.frontend.transfer_encoding_smuggling"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "A Content-Length that is not only digits is counted in http.frontend_parse_errors or http.backend_parse_errors"
+tests = []
+gap = "No test reads either counter."
+
+[[behaviour]]
+name = "Request trailers removed or over the limit are counted in http.trailer.spoof_vector_elided, forbidden_field_elided and field_limit_exceeded"
+tests = []
+gap = "No test reads these counters."
+
+[[behaviour]]
+name = "A client X-Forwarded-Proto or X-Forwarded-Port that Sōzu keeps is counted in http.trusting.x_proto or x_port, and in their .diff counters when it differs from the listener's"
+tests = []
+gap = "No test reads these counters."
+
+[[behaviour]]
+name = "Kept and generated X-Request-Id headers are counted in http.x_request_id.propagated and http.x_request_id.generated"
+tests = []
+gap = "No test reads either counter."
+
+[[behaviour]]
+name = "A transfer paused at the work limit of one pass is counted in http.mux.loop_budget_yield"
+tests = []
+gap = "The large transfer tests print this counter but never assert it."
+
+[[behaviour]]
+name = "A default answer whose status has no counter of its own is counted in http.other.errors"
+tests = []
+gap = "No test reads this counter or produces such an answer."
+
+[[behaviour]]
+name = "http.active_requests counts each pipelined HTTP/1.1 request once"
+tests = []
+gap = "The only pipelined test that reads it checks that it returns to zero, for a second request that is never processed."
+
+[[behaviour]]
+name = "Requests to a backend that refuses connections do not inflate http.errors"
+tests = []
+gap = "The test named for it (test_backend_refused_no_error_inflation) never reads the counter."
+
+[[behaviour]]
+name = "Each request a frontend answers directly with a 500 is counted once in http.500.errors"
+tests = [
+  "sozu_e2e::tests::frontend_answer_tests::test_answer_h1_methods_and_bodies",
+  "sozu_e2e::tests::frontend_answer_tests::test_answer_h2c_with_and_without_data",
+]
+
+[[behaviour]]
+name = "An idle HTTP/1.1 connection is closed by the zombie check and counted in the zombies metric"
+tests = ["sozu_e2e::tests::tests::test_h1_idle_connection_zombie_metric_increments"]

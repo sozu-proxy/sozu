@@ -1,0 +1,254 @@
+family = "HTTP/2, frames and preface"
+note = "Frames read and written as RFC 9113 lays them out."
+
+[[behaviour]]
+name = "A valid HTTP/2 client preface is accepted however the network splits it, and the bytes behind it are kept"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_byte_perfect_client_preface_survives_every_read_fragmentation",
+  "sozu_lib::protocol::mux::parser::tests::test_preface_valid",
+  "sozu_lib::protocol::mux::parser::tests::test_preface_with_trailing_data",
+]
+
+[[behaviour]]
+name = "An invalid HTTP/2 client preface is refused at once, without waiting for the bytes that should follow it, and the worker keeps running"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_connection_preface_corruption",
+  "sozu_lib::protocol::mux::h2::tests::an_invalid_client_preface_is_still_refused_before_the_window_is_filled",
+  "sozu_lib::protocol::mux::parser::tests::test_preface_invalid",
+]
+
+[[behaviour]]
+name = "The server's SETTINGS, its connection window enlargement and its SETTINGS ACK leave in a single write"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::server_preface_settings_window_update_and_ack_share_one_write",
+]
+
+[[behaviour]]
+name = "A received frame header is read as its length, type, flags and stream id"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_frame_header_data_basic",
+  "sozu_lib::protocol::mux::parser::tests::test_frame_header_settings_basic",
+]
+fuzz = ["fuzz_frame_parser"]
+
+[[behaviour]]
+name = "The reserved bit of a received stream id is ignored"
+tests = ["sozu_lib::protocol::mux::parser::tests::test_frame_header_stream_id_reserved_bit_masked"]
+
+[[behaviour]]
+name = "A frame up to the maximum frame size Sōzu advertised is accepted, and a longer one is refused with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_frame_exceeding_max_frame_size_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_frame_at_max_frame_size",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_frame_with_custom_max_frame_size",
+]
+
+[[behaviour]]
+name = "A frame with an empty payload is processed without waiting for more bytes"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::poll_read_target_skips_the_read_when_the_frame_carries_no_payload",
+]
+
+[[behaviour]]
+name = "A frame received over several reads is resumed where it stopped and read whole"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_response_headers_block_read_in_two_parts_is_read_whole",
+  "sozu_lib::protocol::mux::h2::tests::handle_read_subtracts_the_byte_count_the_caller_reported",
+]
+
+[[behaviour]]
+name = "A read that returns nothing leaves the connection waiting for the peer's next bytes"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::handle_read_clears_the_readable_event_not_the_interest_when_nothing_arrived",
+]
+
+[[behaviour]]
+name = "Reading a frame never alters the frames already queued for the peer"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_forced_shutdown_read_does_not_eat_a_deferred_ack",
+  "sozu_lib::protocol::mux::h2::tests::a_frame_header_read_leaves_queued_output_intact",
+  "sozu_lib::protocol::mux::h2::tests::skipping_an_orphaned_payload_reads_on_while_output_is_queued",
+]
+
+[[behaviour]]
+name = "A DATA, HEADERS or RST_STREAM frame on stream 0 is refused with PROTOCOL_ERROR and ends the connection"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_rst_stream_on_stream_zero",
+  "sozu_lib::protocol::mux::parser::tests::test_data_on_stream_zero_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_headers_stream_id_zero_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_rst_stream_stream_id_zero_rejected",
+]
+
+[[behaviour]]
+name = "A SETTINGS, PING or GOAWAY frame on another stream than 0 is refused with PROTOCOL_ERROR and ends the connection"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_goaway_on_nonzero_stream",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_ping_stream_id_nonzero_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_settings_on_nonzero_stream_rejected",
+]
+
+[[behaviour]]
+name = "An RST_STREAM, PING, WINDOW_UPDATE or GOAWAY frame whose payload has the wrong size is refused with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_short_goaway",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_window_update_wrong_size",
+  "sozu_lib::protocol::mux::parser::tests::test_ping_wrong_payload_size_rejected",
+  "sozu_lib::protocol::mux::parser::tests::test_rst_stream_wrong_payload_size_rejected",
+]
+
+[[behaviour]]
+name = "A PRIORITY frame that is not five octets long resets only its stream, with FRAME_SIZE_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_priority_with_bad_length_resets_only_that_stream",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_priority_wrong_size_rejected",
+]
+
+[[behaviour]]
+name = "A frame of an unknown type is ignored with its payload, and the next request on the connection is answered"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_ignore_unknown_frame_type",
+  "sozu_lib::protocol::mux::parser::tests::test_unknown_frame_type_is_ignored",
+]
+
+[[behaviour]]
+name = "A received PUSH_PROMISE frame ends the connection with GOAWAY(PROTOCOL_ERROR)"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_push_promise_from_client",
+  "sozu_e2e::tests::h2_security_tests::test_h2_push_promise_from_client",
+  "sozu_lib::protocol::mux::parser::tests::test_push_promise_rejected_at_wire_layer",
+]
+
+[[behaviour]]
+name = "A CONTINUATION frame that follows no open header block ends the connection with GOAWAY"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_standalone_continuation",
+  "sozu_e2e::tests::h2_security_tests::test_h2_continuation_without_initial_headers",
+]
+
+[[behaviour]]
+name = "A frame other than CONTINUATION inside the unfinished header block of a refused stream ends the connection with GOAWAY(PROTOCOL_ERROR)"
+tests = []
+gap = "The test of a refused header block only continues it with the expected CONTINUATION frame."
+
+[[behaviour]]
+name = "A DATA frame ends its stream when, and only when, it carries END_STREAM"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_end_stream",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_no_end_stream",
+]
+
+[[behaviour]]
+name = "The padding of a DATA frame is stripped from the body, and a DATA frame made of padding alone is an empty one"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_accept_all_padding_data",
+  "sozu_e2e::tests::h2_security_tests::test_h2_padded_data_body_and_credit",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_with_padding",
+  "sozu_lib::protocol::mux::parser::tests::test_strip_padding_all_padding_accepted",
+]
+
+[[behaviour]]
+name = "A DATA frame that announces more padding than it holds is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_overflowing_padding",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_data_frame_padding_exceeds_payload",
+  "sozu_lib::protocol::mux::parser::tests::test_strip_padding_pad_length_equals_payload_len_rejected",
+]
+
+[[behaviour]]
+name = "A HEADERS frame too short for the padding and priority fields it declares is refused, without a panic"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_reject_padded_priority_underflow",
+  "sozu_lib::protocol::mux::parser::tests::test_headers_padded_priority_underflow_rejected",
+]
+fuzz = ["fuzz_frame_parser"]
+
+[[behaviour]]
+name = "A HEADERS frame is read with its END_STREAM and END_HEADERS flags"
+tests = [
+  "sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_basic",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_headers_frame_end_stream_and_headers",
+]
+
+[[behaviour]]
+name = "An RST_STREAM frame is read with its stream and its error code"
+tests = ["sozu_lib::protocol::mux::parser::tests::test_parse_rst_stream"]
+
+[[behaviour]]
+name = "A PING is answered with a PING ACK that carries the same eight octets"
+tests = [
+  "sozu_e2e::tests::h2_clock_tests::test_h2_flood_window_decays_between_bursts",
+  "sozu_e2e::tests::h2_security_tests::test_h2_ping_pong_correctness",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_ping_ack_preserves_payload",
+  "sozu_lib::protocol::mux::parser::tests::test_parse_ping_frame",
+]
+
+[[behaviour]]
+name = "A frame header is sent as nine octets in the RFC 9113 layout"
+tests = ["sozu_lib::protocol::mux::serializer::tests::serialized_bytes_match_expected_layout"]
+
+[[behaviour]]
+name = "The header of every frame type Sōzu sends is read back by a peer as it was written"
+tests = [
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_all_frame_types",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_continuation_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_data_frame_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_goaway_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_headers_frame_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_ping_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_rst_stream_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_settings_ack_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_settings_frame_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_window_update_header",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_window_update_stream_level",
+]
+
+[[behaviour]]
+name = "A sent frame header keeps its smallest and largest payload lengths, its largest stream id and all its flags"
+tests = [
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_all_flags_set",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_large_payload_len",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_max_stream_id",
+  "sozu_lib::protocol::mux::serializer::tests::roundtrip_zero_payload_len",
+]
+
+[[behaviour]]
+name = "The reserved bit is sent as zero in every stream id Sōzu writes, the last stream id of a GOAWAY included"
+tests = [
+  "sozu_e2e::tests::h2_security_parser::e2e_h2_parser_serializer_masks_reserved_bit",
+  "sozu_lib::protocol::mux::serializer::tests::gen_frame_header_masks_reserved_bit",
+]
+
+[[behaviour]]
+name = "Writing a frame header into a buffer too small for it is an error"
+tests = ["sozu_lib::protocol::mux::serializer::tests::buffer_too_small_for_frame_header"]
+
+[[behaviour]]
+name = "The worker keeps accepting connections after a client sends malformed or misplaced frames (unknown type, SETTINGS on a stream, DATA on stream 0, zero WINDOW_UPDATE, oversized frame, CONTINUATION on another stream)"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_continuation_wrong_stream_id",
+  "sozu_e2e::tests::h2_tests::test_h2_malformed_frames_no_crash",
+]
+
+[[behaviour]]
+name = "The h2spec conformance suite finds no failure on an HTTPS listener"
+tests = ["sozu_e2e::tests::tests::test_h2spec_conformance"]
+gap = "The test passes without checking anything where the h2spec program is not installed."
+
+[[behaviour]]
+name = "Any mix of client frames, split reads, partial writes, pauses and a frame cut short is handled without a panic"
+tests = [
+  "h2_simulation::h2_simulation_replays_known_seed",
+  "h2_simulation::h2_simulation_seed_sweep",
+]
+
+[[behaviour]]
+name = "The same bytes received at the same times always get the same frames in answer"
+tests = ["h2_simulation::h2_simulation_is_deterministic"]
+
+[[behaviour]]
+name = "The HTTP/2 simulation draws the same mix of client actions each time it runs a seed, so a failing seed can be replayed"
+tests = ["h2_simulation::h2_swarm_config_is_stable_across_draws"]
+
+[[behaviour]]
+name = "The HTTP/2 simulation reads frames with a decoder of its own, which reads back every frame it writes and leaves a cut one for later"
+tests = ["h2_simulation::h2_wire_codec_round_trips"]

@@ -1,0 +1,81 @@
+family = "HTTP/2, negotiation"
+note = "ALPN, and HTTP/2 without TLS."
+
+[[behaviour]]
+name = "With prior knowledge enabled, a cleartext client that opens with the HTTP/2 preface is served over HTTP/2 by an HTTP/1.1 or an HTTP/2 backend"
+tests = [
+  "sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_to_h1_backend",
+  "sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_to_h2_backend",
+]
+
+[[behaviour]]
+name = "With prior knowledge enabled, an HTTP/1.1 request on the same listener is still served as HTTP/1.1"
+tests = ["sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_keeps_http11"]
+
+[[behaviour]]
+name = "A cleartext HTTP/2 preface that arrives in two pieces is still recognised and answered with SETTINGS"
+tests = ["sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_split_preface"]
+
+[[behaviour]]
+name = "A cleartext HTTP/2 preface that follows a PROXY protocol v2 header is served over HTTP/2"
+tests = [
+  "sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_behind_proxy_protocol",
+]
+
+[[behaviour]]
+name = "A cleartext client that stalls or half-closes inside a partial HTTP/2 preface is closed, at the request timeout when it stalls"
+tests = []
+gap = "Tests close the connection before its first byte or complete the split preface, never stop in the middle."
+
+[[behaviour]]
+name = "Without prior knowledge enabled, a cleartext HTTP/2 preface is answered 400 over HTTP/1.1"
+tests = [
+  "sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_preface_rejected_without_prior_knowledge",
+]
+
+[[behaviour]]
+name = "Cleartext HTTP/2 connections are counted in http.h2c.prior_knowledge"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "One HTTPS listener serves HTTP/1.1 and HTTP/2 clients side by side"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_mixed_h1_h2_traffic"]
+
+[[behaviour]]
+name = "An HTTPS listener that offers HTTP/2 serves a client that only speaks HTTP/1.1"
+tests = ["sozu_e2e::tests::tests::test_h1_still_works_on_h2_listener"]
+
+[[behaviour]]
+name = "With prior knowledge enabled, a cleartext connection is taken as HTTP/2 once its whole preface arrived, whatever follows it"
+tests = [
+  "sozu_lib::protocol::h2c::tests::a_split_preface_waits_then_decides_h2_without_consuming",
+  "sozu_lib::protocol::h2c::tests::full_preface_is_h2",
+  "sozu_lib::protocol::h2c::tests::preface_followed_by_settings_is_h2",
+]
+
+[[behaviour]]
+name = "With prior knowledge enabled, a cleartext connection that sent only the start of the HTTP/2 preface waits for more bytes before its protocol is chosen"
+tests = [
+  "sozu_lib::protocol::h2c::tests::a_split_preface_waits_then_decides_h2_without_consuming",
+  "sozu_lib::protocol::h2c::tests::every_strict_prefix_needs_more",
+]
+
+[[behaviour]]
+name = "With prior knowledge enabled, a cleartext connection is taken as HTTP/1.1 as soon as one byte differs from the HTTP/2 preface"
+tests = [
+  "sozu_lib::protocol::h2c::tests::a_divergence_at_any_byte_is_http1",
+  "sozu_lib::protocol::h2c::tests::an_http1_request_decides_http1_without_consuming",
+  "sozu_lib::protocol::h2c::tests::http1_requests_are_http1",
+]
+
+[[behaviour]]
+name = "The bytes looked at to tell HTTP/2 from HTTP/1.1 on a cleartext connection are all left for the protocol that serves it"
+tests = [
+  "sozu_lib::protocol::h2c::tests::a_split_preface_waits_then_decides_h2_without_consuming",
+  "sozu_lib::protocol::h2c::tests::an_http1_request_decides_http1_without_consuming",
+]
+
+[[behaviour]]
+name = "With prior knowledge enabled, a cleartext client that closes before sending a byte has its session closed"
+tests = ["sozu_lib::protocol::h2c::tests::a_close_before_any_byte_closes_the_session"]

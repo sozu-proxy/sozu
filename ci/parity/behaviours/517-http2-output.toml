@@ -1,0 +1,283 @@
+family = "HTTP/2, writing messages"
+note = "A message turned into HEADERS, CONTINUATION and DATA."
+
+[[behaviour]]
+name = "An ordinary field is forwarded over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_keeps_valid_header"]
+
+[[behaviour]]
+name = "Field names are sent in lower case over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_lowercases_header_name"]
+
+[[behaviour]]
+name = "The connection-specific fields of an HTTP/1.1 message are not forwarded over HTTP/2"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_connection_header",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_http2_settings_header",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_keep_alive_header",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_transfer_encoding_header",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_upgrade_header",
+]
+
+[[behaviour]]
+name = "The Host field is not forwarded as a regular field over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_filters_host_header"]
+
+[[behaviour]]
+name = "The Trailer field is not forwarded over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_filters_trailer_header"]
+
+[[behaviour]]
+name = "A TE field is forwarded over HTTP/2 with the value trailers, and removed with another value"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_filters_te_non_trailers",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_keeps_te_trailers",
+]
+
+[[behaviour]]
+name = "A field removed from a message is not sent over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_skips_elided_header"]
+
+[[behaviour]]
+name = "A field whose name holds a control or a non-ASCII byte is not sent over HTTP/2, and the message goes on without it"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_control_chars",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_skips_header_with_high_bytes",
+]
+
+[[behaviour]]
+name = "A field whose value holds a CR, an LF, a NUL or another control character is not sent over HTTP/2, and the message goes on without it"
+tests = []
+gap = "The tests of fields left out for a bad byte only put it in the name."
+
+[[behaviour]]
+name = "Cookies forwarded to an HTTP/2 peer are sent as one cookie field per pair"
+tests = []
+gap = "No test reads the cookies an HTTP/2 backend receives, nor converts a message with cookies to HTTP/2."
+
+[[behaviour]]
+name = "The chunk-size lines of an HTTP/1.1 body are not sent over HTTP/2"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_chunk_header_noop"]
+
+[[behaviour]]
+name = "A message without a body ends its stream with its headers"
+tests = ["sozu_lib::protocol::mux::converter::tests::test_converter_end_stream_on_headers"]
+
+[[behaviour]]
+name = "A stream whose end comes after its last header or body byte is ended by an empty DATA frame"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_end_stream_without_headers_emits_empty_data",
+]
+
+[[behaviour]]
+name = "A header block larger than the peer's maximum frame size is sent as a HEADERS frame followed by CONTINUATION frames"
+tests = []
+gap = "No test encodes a header block that large; those that send CONTINUATION frames replay bytes already encoded."
+
+[[behaviour]]
+name = "A header block that was cut short is not sent, and its stream still ends"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::a_field_block_cut_short_never_stalls_its_stream",
+]
+
+[[behaviour]]
+name = "A half-encoded header block is never sent"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::an_unknown_status_line_keeps_the_size_update_signal",
+  "sozu_lib::protocol::mux::converter::tests::test_converter_finalize_clears_remaining_buffer",
+]
+
+[[behaviour]]
+name = "A write pass with nothing to encode sends nothing"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::test_converter_finalize_noop_when_empty",
+  "sozu_lib::protocol::mux::h2_transmit::tests::gather_on_an_empty_queue_offers_nothing",
+]
+
+[[behaviour]]
+name = "The queued output of a stream is offered to the socket whole and in order, in one vectored write"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::gather_describes_every_queued_block_in_order",
+]
+
+[[behaviour]]
+name = "A write does not go past a boundary queued in the stream's output"
+tests = ["sozu_lib::protocol::mux::h2_transmit::tests::gather_stops_at_a_delimiter"]
+
+[[behaviour]]
+name = "However the socket splits the writes, the bytes of a response reach the client once each, in order and without a gap"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_blocked_rustls_frontend_delivers_every_queued_byte_across_passes",
+  "sozu_lib::protocol::mux::h2::tests::a_fully_accepted_write_drains_in_one_round",
+  "sozu_lib::protocol::mux::h2::tests::a_partial_write_reporting_would_block_continues_the_pass",
+  "sozu_lib::protocol::mux::h2::tests::a_partial_write_reporting_would_block_continues_the_pass_through_writable",
+  "sozu_lib::protocol::mux::h2::tests::a_real_rustls_frontend_reports_bytes_taken_and_would_block_together",
+  "sozu_lib::protocol::mux::h2_transmit::tests::partial_write_property::qc_partial_writes_preserve_the_byte_stream",
+]
+
+[[behaviour]]
+name = "A frame cut by a partial write is sent whole, and only that frame, before any other one, even when its stream is reset or removed meanwhile"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_deferred_ack_does_not_strand_reads_when_its_parked_stream_is_removed",
+  "sozu_lib::protocol::mux::h2::tests::a_peer_reset_of_a_half_written_stream_still_completes_its_frame",
+  "sozu_lib::protocol::mux::h2::tests::a_removed_half_written_stream_does_not_corrupt_the_next_stream_frame",
+  "sozu_lib::protocol::mux::h2::tests::a_removed_half_written_stream_still_completes_its_frame",
+  "sozu_lib::protocol::mux::h2::tests::data_a_partial_write_started_is_sent_whole_and_not_given_back",
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::a_frame_header_split_across_blocks_is_read_whole",
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::a_write_inside_a_frame_owes_the_rest_of_that_frame_only",
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::an_empty_end_stream_data_frame_is_a_whole_frame",
+]
+
+[[behaviour]]
+name = "After a write that stops between two frames, nothing is due before the next frame"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::a_write_on_a_frame_boundary_leaves_no_tail",
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::an_end_headers_headers_frame_closes_its_block",
+]
+
+[[behaviour]]
+name = "A header block cut by a partial write is completed up to its last CONTINUATION frame before any other frame is sent"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_cut_header_block_is_completed_before_the_ack",
+  "sozu_lib::protocol::mux::h2_transmit::tests::frame_tail_cases::a_cut_header_block_is_owed_up_to_end_headers",
+]
+
+[[behaviour]]
+name = "A header block still unsent when its stream stalls is noticed wherever it sits among the stream's queued frames"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::holds_header_frame_finds_a_block_behind_other_frames",
+]
+
+[[behaviour]]
+name = "A PING or SETTINGS received while a frame is half written is acknowledged after that frame, in arrival order"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_ping_during_a_half_written_frame_is_acknowledged_after_it",
+  "sozu_lib::protocol::mux::h2::tests::a_settings_during_a_half_written_frame_is_acknowledged_after_it",
+  "sozu_lib::protocol::mux::h2::tests::settings_then_ping_during_one_park_are_acknowledged_after_the_frame",
+  "sozu_lib::protocol::mux::h2::tests::two_pings_during_one_park_are_acknowledged_after_the_frame",
+]
+
+[[behaviour]]
+name = "The frames queued by the connection are sent before those of a stream"
+tests = [
+  "sozu_lib::protocol::mux::h2_transmit::tests::gather_after_offers_the_prefix_first_and_only_when_there_is_one",
+]
+
+[[behaviour]]
+name = "Control frames are sent whole and in the order they were queued, and one that fails to be written adds nothing"
+tests = [
+  "sozu_lib::protocol::mux::h2_output::tests::a_failed_frame_writer_queues_nothing",
+  "sozu_lib::protocol::mux::h2_output::tests::a_queue_past_its_inline_capacity_keeps_its_order",
+  "sozu_lib::protocol::mux::h2_output::tests::frames_are_sent_in_the_order_they_were_queued",
+]
+
+[[behaviour]]
+name = "A queued RST_STREAM is sent without waiting for another socket event"
+tests = [
+  "sozu_lib::protocol::mux::h2_control_tx::tests::test_enqueue_rst_into_arms_writable_in_invariant_15_form",
+]
+
+[[behaviour]]
+name = "RST_STREAM frames are written whole, and those that do not fit in the output buffer stay queued"
+tests = [
+  "sozu_lib::protocol::mux::h2_control_tx::tests::a_buffer_too_small_for_one_frame_writes_nothing_and_drops_nothing",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::a_short_buffer_writes_whole_frames_only_and_leaves_the_rest_queued",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::an_exactly_sized_buffer_writes_the_frame",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::draining_an_empty_queue_is_a_no_op",
+  "sozu_lib::protocol::mux::h2_control_tx::tests::the_drain_serializes_every_queued_frame_when_the_buffer_is_large_enough",
+]
+
+[[behaviour]]
+name = "A WINDOW_UPDATE or RST_STREAM whose write stalled is retried without waiting for another event"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_stalled_rst_stream_drain_re_signals_the_writable_event",
+  "sozu_lib::protocol::mux::h2::tests::a_stalled_window_update_drain_re_signals_the_writable_event",
+]
+
+[[behaviour]]
+name = "A stream whose write stalled waits for the socket and is then resumed first, before any other stream is served"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_stalled_resume_does_not_begin_a_scheduler_pass",
+  "sozu_lib::protocol::mux::h2::tests::a_stalled_stream_parks_expect_write_for_the_next_pass",
+  "sozu_lib::protocol::mux::h2::tests::a_write_that_moves_no_bytes_stalls_the_pass",
+]
+
+[[behaviour]]
+name = "A connection with a frame partly written keeps its write readiness until that frame is finished"
+tests = [
+  "sozu_lib::protocol::mux::h2_close::tests::a_parked_expect_write_suppresses_the_readiness_policy",
+]
+
+[[behaviour]]
+name = "A write the kernel refuses is retried only once the socket is writable again, so a client that stops reading does not make the event loop spin and gets the rest once it reads again"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_tls_h2_stalled_reader_does_not_exhaust_loop_budget",
+  "sozu_lib::protocol::mux::h2::tests::a_refused_control_frame_drain_leaves_writable_to_the_kernel",
+  "sozu_lib::protocol::mux::h2::tests::a_refused_goaway_flush_waits_for_the_kernel_edge_then_closes",
+  "sozu_lib::protocol::mux::h2::tests::a_refused_stream_write_leaves_writable_to_the_kernel",
+]
+
+[[behaviour]]
+name = "TLS records left by a blocked write keep the connection waiting for the socket and are flushed later, even when there is nothing new to send"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_discard_with_tls_records_pending_keeps_the_write_interest",
+  "sozu_lib::protocol::mux::h2::tests::a_finalized_write_pass_flushes_once_and_re_arms_while_records_survive",
+  "sozu_lib::protocol::mux::h2::tests::an_empty_flush_drains_the_records_a_blocked_write_left_behind",
+  "sozu_lib::protocol::mux::h2_close::tests::after_flush_answers_from_the_records_and_nothing_else",
+  "sozu_lib::protocol::mux::h2_close::tests::tls_backpressure_dominates_every_readiness_input",
+]
+
+[[behaviour]]
+name = "A write pass flushes pending TLS records at most once, then waits for the socket"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_finalized_write_pass_flushes_once_and_re_arms_while_records_survive",
+  "sozu_lib::protocol::mux::h2_close::tests::the_flush_answers_are_never_returned_after_a_flush",
+  "sozu_lib::protocol::mux::h2_close::tests::the_post_flush_answers_are_never_returned_before_a_flush",
+  "sozu_lib::protocol::mux::h2_close::tests::the_pre_flush_answer_depends_on_whether_the_pass_already_wrote",
+  "sozu_lib::protocol::mux::h2_close::tests::the_two_finalize_phases_are_not_interchangeable",
+]
+
+[[behaviour]]
+name = "A response queued while a dropped frame is being read is sent as soon as that frame ends"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::the_end_of_a_discard_raises_the_write_interest_its_pass_withdrew",
+]
+
+[[behaviour]]
+name = "A write pass that sent nothing, or has nothing left to send, stops asking for writability, so neither an idle connection nor one blocked by flow control spins"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_discard_with_nothing_to_flush_withdraws_the_write_interest",
+  "sozu_lib::protocol::mux::h2::tests::a_write_pass_that_owes_nothing_withdraws_writable_interest",
+  "sozu_lib::protocol::mux::h2::tests::resume_path_bytes_do_not_make_the_pass_progress",
+  "sozu_lib::protocol::mux::h2_close::tests::invariant_16_retains_writable_only_with_progress_and_pending_back",
+]
+
+[[behaviour]]
+name = "A connection that still holds unsent response bytes on any stream after a write that progressed keeps asking to write"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_later_zero_byte_stream_does_not_erase_the_pass_progress",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_has_pending_back_with_pending_blocks_is_true",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_has_pending_back_with_pending_out_is_true",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_any_probe_true_is_true",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_short_circuits",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_single_entry",
+  "sozu_lib::protocol::mux::h2_close::tests::invariant_16_retains_writable_only_with_progress_and_pending_back",
+]
+
+[[behaviour]]
+name = "A connection whose streams are all drained or gone counts as having nothing left to send"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_has_pending_back_all_drained_is_false",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_has_pending_back_empty_map_is_false",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_has_pending_back_unknown_gid_is_false",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_all_probe_false_is_false",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_empty_map_is_false",
+  "sozu_lib::protocol::mux::h2::tests::test_any_stream_id_matches_single_entry",
+]
+
+[[behaviour]]
+name = "The open streams are scanned for unsent data only when the result can matter"
+tests = [
+  "sozu_lib::protocol::mux::h2_close::tests::the_invariant_16_probe_is_not_walked_while_rustls_holds_records",
+  "sozu_lib::protocol::mux::h2_close::tests::the_invariant_16_probe_is_not_walked_without_progress",
+]
