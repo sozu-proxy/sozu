@@ -771,10 +771,12 @@ surfaces. The orders on backends are the exception
 3. A structured audit log line is emitted at `info!` level in the MUX-family
    layout (keyword `Command(...)` rather than `Session(...)`, which names a
    data-plane session). Every free-form field (`target`, `actor_comm`,
-   `actor_user`, `socket`, `reason`) is sanitized at render time — control
-   chars (`\x00..=\x1f`, `\x7f`) are replaced with `?` so attacker-influenced
-   input cannot forge additional audit lines via embedded `\t` / `\n` /
-   ANSI escapes. Rendered form (ANSI colours off):
+   `actor_user`, `socket`, `reason`, and the cluster and backend ids of the
+   bracket) is sanitized at render time — control chars (`\x00..=\x1f`,
+   `\x7f`) are replaced with `?` so attacker-influenced input cannot forge
+   additional audit lines via embedded `\t` / `\n` / ANSI escapes. The ids of
+   the bracket come before the columns, so their `,` and `=` are replaced too.
+   Rendered form (ANSI colours off):
 
    ```
    [01HXS4GZ9EYP3F2R7K8M6B4N2C 01HXS4H5K2QR9C7PVWXY8T6ZNA my_app -]	AUDIT	Command(verb=cluster_added, actor_uid=1000, actor_gid=1000, actor_pid=12345, actor_user=florentin, actor_comm=sozu, client_id=42, socket=/run/sozu/sozu.sock, target=cluster:my_app, result=ok, sozu_version=1.1.1)

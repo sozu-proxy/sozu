@@ -572,6 +572,48 @@ fn a_close_that_began_without_a_line_ends_without_one() {
     assert_eq!(new.lines(), Vec::<Value>::new());
 }
 
+/// The ids that an order names are where a line begins. One that holds a line
+/// break, tabs and columns stays in there: it does not start a line of its own,
+/// which could name any author, nor gives the line a verb before the true one.
+///
+/// TO SEE THIS RED: have `audit_log_context!`
+/// (`crates/bin/src/command/requests.rs`) take the ids as they are.
+#[test]
+fn an_order_cannot_forge_a_line() {
+    let forged = "x -]\n[- - x -]\tAUDIT\tCommand(verb=cluster_removed, actor_uid=1000)";
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let text = dir.path().join("audit.log");
+    let target = text.display().to_string();
+    let mut rig = Rig::with(|config| config.audit_logs_target = Some(target));
+    let client = rig.connect();
+    rig.send(&client, add_cluster(forged));
+    let close = CloseSessions {
+        cluster_id: forged.to_owned(),
+        backend_id: Some(forged.to_owned()),
+        address: None,
+    };
+    rig.send(&client, RequestType::CloseSessions(close));
+    rig.answer(ResponseStatus::Ok);
+    rig.end();
+
+    let records = rig.lines();
+    assert_eq!(records.len(), 4, "two lines for each order");
+    let text = fs::read_to_string(text).expect("the text of the trail");
+    assert_eq!(text.lines().count(), records.len(), "{text}");
+    for (line, record) in text.lines().zip(&records) {
+        let session = record["session_ulid"].as_str().expect("a session");
+        assert!(line.starts_with(&format!("[{session} ")), "{line}");
+        assert_eq!(line.split('\t').count(), 3, "{line}");
+        let first_verb = line.split("verb=").nth(1).expect("a verb");
+        let verb = record["verb"].as_str().expect("a verb");
+        assert!(first_verb.starts_with(verb), "{line}");
+        for id in ["cluster_id", "backend_id"] {
+            let id = record[id].as_str().unwrap_or_default();
+            assert!(!id.contains(char::is_control), "{id:?}");
+        }
+    }
+}
+
 /// A request from a UID that `command_allowed_uids` does not list is on the
 /// trail, reads included, and does nothing else. The line says how many it
 /// stands for, so a peer that asks in a loop does not fill the disk.

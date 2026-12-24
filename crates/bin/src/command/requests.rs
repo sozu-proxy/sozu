@@ -458,11 +458,15 @@ macro_rules! audit_log_context {
     ($server:expr, $client:expr, $request_id:expr, $entry:expr, $result:expr) => {{
         use $crate::command::sessions::{sanitize_for_audit, sanitize_for_audit_kv};
         let (open, reset, grey, gray, white) = ::sozu_command_lib::logging::ansi_palette();
+        // The bracket comes before the columns: a `verb=` in an id would be the
+        // first one of the line.
+        let cluster_id = $entry.cluster_id.as_deref().map(sanitize_for_audit_kv);
+        let backend_id = $entry.backend_id.as_deref().map(sanitize_for_audit_kv);
         let log_ctx = ::sozu_command_lib::logging::LogContext {
             session_id: $client.session_ulid,
             request_id: Some(*$request_id),
-            cluster_id: $entry.cluster_id.as_deref(),
-            backend_id: $entry.backend_id.as_deref(),
+            cluster_id: cluster_id.as_deref(),
+            backend_id: backend_id.as_deref(),
         };
         let mut extras = String::new();
         if let Some(code) = $entry.extras.error_code {
@@ -3671,8 +3675,8 @@ fn audit_record_to_json(
         "verb": verb_sanitized,
         "target": target_sanitized,
         "result": result.to_string(),
-        "cluster_id": entry.cluster_id,
-        "backend_id": entry.backend_id,
+        "cluster_id": entry.cluster_id.as_deref().map(sanitize_for_audit),
+        "backend_id": entry.backend_id.as_deref().map(sanitize_for_audit),
         "sozu_version": SOZU_VERSION,
         "build_git_sha": SOZU_BUILD_GIT_SHA,
         "extras": extras,
