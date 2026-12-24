@@ -380,7 +380,8 @@ use std::{
 
 use backends::BackendError;
 use hex::FromHexError;
-use mio::{Interest, Token, net::TcpStream};
+use mio::net::TcpStream;
+pub use mio::{Interest, Token};
 use protocol::http::{answers::HttpAnswers, answers::TemplateError, parser::Method};
 use router::RouterError;
 use socket::ServerBindError;

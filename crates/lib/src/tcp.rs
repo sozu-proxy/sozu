@@ -2027,13 +2027,13 @@ impl TcpSession {
                 log_context!(self)
             );
         }
-        let (backend, mut stream) = self
-            .proxy
-            .borrow()
-            .backends
-            .borrow_mut()
-            .backend_from_cluster_id(&cluster_id, affinity_key, Instant::now())
-            .map_err(BackendConnectionError::Backend)?;
+        let (backend, mut stream) = {
+            let proxy = self.proxy.borrow();
+            let mut backends = proxy.backends.borrow_mut();
+            backends
+                .backend_from_cluster_id(&proxy.registry, &cluster_id, affinity_key, Instant::now())
+                .map_err(BackendConnectionError::Backend)?
+        };
 
         // A `unix_path` backend has no TCP layer to set TCP_NODELAY on.
         if backend.borrow().unix_path.is_none()

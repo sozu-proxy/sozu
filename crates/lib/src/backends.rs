@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::net::TcpStream;
+use mio::{Interest, Registry, Token, net::TcpStream};
 use rand::{
     Rng, SeedableRng,
     rngs::{StdRng, SysRng},
@@ -30,6 +30,7 @@ use crate::{
     },
     retry::{self, RetryPolicy},
     server::{self, push_event},
+    transport::Network,
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -480,6 +481,29 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> std::io:
         "a unix_path backend dials a UNIX domain socket"
     );
     Ok(stream)
+}
+
+/// The network of a worker: the sockets of the kernel, and the events that the
+/// `mio::Poll` of this registry returns.
+impl Network for Registry {
+    type Stream = TcpStream;
+
+    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> std::io::Result<TcpStream> {
+        connect_backend(address, unix_path)
+    }
+
+    fn register(
+        &self,
+        stream: &mut TcpStream,
+        token: Token,
+        interest: Interest,
+    ) -> std::io::Result<()> {
+        Registry::register(self, stream, token, interest)
+    }
+
+    fn deregister(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        Registry::deregister(self, stream)
+    }
 }
 
 impl Backend {
@@ -1051,24 +1075,26 @@ impl Backend {
         self.connection_time.get(self.active_connections, now)
     }
 
-    /// Open a connection to this backend. A failure at `now` arms the retry
-    /// policy, whose backoff jitter is drawn from `rng`.
-    pub fn try_connect<R: Rng + ?Sized>(
+    /// Open a connection to this backend on `network`. A failure at `now` arms
+    /// the retry policy, whose backoff jitter is drawn from `rng`.
+    pub fn try_connect<N: Network, R: Rng + ?Sized>(
         &mut self,
+        network: &N,
         now: Instant,
         rng: &mut R,
-    ) -> Result<mio::net::TcpStream, BackendError> {
-        self.try_connect_observed(now, rng).0
+    ) -> Result<N::Stream, BackendError> {
+        self.try_connect_observed(network, now, rng).0
     }
 
     /// [`Self::try_connect`], also returning what a failure did to passive
     /// detection, for [`BackendMap::backend_from_cluster_id`] to publish
     /// under the cluster's id.
-    fn try_connect_observed<R: Rng + ?Sized>(
+    fn try_connect_observed<N: Network, R: Rng + ?Sized>(
         &mut self,
+        network: &N,
         now: Instant,
         rng: &mut R,
-    ) -> (Result<mio::net::TcpStream, BackendError>, PassiveOutcome) {
+    ) -> (Result<N::Stream, BackendError>, PassiveOutcome) {
         if self.status != BackendStatus::Normal {
             return (
                 Err(BackendError::Status(self.status.to_owned())),
@@ -1085,7 +1111,7 @@ impl Backend {
         let failures_before = self.failures;
         let connections_before = self.active_connections;
 
-        match self.connect_socket() {
+        match network.dial(self.address, self.unix_path.as_deref()) {
             Ok(tcp_stream) => {
                 //self.retry_policy.succeed();
                 self.inc_connections();
@@ -1641,7 +1667,7 @@ impl BackendMap {
             .unwrap_or(false)
     }
 
-    /// Select a backend of `cluster_id` at `now` and connect to it.
+    /// Select a backend of `cluster_id` at `now` and connect to it on `network`.
     ///
     /// The TCP proxy's entry point: it selects and connects in one call, and
     /// `Backend::try_connect` counts the connection once it is established.
@@ -1659,12 +1685,13 @@ impl BackendMap {
     /// `POWER_OF_TWO` policy reads `load_metric = "REQUESTS"` is compared on
     /// its backends' active connections, one session being one request,
     /// instead of on a request count that stays `0` everywhere (#1983).
-    pub fn backend_from_cluster_id(
+    pub fn backend_from_cluster_id<N: Network>(
         &mut self,
+        network: &N,
         cluster_id: &str,
         key: Option<u64>,
         now: Instant,
-    ) -> Result<(Rc<RefCell<Backend>>, TcpStream), BackendError> {
+    ) -> Result<(Rc<RefCell<Backend>>, N::Stream), BackendError> {
         let next_backend =
             self.select_backend(cluster_id, key, now, &[], RequestUnit::Session, false)?;
 
@@ -1681,7 +1708,8 @@ impl BackendMap {
                 )
             );
 
-            let (connected, outcome) = borrowed_backend.try_connect_observed(now, &mut self.rng);
+            let (connected, outcome) =
+                borrowed_backend.try_connect_observed(network, now, &mut self.rng);
             if outcome != PassiveTransition::Unchanged.into() {
                 log_passive_transition(
                     outcome.transition,
@@ -3536,6 +3564,115 @@ fn record_capacity_outcome(cluster_id: &str, capacity: CapacityOutcome, picked: 
     }
 }
 
+/// A network to dial on, for a test that waits for no event.
+#[cfg(test)]
+fn kernel() -> Registry {
+    mio::Poll::new()
+        .and_then(|poll| poll.registry().try_clone())
+        .expect("create a poll")
+}
+
+#[cfg(test)]
+mod network_tests {
+    use std::{
+        io::{ErrorKind, Write},
+        net::TcpListener,
+        os::{fd::OwnedFd, unix::net::UnixListener},
+    };
+
+    use mio::{Events, Poll, event::Event};
+
+    use super::*;
+    use crate::transport::Transport;
+
+    /// The one event that comes, and nothing after it: none is repeated.
+    fn one_event<T>(poll: &mut Poll, read: impl Fn(&Event) -> T) -> T {
+        let mut events = Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_secs(5)))
+            .expect("wait for an event");
+        let seen: Vec<T> = events.iter().map(read).collect();
+        assert!(silent(poll), "an event came twice");
+        let [event] = seen
+            .try_into()
+            .unwrap_or_else(|seen: Vec<T>| panic!("{} events", seen.len()));
+        event
+    }
+
+    fn silent(poll: &mut Poll) -> bool {
+        let mut events = Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_millis(50)))
+            .expect("wait for no event");
+        events.is_empty()
+    }
+
+    /// To SEE THIS RED: in the implementation for `mio::Registry`, dial `address`
+    /// whatever `unix_path` says, register for `Interest::READABLE` only, or make
+    /// `deregister` do nothing.
+    #[test]
+    fn a_dialed_connection_tells_each_of_its_events_once() {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = tcp.local_addr().expect("the address of the listener");
+        let path = std::env::temp_dir().join(format!("sozu-network-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let unix = UnixListener::bind(&path).expect("bind a Unix listener");
+        for (unix_path, listener) in [
+            (None, tcp),
+            (path.to_str(), TcpListener::from(OwnedFd::from(unix))),
+        ] {
+            let mut poll = Poll::new().expect("create a poll");
+            let network = poll.registry().try_clone().expect("share the poll");
+            let mut stream = network.dial(address, unix_path).expect("start to connect");
+            let both = Interest::READABLE | Interest::WRITABLE;
+            Network::register(&network, &mut stream, Token(7), both).expect("watch the connection");
+
+            let connected = one_event(&mut poll, |event| (event.token(), event.is_writable()));
+            assert_eq!(connected, (Token(7), true), "{unix_path:?}");
+            assert!(
+                matches!(stream.connect_outcome(), Ok(true)),
+                "{unix_path:?}"
+            );
+
+            // A Unix peer has no address for `TcpListener::accept` to return.
+            let accepted = socket2::SockRef::from(&listener).accept();
+            let (peer, _) = accepted.expect("the dial reached its listener");
+            (&peer).write_all(b"x").expect("send a byte");
+            let readable = one_event(&mut poll, |event| (event.token(), event.is_readable()));
+            assert_eq!(readable, (Token(7), true), "{unix_path:?}");
+
+            Network::deregister(&network, &mut stream).expect("watch it no more");
+            (&peer).write_all(b"y").expect("send another byte");
+            assert!(
+                silent(&mut poll),
+                "{unix_path:?}: an event after deregister"
+            );
+        }
+        std::fs::remove_file(&path).expect("remove the Unix listener");
+    }
+
+    #[test]
+    fn a_refused_dial_tells_its_reason_after_an_event() {
+        let mut poll = Poll::new().expect("create a poll");
+        let network = poll.registry().try_clone().expect("share the poll");
+        // The listener is gone at the end of this line, so its port refuses.
+        let address = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("bind a loopback port");
+        // `connect(2)` may also refuse on the spot: the dial itself tells it then.
+        let mut stream = match network.dial(address, None) {
+            Ok(stream) => stream,
+            Err(error) => return assert_eq!(error.kind(), ErrorKind::ConnectionRefused),
+        };
+        let both = Interest::READABLE | Interest::WRITABLE;
+        Network::register(&network, &mut stream, Token(3), both).expect("watch the connection");
+        let ended = one_event(&mut poll, |event| (event.token(), event.is_error()));
+        assert_eq!(ended, (Token(3), true));
+        assert_eq!(
+            stream.connect_outcome().map_err(|error| error.kind()),
+            Err(ErrorKind::ConnectionRefused)
+        );
+    }
+}
+
 #[cfg(test)]
 mod backends_test {
 
@@ -3581,7 +3718,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id(cluster_id, None, Instant::now())
+                .backend_from_cluster_id(&kernel(), cluster_id, None, Instant::now())
                 .is_ok()
         );
         sender.send(()).unwrap();
@@ -3633,7 +3770,7 @@ mod backends_test {
         let mut dialled = Vec::new();
         for _ in 0..6 {
             let (backend, stream) = backend_map
-                .backend_from_cluster_id("tcp", None, Instant::now())
+                .backend_from_cluster_id(&kernel(), "tcp", None, Instant::now())
                 .expect("a cluster of reachable backends dials one");
             dialled.push(position(&backend));
             streams.push(stream);
@@ -3659,7 +3796,7 @@ mod backends_test {
             "an HTTP selection compares requests"
         );
         let (dialled, _stream) = backend_map
-            .backend_from_cluster_id("tcp", None, Instant::now())
+            .backend_from_cluster_id(&kernel(), "tcp", None, Instant::now())
             .expect("a TCP dial selects");
         assert_eq!(position(&dialled), 1, "a TCP dial compares connections");
         drop(listeners);
@@ -3729,7 +3866,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id(cluster_not_recorded, None, Instant::now())
+                .backend_from_cluster_id(&kernel(), cluster_not_recorded, None, Instant::now())
                 .is_err()
         );
     }
@@ -3740,7 +3877,7 @@ mod backends_test {
 
         assert!(
             backend_map
-                .backend_from_cluster_id("dumb", None, Instant::now())
+                .backend_from_cluster_id(&kernel(), "dumb", None, Instant::now())
                 .is_err()
         );
     }
@@ -5755,7 +5892,8 @@ mod backends_test {
             matches!(result, Err(BackendError::NoBackendForCluster(_)))
         };
         assert!(refused(
-            &map.backend_from_cluster_id("closed", None, now).map(|_| ())
+            &map.backend_from_cluster_id(&kernel(), "closed", None, now)
+                .map(|_| ())
         ));
         assert!(refused(
             &map.reserve_backend("closed", None, now).map(|_| ())
@@ -6327,7 +6465,7 @@ mod unix_path_tests {
             .with_unix_path(Some(socket_path("missing").to_str().unwrap().to_owned()));
         let mut rng = StdRng::seed_from_u64(0);
         let error = backend
-            .try_connect(Instant::now(), &mut rng)
+            .try_connect(&kernel(), Instant::now(), &mut rng)
             .expect_err("no socket file means no connection");
         assert!(matches!(error, BackendError::MioConnection(_)));
         assert_eq!(backend.failures, 1);
@@ -6341,7 +6479,9 @@ mod unix_path_tests {
         let mut backend = Backend::new("b", "127.0.0.1:1".parse().unwrap(), None, None, None)
             .with_unix_path(Some(path.to_str().unwrap().to_owned()));
         let mut rng = StdRng::seed_from_u64(0);
-        let stream = backend.try_connect(Instant::now(), &mut rng).unwrap();
+        let stream = backend
+            .try_connect(&kernel(), Instant::now(), &mut rng)
+            .unwrap();
         assert_eq!(backend.active_connections, 1);
         assert_eq!(backend.failures, 0);
         assert_round_trip(stream, &listener);
@@ -6938,11 +7078,11 @@ mod max_connections_tests {
                 .with_max_connections(Some(1)),
         );
         let (held, _stream) = map
-            .backend_from_cluster_id(cluster, None, now)
+            .backend_from_cluster_id(&kernel(), cluster, None, now)
             .expect("the backend has room");
         assert_eq!(held.borrow().active_connections, 1);
         assert!(matches!(
-            map.backend_from_cluster_id(cluster, None, now),
+            map.backend_from_cluster_id(&kernel(), cluster, None, now),
             Err(BackendError::NoBackendForCluster(_))
         ));
         assert_eq!(held.borrow().active_connections, 1, "no second dial");

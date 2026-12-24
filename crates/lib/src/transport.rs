@@ -11,8 +11,12 @@
 //! The two traits share their method names, so that code can move from one to the
 //! other as it is. They live in two modules because a concrete socket has both:
 //! a file that imports only one never has to say which it means.
+//!
+//! [`Network`] is where those connections come from: it dials the backends, and
+//! reports the events of the connections it watches.
 
 use std::{
+    fmt,
     io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Shutdown, SocketAddr},
     time::Duration,
@@ -20,9 +24,12 @@ use std::{
 
 use socket2::SockRef;
 
-use crate::socket::{
-    SocketHandler, SocketResult, TransportProtocol, plain_socket_read, plain_socket_write,
-    plain_socket_write_vectored, stats::socket_rtt,
+use crate::{
+    Interest, Token,
+    socket::{
+        SocketHandler, SocketResult, TransportProtocol, plain_socket_read, plain_socket_write,
+        plain_socket_write_vectored, stats::socket_rtt,
+    },
 };
 
 /// One connection, as a protocol state machine sees it.
@@ -315,6 +322,44 @@ impl<S: SocketHandler> Transport for S {
     fn descriptor(&self) -> Option<&dyn std::os::fd::AsRawFd> {
         Some(self.socket_ref())
     }
+}
+
+/// The network, as a proxy sees it. It opens the connections to the backends, and
+/// reports the events of every connection it was asked to watch.
+///
+/// The one of a worker is its `mio::Registry`, over the sockets of the kernel. A
+/// simulation brings its own, and then it decides how a connect ends and in which
+/// order events come.
+///
+/// Neither the time nor randomness comes from here. What needs the time is given
+/// a `now`, and what needs randomness draws from the generator of the
+/// `BackendMap` (`BackendMap::rng`, `crates/lib/src/backends.rs`).
+pub trait Network {
+    /// A connection of this network. The logs name it by its `Debug`.
+    type Stream: Transport + fmt::Debug;
+
+    /// Start to connect to `address`, or to the Unix socket `unix_path` when it
+    /// is given, without waiting for the answer.
+    ///
+    /// `Ok` is a connect that has started: an event tells when it ends, once the
+    /// connection is registered, and [`Transport::connect_outcome`] tells how.
+    /// `Err` is one that failed at once. Both failures are the backend's.
+    fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<Self::Stream>;
+
+    /// Report the events of `stream` under `token`, those of `interest` and the
+    /// end of the connection. Each comes once, see [`Transport`]. What happened
+    /// before this call is reported too. To be called once for a connection,
+    /// which may also be one that a listener accepted.
+    fn register(
+        &self,
+        stream: &mut Self::Stream,
+        token: Token,
+        interest: Interest,
+    ) -> io::Result<()>;
+
+    /// Report no more events of `stream`. Dropping it does the same, without this
+    /// call.
+    fn deregister(&self, stream: &mut Self::Stream) -> io::Result<()>;
 }
 
 /// [`Transport::socket_read`] for a plain connection whose bytes come from
