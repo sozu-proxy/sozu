@@ -181,6 +181,11 @@ impl Worker {
         self.exit == Exit::Running
     }
 
+    /// Whether the main process had already killed it at the time `now`.
+    pub fn was_killed_before(&self, now: Duration) -> bool {
+        self.is_killed && !matches!(self.exit, Exit::Underway { since } if since >= now)
+    }
+
     pub fn leave(&mut self, now: Duration) {
         self.channel = None;
         self.scm = None;
