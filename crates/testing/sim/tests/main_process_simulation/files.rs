@@ -20,9 +20,10 @@ use sozu_command_lib::{
 
 use crate::{machine::Machine, trail::TRAIL};
 
-/// The configuration that the main process starts with.
+/// The configuration that the main process starts with, and that a plain reload reads
+/// again.
 pub const CONFIGURATION: &str = "config.toml";
-/// The one that a client has it read again.
+/// Another one, that a client names in a reload.
 pub const RELOAD: &str = "reload.toml";
 /// The state that it starts with, and that a client has it save.
 pub const SAVED_STATE: &str = "state.json";

@@ -15,7 +15,7 @@ use sozu_command_lib::{
 
 use crate::{
     CLIENTS, LEFT_UNREAD, PATIENCE,
-    files::{self, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
+    files::{self, CONFIGURATION, OTHER_STATE, RELOAD, SAVED_STATE, draw_change},
     history::{Answer, Reception},
     machine::{Event, Fault, shuffle},
     objects::{hashes, label, touched},
@@ -376,7 +376,12 @@ impl World {
                 files::write_state(&machine, OTHER_STATE, &mut rng);
                 RequestType::LoadState(machine.path(OTHER_STATE))
             }
-            Some(3) => RequestType::ReloadConfiguration(String::new()),
+            Some(3) => {
+                if rng.chance(1, 2) {
+                    files::write_configuration(&machine, CONFIGURATION, &mut rng, false);
+                }
+                RequestType::ReloadConfiguration(String::new())
+            }
             _ => {
                 files::write_configuration(&machine, RELOAD, &mut rng, true);
                 RequestType::ReloadConfiguration(machine.path(RELOAD))

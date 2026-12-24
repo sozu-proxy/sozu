@@ -1077,7 +1077,7 @@ pub enum ConfigError {
     /// A backend `address` of the configuration file is neither a socket
     /// address nor a `host:port` that resolves to at least one address
     /// (sozu-proxy/sozu#347). Names are resolved once, when the file is
-    /// loaded at startup or by `sozu reload --file`.
+    /// loaded at startup or by `sozu reload`.
     #[error(
         "cluster {cluster_id}: cannot resolve backend address {address:?}: {reason}. \
          Expected an IP:port socket address or a resolvable host:port"

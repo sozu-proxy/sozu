@@ -203,7 +203,7 @@ pub enum SubCmd {
     },
     #[clap(
         name = "reload",
-        about = "Reloads routing configuration (clusters, frontends and backends)"
+        about = "Reads the configuration file of the proxy again and applies its routing configuration (listeners, clusters, frontends and backends)"
     )]
     Reload {
         #[clap(

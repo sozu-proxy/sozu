@@ -2288,7 +2288,14 @@ fn without_header_files(config: &Config, cold: bool) -> Config {
     stripped
 }
 
-/// Reload the static configuration, from `path` or from the one in use.
+/// Reload the static configuration from the file at `path`.
+///
+/// The empty path is the file of the configuration in use, which is read again:
+/// a client reloads to have its changes to that file applied, or a certificate
+/// revocation list that the file names. `None` is the cold start, which applies
+/// the configuration in memory: it was read from that file a moment ago.
+///
+/// A file that does not load leaves everything as it is.
 ///
 /// Returns whether a task now owns the answer: the client, and the systemd
 /// `READY=1` of a client-driven reload, are then answered when it finishes.
@@ -2301,8 +2308,13 @@ pub fn load_static_config(
     let started_at = server.now();
     let new_config;
 
-    let config = match path {
-        Some(path) if !path.is_empty() => {
+    let is_plain_reload = path == Some("");
+    let path = path.map(|path| match path {
+        "" => server.config.config_path.to_owned(),
+        path => path.to_owned(),
+    });
+    let config = match path.as_deref() {
+        Some(path) => {
             info!("loading static configuration at path {}", path);
             match Config::load_from_path(path) {
                 Ok(loaded) => {
@@ -2310,9 +2322,9 @@ pub fn load_static_config(
                     &new_config
                 }
                 Err(config_err) => {
-                    // The path comes from `sozu reload --file <path>`, i.e. from
-                    // the client. Panicking on it took the MAIN process down and
-                    // orphaned every worker over an unreadable or malformed file.
+                    // A client chose the moment, and with `sozu reload --file
+                    // <path>` the file. Panicking on it took the MAIN process down
+                    // and orphaned every worker over an unreadable or malformed file.
                     // Report it the way the `generate_config_messages` failure
                     // below already does: audit the attempt when a client made
                     // it, then fail that client and leave the fleet untouched.
@@ -2330,8 +2342,9 @@ pub fn load_static_config(
                 }
             }
         }
-        _ => {
-            info!("reloading static configuration");
+        None => {
+            debug_assert!(client.is_none(), "a client reloads a file");
+            info!("applying the static configuration read at start");
             &server.config
         }
     };
@@ -2394,7 +2407,7 @@ pub fn load_static_config(
             reload = Some(Box::new(super::protected::ReloadProtected::new(
                 token,
                 orders,
-                config.clone(),
+                (!is_plain_reload).then(|| config.clone()),
             )));
         }
         (Some(orders), None) => server.protected.hold_cold_orders(orders),
@@ -8750,7 +8763,7 @@ mod load_state_rollback_tests {
     use sozu_command_lib::config::Config;
     use sozu_command_lib::proto::command::{HttpsListenerConfig, WorkerRequest};
     use std::collections::BTreeMap;
-    use std::{fs::File, io::Write as _};
+    use std::{fs::File, io::Write as _, path::Path};
 
     pub(super) fn create_test_hub() -> (CommandHub, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("Could not create temp dir");
@@ -9481,6 +9494,129 @@ mod load_state_rollback_tests {
             hub.server.state.https_listeners.len(),
             1,
             "the listener is patched in place, not added a second time"
+        );
+    }
+
+    /// A main process that read `file`, in the directory of `hub`, at its start,
+    /// and applied it.
+    fn started_with(file: &Path) -> (CommandHub, tempfile::TempDir) {
+        let (mut hub, dir) = create_test_hub();
+        let path = file.to_str().expect("a UTF-8 temp path");
+        hub.server.config = Config::load_from_path(path).expect("the file loads");
+        load_static_config(&mut hub.server, None, None);
+        (hub, dir)
+    }
+
+    /// `sozu reload` without a file reads the file in use again, as `systemctl
+    /// reload` needs. The start applies what the main process has just read, and
+    /// a file that no longer loads leaves everything as it is.
+    ///
+    /// TO SEE THIS RED: in `load_static_config`, apply `server.config` for the
+    /// empty path. Measured: `left: ["before"]`.
+    #[test]
+    fn a_plain_reload_reads_the_file_in_use_again() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("config.toml");
+        let write = |clusters: &[&str]| {
+            let mut text = "command_socket = \"sozu.sock\"\n".to_owned();
+            for cluster in clusters {
+                text.push_str(&format!(
+                    "[clusters.{cluster}]\nprotocol = \"http\"\nfrontends = []\nbackends = []\n"
+                ));
+            }
+            std::fs::write(&file, text).expect("write the configuration");
+        };
+        let clusters = |hub: &CommandHub| -> Vec<String> {
+            let clusters = hub.server.state.clusters.keys();
+            clusters.map(|id| String::from(id.as_ref())).collect()
+        };
+        write(&["before"]);
+        let (mut hub, _dir) = started_with(&file);
+        assert_eq!(clusters(&hub), ["before"]);
+
+        write(&["after", "before"]);
+        load_static_config(&mut hub.server, None, None);
+        assert_eq!(clusters(&hub), ["before"], "the start reads no file twice");
+
+        let (mut client, _peer) = test_client();
+        load_static_config(&mut hub.server, Some(&mut client), Some(""));
+        assert_eq!(clusters(&hub), ["after", "before"]);
+
+        std::fs::write(&file, "[clusters").expect("break the configuration");
+        let before = hub.server.state.hash_state();
+        let (mut client, _peer) = test_client();
+        load_static_config(&mut hub.server, Some(&mut client), Some(""));
+        let responses = queued_responses(&client);
+        assert!(
+            matches!(responses.as_slice(), [response]
+                if response.status == ResponseStatus::Failure as i32
+                    && response.message.contains(file.to_str().expect("utf-8 path"))),
+            "one failure, which names the file, got {responses:?}"
+        );
+        assert_eq!(hub.server.state.hash_state(), before, "nothing applied");
+    }
+
+    /// The certificate revocation lists are files that the configuration names:
+    /// a plain reload applies a list that changed, although the configuration
+    /// itself did not. After `reload --file` of another configuration, it applies
+    /// the one of the start again.
+    ///
+    /// TO SEE THIS RED: the same change as for
+    /// `a_plain_reload_reads_the_file_in_use_again`. Measured: `the list on the
+    /// disk`.
+    #[test]
+    fn a_plain_reload_applies_a_crl_that_changed() {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets/mtls");
+        let read = |name: &str| {
+            std::fs::read_to_string(format!("{assets}/{name}")).expect("read a fixture")
+        };
+        let directory = tempfile::tempdir().expect("tempdir");
+        let write_config = |name: &str, crl: &str| {
+            let file = directory.path().join(name);
+            std::fs::write(
+                &file,
+                format!(
+                    "command_socket = \"sozu.sock\"\n[[listeners]]\nprotocol = \"https\"\n\
+                     address = \"127.0.0.1:8443\"\nclient_auth = \"required\"\n\
+                     client_ca_certificates = [\"{assets}/ca-cert.pem\"]\n\
+                     client_ca_crls = [\"{crl}\"]\n"
+                ),
+            )
+            .expect("write the configuration");
+            file
+        };
+        let crl = directory.path().join("crl.pem");
+        let publish = |name: &str| std::fs::write(&crl, read(name)).expect("publish the list");
+        let in_use = |hub: &CommandHub| -> Vec<String> {
+            let listeners = hub.server.state.https_listeners.values();
+            listeners.flat_map(|l| l.client_ca_crls.clone()).collect()
+        };
+        let reload = |hub: &mut CommandHub, path: &str| {
+            let (mut client, _peer) = test_client();
+            load_static_config(&mut hub.server, Some(&mut client), Some(path));
+        };
+
+        publish("crl-current.pem");
+        let file = write_config("config.toml", crl.to_str().expect("utf-8 path"));
+        let (mut hub, _dir) = started_with(&file);
+        assert_eq!(in_use(&hub), [read("crl-current.pem")]);
+
+        publish("crl-revoked.pem");
+        reload(&mut hub, "");
+        assert_eq!(
+            in_use(&hub),
+            [read("crl-revoked.pem")],
+            "the list on the disk"
+        );
+
+        let other = write_config("other.toml", &format!("{assets}/crl-current.pem"));
+        reload(&mut hub, other.to_str().expect("utf-8 path"));
+        assert_eq!(in_use(&hub), [read("crl-current.pem")]);
+        reload(&mut hub, "");
+        assert_eq!(
+            in_use(&hub),
+            [read("crl-revoked.pem")],
+            "the file of the start"
         );
     }
 

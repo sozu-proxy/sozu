@@ -668,6 +668,28 @@ fn a_reload_that_stops_at_once_says_why() {
     }
 }
 
+/// A plain reload of a file that no longer loads leaves the line of a `reload
+/// --file` of that file: the trail names the file, not an empty path.
+///
+/// TO SEE THIS RED: in `load_static_config`
+/// (`crates/bin/src/command/requests.rs`), apply `server.config` for the empty
+/// path. Measured: `nothing sent to the worker`.
+#[test]
+fn a_plain_reload_of_a_broken_file_names_the_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = configuration(dir.path(), "[clusters");
+    let mut rig = Rig::with(|config| config.config_path = path.to_owned());
+    let client = rig.connect();
+    rig.send(&client, RequestType::ReloadConfiguration(String::new()));
+    assert_eq!(rig.hub.live_task_count(), 0, "nothing sent to the worker");
+
+    let lines = rig.lines();
+    let [outcome] = outcomes(&lines).try_into().expect("one line");
+    let expected = "configuration_reloaded err invalid_input toml decoding error";
+    assert!(outcome.starts_with(expected), "{outcome}");
+    assert_eq!(lines[0]["target"], format!("config:{path}"));
+}
+
 /// The order that `rig` has in flight, as a main upgrade hands it over.
 fn handed_over(rig: &Rig) -> Value {
     let mut snapshots = rig.hub.task_snapshot_results();

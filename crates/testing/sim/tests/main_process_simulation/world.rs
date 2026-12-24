@@ -538,12 +538,11 @@ impl World {
             RequestType::SetMetricDetail(_) => Kind::Lease,
             RequestType::LoadState(path) => return self.main_loads(path, now),
             RequestType::ReloadConfiguration(path) => {
-                let config = if path.is_empty() {
-                    Some(self.config.to_owned())
-                } else {
-                    Config::load_from_path(path).ok()
+                let path = match path.as_str() {
+                    "" => &self.config.config_path,
+                    path => path,
                 };
-                let Some(config) = config else {
+                let Ok(config) = Config::load_from_path(path) else {
                     return refusal;
                 };
                 let orders = files::orders_of(&config);

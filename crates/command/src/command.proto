@@ -46,9 +46,10 @@ message Request {
     uint32 upgrade_worker = 9;
     // subscribe to proxy events
     SubscribeEvents subscribe_events = 10;
-    // reload the configuration from the config file, or a new file
-    // CHECK: this used to be an option. None => use the config file, Some(string) => path_to_file
-    // make sure it works using "" and "path_to_file"
+    // Read a configuration file and apply it. The empty string is the file of
+    // the configuration in use, the one the main process was started with; any
+    // other string is the path of the file to read. A file that does not load
+    // fails the request and changes nothing.
     // A relative path is read as for `save_state`; `sozu reload --file` sends
     // an absolute one.
     string reload_configuration = 11;

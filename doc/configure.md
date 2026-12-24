@@ -22,6 +22,38 @@ check` writes the same warnings on its standard error, one per line after
 `warning: `, and still finds the file valid. The other `sozu` commands read the
 file to find the command socket and do not repeat them.
 
+### Reloading the file
+
+`sozu reload`, which `systemctl reload sozu` runs, makes the main process read
+again the file it was started with, and the files that it names: certificates
+and keys, client CAs and CRLs, answer pages. The host names of the backends are
+resolved again. `sozu reload --file <path>` reads that file instead.
+
+A file that does not load changes nothing: a syntax error, a CRL that cannot be
+read or a name that does not resolve fails the command with a non-zero exit
+status and the reason, and the proxy keeps the configuration it runs.
+`sozu config check` finds the same errors beforehand.
+
+The main process answers no other command while it reads the files and resolves
+the names. When that takes longer than `ctl_command_timeout` (1 second by
+default), `sozu reload` fails with a timeout although the reload goes on: raise
+that key, or give the command a longer `--timeout`, in milliseconds.
+
+A reload sends the listeners and the clusters of the file. It removes nothing
+that the file no longer holds, it does not apply again a frontend that is
+already there (see [When declaration order decides](#when-declaration-order-decides)),
+and it changes nothing in a running listener but its client authentication (see
+"Refreshing CRLs and CAs"). The global parameters keep the values they had at
+the start.
+
+`sozu reload --file <path>` does not change which file a plain `sozu reload`
+reads. A plain `sozu reload` that follows it applies the file of the start
+again: the clusters of that file take back the settings they have there, and the
+clusters that only `<path>` holds stay. One case differs. If a health check in
+`<path>` has a header with a `value_file`, that file becomes the configuration
+in use once the workers have confirmed the headers: a plain `sozu reload` then
+reads `<path>`, and a worker started later takes its global parameters from it.
+
 ### Global parameters
 
 Parameters in the global section allow you to define the global settings shared
@@ -1474,7 +1506,8 @@ values the frontend was added with (same string, same wildcard shape, same
 `--sni-preread-timeout`/`--sni-preread-max-bytes` are **add-only**: the
 `UpdateTcpListenerConfig` hot-reconfig message has no fields for them, so
 `sozu listener tcp update` cannot patch either knob on a live listener —
-remove and re-add the listener (or edit the TOML and reload) to change them.
+remove the listener and add it again to change them. A reload does not change
+them on a listener that exists.
 
 `--drain-timeout-seconds` sets the listener's `drain_timeout_seconds` (see
 "Draining TCP and WebSocket sessions on soft stop") on `add`, and patches it
@@ -1810,11 +1843,10 @@ A backend `address` is either a socket address (`"127.0.0.1:1026"`,
 `"[::1]:1026"`) or a `host:port` such as `"ingress.internal:1026"`
 ([#347](https://github.com/sozu-proxy/sozu/issues/347)). A name is resolved
 **once, when the configuration file is loaded** — at startup, and when
-`sozu reload --file <path>` reads a file — with the system resolver
+`sozu reload` reads it again (see
+[Reloading the file](#reloading-the-file)) — with the system resolver
 (`/etc/hosts`, then DNS, as `getaddrinfo` does). Sōzu does not re-resolve it
-while running, and a plain `sozu reload` replays the configuration loaded at
-startup without reading the file again, so it does not re-resolve either: a
-DNS change reaches the proxy only through `sozu reload --file <path>` or a
+while running: a DNS change reaches the proxy only through `sozu reload` or a
 restart. Workers and the command channel only ever see socket addresses;
 `sozu backend add` still takes one. The other `sozu` control commands (status,
 shutdown, `backend remove`, …) read the file for their own settings only and
@@ -1841,13 +1873,13 @@ resolves to N addresses therefore makes N backends, each with its own identity
 and its own load-balancing share, that all dial the same UNIX socket.
 Uniqueness of a unix backend's address is checked after resolution: a resolved
 address that collides with another backend of the cluster refuses the whole
-file, and a `sozu reload --file <path>` of it is rejected.
+file, and a `sozu reload` of it is rejected.
 
 A name that does not resolve, or an address with no port, refuses the whole
 file with an error naming the cluster and the entry, for example
 `cluster MyCluster: cannot resolve backend address "ingress.internal:1026": …`.
-A `sozu reload --file <path>` of such a file is rejected and the running
-configuration stays in place.
+A `sozu reload` of such a file is rejected and the running configuration stays
+in place.
 
 A cluster owns the frontends and backends declared under it. Removing the
 cluster at runtime (`sozu cluster remove`, the `RemoveCluster` order) removes
@@ -2439,8 +2471,8 @@ of the client's shard when the cluster shards), whatever the weights, and
   `protocol = "tcp"` cluster is refused at load, whatever the policy, as
   `affinity_header` and `affinity_cookie` are, with
   `cluster <id>: a TCP session counts no request: load_metric = "REQUESTS" applies to HTTP clusters only; …`.
-  Sōzu does not start with such a file, `sozu reload --file <path>` rejects it
-  and keeps the running configuration, and the `sozu` commands that read the
+  Sōzu does not start with such a file, `sozu reload` rejects it and keeps the
+  running configuration, and the `sozu` commands that read the
   file, `sozu config check` and `sozu upgrade` included, report the same error
   until it is fixed.
 - **The main process refuses it on the command socket.** A cluster order
@@ -2456,7 +2488,7 @@ of the client's shard when the cluster shards), whatever the weights, and
   `cluster reads load_metric = "REQUESTS", which a TCP session never counts: …`.
   The cluster's HTTP and HTTPS frontends, if any, still count requests. Set
   `load_metric = "CONNECTIONS"` on the cluster and send it again, for instance
-  with `sozu reload --file <path>`, to clear the warning.
+  with `sozu reload`, to clear the warning.
 
 #### Per-backend connection caps
 
@@ -5220,8 +5252,8 @@ answer_status = 500
   `worker_timeout` expires. An older binary cannot decode the answer frontend
   of a saved state either. Upgrade the main process and every worker before
   adding one. It is removed with the ordinary `RemoveHttpFrontend` /
-  `RemoveHttpsFrontend`, and a reload that changes its `answer_status` removes
-  the old frontend, then adds the new one.
+  `RemoveHttpsFrontend`. A reload does not change the `answer_status` of a
+  frontend that is already there: remove the frontend first.
 
 `rewrite_host` and `rewrite_path` accept a small template grammar: `$HOST[n]`
 references the n-th host capture (0 is the full hostname; 1+ are regex /
