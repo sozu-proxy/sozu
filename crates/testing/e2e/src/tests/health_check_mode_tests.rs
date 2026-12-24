@@ -832,6 +832,70 @@ fn in_flight_probe_finishes_with_old_policy_then_future_probe_uses_new_policy() 
     stop(worker);
 }
 
+/// A worker that stops still picks backends for the requests it has left, so it
+/// probes until its last session ends. It does not wait for a probe in flight.
+#[test]
+fn a_stopping_worker_probes_until_its_last_session_ends() {
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, _) = setup_async_test(
+        "HC-STOPPING",
+        config,
+        listeners,
+        state,
+        front_address,
+        0,
+        false,
+    );
+    let [traffic, probes] = ["traffic", "probes"].map(|name| {
+        let listener = bind_std_listener(create_local_address(), name);
+        listener
+            .set_nonblocking(true)
+            .expect("could not make the listener nonblocking");
+        listener
+    });
+    let address = |listener: &TcpListener| listener.local_addr().expect("a bound listener");
+    add_backend(&mut worker, "cluster_0-0", address(&traffic));
+    let timeout = 60;
+    let check = HealthCheckConfig {
+        timeout,
+        port: Some(address(&probes).port().into()),
+        ..fast_health_check(HealthCheckMode::Http)
+    };
+    assert_eq!(
+        set_health_check(&mut worker, check).status,
+        ResponseStatus::Ok as i32
+    );
+
+    // A request without its response keeps the worker from exiting.
+    let request = http_request("GET", "/api", "", "localhost");
+    let mut client = Client::new("client", front_address, request);
+    client.connect();
+    client.send();
+    let mut served = accept_probe(&traffic);
+    read_probe_request(&mut served);
+    worker.soft_stop();
+    worker.read_to_last();
+
+    // The first probe may have left before the order. The next one leaves once
+    // this one has its answer.
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let mut answered = accept_probe(&probes);
+    read_probe_request(&mut answered);
+    answered.write_all(OK).expect("could not answer a probe");
+    let _in_flight = accept_probe(&probes);
+
+    served.write_all(OK).expect("could not answer the client");
+    let response = client.receive().expect("the client gets its response");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let last_session = Instant::now();
+    assert!(worker.wait_for_server_stop(), "the worker did not stop");
+    assert!(
+        last_session.elapsed() < Duration::from_secs(u64::from(timeout) / 2),
+        "the worker waited for the probe in flight"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Removing the health check
 // ---------------------------------------------------------------------------

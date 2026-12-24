@@ -35,3 +35,28 @@ tests = [
   "udp_health_descriptor_exhaustion::*",
   "sozu_e2e::tests::health_check_mode_tests::*udp*",
 ]
+
+[[behaviour]]
+name = "However a backend accepts, answers or leaves, a probe ends by its deadline and gives its connection back"
+tests = []
+gap = "No test of the initial state. `health_check_walk::*` proves it since."
+
+[[behaviour]]
+name = "Two cycles are an interval apart, and a prober never has two probes in flight to one backend"
+tests = []
+gap = "No test of the initial state. `health_check_walk::*` proves it since."
+
+[[behaviour]]
+name = "A new check applies from the next cycle on, and the probes in flight end under the thresholds they left with"
+tests = []
+gap = "No test of the initial state. `health_check_walk::*` proves it since."
+
+[[behaviour]]
+name = "The events, the counters and the gauges of health checks agree with the health of the backends"
+tests = []
+gap = "No test of the initial state. `health_check_walk::*` proves it since."
+
+[[behaviour]]
+name = "A worker that stops probes until its last session ends, and does not wait for a probe in flight"
+tests = []
+gap = "No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since."

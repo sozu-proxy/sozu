@@ -505,6 +505,11 @@ mod tests {
             let file = file.expect("a harness").path();
             let harness = file.file_stem().and_then(|stem| stem.to_str());
             let harness = harness.expect("a harness has a plain name");
+            if file.is_dir() {
+                let owner = file.with_extension("rs");
+                assert!(owner.is_file(), "{harness}/ holds modules of no harness");
+                continue;
+            }
             let source = std::fs::read_to_string(&file).expect("a harness");
             // What selects it, here and in the command that replays a seed.
             let sweeps = source.matches("_seed_sweep() {").count();
