@@ -629,7 +629,9 @@ pub enum MetricsCmd {
         #[clap(
             short = 'w',
             long = "workers",
-            help = "display metrics of each worker, without merging by metric name or cluster id (takes more space)"
+            help = "display metrics of each worker, without merging by metric name or cluster id (takes more space). \
+                Merged, a metric is the sum of the workers, except gauges such as percentages and dates: \
+                see \"Merged value of a gauge\" in doc/configure.md"
         )]
         workers: bool,
     },

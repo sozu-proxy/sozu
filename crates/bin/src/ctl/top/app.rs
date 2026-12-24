@@ -1102,9 +1102,9 @@ impl App {
         let max_p99_ms = m.clusters.values().map(cluster_p99_max).max().unwrap_or(0);
         self.overview.latency_p99_ms.push(max_p99_ms);
 
-        // Saturation: prefer `slab.usage_percent`; fall back to
-        // `client.connections` / `client.connections_max` ratio when the
-        // gauge isn't surfaced.
+        // The slab of the fullest worker (`GaugeMerge::of` in
+        // `crates/command/src/proto/mod.rs`), or its buffers when no worker
+        // gives the gauge of the slab.
         let saturation = gauge_value(m.proxying.get(names::slab::USAGE_PERCENT))
             .or_else(|| gauge_value(m.proxying.get(names::buffer::USAGE_PERCENT)))
             .map(|v| v.min(100))
@@ -1485,6 +1485,8 @@ impl BackendSortKey {
 
 #[cfg(test)]
 mod tests {
+    use sozu_command_lib::proto::command::WorkerMetrics;
+
     use super::*;
 
     #[test]
@@ -1874,6 +1876,63 @@ mod tests {
         app.cluster_sort_reverse = false;
         assert_eq!(app.cluster_sort_direction().label(), "asc");
         assert_eq!(app.cluster_sort_direction().arrow(), "▲");
+    }
+
+    /// The snapshot of workers that give these gauges: `slab.usage_percent`, and
+    /// the backends of the cluster `demo` that they find available, out of two.
+    fn snapshot_of_workers(workers: &[(u64, u64)]) -> Snapshot {
+        let gauge = |name: &str, value| {
+            let inner = Some(filtered_metrics::Inner::Gauge(value));
+            (name.to_owned(), FilteredMetrics { inner })
+        };
+        let mut metrics = AggregatedMetrics::default();
+        for (id, (slab, available)) in workers.iter().enumerate() {
+            let demo = ClusterMetrics {
+                cluster: [
+                    gauge(names::cluster::AVAILABLE_BACKENDS, *available),
+                    gauge(names::cluster::TOTAL_BACKENDS, 2),
+                ]
+                .into(),
+                backends: Vec::new(),
+            };
+            let worker = WorkerMetrics {
+                proxy: [gauge(names::slab::USAGE_PERCENT, *slab)].into(),
+                clusters: [("demo".to_owned(), demo)].into(),
+            };
+            metrics.workers.insert(id.to_string(), worker);
+        }
+        metrics.merge_metrics();
+        Snapshot {
+            metrics,
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn four_workers_at_a_fifth_of_their_slab_are_not_saturated() {
+        let mut app = App::new();
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 2), (20, 2), (20, 2)]));
+        assert_eq!(app.overview.saturation_pct.last(), Some(20));
+        assert_eq!(app.thresholds.critical_message(&app.overview), None);
+
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (85, 2), (20, 2), (20, 2)]));
+        assert_eq!(app.overview.saturation_pct.last(), Some(85));
+        assert_eq!(
+            app.thresholds.critical_message(&app.overview),
+            Some("SATURATION")
+        );
+    }
+
+    #[test]
+    fn a_cluster_shows_its_backends_once_with_several_workers() {
+        let mut app = App::new();
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 2)]));
+        let rows = app.cluster_rows();
+        assert_eq!((rows[0].backends_available, rows[0].backends_total), (2, 2));
+
+        app.ingest_snapshot(&snapshot_of_workers(&[(20, 2), (20, 1)]));
+        let rows = app.cluster_rows();
+        assert_eq!((rows[0].backends_available, rows[0].backends_total), (1, 2));
     }
 
     #[test]

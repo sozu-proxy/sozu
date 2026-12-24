@@ -90,7 +90,10 @@ how many requests were answered from an outcome already there.
 
 By default the connector exports only the metrics Sōzu aggregates across all of
 its workers (the `main`, `proxying`, and per-`cluster_id`/`backend_id` series),
-which keeps cardinality low and the output stable across releases.
+which keeps cardinality low and the output stable across releases. Most are the
+sum of the workers. A percentage is that of the fullest worker, the availability
+of the backends that of the worker that finds the fewest, and a date the
+earliest: `doc/configure.md`, "Merged value of a gauge", has the list.
 
 Setting `per-worker-metrics = true` additionally requests the per-worker
 breakdown from Sōzu and exports it. The aggregate and worker breakdown come

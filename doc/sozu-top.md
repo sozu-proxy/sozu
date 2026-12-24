@@ -46,8 +46,8 @@ Numbered tabs at the top of the screen; key digits map directly.
 
 | Tab | Pane | Drives |
 |-----|------|--------|
-| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. |
-| `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). Default sort: error-rate desc. |
+| `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. SATURATION is the slab of the fullest worker. |
+| `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). The available backends are those of the worker that finds the fewest. Default sort: error-rate desc. |
 | `3` | BACKENDS | Sortable per-backend table (cluster, backend, bw down/up, connections, p50, p99, requests). Default sort: bandwidth desc. |
 | `4` | LISTENERS | HTTP / HTTPS / TCP / UDP listener inventory; refreshed every 5 s. |
 | `5` | CERTS | The certificates of each HTTPS listener: address, name and end of the fingerprint, one row per name; refreshed every 30 s. The address is `-` when the main process is of a version that does not give it. |

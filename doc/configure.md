@@ -6173,6 +6173,30 @@ queued at that moment are dropped.
   sample since worker start, so percentiles in the CLI snapshot are
   lifetime values, not windowed.
 
+#### Merged value of a gauge
+
+`sozu metrics get`, `sozu top` and the Prometheus connector show one value for
+all the workers. Counters and histograms are added, and a percentile is the
+highest of the workers. A gauge is added too, except these:
+
+| Gauge                                                                                                       | Merged value                                                    |
+| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `slab.usage_percent`, `slab.accept_threshold_percent`, `buffer.usage_percent`, `client.connections_percent` | the highest: the fullest worker                                 |
+| `cluster.total_backends`                                                                                    | the highest: every worker has the same backends                 |
+| `cluster.available_backends`, `health_check.healthy_backends`, `backend.available`                          | the lowest: the worker that finds the fewest backends available |
+| `tls.cert.min_expires_at_seconds`                                                                           | the lowest: the first certificate to expire                     |
+| `process.uptime_seconds`                                                                                    | the lowest: the worker started last                             |
+
+A worker that has not given a gauge yet does not count. `server.live` and
+`accept_queue.backpressure` are `0` or `1` on each worker, so their merged value
+is the number of workers that accept traffic, or whose accept gate is closed.
+A worker counts the available backends of a cluster again when it routes a request
+to it, when a health check ends and when the configuration changes. Without a
+health check, a worker that receives no request for the cluster keeps its last
+value, so a merged `0` can come from that worker alone.
+`sozu metrics get --workers` shows the value of each worker, and the network
+drain sends the metrics of each worker unmerged.
+
 #### Cardinality knob (`metrics.detail`)
 
 Mirrors HAProxy's `extra-counters` opt-in: operators choose the lowest level

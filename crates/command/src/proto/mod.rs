@@ -933,6 +933,7 @@ impl AggregatedMetrics {
     /// Each worker gather the same kind of metrics,
     /// for its own proxying logic, and for the same clusters with their backends.
     /// This means we have to reduce each metric from N instances to 1.
+    /// [`GaugeMerge::of`] says how a gauge is reduced.
     pub fn merge_metrics(&mut self) {
         // avoid copying the worker metrics, by taking them
         let workers = std::mem::take(&mut self.workers);
@@ -940,9 +941,10 @@ impl AggregatedMetrics {
         for (_worker_id, worker) in workers {
             for (metric_name, new_value) in worker.proxy {
                 if new_value.is_mergeable() {
+                    let rule = GaugeMerge::of(&metric_name);
                     self.proxying
                         .entry(metric_name)
-                        .and_modify(|old_value| old_value.merge(&new_value))
+                        .and_modify(|old_value| old_value.merge_by(rule, &new_value))
                         .or_insert(new_value);
                 }
             }
@@ -950,12 +952,13 @@ impl AggregatedMetrics {
             for (cluster_id, mut cluster_metrics) in worker.clusters {
                 for (metric_name, new_value) in cluster_metrics.cluster {
                     if new_value.is_mergeable() {
+                        let rule = GaugeMerge::of(&metric_name);
                         let cluster = self.clusters.entry(cluster_id.to_owned()).or_default();
 
                         cluster
                             .cluster
                             .entry(metric_name)
-                            .and_modify(|old_value| old_value.merge(&new_value))
+                            .and_modify(|old_value| old_value.merge_by(rule, &new_value))
                             .or_insert(new_value);
                     }
                 }
@@ -963,6 +966,7 @@ impl AggregatedMetrics {
                 for backend in cluster_metrics.backends.drain(..) {
                     for (metric_name, new_value) in backend.metrics {
                         if new_value.is_mergeable() {
+                            let rule = GaugeMerge::of(&metric_name);
                             let cluster = self.clusters.entry(cluster_id.to_owned()).or_default();
 
                             let found_backend = cluster
@@ -974,7 +978,7 @@ impl AggregatedMetrics {
                                 let _ = existing_backend
                                     .metrics
                                     .entry(metric_name)
-                                    .and_modify(|old_value| old_value.merge(&new_value))
+                                    .and_modify(|old_value| old_value.merge_by(rule, &new_value))
                                     .or_insert(new_value);
                             } else {
                                 cluster.backends.push(BackendMetrics {
@@ -990,7 +994,65 @@ impl AggregatedMetrics {
     }
 }
 
+/// How [`AggregatedMetrics::merge_metrics`] makes one value of the gauges that
+/// several workers give under one name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaugeMerge {
+    /// Each worker counts its own objects: the total is their sum.
+    Sum,
+    /// The greatest value of the workers.
+    Max,
+    /// The smallest value of the workers.
+    Min,
+}
+
+impl GaugeMerge {
+    /// The rule of the gauge `metric_name`.
+    ///
+    /// The names are those of `crates/lib/src/metrics/names.rs`, which this crate
+    /// cannot import: a test of `sozu-lib` compares the two. "Merged value of a
+    /// gauge" in `doc/configure.md` gives these rules to the operator.
+    pub fn of(metric_name: &str) -> Self {
+        match metric_name {
+            // Percentages of a limit that each worker has: the fullest worker.
+            "buffer.usage_percent"
+            | "client.connections_percent"
+            | "slab.accept_threshold_percent"
+            | "slab.usage_percent" => Self::Max,
+            // Every worker has all the backends of a cluster.
+            "cluster.total_backends" => Self::Max,
+            // Each worker judges the same backends: the worst view of them.
+            "backend.available"
+            | "cluster.available_backends"
+            | "health_check.healthy_backends" => Self::Min,
+            // The first certificate to expire, and the last worker started.
+            "process.uptime_seconds" | "tls.cert.min_expires_at_seconds" => Self::Min,
+            // Occupancy, and the flags `server.live` and `accept_queue.backpressure`,
+            // whose sum is the number of workers that raise them.
+            _ => Self::Sum,
+        }
+    }
+
+    fn apply(self, left: u64, right: u64) -> u64 {
+        match self {
+            Self::Sum => left + right,
+            Self::Max => left.max(right),
+            Self::Min => left.min(right),
+        }
+    }
+}
+
 impl FilteredMetrics {
+    /// Merge the value of another worker, two gauges according to `rule`.
+    fn merge_by(&mut self, rule: GaugeMerge, right: &Self) {
+        match (&self.inner, &right.inner) {
+            (Some(Inner::Gauge(a)), Some(Inner::Gauge(b))) => {
+                self.inner = Some(Inner::Gauge(rule.apply(*a, *b)));
+            }
+            _ => self.merge(right),
+        }
+    }
+
     pub fn merge(&mut self, right: &Self) {
         match (&self.inner, &right.inner) {
             (Some(Inner::Gauge(a)), Some(Inner::Gauge(b))) => {
@@ -1082,10 +1144,10 @@ mod tests {
 
     use super::AggregatedMetrics;
     use super::command::{
-        AddCertificate, AlpnProtocols, Bucket, CertificateAndKey, CertificateSummary,
-        CertificatesByAddress, CertificatesWithFingerprints, Cluster, ClusterMetrics,
-        CustomHttpAnswers, FilteredHistogram, FilteredMetrics, Header, HeaderMatchKind,
-        HeaderPosition, HeaderPredicate, HttpListenerConfig, HttpsListenerConfig,
+        AddCertificate, AlpnProtocols, BackendMetrics, Bucket, CertificateAndKey,
+        CertificateSummary, CertificatesByAddress, CertificatesWithFingerprints, Cluster,
+        ClusterMetrics, CustomHttpAnswers, FilteredHistogram, FilteredMetrics, Header,
+        HeaderMatchKind, HeaderPosition, HeaderPredicate, HttpListenerConfig, HttpsListenerConfig,
         ListOfCertificatesByAddress, PathRule, PathRuleKind, Percentiles, QueryCertificatesFilters,
         RedirectPolicy, RedirectScheme, RemoveCertificate, ReplaceCertificate, Request,
         RequestHttpFrontend, RequestTcpFrontend, ResponseContent, ResponseStatus, RulePosition,
@@ -2226,6 +2288,151 @@ mod tests {
                 inner: Some(Inner::Count(6)),
             }
         );
+    }
+
+    fn gauges(values: &[(&str, u64)]) -> BTreeMap<String, FilteredMetrics> {
+        values
+            .iter()
+            .map(|(name, value)| {
+                let inner = Some(Inner::Gauge(*value));
+                ((*name).to_owned(), FilteredMetrics { inner })
+            })
+            .collect()
+    }
+
+    /// What one worker gives: its own gauges, those of the cluster `demo` and
+    /// those of the backend `demo-0`.
+    fn worker_gauges(
+        proxy: &[(&str, u64)],
+        cluster: &[(&str, u64)],
+        backend: &[(&str, u64)],
+    ) -> WorkerMetrics {
+        WorkerMetrics {
+            proxy: gauges(proxy),
+            clusters: BTreeMap::from([(
+                "demo".to_owned(),
+                ClusterMetrics {
+                    cluster: gauges(cluster),
+                    backends: vec![BackendMetrics {
+                        backend_id: "demo-0".to_owned(),
+                        metrics: gauges(backend),
+                    }],
+                },
+            )]),
+        }
+    }
+
+    fn merged(workers: &[WorkerMetrics]) -> AggregatedMetrics {
+        let mut metrics = AggregatedMetrics {
+            workers: workers
+                .iter()
+                .enumerate()
+                .map(|(id, worker)| (id.to_string(), worker.to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        metrics.merge_metrics();
+        metrics
+    }
+
+    #[test]
+    fn gauges_of_several_workers_are_not_all_added() {
+        let first = worker_gauges(
+            &[
+                ("accept_queue.backpressure", 1),
+                ("buffer.usage_percent", 90),
+                ("client.connections", 3),
+                ("client.connections_percent", 30),
+                ("process.uptime_seconds", 5_000),
+                ("server.live", 1),
+                ("slab.accept_threshold_percent", 25),
+                ("slab.usage_percent", 20),
+                ("tls.cert.min_expires_at_seconds", 1_900_000_000),
+            ],
+            &[
+                ("cluster.available_backends", 2),
+                ("cluster.total_backends", 2),
+                ("health_check.healthy_backends", 1),
+            ],
+            &[("backend.available", 1), ("connections_per_backend", 3)],
+        );
+        let second = worker_gauges(
+            &[
+                ("accept_queue.backpressure", 1),
+                ("buffer.usage_percent", 10),
+                ("client.connections", 4),
+                ("client.connections_percent", 40),
+                ("process.uptime_seconds", 60),
+                ("server.live", 1),
+                ("slab.accept_threshold_percent", 35),
+                ("slab.usage_percent", 30),
+                ("tls.cert.min_expires_at_seconds", 1_800_000_000),
+            ],
+            &[
+                ("cluster.available_backends", 1),
+                ("cluster.total_backends", 2),
+                ("health_check.healthy_backends", 2),
+            ],
+            &[("backend.available", 0), ("connections_per_backend", 4)],
+        );
+
+        let metrics = merged(&[first.to_owned(), second.to_owned()]);
+
+        assert_eq!(
+            metrics.proxying,
+            gauges(&[
+                ("accept_queue.backpressure", 2),
+                ("buffer.usage_percent", 90),
+                ("client.connections", 7),
+                ("client.connections_percent", 40),
+                ("process.uptime_seconds", 60),
+                ("server.live", 2),
+                ("slab.accept_threshold_percent", 35),
+                ("slab.usage_percent", 30),
+                ("tls.cert.min_expires_at_seconds", 1_800_000_000),
+            ])
+        );
+        let demo = &metrics.clusters["demo"];
+        assert_eq!(
+            demo.cluster,
+            gauges(&[
+                ("cluster.available_backends", 1),
+                ("cluster.total_backends", 2),
+                ("health_check.healthy_backends", 1),
+            ])
+        );
+        assert_eq!(demo.backends.len(), 1);
+        assert_eq!(
+            demo.backends[0].metrics,
+            gauges(&[("backend.available", 0), ("connections_per_backend", 7)])
+        );
+
+        assert_eq!(merged(&[second, first]), metrics, "whatever the order");
+    }
+
+    #[test]
+    fn a_gauge_of_one_worker_keeps_its_value() {
+        // A worker that has no view of a backend yet has no gauge for it, which
+        // is not the same as a backend that it finds down.
+        let with = worker_gauges(
+            &[("slab.usage_percent", 30), ("process.uptime_seconds", 60)],
+            &[("cluster.available_backends", 2)],
+            &[("backend.available", 1)],
+        );
+        let without = WorkerMetrics::default();
+        for workers in [[with.to_owned(), without.to_owned()], [without, with]] {
+            let metrics = merged(&workers);
+            assert_eq!(
+                metrics.proxying,
+                gauges(&[("slab.usage_percent", 30), ("process.uptime_seconds", 60)])
+            );
+            let demo = &metrics.clusters["demo"];
+            assert_eq!(demo.cluster, gauges(&[("cluster.available_backends", 2)]));
+            assert_eq!(
+                demo.backends[0].metrics,
+                gauges(&[("backend.available", 1)])
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,9 @@
 //!    (`incr!(names::h2::FRAMES_TX_DATA)`) instead of repeating the literal.
 //! 3. If the TUI or any scraper reads this metric, reference the same
 //!    constant on the read side too.
+//! 4. The values that the workers give to a gauge are added. If their sum says
+//!    nothing (a percentage, a date), give the gauge its rule in
+//!    [`GaugeMerge::of`](sozu_command::proto::GaugeMerge::of).
 
 /// Accept-queue counters and gauges, fed by the worker accept loop in
 /// `crates/lib/src/server.rs` and its decisions in `crates/lib/src/admission/`.
@@ -849,4 +852,48 @@ pub mod websocket {
 pub mod misc {
     pub const PANIC: &str = "panic";
     pub const ZOMBIES: &str = "zombies";
+}
+
+#[cfg(test)]
+mod tests {
+    use sozu_command::proto::GaugeMerge;
+
+    use super::*;
+
+    /// `GaugeMerge::of` writes these names out, because `sozu-command-lib` does
+    /// not depend on this crate.
+    #[test]
+    fn a_gauge_that_does_not_add_up_has_its_rule() {
+        for (gauge, rule) in [
+            (buffer::USAGE_PERCENT, GaugeMerge::Max),
+            (client::CONNECTIONS_PERCENT, GaugeMerge::Max),
+            (cluster::TOTAL_BACKENDS, GaugeMerge::Max),
+            (slab::ACCEPT_THRESHOLD_PERCENT, GaugeMerge::Max),
+            (slab::USAGE_PERCENT, GaugeMerge::Max),
+            (backend::AVAILABLE, GaugeMerge::Min),
+            (cluster::AVAILABLE_BACKENDS, GaugeMerge::Min),
+            (health_check::HEALTHY_BACKENDS, GaugeMerge::Min),
+            (process::UPTIME_SECONDS, GaugeMerge::Min),
+            (tls::CERT_MIN_EXPIRES_AT_SECONDS, GaugeMerge::Min),
+            (accept_queue::BACKPRESSURE, GaugeMerge::Sum),
+            (client::CONNECTIONS, GaugeMerge::Sum),
+            (server::LIVE, GaugeMerge::Sum),
+        ] {
+            assert_eq!(GaugeMerge::of(gauge), rule, "{gauge}");
+        }
+    }
+
+    #[test]
+    fn the_percentages_of_the_workers_are_not_added() {
+        let percentages: Vec<&str> = include_str!("names.rs")
+            .lines()
+            .filter(|line| line.trim_start().starts_with("pub const "))
+            .filter_map(|line| line.split('"').nth(1))
+            .filter(|name| name.ends_with("percent"))
+            .collect();
+        assert!(!percentages.is_empty());
+        for name in percentages {
+            assert_eq!(GaugeMerge::of(name), GaugeMerge::Max, "{name}");
+        }
+    }
 }
