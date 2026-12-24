@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:answer-without-a-length -->
+
+### Fixed
+
+- An HTTP/1.1 client no longer waits behind a custom answer page that carries neither `Content-Length` nor `Connection: close`. Such a page ends for the client when the connection closes, and Sōzu kept the connection open: the client had the page but waited for `front_timeout`, 60 seconds by default, to know that it was whole, and a client that had sent another request behind read its answer as more of the page. Sōzu now closes the connection behind the page, which it still sends as it is written. A page that keeps the connection open has to carry a `Content-Length`, of any value: Sōzu writes the right one. The built-in pages, the answers to `HEAD` requests and HTTP/2 clients are not concerned. Covered by `an_answer_without_a_length_closes_the_connection` and `test_answer_without_a_length_ends_with_the_connection`.
+
 <!-- changelog-slot:one-message-one-line -->
 
 ### Changed

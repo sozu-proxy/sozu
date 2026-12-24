@@ -4940,16 +4940,21 @@ engine recomputes the value from the actual rendered body size after
 any number: a literal value that drifted from the body length neither lands on
 the wire (RFC 9110 §8.6 / RFC 7230 §3.3.2 anti-smuggling) nor cuts the body.
 Nothing is synthesised in a template that omits `Content-Length`. Operators who
-want a Content-Length include one; those who rely on `Connection: close` for
-body framing get a clean header-only response. A `Transfer-Encoding` header is
+want a Content-Length include one; without one, the end of the answer is the
+close of the connection (see below). A `Transfer-Encoding` header is
 refused when the body is chunked, or when a `Content-Length` comes with it. A
 `Host` line is left out of the answer.
 
 When a template carries `Connection: close`, the response will close an
-HTTP/1.1 frontend connection after delivery; a custom template without that
-header keeps frontend keep-alive on. On an HTTP/2 frontend the header is
-stripped (RFC 9113 §8.2.2) and the answer ends only its own stream; the
-connection and its other streams continue. The value is read as a comma-separated list of
+HTTP/1.1 frontend connection after delivery. So does a template that omits
+`Content-Length`, whatever its `Connection` lines say: a client that is given no
+length reads the page until the close (RFC 9112 §6.3), and it used to wait for
+`front_timeout`. A custom template keeps frontend keep-alive on when it carries
+a `Content-Length`, of any value, and does not ask for the close. The answer to
+a `HEAD` request has no body, so only `Connection: close` closes behind it. On an
+HTTP/2 frontend the header is stripped (RFC 9113 §8.2.2) and the answer ends only
+its own stream, with or without a length; the connection and its other streams
+continue. The value of `Connection` is read as a comma-separated list of
 case-insensitive options, on every `Connection` line of the template, so
 `Connection: keep-alive, close` and `Connection: close, x-custom` close too,
 while `Connection: closed` does not. The HAProxy parallel is `errorfile NNN /path`.

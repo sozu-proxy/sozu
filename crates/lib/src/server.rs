@@ -890,7 +890,7 @@ impl SessionManager {
     ///
     /// The window IS the connection's whole lifetime in two cases: any
     /// H2 connection, and an H1 connection answered by an operator
-    /// template that omits `Connection: close` (the opt-out
+    /// template that keeps it open (the opt-out
     /// `doc/rate-limit-design.md` records for the 429 template). Either
     /// holds its one slot per (connection, cluster) until the client goes
     /// away, as a connection whose dial succeeded does.

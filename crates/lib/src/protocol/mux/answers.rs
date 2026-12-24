@@ -6,12 +6,16 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
+use kawa::field::compare_no_case;
 use sozu_command::logging::ansi_palette;
 
 use super::{GenericHttpStream, H2Error, Readiness, Stream, StreamState, h2::MetricEvent};
 use crate::metrics::names;
 use crate::protocol::http::{
-    DefaultAnswer, answers::HttpAnswers, editor::HttpContext, parser::Method,
+    DefaultAnswer,
+    answers::{DefaultAnswerStream, HttpAnswers},
+    editor::HttpContext,
+    parser::Method,
 };
 use crate::{L7ListenerHandler, ListenerHandler};
 
@@ -56,10 +60,7 @@ pub fn terminate_default_answer<T: kawa::AsBuffer>(kawa: &mut kawa::Kawa<T>, clo
 ///
 /// The template-rendered stream uses `SharedBuffer` storage, so any `Store::Slice`
 /// references must be captured (converted to owned `Store::Alloc`) before copying.
-fn copy_default_answer_to_stream(
-    rendered: crate::protocol::http::answers::DefaultAnswerStream,
-    kawa: &mut GenericHttpStream,
-) {
+fn copy_default_answer_to_stream(rendered: DefaultAnswerStream, kawa: &mut GenericHttpStream) {
     let buf = rendered.storage.buffer();
 
     // Copy the status line, capturing any buffer-dependent Stores
@@ -168,6 +169,21 @@ fn drop_default_answer_content(kawa: &mut GenericHttpStream) {
             end_stream: true,
         }));
     }
+}
+
+/// Whether a rendered answer carries a `Content-Length`.
+///
+/// `Template::fill` gives every answer a `BodySize::Length`, the size of the
+/// body it rendered. That is not what the client is told: a page written
+/// without the field is sent without it.
+fn states_its_length(rendered: &DefaultAnswerStream) -> bool {
+    let buf = rendered.storage.buffer();
+    rendered.blocks.iter().any(|block| match block {
+        kawa::Block::Header(pair) => {
+            !pair.is_elided() && compare_no_case(pair.key.data(buf), b"content-length")
+        }
+        _ => false,
+    })
 }
 
 /// Build a `DefaultAnswer` variant for the given status code with placeholder fields.
@@ -375,9 +391,16 @@ pub(crate) fn set_default_answer_with_retry_after(
     // templates carry `Connection: close`, which flips the frontend
     // keep-alive bit to false; cluster operators can opt back into
     // keep-alive by shipping a custom template without that header.
+    //
+    // Such a template has to carry a `Content-Length` too: without one, an H1
+    // client reads the answer until the close (RFC 9112 §6.3 rule 8), and
+    // waited for it until the frontend timeout. The answer to a HEAD request
+    // ends with its head (rule 1), so it is not concerned: an unannounced
+    // close behind it would race with the next request of the client.
+    //
     // Only an H1 frontend reads the bit: on H2 the header is stripped
     // (RFC 9113 §8.2.2) and the answer ends its own stream only.
-    if !keep_alive {
+    if !keep_alive || !(head_request || states_its_length(&rendered)) {
         context.keep_alive_frontend = false;
     }
     copy_default_answer_to_stream(rendered, kawa);
@@ -684,6 +707,82 @@ mod tests {
             );
             assert_eq!(wire(Method::Head, code), get[..get.len() - body.len()]);
         }
+    }
+
+    /// An HTTP/1.1 client learns where an answer ends from its length, or from
+    /// the close that follows it (RFC 9112 §6.3). Of the pages that do not
+    /// list `close`, the ones that state no length therefore close the
+    /// connection too, the page of a frontend's redirect included. The answer
+    /// to a HEAD request ends with its head, so it closes nothing by itself.
+    ///
+    /// To SEE THIS RED: replace `states_its_length(&rendered)` with `true` in
+    /// `set_default_answer_with_retry_after`
+    /// (`crates/lib/src/protocol/mux/answers.rs`).
+    #[test]
+    fn an_answer_without_a_length_closes_the_connection() {
+        let keeps_the_connection = |method: Method, code: u16, fields: &str, body: &str| {
+            let page = format!("HTTP/1.1 {code} Page\r\n{fields}\r\n{body}");
+            let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+                "503".to_owned(),
+                format!("HTTP/1.1 503 Page\r\n{fields}\r\n{body}"),
+            )]))
+            .expect("the page must compile");
+            let (_pool, mut stream) = make_stream();
+            stream.context.method = Some(method);
+            stream.context.frontend_redirect_template = Some(page);
+            set_default_answer(&mut stream, &mut Readiness::new(), code, &answers);
+            assert_eq!(stream.context.status, Some(code), "the page is the one set");
+            stream.context.keep_alive_frontend
+        };
+        // The page of the listener, and the one a frontend sets for itself.
+        for code in [503, 308] {
+            for (fields, body, stated) in [
+                ("Content-Length: 4\r\n", "busy", true),
+                ("content-length: 9\r\n", "busy", true),
+                ("Content-Length: 0\r\n", "", true),
+                (
+                    "Connection: keep-alive\r\nContent-Length: 4\r\n",
+                    "busy",
+                    true,
+                ),
+                ("", "busy", false),
+                ("", "", false),
+                ("Connection: keep-alive\r\n", "busy", false),
+                ("Transfer-Encoding: gzip\r\n", "busy", false),
+                ("X-Content-Length: 4\r\n", "busy", false),
+            ] {
+                assert_eq!(
+                    keeps_the_connection(Method::Get, code, fields, body),
+                    stated,
+                    "GET, {code}, {fields:?}, {body:?}"
+                );
+                assert!(
+                    keeps_the_connection(Method::Head, code, fields, body),
+                    "HEAD, {code}, {fields:?}, {body:?}"
+                );
+            }
+            for method in [Method::Get, Method::Head] {
+                let fields = "Connection: close\r\nContent-Length: 4\r\n";
+                assert!(
+                    !keeps_the_connection(method.clone(), code, fields, "busy"),
+                    "{method:?}, {code}: the page asks for the close"
+                );
+            }
+        }
+        // Without a realm, the first line of this page leaves it: its name has
+        // no bytes left to compare.
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::from([(
+            "401".to_owned(),
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: %WWW_AUTHENTICATE\r\nContent-Length: 4\r\n\r\nbusy"
+                .to_owned(),
+        )]))
+        .expect("the page must compile");
+        let (_pool, mut stream) = make_stream();
+        set_default_answer(&mut stream, &mut Readiness::new(), 401, &answers);
+        assert!(
+            stream.context.keep_alive_frontend,
+            "the length of a page counts behind a line taken out of it"
+        );
     }
 
     /// Every status a `redirect = answer` frontend may answer with renders
