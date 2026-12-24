@@ -78,6 +78,10 @@ Rules every change is expected to follow:
   (`doc/testing.md`), and do not copy a neighbour's.
 - **`#[ignore]` must carry a reason string** and only gate an environment dependency or a tracked follow-up —
   it must never hide a failing test. CI rejects a bare `#[ignore]`.
+- **Nothing is lost silently.** CI compares every pull request with the tests, assertions and public names that
+  `main` had on 2026-12-23 ([`doc/parity-matrix.md`](./doc/parity-matrix.md)). Moving code needs one line; changing
+  an existing assertion or removing a configuration key, a metric or a test needs a declaration that a maintainer
+  accepted (`doc/testing.md`, *Parity with the initial state*). The check prints what to write.
 - **Docs are code:** a change to a public metric, config key, or CLI flag updates its documentation in the same
   changeset.
 

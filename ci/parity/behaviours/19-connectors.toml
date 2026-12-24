@@ -1,0 +1,51 @@
+family = "Connectors"
+note = "The Prometheus, Pulsar and PKI connectors. Neither work changes them; they are here because both change the crates they are built on."
+
+[[behaviour]]
+name = "Prometheus: Sōzu's metrics are exposed, by worker and aggregated"
+tests = [
+  "sozu_prometheus_connector::svc::telemetry::prometheus::test::*",
+  "sozu_prometheus_connector::svc::http::server::handler::tests::a_failed_scrape_*",
+  "sozu_prometheus_connector::svc::http::server::handler::tests::a_scrape_*",
+  "sozu_prometheus_connector::svc::http::server::handler::tests::includes_workers_*",
+]
+
+[[behaviour]]
+name = "Prometheus: a burst of scrapes is one query to Sōzu, kept for its time to live"
+tests = [
+  "sozu_prometheus_connector::svc::http::server::scrape::tests::*",
+  "sozu_prometheus_connector::svc::http::server::handler::tests::*one_query*",
+  "sozu_prometheus_connector::svc::config::tests::*",
+]
+
+[[behaviour]]
+name = "A client of the HTTP server cannot add a metric series, in any connector"
+tests = ["sozu_*_connector::svc::http::server::layer::tests::*"]
+
+[[behaviour]]
+name = "Pulsar: a message is one request, and orders for running workers are left out of a batch"
+tests = [
+  "sozu_pulsar_connector::svc::messaging::message::tests::*",
+  "sozu_pulsar_connector::svc::messaging::connector::tests::an_order_on_running_workers_*",
+]
+
+[[behaviour]]
+name = "Pulsar: the broker is verified, authenticated to, and retried within a cap"
+tests = [
+  "sozu_pulsar_connector::svc::messaging::connector::tests::*",
+  "sozu_pulsar_connector::svc::config::tests::*",
+  "magnetar_handshake::*",
+]
+
+[[behaviour]]
+name = "Pulsar exporter: backend events are read frame by frame, and a gap is told from a restart"
+tests = ["sozu_pulsar_connector::exporter::tests::*"]
+
+[[behaviour]]
+name = "Errors reach Sentry when it is configured"
+tests = ["doc:sozu_pulsar_connector::*"]
+
+[[behaviour]]
+name = "PKI: a certificate written to the watched directory is loaded"
+tests = []
+gap = "Only its HTTP layer has tests."

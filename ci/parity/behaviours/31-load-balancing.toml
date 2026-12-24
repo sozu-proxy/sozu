@@ -1,0 +1,107 @@
+family = "Backend selection"
+note = "From a cluster to one backend: policy, weight, stickiness, shards, caps, and what a refused connection changes."
+
+[[behaviour]]
+name = "Each policy picks its pinned sequence, by weight, and falls back when it has no key"
+tests = [
+  "sozu_lib::load_balancing::test::*",
+  "sozu_lib::backends::backends_test::a_tcp_dial_reads_requests_*",
+  "backend_selection::*",
+  "sozu_e2e::tests::lb_weight_tests::*",
+  "sozu_e2e::tests::tcp_load_metric_tests::*",
+  "sozu_e2e::tests::tests::test_blue_green",
+]
+
+[[behaviour]]
+name = "Two workers seeded by the system never pick in step, and one seed gives one sequence"
+tests = [
+  "sozu_lib::backends::backends_test::*seed*",
+  "sozu_lib::retry::tests::one_seed_*",
+]
+
+[[behaviour]]
+name = "The backend set follows orders: add, update, remove, and announce a removal once unused"
+tests = [
+  "sozu_lib::backends::backends_test::it_should_*",
+  "sozu_lib::backends::backends_test::removing_a*",
+  "sozu_lib::backends::backends_test::removing_one_*",
+  "sozu_lib::backends::backends_test::upserting_*",
+  "sozu_lib::backends::backends_test::a_config_update_*",
+  "sozu_lib::backends::backends_test::the_connection_time_average_*",
+  "sozu_lib::server::remove_cluster_cascade_tests::*",
+  "sozu_lib::server::add_cluster_validation_tests::*",
+  "doc:sozu_lib::crates/lib/src/backends.rs*",
+]
+
+[[behaviour]]
+name = "Several ids at one address share the weight, the load and the shard slot of one backend"
+tests = ["sozu_lib::backends::same_address_tests::*"]
+
+[[behaviour]]
+name = "A sticky cookie, then an affinity key, keep a client on its backend"
+tests = [
+  "sozu_lib::backends::backends_test::*sticky*",
+  "sozu_lib::protocol::mux::router::affinity_key_tests::*",
+  "sozu_lib::protocol::mux::router::backend_selector_tests::*",
+  "sozu_e2e::tests::affinity_key_tests::*",
+  "sozu_e2e::tests::tests::test_stick",
+  "sozu_e2e::tests::tests::test_keep_alive_does_not_carry_a_sticky_cookie_over",
+]
+
+[[behaviour]]
+name = "A shard limits the backends a client reaches, and refuses or spills over once exhausted"
+tests = [
+  "sozu_lib::backends::backends_test::*shard*",
+  "sozu_e2e::tests::shuffle_sharding_tests::*",
+]
+
+[[behaviour]]
+name = "A backend never holds more connections than its cap, and all of them full is not an outage"
+tests = [
+  "sozu_lib::backends::max_connections_tests::*",
+  "sozu_lib::server::max_connections_tests::*",
+  "sozu_e2e::tests::backend_max_connections_tests::*",
+]
+
+[[behaviour]]
+name = "With every backend down, the cluster fails open or closed as configured"
+tests = [
+  "sozu_lib::backends::backends_test::*fail_open*",
+  "sozu_lib::backends::backends_test::*fail_closed*",
+  "sozu_lib::server::fail_open_tests::*",
+  "sozu_e2e::tests::fail_open_tests::*",
+  "sozu_e2e::tests::tests::test_health_check_fail_open",
+  "sozu_e2e::tests::udp_tests::test_udp_failopen_some_backends_down",
+]
+
+[[behaviour]]
+name = "The availability of a cluster is reported once per change"
+tests = [
+  "sozu_lib::backends::backends_test::*availab*",
+  "sozu_lib::backends::backends_test::*rollup*",
+]
+
+[[behaviour]]
+name = "A backend that refused is left aside for a growing delay, and a retry goes elsewhere"
+tests = [
+  "sozu_lib::retry::tests::*",
+  "sozu_lib::backends::exclusion_tests::*",
+  "sozu_e2e::tests::backend_failover_tests::*",
+]
+
+[[behaviour]]
+name = "A backend reached through a unix socket, by path or abstract name, is dialled as configured"
+tests = [
+  "sozu_lib::backends::unix_path_tests::*",
+  "sozu_lib::server::health_check_port_unix_tests::*",
+  "unix_backend_verb::*",
+  "sozu_e2e::tests::unix_backend_tests::*",
+]
+
+[[behaviour]]
+name = "A pooled backend connection is reused only when it is live, clean and below its stream cap"
+tests = ["sozu_lib::protocol::mux::router::backend_selection_order_tests::*"]
+
+[[behaviour]]
+name = "Selection keeps its invariants under random clusters, failures and clocks (simulation)"
+tests = ["backend_selection_sim::*"]

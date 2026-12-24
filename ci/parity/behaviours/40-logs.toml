@@ -1,0 +1,39 @@
+family = "Logs"
+note = "Access logs and error logs: format, destination, and what they never print."
+
+[[behaviour]]
+name = "A log line is formatted, escaped and coloured as documented"
+tests = [
+  "sozu_command_lib::logging::display::tests::*",
+  "sozu_command_lib::logging::logs::tests::*",
+  "sozu_e2e::tests::access_log_tests::*",
+]
+
+[[behaviour]]
+name = "Lines reach their file or socket whole, before the process ends"
+tests = [
+  "sozu_command_lib::logging::logs::log_file_tests::*",
+  "sozu_command_lib::writer::tests::*",
+  "logger_flush::*",
+]
+
+[[behaviour]]
+name = "An access log line allocates nothing"
+tests = ["access_log_allocations::*"]
+
+[[behaviour]]
+name = "A log line of the proxy carries its session context, in one layout"
+tests = [
+  "log_layout::*",
+  "sozu_lib::backend_header_time_tests::*",
+  "sozu_e2e::tests::h2_log_context_tests::*",
+]
+
+[[behaviour]]
+name = "Error logs bound and redact what comes from a client or an operator"
+tests = [
+  "sozu_lib::log_redaction_tests::*",
+  "sozu_lib::server::state_error_log_tests::*",
+  "sozu_lib::https::tests::*log*",
+  "sozu_lib::protocol::mux::router::tests::routing_runtime_logs_*",
+]

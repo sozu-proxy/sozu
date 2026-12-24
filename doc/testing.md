@@ -1234,6 +1234,63 @@ private key of the fixture directories (`crates/lib/assets/`, `crates/command/as
 `crates/testing/e2e/assets/`), whether it names the file, globs it or takes its directory.
 Every one of those keys is public.
 
+### Parity with the initial state
+
+Two long works move most of the code around: putting every crate under deterministic simulation (§5), and
+moving into `kawa` the HTTP code of `sozu-lib` that belongs there. Neither may lose a feature on the way.
+[`parity-matrix.md`](parity-matrix.md) lists what Sōzu did before they started, behaviour by behaviour, and
+which tests prove each one. `.github/scripts/check_parity.py` compares every pull request with that state.
+
+The reference is always the **initial** state, never the pull request before: a loss too small to notice
+once would otherwise become the reference of the next step. It is frozen in `ci/parity/baseline.txt`, and a
+pull request that edits this file fails.
+
+Three things are compared:
+
+| What | Where it is read | What fails |
+|---|---|---|
+| **Tests** | the logs of the CI jobs (`Parity (tests)`, one job in each of the three workflows) | a test that no longer runs, fails or is ignored in a job where it passed |
+| **Verdicts** | the sources, against the initial commit (`Parity (source)`) | an `assert*!`, a `panic!`, an `expect_err`, a `should_panic`, a condition of `State::Fail` or a snapshot that its function no longer states |
+| **Surfaces** | the sources, likewise | a `command.proto` field, a configuration key, a CLI argument, a metric, a `DEFAULT_*` value, a Cargo feature or a fuzz target that is gone |
+
+The first one alone would accept a test that kept its name and lost its assertions; the second one alone
+would accept a test that no job runs any more; and neither sees the loss of a feature nobody tested. Moving
+a function to another file, module or crate needs nothing for its verdicts and surfaces, and one `moved`
+entry for its tests, whose names contain the module. New tests need nothing at all.
+
+**When a change is meant**, declare it in `ci/parity/declared/<pull request>-<subject>.toml`. The check
+prints the block to paste, with `reason` and `agreed` left empty:
+
+```toml
+[[moved]]                          # a whole module, `*` being what follows
+from = "sozu_lib::protocol::mux::hpack::tests::*"
+to = "kawa::h2::hpack::tests::*"
+jobs = ["CI/In-tree crates (client, connectors, poule, kawa)"]
+reason = "HPACK moves to `kawa`"
+
+[[verdict]]                        # an assertion that states something else
+was = "0123456789"                 # printed by the check
+text = "assert_eq!(status, 502)"
+now = "assert_eq!(status, 503)"
+reason = "what changed in the behaviour, and why"
+agreed = "who accepted it, and where"
+```
+
+`removed`, `deleted`, `renamed` and `surface` are the other kinds; the header of the script documents them.
+`agreed` names the maintainer who accepted the change, so ask before writing it: a verdict or a surface is
+what users and tests relied on. A declaration that matches nothing is an error, so none outlives its use.
+
+A new behaviour, or a better description of one, goes to `ci/parity/behaviours/*.toml`, then:
+
+```bash
+python3 .github/scripts/check_parity.py matrix --write         # regenerate doc/parity-matrix.md
+python3 .github/scripts/check_parity.py source --base main     # what `Parity (source)` runs, 5 seconds
+```
+
+What it cannot see is listed in the header of the script. The main one: a test weakened outside its
+verdicts, by fewer iterations, a shorter payload or a longer timeout. Reviewing the diff of a test stays
+necessary.
+
 When you find yourself writing a comment that says "always do X here", consider
 whether a regression guard can enforce X instead. A convention a machine checks
 is a convention that stays true.
@@ -1285,6 +1342,9 @@ this is the testing contract layered on top.
 - **Public metric / config-key / CLI-flag changes update their docs in the same
   changeset.** New or renamed metrics update `doc/configure.md`; user-visible
   behaviour updates `CHANGELOG.md` (Keep-a-Changelog). Stale docs are bugs.
+- **Nothing the initial state had is lost.** The two `Parity` checks compare every
+  pull request with it; a change that is meant is declared, with the agreement of a
+  maintainer (§8, *Parity with the initial state*).
 - **The full validation chain is green before pushing:** `cargo clippy
   --all-targets -- -D warnings`, `cargo +nightly fmt --all -- --check`, and
   `cargo test --workspace --exclude kawa --locked`. No CI clippy/fmt gate runs automatically on

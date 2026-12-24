@@ -1,0 +1,18 @@
+# #2058 removes from `kawa` a hand-written `VecDeque` nobody could use from
+# Sōzu: `sozu-lib` did not compile with it. `kawa` keeps the one of `std`.
+
+[[removed]]
+test = "kawa::storage::vecdeque::custom_vecdeque"
+reason = "The test of the hand-written `VecDeque`, removed with it."
+agreed = "Florentin Dubois, who merged #2058"
+
+[[deleted]]
+file = "crates/kawa/src/storage/vecdeque.rs"
+reason = "The hand-written `VecDeque` itself: its test and its capacity checks."
+agreed = "Florentin Dubois, who merged #2058"
+
+[[surface]]
+was = "feature kawa/custom-vecdeque"
+now = ""
+reason = "The feature that selected it. It gained 2% at most on `bench_long`."
+agreed = "Florentin Dubois, who merged #2058"

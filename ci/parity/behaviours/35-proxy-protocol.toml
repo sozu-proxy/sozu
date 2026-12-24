@@ -1,0 +1,43 @@
+family = "PROXY protocol"
+note = "Version 2 headers received, relayed or sent, on TCP, HTTP and HTTPS listeners. UDP has its own family."
+
+[[behaviour]]
+name = "A header is parsed whole, cut or coalesced, and an invalid one closes the connection"
+tests = [
+  "sozu_lib::protocol::proxy_protocol::parser::test::*",
+  "sozu_lib::protocol::proxy_protocol::expect::expect_test::*",
+]
+
+[[behaviour]]
+name = "A header is written byte for byte as the protocol says"
+tests = [
+  "sozu_lib::protocol::proxy_protocol::header::test_v2::*",
+  "sozu_lib::protocol::proxy_protocol::send::send_test::*",
+]
+
+[[behaviour]]
+name = "A relayed header reaches the backend unchanged, before the payload behind it"
+tests = [
+  "sozu_lib::protocol::proxy_protocol::relay::relay_test::*",
+  "sozu_e2e::tests::proxy_protocol_payload_tests::*",
+]
+
+[[behaviour]]
+name = "A `LOCAL` header gives no source address"
+tests = [
+  "sozu_lib::protocol::proxy_protocol::*local_command*",
+  "sozu_e2e::tests::proxy_protocol_local_tests::*",
+]
+
+[[behaviour]]
+name = "Only a trusted source may send a header"
+tests = [
+  "sozu_lib::protocol::proxy_protocol::source::tests::*",
+  "sozu_lib::*trusted_sources*",
+  "sozu_e2e::tests::proxy_protocol_trusted_sources_tests::*",
+]
+
+[[behaviour]]
+name = "The text header of version 1 is written as the protocol says"
+tests = []
+gap = "`crates/lib/src/protocol/proxy_protocol/header.rs` has two tests of the version 1 text, commented out. No code path sends or accepts version 1."

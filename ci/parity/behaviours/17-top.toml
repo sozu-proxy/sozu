@@ -1,0 +1,45 @@
+family = "`sozu top`"
+note = "The terminal dashboard."
+
+[[behaviour]]
+name = "Each tab draws as pictured, at every terminal size"
+tests = ["sozu::ctl::top::snapshot_tests::snapshot_*"]
+
+[[behaviour]]
+name = "The help overlay opens, closes, lists every binding and degrades on a tiny terminal"
+tests = [
+  "sozu::ctl::top::snapshot_tests::help_overlay_*",
+  "sozu::ctl::top::render::tests::*",
+]
+
+[[behaviour]]
+name = "Sparklines keep the newest sample on the right and never drop a spike"
+tests = [
+  "sozu::ctl::top::app::tests::columns_*",
+  "sozu::ctl::top::app::tests::spark_ring_*",
+  "sozu::ctl::top::snapshot_tests::overview_*",
+]
+
+[[behaviour]]
+name = "Rates are computed from counters across a reset"
+tests = ["sozu::ctl::top::app::tests::rate_calculator_*"]
+
+[[behaviour]]
+name = "Tabs are reached by number and by cycling"
+tests = ["sozu::ctl::top::app::tests::active_tab_*"]
+
+[[behaviour]]
+name = "The flood rows read the metrics the workers emit"
+tests = ["sozu::ctl::top::panes::h2::tests::*"]
+
+[[behaviour]]
+name = "The detail lease is renewed while the dashboard runs, and dropped with it"
+tests = ["sozu::ctl::top::cardinality::tests::*"]
+
+[[behaviour]]
+name = "A skin is read from a file that is neither a link nor outside its directory"
+tests = ["sozu::ctl::top::theme::tests::*"]
+
+[[behaviour]]
+name = "It runs against a real main process, and the version says so"
+tests = ["sozu_top_e2e::sozu_top_tick_*", "sozu_top_e2e::sozu_version_*"]

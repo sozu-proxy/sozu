@@ -66,6 +66,8 @@ Sōzu is a reverse proxy for load balancing, written in Rust. Its main job is to
 
 * [Testing guide][tst] — the testing doctrine: assertion-first + deterministic simulation, categories, and what every change must land with
 
+* [Parity matrix][pm] — what Sōzu did before the simulation and `kawa` works, the tests that prove it, and what each pull request is compared with
+
 * [Worker upgrade e2e tests][ue]
 
 * [Deterministic simulation (UDP)][uds] — FoundationDB/VOPR-style seeded fault injection for the sans-io UDP core
@@ -635,6 +637,7 @@ every rule here, unchanged.
 [li]: ./lifetime_of_a_session.md
 [hp]: ./hot_path_zero_copy.md
 [tst]: ./testing.md
+[pm]: ./parity-matrix.md
 [ue]: ./upgrade_e2e_tests.md
 [uds]: ./udp_simulation.md
 [ob]: ./observability.md

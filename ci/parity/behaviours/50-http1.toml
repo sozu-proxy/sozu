@@ -1,0 +1,119 @@
+family = "HTTP/1.x"
+note = "Parsing, framing, forwarding and connection reuse, on both sides of the proxy."
+
+[[behaviour]]
+name = "A message is parsed whole or cut at any byte, and forwarded byte for byte"
+tests = [
+  "edge_cases::*",
+  "integration::*",
+  "bench::*",
+  "streaming::*",
+  "kawa::protocol::h1::parser::*",
+  "sozu_lib::protocol::kawa_h1::parser::*",
+  "sozu_e2e::tests::tests::test_http_behaviors",
+  "sozu_e2e::tests::tests::test_status_header_split",
+  "sozu_e2e::tests::tests::test_msg_close",
+  "sozu_e2e::tests::tests::test_issue_80*",
+]
+gap = "HTTP/1 has no fuzz target and no simulation."
+
+[[behaviour]]
+name = "The storage gives blocks back in order, whatever the size of each write"
+tests = [
+  "out_of_order_consume::*",
+  "kawa_out_of_order_consume::*",
+  "shift_with_queued_blocks::*",
+  "kawa::storage::vecdeque::*",
+]
+
+[[behaviour]]
+name = "The length of a message is the one Sōzu forwards, or the message is refused"
+tests = [
+  "edge_cases::*length*",
+  "edge_cases::transfer_encoding_*",
+  "sozu_lib::protocol::kawa_h1::editor::tests::*content_length*",
+  "sozu_lib::protocol::kawa_h1::editor::tests::*unframed*",
+  "sozu_e2e::tests::h1_security_tests::*smuggling*",
+  "sozu_e2e::tests::h1_security_tests::*content_length*",
+  "sozu_e2e::tests::h1_security_tests::*unframed*",
+  "sozu_e2e::tests::h1_security_tests::*chunked*",
+  "sozu_e2e::tests::mux_tests::test_h1_rejects_ambiguous_cl_te",
+]
+
+[[behaviour]]
+name = "A request line or a header that is malformed is refused, and never routed"
+tests = ["sozu_e2e::tests::h1_security_tests::*"]
+
+[[behaviour]]
+name = "Trailers are bounded, and lose the fields they may not carry"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::*trailer*",
+  "sozu_e2e::tests::h1_security_tests::*trailer*",
+  "sozu_e2e::tests::mux_tests::test_h1_chunked_trailer_forwarded",
+]
+
+[[behaviour]]
+name = "A field that `Connection` nominates stops at Sōzu, unless it is Sōzu's own"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::*nominat*",
+  "sozu_e2e::tests::h1_connection_nomination_tests::*",
+]
+
+[[behaviour]]
+name = "A connection stays open or closes as HTTP/1.0 and HTTP/1.1 say, on each side"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::*",
+  "sozu_e2e::tests::tests::test_keep_alive",
+  "sozu_e2e::tests::tests::test_h1_pipelining",
+  "sozu_e2e::tests::mux_tests::test_h1_*",
+  "sozu_e2e::tests::mux_tests::*keepalive*",
+]
+
+[[behaviour]]
+name = "A backend connection is reused only when nothing is left on it"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::*pooled*",
+  "sozu_e2e::tests::h1_backend_unsolicited_data_tests::*",
+]
+
+[[behaviour]]
+name = "The HTTP/1 connection of the mux ends each response once, and allocates nothing once warm"
+tests = ["sozu_lib::protocol::mux::h1::tests::*"]
+
+[[behaviour]]
+name = "Interim responses (1xx) reach the client, before the final one and never instead of it"
+tests = [
+  "sozu_e2e::tests::tests::test_h1_*interim*",
+  "sozu_e2e::tests::mux_tests::test_100_continue_*",
+]
+
+[[behaviour]]
+name = "An upgrade opens a tunnel only for the protocol the client asked for"
+tests = [
+  "sozu_lib::protocol::mux::router::upgrade_request_tests::*",
+  "sozu_lib::protocol::kawa_h1::editor::tests::*101*",
+  "sozu_lib::protocol::kawa_h1::editor::tests::*upgrade*",
+  "sozu_e2e::tests::h1_h2c_upgrade_tests::*",
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::*",
+  "sozu_e2e::tests::h1_upgrade_offered_protocol_tests::*",
+  "sozu_e2e::tests::mux_tests::*websocket*",
+]
+
+[[behaviour]]
+name = "A client or a backend that leaves at any moment leaves no session and no gauge behind"
+tests = [
+  "sozu_e2e::tests::mux_tests::*",
+  "sozu_e2e::tests::tests::test_h1_idle_connection_zombie_metric_increments",
+]
+
+[[behaviour]]
+name = "A large body crosses whole, whatever the speed and the pauses of each side"
+tests = ["sozu_e2e::tests::large_response_tests::*"]
+
+[[behaviour]]
+name = "Many clients are served at once, by one worker or several"
+tests = [
+  "sozu_e2e::tests::tests::test_sync",
+  "sozu_e2e::tests::tests::test_async",
+  "sozu_e2e::tests::tests::test_head",
+]

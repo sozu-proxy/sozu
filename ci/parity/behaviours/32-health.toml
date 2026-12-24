@@ -1,0 +1,37 @@
+family = "Health of the backends"
+note = "Active probes and passive detection, for HTTP/1.1, prior-knowledge HTTP/2, TCP and UDP."
+
+[[behaviour]]
+name = "A probe answer gives the right verdict, over HTTP/1.1 and HTTP/2, whole or cut"
+tests = ["sozu_lib::health_check::tests::*", "sozu_e2e::tests::health_check_mode_tests::*"]
+
+[[behaviour]]
+name = "Thresholds decide when a backend goes down and comes back"
+tests = [
+  "sozu_lib::health_check::tests::test_health_state_transitions",
+  "sozu_e2e::tests::tests::test_health_check_*",
+]
+
+[[behaviour]]
+name = "Setting, changing or removing a check never leaves a stale verdict"
+tests = [
+  "sozu_lib::server::remove_health_check_tests::*",
+  "sozu_lib::backends::backends_test::*health_check*",
+  "sozu_lib::backends::passive_detection_tests::removing_the_health_check_*",
+  "sozu_e2e::tests::health_check_mode_tests::test_remove_health_check_*",
+]
+
+[[behaviour]]
+name = "Real traffic takes a failing backend out, at layer 4 or 7, and a check brings it back"
+tests = [
+  "sozu_lib::backends::passive_detection_tests::*",
+  "sozu_e2e::tests::passive_detection_tests::*",
+]
+
+[[behaviour]]
+name = "UDP backends are probed out of band, even when no descriptor is free"
+tests = [
+  "sozu_lib::udp::health::tests::*",
+  "udp_health_descriptor_exhaustion::*",
+  "sozu_e2e::tests::health_check_mode_tests::*udp*",
+]

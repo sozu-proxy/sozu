@@ -1,0 +1,75 @@
+family = "Hot upgrade"
+note = "Replacing a worker, or the main process itself, without closing a listener or losing a request."
+
+[[behaviour]]
+name = "A worker is replaced: the new one serves before the old one drains"
+tests = [
+  "sozu::command::server::tests::upgrade_readiness_ok_*",
+  "sozu::command::server::tests::*worker_upgrade*",
+  "sozu::command::server::tests::a_worker_is_refused_a_second_upgrade_*",
+  "sozu::command::server::tests::a_second_upgrade_*",
+  "sozu::command::server::tests::a_worker_whose_upgrade_*",
+  "sozu::command::upgrade::tests::*upgrade_worker*",
+  "sozu_e2e::tests::tests::*upgrade*",
+  "upgrade_cli_result::*",
+  "worker_close_log_e2e::*",
+]
+
+[[behaviour]]
+name = "A replacement that is not ready is fenced, and the old worker listens again"
+tests = [
+  "sozu::command::server::tests::upgrade_*",
+  "sozu::command::server::tests::replacement_fence_*",
+  "sozu::command::server::tests::reversible_*",
+]
+
+[[behaviour]]
+name = "Listeners are handed over in batches, reconciled when a batch is late or wrong"
+tests = [
+  "sozu::command::server::tests::listener_*",
+  "sozu::command::server::tests::candidate_preparation_*",
+  "sozu::command::upgrade::tests::*handoff*",
+  "sozu::command::upgrade::tests::legacy_reconciliation_*",
+  "sozu::command::upgrade::tests::dropping_staged_*",
+  "sozu_lib::server::scm_listener_handoff_tests::*",
+  "upgrade_fd_inheritance_e2e::*",
+]
+
+[[behaviour]]
+name = "The main process is replaced with its clients, tasks, routes and pending bytes"
+tests = [
+  "sozu::command::server::tests::hub_snapshot_*",
+  "sozu::command::server::tests::re*tored_*",
+  "sozu::command::server::tests::retained_*",
+  "sozu::command::server::tests::prepare_from_upgrade_data_*",
+  "sozu::command::server::tests::inherited_*",
+  "sozu::command::server::tests::worker_exit_handle_*",
+  "sozu::command::server::tests::main_upgrade_*",
+  "sozu::command::sessions::tests::*worker*",
+  "sozu::command::sessions::tests::main_upgrade_*",
+  "sozu::command::requests::upgrade_task_snapshot_tests::*",
+  "sozu::command::upgrade::tests::*",
+  "main_upgrade_notify_e2e::*",
+  "upgrade_keeps_draining_worker_e2e::*",
+]
+
+[[behaviour]]
+name = "The snapshot is bounded, authenticated by its frame, and wiped on both sides"
+tests = ["sozu::upgrade::tests::*", "main_upgrade_v3_memory_e2e::*"]
+
+[[behaviour]]
+name = "A candidate that refuses, dies or is stopped leaves the old main process in charge"
+tests = [
+  "main_upgrade_transfer_rejection_e2e::*",
+  "upgrade_pid_file_failure_e2e::*",
+  "sozu::command::server::tests::precommit_sigterm_*",
+]
+
+[[behaviour]]
+name = "Upgrading from a published version keeps the traffic, or refuses with it intact"
+tests = [
+  "main_upgrade_compatibility_matrix_e2e::*",
+  "crates/bin/tests/main_upgrade_compatibility_matrix_e2e.rs::*",
+  "sozu::command::server::tests::legacy_*",
+  "sozu::command::sessions::tests::legacy_*",
+]

@@ -1,0 +1,161 @@
+family = "Main process"
+note = "The supervisor: it validates a request, spreads it over the workers, gathers their answers, and keeps the worker count."
+
+[[behaviour]]
+name = "A request is validated by the main process before it is recorded or sent"
+tests = [
+  "sozu::command::requests::frontend_validation_tests::*",
+  "sozu::command::requests::listener_validation_tests::*",
+  "sozu::command::server::tests::scatter_sends_client_auth_listeners_on_the_mtls_verb",
+  "mutable_commands_runtime_e2e::rejected_*",
+]
+
+[[behaviour]]
+name = "A mutation changes the saved state and the traffic together, for every kind of object"
+tests = ["mutable_commands_runtime_e2e::*"]
+
+[[behaviour]]
+name = "A change no worker accepted is reverted; one acknowledgement keeps it"
+tests = [
+  "sozu::command::requests::rollback_predicate_tests::*",
+  "sozu::command::rollback::tests::*",
+  "sozu::command::server::tests::*unwind*",
+  "sozu::command::server::tests::stacked_unacknowledged_orders_*",
+  "sozu::command::server::tests::cancelling_*",
+]
+
+[[behaviour]]
+name = "A gathered answer is a success only when every worker answered it"
+tests = [
+  "sozu::command::requests::query_clusters_completion_tests::*",
+  "sozu::command::requests::close_sessions_outcome_tests::*",
+  "sozu::command::requests::replayed_runtime_order_tests::*",
+  "sozu::command::requests::mutating_verb_policy_tests::*",
+  "sozu::command::server::tests::only_the_destination_worker_can_answer_*",
+  "sozu::command::server::tests::handle_finishing_task_*",
+  "sozu::command::server::tests::a_request_that_cannot_be_queued_*",
+  "sozu::command::server::tests::reversible_ops_*",
+  "soft_stop_waits_for_drain_e2e::*",
+]
+
+[[behaviour]]
+name = "Certificates are found by domain, with the wildcard and expiration rules of the workers"
+tests = ["sozu::command::requests::certificate_domain_filter_tests::*"]
+
+[[behaviour]]
+name = "A reload with a probe port and a Unix backend swapping converges"
+tests = ["sozu::command::requests::health_check_port_transition_tests::*"]
+
+[[behaviour]]
+name = "A state file is private, replaced and not rewritten, and never written through a link"
+tests = ["sozu::command::requests::save_state_file_tests::*"]
+
+[[behaviour]]
+name = "A client of the command socket only reads and writes files it owns"
+tests = [
+  "sozu::command::paths::tests::*",
+  "sozu::command::requests::path_confinement_tests::*",
+]
+
+[[behaviour]]
+name = "Every order is audited on one line that a client cannot forge"
+tests = [
+  "sozu::command::requests::audit_format_tests::*",
+  "sozu::command::sessions::tests::kv_*",
+  "sozu::command::sessions::tests::line_*",
+  "sozu::command::sessions::tests::*comm*",
+  "sozu::command::server::tests::a_process_chooses_*",
+  "sozu::command::server::tests::a_refused_reader_*",
+  "sozu::command::server::tests::task_completion_audit_*",
+  "sozu::command::server::tests::*debug*",
+]
+
+[[behaviour]]
+name = "A client session survives a malformed or partial frame, and closes on an oversized one"
+tests = [
+  "sozu::command::sessions::tests::client_session_*",
+  "sozu::command::sessions::tests::oversized_worker_order_*",
+  "sozu::command::server::tests::a_bulk_scatter_*",
+  "sozu::command::server::tests::client_channel_initial_capacity_*",
+  "sozu::command::server::tests::stopping_main_does_not_wait_forever_*",
+]
+
+[[behaviour]]
+name = "A dead worker is reaped, removed and replaced, at a bounded pace"
+tests = [
+  "sozu::command::server::tests::a_*worker*",
+  "sozu::command::server::tests::a_failed_*",
+  "sozu::command::server::tests::clos*",
+  "sozu::command::server::tests::the_spawn_delay_*",
+  "sozu::command::server::tests::unconfirmed_*",
+  "sozu::command::server::tests::an_*",
+  "sozu::command::server::tests::terra_regression_*",
+  "sozu::command::server::tests::regression_*",
+  "sozu::command::server::tests::a_successful_kill_request_*",
+  "sozu::command::server::tests::a_state_file_cannot_give_orders_*",
+  "sozu::command::sessions::tests::new_worker_session_*",
+  "sozu::command::sessions::tests::dropping_paused_worker_*",
+  "broken_stdout_e2e::*",
+]
+
+[[behaviour]]
+name = "Task deadlines wake the main process and are charged for the time a handoff takes"
+tests = [
+  "sozu::command::server::tests::poll_*",
+  "sozu::command::server::tests::task_*",
+  "sozu::command::server::tests::stalled_listener_forward_*",
+  "sozu::command::server::tests::zero_worker_timeout_*",
+  "sozu::command::requests::load_state_rollback_tests::a_bulk_replay_*",
+]
+
+[[behaviour]]
+name = "A stop answers every waiting client, soft or hard, and ends the workers"
+tests = [
+  "sozu::command::server::tests::shutdown_*",
+  "sozu::command::server::tests::reversible_shutdown_*",
+  "sozu::command::server::tests::dispatched_stop_task_*",
+  "sigterm_soft_stop_e2e::*",
+]
+
+[[behaviour]]
+name = "`status` and `READY=1` describe what the workers really do"
+tests = [
+  "sozu::command::requests::status_tests::*",
+  "sozu::command::server::tests::cold_*",
+  "sozu::command::server::tests::update_counts_*",
+]
+
+[[behaviour]]
+name = "A worker launch that fails leaves no descriptor, no child and no half-made worker"
+tests = ["sozu::worker::tests::*"]
+
+[[behaviour]]
+name = "A worker process is hardened: no core dump, not dumpable"
+tests = ["sozu::util::tests::*hardened*"]
+
+[[behaviour]]
+name = "Workers are pinned to CPUs only when asked, within the CPUs allowed"
+tests = [
+  "sozu::util::tests::*affinity*",
+  "sozu::util::tests::allowed_cpus_*",
+  "process_affinity_e2e::*",
+]
+
+[[behaviour]]
+name = "The PID file is published late, through links, and a slow clock source is reported"
+tests = [
+  "sozu::util::tests::open_pid_file_*",
+  "sozu::util::tests::slow_clocksource_*",
+  "sozu::util::tests::get_executable_exec_path_*",
+]
+
+[[behaviour]]
+name = "Backend events are published on the events socket"
+tests = [
+  "crates/bin/tests/events_socket_e2e.rs::*",
+  "sozu::ctl::top::transport::events_socket_tests::*",
+]
+
+[[behaviour]]
+name = "Packages never ship the test keys of the repository"
+tests = ["package_recipes::*"]

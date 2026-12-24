@@ -1,0 +1,31 @@
+family = "Examples and test tools"
+note = "The examples of the documentation, and the tests of what tests are made of."
+
+[[behaviour]]
+name = "The examples of the crate documentation compile and run"
+tests = ["doc:sozu_lib::crates/lib/src/lib.rs*"]
+
+[[behaviour]]
+name = "A repeated check demands consecutive successes, and a mock counts whole responses"
+tests = [
+  "sozu_e2e::tests::repeat_until_error_or_tests::*",
+  "sozu_e2e::mock::*",
+  "sozu_e2e::tests::real_services_tcp::fixture::tests::*",
+]
+
+[[behaviour]]
+name = "A simulation campaign covers the seeds it announces, and replays the same run for a seed"
+tests = [
+  "crates/testing/sim/src/lib.rs::*",
+  "udp_simulation::env_parse_*",
+  "udp_simulation::*campaign*",
+  "tcp_preread_sim::env_parse_*",
+  "tcp_preread_sim::*campaign*",
+  "h2_simulation::env_parse_*",
+  "h2_simulation::*campaign*",
+]
+
+[[behaviour]]
+name = "Each fuzz target runs for a short while from the end-to-end suite"
+tests = ["crates/testing/e2e/src/tests/fuzz_tests.rs::*"]
+gap = "No job runs these four wrappers: the fuzz job starts `cargo fuzz` itself."

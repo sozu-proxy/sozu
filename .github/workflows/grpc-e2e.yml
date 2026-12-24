@@ -40,3 +40,30 @@ jobs:
 
       - name: Run real gRPC routes
         run: "cargo test -p sozu-e2e --locked --features grpc-e2e tests::grpc_tests:: --verbose"
+
+  # The same job as `parity-tests` in `ci.yml`, which says what it is for.
+  parity-tests:
+    name: Parity (tests)
+    needs: [grpc-e2e]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compare the tests of this run with the initial state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/scripts/check_parity.py tests
+          --repo "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW"
+          --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
