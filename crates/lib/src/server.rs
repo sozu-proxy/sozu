@@ -5656,11 +5656,12 @@ impl Server {
             match created {
                 Ok(()) => {}
                 Err(AcceptError::BufferCapacityReached) => {
-                    // `make_room_for_a_session` saw room in the pool, so a
-                    // proxy needing more than `BUFFERS_PER_SESSION` at accept
-                    // is the only way here. The socket went down with the
-                    // session that could not be built: refuse and count it
-                    // like any pool refusal, whatever the protocol.
+                    // `make_room_for_a_session` saw room in the pool, so only
+                    // a pool that the system refuses to grow, or a proxy
+                    // needing more than `BUFFERS_PER_SESSION` at accept, comes
+                    // here. The socket went down with the session that could
+                    // not be built: refuse and count it like any pool refusal,
+                    // whatever the protocol.
                     let available = self.pool.borrow().available();
                     self.sessions.borrow_mut().refuse_for_buffer_pool(available);
                     incr!(names::listener::CONNECTION_CAPPED);
@@ -6001,7 +6002,7 @@ impl Server {
     /// sizes the slab, not `max_connections`).
     fn eviction_batch(&self) -> usize {
         let max_connections = self.sessions.borrow().max_connections;
-        let backed_by_pool = self.pool.borrow().inner.maximum_capacity() / BUFFERS_PER_SESSION;
+        let backed_by_pool = self.pool.borrow().ceiling() / BUFFERS_PER_SESSION;
         let capacity = max_connections.min(backed_by_pool);
         let batch = (capacity / 100).max(1);
         debug_assert!(
@@ -14724,6 +14725,11 @@ mod silent_connection_tests {
         assert_eq!(server.eviction_batch(), 2);
         // Never below one.
         let (server, _, _) = http_worker(TWO_SESSIONS, 2, false);
+        assert_eq!(server.eviction_batch(), 1);
+        // The system refused the memory for more than the first buffers.
+        let (server, _, _) = http_worker(1000, 10_000, false);
+        let _held = server.pool.borrow_mut().checkout();
+        server.pool.borrow_mut().refuse_growth();
         assert_eq!(server.eviction_batch(), 1);
     }
 }

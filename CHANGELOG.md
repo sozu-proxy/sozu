@@ -30,6 +30,16 @@
 
 - `kawa`, the HTTP message representation and HTTP/1.1 parser of `sozu-lib`, lives in this repository, in `crates/kawa/`. It moved in from `CleverCloud/kawa` at 0.7.3 unchanged: same code, features, edition, minimum Rust version and Apache-2.0 license. Only its version changes, to follow that of Sōzu from the next release on.
 
+<!-- changelog-slot:buffer-pool-refused-growth -->
+
+### Security
+
+- Clients that only open connections could stop a worker, and cut all its sessions, where the system refuses memory: under `RLIMIT_DATA` (`LimitDATA=` in a systemd unit), under strict overcommit (`vm.overcommit_memory = 2`), or when the buffer pool grows at once by more than the memory and swap of the machine. None of these is a default. The buffer pool of a worker grows on demand, and the worker panicked when the system refused it the memory. It now logs an error and does with the buffers it has, as if `max_buffers` were reached. Versions 0.12.0 to 2.3.8 are affected. Where upgrading has to wait, `min_buffers = max_buffers` avoids the defect: the pool then never grows.
+
+### Added
+
+- `poule::Pool::try_grow_to`, which is `grow_to` with an error instead of the panic.
+
 <!-- changelog-slot:crates-directory -->
 
 ### Changed

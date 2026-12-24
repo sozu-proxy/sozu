@@ -20,6 +20,9 @@ static BUFFER_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub struct Pool {
     pub inner: poule::Pool<BufferMetadata>,
     pub buffer_size: usize,
+    /// How many buffers to lend before asking the system again for the memory
+    /// that it refused. See [`Self::ceiling`].
+    loans_before_growth: usize,
 }
 
 impl Pool {
@@ -30,7 +33,11 @@ impl Pool {
         );
         let mut inner = poule::Pool::with_extra(maximum, buffer_size);
         inner.grow_to(minimum);
-        let pool = Pool { inner, buffer_size };
+        let pool = Pool {
+            inner,
+            buffer_size,
+            loans_before_growth: 0,
+        };
         // Post-condition: a fresh pool hands out nothing and respects its
         // capacity ceiling. `grow_to(minimum)` may pre-allocate, but never
         // beyond `maximum`, and nothing is checked out yet.
@@ -45,17 +52,38 @@ impl Pool {
     }
 
     /// Buffers that can still be checked out before [`Self::checkout`]
-    /// refuses: the pool's ceiling (`max_buffers`) less what is checked out
+    /// refuses: the pool's `ceiling` less what is checked out
     /// now. Capacity the pool has not grown to yet counts as available, since
     /// `checkout` grows the pool on demand up to that ceiling.
     pub fn available(&self) -> usize {
         let used = self.inner.used();
-        let maximum = self.inner.maximum_capacity();
+        let ceiling = self.ceiling();
         debug_assert!(
-            used <= maximum,
-            "{used} buffers checked out of a pool capped at {maximum}"
+            used <= ceiling,
+            "{used} buffers checked out of a pool capped at {ceiling}"
         );
-        maximum - used
+        ceiling - used
+    }
+
+    /// How many buffers can be checked out at once: `max_buffers`, or the
+    /// buffers there are once the system has refused the memory for more.
+    ///
+    /// The pool asks again after as many loans as it has buffers, rather than
+    /// for each connection of a flood. With all its buffers back, its ceiling
+    /// is `max_buffers` again: a pool of one buffer, too few for a session,
+    /// would otherwise keep the accept gate closed forever.
+    pub(crate) fn ceiling(&self) -> usize {
+        if self.loans_before_growth > 0 && self.inner.used() > 0 {
+            self.inner.capacity()
+        } else {
+            self.inner.maximum_capacity()
+        }
+    }
+
+    /// Puts the pool in the state where the system refused it memory.
+    #[cfg(test)]
+    pub(crate) fn refuse_growth(&mut self) {
+        self.loans_before_growth = self.inner.capacity();
     }
 
     pub fn checkout(&mut self) -> Option<Checkout> {
@@ -63,22 +91,22 @@ impl Pool {
         #[cfg(debug_assertions)]
         self.check_invariants();
         // Snapshot used-count before any growth or checkout so the
-        // post-conditions can assert the exact delta. Read only inside
-        // `debug_assert!` → dead code in release, but it must still compile.
+        // post-conditions can assert the exact delta.
         let used_before = self.inner.used();
 
-        if self.inner.used() == self.inner.capacity()
-            && self.inner.capacity() < self.inner.maximum_capacity()
-        {
-            self.inner.grow_to(std::cmp::min(
-                self.inner.capacity() * 2,
-                self.inner.maximum_capacity(),
-            ));
-            debug!(
-                "growing pool capacity from {} to {}",
-                self.inner.capacity(),
-                std::cmp::min(self.inner.capacity() * 2, self.inner.maximum_capacity())
-            );
+        let (current, ceiling) = (self.inner.capacity(), self.ceiling());
+        if used_before < current {
+            self.loans_before_growth = self.loans_before_growth.saturating_sub(1);
+        } else if current < ceiling {
+            let grown = cmp::min(current * 2, ceiling);
+            debug!("growing pool capacity from {} to {}", current, grown);
+            if let Err(reason) = self.inner.try_grow_to(grown) {
+                error!(
+                    "no memory to grow the buffer pool from {} to {} buffers of {} bytes: {}",
+                    current, grown, self.buffer_size, reason
+                );
+                self.loans_before_growth = current;
+            }
         }
         let capacity = self.buffer_size;
         let buffer_size = self.buffer_size;
@@ -125,16 +153,18 @@ impl Pool {
             None => {
                 // Exhaustion is graceful (never a panic): the used-count must
                 // be unchanged on the failure path. The pool was at its hard
-                // ceiling, so capacity equals maximum_capacity.
+                // ceiling, so capacity equals maximum_capacity, or the system
+                // refused the memory to grow it.
                 debug_assert_eq!(
                     self.inner.used(),
                     used_before,
                     "a failed checkout must not change the used-count"
                 );
-                debug_assert_eq!(
-                    self.inner.capacity(),
-                    self.inner.maximum_capacity(),
-                    "checkout only fails once the pool is grown to its maximum"
+                debug_assert!(
+                    self.inner.capacity() == self.inner.maximum_capacity()
+                        || self.loans_before_growth > 0,
+                    "checkout only fails once the pool is grown to its maximum, \
+                     or when the system refuses the memory to grow it"
                 );
             }
         }

@@ -32,7 +32,7 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
-# Upstream keeps its integration tests in `test/`, not `tests/`, so both need an
+# Upstream keeps its integration tests in `test/`, not `tests/`, so each needs an
 # explicit target declaration. Upstream also `exclude`s `test/**/*` from the
 # packaged crate; that exclusion is dropped here so `cargo test --workspace`
 # picks these up like any other member's tests.
@@ -43,3 +43,7 @@ path = "test/test.rs"
 [[test]]
 name = "buffer"
 path = "test/buffer.rs"
+
+[[test]]
+name = "refused_growth"
+path = "test/refused_growth.rs"
