@@ -3747,8 +3747,8 @@ impl ConnectionH2 {
                         // entry. The HPACK over-budget abort path
                         // (`H2BlockConverter::check_header_capacity` →
                         // `finalize`) flips `parsing_phase` to Error AND pushes
-                        // its own RST_STREAM frame inside this same prepare
-                        // pass; without a post-prepare insert here the next
+                        // the RST_STREAM frame of a response inside this same
+                        // prepare pass; without a post-prepare insert here the next
                         // writable cycle would gate-pass and double-emit a
                         // RST_STREAM via the existing `initialize` chokepoint.
                         //
@@ -3763,12 +3763,18 @@ impl ConnectionH2 {
                         // accounting must drop this stream from the
                         // same-urgency ready bucket so trailing peers see the
                         // live count.
-                        let freshly_rst_post_prepare =
-                            kawa.is_error() && self.stream_table.rst_sent_mut().insert(stream_id);
-                        if freshly_rst_post_prepare {
-                            // Deferred to after the loop; same reason as the
-                            // pre-prepare collector above.
-                            pass.freshly_emitted_rsts.push(rst_error_from_kawa(kawa));
+                        //
+                        // A request gets no RST_STREAM from the converter: the
+                        // stream is ours to end, once the pass is over.
+                        if kawa.is_error() && !self.stream_table.rst_sent_contains(stream_id) {
+                            if self.position.is_client() {
+                                pass.failed_requests.push((stream_id, global_stream_id));
+                            } else {
+                                self.stream_table.rst_sent_mut().insert(stream_id);
+                                // Deferred to after the loop; same reason as the
+                                // pre-prepare collector above.
+                                pass.freshly_emitted_rsts.push(rst_error_from_kawa(kawa));
+                            }
                             pass.census_mut().note_ineligible(urgency, is_incremental);
                         }
                         *parts.window = parts.window.saturating_sub(pass.consumed);
@@ -3963,7 +3969,7 @@ impl ConnectionH2 {
                     // samples without emitting.
                     self.gauge_connection_state();
                     // Account every RST that the converter emitted during this pass
-                    // (pre-prepare gate + post-prepare HPACK over-budget abort) so
+                    // (pre-prepare gate + HPACK over-budget abort of a response) so
                     // the global tx counter and the per-error breakdown stay in
                     // step. These resets are `RstOrigin::Local` — what errored is
                     // the message from the other side of the proxy, not a frame
@@ -4018,6 +4024,18 @@ impl ConnectionH2 {
                             endpoint.end_stream(token, global_stream_id, context);
                         }
                     }
+                    let was_parked = self.stream_table.expect_write().is_some();
+                    for (stream_id, global_stream_id) in std::mem::take(&mut pass.failed_requests) {
+                        self.fail_request(stream_id, global_stream_id, context, endpoint);
+                    }
+                    if was_parked && self.stream_table.expect_write().is_none() {
+                        // The park died with its request, and the stall had
+                        // ended the pass before the streams behind it. The
+                        // readiness policy would find nothing parked, take the
+                        // pass for a complete one, and withdraw WRITABLE from
+                        // them: no bit moves, as for a park that lives on.
+                        return H2WriteTarget::Done(MuxResult::Continue);
+                    }
                     return H2WriteTarget::Finalize {
                         socket_write: pass.socket_write,
                         bytes_written: pass.total_bytes_written,
@@ -4025,6 +4043,47 @@ impl ConnectionH2 {
                 }
             }
         }
+    }
+
+    /// End a request that cannot be sent: its field block is larger than
+    /// [`MAX_HEADER_LIST_SIZE`], and the converter gave it up.
+    ///
+    /// The backend gets a RST_STREAM if it has seen the stream, and nothing if
+    /// it has not, as in [`Self::end_stream`]: most often the block is the
+    /// first one of the request. The frontend answers its client at once, as it
+    /// does when a backend resets a stream ([`Self::handle_rst_stream_frame`]).
+    fn fail_request<E, L>(
+        &mut self,
+        stream_id: StreamId,
+        global_stream_id: GlobalStreamId,
+        context: &mut Context<L>,
+        endpoint: &mut E,
+    ) where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let stream = &context.streams[global_stream_id];
+        debug_assert!(
+            self.position.is_client() && stream.front.is_error(),
+            "only a request in error is given up, on the connection to its backend"
+        );
+        let linked_token = stream.linked_token();
+        if stream.front.consumed {
+            // Sōzu's own decision: a local reset never trips the flood
+            // detector, so there is no verdict to act on.
+            let _ = self.enqueue_rst(stream_id, H2Error::InternalError, RstOrigin::Local);
+        }
+        if let Some(token) = linked_token {
+            endpoint.end_stream(token, global_stream_id, context);
+        }
+        if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
+            context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
+        }
+        self.remove_dead_stream(stream_id, global_stream_id);
+        debug_assert!(
+            self.stream_table.get(stream_id).is_none(),
+            "a request given up leaves no stream behind"
+        );
     }
 
     /// Open the scheduler half of one write pass: the gauge sample, the
@@ -5829,11 +5888,11 @@ impl ConnectionH2 {
     ///   * Queued frames — `Self::enqueue_rst` (and therefore every
     ///     callable that funnels through it: `reset_stream`,
     ///     `refuse_stream_and_discard`, `cancel_timed_out_streams`,
-    ///     DATA-on-closed-stream) calls this once at queue-time. The
-    ///     drain in `flush_pending_control_frames` does NOT call it
-    ///     again — that would double-count.
+    ///     `fail_request`, DATA-on-closed-stream) calls this once at
+    ///     queue-time. The drain in `flush_pending_control_frames` does
+    ///     NOT call it again — that would double-count.
     ///   * Converter-emitted frames — the converter's `initialize`
-    ///     chokepoint (and the HPACK over-budget abort path) writes
+    ///     chokepoint (and the HPACK over-budget abort of a response) writes
     ///     RST_STREAM frames straight into `kawa.out` from inside
     ///     `kawa.prepare`. We collect those `H2Error` codes during the
     ///     `write_streams` loop and call this helper for each one
@@ -14726,6 +14785,138 @@ pub(super) mod tests {
             !started,
             "backend B must refuse a request encoded for another connection"
         );
+    }
+
+    /// A field block that no peer gets, for being larger than
+    /// `MAX_HEADER_LIST_SIZE`, fails its request in the write pass of the
+    /// backend connection. The request is answered at once, and costs no other
+    /// one: the backend hears of the stream only if its HEADERS left before, as
+    /// when the trailers are too large. A RST_STREAM on a stream that it has
+    /// never seen would end the connection (RFC 9113 §5.1, §6.4).
+    ///
+    /// The socket may refuse the HEADERS that were encoded just before the
+    /// failure, or cut them: they are dropped with the stream, and the encoder
+    /// starts a new table, or the RST_STREAM goes out behind their rest. The
+    /// other request still waits for its turn then, and gets it.
+    ///
+    /// TO SEE THIS RED: in `H2BlockConverter::finalize`
+    /// (`crates/kawa/src/protocol/h2/converter.rs`), queue the RST_STREAM of a
+    /// request too. The backend reads it for stream 1, which nothing opened. Or
+    /// leave `ConnectionH2::fail_request` out of the end of the pass: the client
+    /// is not answered, and waits for a timeout.
+    #[test]
+    fn a_request_too_large_to_be_sent_is_answered_and_spares_its_connection() {
+        use std::io::Read;
+
+        let closing = |end_stream| {
+            kawa::Block::Flags(kawa::Flags {
+                end_body: false,
+                end_chunk: false,
+                end_header: true,
+                end_stream,
+            })
+        };
+        let alice = (1, "alice".to_owned());
+        let reset = (1, "RST_STREAM([0, 0, 0, 2])".to_owned());
+        let bob = (3, "bob".to_owned());
+        for (has_head, budget, expected) in [
+            (false, usize::MAX, vec![bob.to_owned()]),
+            (
+                true,
+                usize::MAX,
+                vec![alice.to_owned(), bob.to_owned(), reset.to_owned()],
+            ),
+            (true, 0, vec![bob.to_owned()]),
+            (true, 12, vec![alice, reset, bob]),
+        ] {
+            let pool = make_pool_for_invariant_16();
+            let mut backend = paced_backend(&pool, budget);
+            let mut context = test_context(&pool);
+            let mut router = Router::new(Duration::from_secs(30), Duration::from_secs(30));
+            let (socket, mut client) = connected_socket();
+            let mut frontend =
+                Connection::new_h1_server(Ulid::generate(), socket, Duration::from_secs(30));
+            let [failed, other] = [&b"alice"[..], b"bob"].map(|key| {
+                let gid = context
+                    .create_stream(Ulid::generate(), 1 << 16)
+                    .expect("test context must create a stream");
+                queue_backend_request(&mut context, gid, key);
+                context.link_stream(gid, mio::Token(1));
+                assert!(backend.start_stream(gid, &mut context), "premise");
+                gid
+            });
+            assert_eq!(failed, 0, "premise: the H1 frontend serves slot 0");
+            let front = &mut context.streams[failed].front;
+            front.blocks.pop_back();
+            if has_head {
+                front.push_block(closing(false));
+            }
+            front.push_block(kawa::Block::Header(kawa::Pair {
+                key: kawa::Store::Static(b"etag"),
+                val: kawa::Store::from_vec(vec![b'v'; MAX_HEADER_LIST_SIZE + 1]),
+            }));
+            front.push_block(closing(true));
+
+            for _ in 0..4 {
+                backend.core.readiness.event.insert(Ready::WRITABLE);
+                if backend.core.readiness.filter_interest().is_writable() {
+                    backend.writable(
+                        &mut context,
+                        crate::protocol::mux::connection::EndpointServer(&mut frontend),
+                    );
+                }
+                backend.socket.budget = usize::MAX;
+            }
+
+            let mut peer = crate::protocol::mux::hpack::Decoder::new();
+            let mut read = Vec::new();
+            for (kind, _, id, payload) in peer_frames(&backend.socket.wire).expect("whole frames") {
+                read.push(match kind {
+                    1 => {
+                        let mut key = Vec::new();
+                        peer.decode_with_cb(&payload, |name, value| {
+                            if name == &b"x-api-key"[..] {
+                                key = value.into_owned();
+                            }
+                        })
+                        .expect("the peer reads each block with its own table");
+                        (id, String::from_utf8(key).expect("a key of the test"))
+                    }
+                    3 => (id, format!("RST_STREAM({payload:?})")),
+                    _ => panic!("frame type {kind:#x} on stream {id}"),
+                });
+            }
+            assert_eq!(read, expected, "has_head={has_head}, budget={budget}");
+            assert!(
+                matches!(backend.core.state, H2State::Header)
+                    && backend.core.stream_table.get(1).is_none()
+                    && backend.core.stream_table.get(3) == Some(other),
+                "only the stream of the request that failed is gone"
+            );
+            assert_eq!(
+                reconcile(&context.backend_deltas),
+                (-1, 0),
+                "which releases its charge"
+            );
+            assert!(
+                !context.pending_links.contains(&failed),
+                "no other backend can get what could not be encoded"
+            );
+
+            frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            assert!(frontend.readiness().filter_interest().is_writable());
+            frontend.writable(&mut context, EndpointClient(&mut router));
+            let mut buf = [0u8; 4096];
+            let size = (0..100).find_map(|_| {
+                std::thread::yield_now();
+                client.read(&mut buf).ok()
+            });
+            assert!(
+                buf[..size.unwrap_or(0)].starts_with(b"HTTP/1.1 502"),
+                "the client reads an answer, got {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
     }
 
     /// Queue on `gid`'s response side a 200 whose field block is `fields`,

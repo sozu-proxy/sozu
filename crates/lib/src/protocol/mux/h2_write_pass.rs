@@ -211,13 +211,18 @@ pub struct H2WritePass {
     /// `a_later_zero_byte_stream_does_not_erase_the_pass_progress` pins.
     pub(super) total_bytes_written: usize,
     /// Collect every fresh RST_STREAM emitted via the converter
-    /// (`initialize` chokepoint or the HPACK over-budget abort path)
+    /// (`initialize` chokepoint or the HPACK over-budget abort of a response)
     /// so we can run `account_emitted_rst` for each one AFTER the loop.
     /// This is an ORDERING requirement, not a borrow workaround: a
     /// MadeYouReset cap trip makes `account_emitted_rst` return a GOAWAY
     /// result that ends the pass, and every stream in the pass's
     /// `order` must get its write before that preemption.
     pub(super) freshly_emitted_rsts: Vec<H2Error>,
+    /// Requests that the converter gave up on during this pass, on the
+    /// connection to a backend. `ConnectionH2::fail_request` ends them after
+    /// the loop, once the frames written before the failure are flushed or
+    /// parked.
+    pub(super) failed_requests: Vec<(StreamId, GlobalStreamId)>,
     /// Flow-control bytes the current stream's `kawa.prepare` consumed.
     /// Hoisted out of the eligibility gate so the post-flush
     /// flow-control-stall classification can see how many flow-control bytes
@@ -289,6 +294,7 @@ impl H2WritePass {
             socket_write: false,
             total_bytes_written: 0,
             freshly_emitted_rsts: Vec::new(),
+            failed_requests: Vec::new(),
             consumed: 0,
             stream_bytes: 0,
             converter: None,

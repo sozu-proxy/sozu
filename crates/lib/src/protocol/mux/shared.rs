@@ -169,7 +169,8 @@ pub(super) enum EndStreamAction {
     /// No response is available and the request was already partially consumed,
     /// so retrying is unsafe — send the given default status (502 Bad Gateway).
     /// Also chosen for a request an H2 backend encoded and did not send
-    /// ([`Stream::front_bound_to_backend`]): it cannot be sent elsewhere.
+    /// ([`Stream::front_bound_to_backend`]): it cannot be sent elsewhere. And
+    /// for one in error, which cannot be sent at all.
     SendDefault(u16),
     /// No response is available and the request is untouched, so the caller may
     /// link the stream to a fresh backend and retry.
@@ -236,6 +237,11 @@ pub(super) fn end_stream_decision(stream: &Stream) -> EndStreamAction {
             !stream.front.out.is_empty(),
             "a request bound to a backend holds that backend's unsent frames"
         );
+        EndStreamAction::SendDefault(502)
+    } else if stream.front.is_error() {
+        // Nothing reached the backend either, and nothing can reach another
+        // one: the request failed on its way out, and its blocks are gone
+        // (`ConnectionH2::fail_request`).
         EndStreamAction::SendDefault(502)
     } else {
         EndStreamAction::Reconnect
