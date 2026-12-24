@@ -21,6 +21,16 @@ tests = [
 ]
 
 [[behaviour]]
+name = "Nobody waits while a worker has room, or may close sessions to make some"
+tests = []
+gap = "No test of the initial state. The simulation `admission_walk` proves it since."
+
+[[behaviour]]
+name = "A client already accepted finds the buffers it needs while silent connections hold some"
+tests = []
+gap = "No test of the initial state. `silent_connection_tests::*` came with the fix, and the simulation `admission_walk` after it."
+
+[[behaviour]]
 name = "A source holds no more connections to a cluster than its limit, and is told so"
 tests = [
   "sozu_lib::server::tests::*",

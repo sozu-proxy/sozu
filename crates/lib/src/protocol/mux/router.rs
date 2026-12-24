@@ -464,7 +464,8 @@ impl<'a> RoutingView<'a> {
 
     /// Use `attempts` as the backend connection attempt budget of a request
     /// whose cluster sets none: the worker's global value,
-    /// `SessionManager::max_connection_attempts` (`crates/lib/src/server.rs`).
+    /// `SessionManager::max_connection_attempts`
+    /// (`crates/lib/src/admission/sessions.rs`).
     pub(super) fn with_max_connection_attempts(mut self, attempts: u32) -> Self {
         self.max_connection_attempts = attempts;
         self
@@ -5855,7 +5856,7 @@ mod backend_selection_order_tests {
     ///
     /// To SEE THIS RED: delete the `|| self.cluster_subnet_at_limit(...)`
     /// disjunct from `SessionManager::cluster_connection_at_limit` in
-    /// `crates/lib/src/server.rs`, leaving every other piece of the feature —
+    /// `crates/lib/src/admission/sessions.rs`, leaving every other piece of the feature —
     /// config keys, proto fields, masking, tracking — in place. The fourth
     /// address is then admitted and the `AtLimit` assertion below fires.
     #[test]

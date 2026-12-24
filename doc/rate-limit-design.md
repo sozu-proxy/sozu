@@ -101,7 +101,7 @@ itself can be patched at runtime.
 `[::]` listener reports an IPv4 client as `::ffff:a.b.c.d`. Masking
 that with an IPv6 prefix would collapse the entire IPv4 internet into
 the single `::/56` bucket, so `SessionManager::subnet_key`
-(`crates/lib/src/server.rs`) converts the mapped form to IPv4 and charges it
+(`crates/lib/src/admission/sessions.rs`) converts the mapped form to IPv4 and charges it
 to `subnet_ipv4_prefix` instead. The per-IP counter is deliberately
 **not** canonicalised — it keeps charging the address exactly as it
 arrived, which is part of what leaves its behaviour untouched.
@@ -234,7 +234,7 @@ this is its own decision, not part of a refactor
 Both caps are checked **after cluster resolution and before backend
 connect**, so a 401 / 421 / redirect / answer-template frontend is
 never gated. The conjunction lives in exactly one place —
-`SessionManager::cluster_connection_at_limit` (`crates/lib/src/server.rs`) —
+`SessionManager::cluster_connection_at_limit` (`crates/lib/src/admission/sessions.rs`) —
 so the two enforcement points below cannot drift on what "admitted"
 means. Two enforcement points:
 

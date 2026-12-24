@@ -20,6 +20,8 @@ use std::{collections::HashSet, fs, path::Path};
 const OUT_OF_SCOPE_FILES: &[&str] = &[
     "src/lib.rs",
     "src/server.rs",
+    "src/admission/mod.rs",
+    "src/admission/sessions.rs",
     "src/timer.rs",
     "src/backends.rs",
     "src/pool.rs",

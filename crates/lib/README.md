@@ -26,6 +26,7 @@ to force that connection to close if too many of those are lingering.
 - `crates/lib/src/protocol/{pipe,rustls,tcp}.rs`: byte-stream pipe (post-upgrade), TLS handshake / ALPN driver, raw TCP proxy.
 - `crates/lib/src/{http,https,tcp}.rs`: front-door dispatch for the three transport stacks.
 - `crates/lib/src/server.rs`: the single-threaded mio event loop shared by every proxy in a worker.
+- `crates/lib/src/admission/`: which connections that loop serves and which sessions it closes to serve others (connection cap, buffer pool, eviction, per-source limits), decided without a socket or a clock.
 - `crates/lib/src/socket.rs`: edge-triggered socket abstractions (`FrontRustls`, `FrontPlain`, vectored writes).
 - `crates/lib/src/{metrics,pool,tls}.rs`: metrics emission, buffer pool, certificate resolver.
 

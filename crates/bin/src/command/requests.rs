@@ -2535,7 +2535,8 @@ pub fn load_static_config(
             debug!("config generated {:?}", request);
         }
 
-        scatter_accepted_entry(server, request, task_id, request_index);
+        let inverse = request.request_type.as_ref().and_then(compute_rollback);
+        scatter_accepted_entry(server, request, inverse, task_id, request_index);
     }
 
     // Attempt-time audit, as for any order that goes to the workers: `ok` says
@@ -6040,6 +6041,14 @@ fn apply_saved_entry(
     if let Some(request_type) = request.request_type.as_mut() {
         server.state.align_frontend_removal(request_type);
     }
+    // It is undone as a live one is too, from what the state holds before it. A
+    // listener that no worker could open stays active: those that start later try
+    // again.
+    let inverse = request
+        .request_type
+        .as_ref()
+        .filter(|request_type| !matches!(request_type, RequestType::ActivateListener(_)))
+        .and_then(|request_type| server.state.rollback_for(request_type));
     if let Err(error) = server.state.dispatch(&request) {
         // Say so, because at startup there is no client to carry the reason.
         warn!("load_state: skipping an entry the state refused: {}", error);
@@ -6070,7 +6079,7 @@ fn apply_saved_entry(
             counter_before + 1,
             "load_state must advance the scatter request_id by exactly one per dispatch"
         );
-        scatter_accepted_entry(server, request, task_id, *scatter_request_counter);
+        scatter_accepted_entry(server, request, inverse, task_id, *scatter_request_counter);
     }
 }
 
@@ -6081,10 +6090,10 @@ fn apply_saved_entry(
 fn scatter_accepted_entry(
     server: &mut Server,
     request: Request,
+    inverse: Option<Request>,
     task_id: usize,
     request_id: usize,
 ) {
-    let inverse = request.request_type.as_ref().and_then(compute_rollback);
     let ticket = server.claim_rollback(&request, inverse);
     server.scatter_on(request, task_id, request_id, None);
     if let Some(ticket) = ticket {

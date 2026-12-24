@@ -1925,7 +1925,7 @@ fn test_tcp_expect_proxy_zero_bytes_keeps_the_worker_alive() {
 // A load balancer that routes every add-on as its own TCP listener holds more
 // listener slab slots than the whole accept budget of the worker
 // (`10 + 2 * max_connections`, `SessionManager::accept_slab_threshold` in
-// `crates/lib/src/server.rs`). Listener slots are not connections: every listener
+// `crates/lib/src/admission/sessions.rs`). Listener slots are not connections: every listener
 // must still be added, and a client must still be served.
 // =========================================================================
 

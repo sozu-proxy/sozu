@@ -17,7 +17,7 @@
 //!    constant on the read side too.
 
 /// Accept-queue counters and gauges, fed by the worker accept loop in
-/// `crates/lib/src/server.rs`.
+/// `crates/lib/src/server.rs` and its decisions in `crates/lib/src/admission/`.
 pub mod accept_queue {
     pub const BACKPRESSURE: &str = "accept_queue.backpressure";
     pub const CONNECTIONS: &str = "accept_queue.connections";

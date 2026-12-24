@@ -257,8 +257,9 @@ pub const DEFAULT_MAX_BUFFERS: u64 = 1_000;
 
 /// The pool buffers that a frontend session holds before it can serve
 /// anything, and so the lowest `max_buffers` with which a worker serves anyone
-/// over HTTP, HTTPS or TCP. `BUFFERS_PER_SESSION` (`crates/lib/src/server.rs`)
-/// tells which buffers they are, and when a session takes them.
+/// over HTTP, HTTPS or TCP. `BUFFERS_PER_SESSION`
+/// (`crates/lib/src/admission/sessions.rs`) tells which buffers they are, and
+/// when a session takes them.
 pub const BUFFERS_PER_SESSION: u64 = 2;
 
 /// size of the buffers, in bytes (16 KB)
@@ -6161,8 +6162,8 @@ impl ConfigBuilder {
 
         // The eviction batch is 1% of what a worker can hold, by design:
         // the lower of `max_connections` and the sessions the buffer pool
-        // backs, two buffers each (`Server::eviction_batch` and
-        // `BUFFERS_PER_SESSION`, `crates/lib/src/server.rs`), floored at 1. Below
+        // backs, two buffers each (`SessionManager::eviction_batch` and
+        // `BUFFERS_PER_SESSION`, `crates/lib/src/admission/sessions.rs`), floored at 1. Below
         // 100 sessions the floor means each cap event evicts a larger share
         // than 1% of capacity (e.g. 4% at a capacity of 25), which can
         // surprise an operator who reads the knob as "1% per round". Warn at

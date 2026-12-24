@@ -1,7 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     net::SocketAddr,
+    ops::Deref,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -1196,10 +1197,69 @@ impl std::ops::Drop for Backend {
     }
 }
 
+/// The clusters that a health checker probes, each with its check. It reads as a
+/// `HashMap`.
+///
+/// It remembers which of them the checker must look at again: those whose check was
+/// set, and those that gained a backend.
+#[derive(Debug)]
+pub struct ProbedClusters<T> {
+    clusters: HashMap<ClusterId, T>,
+    changed: BTreeSet<ClusterId>,
+}
+
+impl<T> Default for ProbedClusters<T> {
+    fn default() -> Self {
+        ProbedClusters {
+            clusters: HashMap::new(),
+            changed: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T> Deref for ProbedClusters<T> {
+    type Target = HashMap<ClusterId, T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.clusters
+    }
+}
+
+impl<T> ProbedClusters<T> {
+    /// Set the check of a cluster, and return the one that it replaces.
+    pub fn insert(&mut self, cluster_id: ClusterId, check: T) -> Option<T> {
+        self.changed.insert(cluster_id.to_owned());
+        self.clusters.insert(cluster_id, check)
+    }
+
+    /// Remove the check of a cluster, and return it.
+    pub fn remove(&mut self, cluster_id: &str) -> Option<T> {
+        self.changed.remove(cluster_id);
+        self.clusters.remove(cluster_id)
+    }
+
+    /// A cluster, probed or not, gained a backend.
+    pub(crate) fn gained_backend(&mut self, cluster_id: &str) {
+        if let Some((cluster_id, _)) = self.clusters.get_key_value(cluster_id) {
+            self.changed.insert(cluster_id.to_owned());
+        }
+    }
+
+    /// The clusters to look at again since the last call. All of them have a check.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<ClusterId> {
+        let changed = std::mem::take(&mut self.changed);
+        debug_assert!(
+            changed.iter().all(|id| self.clusters.contains_key(id)),
+            "a cluster that lost its check has nothing to look at"
+        );
+        changed
+    }
+}
+
 #[derive(Debug)]
 pub struct BackendMap {
     pub backends: HashMap<ClusterId, BackendList>,
-    pub health_check_configs: HashMap<ClusterId, HealthCheckConfig>,
+    pub health_check_configs: ProbedClusters<HealthCheckConfig>,
     /// The values behind the headers of a health check, in memory only. An
     /// entry is replaced together with its configuration and dropped with it:
     /// a configuration that names headers without a set satisfying them sends
@@ -1218,7 +1278,7 @@ pub struct BackendMap {
     /// whether or not the cluster has a `health_check`, so losing the latter
     /// leaves a prober that can still mark a backend UP:
     /// [`Self::reset_cluster_health`] keeps the state of these clusters.
-    udp_probed_clusters: HashSet<ClusterId>,
+    pub(crate) udp_probed_clusters: ProbedClusters<()>,
     /// The one source of randomness selection and backoff draw from: it seeds
     /// every cluster's load-balancing policy and supplies the jitter of every
     /// backoff window a failed connection arms.
@@ -1257,10 +1317,10 @@ impl BackendMap {
     fn with_rng(rng: StdRng) -> BackendMap {
         BackendMap {
             backends: HashMap::new(),
-            health_check_configs: HashMap::new(),
+            health_check_configs: ProbedClusters::default(),
             protected_health_check_headers: HashMap::new(),
             cluster_http2: HashMap::new(),
-            udp_probed_clusters: HashSet::new(),
+            udp_probed_clusters: ProbedClusters::default(),
             rng,
         }
     }
@@ -1398,7 +1458,7 @@ impl BackendMap {
             !self.backends.contains_key(cluster_id)
                 && !self.health_check_configs.contains_key(cluster_id)
                 && !self.cluster_http2.contains_key(cluster_id)
-                && !self.udp_probed_clusters.contains(cluster_id),
+                && !self.udp_probed_clusters.contains_key(cluster_id),
             "remove_cluster must leave nothing keyed by the cluster"
         );
     }
@@ -1417,15 +1477,14 @@ impl BackendMap {
 
     /// Record whether a UDP prober is armed for `cluster_id` (its `udp.health`
     /// block is present and its mode is not `HEALTH_OFF`, see
-    /// `udp_health_settings` in `crates/lib/src/udp.rs`). While one is, dropping the
-    /// cluster's HTTP/TCP health check does not reset the health of its
-    /// backends: the UDP prober keeps running and owns their rise/fall
-    /// hysteresis. Call it
-    /// before the health check is set or cleared, so that the reset sees the
-    /// cluster as it is after the upsert.
+    /// `udp_health_settings` in `crates/lib/src/udp.rs`). While one is, it hears of the
+    /// backends that join the cluster, and dropping the cluster's HTTP/TCP health check
+    /// does not reset the health of its backends: the UDP prober keeps running and owns
+    /// their rise/fall hysteresis. Call it before the health check is set or cleared, so
+    /// that the reset sees the cluster as it is after the upsert.
     pub fn set_udp_health_prober(&mut self, cluster_id: &str, armed: bool) {
         if armed {
-            self.udp_probed_clusters.insert(cluster_id.into());
+            self.udp_probed_clusters.insert(cluster_id.into(), ());
         } else {
             self.udp_probed_clusters.remove(cluster_id);
         }
@@ -1532,7 +1591,7 @@ impl BackendMap {
     /// reset would only erase its rise/fall hysteresis, putting back in
     /// rotation a backend it marked DOWN.
     fn reset_cluster_health(&mut self, cluster_id: &str) {
-        if self.udp_probed_clusters.contains(cluster_id) {
+        if self.udp_probed_clusters.contains_key(cluster_id) {
             return;
         }
         if let Some(backend_list) = self.backends.get(cluster_id) {
@@ -1593,6 +1652,8 @@ impl BackendMap {
             let list =
                 BackendList::import_configuration_state(&backends[cluster_id], self.rng.next_u64());
             self.backends.insert(cluster_id.clone(), list);
+            self.health_check_configs.gained_backend(cluster_id);
+            self.udp_probed_clusters.gained_backend(cluster_id);
         }
         // Replay path inserts every cluster's backend list without
         // touching the gauge emission sites used by add/remove/health.
@@ -1609,6 +1670,8 @@ impl BackendMap {
         let address = backend.address;
         self.get_or_create_backend_list_for_cluster(cluster_id)
             .add_backend(backend);
+        self.health_check_configs.gained_backend(cluster_id);
+        self.udp_probed_clusters.gained_backend(cluster_id);
         // Adding a backend must leave the cluster present and containing the
         // just-added address (whether it created the entry or updated in place).
         debug_assert!(
@@ -4824,6 +4887,66 @@ mod backends_test {
             backend_is_healthy(&map, cluster_id),
             "removing the cluster forgets its prober: the recreated cluster is reset"
         );
+    }
+
+    /// The checkers look again at a cluster whose check is set or replaced, and at one
+    /// that gains a backend, by an order or with the state that a worker starts from.
+    /// They hear of it once, and never of a cluster that they do not probe.
+    #[test]
+    fn the_checkers_hear_of_each_cluster_to_look_at_again() {
+        // The clusters that the HTTP/TCP checker and the UDP prober hear of.
+        let heard = |map: &mut BackendMap| {
+            let clusters = |heard: BTreeSet<ClusterId>| {
+                let clusters = heard.iter().map(ToString::to_string);
+                clusters.collect::<Vec<_>>().join(" ")
+            };
+            (
+                clusters(map.health_check_configs.take_changed()),
+                clusters(map.udp_probed_clusters.take_changed()),
+            )
+        };
+        let nothing = (String::new(), String::new());
+        let config = || {
+            Some(HealthCheckConfig {
+                uri: "/".to_owned(),
+                interval: 10,
+                ..Default::default()
+            })
+        };
+        let mut map = BackendMap::new();
+
+        for cluster_id in ["neither", "http", "udp", "both"] {
+            map.add_backend(cluster_id, unhealthy_backend("b1", 9805));
+        }
+        assert_eq!(heard(&mut map), nothing, "no cluster is probed");
+
+        for cluster_id in ["http", "both"] {
+            map.set_health_check_config(cluster_id, config());
+        }
+        for cluster_id in ["udp", "both"] {
+            map.set_udp_health_prober(cluster_id, true);
+        }
+        let probed = ("both http".to_owned(), "both udp".to_owned());
+        assert_eq!(heard(&mut map), probed);
+        assert_eq!(heard(&mut map), nothing, "once is enough");
+
+        for cluster_id in ["neither", "http", "udp", "both"] {
+            map.add_backend(cluster_id, unhealthy_backend("b2", 9806));
+        }
+        assert_eq!(heard(&mut map), probed);
+
+        let state = ["neither", "http", "udp", "both"].map(|id| (ClusterId::from(id), Vec::new()));
+        map.import_configuration_state(&state.into());
+        assert_eq!(heard(&mut map), probed);
+
+        // What goes away before the checkers hear of it is not worth a look.
+        for cluster_id in ["http", "udp", "both"] {
+            map.add_backend(cluster_id, unhealthy_backend("b3", 9807));
+        }
+        map.remove_cluster("both");
+        map.set_health_check_config("http", None);
+        map.set_udp_health_prober("udp", false);
+        assert_eq!(heard(&mut map), nothing);
     }
 
     // ----- protected health-check headers survive only an exact metadata match -----
