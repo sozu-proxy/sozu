@@ -3268,6 +3268,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2708dcd354ecb83b81eb2166d0a2c4184dba088b3129958c903527bee3366e0"
 
 [[package]]
+name = "moonpool-walk"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12b40577309c283ad4bea7a8a5bd2d569dd40086003e97336001e95c551f7a16"
+dependencies = [
+ "moonpool-assertions",
+ "moonpool-buggify",
+]
+
+[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5747,6 +5757,7 @@ version = "2.3.8"
 dependencies = [
  "async-trait",
  "moonpool-sim",
+ "moonpool-walk",
  "rand 0.10.5",
  "rusty_ulid",
  "serde",

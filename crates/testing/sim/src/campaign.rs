@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use moonpool_sim::{SimulationBuilder, SimulationReport, Workload};
+use moonpool_walk::{Model, Walk, WalkError};
 
 use crate::{
     KnownSeed, campaign_seeds, env_u64, env_usize, registry::known_failing, seed_base,
@@ -100,6 +101,20 @@ impl Campaign {
         })
     }
 
+    /// [`sweep`](Self::sweep), for a harness over a state machine that needs
+    /// neither network nor clock. `walk` is its schedule; the seeds, the steps
+    /// and the swarm are set here, and its sites are those of
+    /// `moonpool_walk::sometimes!` and `reachable!`.
+    ///
+    /// # Panics
+    ///
+    /// As [`sweep`](Self::sweep).
+    pub fn walk<M: Model>(&self, walk: impl Fn() -> Walk<M>) {
+        self.run(&known_failing(self.harness), |seeds, run| {
+            self.walk_seeds(&seeds, run, walk());
+        });
+    }
+
     /// Run the one seed the environment names, or the seeds of `known` then
     /// the campaign. `judge` runs some seeds and panics when one fails.
     fn run<R>(&self, known: &[KnownSeed], judge: impl Fn(Vec<u64>, Run) -> R) -> Option<R> {
@@ -162,6 +177,31 @@ impl Campaign {
             report.coverage_violations
         );
         report
+    }
+
+    fn walk_seeds<M: Model>(&self, seeds: &[u64], run: Run, walk: Walk<M>) {
+        let count = |n: usize| u64::try_from(n).expect("a count fits in u64");
+        let mut walk = walk
+            .env_prefix(None)
+            .first_seed(seeds[0])
+            .seeds(count(seeds.len()))
+            .chaos_steps(count(run.steps))
+            .swarm(run.swarm);
+        if run.verbose {
+            walk = walk.failure_tail(usize::MAX);
+        }
+        let outcome = walk.run_each(|passed| {
+            if run.verbose {
+                passed.log.iter().for_each(|entry| eprintln!("{entry:?}"));
+            }
+        });
+        match outcome {
+            Ok(report) => eprint!("{report}"),
+            // Only the sweep owes some coverage.
+            Err(WalkError::Coverage(_)) if !run.counted => {}
+            Err(WalkError::Seed(failure)) => panic!("{}{failure}", self.replay(failure.seed, run)),
+            Err(error) => panic!("{}: {error}", self.harness),
+        }
     }
 
     /// The line that says how to run `seed` again alone. The nightly sweep
@@ -246,10 +286,14 @@ fn assert_no_failures(report: &SimulationReport, replay: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
 
     use async_trait::async_trait;
     use moonpool_sim::{SimContext, SimulationResult, assert_sometimes, current_sim_seed};
+    use moonpool_walk::{Cx, Phase};
 
     use super::*;
 
@@ -385,6 +429,70 @@ mod tests {
     #[test]
     fn a_seed_alone_owes_no_coverage() {
         unreached::CAMPAIGN.simulate(vec![1], ALONE, budget(), unreached::Easy);
+        TOY.walk_seeds(&[1], ALONE, Walk::<Steps>::new());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "toy: every seed passed, but the campaign has coverage gaps:\n  'the hard"
+    )]
+    fn so_does_a_walk() {
+        TOY.walk_seeds(&[1, 2], RUN, Walk::<Steps>::new());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "== toy failed, replay it with: SOZU_SIM_SWARM=0 SOZU_TOY_SIM_SEED=0x5eed \
+                    SOZU_TOY_SIM_STEPS=8 cargo test -p sozu-sim --test toy seed_sweep -- \
+                    --nocapture\nseed 24301 failed"
+    )]
+    fn a_failing_walk_comes_with_the_command_that_replays_it() {
+        let run = Run {
+            steps: 8,
+            swarm: false,
+            ..ALONE
+        };
+        let walk = Walk::<Steps>::new()
+            .deliver_weights(0, 0)
+            .crash_weights(0, 0);
+        TOY.walk_seeds(&[0x5eed], run, walk);
+    }
+
+    /// Fails at its eighth step.
+    struct Steps {
+        taken: usize,
+    }
+
+    impl Model for Steps {
+        type Msg = Infallible;
+        type Node = ();
+        type Action = ();
+        type Event = ();
+
+        fn new(_cx: &mut Cx<'_, Self>) -> Self {
+            Self { taken: 0 }
+        }
+
+        fn actions() -> &'static [()] {
+            &[()]
+        }
+
+        fn weight((): (), phase: Phase) -> u32 {
+            u32::from(phase == Phase::Chaos)
+        }
+
+        fn act(&mut self, (): (), _cx: &mut Cx<'_, Self>) {
+            self.taken += 1;
+            assert_ne!(self.taken, 8, "the planted bug");
+        }
+
+        fn deliver(&mut self, message: Infallible, _cx: &mut Cx<'_, Self>) {
+            match message {}
+        }
+
+        fn sometimes_sites() -> &'static [&'static str] {
+            &["the hard case was built"]
+        }
     }
 
     #[test]

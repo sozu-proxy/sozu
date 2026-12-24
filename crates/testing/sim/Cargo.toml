@@ -19,6 +19,8 @@ publish = false
 [dependencies]
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
 moonpool-sim = { workspace = true }
+# moonpool-walk draws random sequences of actions for a core that has no I/O.
+moonpool-walk = { workspace = true }
 # Read `seeds/known-failing.toml`.
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }

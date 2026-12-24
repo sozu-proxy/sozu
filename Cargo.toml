@@ -87,6 +87,7 @@ mime = "^0.3.18"
 mio = "^1.2.6"
 mongodb = { version = "^3.11.0", default-features = false }
 moonpool-sim = "^0.9.0"
+moonpool-walk = "^0.9.0"
 mysql_async = { version = "^0.37.1", default-features = false }
 nix = "^0.32.0"
 nom = "^8.0.0"
