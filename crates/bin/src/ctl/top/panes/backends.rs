@@ -16,6 +16,7 @@ use super::sort_header;
 
 pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let rows = app.backend_rows();
+    let count = rows.iter().filter(|row| !row.gone).count();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -27,8 +28,8 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
             } else {
                 "desc"
             },
-            rows.len(),
-            if rows.len() == 1 { "" } else { "s" },
+            count,
+            if count == 1 { "" } else { "s" },
         ))
         .style(Style::default().fg(skin.muted));
 
@@ -88,7 +89,11 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                     format_rate_bps(row.bw_in_bps),
                     format_rate_bps(row.bw_out_bps),
                 )),
-                Cell::from(format!("{}", row.connections)),
+                Cell::from(if row.gone {
+                    "gone".to_owned()
+                } else {
+                    format!("{}", row.connections)
+                }),
                 Cell::from(format!("{}", row.p50_ms)),
                 Cell::from(format!("{}", row.p99_ms)),
                 Cell::from(format!("{}", row.requests_total)),

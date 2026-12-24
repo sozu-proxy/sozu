@@ -59,10 +59,11 @@ Threshold-driven row tinting is consistent across all panes:
 - **Critical (hot, bold)**: p99 over `latency_p99_critical_ms` (500 ms
   default), 5xx ratio over `error_ratio_critical_pct` (1 %), all
   backends down for a cluster.
-- **Pulse (background tint, 4 ticks ≈ 4 s)**: cluster appeared, cluster
+- **Pulse (background tint, 4 s)**: cluster appeared, cluster
   disappeared, backend went down. Pulses take precedence over the
   steady threshold tint so transitions catch the eye on rows that are
-  already red.
+  already red. A cluster or a backend that leaves the metrics keeps its
+  row for that time, marked `gone` and with its last values.
 
 A 5-line big-text alert banner overlays the active pane when the
 threshold table is critical, with a copyable side strip for tmux

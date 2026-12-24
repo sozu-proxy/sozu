@@ -451,6 +451,38 @@ fn snapshot_backends_120x40() {
     insta::assert_snapshot!(out);
 }
 
+/// A cluster and a backend that left the metrics are still in their tables,
+/// marked `gone`, and the count of the title leaves them out.
+#[test]
+fn a_removed_cluster_and_its_backends_are_shown_as_gone() {
+    let mut app = fixture_app();
+    let received_at = app.last_snapshot_at.expect("two snapshots") + Duration::from_secs(1);
+    let mut metrics = fixture_metrics_at(2);
+    metrics.clusters.remove("static-cdn");
+    app.ingest_snapshot(&Snapshot {
+        metrics,
+        received_at,
+    });
+
+    type Pane = fn(&mut ratatui::Frame<'_>, Rect, &App, &Skin);
+    let panes: [(Pane, &str); 2] = [
+        (panes::clusters::render, "2 clusters"),
+        (panes::backends::render, "4 backends"),
+    ];
+    for (pane, count) in panes {
+        let out = render_to_string(120, 40, &app, pane);
+        assert!(out.contains(count), "{count}:\n{out}");
+        for line in out.lines() {
+            assert_eq!(
+                line.contains("static-cdn"),
+                line.contains("gone"),
+                "{line}\n{out}"
+            );
+        }
+        assert!(out.contains("static-cdn"), "{out}");
+    }
+}
+
 // ── LISTENERS pane ────────────────────────────────────────────────────
 
 #[test]

@@ -2,8 +2,8 @@
 //! Default sort: 5xx error rate descending, then RPS — operators want the
 //! unhealthy clusters at the top so the eye lands on them first.
 //!
-//! Pulse-tint on cluster disappearance and new-unhealthy-backend transitions
-//! is driven by [`crate::ctl::top::app::PulseTracker`].
+//! A cluster that appears is tinted, and one that disappears keeps its row,
+//! marked `gone`, for as long: see [`crate::ctl::top::app::PulseTracker`].
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -16,6 +16,7 @@ use super::sort_header;
 
 pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
     let rows = app.cluster_rows();
+    let count = rows.iter().filter(|row| !row.gone).count();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -27,8 +28,8 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
             } else {
                 "desc"
             },
-            rows.len(),
-            if rows.len() == 1 { "" } else { "s" },
+            count,
+            if count == 1 { "" } else { "s" },
         ))
         .style(Style::default().fg(skin.muted));
 
@@ -92,7 +93,11 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                 Cell::from(format!("{:.2}", row.error_rate_pct)),
                 Cell::from(format!("{}", row.p50_ms)),
                 Cell::from(format!("{}", row.p99_ms)),
-                Cell::from(format!("{}/{}", row.backends_available, row.backends_total)),
+                Cell::from(if row.gone {
+                    "gone".to_owned()
+                } else {
+                    format!("{}/{}", row.backends_available, row.backends_total)
+                }),
             ])
             .style(row_style)
         })

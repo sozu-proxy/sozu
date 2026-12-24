@@ -255,10 +255,8 @@ pub fn run(
                 }
                 CtEvent::Resize(_, _) => {
                     // ratatui re-queries the size on the next draw, but the
-                    // render loop's dirty-gate (`take_dirty || pulse.has_active`)
-                    // would otherwise skip that draw on a quiet system — the
-                    // resize event itself does not advance the snapshot tick
-                    // or any pulse. Mark the App dirty so the next frame
+                    // render loop's dirty-gate would otherwise skip that draw
+                    // on a quiet system. Mark the App dirty so the next frame
                     // re-flows every pane into the new terminal area.
                     app.mark_dirty();
                 }
@@ -270,19 +268,12 @@ pub fn run(
         // something to draw. Synchronized output wraps the draw to give tmux
         // a single atomic frame.
         if frame_clock.due(Instant::now()) {
-            // Age each active pulse before the dirty check so a pulse that
-            // just decremented contributes to "is the frame dirty?". Calling
-            // tick_pulses unconditionally also keeps animations fading
-            // smoothly when no fresh snapshot arrived this frame.
-            app.tick_pulses();
+            // Before the dirty check: a pulse that ends is a change to draw.
+            app.tick_pulses(Instant::now());
             // Dirty-gate: skip the synchronized-update + draw when nothing
-            // visible changed AND no pulse is mid-animation. `take_dirty`
-            // is read-and-clear so the flag won't strand for the next
-            // frame; `has_active` keeps the fading tint painting until
-            // the pulse retires. Quiet-system CPU drops from ~2-3 % to
-            // near-zero between snapshots.
-            let dirty = app.take_dirty() || app.pulse.has_active();
-            if !dirty {
+            // visible changed. `take_dirty` is read-and-clear so the flag
+            // won't strand for the next frame.
+            if !app.take_dirty() {
                 continue;
             }
             if sync_output {

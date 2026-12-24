@@ -464,6 +464,7 @@
 ### Fixed
 
 - `sozu top` waits between two snapshots. When nothing had changed on the screen, its loop looked for something to draw without a pause, so on a quiet proxy it kept a processor core busy until the next snapshot.
+- `sozu top` tints the row of a cluster or a backend for four seconds after a transition, as its documentation says. The time was counted in drawn frames instead of snapshots, so the tint was gone after a fifth of a second. A cluster or a backend that leaves the metrics now keeps its row for these four seconds, marked `gone`: its row went away at once, so the tint for a cluster that disappeared was never on the screen.
 
 <!-- changelog-slot:crates-directory -->
 
