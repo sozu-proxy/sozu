@@ -141,6 +141,9 @@ pid_file_path = "/run/sozu/sozu.pid"
 
 # maximum time of inactivity for a frontend socket, in seconds
 # defaults to 60 seconds, can be specified at the listener level
+# On a TCP listener, and after a WebSocket upgrade, front_timeout and back_timeout
+# form one idle timeout: a byte received from either side restarts both, and the
+# shorter one closes the connection
 front_timeout = 900
 
 # maximum time of inactivity for a backend socket, in seconds

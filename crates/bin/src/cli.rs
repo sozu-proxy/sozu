@@ -2191,7 +2191,7 @@ pub enum TcpListenerCmd {
         public_address: Option<SocketAddr>,
         #[clap(
             long = "front-timeout",
-            help = "maximum time of inactivity for a frontend socket, in seconds"
+            help = "maximum time of inactivity for a frontend socket, in seconds. A byte received from either side restarts this timeout and --back-timeout: the shorter of the two closes a connection on which neither side sends"
         )]
         front_timeout: Option<u32>,
         #[clap(

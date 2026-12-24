@@ -679,7 +679,8 @@ message UpdateTcpListenerConfig {
     // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     optional bool expect_proxy = 3;
-    // client inactive time, in seconds
+    // client inactive time, in seconds. See TcpListenerConfig for how it
+    // works with `back_timeout`.
     optional uint32 front_timeout = 4;
     // backend server inactive time, in seconds
     optional uint32 back_timeout = 5;
@@ -1121,7 +1122,9 @@ message TcpListenerConfig {
     // cluster whose `proxy_protocol` is `SEND_HEADER`
     optional SocketAddress public_address = 2;
     required bool expect_proxy = 3 [default = false];
-    // client inactive time, in seconds
+    // client inactive time, in seconds. A byte received from either side
+    // restarts this timeout and `back_timeout`: the shorter of the two closes a
+    // connection on which neither side sends.
     required uint32 front_timeout = 4 [default = 60];
     // backend server inactive time, in seconds
     required uint32 back_timeout = 5 [default = 30];
