@@ -1211,9 +1211,9 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// from the resolver and frozen for the connection lifetime so H2
     /// stream coalescing (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) accepts any
     /// `:authority` covered by the certificate, with RFC 6125 §6.4.3
-    /// wildcard handling. `None` for plaintext listeners or when SNI was
-    /// absent. `Some(empty)` when the default cert was served — every
-    /// `:authority` is rejected. `Arc` so the snapshot is shared across
+    /// wildcard handling. `None` for plaintext listeners, and when no
+    /// certificate covered the SNI: the router then compares `:authority`
+    /// with `tls_server_name`. `Arc` so the snapshot is shared across
     /// every per-stream `HttpContext` without re-allocation.
     pub tls_cert_names: Option<Arc<Vec<String>>>,
     /// Whether this session's listener speaks HTTPS or plaintext HTTP.

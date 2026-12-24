@@ -142,14 +142,21 @@ sessions on this listener continue until they close.
 
 ## 4. Worked Example — `cluster h2 enable|disable`
 
-The `sozu cluster h2 enable | disable` verb toggles
-`Cluster::http2`, the backend-capability hint that drives "should the
-proxy attempt H2 to this cluster's backends". On `feat/h2-mux` Sōzu
-still speaks H1 to backends, so this knob is forward-looking — it does
-NOT gate frontend H2, which is driven entirely by TLS ALPN.
+The `sozu cluster h2 enable | disable` verb sets `Cluster::http2`, the
+protocol Sōzu speaks to the backends of the cluster: cleartext HTTP/2 (h2c,
+by prior knowledge) when it is on, HTTP/1.1 when it is off, the default. It
+applies to the backend connections opened from then on, and the HTTP health
+checks of the cluster follow it too. Every backend of the cluster must speak
+h2c before you enable it: one that speaks HTTP/1.1 only fails the requests
+it is sent. See
+[HTTP/2 backend connections (h2c)](configure.md#http2-backend-connections-h2c).
+
+The setting does not decide what clients speak. An HTTPS listener offers
+HTTP/2 through ALPN (`alpn_protocols`), and an HTTP listener accepts it with
+`h2c_prior_knowledge = true`.
 
 ```bash
-# Mark a cluster as H2-capable on the backend side.
+# Speak HTTP/2 to the backends of a cluster.
 sozu cluster h2 enable --id my-cluster
 
 # Revert.
@@ -177,10 +184,10 @@ two-step query-then-resubmit pattern.
 
 ---
 
-## 5. Behaviours Added on `feat/h2-mux`
+## 5. Behaviours That Came with HTTP/2
 
-These items were introduced during the `feat/h2-mux` branch and are
-documented here as **operational mechanism** — what they do, when they
+These items came with HTTP/2 support and are documented here as
+**operational mechanism** — what they do, when they
 fire, what to monitor — rather than re-stating the per-field reference
 already in `configure.md`.
 

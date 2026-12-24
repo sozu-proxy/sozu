@@ -1918,10 +1918,10 @@ pub enum HttpsListenerCmd {
                help = "Let any peer send this listener a PROXY protocol header again")]
         clear_proxy_protocol_trusted_sources: bool,
         #[clap(long = "strict-sni-binding", action = ArgAction::SetTrue, overrides_with = "no_strict_sni_binding",
-               help = "Require :authority/Host to match the TLS SNI (CWE-346/CWE-444)")]
+               help = "Require :authority/Host to be covered by the certificate served on the connection, wildcards included, or to equal the TLS SNI when no certificate covers it (CWE-346/CWE-444)")]
         strict_sni_binding: bool,
         #[clap(long = "no-strict-sni-binding", action = ArgAction::SetTrue, overrides_with = "strict_sni_binding",
-               help = "Allow :authority/Host to differ from the TLS SNI")]
+               help = "Accept any :authority/Host, whatever the certificate of the connection covers")]
         no_strict_sni_binding: bool,
         #[clap(long = "disable-http11", action = ArgAction::SetTrue, overrides_with = "enable_http11",
                help = "Only accept H2 connections; HTTP/1.1 is dropped at handshake")]

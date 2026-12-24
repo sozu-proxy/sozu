@@ -2541,7 +2541,7 @@ The five RST push sites retrofit to `enqueue_rst`:
   (`h2.rs` — `H2Error::RefusedStream` while
   `H2FloodDetector::refuses_new_streams` holds; `RstOrigin::Local`, one
   glitch once the client acknowledged Sōzu's SETTINGS as for the MCS refusal,
-  and, unlike `refuse_stream_and_discard`, no SETTINGS back-pressure).
+  and, unlike `refuse_stream_and_discard`, not counted for back-pressure).
 
 A refused stream, from either refusal site, is never registered, so
 `enqueue_rst` keeps its id out of `rst_sent`; both sites record it in the

@@ -1059,8 +1059,10 @@ no ALPN extension is still served HTTP/1.1, unless `disable_http11 = true`
 closes its connection (see "Security and protocol settings"). Sōzu logs a
 warning at start for a listener with the first key and not the second.
 
-> **Note:** HTTP/2 is only supported over TLS (HTTPS listeners). Plain HTTP
-> listeners always use HTTP/1.1.
+> **Note:** ALPN belongs to TLS. An HTTP listener serves HTTP/1.1, and with
+> `h2c_prior_knowledge = true` it also serves HTTP/2 to a client that opens the
+> connection with the HTTP/2 preface: see
+> [HTTP/2 over cleartext (h2c) by prior knowledge](#http2-over-cleartext-h2c-by-prior-knowledge).
 
 > **Note**: When using the `fips` crypto provider, CHACHA20_POLY1305 cipher
 > suites are not available. Only AES-GCM suites are FIPS-approved. Sōzu's
@@ -1226,9 +1228,17 @@ groups_list = ["P-256", "P-384"]
 
 ##### Certificates
 
+Sōzu chooses the certificate of a connection by the server name (SNI) the
+client sends. A client that sends none is refused, whatever the configuration,
+and one that asks for a name no certificate covers gets a generated certificate
+(see [A name no certificate covers](#a-name-no-certificate-covers)).
+
 TLS certificates can be configured in two ways:
 
-**1. Default certificate on the HTTPS listener** (without SNI):
+**1. On the HTTPS listener**, for the frontends of that listener that declare
+none of their own. Loading the file copies the certificate, its chain and its
+key to each of them; when every frontend has its own, or the listener has no
+frontend in the file, the one of the listener is never served:
 
 ```toml
 [[listeners]]
@@ -1237,22 +1247,36 @@ address = "0.0.0.0:8443"
 certificate = "/path/to/certificate.pem"
 certificate_chain = "/path/to/chain.pem"
 key = "/path/to/private-key.pem"
-```
 
-**2. Per-frontend certificates** (with SNI, recommended):
-
-```toml
 [clusters.MyCluster]
 protocol = "http"
 frontends = [
-    { address = "0.0.0.0:8443", hostname = "example.com",
-      certificate = "/path/to/example.com.pem",
-      certificate_chain = "/path/to/chain.pem",
-      key = "/path/to/example.com.key" },
+    { address = "0.0.0.0:8443", hostname = "example.com" },
 ]
 backends = [
     { address = "127.0.0.1:8080" }
 ]
+```
+
+**2. On each frontend** (recommended):
+
+```toml
+[[listeners]]
+protocol = "https"
+address = "0.0.0.0:8443"
+
+[clusters.MyCluster]
+protocol = "http"
+backends = [
+    { address = "127.0.0.1:8080" }
+]
+
+[[clusters.MyCluster.frontends]]
+address = "0.0.0.0:8443"
+hostname = "example.com"
+certificate = "/path/to/example.com.pem"
+certificate_chain = "/path/to/chain.pem"
+key = "/path/to/example.com.key"
 ```
 
 Sōzu supports the following certificate and key types:
@@ -3013,7 +3037,7 @@ per-listener with safe compile-time defaults:
 | Parameter                               | Default                 | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | --------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `h2_initial_connection_window`          | 16777216 (16 MiB)       | Connection-level receive window size in bytes (RFC 9113 §6.9.2). Clamped to [65535, 2^31-1]. **Advertised to the peer, not enforced**: it sizes the one-shot `WINDOW_UPDATE(0, …)` grant and the grant-back cadence (one stream-0 `WINDOW_UPDATE` per half window received; a small window makes that hundreds per second at LAN speed, which peers' flood detection may refuse), and raising it raises no bound on inbound DATA. User-space memory is bounded by the buffer pool instead, which refuses one stream with `RST_STREAM(REFUSED_STREAM)` rather than failing the connection. The kernel is not: when Sōzu stops reading a connection, the peer may still send up to min(this window, `h2_max_concurrent_streams` × 65535) octets, about 6.25 MiB at the default 100 streams, which wait in that socket's receive buffer (Sōzu sets no `SO_RCVBUF`; autotuning caps it at `net.ipv4.tcp_rmem[2]`). See `doc/h2_mux_internals.md`, "The advertised connection-level receive window is not enforced" (sozu-proxy/sozu#1488).                  |
-| `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `h2_max_concurrent_streams`             | 100                     | Maximum concurrent H2 streams the proxy accepts (`SETTINGS_MAX_CONCURRENT_STREAMS`). Minimum: 1. A connection that has 1000 streams refused within 60 seconds, by this limit or for want of buffers, is held to half of this limit until it closes, once, with a `warn!`; the client is not told and sees `REFUSED_STREAM` earlier.                                                                                                                                                                                                                        |
 | `h2_stream_shrink_ratio`                | 2                       | Shrink threshold ratio for recycled stream slots, each of which holds two pool buffers. The internal stream Vec is shrunk when `total_slots > active_streams * ratio`, checked when a stream is created and at the end of every pass over the connection; a connection with no stream open keeps `ratio` slots. Minimum: 2. |
 | `h2_max_header_list_size`               | 65536                   | Maximum accumulated HPACK-decoded header list size per request. Sōzu announces it to the peer (`SETTINGS_MAX_HEADER_LIST_SIZE`, RFC 9113 §6.5.2) and refuses a header block that passes it. Accounted as name + value + 32 octets per field, per §6.5.2; the per-field overhead also bounds the field count. The head of a request must also fit in `buffer_size`, which a client is not told: with the default 16393, a request is refused well before 65536.                                                                                                                                                                                                              |
 | `h2_stream_idle_timeout_seconds`        | `max(30, back_timeout)` | Per-stream idle timeout in seconds. An open H2 stream that receives no meaningful application data (non-empty DATA or HEADERS) for this duration is cancelled (`RST_STREAM` / `CANCEL`, or `NO_ERROR` behind a complete response) to defend against slow-multiplex Slowloris. When unset the listener inherits `back_timeout` (floored at 30 s) so streams are not cancelled before the backend socket budget elapses; set explicitly to cap the per-stream deadline below `back_timeout` when under a slow-multiplex attack. Active uploads that trickle DATA frames reset the timer on each frame. The same deadline also governs a second, independent guard: a stream whose buffered response cannot drain because the peer keeps its receive window exhausted (HTTP/2 window-stall / `WINDOW_UPDATE`-drip) is reaped too. That flow-control-stall guard is NOT refreshed by inbound activity, so neither an inbound DATA drip nor a `WINDOW_UPDATE(+1)` drip can keep a window-stalled stream alive: the deadline clears only on a genuinely open send window or once cumulative outbound progress reaches one max DATA frame (16 KiB), so a trickle below that floor ages out and is reaped, while legitimate slow-but-steady transfers (sustaining more than ~0.5 KiB/s at the 30 s default) are unaffected. The guard is bidirectional — it also reaps a stalled request **upload** to a slow H2 backend (returning the client a 502), so raise this timeout if you proxy large uploads to slow H2 backends. A continuously window-blocked peer sustaining less than ~0.5 KiB/s for a full timeout is the one disclosed residual (raise the timeout to tolerate it). |
@@ -3181,7 +3205,7 @@ h2_stream_refusal_percent = 50
 
 | Parameter            | Default | Description                                                                                                                                                                                                            |
 | -------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `strict_sni_binding` | true    | Every HTTP request must have its `:authority` / `Host` covered by a SAN dNSName entry of the certificate served on this TLS session, with RFC 6125 §6.4.3 wildcard handling (CWE-346 / CWE-444). Per RFC 6125 §6.4.4, when the SAN dNSName list is present the Common Name is ignored; CN is only consulted as a fallback identity when the cert omits the SAN extension. Applies to HTTPS listeners only; plaintext listeners never have an SNI to compare against. Default-cert handshakes (rustls fell back to the bundled cert because no SAN matched the SNI) fall back to the legacy SNI exact-match check — pre-fix posture. Misses are answered with 421 Misdirected Request (RFC 9110 §15.5.20). This matches Firefox / Chrome HTTP/2 connection-coalescing semantics (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) — browsers reuse one H2 connection for any origin covered by the served cert. |
+| `strict_sni_binding` | true    | Every HTTP request must have its `:authority` / `Host` covered by a SAN dNSName entry of the certificate served on this TLS session, with RFC 6125 §6.4.3 wildcard handling (CWE-346 / CWE-444). Per RFC 6125 §6.4.4, when the SAN dNSName list is present the Common Name is ignored; CN is only consulted as a fallback identity when the cert omits the SAN extension. Applies to HTTPS listeners only; plaintext listeners never have an SNI to compare against. When no certificate covers the SNI, the client got the generated certificate (see "A name no certificate covers"), and the host must then be the SNI itself. Misses are answered with 421 Misdirected Request (RFC 9110 §15.5.20). This matches Firefox / Chrome HTTP/2 connection-coalescing semantics (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) — browsers reuse one H2 connection for any origin covered by the served cert. |
 | `disable_http11`     | false   | Only accept HTTP/2 connections; clients that do not negotiate `h2` via TLS ALPN (including those that omit ALPN entirely) are dropped at handshake instead of silently downgrading to HTTP/1.1.                        |
 
 _Configuration example:_
@@ -3283,12 +3307,12 @@ makes it a hint the sender need not follow through. Every other trailer field,
 such as `grpc-status`, is forwarded.
 
 Both knobs are runtime-patchable via `UpdateHttpListenerConfig` /
-`UpdateHttpsListenerConfig`. Patches apply immediately to all H1 sessions and to
-**new** H2 connections; **already-open H2 connections continue using the values
-captured at their handshake** (same connection-scoped-capture semantic as
-`strict_sni_binding`). Long-lived H2 connections (CDN-style, mobile keep-alive)
-therefore observe a delayed flag flip — this is the established mux precedent,
-not a new defect.
+`UpdateHttpsListenerConfig`. Each HTTP/2 stream reads them when it opens, so an
+open HTTP/2 connection uses the new values from its next request on. An
+HTTP/1.1 connection reads them once, when it starts: one that is already open
+keeps the old values for all its requests until it closes. Before you rely on
+`elide_x_real_ip` against forged addresses, make sure that the keep-alive
+connections opened before the patch are gone.
 
 The main process records both patched values in its `ConfigState`
 (`ConfigState::update_http_listener` / `ConfigState::update_https_listener`,
@@ -5743,10 +5767,10 @@ the value, but the surprise stays visible in the boot log.
 
 `sozu listener {http,https,tcp} update` patches a live listener **in place**
 without cycling the listening socket. Only the fields you pass are written; all
-others are preserved exactly as they are. Existing sessions continue with their
-configuration snapshot; only new sessions, connections, or TLS handshakes —
-depending on the field — pick up the new values. Use `sozu listener list` to
-inspect current values before patching.
+others are preserved exactly as they are. Depending on the field, the new value
+is used from the next connection, the next TLS handshake or the next HTTP/2
+request on; the tables below say which. Use `sozu listener list` to inspect
+current values before patching.
 
 A patch is **all-or-nothing**. When any field is refused — an invalid
 `sozu_id_header`, an unknown `forwarded_headers` mode or ALPN value, a flood
@@ -5773,9 +5797,12 @@ unchanged, but the main process has already recorded the patch.
 
 ### Updatable fields
 
-Fields are grouped by the earliest point at which a patched value takes effect
-for connections already in progress. All fields apply to new sessions
-immediately after the patch is acknowledged.
+The mutability class of a field is the earliest point at which a patched value
+takes effect for connections already in progress. All fields apply to new
+sessions immediately after the patch is acknowledged. With `next H2 request /
+H1 connection`, an open HTTP/2 connection uses the new value from its next
+request on, while an open HTTP/1.1 connection keeps the old one until it closes
+([When a patch takes effect on traffic already in flight](configure_admin_ops.md#11-when-a-patch-takes-effect-on-traffic-already-in-flight)).
 
 #### HTTP and HTTPS listeners
 
@@ -5784,15 +5811,17 @@ immediately after the patch is acknowledged.
 | `public_address`                          | `SocketAddr`    | session-at-accept    | —                       | Address announced to the backends in `Forwarded` (`by=`), its port in `X-Forwarded-Port`; unset, the listening address                                       |
 | `expect_proxy`                            | `bool`          | session-at-accept    | `false`                 | Enable PROXY protocol v2 on new sessions                                                                                                                     |
 | `proxy_protocol_trusted_sources`          | `string[]`      | session-at-accept    | `[]` (any peer)         | The peers allowed to send the PROXY protocol header; replaced whole, an empty list lets any peer in again. Requires `expect_proxy` (see "Restricting who may send a PROXY protocol header") |
-| `sticky_name`                             | `string`        | session-at-accept    | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
+| `sticky_name`                             | `string`        | next H2 request / H1 connection | `"SOZUBALANCEID"`       | Sticky-session cookie name                                                                                                                                   |
 | `front_timeout`                           | `u32` (seconds) | session-at-accept    | `60`                    | Max idle time on the client socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                 |
 | `back_timeout`                            | `u32` (seconds) | session-at-accept    | `30`                    | Max idle time on the backend socket. After a WebSocket upgrade, the shorter of the two timeouts applies, as on a TCP listener                                |
 | `connect_timeout`                         | `u32` (seconds) | session-at-accept    | `3`                     | Max time to establish a backend connection                                                                                                                   |
 | `request_timeout`                         | `u32` (seconds) | session-at-accept    | `10`                    | Max time to send the head of an HTTP/1.1 request, which its bytes do not push out; also bounds the lingering close of an H1 connection answered before its request was received whole, or ahead of another one (RFC 9112 §9.6), and of an H2 connection after its final GOAWAY(NO_ERROR); one whose final GOAWAY carries an error code lingers at most 1 s and 256 KiB, never longer than this |
-| `http_answers`                            | file paths      | session-at-accept    | built-in defaults       | Listener-default HTTP error bodies (301/401/404/408/413/421/502/503/504/507). Per-cluster `answer_503` overrides are preserved.                              |
-| `sozu_id_header`                          | `string`        | session-at-accept    | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
-| `forwarded_headers`                       | enum            | session-at-accept    | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
-| `elide_client_forwarding_headers`         | `bool`          | session-at-accept    | `false`                 | Remove the client's `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP` and correlation header, and their `_` spellings, instead of trusting them (see "Headers a client sends to pose as a proxy") |
+| `http_answers`                            | file paths      | next H2 request / H1 connection | built-in defaults       | The listener's pages, one `--answer-<status> <path>` flag each: 301, 401, 404, 408, 413, 421, 429, 502, 503, 504 and 507. A client of the command socket can also patch the 400, and every status of the `answers` map. Per-cluster `answer_503` overrides are preserved. |
+| `sozu_id_header`                          | `string`        | next H2 request / H1 connection | `"Sozu-Id"`             | Correlation header name (RFC 9110 §5.1 token; reject empty or containing CR/LF/colon/space)                                                                  |
+| `forwarded_headers`                       | enum            | next H2 request / H1 connection | `both`                  | `both` \| `x_forwarded` \| `rfc7239` \| `none` — forwarding header family added to requests (see "Forwarding headers")                                       |
+| `elide_client_forwarding_headers`         | `bool`          | next H2 request / H1 connection | `false`                 | Remove the client's `X-Forwarded-Proto`, `-Port`, `-Host`, `X-Real-IP` and correlation header, and their `_` spellings, instead of trusting them (see "Headers a client sends to pose as a proxy") |
+| `elide_x_real_ip`                         | `bool`          | next H2 request / H1 connection | `false`          | Remove the client's `X-Real-IP` (see "`X-Real-IP` injection and anti-spoof elision"). Patched through the command socket: `sozu listener http\|https update` has no flag for it |
+| `send_x_real_ip`                          | `bool`          | next H2 request / H1 connection | `false`          | Add an `X-Real-IP` with the address of the client. Patched through the command socket, like `elide_x_real_ip` |
 | `h2_max_rst_stream_per_window`            | `u32` (≥ 1)     | per-connection setup | `2000`                  | RST_STREAM flood cap — CVE-2023-44487, CVE-2019-9514                                                                                                         |
 | `h2_max_ping_per_window`                  | `u32` (≥ 1)     | per-connection setup | `2000`                  | PING flood cap — CVE-2019-9512                                                                                                                               |
 | `h2_max_settings_per_window`              | `u32` (≥ 1)     | per-connection setup | `1000`                  | SETTINGS flood cap — CVE-2019-9515                                                                                                                           |
@@ -5825,7 +5854,7 @@ immediately after the patch is acknowledged.
 | Field                | Type       | Mutability class | Default             | Notes                                                                                                                                     |
 | -------------------- | ---------- | ---------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `alpn_protocols`     | `string[]` | per-handshake    | `["h2","http/1.1"]` | Rebuilds the rustls `ServerConfig`. In-flight handshakes finish on the old config. Pass `--reset-alpn` on the CLI to restore the default. |
-| `strict_sni_binding` | `bool`     | per-handshake    | `true`              | Require `:authority`/`Host` covered by served cert SAN dNSName (RFC 6125 §6.4.3/6.4.4, CWE-346/CWE-444). Default-cert handshakes fall back to legacy SNI exact-match. Miss → 421 (RFC 9110 §15.5.20). |
+| `strict_sni_binding` | `bool`     | next H2 request / H1 connection | `true`              | Require `:authority`/`Host` covered by served cert SAN dNSName (RFC 6125 §6.4.3/6.4.4, CWE-346/CWE-444). When no certificate covers the SNI, the host must be the SNI itself. Miss → 421 (RFC 9110 §15.5.20). |
 | `disable_http11`     | `bool`     | per-handshake    | `false`             | Drop clients that do not negotiate `h2` via ALPN                                                                                          |
 
 The mTLS keys (`client_auth`, `client_ca_certificates`, `client_ca_crls`) change only together, through `client_auth_policy`. That field replaces the mode, the CAs and the CRLs in full, and is sent by `sozu reload` or by a client. The main process validates the new policy before it commits it. The patch travels on `UpdateHttpsListenerWithClientAuth`, which a worker that predates mutual TLS fails. A replacement can lower the policy, down to `none`, and it applies to new handshakes only. See [Refreshing CRLs and CAs](#refreshing-crls-and-cas).
@@ -5897,9 +5926,9 @@ sozu listener http  update -a 0.0.0.0:80   --sozu-id-header "X-Edge-Id"
 sozu listener https update -a 0.0.0.0:8443 --sozu-id-header "X-Edge-Id"
 ```
 
-The new header name takes effect for sessions accepted after the patch.
-Previously accepted sessions continue to inject the old `Sozu-Id` header until
-they close.
+New connections use the new header name at once, and an open HTTP/2 connection
+uses it from its next request on. An HTTP/1.1 connection opened before the patch
+keeps `Sozu-Id` until it closes.
 
 ### Observability
 

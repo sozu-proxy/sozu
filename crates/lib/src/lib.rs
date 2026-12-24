@@ -985,8 +985,9 @@ pub trait L7ListenerHandler {
         protocol::mux::H2ConnectionConfig::default()
     }
 
-    /// Whether requests must have their `:authority` / `Host` exact-match
-    /// the TLS SNI negotiated at handshake (CWE-346 / CWE-444).
+    /// Whether the `:authority` / `Host` of a request must be a name the
+    /// certificate served on its TLS connection covers, or the SNI itself when
+    /// no certificate covered the SNI (CWE-346 / CWE-444).
     ///
     /// Defaults to `true` — the safe setting that closes the
     /// CWE-346 / CWE-444 cross-SNI smuggling vector. Operators can opt

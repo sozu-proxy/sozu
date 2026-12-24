@@ -698,9 +698,9 @@ cipher_list = [
 # To explicitly disable post-quantum key exchange:
 # groups_list = ["x25519", "P-256", "P-384"]
 
-# default certificate and key
-# in case you want to set up TLS without SNI, you can define the default
-# certificate here
+# certificate and key of the frontends of this listener that declare none of
+# their own. They do not serve a client that sends no SNI: Sōzu refuses it
+# whatever is set here (see "Certificates" in doc/configure.md)
 #certificate = "../lib/assets/cert_test.pem"
 #key = "../lib/assets/key_test.pem"
 #certificate_chain = "../lib/assets/certificate_chain.pem"

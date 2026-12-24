@@ -288,12 +288,12 @@ pub const CLIENT_PREFACE_SIZE: usize = 24 + parser::FRAME_HEADER_SIZE;
 const FC_STALL_CLEAR_FLOOR: usize = 16 * 1024;
 
 /// RFC 9113 §5.1.2: threshold of `REFUSED_STREAM` emissions per
-/// [`BACKPRESSURE_WINDOW_DURATION`] that triggers back-pressure — at this
-/// point we halve the advertised `SETTINGS_MAX_CONCURRENT_STREAMS` so the
-/// peer throttles its request rate instead of paying the RST round-trip for
-/// every new stream.
+/// [`BACKPRESSURE_WINDOW_DURATION`] at which the connection's own stream limit
+/// is halved ([`ConnectionH2::apply_mcs_backpressure`]). The peer is not told:
+/// it learns the lower limit from the `REFUSED_STREAM` of the streams it opens
+/// beyond it, which RFC 9113 §8.7 lets it retry.
 const BACKPRESSURE_REFUSAL_THRESHOLD: u32 = 1000;
-/// Sliding window used to detect refusal bursts for SETTINGS back-pressure.
+/// Window over which the refusals of a connection are counted.
 const BACKPRESSURE_WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Default stream Vec shrink ratio: shrink when total > active * ratio.
@@ -949,17 +949,17 @@ pub struct ConnectionH2 {
     pub stream_idle_timeout: std::time::Duration,
     /// RFC 9113 §5.1.2 back-pressure: count of stream refusals
     /// (REFUSED_STREAM emitted via [`Self::refuse_stream_and_discard`]) within
-    /// the current back-pressure window. When the count exceeds
+    /// the current back-pressure window. When the count reaches
     /// [`BACKPRESSURE_REFUSAL_THRESHOLD`] inside one
-    /// [`BACKPRESSURE_WINDOW_DURATION`] we halve the advertised
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS` to signal the peer to slow down.
+    /// [`BACKPRESSURE_WINDOW_DURATION`], the stream limit enforced on this
+    /// connection is halved, see [`Self::apply_mcs_backpressure`].
     refuse_count_window: u32,
     /// Start timestamp for the current back-pressure window.
     refuse_window_start: Instant,
     /// Set once we have halved `local_settings.settings_max_concurrent_streams`
-    /// in response to a refusal burst. Prevents the cap from collapsing to 0
-    /// on sustained abuse — a single halving per connection is sufficient to
-    /// signal back-pressure; further bursts trigger `EnhanceYourCalm`.
+    /// in response to a refusal burst, so that sustained refusals do not bring
+    /// the limit down to 0: it is halved once per connection. What ends a
+    /// connection that keeps opening refused streams is the glitch budget.
     mcs_backpressure_applied: bool,
     /// First and last client stream ids of the latest run of streams refused
     /// under flood pressure (`H2FloodDetector::refuses_new_streams`,
@@ -2524,9 +2524,9 @@ impl ConnectionH2 {
                         // peer acknowledged our SETTINGS: the glitch budget is
                         // what bounds a peer that keeps opening streams it is
                         // refused. It feeds no other flood counter —
-                        // `RstOrigin::Local`, and no SETTINGS back-pressure,
-                        // which would halve MAX_CONCURRENT_STREAMS for the
-                        // rest of the connection over a state that decays. A
+                        // `RstOrigin::Local`, and not counted for back-pressure,
+                        // which would halve the stream limit for the rest
+                        // of the connection over a state that decays. A
                         // client that reset a refused stream gets no more
                         // refusals (`Self::flood_refusal_ignored`).
                         if !self.flood_refusal_ignored
@@ -5964,11 +5964,11 @@ impl ConnectionH2 {
     /// Queues the RST_STREAM for the writable path (can't write to kawa.storage
     /// here because it is needed to discard the HEADERS payload).
     ///
-    /// Also applies SETTINGS back-pressure per RFC 9113 §5.1.2: if refusals
-    /// burst past [`BACKPRESSURE_REFUSAL_THRESHOLD`] within
-    /// [`BACKPRESSURE_WINDOW_DURATION`], the advertised
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS` is halved via
-    /// [`Self::apply_mcs_backpressure`].
+    /// Also counts the refusal ([`Self::record_refusal_for_backpressure`]):
+    /// [`BACKPRESSURE_REFUSAL_THRESHOLD`] of them within
+    /// [`BACKPRESSURE_WINDOW_DURATION`] halve the stream limit enforced on
+    /// this connection, which is not announced to the peer
+    /// ([`Self::apply_mcs_backpressure`]).
     ///
     /// `discarded` is stashed in [`Self::discarded_field_block`] for the
     /// `H2State::Discard` arm of [`Self::handle_read`] to consume — see
@@ -6106,15 +6106,15 @@ impl ConnectionH2 {
         self.discard_frame_payload(header)
     }
 
-    /// RFC 9113 §5.1.2 SETTINGS back-pressure bookkeeping.
+    /// RFC 9113 §5.1.2 back-pressure bookkeeping.
     ///
     /// Increments the refusal counter for the current back-pressure window
-    /// and, when the burst threshold is crossed, halves the advertised
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS`. Further halving attempts in the
+    /// and, when the burst threshold is reached, halves the stream limit
+    /// enforced on this connection. Further halving attempts in the
     /// same connection are suppressed by [`Self::mcs_backpressure_applied`]
-    /// so sustained abuse does not collapse the cap to zero — callers can
-    /// still promote the situation to `EnhanceYourCalm` via the flood
-    /// detector.
+    /// so sustained abuse does not collapse the limit to zero. A refusal over
+    /// the limit also counts as a glitch once the peer acknowledged our
+    /// SETTINGS, so the flood detector can still end the connection.
     fn record_refusal_for_backpressure(&mut self) {
         if self.now.saturating_duration_since(self.refuse_window_start)
             >= BACKPRESSURE_WINDOW_DURATION
@@ -6130,20 +6130,20 @@ impl ConnectionH2 {
         }
     }
 
-    /// Halve the advertised `SETTINGS_MAX_CONCURRENT_STREAMS` and mark the
-    /// back-pressure state as applied. The new value takes effect locally
-    /// immediately — subsequent stream-open checks in `handle_header_state`
-    /// compare `self.stream_table.streams().len()` against this reduced cap, so the peer
-    /// starts receiving `REFUSED_STREAM` earlier. A full SETTINGS re-send on
-    /// the wire is deferred until we have a mid-connection SETTINGS queue
-    /// (the existing path in `handle_preface_state` only fires during the
-    /// handshake); this is noted in the task log as a minimal first step.
+    /// Halve the stream limit enforced on this connection, for the rest of its
+    /// life, and mark the back-pressure state as applied. The check of
+    /// [`Self::handle_header_state`] compares the open streams with the lower
+    /// limit from the next HEADERS frame on, so the peer receives
+    /// `REFUSED_STREAM` earlier, which RFC 9113 §8.7 lets it retry. No SETTINGS
+    /// frame announces the lower limit: that would take a queue for a frame in
+    /// the middle of the connection, and the tracking of a second
+    /// acknowledgement in [`Self::settings_sent_at`].
     fn apply_mcs_backpressure(&mut self) {
         let previous = self.local_settings.settings_max_concurrent_streams;
         let reduced = (previous / 2).max(1);
         warn!(
-            "{} H2 SETTINGS back-pressure: refusals={} in {}s — halving \
-             SETTINGS_MAX_CONCURRENT_STREAMS {} -> {}",
+            "{} H2 back-pressure: refusals={} in {}s, halving the stream limit enforced \
+             on this connection {} -> {} (not announced to the peer)",
             log_context!(self),
             self.refuse_count_window,
             BACKPRESSURE_WINDOW_DURATION.as_secs(),
@@ -16984,6 +16984,38 @@ pub(super) mod tests {
             advertised,
             "MAX_CONCURRENT_STREAMS must be untouched when no burst occurred"
         );
+    }
+
+    /// A burst of refusals halves the stream limit enforced on the connection,
+    /// once, and no frame tells the peer.
+    ///
+    /// To SEE THIS RED: in `record_refusal_for_backpressure`, drop the
+    /// `!self.mcs_backpressure_applied` condition. The second burst then halves
+    /// the limit again.
+    #[test]
+    fn a_burst_of_refusals_halves_the_enforced_stream_limit_once_without_a_frame() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let (mut connection, _peer) = test_h2_connection(&pool, None);
+        let core = &mut connection.core;
+        let announced = core.local_settings.settings_max_concurrent_streams;
+        assert!(announced >= 4, "premise: a limit that can be halved twice");
+
+        for burst in 1..=2 {
+            for _ in 0..BACKPRESSURE_REFUSAL_THRESHOLD {
+                core.record_refusal_for_backpressure();
+            }
+            assert!(core.mcs_backpressure_applied);
+            assert_eq!(
+                core.local_settings.settings_max_concurrent_streams,
+                announced / 2,
+                "after burst {burst}"
+            );
+            assert!(
+                core.output.is_empty() && core.settings_sent_at.is_none(),
+                "no SETTINGS frame announces the lower limit"
+            );
+            core.now += BACKPRESSURE_WINDOW_DURATION;
+        }
     }
 
     /// The RFC 9113 §6.5 SETTINGS-ACK deadline is evaluated against

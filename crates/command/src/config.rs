@@ -1313,10 +1313,10 @@ pub struct ListenerBuilder {
     /// load balancer only. See [`crate::trusted_sources`]. Not supported on
     /// UDP listeners.
     pub proxy_protocol_trusted_sources: Option<Vec<String>>,
-    /// When true, every HTTP request served on this listener must have its
-    /// `:authority` / `Host` host exact-match the TLS SNI negotiated at
-    /// handshake (CWE-346 / CWE-444). Applies to HTTPS listeners only;
-    /// plaintext HTTP listeners never have an SNI to compare against.
+    /// When true, the `:authority` / `Host` of every HTTP request served on
+    /// this listener must be a name the certificate of its TLS connection
+    /// covers, wildcards included, or the SNI itself when no certificate
+    /// covers the SNI (CWE-346 / CWE-444). Applies to HTTPS listeners only.
     /// Default: true.
     pub strict_sni_binding: Option<bool>,
     /// When true, this HTTPS listener only accepts HTTP/2 connections;
@@ -8283,12 +8283,22 @@ mod tests {
     fn the_documented_configuration_examples_load() {
         let dir = tempfile::tempdir().expect("tempdir");
         let files = dir.path().to_str().expect("utf-8 path");
+        let copy = |asset: &str, name: &str| {
+            std::fs::copy(format!("../lib/assets/{asset}"), dir.path().join(name))
+                .unwrap_or_else(|error| panic!("copy {asset} to {name}: {error}"));
+        };
+        copy("certificate.pem", "certificate.pem");
+        copy("certificate_chain.pem", "chain.pem");
+        copy("key.pem", "private-key.pem");
+        copy("certificate.pem", "example.com.pem");
+        copy("key.pem", "example.com.key");
         for name in ["my-404-answer.http", "my-503-answer.http"] {
             std::fs::write(dir.path().join(name), name).expect("write an answer page");
         }
 
         for (heading, examples) in [
             ("#### Options specific to HTTP and HTTPS listeners", 2),
+            ("##### Certificates", 2),
             ("### Clusters", 1),
             ("## PROXY Protocol", 4),
         ] {

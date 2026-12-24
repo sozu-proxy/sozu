@@ -746,14 +746,15 @@ pub struct HttpContext {
     /// from the resolver and frozen for the connection lifetime so H2
     /// stream coalescing (RFC 7540 §9.1.1 / RFC 9113 §9.1.1) accepts any
     /// `:authority` covered by the certificate, with RFC 6125 §6.4.3
-    /// wildcard handling. `None` for plaintext listeners or when SNI was
-    /// absent (router falls back to the legacy exact-match predicate).
-    /// `Some(empty)` when the default cert was served — every
-    /// `:authority` is rejected. `Arc` so the snapshot is shared across
+    /// wildcard handling. `None` for plaintext listeners, and when no
+    /// certificate covered the SNI and the generated one was served: the
+    /// router then compares the authority with `tls_server_name` itself.
+    /// Never `Some` of an empty list. `Arc` so the snapshot is shared across
     /// every per-stream `HttpContext` without re-allocation.
     pub tls_cert_names: Option<Arc<Vec<String>>>,
-    /// Whether the router must reject this request when `tls_server_name`
-    /// does not exact-match its authority (CWE-346 / CWE-444). Mirrors
+    /// Whether the router must reject this request when its authority is
+    /// covered by neither `tls_cert_names` nor, when that is `None`,
+    /// `tls_server_name` (CWE-346 / CWE-444). Mirrors
     /// `HttpsListenerConfig::strict_sni_binding`. Set from the mux
     /// `Context` at stream creation time (see `Context::create_stream`).
     /// Plaintext listeners still never hit the check because

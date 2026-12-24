@@ -1399,12 +1399,12 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
         // user-visible bug this predicate fixes (RFC 9110 §15.5.20).
         //
         // Plaintext listeners bypass the check (SNI is always `None`).
-        // Connections where SNI was sent but no cert matched (rustls served
-        // the default cert) carry `Some(empty)` SAN snapshot, so every
-        // authority is rejected — Sōzu is not authoritative for any name.
-        // Connections with no SNI fall back to the legacy exact-SNI match
-        // predicate (`authority_matches_sni`) for parity with pre-fix
-        // behaviour on the pathological "no SNI" case.
+        // A connection whose SNI no certificate covers was served the generated
+        // one and carries no SAN snapshot (`tls_cert_names` is `None`): the
+        // authority must then be the SNI itself (`authority_matches_sni`). A
+        // TLS connection without SNI skips the check like a plaintext one, but
+        // the certificate resolver refuses such a handshake, so it never gets
+        // here.
         // Operators may opt out per-listener via
         // `HttpsListenerConfig::strict_sni_binding = false`.
         if let Some(sni) = context
@@ -1428,15 +1428,10 @@ impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
                     // value after the matcher's port-strip + ASCII case
                     // folding. Same-name requests are the common
                     // non-coalesced path; do not pollute the counter or
-                    // logs with them. The ALPN=`h2` gate is a defensive
-                    // guard, not load-bearing under current invariants —
-                    // every request reaching `route_from_request` on an
-                    // HTTPS listener with `tls_cert_names` populated has
-                    // already gone through the H2 mux (ALPN=h2 by
-                    // construction). Kept explicit so a future routing
-                    // refactor that funnels H1 keep-alive through the
-                    // same predicate doesn't silently double-count
-                    // sequential `Host:` reuse as "coalescing".
+                    // logs with them. The ALPN=`h2` gate leaves out the
+                    // requests of an HTTP/1.1 connection, which are routed
+                    // here too: a second `Host:` on a keep-alive connection
+                    // is not coalescing.
                     if !authority_matches_sni(host, sni) && context.tls_alpn == Some("h2") {
                         incr!(names::h2::COALESCING_ACCEPTED);
                         log_coalescing_accepted(context, host, sni, matched_name);
@@ -2408,8 +2403,9 @@ fn strip_authority_port(authority: &str) -> &str {
 ///     and only when that label is non-empty: it does NOT match the apex,
 ///     does NOT cross dots, and embedded wildcards (`foo.*.example.com`,
 ///     `*foo.example.com`) are forbidden.
-///   * Empty `names` ⇒ `None` (default-cert path — Sōzu is not
-///     authoritative for any name).
+///   * Empty `names` ⇒ `None`. No connection carries an empty snapshot:
+///     `HttpsSession::upgrade_handshake` (`crates/lib/src/https.rs`) stores
+///     `None` instead, and the caller then compares with the SNI.
 pub(crate) fn authority_matched_cert_name<'a>(
     authority: &str,
     names: &'a [String],
@@ -4866,6 +4862,104 @@ mod tests {
         }
     }
 
+    /// What `strict_sni_binding` compares the authority with: the names of the
+    /// certificate the connection was served, or the SNI itself when no
+    /// certificate covered it (`tls_cert_names` is `None`, see
+    /// `HttpsSession::upgrade_handshake` in `crates/lib/src/https.rs`).
+    ///
+    /// To SEE THIS RED: in `Router::route_from_request`, make the `None` arm of
+    /// the match on `tls_cert_names` answer `None`. The request for the SNI
+    /// itself is then refused.
+    #[test]
+    fn the_authority_is_held_to_the_certificate_or_else_to_the_sni() {
+        const SNI: &str = "a.example.com";
+        const OTHER: &str = "b.example.com";
+        let port = crate::testing::provide_port();
+        let address = SocketAddress::new_v4(127, 0, 0, 1, port);
+        let config = ListenerBuilder::new_http(address)
+            .to_http(None)
+            .expect("test http listener config must build");
+        let parts = crate::testing::prebuild_server(10, 16_384, false)
+            .expect("test server parts must build");
+        let pool = parts.pool.clone();
+        let mut proxy = HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let token = mio::Token(0);
+        proxy
+            .add_listener(config, token)
+            .expect("test listener must register");
+        for hostname in [SNI, OTHER] {
+            proxy
+                .add_http_frontend(RequestHttpFrontend {
+                    cluster_id: Some("cluster-sni".to_owned()),
+                    address,
+                    hostname: hostname.to_owned(),
+                    path: PathRule::prefix("/".to_owned()),
+                    position: RulePosition::Tree.into(),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|error| panic!("{hostname} must register: {error}"));
+        }
+        let listener = proxy
+            .get_listener(&token)
+            .expect("the registered listener must be reachable");
+        let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(proxy));
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+
+        for (certificate_names, authority, routed) in [
+            (None, SNI, true),
+            (None, OTHER, false),
+            (Some(vec!["*.example.com".to_owned()]), OTHER, true),
+            (Some(vec![SNI.to_owned()]), OTHER, false),
+        ] {
+            let mut context = HttpContext::new(
+                rusty_ulid::Ulid::generate(),
+                rusty_ulid::Ulid::generate(),
+                crate::Protocol::HTTPS,
+                "127.0.0.1:443"
+                    .parse()
+                    .expect("test public address must parse"),
+                None,
+                "SOZUBALANCEID".to_owned(),
+                "Sozu-Id".to_owned(),
+                false,
+                false,
+            );
+            context.authority = Some(authority.to_owned());
+            context.path = Some("/".to_owned());
+            context.method = Some(Method::Get);
+            context.tls_server_name = Some(SNI.to_owned());
+            context.tls_cert_names = certificate_names.clone().map(std::sync::Arc::new);
+            assert!(
+                context.strict_sni_binding,
+                "the binding is on unless the listener turns it off"
+            );
+            let mut stream = Stream::new(
+                &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+                context,
+                crate::protocol::mux::test_support::test_answers(),
+                65_535,
+            )
+            .expect("test stream must check out its buffers");
+            let split = &mut stream;
+            let proxy_ref = proxy.borrow();
+            let view = RoutingView::new(proxy_ref.clusters(), proxy_ref.kind());
+            let result =
+                router.route_from_request(&mut split.context, &mut split.front, &listener, &view);
+            let case = format!("SNI {SNI}, certificate {certificate_names:?}, host {authority}");
+            if routed {
+                assert!(result.is_ok(), "{case}: must route, got {result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::RetrieveClusterError::SniAuthorityMismatch { .. })
+                    ),
+                    "{case}: must be refused, got {result:?}"
+                );
+            }
+        }
+    }
+
     // Asserts on `debug!` output: gate on the same condition that compiles it in.
     #[cfg(any(debug_assertions, feature = "logs-debug", feature = "logs-trace"))]
     #[test]
@@ -5143,8 +5237,9 @@ mod authority_matched_cert_name_tests {
 
     #[test]
     fn cert_name_reject_empty_names() {
-        // Empty snapshot = default cert served = Sōzu is not
-        // authoritative for any name; every authority must miss.
+        // No connection carries an empty snapshot (a handshake that matched
+        // no certificate stores `None`). Refused all the same: an empty list
+        // covers no name.
         assert_eq!(authority_matched_cert_name("example.com", &[]), None);
     }
 
