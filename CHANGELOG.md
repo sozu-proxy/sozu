@@ -491,6 +491,10 @@
 
 <!-- changelog-slot:connectors-settings -->
 
+### Changed
+
+- `http_access_requests_duration` of `sozu-pulsar-connector` and `sozu-pki-connector` is in microseconds, as that of `sozu-prometheus-connector` already is, and its help text says so in the three. It was in milliseconds, rounded down at each request, and these two servers answer in less than one: the counter stayed near 0. A query that reads the counter of either connector as milliseconds has to divide it by 1000.
+
 ### Fixed
 
 - Sōzu starts with `-c config.toml` and `command_socket = "sozu.sock"`, run from the directory of the file. With neither path naming a directory, Sōzu looked for the socket in a directory with an empty name and stopped with `Could not canonicalize path "": No such file or directory`; `./config.toml` or `./sozu.sock` worked. `events_socket` is resolved the same way.

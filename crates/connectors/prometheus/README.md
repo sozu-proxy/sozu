@@ -68,8 +68,9 @@ therefore never lets HTTP requests decide how many queries Sōzu receives:
   up before the answer, which neither cancels the query nor starts another.
 - **One query per `metrics-cache-ttl-seconds`** (default 5). A request that
   arrives less than that after a query completed is answered with its outcome,
-  a failure included. The connector's own metrics (`http_access_requests_*`,
-  `sozu_metrics_queries_count`) are read at each request and are never cached.
+  a failure included. The connector's own metrics (`http_access_requests_count`,
+  `http_access_requests_duration` in microseconds, `sozu_metrics_queries_count`)
+  are read at each request and are never cached.
 
 A Prometheus server that scrapes less often than the time to live, which is
 the case of every usual scrape interval, always gets metrics queried for it.

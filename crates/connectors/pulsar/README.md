@@ -87,6 +87,10 @@ proxy_manager_request_emitted{kind="LoadState"} 5
 proxy_manager_request_emitted{kind="Status"} 14
 ```
 
+`http_access_requests_count` and `http_access_requests_duration` are the number
+of requests that this HTTP server answered and the time they took, in
+microseconds, for each method and status.
+
 Be sure to set the value of `metrics_address` in `config.toml`.
 
 ## Configure

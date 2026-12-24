@@ -44,6 +44,13 @@ An `options.json` beside a certificate, a list of TLS versions, has no effect:
 the TLS versions are those of the HTTPS listener (`tls_versions` in the
 configuration of Sōzu). The connector warns of it when it sends the certificate.
 
+## Metrics
+
+The connector serves `/metrics`, in the Prometheus format, on
+`listening-address`. `http_access_requests_count` and `http_access_requests_duration` are the number
+of requests that this HTTP server answered and the time they took, in
+microseconds, for each method and status.
+
 ## Usage
 
 Once you have installed the `sozu-pki-connector` and followed the configuration indication,
