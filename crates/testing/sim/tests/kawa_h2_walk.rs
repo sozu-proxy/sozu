@@ -1435,13 +1435,20 @@ impl Proxy {
             self.give_up(at, H2Error::ProtocolError, cx);
             return;
         }
+        let room = kawa.storage.available_space();
         if stream.answers_head && size > 0 {
             sometimes!(true, DISCARDED);
-            let room = kawa.storage.available_space();
             discard_data(kawa, length);
-            assert_eq!(kawa.storage.available_space(), room + length, "its room");
         } else {
             push_data(kawa, data.payload.clone(), length);
+        }
+        if stream.answers_head || size == 0 {
+            // Nothing of it is kept, and an empty buffer has all its room.
+            let room = match kawa.storage.is_empty() {
+                true => kawa.storage.capacity(),
+                false => room + length,
+            };
+            assert_eq!(kawa.storage.available_space(), room, "its room");
         }
         if data.end_stream {
             end_body(kawa);
