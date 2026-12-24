@@ -805,10 +805,11 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// The main has handled the close of this worker's command channel at
     /// least once (`Server::handle_worker_close`,
     /// `crates/bin/src/command/server/workers.rs`).
-    /// The poll keeps reporting a closed channel, readable and hung up, until
-    /// the worker has exited, and each report runs the close again: only the
-    /// first one is logged at `info`. Never part of a snapshot: a main started
-    /// by an upgrade logs the first close it sees itself.
+    /// The poll can report a closed channel, readable and hung up, several times
+    /// before the worker has exited, and each report runs the close again: only
+    /// the first one is logged at `info`, and shuts the channel down. Never part
+    /// of a snapshot: a main started by an upgrade logs the first close it sees
+    /// itself.
     pub(super) channel_close_handled: bool,
     pub token: Token,
 }

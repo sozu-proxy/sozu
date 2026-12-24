@@ -85,6 +85,12 @@
 
 - `sozu cluster list` no longer marks a cluster as desynchronized once its last backend, or its last TCP frontend, was removed and another worker started since. The two workers had the same configuration, but the older one kept an empty list where the newer one had none, and the comparison counted that list.
 
+<!-- changelog-slot:closed-channel-loop -->
+
+### Fixed
+
+- After `sozu upgrade`, the main process no longer keeps a core busy while the replaced workers exit. It shut the command channel of such a worker down each time the poll reported the end of that channel, and each shutdown made one more report. While one worker took a second to exit, the main process went 30,000 times around its event loop; it now looks ten times a second.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

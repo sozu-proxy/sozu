@@ -54,6 +54,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The main process sleeps while the workers that an upgrade replaced exit"
+tests = []
+gap = "The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix."
+
+[[behaviour]]
 name = "The snapshot is bounded, authenticated by its frame, and wiped on both sides"
 tests = ["sozu::upgrade::tests::*", "main_upgrade_v3_memory_e2e::*"]
 

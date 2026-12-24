@@ -752,10 +752,10 @@ impl Server {
     /// A closed command channel normally fences its worker. A retained
     /// replacement that may be serving sees EOF and stays tracked until exit.
     ///
-    /// Called again each time the poll reports the closed channel, which it
-    /// does until the worker has exited: every call runs in full, since a
-    /// later one can be the one that observes the exit, but only the first is
-    /// logged at `info` (`WorkerSession::channel_close_handled`,
+    /// Called again each time the poll reports the closed channel: a later call
+    /// can be the one that observes the exit. Only the first one is logged at
+    /// `info` and ends the main's side of the channel
+    /// (`WorkerSession::channel_close_handled`,
     /// `crates/bin/src/command/sessions.rs`).
     pub fn handle_worker_close(&mut self, token: &Token) {
         let Some(worker) = self.workers.get_mut(token) else {
@@ -763,14 +763,14 @@ impl Server {
             return;
         };
         let worker_id = worker.id;
-        if worker.channel_close_handled {
+        let first_report = !std::mem::replace(&mut worker.channel_close_handled, true);
+        if first_report {
+            info!("closing session of worker {}", worker_id);
+        } else {
             trace!(
                 "command channel of worker {} reported closed again",
                 worker_id
             );
-        } else {
-            info!("closing session of worker {}", worker_id);
-            worker.channel_close_handled = true;
         }
         trace!("closing worker session {:?}", worker);
 
@@ -785,7 +785,9 @@ impl Server {
             .expect("the stopped session is retained");
         // Main can see EOF after a peer half-close while the worker can still
         // read. End that direction too so the worker can exit on command EOF.
-        if let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
+        // Once: a shutdown wakes the poll that watches this socket, so one per
+        // report would keep the loop from sleeping until the worker has exited.
+        if first_report && let Err(error) = worker.channel.sock.shutdown(Shutdown::Both) {
             debug!(
                 "could not close the command link of worker {}: {}",
                 worker.id, error
@@ -1505,11 +1507,16 @@ impl CommandHub {
 
 #[cfg(test)]
 mod tests {
+    use mio::net::UnixStream;
     use nix::unistd::Pid;
-    use sozu_command_lib::config::Config;
+    use sozu_command_lib::{
+        config::Config,
+        proto::command::{Cluster, request::RequestType},
+    };
 
     use super::*;
     use crate::command::{
+        server::REAP_POLL_INTERVAL,
         system::tests::{WORKER_PID, scripted_hub},
         tasks::DefaultGatherer,
     };
@@ -1585,6 +1592,68 @@ mod tests {
         assert!(hub.workers.is_empty() && hub.task_table.is_empty());
         assert!(hub.startup_workers.is_empty());
         assert_eq!(hub.workers_to_spawn(), 1);
+    }
+
+    /// A process can take a while to end after its command channel has closed. The
+    /// main process looks at it ten times a second, and sleeps in between.
+    ///
+    /// TO SEE THIS RED: shut the channel down at each report in
+    /// `Server::handle_worker_close`. Each shutdown is one more event, and ends the
+    /// next wait of the loop at once.
+    #[test]
+    fn the_loop_sleeps_while_a_worker_that_closed_its_channel_exits() {
+        const TURNS: u32 = 20;
+
+        let (system, mut hub) = scripted_hub(one_worker());
+        hub.launch_new_worker(None)
+            .expect("the system launches a worker");
+        drop(system.launched.borrow_mut().pop());
+        let closed_at = system.now();
+        for _ in 0..TURNS {
+            assert!(hub.turn().is_continue());
+        }
+        assert_eq!(*system.killed.borrow(), [WORKER_PID]);
+        // The first turns read the end of the channel, then the event of the
+        // shutdown that answers it.
+        let slept = system.now() - closed_at;
+        assert!(slept >= (TURNS - 3) * REAP_POLL_INTERVAL, "{slept:?}");
+
+        system.status.set(exited());
+        assert!(hub.turn().is_continue());
+        assert!(hub.turn().is_continue());
+        assert_eq!(system.launched.borrow().len(), 1, "it is replaced");
+    }
+
+    /// A worker can exit while the loop sleeps. The next order is judged on what is
+    /// true when it is read: it is refused only as long as the process may run.
+    ///
+    /// TO SEE THIS RED: in `Server::handle_client_request`
+    /// (`crates/bin/src/command/requests.rs`), delete the call of
+    /// `Server::observe_unconfirmed_stopped_workers`.
+    #[test]
+    fn an_order_is_not_refused_for_a_worker_that_has_just_exited() {
+        let (system, mut hub) = scripted_hub(one_worker());
+        let (_peer, accepted) = UnixStream::pair().expect("a client");
+        hub.register_client(accepted);
+        let client = hub.only_client_token();
+        let worker = hub
+            .launch_new_worker(None)
+            .expect("the system launches a worker");
+        let (id, token) = (worker.id, worker.token);
+        hub.on_worker_channel_closed(&token, id);
+
+        let mut order = |cluster_id: &str| {
+            let cluster = Cluster {
+                cluster_id: cluster_id.to_owned(),
+                ..Cluster::default()
+            };
+            let (server, client) = hub.get_client_mut(&client).expect("the client");
+            server.handle_client_request(client, RequestType::AddCluster(cluster).into());
+            hub.state.clusters.len()
+        };
+        assert_eq!(order("refused"), 0, "the worker may still run");
+        system.status.set(exited());
+        assert_eq!(order("accepted"), 1);
     }
 
     /// The session of a dead worker stays until the transfer of its listeners

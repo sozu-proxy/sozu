@@ -130,7 +130,11 @@ turn:
   main opens a pidfd while it still owns the waitable child. After a main
   upgrade, readiness on the transferred pidfd proves exit of the same
   process. The loop checks pending exit observations at most every 100 ms
-  and releases the worker's slot on proof. `ECHILD` retires an owned child's
+  and releases the worker's slot on proof. It sleeps in between: it shuts the
+  command channel of that worker down once (`Server::handle_worker_close`),
+  since each shutdown is one more event of the poll. An order that a client
+  sends in between is judged on one more check
+  (`Server::handle_client_request`). `ECHILD` retires an owned child's
   numeric wait target without proving exit. The inherited PID is for reporting.
   Until proof arrives, the session remains visible in `ListWorkers` and
   fleet-wide changes and main upgrades are refused. An inherited worker

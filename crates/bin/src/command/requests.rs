@@ -714,6 +714,9 @@ impl Server {
             return ClientRequestOutcome::UpgradeMain;
         }
 
+        // A worker can have exited while the loop slept: an order is not refused
+        // for an exit that can be proven now.
+        self.observe_unconfirmed_stopped_workers();
         // Reject changes to state owned by an in-flight operation before dispatch.
         if super::protected::refuse_while_busy(self, client, &request_type) {
             return ClientRequestOutcome::Continue;
