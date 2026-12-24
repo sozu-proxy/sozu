@@ -6,7 +6,6 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
-    convert::Infallible,
     io::{self, ErrorKind},
     net::SocketAddr,
     rc::Rc,
@@ -22,11 +21,13 @@ use crate::exchange::{Answer, Reply, Request, Truth};
 /// answer has. What arrives together is cut by the backend, not by the buffers.
 const ROOM: usize = 1 << 16;
 
-/// Where a probe connects to.
+/// Where a probe goes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Endpoint {
     Tcp(SocketAddr),
     Unix(String),
+    /// Where a backend takes datagrams.
+    Udp(SocketAddr),
 }
 
 /// What a backend does with the connections it gets.
@@ -75,6 +76,11 @@ impl Behaviour {
             Behaviour::Refuses | Behaviour::Unreachable | Behaviour::NoRoute
         )
     }
+
+    /// Whether this backend replies to a datagram.
+    pub fn replies(self) -> bool {
+        self.accepts() && self != Behaviour::Mute
+    }
 }
 
 /// How a connection request ends.
@@ -85,6 +91,8 @@ enum Opening {
     Ignored,
     /// It fails before it is sent.
     Impossible,
+    /// The system lets a datagram socket open, and sends nothing on it.
+    Unsent,
     /// The event loop cannot watch one more connection.
     Unwatched,
 }
@@ -141,8 +149,10 @@ impl Plan {
             Behaviour::Mute => plan.farewells.clear(),
             Behaviour::Refuses => plan.opening = Opening::Refused,
             Behaviour::Unreachable => plan.opening = Opening::Ignored,
-            Behaviour::NoRoute if rng.chance(1, 2) => plan.opening = Opening::Impossible,
-            Behaviour::NoRoute => plan.opening = Opening::Unwatched,
+            Behaviour::NoRoute => {
+                let openings = [Opening::Impossible, Opening::Unsent, Opening::Unwatched];
+                plan.opening = *rng.pick(&openings).expect("not empty");
+            }
             Behaviour::Erratic => {
                 let behaviour = *rng.pick(STEADY).expect("not empty");
                 return Plan::draw(behaviour, rng);
@@ -152,15 +162,31 @@ impl Plan {
     }
 }
 
-/// One connection, from the moment a probe asks for it.
+/// The probe's end of a connection.
+#[derive(Debug)]
+enum Socket {
+    /// It could not even be asked for.
+    Missing,
+    Stream(ConnectionId),
+    Datagram {
+        token: Option<Token>,
+        /// The event loop was not told of what came.
+        is_news: bool,
+        /// The probe did not take it.
+        is_unread: bool,
+    },
+}
+
+/// One connection, from the moment a probe asks for it, or a socket that only
+/// exchanges datagrams with one backend.
 #[derive(Debug)]
 pub struct Connection {
     pub endpoint: Endpoint,
-    /// `None` when it could not even be asked for.
-    id: Option<ConnectionId>,
+    socket: Socket,
     /// Whether the probe still holds it.
     pub open: bool,
-    /// Whether the backend accepted it. `None` until that is known.
+    /// Whether the backend accepted it, or replied to the datagram. `None` until
+    /// that is known.
     pub accepted: Option<bool>,
     /// The bytes that the backend took.
     pub request: Vec<u8>,
@@ -176,11 +202,46 @@ pub struct Connection {
 }
 
 impl Connection {
+    fn new(endpoint: Endpoint, socket: Socket, plan: Plan) -> Self {
+        Connection {
+            endpoint,
+            open: !matches!(socket, Socket::Missing),
+            accepted: None,
+            request: Vec::new(),
+            truth: Truth::Nothing,
+            arrived: 0,
+            farewell: None,
+            plan,
+            packets: None,
+            socket,
+        }
+    }
+
+    fn token(&self, network: &SimNetwork) -> Option<Token> {
+        match self.socket {
+            Socket::Missing => None,
+            Socket::Stream(id) => network.connection(id).token,
+            Socket::Datagram { token, .. } => token,
+        }
+    }
+
     /// The backend does the next thing it can. `false` when there is none, for
     /// now.
     fn step(&mut self, network: &SimNetwork, rng: &mut Rng) -> bool {
-        let Some(id) = self.id.filter(|id| network.connection(*id).held) else {
-            return false;
+        let id = match &mut self.socket {
+            Socket::Stream(id) if network.connection(*id).held => *id,
+            Socket::Datagram {
+                is_news, is_unread, ..
+            } if self.accepted.is_none() => {
+                self.accepted = match (self.plan.opening, self.plan.reply) {
+                    (Opening::Accepted, Some(_)) => Some(true),
+                    (Opening::Refused, _) => Some(false),
+                    _ => None,
+                };
+                (*is_news, *is_unread) = (self.accepted.is_some(), self.accepted.is_some());
+                return self.accepted.is_some();
+            }
+            _ => return false,
         };
         match (self.accepted, self.plan.opening) {
             (Some(true), _) => {}
@@ -273,8 +334,9 @@ impl Network {
     pub fn look<R>(&self, read: impl FnOnce(&[Connection]) -> R) -> R {
         let state = &mut *self.0.borrow_mut();
         for connection in state.connections.iter_mut().filter(|one| one.open) {
-            let id = connection.id.expect("a connection that was opened");
-            if !state.network.connection(id).held {
+            if let Socket::Stream(id) = connection.socket
+                && !state.network.connection(id).held
+            {
                 // What the probe wrote before it left still arrives.
                 connection.receive(&state.network, id);
                 connection.open = false;
@@ -286,8 +348,7 @@ impl Network {
     /// The token of a connection that a probe holds.
     pub fn token(&self, connection: usize) -> Option<Token> {
         let state = self.0.borrow();
-        let id = state.connections[connection].id?;
-        state.network.connection(id).token
+        state.connections[connection].token(&state.network)
     }
 
     /// One of the backends does something, if any can.
@@ -318,8 +379,33 @@ impl Network {
 
     /// The connections that something happened to since the last call.
     pub fn news(&self) -> Vec<Token> {
-        let events = self.0.borrow().network.epoll_wait();
-        events.into_iter().map(|(token, _)| token).collect()
+        let state = &mut *self.0.borrow_mut();
+        let events = state.network.epoll_wait();
+        let mut told: Vec<Token> = events.into_iter().map(|(token, _)| token).collect();
+        for connection in state.connections.iter_mut().filter(|one| one.open) {
+            if let Socket::Datagram { token, is_news, .. } = &mut connection.socket
+                && std::mem::take(is_news)
+            {
+                told.extend(*token);
+            }
+        }
+        told
+    }
+
+    /// What the backend at `endpoint` will do with the connection that a probe
+    /// asks for.
+    fn plan(&self, endpoint: &Endpoint) -> Plan {
+        let state = &mut *self.0.borrow_mut();
+        let behaviour = state.backends.get(endpoint).copied();
+        Plan::draw(behaviour.unwrap_or(Behaviour::NoRoute), &mut state.rng)
+    }
+
+    /// Check that a token names no connection that a probe holds.
+    fn check_token(&self, token: Token) {
+        let state = self.0.borrow();
+        let mut open = state.connections.iter().filter(|one| one.open);
+        let taken = open.find(|one| one.token(&state.network) == Some(token));
+        assert!(taken.is_none(), "{token:?} already names {taken:?}");
     }
 }
 
@@ -327,49 +413,44 @@ impl transport::Network for Network {
     type Stream = SimStream;
 
     fn dial(&self, address: SocketAddr, unix_path: Option<&str>) -> io::Result<SimStream> {
-        let state = &mut *self.0.borrow_mut();
         let endpoint = match unix_path {
             Some(path) => Endpoint::Unix(path.to_owned()),
             None => Endpoint::Tcp(address),
         };
-        let behaviour = state.backends.get(&endpoint).copied();
-        let mut plan = Plan::draw(behaviour.unwrap_or(Behaviour::NoRoute), &mut state.rng);
-        let mut accepted = None;
+        let mut plan = self.plan(&endpoint);
+        let state = &mut *self.0.borrow_mut();
         let dialed = match plan.opening {
-            Opening::Impossible => Err(ErrorKind::NetworkUnreachable.into()),
+            Opening::Impossible | Opening::Unsent => Err(ErrorKind::NetworkUnreachable.into()),
             // A UNIX socket answers at once.
             Opening::Refused | Opening::Ignored if unix_path.is_some() => {
                 Err(ErrorKind::ConnectionRefused.into())
             }
-            opening => {
-                if opening == Opening::Unwatched {
-                    state.network.fail_next_registration(ErrorKind::StorageFull);
-                    accepted = Some(false);
-                } else if unix_path.is_some() {
-                    accepted = Some(true);
-                }
+            _ => {
                 let room = plan.rooms.pop_front().unwrap_or(ROOM);
                 state.network.set_buffers(room, ROOM);
                 state.network.dial(address, unix_path)
             }
         };
-        let id = dialed.as_ref().ok().map(SimStream::id);
-        state.connections.push(Connection {
-            endpoint,
-            id,
-            open: id.is_some(),
-            accepted: if id.is_some() { accepted } else { Some(false) },
-            request: Vec::new(),
-            truth: Truth::Nothing,
-            arrived: 0,
-            farewell: None,
-            plan,
-            packets: None,
-        });
+        let opening = plan.opening;
+        let socket = match &dialed {
+            Ok(stream) => Socket::Stream(stream.id()),
+            Err(_) => Socket::Missing,
+        };
+        let mut connection = Connection::new(endpoint, socket, plan);
+        if opening == Opening::Unwatched {
+            state.network.fail_next_registration(ErrorKind::StorageFull);
+        }
+        if dialed.is_err() || opening == Opening::Unwatched {
+            connection.accepted = Some(false);
+        } else if unix_path.is_some() {
+            connection.accepted = Some(true);
+        }
+        state.connections.push(connection);
         dialed
     }
 
     fn register(&self, stream: &mut SimStream, token: Token, interest: Interest) -> io::Result<()> {
+        self.check_token(token);
         self.0.borrow().network.register(stream, token, interest)
     }
 
@@ -378,27 +459,103 @@ impl transport::Network for Network {
     }
 }
 
-/// The probe that sends datagrams is not simulated yet.
+/// A socket that only exchanges datagrams with one backend.
+pub struct Datagram {
+    network: Network,
+    index: usize,
+}
+
+impl Datagram {
+    fn with<R>(&self, call: impl FnOnce(&mut Connection) -> R) -> R {
+        call(&mut self.network.0.borrow_mut().connections[self.index])
+    }
+}
+
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        self.with(|connection| connection.open = false);
+    }
+}
+
 impl UdpProbeNetwork for Network {
-    type Datagram = Infallible;
+    type Datagram = Datagram;
 
-    fn connect_datagram(&self, _: SocketAddr) -> io::Result<Infallible> {
-        Err(ErrorKind::Unsupported.into())
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Datagram> {
+        let endpoint = Endpoint::Udp(address);
+        let plan = self.plan(&endpoint);
+        let connections = &mut self.0.borrow_mut().connections;
+        let is_possible = plan.opening != Opening::Impossible;
+        let socket = if is_possible {
+            Socket::Datagram {
+                token: None,
+                is_news: false,
+                is_unread: false,
+            }
+        } else {
+            Socket::Missing
+        };
+        let fails = matches!(
+            plan.opening,
+            Opening::Impossible | Opening::Unsent | Opening::Unwatched
+        );
+        let mut connection = Connection::new(endpoint, socket, plan);
+        connection.accepted = fails.then_some(false);
+        connections.push(connection);
+        if is_possible {
+            Ok(Datagram {
+                network: self.clone(),
+                index: connections.len() - 1,
+            })
+        } else {
+            Err(ErrorKind::NetworkUnreachable.into())
+        }
     }
 
-    fn register_datagram(&self, socket: &mut Infallible, _: Token) -> io::Result<()> {
-        match *socket {}
+    fn register_datagram(&self, socket: &mut Datagram, token: Token) -> io::Result<()> {
+        self.check_token(token);
+        socket.with(|connection| match &mut connection.socket {
+            _ if connection.plan.opening == Opening::Unwatched => {
+                Err(ErrorKind::StorageFull.into())
+            }
+            Socket::Datagram { token: watch, .. } => {
+                *watch = Some(token);
+                Ok(())
+            }
+            other => unreachable!("a probe holds {other:?}"),
+        })
     }
 
-    fn deregister_datagram(&self, socket: &mut Infallible) -> io::Result<()> {
-        match *socket {}
+    fn deregister_datagram(&self, socket: &mut Datagram) -> io::Result<()> {
+        socket.with(|connection| {
+            if let Socket::Datagram { token, .. } = &mut connection.socket {
+                *token = None;
+            }
+            Ok(())
+        })
     }
 
-    fn send(&self, socket: &Infallible, _: &[u8]) -> io::Result<usize> {
-        match *socket {}
+    fn send(&self, socket: &Datagram, payload: &[u8]) -> io::Result<usize> {
+        socket.with(|connection| {
+            if connection.plan.opening == Opening::Unsent {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            connection.request.extend(payload);
+            Ok(payload.len())
+        })
     }
 
-    fn recv(&self, socket: &Infallible, _: &mut [u8]) -> io::Result<usize> {
-        match *socket {}
+    /// What a backend replies matters less than that it does.
+    fn recv(&self, socket: &Datagram, buffer: &mut [u8]) -> io::Result<usize> {
+        socket.with(|connection| {
+            let is_unread = match &mut connection.socket {
+                Socket::Datagram { is_unread, .. } => std::mem::take(is_unread),
+                _ => false,
+            };
+            match connection.accepted {
+                Some(true) if is_unread => Ok(buffer.len()),
+                Some(false) if is_unread => Err(ErrorKind::ConnectionRefused.into()),
+                _ => Err(ErrorKind::WouldBlock.into()),
+            }
+        })
     }
 }

@@ -4091,8 +4091,8 @@ pub struct FileClusterConfig {
 #[serde(deny_unknown_fields)]
 pub struct FileUdpHealthConfig {
     /// probe mode, parsed in SCREAMING_SNAKE_CASE: `"HEALTH_OFF"`,
-    /// `"TCP_PROBE"`, or `"UDP_PROBE"`. Defaults to `TCP_PROBE` when a
-    /// `udp.health` block is present.
+    /// `"TCP_PROBE"`, or `"UDP_PROBE"`. Unset, it is `UDP_PROBE` when
+    /// `udp_probe_payload` is set, and `TCP_PROBE` otherwise.
     pub mode: Option<UdpHealthMode>,
     pub tcp_port: Option<u32>,
     pub rise: Option<u32>,
@@ -4101,7 +4101,8 @@ pub struct FileUdpHealthConfig {
     /// ([`FileClusterConfig::fail_open`]) is preferred and wins when both are
     /// set. Read only when the cluster key is unset.
     pub fail_open: Option<bool>,
-    /// hex-free literal payload sent for a UDP probe.
+    /// hex-free literal payload sent for a `UDP_PROBE`, which opens a TCP
+    /// connection without it. A `TCP_PROBE` does not send it.
     pub udp_probe_payload: Option<String>,
     pub probe_interval_seconds: Option<u32>,
     pub probe_timeout_seconds: Option<u32>,

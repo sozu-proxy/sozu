@@ -57,6 +57,11 @@ tests = []
 gap = "No test of the initial state. `health_check_walk::*` proves it since."
 
 [[behaviour]]
+name = "`UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else"
+tests = []
+gap = "No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since."
+
+[[behaviour]]
 name = "A worker that stops probes until its last session ends, and does not wait for a probe in flight"
 tests = []
 gap = "No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since."

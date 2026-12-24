@@ -1656,7 +1656,8 @@ enum UdpAffinityKey {
 
 // UDP backend health probe mode. HEALTH_OFF disables health checking;
 // TCP_PROBE opens a non-blocking TCP connection to a companion port;
-// UDP_PROBE sends an application datagram and waits for any reply.
+// UDP_PROBE sends `udp_probe_payload` and waits for any reply. A cycle sends
+// one probe or the other, never both.
 enum UdpHealthMode {
     HEALTH_OFF = 0;
     TCP_PROBE = 1;
@@ -1665,9 +1666,10 @@ enum UdpHealthMode {
 
 // Optional health-check configuration for a UDP cluster's backends.
 message UdpHealthConfig {
-    // probe mode; defaults to TCP_PROBE when a udp block is present
+    // probe mode; unset = UDP_PROBE when `udp_probe_payload` is set, TCP_PROBE
+    // otherwise
     optional UdpHealthMode mode = 1;
-    // companion TCP probe port; unset = the backend data port
+    // port of the TCP_PROBE; unset = the backend data port
     optional uint32 tcp_port = 2;
     // consecutive successes before a backend is marked up
     optional uint32 rise = 3 [default = 2];
@@ -1679,7 +1681,8 @@ message UdpHealthConfig {
     // `Cluster.fail_open` is unset (see `Cluster::effective_fail_open`,
     // `crates/command/src/proto/mod.rs`); an unset value means `true`.
     optional bool fail_open = 5 [default = true];
-    // payload sent for a UDP_PROBE
+    // payload sent for a UDP_PROBE, which opens a TCP connection without it.
+    // A TCP_PROBE does not send it.
     optional bytes udp_probe_payload = 6;
     // delay between probes, in seconds
     optional uint32 probe_interval_seconds = 7 [default = 5];

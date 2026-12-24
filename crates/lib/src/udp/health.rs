@@ -1,17 +1,24 @@
 //! Endpoint-bound active health checks for UDP backends (MASTER-PLAN §7).
 //!
 //! UDP has no reliable liveness signal of its own, so health is bound to the
-//! **endpoint**, not the listener:
+//! **endpoint**, not the listener. `udp.health.mode` says how to probe it:
 //!
-//! - **Primary — companion TCP probe**: a non-blocking mio TCP `connect` to a
-//!   configurable `tcp_port` (default = the backend data port). Connection
-//!   established ⇒ healthy; refused/timeout ⇒ unhealthy. This is the
-//!   industry-standard signal (IPVS/Keepalived, HAProxy `check port`, Envoy
-//!   `health_check_config.port_value`, nginx `port=`). It is a *hint*, not
-//!   proof of UDP reachability — documented as such.
-//! - **Secondary — app UDP probe**: send a configured payload, expect any reply
-//!   within a timeout; silence ⇒ unhealthy. (State machine wired; see
-//!   [`UdpHealthChecker::owns_token`] notes on integration scope.)
+//! - **`TCP_PROBE`**: a non-blocking TCP `connect` to a configurable `tcp_port`
+//!   (default = the backend data port). Connection established ⇒ healthy;
+//!   refused/timeout ⇒ unhealthy. This is the industry-standard signal
+//!   (IPVS/Keepalived, HAProxy `check port`, Envoy
+//!   `health_check_config.port_value`, nginx `port=`). It is a *hint*, not proof
+//!   of UDP reachability — documented as such.
+//! - **`UDP_PROBE`**: send `udp_probe_payload` to the backend data port, expect
+//!   any reply within a timeout; silence ⇒ unhealthy. Without a payload there is
+//!   nothing to send, and the backend is probed as under `TCP_PROBE`.
+//!
+//! Without a mode, the payload decides: `UDP_PROBE` when there is one, `TCP_PROBE`
+//! otherwise.
+//!
+//! A cycle sends each backend one probe or the other, never both. Their results
+//! count in the same streaks, and two probes that disagree would keep ending
+//! each other's: a backend that is down could stay down for good.
 //!
 //! Results feed `Backend::health` via rise/fall hysteresis
 //! ([`HealthState`](crate::backends::HealthState)), so backend **selection**
@@ -42,7 +49,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sozu_command::{proto::command::UdpHealthConfig, state::ClusterId};
+use sozu_command::{
+    proto::command::{UdpHealthConfig, UdpHealthMode},
+    state::ClusterId,
+};
 
 use crate::backends::{Backend, BackendMap};
 use crate::metrics::names;
@@ -56,8 +66,8 @@ macro_rules! log_context {
     };
 }
 
-/// A network that carries the application probe as well: a [`Network`], whose
-/// connections serve the companion TCP probe, that also exchanges datagrams.
+/// A [`Network`], whose connections serve `TCP_PROBE`, that also exchanges the
+/// datagrams of `UDP_PROBE`.
 pub trait UdpProbeNetwork: Network {
     /// A socket that only exchanges datagrams with one backend. Dropping it
     /// closes it.
@@ -95,7 +105,7 @@ const UDP_HEALTH_TOKEN_CAPACITY: usize = 1 << 16;
 /// mid-probe reconfig.
 #[derive(Clone, Debug)]
 pub struct UdpHealthSettings {
-    /// Companion TCP probe port; `None` = the backend data port.
+    /// The port of `TCP_PROBE`; `None` = the backend data port.
     pub tcp_port: Option<u16>,
     /// Consecutive successes before a backend is marked up.
     pub rise: u32,
@@ -105,7 +115,8 @@ pub struct UdpHealthSettings {
     pub interval: Duration,
     /// Per-probe response timeout.
     pub timeout: Duration,
-    /// Optional app UDP-probe payload (secondary signal).
+    /// The datagram that `UDP_PROBE` sends. `None` = open a TCP connection
+    /// instead.
     pub udp_probe_payload: Option<Vec<u8>>,
 }
 
@@ -118,13 +129,14 @@ impl UdpHealthSettings {
     /// the cluster's `BackendList` through `Cluster::effective_fail_open`
     /// (`crates/command/src/proto/mod.rs`).
     pub fn from_proto(cfg: &UdpHealthConfig) -> Self {
+        let is_tcp_probe = cfg.mode == Some(UdpHealthMode::TcpProbe as i32);
         UdpHealthSettings {
             tcp_port: cfg.tcp_port.map(|p| p as u16),
             rise: cfg.rise.unwrap_or(2),
             fall: cfg.fall.unwrap_or(3),
             interval: Duration::from_secs(u64::from(cfg.probe_interval_seconds.unwrap_or(5))),
             timeout: Duration::from_secs(u64::from(cfg.probe_timeout_seconds.unwrap_or(2))),
-            udp_probe_payload: cfg.udp_probe_payload.clone(),
+            udp_probe_payload: cfg.udp_probe_payload.clone().filter(|_| !is_tcp_probe),
         }
     }
 }
@@ -138,11 +150,11 @@ type ProbeTarget = (SocketAddr, Weak<RefCell<Backend>>);
 
 /// The transport of an in-flight probe.
 ///
-/// - `Tcp` is the **primary** companion probe: a writable, error-free connected
-///   TCP socket is the liveness hint.
-/// - `Udp` is the **secondary** app-level probe: a configured payload was sent
-///   on a connected UDP socket; **any** readable reply within the timeout is the
-///   success signal, silence (timeout) is failure.
+/// - `Tcp` is that of `TCP_PROBE`: a writable, error-free connected TCP socket is
+///   the liveness hint.
+/// - `Udp` is that of `UDP_PROBE`: a configured payload was sent on a connected UDP
+///   socket; **any** readable reply within the timeout is the success signal,
+///   silence (timeout) is failure.
 enum ProbeSocket<N: UdpProbeNetwork> {
     Tcp(N::Stream),
     Udp(N::Datagram),
@@ -162,7 +174,7 @@ impl<N: UdpProbeNetwork> ProbeSocket<N> {
     }
 }
 
-/// An in-flight non-blocking probe (TCP companion or UDP app-level).
+/// An in-flight non-blocking probe.
 struct InFlightProbe<N: UdpProbeNetwork> {
     socket: ProbeSocket<N>,
     token: Token,
@@ -353,8 +365,12 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         for (cluster_id, settings, targets) in to_probe {
             self.last_check.insert(cluster_id.to_owned(), now);
             for (address, incarnation) in targets {
-                // Primary: companion TCP probe (always runs).
-                self.spawn_tcp_probe(
+                let spawn = match settings.udp_probe_payload {
+                    Some(_) => Self::spawn_udp_probe,
+                    None => Self::spawn_tcp_probe,
+                };
+                spawn(
+                    self,
                     backends,
                     network,
                     &cluster_id,
@@ -363,26 +379,18 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                     &settings,
                     now,
                 );
-                // Secondary: app-level UDP probe, only when a payload is
-                // configured. Its result feeds the SAME rise/fall hysteresis, so
-                // a configured app probe that goes silent can mark a backend down
-                // even while the TCP port answers, and a reply keeps it up.
-                if settings.udp_probe_payload.is_some() {
-                    self.spawn_udp_probe(
-                        backends,
-                        network,
-                        &cluster_id,
-                        address,
-                        &incarnation,
-                        &settings,
-                        now,
-                    );
-                }
             }
         }
+        debug_assert!(
+            self.in_flight.iter().enumerate().all(|(index, probe)| {
+                let mut others = self.in_flight[..index].iter();
+                !others.any(|other| Weak::ptr_eq(&other.backend, &probe.backend))
+            }),
+            "a backend has at most one probe in flight"
+        );
     }
 
-    /// Spawn one primary companion TCP probe toward `tcp_port` (override) or the
+    /// Spawn one TCP probe (`TCP_PROBE`) toward `tcp_port` (override) or the
     /// backend data port. Failure to connect/register records a failure straight
     /// away (no in-flight slot).
     #[allow(clippy::too_many_arguments)]
@@ -435,7 +443,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         });
     }
 
-    /// Spawn one secondary app-level UDP probe: a connected non-blocking UDP
+    /// Spawn one datagram probe (`UDP_PROBE`): a connected non-blocking UDP
     /// socket to the backend data port, the configured payload sent once, and
     /// readability armed so any reply wakes [`Self::progress`]. A send
     /// or socket-setup error records a failure immediately; silence is failed by
@@ -464,8 +472,8 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 settings.fall,
             )
         };
-        // The app probe always targets the backend data port (the UDP service),
-        // never `tcp_port` (that is the companion-TCP override only).
+        // This probe always targets the backend data port (the UDP service),
+        // never `tcp_port`, which is an override for the TCP probe only.
         let mut socket = match network.connect_datagram(address) {
             Ok(socket) => socket,
             Err(_) => return record_failure(),
@@ -659,9 +667,8 @@ mod tests {
 
     #[test]
     fn udp_probe_payload_is_captured() {
-        // The secondary app-level probe is gated on `udp_probe_payload` being
-        // present; `from_proto` must surface it so `initiate` knows to spawn the
-        // UDP probe alongside the TCP one.
+        // `from_proto` must surface the payload: `initiate` sends a datagram when
+        // there is one, and opens a TCP connection otherwise.
         let cfg = UdpHealthConfig {
             mode: Some(sozu_command::proto::command::UdpHealthMode::UdpProbe as i32),
             tcp_port: None,
@@ -677,11 +684,54 @@ mod tests {
         assert_eq!(s.tcp_port, None);
     }
 
-    /// Drive the **secondary UDP-probe** result through the SAME `record` path
+    /// A cycle sends one probe to a backend, the one that its mode asks for. Two
+    /// probes that disagreed would end each other's streaks.
+    #[test]
+    fn a_cycle_sends_the_probe_of_its_mode() {
+        use crate::backends::{Backend, BackendMap};
+
+        let cluster = "dns";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+        backend_map
+            .borrow_mut()
+            .add_backend(cluster, Backend::new("b1", address, None, None, None));
+
+        for (mode, payload, is_datagram) in [
+            (None, None, false),
+            (None, Some("PING"), true),
+            (Some(UdpHealthMode::TcpProbe), Some("PING"), false),
+            (Some(UdpHealthMode::UdpProbe), Some("PING"), true),
+            (Some(UdpHealthMode::UdpProbe), None, false),
+        ] {
+            let settings = UdpHealthSettings::from_proto(&UdpHealthConfig {
+                mode: mode.map(Into::into),
+                udp_probe_payload: payload.map(Into::into),
+                ..Default::default()
+            });
+            let mut checker = UdpHealthChecker::new();
+            checker.set_cluster(cluster, Some(settings), poll.registry());
+
+            checker.initiate(&backend_map, poll.registry(), Instant::now());
+
+            let probes = checker.in_flight.iter();
+            let are_datagrams: Vec<bool> = probes
+                .map(|probe| matches!(probe.socket, ProbeSocket::Udp(_)))
+                .collect();
+            assert_eq!(
+                are_datagrams,
+                [is_datagram],
+                "mode {mode:?} with the payload {payload:?}"
+            );
+        }
+    }
+
+    /// Drive the result of a **datagram probe** through the SAME `record` path
     /// (and thus the same rise/fall hysteresis) the TCP probe uses, proving a
-    /// silent app probe flips a backend DOWN and a reply flips it back UP. No
-    /// real I/O: we call `record` with the success/failure a UDP probe would
-    /// have produced.
+    /// silent backend flips DOWN and a reply flips it back UP. No real I/O: we
+    /// call `record` with the success/failure a UDP probe would have produced.
     #[test]
     fn udp_probe_result_feeds_same_hysteresis() {
         use crate::backends::{Backend, BackendMap};
@@ -703,7 +753,7 @@ mod tests {
         };
         assert!(is_healthy(&backend_map));
 
-        // Secondary UDP probe goes silent: `fall` failures flip the backend DOWN.
+        // The backend goes silent: `fall` failures flip it DOWN.
         for _ in 0..fall {
             UdpHealthChecker::record(&backend_map, cluster, &b1, false, rise, fall);
         }

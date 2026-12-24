@@ -271,6 +271,8 @@ fn draw_udp(rng: &mut Rng) -> UdpClusterConfig {
             &[
                 None,
                 Some(UdpHealthMode::TcpProbe),
+                Some(UdpHealthMode::UdpProbe),
+                Some(UdpHealthMode::UdpProbe),
                 Some(UdpHealthMode::HealthOff),
             ],
         )
@@ -281,7 +283,7 @@ fn draw_udp(rng: &mut Rng) -> UdpClusterConfig {
         fail_open: pick(rng, &[None, Some(true), Some(false)]),
         probe_interval_seconds: pick(rng, &[None, Some(1), Some(3)]),
         probe_timeout_seconds: pick(rng, &[None, Some(1), Some(4)]),
-        ..Default::default()
+        udp_probe_payload: pick(rng, &[None, Some("ping"), Some("ping"), Some("")]).map(Into::into),
     };
     UdpClusterConfig {
         health: rng.chance(4, 5).then_some(health),
@@ -607,8 +609,9 @@ fn address(site: usize, host: u64, port: u16) -> SocketAddr {
 fn endpoints(site: usize) -> Vec<Endpoint> {
     let endpoints = (1..=3).map(|host| {
         let tcp = [8000, PROBE_PORT].map(|port| Endpoint::Tcp(address(site, host, port)));
+        let udp = Endpoint::Udp(address(site, host, 8000));
         let unix = Endpoint::Unix(format!("/run/{site}-{host}.sock"));
-        tcp.into_iter().chain([unix])
+        tcp.into_iter().chain([udp, unix])
     });
     endpoints.flatten().collect()
 }
@@ -728,7 +731,9 @@ impl Walked for Checks {
             Action::Listen => self.worker.listen(),
             Action::Wake => {
                 let mut probes = self.model.probes.to_owned();
-                probes.retain(|probe| probe.prober == Prober::Check);
+                // The prober of UDP clusters takes a connection that is still being
+                // made for a failure, and no system announces one.
+                probes.retain(|probe| probe.prober == Prober::Check || probe.is_ping());
                 let token = |probe: &model::Probe| self.network.token(probe.connection);
                 if let Some(token) = cx.rng().pick(&probes).and_then(token) {
                     self.worker.wake(token);

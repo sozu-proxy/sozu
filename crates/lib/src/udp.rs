@@ -1439,9 +1439,7 @@ pub fn udp_health_settings(cluster: &Cluster) -> Option<UdpHealthSettings> {
                 .and_then(|m| sozu_command::proto::command::UdpHealthMode::try_from(m).ok());
             match mode {
                 Some(sozu_command::proto::command::UdpHealthMode::HealthOff) => None,
-                // TCP_PROBE (default when a health block is present) and
-                // UDP_PROBE both schedule the TCP-probe state machine; the
-                // app UDP-probe payload rides along for the secondary check.
+                // A health block without a mode asks for a probe too.
                 _ => Some(UdpHealthSettings::from_proto(h)),
             }
         })

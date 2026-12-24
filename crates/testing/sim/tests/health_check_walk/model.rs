@@ -42,6 +42,7 @@ pub const METRICS: &[&str] = &[
 /// What the walk must have met at least once in a sweep.
 pub const SITES: &[&str] = &[
     BACK,
+    REPLIES,
     REINSTATED,
     REPLACED,
     OUTLIVED,
@@ -58,6 +59,7 @@ pub const SITES: &[&str] = &[
     FAIL_CLOSED,
 ];
 const BACK: &str = "a backend that was down passes often enough to come back";
+const REPLIES: &str = "a backend comes back because it replies to datagrams";
 const REINSTATED: &str = "the check lifts the mark that failed requests put on a backend";
 const REPLACED: &str = "a probe ends after its backend was replaced by a twin";
 const OUTLIVED: &str = "a probe ends after the check of its cluster was replaced";
@@ -235,13 +237,32 @@ impl Cluster {
                 .eq(self.secrets.iter().map(|held| &held.header))
     }
 
-    /// The request that a probe sends to `backend`, or `None` when it only
-    /// connects.
-    fn request(&self, backend: &Backend) -> Option<Request> {
-        let check = self.check.as_ref()?;
-        if check.mode() == HealthCheckMode::Tcp {
-            return None;
+    /// Where a probe of `backend` goes, and what it does there.
+    fn errand(&self, prober: Prober, backend: &Backend) -> Option<(Endpoint, Errand)> {
+        let port = self.policy(prober)?.port;
+        if prober == Prober::Udp {
+            let health = self.udp.as_ref()?;
+            let payload = health.udp_probe_payload.as_ref();
+            return Some(
+                match payload.filter(|_| health.mode != Some(UdpHealthMode::TcpProbe.into())) {
+                    Some(payload) => (
+                        Endpoint::Udp(backend.address),
+                        Errand::Ping(payload.to_owned()),
+                    ),
+                    None => (Endpoint::Tcp(backend.probed(port)), Errand::Connect),
+                },
+            );
         }
+        let check = self.check.as_ref()?;
+        let errand = match check.mode() {
+            HealthCheckMode::Tcp => Errand::Connect,
+            HealthCheckMode::Http => Errand::Ask(self.request(check, backend), check.to_owned()),
+        };
+        Some((backend.endpoint(port), errand))
+    }
+
+    /// The request that a probe sends to `backend`.
+    fn request(&self, check: &HealthCheckConfig, backend: &Backend) -> Request {
         let http2 = self.http2;
         let mut headers = Vec::new();
         if !http2 {
@@ -253,13 +274,24 @@ impl Cluster {
             let name = if http2 { name.to_lowercase() } else { name };
             (name, secret.value.to_owned())
         }));
-        Some(Request {
+        Request {
             http2,
             uri: check.uri.to_owned(),
             authority: backend.probed(check.port).to_string(),
             headers,
-        })
+        }
     }
+}
+
+/// What a probe has to do.
+#[derive(Clone, Debug)]
+enum Errand {
+    /// Connect, and nothing else.
+    Connect,
+    /// Send this request, and get a response that passes this check.
+    Ask(Request, HealthCheckConfig),
+    /// Send this datagram, and get any reply.
+    Ping(Vec<u8>),
 }
 
 /// Whether a response with this status passes `check`.
@@ -283,8 +315,7 @@ pub struct Probe {
     life: usize,
     started: Duration,
     policy: Policy,
-    /// `None` when it only connects.
-    http: Option<(Request, HealthCheckConfig)>,
+    errand: Errand,
 }
 
 /// What must have become of a probe.
@@ -298,6 +329,11 @@ enum Verdict {
 }
 
 impl Probe {
+    /// Whether it sent a datagram.
+    pub fn is_ping(&self) -> bool {
+        matches!(self.errand, Errand::Ping(_))
+    }
+
     pub fn deadline(&self) -> Duration {
         self.started + self.policy.timeout
     }
@@ -309,7 +345,7 @@ impl Probe {
         if connection.accepted.is_none() {
             return Verdict::Running;
         }
-        let Some((_, check)) = &self.http else {
+        let Errand::Ask(_, check) = &self.errand else {
             return match connection.farewell {
                 Some(Farewell::Reset) => Verdict::Failed,
                 _ => Verdict::Passed,
@@ -332,13 +368,16 @@ impl Probe {
 
     /// Check what the probe sent, once all of it is there.
     fn check_request(&self, connection: &Connection) {
-        match &self.http {
-            Some((expected, _)) => {
+        match &self.errand {
+            Errand::Connect => assert_eq!(connection.request, b"", "a probe that only connects"),
+            Errand::Ask(expected, _) => {
                 if let Some(request) = Request::read(&connection.request) {
                     assert_eq!(request, *expected, "the request of {self:?}");
                 }
             }
-            None => assert_eq!(connection.request, b"", "a probe that only connects"),
+            // A backend that cannot be reached gets nothing.
+            Errand::Ping(_) if connection.accepted == Some(false) => {}
+            Errand::Ping(payload) => assert_eq!(connection.request, *payload, "the datagram"),
         }
     }
 }
@@ -620,12 +659,16 @@ impl Model {
                 continue;
             }
             let idle = |one: &&Backend| running.iter().all(|probe| probe.life != one.life);
-            let targets: Vec<&Backend> = cluster.backends.iter().filter(idle).collect();
+            let errand = |one| Some((one, cluster.errand(prober, one)?));
+            let targets: Vec<_> = cluster
+                .backends
+                .iter()
+                .filter(idle)
+                .filter_map(errand)
+                .collect();
             let is_target = |index: &usize| {
-                let endpoint = &connections[*index].endpoint;
-                targets
-                    .iter()
-                    .any(|one| one.endpoint(policy.port) == *endpoint)
+                let mut endpoints = targets.iter().map(|(_, (endpoint, _))| endpoint);
+                endpoints.any(|endpoint| *endpoint == connections[*index].endpoint)
             };
             if targets.is_empty() {
                 continue;
@@ -636,16 +679,8 @@ impl Model {
                 continue;
             }
             sometimes!(targets.len() < cluster.backends.len(), OVERLAP);
-            for target in targets {
-                let endpoint = match prober {
-                    Prober::Check => target.endpoint(policy.port),
-                    Prober::Udp => Endpoint::Tcp(target.probed(policy.port)),
-                };
+            for (target, (endpoint, errand)) in targets {
                 let connection = opened.next_if(|index| connections[*index].endpoint == endpoint);
-                let http = match prober {
-                    Prober::Check => cluster.request(target).zip(cluster.check.to_owned()),
-                    Prober::Udp => None,
-                };
                 launched.push(Probe {
                     connection: connection.unwrap_or_else(|| {
                         panic!("{prober:?} should probe {id}/{} at {now:?}", target.id)
@@ -656,7 +691,7 @@ impl Model {
                     life: target.life,
                     started: now,
                     policy,
-                    http,
+                    errand,
                 });
             }
             cluster.cycles[prober as usize] = Some(now);
@@ -686,8 +721,11 @@ impl Model {
             sometimes!(is_replaced, REPLACED);
             return;
         };
-        let check = probe.http.as_ref().map(|(_, check)| check);
-        sometimes!(check.is_some() && check != cluster.check.as_ref(), OUTLIVED);
+        let is_outlived = match &probe.errand {
+            Errand::Ask(_, check) => cluster.check.as_ref() != Some(check),
+            _ => false,
+        };
+        sometimes!(is_outlived, OUTLIVED);
         backend
             .facts
             .push(if passed { Fact::Passed } else { Fact::Failed });
@@ -701,6 +739,7 @@ impl Model {
         let is_check = probe.prober == Prober::Check;
         let reinstated = is_check && backend.marked && backend.passed() >= probe.policy.rise;
         sometimes!(changed && backend.up, BACK);
+        sometimes!(changed && backend.up && probe.is_ping(), REPLIES);
         sometimes!(reinstated, REINSTATED);
         if reinstated {
             // Its failures are forgotten too.
@@ -907,19 +946,19 @@ impl Model {
                 continue;
             }
             for backend in &cluster.backends {
-                let check = cluster.check.as_ref().map(|check| {
-                    let behaviour = behaviour(&backend.endpoint(check.port));
-                    match (cluster.request(backend), behaviour) {
-                        (None, _) => behaviour.accepts(),
-                        (Some(request), Behaviour::Answers(status)) => {
-                            accepts(check, sent(status, request.http2))
+                let passes = |prober| {
+                    let (endpoint, errand) = cluster.errand(prober, backend)?;
+                    let behaviour = behaviour(&endpoint);
+                    Some(match (errand, behaviour) {
+                        (Errand::Connect, _) => behaviour.accepts(),
+                        (Errand::Ping(_), _) => behaviour.replies(),
+                        (Errand::Ask(request, check), Behaviour::Answers(status)) => {
+                            accepts(&check, sent(status, request.http2))
                         }
-                        _ => false,
-                    }
-                });
-                let udp = cluster
-                    .policy(Prober::Udp)
-                    .map(|policy| behaviour(&Endpoint::Tcp(backend.probed(policy.port))).accepts());
+                        (Errand::Ask(..), _) => false,
+                    })
+                };
+                let (check, udp) = (passes(Prober::Check), passes(Prober::Udp));
                 let up = match (check, udp) {
                     // They keep contradicting each other.
                     (Some(check), Some(udp)) if check != udp => continue,
