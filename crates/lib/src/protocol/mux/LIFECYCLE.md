@@ -2838,9 +2838,9 @@ already written the head then sees the connection close (RFC 9112 §8); one
 that was not gets a 502 from `forcefully_terminate_answer`. A response to HEAD
 only SHOULD NOT carry content (RFC 9110 §9.3.2): its windows are credited, the
 payload is never queued, as kawa's H1 parser leaves the bytes an H1 backend
-sends after such a head unread, and it is dropped from the end of the stream
-buffer (`storage.end` moves back by the frame's wire length) rather than kept
-behind `storage.head`. Only the frontend consuming a queued block frees that
+sends after such a head unread, and `kawa::h2::body::discard_data` drops it
+from the end of the stream buffer (`storage.end` moves back by the frame's wire
+length) rather than keep it behind `storage.head`. Only the frontend consuming a queued block frees that
 space, and no block refers to a discarded payload, so a payload larger than the
 buffer would otherwise remove READABLE from the whole backend connection
 before the stream's END_STREAM, stalling every stream it carries. The stream

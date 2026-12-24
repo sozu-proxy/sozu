@@ -14,7 +14,7 @@ use std::{
     cell::Cell,
     cmp::min,
     collections::BTreeMap,
-    io::{IoSlice, Write as _},
+    io::IoSlice,
     time::{Duration, Instant},
 };
 
@@ -171,7 +171,10 @@ macro_rules! check_flood_or_return {
 // ── RFC 9113 §6.5.2 Settings Defaults ───────────────────────────────────────
 
 pub(super) use kawa::h2::settings::{DEFAULT_INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE};
-use kawa::h2::settings::{DEFAULT_MAX_CONCURRENT_STREAMS, H2Settings};
+use kawa::h2::{
+    body,
+    settings::{DEFAULT_MAX_CONCURRENT_STREAMS, H2Settings},
+};
 
 // RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE valid range [2^14, 2^24)
 const MIN_MAX_FRAME_SIZE: u32 = 1 << 14; // 16384
@@ -6835,11 +6838,10 @@ impl ConnectionH2 {
             self.attribute_bytes_to_overhead();
             return MuxResult::Continue;
         };
-        let mut slice = data.payload;
         let stream = &mut context.streams[global_stream_id];
         // Unpadded application payload size — what is forwarded to the backend
         // and counted against Content-Length.
-        let content_len = slice.len();
+        let content_len = data.payload.len();
         // Full wire-payload size (includes pad-length byte and padding).
         // RFC 9113 §5.2: padding counts against flow-control windows.
         let wire_len = wire_payload_len as usize;
@@ -6852,16 +6854,10 @@ impl ConnectionH2 {
             Self::backend_response_content(&stream.context)
         };
 
-        // Extract declared content-length and update position-aware data counter
-        let (data_received, declared_length) = {
+        let (data_received, body_size) = {
             let parts = stream.split(&self.position);
             *parts.data_received += content_len;
-            let total = *parts.data_received;
-            let declared = match parts.rbuffer.body_size {
-                kawa::BodySize::Length(n) => Some(n),
-                _ => None,
-            };
-            (total, declared)
+            (*parts.data_received, parts.rbuffer.body_size)
         };
 
         // RFC 9113 §6.9 + §5.2: credit connection-level flow control BEFORE any
@@ -6911,8 +6907,7 @@ impl ConnectionH2 {
         // must not exceed the declared length (check on every frame).
         // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses (body absent by definition).
         if !cl_exempt
-            && let Some(expected) = declared_length
-            && data_received > expected
+            && let Some(expected) = body::broken_content_length(body_size, data_received, false)
         {
             error!(
                 "{} Content-Length mismatch: received {} > declared {}",
@@ -6983,66 +6978,23 @@ impl ConnectionH2 {
             // payload is never queued, as kawa's H1 parser leaves the bytes
             // an H1 backend sends after such a head unread, and its windows
             // were credited above.
-            let discarded = content == BackendResponseContent::Discarded && content_len > 0;
-            if discarded {
-                // The frame's wire payload is the tail of the buffer: drop
-                // it there. Kept behind `storage.head`, it would hold space
-                // only the frontend consuming a block frees, and no block
-                // refers to it, so a payload larger than the buffer would
-                // stop the backend connection from being read before its
-                // END_STREAM.
-                debug_assert_eq!(
-                    kawa.storage.end,
-                    kawa.storage.head + wire_len,
-                    "a DATA payload being read is the tail of the stream buffer"
-                );
-                kawa.storage.end = kawa.storage.head;
-            } else {
-                // Advance storage.head by the full wire payload length so the
-                // next frame doesn't read stale pad-length+padding bytes.
-                slice.start = slice.start.saturating_add(kawa.storage.head as u32);
-                kawa.storage.head += wire_len;
-            }
-            // Emit chunk framing for chunked transfer encoding (H2→H1 path).
-            // H2 converter ignores ChunkHeader and end_chunk Flags, so this is safe for H2→H2.
-            if kawa.body_size == kawa::BodySize::Chunked && content_len > 0 && !discarded {
-                let hex_len = {
-                    let mut buf = Vec::with_capacity(16);
-                    let _ = write!(buf, "{content_len:x}");
-                    buf
-                };
-                kawa.push_block(kawa::Block::ChunkHeader(kawa::ChunkHeader {
-                    length: kawa::Store::from_vec(hex_len),
-                }));
-            }
-
-            if discarded {
+            if content == BackendResponseContent::Discarded && content_len > 0 {
+                body::discard_data(kawa, wire_len);
                 debug!(
                     "{} DATA payload of {} bytes on a response to HEAD discarded",
                     log_context!(self),
                     content_len
                 );
             } else {
-                kawa.push_block(kawa::Block::Chunk(kawa::Chunk {
-                    data: kawa::Store::Slice(slice),
-                }));
-            }
-
-            if kawa.body_size == kawa::BodySize::Chunked && content_len > 0 && !discarded {
-                kawa.push_block(kawa::Block::Flags(kawa::Flags {
-                    end_body: false,
-                    end_chunk: true,
-                    end_header: false,
-                    end_stream: false,
-                }));
+                body::push_data(kawa, data.payload, wire_len);
             }
 
             if data.end_stream {
                 // RFC 9113 §8.1.1: on end_stream, total DATA must equal Content-Length.
                 // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses.
                 if !cl_exempt
-                    && let Some(expected) = declared_length
-                    && data_received != expected
+                    && let Some(expected) =
+                        body::broken_content_length(body_size, data_received, true)
                 {
                     error!(
                         "{} Content-Length mismatch: received {} != declared {}",
@@ -7060,14 +7012,7 @@ impl ConnectionH2 {
                     self.remove_dead_stream(data.stream_id, global_stream_id);
                     return result;
                 }
-                let is_chunked = kawa.body_size == kawa::BodySize::Chunked;
-                kawa.push_block(kawa::Block::Flags(kawa::Flags {
-                    end_body: true,
-                    end_chunk: is_chunked,
-                    end_header: false,
-                    end_stream: true,
-                }));
-                kawa.parsing_phase = kawa::ParsingPhase::Terminated;
+                body::end_body(kawa);
                 self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
             }
             if let StreamState::Linked(token) = stream_state {
@@ -7375,8 +7320,9 @@ impl ConnectionH2 {
             // RFC 9110 §8.6: skip for HEAD/1xx/204/304 responses.
             if !was_initial && !self.content_length_exempt(&stream.context) {
                 let parts = stream.split(&self.position);
-                if let kawa::BodySize::Length(expected) = parts.rbuffer.body_size
-                    && *parts.data_received != expected
+                let body_size = parts.rbuffer.body_size;
+                if let Some(expected) =
+                    body::broken_content_length(body_size, *parts.data_received, true)
                 {
                     error!(
                         "{} Content-Length mismatch on trailers: received {} != declared {}",
@@ -10324,7 +10270,7 @@ impl ConnectionH2 {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    use std::{cell::RefCell, collections::HashMap, io::Write as _, rc::Rc};
 
     use super::*;
     use crate::{
@@ -10702,7 +10648,7 @@ pub(super) mod tests {
     // ── Hex chunk formatting ────────────────────────────────────────────
 
     /// Verify that the Vec<u8> + write!() hex formatting used in
-    /// handle_data_frame produces output identical to format!("{:x}").
+    /// `kawa::h2::body::push_data` produces output identical to format!("{:x}").
     #[test]
     fn test_hex_chunk_length_formatting() {
         use std::io::Write as _;
@@ -20415,7 +20361,7 @@ pub(super) mod tests {
     ///
     /// TO SEE THIS RED: make `ConnectionH2::backend_response_content` return
     /// `BackendResponseContent::Forwarded` for every response, or keep the
-    /// discarded payload behind `storage.head` in `handle_data_frame`.
+    /// discarded payload behind `storage.head` in `kawa::h2::body::discard_data`.
     #[test]
     fn a_204_response_carrying_data_resets_its_backend_stream_and_a_head_response_discards_it() {
         use crate::protocol::kawa_h1::parser::Method;

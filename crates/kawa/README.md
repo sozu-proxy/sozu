@@ -4,8 +4,8 @@ Agnostic representation of HTTP/1.1 and HTTP/2.0 for parsing, generating and tra
 messages, with zero-copy, made for Sōzu.
 
 Kawa ships the parser and the converter of HTTP/1.1 (`kawa::h1`). For HTTP/2 it ships the converter,
-reads and writes the frames and the HPACK field blocks, and reads a field block into a message
-(`kawa::h2`). The state of an HTTP/2 connection and of its streams is part of Sōzu, in
+reads and writes the frames and the HPACK field blocks, and reads the head, the body and the trailers
+of a message (`kawa::h2`). The state of an HTTP/2 connection and of its streams is part of Sōzu, in
 [`crates/lib/src/protocol/mux`](https://github.com/sozu-proxy/sozu/tree/main/crates/lib/src/protocol/mux).
 
 ## Example

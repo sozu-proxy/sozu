@@ -317,6 +317,7 @@ The wire format, with no state of the connection, is in `kawa`:
 
 ```
 crates/kawa/src/protocol/h2/
+├── body.rs                  DATA payload → Kawa blocks, content-length check
 ├── converter.rs             Kawa → H2 frame converter (H2BlockConverter), HPACK
 │                            encoding, HEADERS/CONTINUATION split
 ├── header_block.rs          Owned accumulator for an in-progress HEADERS +

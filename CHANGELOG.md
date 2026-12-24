@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h2-body -->
+
+### Added
+
+- `kawa::h2::body` reads the DATA frames of a message: `push_data` and `end_body` add their content to it, `discard_data` drops a payload, and `broken_content_length` compares the octets received with the `content-length`. The code was in `sozu-lib`, which still decides which frames to refuse and what to do then. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h2-headers -->
 
 ### Added

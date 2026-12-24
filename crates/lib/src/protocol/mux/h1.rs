@@ -5870,8 +5870,8 @@ mod tests {
                 );
                 assert!(result.is_ok(), "handle_trailer failed: {:?}", result.err());
             }
-            // The blocks `handle_data_frame` queues for an empty DATA frame
-            // with END_STREAM.
+            // The blocks `kawa::h2::body` queues for an empty DATA frame with
+            // END_STREAM.
             None => {
                 kawa.push_block(kawa::Block::Chunk(kawa::Chunk {
                     data: kawa::Store::Static(b""),

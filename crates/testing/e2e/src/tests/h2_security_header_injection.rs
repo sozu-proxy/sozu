@@ -2309,8 +2309,8 @@ const HEAD_DATA_SIZES: [usize; 3] = [20_000, 60_000, 200_000];
 /// reads the head alone and its next request on the connection is answered;
 /// an H2 client sees stream 1 end without DATA.
 ///
-/// TO SEE THIS RED: in the HEAD discard of `ConnectionH2::handle_data_frame`
-/// (`crates/lib/src/protocol/mux/h2.rs`), advance `kawa.storage.head` past the
+/// TO SEE THIS RED: in `kawa::h2::body::discard_data`
+/// (`crates/kawa/src/protocol/h2/body.rs`), advance `kawa.storage.head` past the
 /// payload instead of dropping it: the stream buffer fills, READABLE is
 /// removed from the backend connection, and END_STREAM is never read.
 fn try_h2_head_response_with_large_data(size: usize, h2_client: bool) -> State {
