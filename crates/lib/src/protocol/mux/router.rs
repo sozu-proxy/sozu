@@ -2054,7 +2054,7 @@ pub struct SelectedBackend {
 ///    Host rule: the authority is the only carrier of the backend `Host`.
 ///    The H1 converter (`kawa::protocol::h1::converter`) writes
 ///    `Host: <authority>` right after the request line and the H2
-///    converter (`H2BlockConverter`, `crates/lib/src/protocol/mux/converter.rs`)
+///    converter (`H2BlockConverter`, `crates/kawa/src/protocol/h2/converter.rs`)
 ///    writes it as `:authority` and filters every `host` block, so a
 ///    `Host` header block is never added here: on an H1 backend it would
 ///    be a second `Host` line (sozu-proxy/sozu#1908).
@@ -8696,7 +8696,7 @@ mod request_target_rewrite_tests {
 
     /// The fields of the HEADERS frame an HTTP/2 backend receives for
     /// `request`, encoded by `H2BlockConverter`
-    /// (`crates/lib/src/protocol/mux/converter.rs`) after the frontend's rewrites
+    /// (`crates/kawa/src/protocol/h2/converter.rs`) after the frontend's rewrites
     /// and decoded as the backend decodes them.
     fn forwarded_to_h2(
         request: &[u8],

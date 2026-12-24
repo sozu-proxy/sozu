@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-h2-converter -->
+
+### Added
+
+- `kawa::h2::converter::H2BlockConverter` writes a message as HTTP/2 frames, and tells what it did as `ConverterEvent`s instead of logging or counting. The code was in `sozu-lib`, which now turns these events into the same `h2.frames.tx.*`, `h2.flow_control_stall`, `backend.flow_control.paused` and `h2.headers.rejected.budget_overrun` metrics and the same `MUX-CONV` log lines. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-h2-transmit -->
 
 ### Added

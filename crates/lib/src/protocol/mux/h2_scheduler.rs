@@ -50,12 +50,12 @@
 //! The `next_closes_stream` term genuinely cannot move — it reads
 //! `kawa.blocks.front()`, which only the converter can see. The first two
 //! conjuncts could: collapsing them into one scheduler-computed
-//! `may_interleave` would leave `converter.rs`'s DATA arm reading
+//! `may_interleave` would leave the converter's DATA arm reading
 //! `may_interleave && !next_closes_stream`, look-ahead untouched, and would
 //! move the `> 1` threshold into this module beside the count that feeds it.
 //! The reason that is NOT done here is narrower and worth writing down
 //! rather than inventing a principle for: this changeset's claim is that the
-//! write path gained no copy, and the evidence for it is that `converter.rs`
+//! write path gained no copy, and the evidence for it is that the converter
 //! is byte-identical to its parent commit. Editing its struct, its two
 //! constructors and its unit tests forfeits that evidence for a tidier
 //! boundary. It belongs in a changeset whose own diff can carry the

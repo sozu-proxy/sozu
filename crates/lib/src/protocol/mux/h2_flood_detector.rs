@@ -20,10 +20,10 @@
 //! `MAX_HEADER_LIST_SIZE` (the compile-time default for
 //! `H2FloodConfig::max_header_list_size`) is not declared here but in
 //! `kawa::h2::settings` (`crates/kawa/src/protocol/h2/settings.rs`), which
-//! `h2.rs` re-exports: `converter.rs` and `pkawa.rs` also use it, as a general
+//! `h2.rs` re-exports: `kawa::h2::converter` and `pkawa.rs` also use it, as a general
 //! HPACK encode/decode safety ceiling, independent of any one connection's
 //! configured value. This module reaches it via
-//! `super::h2::MAX_HEADER_LIST_SIZE`, same as `converter.rs`/`pkawa.rs` do.
+//! `super::h2::MAX_HEADER_LIST_SIZE`, same as `pkawa.rs` does.
 //!
 //! The fields were `pub` until sozu-proxy/sozu#1418, and that is exactly what
 //! went wrong: `crates/lib/src/http.rs`/`crates/lib/src/https.rs` built `H2FloodConfig` with

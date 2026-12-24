@@ -261,7 +261,7 @@ pub const CLIENT_PREFACE_SIZE: usize = 24 + parser::FRAME_HEADER_SIZE;
 // `H2FloodDetector` itself moved into `h2_flood_detector.rs`, behind the same
 // closed-API shape `hpack_state.rs`, `h2_flow_control.rs` and
 // `h2_stream_table.rs` established in the three prior extraction steps.
-// `MAX_HEADER_LIST_SIZE` comes from `kawa::h2::settings`: `converter.rs` and
+// `MAX_HEADER_LIST_SIZE` comes from `kawa::h2::settings`: `kawa::h2::converter` and
 // `pkawa.rs` use it (`h2::MAX_HEADER_LIST_SIZE`) as a general HPACK
 // encode/decode safety ceiling, independent of any one connection's configured
 // `H2FloodConfig::max_header_list_size`, whose default it also is.
@@ -1204,8 +1204,8 @@ pub(super) enum MetricEvent {
     /// A stream could not emit because its flow-control window was exhausted.
     FlowControlStall,
     /// The same stall, on a connection writing toward a backend. Scoped by
-    /// `H2BlockConverter::position_is_client`, captured at converter
-    /// construction so the stall sites do not each need the position.
+    /// `H2ConverterPass::position_is_client`, captured when the write pass
+    /// starts.
     BackendFlowControlPaused,
     /// A header block was refused for exceeding the peer's declared budget.
     HeadersRejectedBudgetOverrun,
@@ -5989,7 +5989,7 @@ enum RstOrigin {
 /// Recover the [`H2Error`] code that the converter's `initialize`
 /// chokepoint will encode into the synthesised RST_STREAM frame for a
 /// kawa stuck in [`kawa::ParsingPhase::Error`]. Mirrors the parse +
-/// fallback at `crates/lib/src/protocol/mux/converter.rs::initialize` so the
+/// fallback at `crates/kawa/src/protocol/h2/converter.rs::initialize` so the
 /// flood-accounting helper sees the same code that lands on the wire.
 fn rst_error_from_kawa<T: kawa::AsBuffer>(kawa: &kawa::Kawa<T>) -> H2Error {
     match kawa.parsing_phase {
@@ -15476,8 +15476,8 @@ pub(super) mod tests {
     // the reason this block is worth reading. Two things DO move on that
     // second visit, measured on the same fixture:
     //
-    //   - `converter.rs`'s flow-control-stall arm fires. It is the arm reached
-    //     BECAUSE the window is zero, and its `incr!(names::h2::FLOW_CONTROL_STALL)`
+    //   - the flow-control-stall arm of `H2BlockConverter::call` fires. It is
+    //     the arm reached BECAUSE the window is zero, and its `incr!(names::h2::FLOW_CONTROL_STALL)`
     //     is unconditional once there — on `Position::Client` it also fires
     //     `incr!(names::backend::FLOW_CONTROL_PAUSED)`. Measured with a `panic!`
     //     planted on that `incr!`: the fixture does NOT reach it under
@@ -23287,7 +23287,7 @@ pub(super) mod tests {
 
     // ── The HPACK encoder across one multi-stream write pass ────────────
     //
-    // `converter.rs`'s own unit tests drive ONE `H2BlockConverter` over ONE
+    // `kawa::h2::converter`'s own unit tests drive ONE `H2BlockConverter` over ONE
     // kawa. Nothing there can see a property that only exists across the
     // streams of a single `write_streams` pass, and those are precisely the
     // two the per-`kawa.prepare` converter scoping has to preserve: the

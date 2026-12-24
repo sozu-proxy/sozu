@@ -3155,7 +3155,7 @@ pub(crate) fn parse_header_edit(
     // RFC 9110 token and a value free of the forbidden control bytes — the two
     // guards above are the sole gate, so an emitted Header can never inject a
     // CRLF or a bad token onto the H1 wire (mirrors the runtime filter in
-    // mux/converter.rs).
+    // crates/kawa/src/protocol/h2/converter.rs).
     debug_assert!(
         header_name_is_valid_token(header.key.as_bytes()),
         "an emitted header key must be a valid token"
@@ -3333,7 +3333,7 @@ fn is_tchar(b: u8) -> bool {
 /// `\0..=\x08`, `\x0A..=\x1F`, and `\x7F` — the entire C0 control set
 /// minus horizontal tab `\x09`, which RFC 9110 explicitly permits in
 /// field values. Mirrors the runtime filter at
-/// `crates/lib/src/protocol/mux/converter.rs::call` so config-load and runtime
+/// `crates/kawa/src/protocol/h2/converter.rs::call` so config-load and runtime
 /// agree on which header values may travel.
 pub(crate) fn header_value_contains_forbidden_controls(bytes: &[u8]) -> bool {
     bytes

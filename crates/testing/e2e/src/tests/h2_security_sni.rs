@@ -928,7 +928,7 @@ fn h2_status_checks_decode_the_status_field_not_any_matching_bytes() {
     // `7f 88 01` with no status anywhere near it (1542 distinct lengths
     // below 100 000 produce a `0x88` octet). A raw value byte ≥ `0x80` gets
     // there too: the header-value control-character check in
-    // `H2BlockConverter::call` (`crates/lib/src/protocol/mux/converter.rs`) rejects
+    // `H2BlockConverter::call` (`crates/kawa/src/protocol/h2/converter.rs`) rejects
     // only `0x00..=0x08 | 0x0A..=0x1F | 0x7F` and passes the rest verbatim.
     // Since `headers_ok_response` runs on *proxied* responses in the
     // strict-off and coalescing tests, where backend headers are arbitrary,

@@ -220,7 +220,7 @@ Notes:
   machines would say nothing about either. It opens 2..=5 streams with real
   HEADERS frames, gives each sozu's own 404 default answer through
   `answers::set_default_answer`, runs ONE `writable()` pass, and checks the
-  captured wire bytes. Both properties are invisible to `converter.rs`'s own
+  captured wire bytes. Both properties are invisible to `kawa::h2::converter`'s own
   unit tests, which drive a single `H2BlockConverter` over a single kawa, and
   both became cross-stream rather than structural when the converter was
   scoped to a single `kawa.prepare` call — see LIFECYCLE.md invariant 25. The
@@ -963,7 +963,7 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   points before pricing the fix. Both sites are decoded now.
 - **`decode_status` returns `None` on a size-update-prefixed block, and whether
   that is fail-closed depends on the call site.** `H2BlockConverter::emit_pending_size_update_if_new_block`
-  (`crates/lib/src/protocol/mux/converter.rs:123`, armed in
+  (`crates/kawa/src/protocol/h2/converter.rs:143`, armed in
   `ConnectionH2::handle_settings_frame`, `crates/lib/src/protocol/mux/h2.rs`) prepends a `001xxxxx` HPACK dynamic table
   size update when a peer changes `SETTINGS_HEADER_TABLE_SIZE`, and three e2e
   call sites send one: `h2_security_tests.rs:2451` (value 0) and

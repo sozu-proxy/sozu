@@ -619,7 +619,7 @@ but not the blocks a converter had left behind, so a body held back by an
 HTTP/2 flow-control window was read from the wrong offset once the window
 reopened (CleverCloud/kawa#30, #32,
 `a_body_held_back_by_the_window_follows_a_buffer_shift` in
-`crates/lib/src/protocol/mux/converter.rs`). And the request grammar now refuses empty
+`crates/kawa/src/protocol/h2/converter.rs`). And the request grammar now refuses empty
 tokens and a second `Host` line (CleverCloud/kawa#31, `kawa_h1/LIFECYCLE.md`
 §2).
 

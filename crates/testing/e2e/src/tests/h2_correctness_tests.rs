@@ -2442,7 +2442,7 @@ fn test_h2_incremental_round_robin_closes_every_stream() {
 /// default since Chrome 107) must drain its full response body promptly.
 ///
 /// With only one stream in the urgency-0 incremental bucket, the round-robin
-/// yield in `H2BlockConverter::call` (`crates/lib/src/protocol/mux/converter.rs`)
+/// yield in `H2BlockConverter::call` (`crates/kawa/src/protocol/h2/converter.rs`)
 /// has no peer to rotate to; yielding strands the stream because
 /// `ConnectionH2::finalize_write` (`crates/lib/src/protocol/mux/h2.rs`) removes
 /// `Ready::WRITABLE` on a clean drain when `expect_write.is_none()`.
@@ -2590,7 +2590,7 @@ fn test_h2_solo_incremental_drains_fully() {
 /// Firefox does not emit `priority: u=0, i` by default, so any truncation
 /// observable on this shape lives outside the RFC 9218 solo-bucket fix in
 /// the incremental-yield branch of `H2BlockConverter::call`
-/// (`crates/lib/src/protocol/mux/converter.rs`).
+/// (`crates/kawa/src/protocol/h2/converter.rs`).
 fn build_get_headers_no_priority() -> Vec<u8> {
     vec![
         0x82, // :method GET (indexed)
@@ -2800,7 +2800,7 @@ fn test_h2_firefox_shape_h1_cl_drains_fully() {
 /// Chrome shape: `priority: u=0, i`, H1 backend with Content-Length,
 /// 100 KiB. Locks in the RFC 9218 solo-bucket fix (the incremental-yield
 /// branch of `H2BlockConverter::call` in
-/// `crates/lib/src/protocol/mux/converter.rs`, commit `f6c02912`) on the
+/// `crates/kawa/src/protocol/h2/converter.rs`, commit `f6c02912`) on the
 /// H1-backend code path — the existing
 /// `test_h2_solo_incremental_drains_fully` uses an H2 backend via
 /// `setup_h2_test_with_large_bodies`, which internally spawns

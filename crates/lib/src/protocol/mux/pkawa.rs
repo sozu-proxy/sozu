@@ -12,6 +12,7 @@ use kawa::{
     Block, BodySize, Flags, Kind, Pair, ParsingPhase, StatusLine, Store, Version,
     field::{compare_no_case, is_tchar, trim_ows},
     h1::ParserCallbacks,
+    h2::converter::is_connection_specific_header,
     repr::Slice,
 };
 use sozu_command::logging::ansi_palette;
@@ -87,19 +88,6 @@ fn has_uppercase_ascii(name: &[u8]) -> bool {
 /// and enable request smuggling (CWE-93, CWE-444).
 fn has_invalid_name_byte(name: &[u8]) -> bool {
     name.iter().any(|&b| b.is_ascii_uppercase() || !is_tchar(b))
-}
-
-/// Returns true if the header name is a connection-specific header field
-/// that MUST NOT appear in HTTP/2 (RFC 9113 section 8.2.2).
-pub(super) fn is_connection_specific_header(name: &[u8]) -> bool {
-    match name.first() {
-        Some(b'c' | b'C') => compare_no_case(name, b"connection"),
-        Some(b'p' | b'P') => compare_no_case(name, b"proxy-connection"),
-        Some(b't' | b'T') => compare_no_case(name, b"transfer-encoding"),
-        Some(b'u' | b'U') => compare_no_case(name, b"upgrade"),
-        Some(b'k' | b'K') => compare_no_case(name, b"keep-alive"),
-        _ => false,
-    }
 }
 
 /// Returns true if the TE header has a value other than "trailers".

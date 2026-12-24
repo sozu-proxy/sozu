@@ -36,7 +36,9 @@ implementation depending on what the frontend negotiated.
 | `router.rs`                   | `crates/lib/src/protocol/mux/router.rs`     | Backend selection / connection pooling            |
 | `kawa::h2::{parser, serializer}` | `crates/kawa/src/protocol/h2/`            | RFC 9113 frame codec                              |
 | `parser.rs`                   | `crates/lib/src/protocol/mux/parser.rs`     | The parser above, with the `MUX-PARSER` log lines |
-| `converter.rs` / `pkawa.rs`   | `crates/lib/src/protocol/mux/`        | HPACK ↔ kawa block conversion                     |
+| `kawa::h2::converter`         | `crates/kawa/src/protocol/h2/converter.rs` | kawa blocks → HEADERS, CONTINUATION and DATA frames |
+| `converter.rs`                | `crates/lib/src/protocol/mux/`        | The metrics and `MUX-CONV` log lines of that conversion |
+| `pkawa.rs`                    | `crates/lib/src/protocol/mux/`        | HPACK → kawa blocks                               |
 | `h2_scheduler.rs`             | `crates/lib/src/protocol/mux/h2_scheduler.rs` | RFC 9218 priorities + the write-pass order/yield decision |
 | `h2_close.rs`                 | `crates/lib/src/protocol/mux/h2_close.rs` | Close and write-pass finalization decisions under TLS backpressure |
 | `h2_control_tx.rs`            | `crates/lib/src/protocol/mux/h2_control_tx.rs` | Proxy-emitted `RST_STREAM` queue and its pending bound |
@@ -3071,7 +3073,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
    from `Linked(token)`, call `unlink_stream` (`mod.rs`) or
    `remove_backend_stream` (`mod.rs`) to keep the reverse index honest.
 7. **No duplicate QUEUED RST_STREAM.** Scoped to the queued path, which is
-   not every RST_STREAM this proxy emits. `converter.rs` serializes one
+   not every RST_STREAM this proxy emits. `H2BlockConverter` serializes one
    straight into `kawa.out` from its `initialize` chokepoint, from the
    trailer-error arm, and from the HPACK over-budget abort; `ConnectionH2::end_stream`
    queues a `Cancel` frame in the ordered output queue directly. Those four sites
@@ -3374,7 +3376,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     slot. `a_redial_of_an_interned_backend_allocates_nothing` (`mod.rs`) pins
     the redial at zero allocations.
 15. **Incremental scheduler — solo-bucket non-yield.** The converter
-    (`converter.rs` `H2BlockConverter::call` DATA arm) must only yield after a
+    (`H2BlockConverter::call`, `crates/kawa/src/protocol/h2/converter.rs`, DATA arm) must only yield after a
     DATA frame when `incremental_mode == true` _and_
     `incremental_peer_count > 1`. A solo incremental stream with no peer to
     interleave with must drain sequentially — otherwise `finalize_write`
@@ -3389,7 +3391,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     expression is immovable — it reads `kawa.blocks.front()`; the first two
     conjuncts could collapse into one scheduler-computed `may_interleave`,
     leaving `may_interleave && !next_closes_stream` here with the look-ahead
-    untouched. That is deferred because editing `converter.rs` forfeits this
+    untouched. That is deferred because editing the converter forfeits this
     step's byte-identity with its parent, which is the evidence for its
     no-new-copy claim — not because the collapse is unsound.
 16. **Never withdraw `Ready::WRITABLE` with pending back-buffer after a pass
@@ -3478,7 +3480,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `test_h2_priority_update_on_open_stream_is_accepted` and
     `test_h2_priority_update_on_stream_zero_is_protocol_error`.
 19. **Converter close-race: no yield between last DATA and closing Flags.** The
-    H2 converter's DATA arm (`converter.rs` `H2BlockConverter::call`) peeks
+    H2 converter's DATA arm (`H2BlockConverter::call`) peeks
     `kawa.blocks.front()` and suppresses the RFC 9218 incremental-mode yield
     when the next queued block is a closing `Block::Flags` with
     `end_stream=true`. Yielding between the last DATA and its companion
@@ -3908,7 +3910,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       the peer set since the last block before the last one when it is lower
       (RFC 7541 §4.2).
 
-    Neither property is visible to `converter.rs`'s own unit tests, which
+    Neither property is visible to `kawa::h2::converter`'s own unit tests, which
     drive one converter over one kawa. Both are pinned on the wire by
     `one_write_pass_prefixes_its_first_header_block_only_and_shares_one_encoder`
     (`h2.rs`), whose last assertion is the negative half — a peer decoder that
@@ -4182,7 +4184,8 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       `a_chunked_response_closed_inside_its_trailers_ends_with_a_reset` (`h2.rs`,
       red on `d12c3299`), `an_unknown_status_line_keeps_the_size_update_signal`,
       `a_field_block_cut_short_never_stalls_its_stream`,
-      `test_converter_finalize_clears_remaining_buffer` (`converter.rs`), `a_dropped_block_substitutes_fields_until_the_table_is_reset`
+      `test_converter_finalize_clears_remaining_buffer`
+      (`crates/kawa/src/protocol/h2/converter.rs`), `a_dropped_block_substitutes_fields_until_the_table_is_reset`
       (`crates/kawa/src/protocol/h2/hpack/tests.rs`), `holds_header_frame_finds_a_block_behind_other_frames`
       (`crates/kawa/src/protocol/h2/transmit.rs`) and the `fuzz_hpack_roundtrip` target.
     - **DATA prepared and dropped unsent gives its send credit back

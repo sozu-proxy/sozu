@@ -49,7 +49,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `editor::HeaderEditMode`, `editor::HeaderEditSnapshot` | `mux/shared.rs`, `mux/router.rs`, `router/mod.rs` |
 | `answers::HttpAnswers` | `crates/lib/src/http.rs`, `crates/lib/src/https.rs`, `mux/answers.rs` |
 | `answers::DefaultAnswerStream`, `answers::merge_legacy_into_map` | `mux/answers.rs`, `crates/lib/src/http.rs`, `crates/lib/src/https.rs` |
-| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `mux/converter.rs`, `router/mod.rs` |
+| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `router/mod.rs` |
 | `DefaultAnswer` (in `mod.rs`) | `protocol/pipe.rs`, `crates/lib/src/http.rs`, `mux/answers.rs` |
 
 ### 1.2 Module layout
@@ -244,8 +244,8 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   unless the field's definition permits it, which that of `Connection` does
   not; no test sends such a trailer. The HTTP/2 converter
   drops it with every connection-specific field
-  (`is_connection_specific_header`, `crates/lib/src/protocol/mux/pkawa.rs`, read by
-  `crates/lib/src/protocol/mux/converter.rs`). Covered by
+  (`H2BlockConverter::call` reads `is_connection_specific_header`, both in
+  `crates/kawa/src/protocol/h2/converter.rs`). Covered by
   `a_field_the_backend_connection_nominates_is_not_forwarded` (unit, in
   `editor.rs`),
   `test_h1_backend_connection_cannot_nominate_sozus_response_headers`,

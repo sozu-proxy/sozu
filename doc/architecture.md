@@ -307,7 +307,7 @@ stream there, and moved only by the backend connection. `Stream::split` and
 
 - **Inbound**: `kawa::h2::parser` (nom) decodes binary frames. `pkawa.rs` decodes HPACK headers
   into Kawa blocks. DATA payloads are zero-copy slices into the stream's storage buffer.
-- **Outbound**: `converter.rs` (`H2BlockConverter`) encodes Kawa blocks into H2 frames.
+- **Outbound**: `kawa::h2::converter::H2BlockConverter` encodes Kawa blocks into H2 frames.
   HPACK encoding uses `kawa::h2::hpack::Encoder`. Large header blocks are automatically split
   into HEADERS + CONTINUATION frames respecting `max_frame_size`.
 
@@ -317,6 +317,8 @@ The wire format, with no state of the connection, is in `kawa`:
 
 ```
 crates/kawa/src/protocol/h2/
+├── converter.rs             Kawa → H2 frame converter (H2BlockConverter), HPACK
+│                            encoding, HEADERS/CONTINUATION split
 ├── header_block.rs          Owned accumulator for an in-progress HEADERS +
 │                            CONTINUATION field block
 ├── hpack/                   Sans-io RFC 7541 codec: decoder, encoder, dynamic table,
@@ -354,8 +356,8 @@ crates/lib/src/protocol/mux/
 ├── hpack_state.rs           Connection HPACK codec pair (RFC 7541) and its reusable
 │                            scratch buffers
 ├── parser.rs                The frame parser of kawa, with the MUX-PARSER log lines
-├── converter.rs             Kawa → H2 frame converter (H2BlockConverter), HPACK
-│                            encoding, HEADERS/CONTINUATION split
+├── converter.rs             The converter of kawa, with its metric events and the
+│                            MUX-CONV log lines
 ├── pkawa.rs                 H2 → Kawa converter, HPACK decoding, pseudo-header
 │                            validation, RFC 9218 priority header parsing
 ├── connection.rs            Connection enum dispatching H1/H2, plus the two

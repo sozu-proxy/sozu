@@ -14,7 +14,7 @@ Source files covered by this document:
 | `crates/lib/src/protocol/mux/pkawa.rs` | HPACK decoding, pseudo-header validation, RFC 9218 priority parsing |
 | `crates/kawa/src/protocol/h2/hpack/` | The sans-io RFC 7541 codec: `Decoder`, `Encoder`, dynamic table, Huffman state machine computed at compile time |
 | `crates/lib/src/protocol/mux/mod.rs` | Mux session, Stream, Router, ready() loop, stream lifecycle |
-| `crates/lib/src/protocol/mux/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`) |
+| `crates/kawa/src/protocol/h2/converter.rs` | Kawa-to-H2 frame encoding (`H2BlockConverter`); `crates/lib/src/protocol/mux/converter.rs` counts and logs what it did |
 | `crates/kawa/src/protocol/h2/parser.rs` | H2 binary frame parser (nom); `crates/lib/src/protocol/mux/parser.rs` re-exports it with its log lines |
 | `crates/kawa/src/protocol/h2/serializer.rs` | H2 frame serializer (SETTINGS, GOAWAY, RST_STREAM) |
 
@@ -207,7 +207,7 @@ connection, and only the bucket that supplied it ever rotates
 
 Located in `pkawa.rs`, this function parses the `priority` HTTP header value:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:709
+```rust crates/lib/src/protocol/mux/pkawa.rs:697
 pub(super) fn parse_rfc9218_priority(value: &[u8]) -> (u8, bool) {
 ```
 
@@ -2053,7 +2053,7 @@ All HPACK decode callbacks in `pkawa.rs` use fallible writes to kawa storage.
 The helper that stores one regular header returns a typed rejection instead of
 writing past the buffer:
 
-```rust crates/lib/src/protocol/mux/pkawa.rs:644-646
+```rust crates/lib/src/protocol/mux/pkawa.rs:632-634
 if kawa.storage.write_all(stored).is_err() {
     return Err(RejectReason::OversizedPseudoValue);
 }

@@ -1109,7 +1109,7 @@ fn build_h1_probe_bytes(
 ///
 /// HPACK encoding is delegated to `crate::protocol::mux::hpack::Encoder` —
 /// the same encoder the H2 mux uses for live traffic
-/// (`crates/lib/src/protocol/mux/converter.rs`). The probe inherits whatever
+/// (`crates/kawa/src/protocol/h2/converter.rs`). The probe inherits whatever
 /// static/dynamic-table behaviour the encoder picks. The connection
 /// preface comes from `serializer::H2_PRI` so the probe and the live
 /// mux stay in lockstep.
