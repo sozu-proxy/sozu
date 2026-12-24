@@ -1,0 +1,155 @@
+family = "HTTP/2, bodies"
+note = "DATA, and its agreement with `content-length`."
+
+[[behaviour]]
+name = "A POST with a body from an HTTP/2 client is forwarded to an HTTP/1.1 backend and answered"
+tests = [
+  "sozu_e2e::tests::h2_security_tests::test_h2_post_body_forwarding",
+  "sozu_e2e::tests::h2_tests::test_h2_to_h1_chunked_encoding",
+  "sozu_e2e::tests::h2_tests::test_h2_to_h1_trailer_mapping",
+  "sozu_e2e::tests::tests::test_h2_large_payload",
+  "sozu_e2e::tests::tests::test_h2_post_with_body",
+]
+
+[[behaviour]]
+name = "An HTTP/2 request body without a Content-Length reaches an HTTP/1.1 backend whole, with Transfer-Encoding: chunked"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_to_h1_streaming_body_no_content_length",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_h2_request_is_left_for_pkawa_to_frame",
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_to_h1_body_without_content_length_forces_chunked",
+]
+
+[[behaviour]]
+name = "An HTTP/2 request body with a Content-Length is forwarded with that length, without Transfer-Encoding"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::test_h2_to_h1_body_with_content_length_keeps_length_framing",
+]
+
+[[behaviour]]
+name = "A GET request that carries a body is served, and the request after it is served too"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_to_h1_body_with_get"]
+
+[[behaviour]]
+name = "A DATA payload is stored in the message of the stream it belongs to, never in another stream or in its answer"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::read_space_offers_the_read_buffer_of_the_stream_the_core_named",
+]
+
+[[behaviour]]
+name = "The unread rest of a DATA frame whose stream timed out is skipped, however large, and the connection keeps reading"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_remainder_near_max_frame_size_is_skipped_in_pieces",
+  "sozu_lib::protocol::mux::h2::tests::reaping_a_stream_mid_data_payload_keeps_the_connection_reading",
+  "sozu_lib::protocol::mux::h2::tests::skipping_an_orphaned_payload_reads_on_while_output_is_queued",
+]
+
+[[behaviour]]
+name = "A request whose DATA does not add up to its content-length is reset with PROTOCOL_ERROR, and the connection stays open"
+tests = [
+  "sozu_e2e::tests::h2_stream_slot_tests::test_h2_content_length_resets_release_their_stream_slots",
+  "sozu_lib::protocol::mux::h2::tests::content_length_reset_recycles_stream_slot",
+  "sozu_lib::protocol::mux::h2::tests::frames_on_a_client_stream_sozu_reset_are_ignored",
+]
+
+[[behaviour]]
+name = "A request that ends with its headers but declares a content-length above zero is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_end_stream_nonzero_content_length_rejected",
+]
+
+[[behaviour]]
+name = "A request that ends with its headers and declares a content-length of zero is served"
+tests = ["sozu_e2e::tests::h2_correctness_tests::test_h2_end_stream_zero_content_length_accepted"]
+
+[[behaviour]]
+name = "A Content-Length that is not made of digits alone is refused and never reaches the backend"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_content_length_strict_syntax",
+  "sozu_e2e::tests::h2_security_tests::test_h2_content_length_format_fuzzing",
+  "sozu_e2e::tests::h2_security_tests::test_h2_empty_content_length",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_header_rejects_bad_content_length",
+  "sozu_lib::protocol::mux::pkawa::tests::test_write_regular_header_content_length_digit_only",
+]
+
+[[behaviour]]
+name = "A Content-Length made of digits but too large for an integer is refused"
+tests = []
+gap = "The largest value sent by an HTTP/2 test is the largest 64-bit number, which still fits."
+
+[[behaviour]]
+name = "A request whose Content-Length is the largest 64-bit number never takes the worker down"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_content_length_integer_overflow"]
+
+[[behaviour]]
+name = "A Content-Length repeated with the same length is accepted, and reaches an HTTP/1.1 backend once"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_repeated_content_length_reaches_an_h1_backend_once",
+  "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_is_stored_once",
+]
+
+[[behaviour]]
+name = "A Content-Length repeated with another length is refused with PROTOCOL_ERROR"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_repeated_content_length_reaches_an_h1_backend_once",
+  "sozu_e2e::tests::h2_security_tests::test_h2_multiple_content_length_values",
+  "sozu_lib::protocol::mux::pkawa::tests::a_content_length_repeated_with_another_value_is_still_refused",
+]
+
+[[behaviour]]
+name = "A repeated Content-Length that is not made of digits alone is refused with PROTOCOL_ERROR, even when it reads as the same length"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_repeated_content_length_that_is_not_digits_is_still_refused",
+]
+
+[[behaviour]]
+name = "The only Content-Length of a message is never dropped as a repeat"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_content_length_matching_a_length_without_a_field_is_stored",
+]
+
+[[behaviour]]
+name = "A response with a Content-Length that its backend sends in one write on a kept connection is delivered at once to the HTTP/2 client"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_chrome_shape_h1_cl_drains_fully",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_firefox_shape_h1_cl_drains_fully",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_h1_keepalive_single_read_cl_drains",
+]
+
+[[behaviour]]
+name = "A large or slowly flushed chunked response reaches the HTTP/2 client whole and byte for byte"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_large_chunked_7mb_drains_fully",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_large_gzipped_chunked_drains_fully",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_php_apache_chunked_flush_drains_fully",
+  "sozu_e2e::tests::h2_tests::test_h2_large_h1_response_chunked",
+]
+
+[[behaviour]]
+name = "A response delimited by the close of its backend connection, large ones included, reaches the HTTP/2 client whole and ends with END_STREAM"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_close_delimited_body_ends_stream_at_backend_close",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_http10_close_delimited_body_ends_stream_at_backend_close",
+  "sozu_e2e::tests::h2_tests::test_h2_close_delimited_large_response",
+  "sozu_e2e::tests::h2_tests::test_h2_large_h1_response_close_delimited",
+]
+
+[[behaviour]]
+name = "A response of its full content-length still ends with END_STREAM when the backend closes right after it"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_complete_then_backend_close_ends_stream",
+]
+
+[[behaviour]]
+name = "A response cut short of its content-length ends with RST_STREAM, never with a clean end of stream"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_truncated_after_forwarded_head_rsts",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_content_length_truncated_by_backend_close_rsts",
+  "sozu_lib::protocol::mux::h2::tests::a_content_length_response_cut_short_ends_with_a_reset",
+]
+
+[[behaviour]]
+name = "A chunked response cut short by the backend close ends with RST_STREAM, never with a clean end of stream"
+tests = [
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_chunked_backend_crash_mid_stream_rsts",
+  "sozu_e2e::tests::h2_correctness_tests::test_h2_chunked_truncated_by_closing_backend_rsts",
+]

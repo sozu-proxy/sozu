@@ -1,0 +1,102 @@
+family = "HTTP/2, authority and routing"
+note = "The authority of a stream, its TLS connection and its frontend."
+
+[[behaviour]]
+name = "Streams of one HTTP/2 connection are routed to different clusters by their :authority"
+tests = ["sozu_e2e::tests::h2_security_tests::test_h2_multi_cluster_routing"]
+
+[[behaviour]]
+name = "Whitespace around an HTTP/2 header value does not change the frontend its exact or regex predicate selects"
+tests = [
+  "sozu_e2e::tests::header_value_whitespace_tests::test_h2_padded_header_value_selects_the_same_frontend_as_h1",
+]
+
+[[behaviour]]
+name = "A request whose authority is the TLS server name is routed, whatever its case and port"
+tests = [
+  "sozu_e2e::tests::h2_security_sni::e2e_h2_sni_strict_match_happy_path",
+  "sozu_lib::protocol::mux::router::tests::ipv6_bracketed_literal_with_port",
+  "sozu_lib::protocol::mux::router::tests::ipv6_bracketed_without_port",
+  "sozu_lib::protocol::mux::router::tests::match_authority_with_port",
+  "sozu_lib::protocol::mux::router::tests::match_different_case",
+  "sozu_lib::protocol::mux::router::tests::match_exact",
+]
+
+[[behaviour]]
+name = "A request whose authority is not exactly the TLS server name does not match it, look-alikes and wildcard names included"
+tests = [
+  "sozu_lib::protocol::mux::router::tests::reject_different_host",
+  "sozu_lib::protocol::mux::router::tests::reject_substring_attack",
+  "sozu_lib::protocol::mux::router::tests::reject_wildcard_not_expanded",
+]
+
+[[behaviour]]
+name = "A request whose authority is one of the names of the served certificate is routed on the same connection, and counted as coalesced when it is not the TLS server name"
+tests = [
+  "sozu_e2e::tests::h2_security_sni::e2e_h2_coalescing_multi_san_accepted",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_exact_single_san",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_idn_a_label",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_multi_san_one_hit",
+]
+
+[[behaviour]]
+name = "The case, port and trailing dot of an authority do not count when it is compared to the certificate names"
+tests = [
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_ipv6_bracketed_literal_with_port",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_absolute_form_trailing_dot",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_case_insensitive",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_with_port",
+]
+
+[[behaviour]]
+name = "A wildcard certificate name accepts exactly one label in place of its wildcard, which must come first"
+tests = [
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_multi_san_one_hit",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_match_wildcard_left_most",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_reject_substring_attack",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_reject_wildcard_apex",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_reject_wildcard_not_left_most",
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_reject_wildcard_two_labels",
+]
+
+[[behaviour]]
+name = "A wildcard written in :authority is never expanded to match a hostname"
+tests = ["sozu_e2e::tests::h2_security_sni::e2e_h2_sni_wildcard_authority_not_expanded"]
+
+[[behaviour]]
+name = "When the default certificate was served, no authority is accepted by certificate name"
+tests = [
+  "sozu_lib::protocol::mux::router::authority_matched_cert_name_tests::cert_name_reject_empty_names",
+]
+
+[[behaviour]]
+name = "A request whose :authority is not among the alternative names of the served certificate, even if it is its common name, gets a 421, is counted and never reaches a backend"
+tests = [
+  "sozu_e2e::tests::h2_security_sni::e2e_h2_cn_not_coalesced_with_san",
+  "sozu_e2e::tests::h2_security_sni::e2e_h2_sni_authority_mismatch_blocked",
+]
+
+[[behaviour]]
+name = "A listener with strict SNI binding turned off forwards a request whose :authority differs from the TLS server name"
+tests = [
+  "sozu_e2e::tests::h2_security_sni::e2e_h2_sni_authority_mismatch_allowed_when_strict_binding_disabled",
+]
+
+[[behaviour]]
+name = "A plaintext listener routes any Host without a TLS name check"
+tests = ["sozu_e2e::tests::h2_security_sni::e2e_h2_sni_plaintext_no_check"]
+
+[[behaviour]]
+name = "An HTTP/2 connection over TLS that starts with a PROXY protocol v2 header is served"
+tests = [
+  "sozu_e2e::tests::h2_log_context_tests::test_h2_proxy_protocol_peer_is_the_advertised_client",
+  "sozu_e2e::tests::h2_tests::test_h2_with_proxy_protocol_v2",
+]
+
+[[behaviour]]
+name = "Replacing the certificate of an HTTPS listener at runtime does not stop the worker"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_hot_certificate_reload"]
+
+[[behaviour]]
+name = "TLS clients stalled in the middle of their handshake never delay the other clients of the worker"
+tests = ["sozu_e2e::tests::h2_security_session::e2e_socket_bad_tls_peer_does_not_starve_others"]

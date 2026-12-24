@@ -1,0 +1,96 @@
+family = "HTTP/2, interim responses and responses without content"
+note = "1xx, 204, 304 and answers to HEAD."
+
+[[behaviour]]
+name = "DATA an HTTP/2 backend sends on a 204 or a 304 is never forwarded: the stream is reset with PROTOCOL_ERROR, without a GOAWAY"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_data_never_reaches_h1_client",
+  "sozu_lib::protocol::mux::h2::tests::a_204_response_carrying_data_resets_its_backend_stream_and_a_head_response_discards_it",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_response_content_is_forbidden_for_204_and_304_and_discarded_for_head",
+]
+
+[[behaviour]]
+name = "DATA an HTTP/2 backend sends on a response to HEAD is discarded, never forwarded, and the response still completes"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_data_never_reaches_h1_client",
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_large_data_completes",
+  "sozu_lib::protocol::mux::h2::tests::a_204_response_carrying_data_resets_its_backend_stream_and_a_head_response_discards_it",
+  "sozu_lib::protocol::mux::h2::tests::a_backend_response_content_is_forbidden_for_204_and_304_and_discarded_for_head",
+]
+
+[[behaviour]]
+name = "DATA of any size sent on a response to HEAD does not stall the shared HTTP/2 backend connection"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_large_data_completes",
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_large_data_keeps_the_backend_connection",
+]
+
+[[behaviour]]
+name = "The response to a HEAD request reaches the client without any body"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_large_data_completes",
+  "sozu_e2e::tests::h2_security_tests::test_h2_head_request_no_body",
+]
+
+[[behaviour]]
+name = "A response to HEAD keeps the content-length its HTTP/2 backend sent, and gets none when the backend sent none"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_head_response_with_end_stream_keeps_the_backend_content_length",
+]
+
+[[behaviour]]
+name = "A 204, a 304 or a response to HEAD ends the HTTP/2 client stream with END_STREAM, however the HTTP/2 backend ends it"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_ends_the_h2_client_stream",
+]
+
+[[behaviour]]
+name = "The late end of a response without content keeps the HTTP/2 backend connection open for its other streams"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_end_keeps_the_backend_connection",
+]
+
+[[behaviour]]
+name = "Towards an HTTP/1.1 client, an HTTP/2 response without content gains no Transfer-Encoding, and a 1xx or 204 loses its content-length"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_head_has_no_transfer_encoding",
+  "sozu_lib::protocol::mux::h1::tests::a_bodiless_h2_response_gains_no_transfer_encoding_towards_an_h1_client",
+]
+
+[[behaviour]]
+name = "The trailers of an HTTP/2 response without content add no last chunk and no trailer towards an HTTP/1.1 client, whose connection stays usable"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_bodiless_response_trailers_keep_h1_client_framing",
+]
+
+[[behaviour]]
+name = "A request with Expect: 100-continue gets its final response after the backend's 100 Continue"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_to_h1_100_continue"]
+
+[[behaviour]]
+name = "The 100 Continue of an HTTP/1.1 backend is forwarded to the HTTP/2 client as its own HEADERS frame, before the final response"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_to_h1_1xx_informational_forwarded"]
+
+[[behaviour]]
+name = "Interim responses that a backend writes together with the final one are each forwarded, in order, and the final response still completes"
+tests = [
+  "sozu_e2e::tests::h2_tests::test_h2_to_h1_102_103_and_final_in_one_write",
+  "sozu_e2e::tests::h2_tests::test_h2_to_h1_103_and_final_in_one_write",
+]
+
+[[behaviour]]
+name = "An interim response other than 101 from an HTTP/2 backend reaches the client on its own, before the final response"
+tests = [
+  "sozu_e2e::tests::h2_security_header_injection::test_h2_backend_interim_response_reaches_the_client",
+  "sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error",
+]
+
+[[behaviour]]
+name = "A 101 response from an HTTP/2 backend is refused with PROTOCOL_ERROR on its stream"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_101_response_is_a_stream_protocol_error"]
+
+[[behaviour]]
+name = "An HTTP/2 client whose HTTP/1.1 backend answers 101 receives 502, never :status 101 nor the bytes behind it"
+tests = [
+  "sozu_e2e::tests::h1_unsolicited_upgrade_tests::test_h2_client_never_receives_a_101_from_an_h1_backend",
+]

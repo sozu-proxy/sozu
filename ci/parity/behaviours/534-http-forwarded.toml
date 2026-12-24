@@ -1,0 +1,250 @@
+family = "HTTP, forwarded and correlation headers"
+note = "What the backend learns of the client."
+
+[[behaviour]]
+name = "By default Sōzu adds both the X-Forwarded-* headers and Forwarded, and extends the chains the client sent"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_both_adds_both_families_and_extends_client_chains",
+  "sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests",
+]
+
+[[behaviour]]
+name = "A client X-Forwarded-For chain is extended with the client's address, once"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_both_adds_both_families_and_extends_client_chains",
+]
+
+[[behaviour]]
+name = "In x_forwarded mode Sōzu adds only the X-Forwarded-* headers and passes a client Forwarded through"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_x_forwarded_adds_only_the_x_forwarded_family",
+]
+
+[[behaviour]]
+name = "In rfc7239 mode Sōzu adds only Forwarded and removes the client's X-Forwarded-* headers"
+tests = [
+  "sozu_e2e::tests::tests::test_forwarded_headers_rfc7239_h1",
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_rfc7239_adds_only_forwarded_and_strips_client_x_forwarded",
+]
+
+[[behaviour]]
+name = "In none mode Sōzu adds no forwarding header and passes the client's through"
+tests = [
+  "sozu_e2e::tests::tests::test_forwarded_headers_none_h1",
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_none_adds_nothing_and_passes_client_headers_through",
+]
+
+[[behaviour]]
+name = "The forwarding mode of the listener applies to every request of a client connection"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_survives_reset",
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_survives_reset",
+]
+
+[[behaviour]]
+name = "A malformed client Forwarded is removed where Sōzu extends the chain, so its own element stays readable"
+tests = [
+  "sozu_e2e::tests::tests::test_forwarded_headers_rfc7239_malformed_client_forwarded_h1",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_malformed_client_forwarded_is_elided_where_the_chain_is_extended",
+  "sozu_lib::protocol::kawa_h1::editor::tests::is_valid_forwarded_follows_the_rfc7239_grammar",
+]
+
+[[behaviour]]
+name = "Addresses in Forwarded follow RFC 7239: IPv6 in brackets and quotes, IPv4 without brackets"
+tests = [
+  "sozu_e2e::tests::tests::test_forwarded_ipv6_brackets_via_proxy_v2",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_client_chain_never_leaks_into_the_next_request",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_forwarded_ipv4_peer_ipv4_by_unchanged",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_forwarded_ipv6_peer_and_public_both_bracketed",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_forwarded_ipv6_peer_brackets_disambiguate_port",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_forwarded_ipv6_public_address_bracketed_and_quoted",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_forwarded_suffix_prepends_proto_and_brackets_ipv6",
+]
+
+[[behaviour]]
+name = "The forwarding headers follow the client address, public address and protocol of the request they are added to"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_changed_forwarding_input_renders_the_hop_again",
+]
+
+[[behaviour]]
+name = "The backend of a cleartext HTTP/2 client is told that the client's scheme is http, in X-Forwarded-Proto and Forwarded"
+tests = ["sozu_e2e::tests::h2c_prior_knowledge_tests::test_h2c_prior_knowledge_to_h2_backend"]
+
+[[behaviour]]
+name = "The client's host is sent in X-Forwarded-Host only when the frontend rewrites it, in the modes that send X-Forwarded headers"
+tests = [
+  "sozu_lib::protocol::mux::router::tests::a_host_rewrite_discloses_x_forwarded_host_only_in_x_forwarded_modes",
+  "sozu_lib::protocol::mux::router::tests::only_a_host_rewrite_records_the_original_authority",
+]
+
+[[behaviour]]
+name = "A client's forwarding chain never appears in the next request of the same connection"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_client_chain_never_leaks_into_the_next_request",
+]
+
+[[behaviour]]
+name = "With the option to remove client forwarding headers, no scheme, port, host, client address or correlation id chosen by the client reaches the backend"
+tests = [
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h1_elide_client_forwarding_headers",
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h2_elide_client_forwarding_headers_default_and_hot_patch",
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_applies_in_every_forwarding_mode",
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_removes_what_the_client_claims",
+]
+
+[[behaviour]]
+name = "The option to remove client forwarding headers also removes their underscore spellings, and leaves chains and unrelated names alone"
+tests = [
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h1_elide_client_forwarding_headers",
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h2_elide_client_forwarding_headers_default_and_hot_patch",
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_removes_what_the_client_claims",
+  "sozu_lib::protocol::kawa_h1::editor::tests::is_client_forwarding_header_matches_spellings_not_chains",
+]
+
+[[behaviour]]
+name = "The option to remove client forwarding headers follows the configured name of the correlation header"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_follows_a_renamed_correlation_header",
+  "sozu_lib::protocol::kawa_h1::editor::tests::is_client_forwarding_header_matches_spellings_not_chains",
+]
+
+[[behaviour]]
+name = "The correlation header is named Sozu-Id by default and can be renamed on the listener"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::elide_client_forwarding_headers_follows_a_renamed_correlation_header",
+  "sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_sozu_id_header_custom_name_stored_on_context",
+  "sozu_lib::protocol::kawa_h1::editor::tests::test_sozu_id_header_default_name_stored_on_context",
+]
+
+[[behaviour]]
+name = "A request without X-Request-Id gets the request id of Sōzu, and one that carries it keeps its own"
+tests = [
+  "sozu_e2e::tests::tests::test_keep_alive_rotates_request_id",
+  "sozu_lib::protocol::kawa_h1::editor::tests::forwarded_headers_both_adds_both_families_and_extends_client_chains",
+  "sozu_lib::protocol::kawa_h1::editor::tests::header_editing_output_is_byte_exact_across_keep_alive_requests",
+]
+
+[[behaviour]]
+name = "The correlation header of a response carries Sōzu's own request id, even when the client chose its X-Request-Id"
+tests = [
+  "sozu_e2e::tests::tests::test_keep_alive_rotates_request_id",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_response_shares_the_request_id_rendering",
+]
+
+[[behaviour]]
+name = "Request ids are written in the standard ULID text form"
+tests = ["sozu_lib::protocol::kawa_h1::editor::tests::render_ulid_matches_the_display_rendering"]
+
+[[behaviour]]
+name = "Each stream of one HTTP/2 connection gets its own Sozu-Id"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_streams_carry_distinct_request_ids"]
+
+[[behaviour]]
+name = "With the opentelemetry feature, a tracestate without a valid traceparent is not forwarded"
+tests = []
+gap = "No test sends a tracestate header."
+
+[[behaviour]]
+name = "With the opentelemetry feature, only the last of several traceparent or tracestate lines is forwarded"
+tests = []
+gap = "The traceparent tests cover the parsing and building of one value, never several lines of a request."
+
+[[behaviour]]
+name = "With the option to remove client forwarding headers, the backend receives Sōzu's own X-Forwarded-Proto, X-Forwarded-Port and Sozu-Id instead"
+tests = [
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h1_elide_client_forwarding_headers",
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h2_elide_client_forwarding_headers_default_and_hot_patch",
+]
+
+[[behaviour]]
+name = "By default the client's own X-Forwarded-Proto, X-Forwarded-Port, X-Forwarded-Host, X-Real-IP and Sozu-Id reach the backend"
+tests = [
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h1_elide_client_forwarding_headers",
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h2_elide_client_forwarding_headers_default_and_hot_patch",
+]
+
+[[behaviour]]
+name = "The option to remove client forwarding headers can be turned on at runtime on an HTTPS listener"
+tests = [
+  "sozu_e2e::tests::client_forwarding_headers_tests::test_h2_elide_client_forwarding_headers_default_and_hot_patch",
+]
+
+[[behaviour]]
+name = "Forwarded carries the client and public addresses that the PROXY protocol announced"
+tests = ["sozu_e2e::tests::tests::test_forwarded_ipv6_brackets_via_proxy_v2"]
+
+[[behaviour]]
+name = "By default the client's X-Real-IP reaches the backend as sent, and Sōzu adds none"
+tests = ["sozu_e2e::tests::tests::test_x_real_ip_neither"]
+
+[[behaviour]]
+name = "With the option to send X-Real-IP, the backend receives the client's address in it"
+tests = ["sozu_e2e::tests::tests::test_x_real_ip_send_only"]
+
+[[behaviour]]
+name = "X-Real-IP is sent in the rfc7239 and none forwarding modes too"
+tests = [
+  "sozu_e2e::tests::tests::test_forwarded_headers_none_h1",
+  "sozu_e2e::tests::tests::test_forwarded_headers_rfc7239_h1",
+]
+
+[[behaviour]]
+name = "With the option to remove X-Real-IP, the client's own X-Real-IP never reaches the backend"
+tests = [
+  "sozu_e2e::tests::tests::test_x_real_ip_elide_only",
+  "sozu_e2e::tests::tests::test_x_real_ip_send_and_elide",
+]
+
+[[behaviour]]
+name = "With elide and send X-Real-IP, an HTTP/1.1 backend receives the client address that the PROXY protocol announced in place of the client's X-Real-IP"
+tests = ["sozu_e2e::tests::tests::test_x_real_ip_send_and_elide"]
+
+[[behaviour]]
+name = "Each request of a kept-alive HTTP/1.1 connection gets its own Sozu-Id, the same towards the backend and in its response"
+tests = ["sozu_e2e::tests::tests::test_keep_alive_rotates_request_id"]
+
+[[behaviour]]
+name = "Each request of an HTTP/2 connection gets an id of its own, made only from the clock and the random source given to the connection"
+tests = ["h2_simulation::h2_request_ids_are_a_pure_function_of_the_seed"]
+
+[[behaviour]]
+name = "With the opentelemetry feature, a traceparent of version 00 is read as its trace id and its parent id, sampled or not"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_build_roundtrip",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_sampled_flag_zero",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_valid",
+]
+
+[[behaviour]]
+name = "With the opentelemetry feature, the ids of a traceparent are read as a fixed number of hexadecimal digits, of either case, separated by a dash"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_hex_exact_length",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_hex_rejects_uppercase_is_ok",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_hex_valid",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_skip_separator_valid",
+]
+
+[[behaviour]]
+name = "With the opentelemetry feature, a traceparent of another version, too short, too long, without its dashes or with a byte that is not hexadecimal is not taken as valid"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_hex_rejects_non_hex",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_hex_too_short",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_missing_separator",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_too_short",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_trailing_data",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_traceparent_wrong_version",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_skip_separator_empty",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_skip_separator_wrong_char",
+]
+
+[[behaviour]]
+name = "With the opentelemetry feature, the traceparent Sōzu writes is version 00, the trace id, the parent id and the sampled flag, in 55 bytes"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_build_traceparent_format",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_build_traceparent_length",
+  "sozu_lib::protocol::kawa_h1::editor::tests::otel::test_parse_build_roundtrip",
+]

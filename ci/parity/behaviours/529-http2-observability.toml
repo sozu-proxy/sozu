@@ -1,0 +1,201 @@
+family = "HTTP/2, logs and metrics"
+note = "What an operator sees of a connection."
+
+[[behaviour]]
+name = "The access log and the HTTP/2 log lines name the client announced to Sōzu by the PROXY protocol, not the other end of the socket"
+tests = [
+  "sozu_e2e::tests::h2_log_context_tests::test_h2_proxy_protocol_peer_is_the_advertised_client",
+  "sozu_lib::protocol::mux::h2::tests::log_context_renders_the_cached_peer_not_a_live_lookup",
+  "sozu_lib::protocol::mux::h2::tests::log_context_stream_renders_the_cached_peer_not_a_live_lookup",
+]
+
+[[behaviour]]
+name = "The peer address is looked up once per connection, however many lines are logged"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::log_context_reads_the_peer_address_once_per_connection",
+]
+
+[[behaviour]]
+name = "The client round-trip time is measured once per connection, only when a request is logged, and is the same on every line"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_pass_that_logs_nothing_reads_no_tcp_info",
+  "sozu_lib::protocol::mux::h2::tests::snapshot_rtts_samples_the_frontend_once_per_connection",
+  "sozu_lib::protocol::mux::h2::tests::streams_reaped_in_one_pass_log_one_present_client_rtt",
+]
+
+[[behaviour]]
+name = "A request rejected at its headers is logged once, as a reset, with its request line"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_stream_rejected_at_its_headers_is_logged_once_when_it_is_reset",
+]
+
+[[behaviour]]
+name = "A request answered or silently closed, then reset because of the client, is logged exactly once"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_reset_after_a_silent_close_does_not_log_the_request_again",
+  "sozu_lib::protocol::mux::h2::tests::reset_of_an_unlinked_stream_recycles_its_slot",
+]
+
+[[behaviour]]
+name = "A refused HTTP/2 request is logged with the method, authority and path it carried, and a missing or empty one is logged as absent"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_missing_or_empty_h2_path_logs_the_rest_of_the_request_line",
+  "sozu_lib::protocol::mux::stream::tests::a_refused_h2_header_keeps_the_pseudo_headers_in_the_access_log",
+]
+
+[[behaviour]]
+name = "A repeated pseudo-header of a refused HTTP/2 request is logged with its first value"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::a_repeated_h2_pseudo_header_logs_its_first_value",
+]
+
+[[behaviour]]
+name = "An authority that is repeated or contradicted by Host in a refused HTTP/2 request is logged as absent"
+tests = ["sozu_lib::protocol::mux::stream::tests::an_unvalidated_h2_authority_is_never_logged"]
+
+[[behaviour]]
+name = "A pseudo-header that carries a control byte is logged as absent, and none of its bytes reach the log"
+tests = [
+  "sozu_lib::protocol::mux::stream::tests::an_h2_pseudo_header_with_a_control_byte_is_logged_as_absent",
+]
+
+[[behaviour]]
+name = "The access log of a refused CONNECT request keeps its method, its authority and its path"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers",
+]
+
+[[behaviour]]
+name = "A CONNECT request is counted under its own rejection reason"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_request_is_refused_whatever_its_pseudo_headers",
+]
+
+[[behaviour]]
+name = "A CONNECT request already refused for another field is counted under that field's reason alone"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::a_connect_refused_for_another_field_keeps_one_reason",
+]
+
+[[behaviour]]
+name = "Each refused header is reported once, with its reason, for the rejection counters"
+tests = ["sozu_lib::protocol::mux::pkawa::tests::a_header_rejection_is_returned_not_recorded"]
+
+[[behaviour]]
+name = "Each field dropped from request trailers is counted"
+tests = [
+  "sozu_lib::protocol::mux::pkawa::tests::handle_trailer_filters_and_keeps_a_length_framed_block",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_a_forbidden_name_from_the_dynamic_table",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_forbidden_request_fields",
+  "sozu_lib::protocol::mux::pkawa::tests::test_handle_trailer_elides_te_trailers",
+]
+
+[[behaviour]]
+name = "The backend header time stops at the response headers, not at the end of the response"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::the_h2_backend_header_instant_lands_on_the_headers_not_the_response_end",
+]
+
+[[behaviour]]
+name = "Connection-level bytes are charged to streams in proportion to their traffic in each direction, or evenly when there was none"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_asymmetric_in_out",
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_even_split_when_no_bytes",
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_proportional",
+]
+
+[[behaviour]]
+name = "The connection-level bytes charged to streams add up to the total, the last stream taking the remainder"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_clamps_to_remaining",
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_last_stream_gets_remainder",
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_many_streams_accumulate",
+  "sozu_lib::protocol::mux::h2::tests::test_distribute_overhead_zero_active_streams",
+]
+
+[[behaviour]]
+name = "The unsent end of a stream's frame is not counted again as connection overhead when it is sent"
+tests = [
+  "sozu_lib::protocol::mux::h2_output::tests::an_adopted_tail_is_prepaid_and_control_bytes_behind_it_are_not",
+]
+
+[[behaviour]]
+name = "The frames sent for each stream are reported to the frame counters, once each and in order"
+tests = [
+  "sozu_lib::protocol::mux::converter::tests::reclaim_hands_the_converter_events_out_and_the_allocation_back",
+]
+
+[[behaviour]]
+name = "A sent GOAWAY is counted by error code and by frame as soon as it is raised, not when the connection closes"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::a_queued_counter_is_recorded_when_its_entry_point_returns",
+]
+
+[[behaviour]]
+name = "A sent RST_STREAM counts both in the frame total and under its error code"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::one_rst_stream_sent_event_records_both_of_its_counters",
+]
+
+[[behaviour]]
+name = "Received GOAWAY and RST_STREAM frames are counted under their error code (h2.goaway.received.*, h2.rst_stream.received.*)"
+tests = []
+gap = "No test reads these counters or the events that feed them."
+
+[[behaviour]]
+name = "Each kind of HTTP/2 flood is counted under its own metric"
+tests = [
+  "sozu_lib::protocol::mux::h2_flood_detector::tests::test_flood_violation_metric_keys_are_unique_and_namespaced",
+]
+
+[[behaviour]]
+name = "Streams refused under flood pressure are counted in h2.flood.stream_refused"
+tests = []
+gap = "The tests of these refusals check the RST_STREAM on the wire, never the counter."
+
+[[behaviour]]
+name = "Responses without content (204, 304) reset for carrying DATA are counted in h2.bodiless_response_data_reset"
+tests = []
+gap = "The tests of these resets check the frames, never the counter."
+
+[[behaviour]]
+name = "Timed out streams are counted by cause in h2.streams.reaped.idle_timeout, window_stall and stall_budget"
+tests = []
+gap = "The timeout tests check the resets, never these counters."
+
+[[behaviour]]
+name = "Flow-control stalls are counted in h2.flow_control_stall, and those toward a backend in backend.flow_control.paused"
+tests = []
+gap = "The converter tests that stall on a closed window never look at the events that feed these counters."
+
+[[behaviour]]
+name = "A session closed while it still has open streams is counted in h2.close_with_active_streams"
+tests = []
+gap = "No test reads this counter."
+
+[[behaviour]]
+name = "The active-requests gauge reads one while an HTTP/2 request is in flight and returns to zero once it completes"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_active_requests_balances_over_one_request"]
+
+[[behaviour]]
+name = "A closed connection gives back what it added to the gauge of ready incremental streams"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::dropping_a_connection_releases_its_ready_incremental_contribution",
+  "sozu_lib::protocol::mux::h2::tests::the_core_queues_gauge_deltas_instead_of_writing_the_metrics_registry",
+]
+
+[[behaviour]]
+name = "The protocol core hands its metric changes to its caller and never writes the metrics itself"
+tests = [
+  "sozu_lib::protocol::mux::h2::tests::the_core_queues_gauge_deltas_instead_of_writing_the_metrics_registry",
+]
+
+[[behaviour]]
+name = "An idle HTTP/2 connection is closed by the zombie check and counted in the zombies metric"
+tests = ["sozu_e2e::tests::h2_tests::test_h2_idle_connection_zombie_metric_increments"]
+
+[[behaviour]]
+name = "In debug builds a session's debug history keeps its newest events, up to a fixed number"
+tests = [
+  "sozu_lib::protocol::mux::debug::tests::debug_history_keeps_the_newest_events_up_to_its_capacity",
+]

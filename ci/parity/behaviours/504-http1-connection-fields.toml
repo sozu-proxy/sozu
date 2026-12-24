@@ -1,0 +1,114 @@
+family = "HTTP/1, connection fields"
+note = "`Connection` and the fields it names stop at the proxy."
+
+[[behaviour]]
+name = "A close option in any Connection line of a request, alone or in a list, closes the client connection after the response"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_connection_close_terminates",
+  "sozu_e2e::tests::mux_tests::test_h1_client_connection_close_option_in_a_list_closes_client",
+  "sozu_e2e::tests::mux_tests::test_h1_framed_keep_alive_responses_keep_the_client",
+  "sozu_e2e::tests::tests::test_keep_alive",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_close_option_in_a_request_connection_list_closes_the_client",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_request_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "A close option in any Connection line of a backend response, alone or in a list, closes the backend connection"
+tests = [
+  "sozu_e2e::tests::tests::test_keep_alive",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_close_option_in_a_connection_list_closes_the_backend",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_shutting_down_response_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "A request header that the client's Connection names is not forwarded to the backend"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_header_predicate_sees_the_fields_the_backend_receives",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_websocket_upgrade_survives_a_dropped_connection_option",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_crowded_nomination_is_stripped_whatever_the_buffer_size",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_field_the_client_connection_nominates_is_not_forwarded",
+  "sozu_lib::protocol::kawa_h1::editor::tests::an_upgrade_option_survives_beside_a_dropped_one",
+]
+
+[[behaviour]]
+name = "A response header that the backend's Connection names is not forwarded to an HTTP/1.1 client"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_backend_connection_cannot_nominate_sozus_response_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_backend_connection_cannot_nominate_hsts_or_sozus_headers",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_field_the_backend_connection_nominates_is_not_forwarded",
+]
+
+[[behaviour]]
+name = "A response header that an HTTP/1.1 backend's Connection names is not forwarded to an HTTP/2 client"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h2_client_never_receives_a_field_the_backend_connection_nominates",
+]
+
+[[behaviour]]
+name = "The Connection header forwarded to the backend keeps only close, keep-alive and upgrade"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_close_option_in_a_request_connection_list_closes_the_client",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_crowded_nomination_is_stripped_whatever_the_buffer_size",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_field_the_client_connection_nominates_is_not_forwarded",
+]
+
+[[behaviour]]
+name = "The Connection header forwarded to the client keeps only close, keep-alive and upgrade"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_field_the_backend_connection_nominates_is_not_forwarded",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_non_persistent_http10_response_announces_only_the_close",
+]
+
+[[behaviour]]
+name = "A Connection line that loses an option stays where the client wrote it"
+tests = ["sozu_lib::protocol::kawa_h1::editor::tests::a_rewritten_connection_line_keeps_its_place"]
+
+[[behaviour]]
+name = "Host, Content-Length and Transfer-Encoding are still forwarded when a Connection line names them"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_field_the_backend_connection_nominates_is_not_forwarded",
+  "sozu_lib::protocol::kawa_h1::editor::tests::host_and_the_framing_fields_survive_their_nomination",
+]
+
+[[behaviour]]
+name = "A client that names Cookie in Connection has no cookie forwarded, and its sticky session is not read"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_nominated_cookie_takes_the_cookie_jar_with_it",
+]
+
+[[behaviour]]
+name = "Credentials that the client names in Connection are not used for authentication"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_nominated_authorization_is_gone_before_basic_auth_reads_it",
+]
+
+[[behaviour]]
+name = "A client cannot make the next hop drop the forwarding headers Sōzu adds by naming them in Connection"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_nominated_forwarding_header_gives_way_to_sozus_own",
+]
+
+[[behaviour]]
+name = "A client cannot have an operator's request header removed by naming it in Connection"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_client_connection_cannot_nominate_sozus_forwarding_headers",
+  "sozu_lib::protocol::mux::router::upgrade_request_tests::an_operator_request_edit_named_by_the_client_is_still_forwarded",
+]
+
+[[behaviour]]
+name = "A backend cannot make a proxy before the client drop Sozu-Id or an operator's response header by naming them in Connection"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_h1_backend_connection_cannot_nominate_sozus_response_headers",
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_backend_connection_cannot_nominate_hsts_or_sozus_headers",
+]
+
+[[behaviour]]
+name = "A backend cannot make a proxy before the client drop Strict-Transport-Security by naming it in Connection"
+tests = [
+  "sozu_e2e::tests::h1_connection_nomination_tests::test_https_backend_connection_cannot_nominate_hsts_or_sozus_headers",
+]

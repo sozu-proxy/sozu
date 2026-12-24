@@ -1,0 +1,172 @@
+family = "HTTP/1, message framing"
+note = "Where a message ends. A disagreement here is a request smuggling flaw."
+
+[[behaviour]]
+name = "A request with neither Content-Length nor Transfer-Encoding has no body, so what follows it is never forwarded as its body"
+tests = [
+  "edge_cases::request_without_length_has_no_body",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_auth_gated_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_auth_gated_cluster_tls",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_other_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_other_cluster_tls",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_same_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_same_cluster_tls",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_request_without_length_ends_after_its_headers",
+]
+
+[[behaviour]]
+name = "A request pipelined behind an unframed one is routed to its own cluster with its own Sozu-Id and X-Forwarded-For"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_other_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_other_cluster_tls",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_same_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_same_cluster_tls",
+]
+
+[[behaviour]]
+name = "A request pipelined behind an unframed one is still challenged with 401 by its own frontend's Basic auth"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_auth_gated_cluster",
+  "sozu_e2e::tests::h1_security_tests::test_h1_unframed_request_then_auth_gated_cluster_tls",
+]
+
+[[behaviour]]
+name = "A request that declares a body stays open until the whole body arrived"
+tests = [
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_framed_request_and_an_unframed_response_keep_their_bodies",
+]
+
+[[behaviour]]
+name = "Chunked, gzip then chunked, Content-Length and bodiless requests are forwarded and answered"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_valid_framing_still_forwarded"]
+
+[[behaviour]]
+name = "A request whose Content-Length is not made only of digits is answered 400 and never forwarded"
+tests = [
+  "edge_cases::content_length_must_be_digits_only",
+  "sozu_e2e::tests::h1_security_tests::test_h1_signed_content_length_request_rejected",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_request_content_length_that_is_not_only_digits_is_rejected",
+  "sozu_lib::protocol::kawa_h1::editor::tests::the_content_length_helper_judges_every_non_digit_value",
+]
+
+[[behaviour]]
+name = "A backend response whose Content-Length is not made only of digits is answered 502 and none of it reaches the client"
+tests = [
+  "edge_cases::content_length_must_be_digits_only",
+  "sozu_e2e::tests::h1_security_tests::test_h1_signed_content_length_response_rejected",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_response_content_length_that_is_not_only_digits_is_rejected",
+]
+
+[[behaviour]]
+name = "A Content-Length with leading zeros is accepted and forwarded as sent, with its whole body"
+tests = [
+  "edge_cases::content_length_must_be_digits_only",
+  "sozu_e2e::tests::h1_security_tests::test_h1_leading_zero_content_length_forwarded",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_forwarded_content_length_is_only_digits",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_response_content_length_that_is_not_only_digits_is_rejected",
+  "sozu_lib::protocol::kawa_h1::editor::tests::the_content_length_helper_judges_every_non_digit_value",
+]
+
+[[behaviour]]
+name = "A request that repeats the same Content-Length is accepted with that length"
+tests = ["edge_cases::multiple_content_length"]
+
+[[behaviour]]
+name = "A request whose Content-Length lines disagree is refused"
+tests = ["edge_cases::multiple_content_length"]
+
+[[behaviour]]
+name = "A worker keeps serving after a request with two different Content-Length lines"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_smuggling_double_content_length"]
+
+[[behaviour]]
+name = "A message is chunked when chunked is its last transfer coding, after another coding, over several lines or with spaces around it"
+tests = [
+  "edge_cases::compressed_chunked",
+  "edge_cases::transfer_encoding_ows_and_final_coding",
+  "edge_cases::transfer_encoding_response_non_chunked_final_is_not_an_error",
+  "edge_cases::transfer_encoding_split_header_lines",
+]
+
+[[behaviour]]
+name = "A request whose last transfer coding is not chunked, on one line or over several, is answered 400 and never forwarded"
+tests = [
+  "edge_cases::transfer_encoding_ows_and_final_coding",
+  "edge_cases::transfer_encoding_split_header_lines",
+  "sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_cl_trailing_tab",
+]
+
+[[behaviour]]
+name = "Transfer-Encoding is forwarded without the spaces and tabs the sender put around it"
+tests = [
+  "edge_cases::header_value_excludes_surrounding_ows",
+  "sozu_e2e::tests::h1_security_tests::test_h1_smuggling_auth_bypass",
+  "sozu_e2e::tests::h1_security_tests::test_h1_te_ows_forwarded_canonically",
+]
+
+[[behaviour]]
+name = "A Content-Length beside a chunked Transfer-Encoding is ignored and not forwarded"
+tests = [
+  "edge_cases::multiple_length_information",
+  "edge_cases::transfer_encoding_ows_elides_content_length",
+  "sozu_e2e::tests::h1_security_tests::test_h1_smuggling_auth_bypass",
+  "sozu_e2e::tests::h1_security_tests::test_h1_te_ows_forwarded_canonically",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_forwarded_content_length_is_only_digits",
+]
+
+[[behaviour]]
+name = "A request framed as chunked whose body is not chunked is answered 400 and never forwarded, even with a Content-Length"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_cl_trailing_tab"]
+
+[[behaviour]]
+name = "A request hidden behind the chunked body of an authenticated one is never forwarded on that one's credentials"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_smuggling_auth_bypass"]
+
+[[behaviour]]
+name = "After a response that completes before its request, the rest of the request body is never treated as a new request"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_early_response_mid_chunked_upload",
+  "sozu_e2e::tests::h1_security_tests::test_h1_early_response_mid_content_length_upload",
+]
+
+[[behaviour]]
+name = "Nothing follows the head of a response to HEAD, a 204 or a 304 towards an HTTP/1.1 client, not even a last chunk or trailers"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_bodiless_response_trailer_block_queued_after_its_head_is_dropped",
+  "sozu_lib::protocol::mux::h1::tests::a_bodiless_response_writes_nothing_after_its_head_to_an_h1_client",
+  "sozu_lib::protocol::mux::h1::tests::a_response_has_no_body_for_head_204_and_304_only",
+]
+
+[[behaviour]]
+name = "A worker keeps serving after a request that carries both Transfer-Encoding and Content-Length"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_cl",
+  "sozu_e2e::tests::mux_tests::test_h1_rejects_ambiguous_cl_te",
+]
+
+[[behaviour]]
+name = "A worker keeps serving after a request with a repeated or whitespace-padded Transfer-Encoding"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_smuggling_te_te_obfuscated"]
+
+[[behaviour]]
+name = "A worker keeps serving after a chunked request with a chunk extension or an early zero-length chunk"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_chunked_encoding_edge_cases"]
+
+[[behaviour]]
+name = "A request whose Content-Length lines disagree is answered 400 and never reaches the backend"
+tests = []
+gap = "The parser test proves only the refusal, and the e2e test (test_h1_smuggling_double_content_length) accepts any answer."
+
+[[behaviour]]
+name = "A chunk size followed by a chunk extension is refused"
+tests = []
+gap = "No parser test uses an extension, and the only e2e test (test_h1_chunked_encoding_edge_cases) accepts any answer."
+
+[[behaviour]]
+name = "A chunk size too large for an integer is refused"
+tests = []
+gap = "No test sends a chunk size that overflows."
+
+[[behaviour]]
+name = "A body the client sends after a 100 Continue reaches the backend without the bytes past its Content-Length"
+tests = ["sozu_e2e::tests::tests::test_http_behaviors"]

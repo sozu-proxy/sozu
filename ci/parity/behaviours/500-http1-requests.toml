@@ -1,0 +1,189 @@
+family = "HTTP/1, reading requests"
+note = "The request line, the headers and what the parser refuses, before any routing."
+
+[[behaviour]]
+name = "The authority and the path are read from every form of request target: a path, an absolute URL, * and the authority of CONNECT"
+tests = [
+  "kawa::protocol::h1::parser::primitives::tests::test_absolute_form",
+  "kawa::protocol::h1::parser::primitives::tests::test_asterisk_form",
+  "kawa::protocol::h1::parser::primitives::tests::test_authority_form",
+  "kawa::protocol::h1::parser::primitives::tests::test_origin_form",
+]
+
+[[behaviour]]
+name = "The authority of a request comes from its target when that names one, and from its Host header otherwise"
+tests = ["edge_cases::more_than_one_host_line_is_refused"]
+
+[[behaviour]]
+name = "A request with an empty method or an empty target is answered 400 and never forwarded"
+tests = [
+  "edge_cases::request_line_method_and_target_are_not_empty",
+  "sozu_e2e::tests::h1_security_tests::test_h1_empty_request_line_tokens",
+]
+
+[[behaviour]]
+name = "A request with a header or trailer line that has no name is answered 400 and never forwarded"
+tests = [
+  "edge_cases::field_name_is_not_empty",
+  "sozu_e2e::tests::h1_security_tests::test_h1_empty_field_name",
+]
+
+[[behaviour]]
+name = "A request with more than one Host line is answered 400 and never forwarded, even when the lines agree"
+tests = [
+  "edge_cases::more_than_one_host_line_is_refused",
+  "sozu_e2e::tests::h1_security_tests::test_h1_multiple_host_headers",
+]
+
+[[behaviour]]
+name = "A Host is accepted without a port or with a port up to 65535"
+tests = [
+  "sozu_lib::protocol::kawa_h1::parser::hostname_and_port_accepts_u16_port",
+  "sozu_lib::protocol::kawa_h1::parser::hostname_and_port_returns_no_port_when_absent",
+]
+
+[[behaviour]]
+name = "A Host whose port is 0 or above 65535 is refused and never routed"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_host_port_overflow_not_routed",
+  "sozu_e2e::tests::h1_security_tests::test_h1_host_port_zero_not_routed",
+  "sozu_lib::protocol::kawa_h1::parser::hostname_and_port_rejects_out_of_range_port",
+  "sozu_lib::protocol::kawa_h1::parser::hostname_and_port_rejects_port_zero",
+]
+
+[[behaviour]]
+name = "A Host that has no name before its port, or a character outside ASCII, is refused"
+tests = [
+  "sozu_lib::protocol::kawa_h1::parser::hostname_and_port_rejects_empty_host",
+  "sozu_lib::protocol::kawa_h1::parser::is_hostname_char_admits_only_ascii",
+]
+
+[[behaviour]]
+name = "A request whose target carries a # is answered 400 before routing, in origin and in absolute form"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_request_target_fragment_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_request_target_carrying_a_fragment_is_rejected",
+  "sozu_lib::protocol::mux::router::request_target_rewrite_tests::an_absolute_form_target_with_a_fragment_is_refused_before_the_rewrite",
+]
+
+[[behaviour]]
+name = "A # in a header or a body, and an encoded %23 in the target, are forwarded as sent"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_request_target_fragment_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_hash_outside_the_request_target_is_forwarded",
+]
+
+[[behaviour]]
+name = "A CONNECT request is answered 400 and never forwarded, whatever its case, its body or its place on the connection"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_connect_method_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_connect_request_is_rejected",
+]
+
+[[behaviour]]
+name = "A method that only looks like CONNECT, and the word CONNECT outside the method, are forwarded"
+tests = [
+  "sozu_e2e::tests::h1_security_tests::test_h1_connect_method_refused",
+  "sozu_lib::protocol::kawa_h1::editor::tests::a_method_that_is_not_connect_is_forwarded",
+]
+
+[[behaviour]]
+name = "Only the standard methods written in upper case are recognised; any other spelling is an unknown method, which is never sent again"
+tests = [
+  "sozu_lib::protocol::kawa_h1::parser::canonical_verbs_keep_their_variant",
+  "sozu_lib::protocol::kawa_h1::parser::lowercase_verb_is_custom_and_not_idempotent",
+]
+
+[[behaviour]]
+name = "A method with bytes that are not UTF-8 is read as an unknown method, without a crash"
+tests = ["sozu_lib::protocol::kawa_h1::parser::custom_method_does_not_assume_utf8"]
+
+[[behaviour]]
+name = "With the strict parser, a method holding a non-token byte is refused and never forwarded"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_invalid_utf8_method_no_crash"]
+
+[[behaviour]]
+name = "With the tolerant parser, a method holding a high byte is forwarded and the worker keeps serving"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_tolerant_high_byte_method_no_ub"]
+
+[[behaviour]]
+name = "Spaces and tabs around a header value are not part of the value"
+tests = ["edge_cases::header_value_excludes_surrounding_ows"]
+
+[[behaviour]]
+name = "A Cookie header is split into its cookies, with missing names, uneven separators and inner spaces accepted"
+tests = [
+  "edge_cases::malformed_cookies_separator",
+  "edge_cases::spaces_in_cookie",
+]
+
+[[behaviour]]
+name = "A malformed request line or header line is answered 400 and its connection is closed"
+tests = ["sozu_e2e::tests::mux_tests::test_malformed_request_no_underflow"]
+
+[[behaviour]]
+name = "A request that turns malformed after it was routed is answered 400 as long as no response byte reached the client"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_request_error_answered_400_after_linking_ends_the_backend_stream",
+]
+
+[[behaviour]]
+name = "A request that turns malformed after its response started has that response cut, with no 400 written into it"
+tests = [
+  "sozu_lib::protocol::mux::h1::tests::a_request_error_after_a_linked_response_started_ends_the_backend_stream",
+  "sozu_lib::protocol::mux::h1::tests::a_request_error_after_the_response_started_cuts_it_instead_of_splicing_a_400",
+]
+
+[[behaviour]]
+name = "A worker keeps serving after a request with a 64 KiB header value"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_oversized_headers"]
+
+[[behaviour]]
+name = "A worker keeps serving after an HTTP/0.9 request"
+tests = ["sozu_e2e::tests::h1_security_tests::test_h1_http09_request_rejection"]
+
+[[behaviour]]
+name = "An HTTP request behind a PROXY protocol v2 header is served"
+tests = [
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_mixed_traffic",
+  "sozu_e2e::tests::mux_tests::test_proxy_protocol_request",
+  "sozu_e2e::tests::mux_tests::test_rapid_proxy_protocol_healthchecks",
+]
+
+[[behaviour]]
+name = "A typical request head, short or long, is parsed whole when it arrives at once, ten million times in a row"
+tests = [
+  "bench::bench_long",
+  "bench::bench_short",
+]
+
+[[behaviour]]
+name = "A typical request head, short or long, is parsed whole when it arrives one byte at a time"
+tests = [
+  "streaming::bench_long",
+  "streaming::bench_short",
+]
+
+[[behaviour]]
+name = "A request target that is not a path, an absolute URL, * or the authority of a CONNECT is refused"
+tests = []
+gap = "The parser tests cover only valid targets; no test sends one that ends in the parser's 'Invalid URI' error."
+
+[[behaviour]]
+name = "A request line with an HTTP version other than 1.0 or 1.1, such as HTTP/1.2, is refused"
+tests = []
+gap = "Only the HTTP/2 preface sent to a cleartext listener is tested; no test sends a request with another version number."
+
+[[behaviour]]
+name = "An HTTP/0.9 request line is answered with an error status and never forwarded"
+tests = []
+gap = "The only test (test_h1_http09_request_rejection) accepts any answer and only checks that the worker still serves."
+
+[[behaviour]]
+name = "A request head larger than the buffer is never forwarded, and is answered 408 once the request timeout elapses"
+tests = []
+gap = "The only test (test_h1_oversized_headers) accepts any answer and only checks that the worker still serves."
+
+[[behaviour]]
+name = "A request head that arrives in many pieces, cut inside its lines, is forwarded once it is complete, and the request is answered"
+tests = ["sozu_e2e::tests::tests::test_status_header_split"]
