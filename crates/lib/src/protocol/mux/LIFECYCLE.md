@@ -1418,6 +1418,25 @@ re-validates every delivery and puts an early one back — §7.6.
 - Handling: `Mux::timeout` inspects each stream's state (`Mux::timeout_inner`) and
   either writes a default 408/503/504 answer, forcefully terminates, or keeps
   draining.
+- The head of an H1 request has one deadline, and none of its bytes moves it
+  (`awaits_head` in `ConnectionH1::readable`, `h1.rs`). That of the first
+  request is `request_timeout` after its connection was built
+  (`Connection::new_h1_server`). That of a later one is `request_timeout` after
+  its first byte (`ConnectionH1::arm_head_timeout`), or after the end of the
+  response before it when it had started behind the request just answered;
+  until then the connection is idle, and keeps the deadline armed when that
+  response ended. Each read used to arm the timeout again, so a client sending
+  a byte now and then kept its connection for as long as it liked.
+  - Three things besides a byte of the head reach the code that arms a
+    deadline, and none of them moves this one: a read that brings nothing, such
+    as that of half a TLS record; the write pass that follows the end of a
+    response, for `ConnectionH1::writable` arms the timeout only when the stream
+    is not `Idle`; and the bytes of the request just answered, some of which can
+    still be in the storage when the next one is parsed.
+  - A whole head hands over to `configured_frontend_timeout` at the first `Link`
+    of its request. A head that is not whole in time is answered 408
+    (`client_timeout`), and its connection lingers, then closes.
+  - The body is not concerned: each read of it arms the timeout.
 - A client that stopped reading: keeping a session past this deadline for the
   output it still owes its client (the whole response of an H1 stream, the
   frames of an H2 connection, the records of a TLS one) goes through the
@@ -4297,6 +4316,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     (`mod.rs`), by `a_tcp_handler_counts_the_bytes_its_peer_reads` and
     `a_tls_handler_counts_the_bytes_its_peer_reads` (`socket.rs`), and end to
     end by `stalled_client_tests.rs`.
+
+35. **The bytes of an H1 request head move no deadline.** That deadline is set
+    once: when the connection is built for its first request, at the first byte
+    for a later one (§7.1). A frontend that awaits a head and arms its timeout
+    all the same, on a read or on a write pass, brings back a connection that
+    lasts as long as its client sends a byte now and then. Pinned by
+    `the_bytes_of_a_first_request_head_do_not_move_its_deadline`,
+    `a_later_request_head_has_request_timeout_from_its_first_byte` and
+    `a_response_that_ends_gives_the_next_request_its_deadline` (`mod.rs`), and
+    end to end by `slow_request_tests.rs`.
 
 ---
 

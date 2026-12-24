@@ -289,7 +289,9 @@ buffer_size = 16393
 # override it; `sozu connection-attempts set` changes it at runtime.
 # max_connection_attempts = 5
 
-# maximum time to receive a request since the connection started
+# maximum time to receive the head of an HTTP/1.1 request, however its bytes are
+# spaced. It runs from the start of the connection (the end of the handshake
+# over TLS) for the first request, and from its first byte for a later one
 # defaults to 10 seconds, can be specified at the listener level
 # request_timeout = 10
 #

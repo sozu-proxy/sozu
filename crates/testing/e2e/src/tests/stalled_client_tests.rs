@@ -21,7 +21,7 @@
 
 use std::{
     io::{Read, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -68,7 +68,7 @@ const BUDGET: Duration = Duration::from_secs(10);
 const REQUESTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Protocol {
+pub(super) enum Protocol {
     H1,
     H1Tls,
     H2Tls,
@@ -86,7 +86,7 @@ impl Protocol {
     }
 }
 
-trait Connection: Read + Write + Send {}
+pub(super) trait Connection: Read + Write + Send {}
 impl<T: Read + Write + Send> Connection for T {}
 
 /// Serve the connections Sōzu opens to `address`, one for each page and only
@@ -122,9 +122,14 @@ fn spawn_backend(address: SocketAddr, pages: &[usize]) -> Arc<AtomicUsize> {
     asked
 }
 
-/// A worker whose listener gives a client [`FRONT_TIMEOUT`], and its socket a
-/// small send buffer. Returns the requests its backend gets, too.
-fn setup(name: &str, protocol: Protocol) -> (Worker, SocketAddr, Arc<AtomicUsize>) {
+/// A worker whose listener gives a client these timeouts, in seconds, and its
+/// socket a small send buffer. Returns the requests its backend gets, too.
+pub(super) fn setup(
+    name: &str,
+    protocol: Protocol,
+    front_timeout: Option<u32>,
+    request_timeout: Option<u32>,
+) -> (Worker, SocketAddr, Arc<AtomicUsize>) {
     let (mut worker, front) = if protocol == Protocol::H1 {
         let front = create_local_address();
         let (config, listeners, state) = Worker::empty_http_config(front);
@@ -132,7 +137,8 @@ fn setup(name: &str, protocol: Protocol) -> (Worker, SocketAddr, Arc<AtomicUsize
         let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
         worker.send_proxy_request_type(RequestType::AddHttpListener(
             ListenerBuilder::new_http(front.into())
-                .with_front_timeout(Some(FRONT_TIMEOUT))
+                .with_front_timeout(front_timeout)
+                .with_request_timeout(request_timeout)
                 .to_http(None)
                 .unwrap(),
         ));
@@ -154,7 +160,8 @@ fn setup(name: &str, protocol: Protocol) -> (Worker, SocketAddr, Arc<AtomicUsize
         worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
             UpdateHttpsListenerConfig {
                 address: address.clone(),
-                front_timeout: Some(FRONT_TIMEOUT),
+                front_timeout,
+                request_timeout,
                 ..Default::default()
             },
         ));
@@ -172,6 +179,24 @@ fn setup(name: &str, protocol: Protocol) -> (Worker, SocketAddr, Arc<AtomicUsize
     (worker, front, asked)
 }
 
+/// The client end of `socket`, a connection to a listener of `protocol`.
+pub(super) fn client_of(protocol: Protocol, socket: TcpStream) -> Box<dyn Connection> {
+    if protocol == Protocol::H1 {
+        return Box::new(socket);
+    }
+    let mut config = crate::crypto::client_config_builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = match protocol {
+        Protocol::H2Tls => vec![b"h2".to_vec()],
+        _ => vec![b"http/1.1".to_vec()],
+    };
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    Box::new(rustls::StreamOwned::new(connection, socket))
+}
+
 /// Connect to `front`, ask for `page`, again and again over HTTP/1.1, and read
 /// none of it. The connection lasts as long as what is returned.
 fn ask_and_stop_reading(
@@ -182,21 +207,7 @@ fn ask_and_stop_reading(
     let socket = connect_with_small_receive_buffer(front);
     socket.set_read_timeout(Some(BUDGET))?;
     socket.set_write_timeout(Some(BUDGET))?;
-    let mut client: Box<dyn Connection> = if protocol == Protocol::H1 {
-        Box::new(socket)
-    } else {
-        let mut config = crate::crypto::client_config_builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Verifier))
-            .with_no_client_auth();
-        config.alpn_protocols = match protocol {
-            Protocol::H2Tls => vec![b"h2".to_vec()],
-            _ => vec![b"http/1.1".to_vec()],
-        };
-        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-        Box::new(rustls::StreamOwned::new(connection, socket))
-    };
+    let mut client = client_of(protocol, socket);
 
     if protocol != Protocol::H2Tls {
         let get = format!("GET /{page} HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -267,7 +278,7 @@ fn try_clients_that_stopped_reading(
     protocol: Protocol,
     released: impl Fn(&mut Worker) -> bool,
 ) -> State {
-    let (mut worker, front, asked) = setup(name, protocol);
+    let (mut worker, front, asked) = setup(name, protocol, Some(FRONT_TIMEOUT), None);
     let mut clients: std::io::Result<Vec<_>> = protocol
         .pages()
         .into_iter()

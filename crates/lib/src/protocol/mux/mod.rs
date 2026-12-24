@@ -7220,12 +7220,12 @@ mod tests {
     }
 
     /// Fire the frontend timeout of `mux` now, on an H1 frontend whose
-    /// lingering close may take `linger_timeout`, after `partial` request
+    /// lingering close may take `request_timeout`, after `partial` request
     /// bytes arrived. Returns the result, the instants bracketing the call,
     /// and the frontend's linger state and deadline afterwards.
     fn fire_frontend_timeout_after(
         partial: &[u8],
-        linger_timeout: Duration,
+        request_timeout: Duration,
     ) -> (
         StateResult,
         Instant,
@@ -7241,7 +7241,7 @@ mod tests {
             let Connection::H1(h1) = &mut mux.frontend else {
                 unreachable!("the helper builds an H1 frontend")
             };
-            h1.linger_timeout = linger_timeout;
+            h1.request_timeout = request_timeout;
         }
         let storage = &mut mux.context.streams[0].front.storage;
         storage.space()[..partial.len()].copy_from_slice(partial);
@@ -9192,6 +9192,42 @@ mod tests {
         );
     }
 
+    /// Have `peer` send `bytes` to the connection of `mux` behind `token`,
+    /// and let the event loop see them.
+    fn deliver(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        token: Token,
+        peer: &mut std::net::TcpStream,
+        bytes: &[u8],
+    ) {
+        use std::io::Write;
+
+        peer.write_all(bytes).expect("the peer must write");
+        let socket = match mux.router.backends.get(&token) {
+            Some(backend) => backend.socket(),
+            None => mux.frontend.socket(),
+        };
+        while socket.peek(&mut [0; 1]).is_err() {
+            std::thread::yield_now();
+        }
+        mux.update_readiness(token, Ready::READABLE);
+    }
+
+    /// Run one pass of the event loop over `mux`, which must keep its session.
+    /// Returns the instants around it.
+    fn serve(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+    ) -> std::ops::RangeInclusive<Instant> {
+        let before = Instant::now();
+        let result = mux.ready(
+            Rc::new(RefCell::new(NoDialSession)),
+            Rc::new(RefCell::new(RemoveOnlyProxy)),
+            &mut SessionMetrics::new(None),
+        );
+        assert!(matches!(result, SessionResult::Continue), "{result:?}");
+        before..=Instant::now()
+    }
+
     /// What a client sends behind a whole request starts its next one. It
     /// says neither that the client reads its response nor that the backend
     /// works on it, so it moves the deadline of neither: a byte was enough to
@@ -9207,8 +9243,6 @@ mod tests {
     /// `Mux::drive_frontend_shutdown_io` only when its interest asks for it.
     #[test]
     fn bytes_behind_a_whole_request_move_no_deadline() {
-        use std::io::Write;
-
         let refused = kawa::ParsingPhase::Error {
             marker: kawa::ParsingPhaseMarker::StatusLine,
             kind: kawa::ParsingErrorKind::Processing { message: "refused" },
@@ -9226,11 +9260,7 @@ mod tests {
             mux.context.streams[0].front.parsing_phase = request;
 
             for sent in 1..=3 {
-                client.write_all(b"G").expect("the client must write");
-                while mux.frontend.socket().peek(&mut [0; 1]).is_err() {
-                    std::thread::yield_now();
-                }
-                mux.update_readiness(Token(0), Ready::READABLE);
+                deliver(&mut mux, Token(0), &mut client, b"G");
                 if draining {
                     assert!(!mux.shutting_down(), "the response is still owed");
                 } else {
@@ -9239,13 +9269,8 @@ mod tests {
                         .interest
                         .insert(Ready::READABLE);
                 }
-                let result = mux.ready(
-                    Rc::new(RefCell::new(NoDialSession)),
-                    Rc::new(RefCell::new(RemoveOnlyProxy)),
-                    &mut SessionMetrics::new(None),
-                );
+                serve(&mut mux);
 
-                assert!(matches!(result, SessionResult::Continue), "{result:?}");
                 assert_eq!(
                     mux.context.streams[0].front.storage.unparsed_data().len(),
                     sent,
@@ -9265,6 +9290,152 @@ mod tests {
                     "byte {sent} moved the deadline of the backend, draining: {draining}"
                 );
             }
+        }
+    }
+
+    /// `request_timeout` of the frontends of the next three tests.
+    const STAGED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Make `mux` a frontend that has served a request, and waits
+    /// [`STAGED_FRONT_TIMEOUT`] for the next one.
+    fn mark_served_once(mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>) {
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.requests = 1;
+        h1.request_timeout = STAGED_REQUEST_TIMEOUT;
+        h1.timeout_duration = STAGED_FRONT_TIMEOUT;
+    }
+
+    /// The head of the first request of a connection keeps the deadline that
+    /// connection was built with. Each of its bytes used to move it, so a
+    /// client sending one now and then kept its connection, its buffers and
+    /// its slot under `max_connections` for as long as it liked.
+    ///
+    /// TO SEE THIS RED: make `awaits_head` false in `ConnectionH1::readable`
+    /// (`crates/lib/src/protocol/mux/h1.rs`).
+    #[test]
+    fn the_bytes_of_a_first_request_head_do_not_move_its_deadline() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_REQUEST_TIMEOUT);
+        let deadline = Instant::now() + Duration::from_secs(7);
+        arm_frontend_at(&mut mux, Some(deadline));
+
+        for piece in ["G", "ET / HTTP/1.1\r\n", "Host: example.com\r\n", "\r"] {
+            deliver(&mut mux, Token(0), &mut client, piece.as_bytes());
+            serve(&mut mux);
+
+            assert_eq!(mux.context.streams[0].state, StreamState::Idle);
+            assert_eq!(
+                mux.frontend.poll_timeout(),
+                Some(deadline),
+                "{piece:?} moved the deadline of its head"
+            );
+        }
+    }
+
+    /// Between two requests a connection has `front_timeout`, which a read
+    /// that brings nothing, such as that of half a TLS record, does not move.
+    /// The first byte of the next request gives its head `request_timeout`,
+    /// and the others move nothing.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::readable`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), drop `size > 0` beside
+    /// `between_requests`, or one of the two conditions of `between_requests`
+    /// that read `front`.
+    #[test]
+    fn a_later_request_head_has_request_timeout_from_its_first_byte() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT);
+        mark_served_once(&mut mux);
+        let idle = Instant::now() + Duration::from_secs(45);
+        arm_frontend_at(&mut mux, Some(idle));
+
+        mux.update_readiness(Token(0), Ready::READABLE);
+        serve(&mut mux);
+        assert_eq!(
+            mux.frontend.poll_timeout(),
+            Some(idle),
+            "a read without a byte moved the deadline of an idle connection"
+        );
+
+        deliver(&mut mux, Token(0), &mut client, b"G");
+        let pass = serve(&mut mux);
+        let deadline = mux
+            .frontend
+            .poll_timeout()
+            .expect("the head must have a deadline");
+        assert!(
+            pass.contains(&(deadline - STAGED_REQUEST_TIMEOUT)),
+            "the head must get `request_timeout` from its first byte"
+        );
+
+        for piece in ["E", "T / HTTP/1.1\r\n", "Host: example.com\r\n", "\r"] {
+            deliver(&mut mux, Token(0), &mut client, piece.as_bytes());
+            serve(&mut mux);
+
+            assert_eq!(mux.context.streams[0].state, StreamState::Idle);
+            assert_eq!(
+                mux.frontend.poll_timeout(),
+                Some(deadline),
+                "{piece:?} moved the deadline of its head"
+            );
+        }
+    }
+
+    /// Once a response has left, its connection waits `front_timeout` for the
+    /// next request, and `request_timeout` for the rest of one that started
+    /// behind the request just answered. The bytes of the latter can still be
+    /// in the buffer, and start nothing.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::writable`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), arm the timeout on entry for an
+    /// `Idle` stream too, or change one of the conditions that lead to
+    /// `ConnectionH1::arm_head_timeout`.
+    #[test]
+    fn a_response_that_ends_gives_the_next_request_its_deadline() {
+        const ANSWERED: &[u8] = b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+        for (behind, timeout) in [
+            ("", STAGED_FRONT_TIMEOUT),
+            ("G", STAGED_REQUEST_TIMEOUT),
+            ("GET / HTTP/1.1\r\n", STAGED_REQUEST_TIMEOUT),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let soon = Instant::now() + Duration::from_secs(5);
+            let (mut mux, backend_token, _client, mut backend) =
+                mux_with_response_in_progress(&pool, false, soon, soon);
+            mark_served_once(&mut mux);
+            let stream = &mut mux.context.streams[0];
+            stream.context.keep_alive_frontend = true;
+            stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+            let received = [ANSWERED, behind.as_bytes()].concat();
+            let storage = &mut stream.front.storage;
+            storage.space()[..received.len()].copy_from_slice(&received);
+            storage.fill(received.len());
+            storage.head = ANSWERED.len();
+
+            deliver(
+                &mut mux,
+                backend_token,
+                &mut backend,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            );
+            let pass = serve(&mut mux);
+
+            assert_eq!(
+                mux.context.streams[0].state,
+                StreamState::Idle,
+                "premise: the response has left, and the connection is kept"
+            );
+            let deadline = mux
+                .frontend
+                .poll_timeout()
+                .expect("the connection must have a deadline");
+            assert!(
+                pass.contains(&(deadline - timeout)),
+                "with {behind:?} behind the request answered, the deadline must be {timeout:?} away"
+            );
         }
     }
 

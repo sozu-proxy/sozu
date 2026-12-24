@@ -115,7 +115,7 @@ impl<Front: SocketHandler> Connection<Front> {
             io_slices: Vec::new(),
             rtt: Cell::new(None),
             // A frontend is built with the listener's request timeout.
-            linger_timeout: timeout_duration,
+            request_timeout: timeout_duration,
             linger: super::h1::Linger::Off,
         })
     }
@@ -154,7 +154,7 @@ impl<Front: SocketHandler> Connection<Front> {
             reused_from_pool: false,
             io_slices: Vec::new(),
             rtt: Cell::new(None),
-            linger_timeout: Duration::ZERO,
+            request_timeout: Duration::ZERO,
             linger: super::h1::Linger::Off,
         })
     }

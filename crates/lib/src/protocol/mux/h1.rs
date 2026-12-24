@@ -220,10 +220,11 @@ pub struct ConnectionH1<Front: SocketHandler> {
     /// same reason as `io_slices`: the struct literals live in
     /// `connection.rs`.
     pub(super) rtt: Cell<Option<Option<Duration>>>,
-    /// How long a lingering close may drain the rest of a request: the
-    /// listener's `request_timeout`, which a frontend connection is built
-    /// with. Unused on a backend connection.
-    pub(super) linger_timeout: Duration,
+    /// The listener's `request_timeout`, which a frontend connection is built
+    /// with: how long the head of a request may take to arrive, and how long
+    /// a lingering close may drain the rest of a request. Unused on a backend
+    /// connection.
+    pub(super) request_timeout: Duration,
     /// Lingering-close state of a frontend connection. See [`Linger`].
     pub(super) linger: Linger,
 }
@@ -358,6 +359,21 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             return;
         }
         self.timeout_deadline = now.checked_add(self.timeout_duration);
+    }
+
+    /// Give a request that starts behind another one on this connection
+    /// [`Self::request_timeout`] for its head to arrive whole. None of its
+    /// bytes moves that deadline afterwards (LIFECYCLE invariant 35).
+    fn arm_head_timeout(&mut self, now: Instant) {
+        debug_assert!(
+            self.position.is_server() && self.requests > 0,
+            "the head of a first request keeps the deadline its connection was built with"
+        );
+        debug_assert!(
+            !self.is_lingering(),
+            "a lingering close waits for no request"
+        );
+        self.timeout_deadline = now.checked_add(self.request_timeout);
     }
 
     /// Ask for no timer at all. Replaces `TimeoutContainer::cancel()`.
@@ -720,9 +736,19 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // the deadline of neither (LIFECYCLE invariant 34).
         let front = &context.streams[stream_id].front;
         let ahead = self.position.is_server() && (front.is_terminated() || front.is_error());
+        // The head of a request has one deadline, which none of its bytes
+        // moves: a client sending one now and then would hold the connection
+        // for as long as it likes. The deadline of a first head runs since
+        // the connection started, that of a later one starts with its first
+        // byte, below (LIFECYCLE invariant 35).
+        let awaits_head = self.position.is_server() && !ahead && !front.is_main_phase();
+        let between_requests = awaits_head
+            && self.requests > 0
+            && front.is_initial()
+            && front.storage.unparsed_data().is_empty();
         if ahead {
             self.readiness.interest.remove(Ready::READABLE);
-        } else {
+        } else if !awaits_head {
             self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
@@ -796,6 +822,9 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             space_before - size,
             "fill must consume exactly `size` bytes of free space"
         );
+        if between_requests && size > 0 {
+            self.arm_head_timeout(context.now);
+        }
         crate::protocol::mux::h2::record_metric(self.position.bytes_in_event(size));
         self.position.count_bytes_in(parts.metrics, size);
         // A backend read that met the EOF records it as HUP, with or without
@@ -1227,7 +1256,13 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // (100-Continue, keep-alive recycle) run while `context` is mutably
         // reborrowed for the stream, so they cannot reach `context.now`.
         let now = context.now;
-        self.arm_timeout(now);
+        // An `Idle` stream has no response to write, nor TLS records of the
+        // last one: they are flushed before it turns `Idle`. It awaits a
+        // request, whose deadline a write pass has no reason to move
+        // (LIFECYCLE invariant 35).
+        if context.streams[stream_id].state != StreamState::Idle {
+            self.arm_timeout(now);
+        }
         let stream = &mut context.streams[stream_id];
         let parts = stream.split(&self.position);
         let kawa = parts.wbuffer;
@@ -1767,8 +1802,15 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 stream.request_counted = true;
                                 stream.state = StreamState::Link;
                                 context.pending_links.push_back(stream_id);
+                            } else if !stream.front.storage.unparsed_data().is_empty()
+                                || !stream.front.is_initial()
+                            {
+                                // The next head has started: wait for the
+                                // rest of it via READABLE. The storage can
+                                // also hold nothing but bytes of the request
+                                // just answered.
+                                self.arm_head_timeout(now);
                             }
-                            // else: incomplete parse, wait for more data via READABLE
                         }
                     } else {
                         // Pair: at least one side asked for the close, or
@@ -1802,7 +1844,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                             // close does not reset the response away (RFC
                             // 9112 §9.6).
                             self.linger = Linger::Pending {
-                                deadline: now + self.linger_timeout,
+                                deadline: now + self.request_timeout,
                             };
                         }
                         // The backend is done with the stream either way. It
