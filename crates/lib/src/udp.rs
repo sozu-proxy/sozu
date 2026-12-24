@@ -32,7 +32,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::SocketAddr,
     os::unix::io::{AsRawFd, RawFd},
     rc::Rc,
@@ -66,7 +66,7 @@ use crate::{
 };
 
 mod health;
-pub use health::UdpHealthChecker;
+pub use health::{UdpHealthChecker, UdpHealthSettings, UdpProbeNetwork};
 
 /// Per-session log envelope (tag `UDP`). The colored output uses the unified
 /// scheme: bold bright-white protocol label, light-grey keyword, gray keys and
@@ -561,7 +561,35 @@ pub struct UdpProxy {
     /// Endpoint-bound active health prober (TCP probe + hysteresis +
     /// fail-open). Driven from the server event loop via
     /// [`UdpProxy::health_poll`] / [`UdpProxy::health_ready`].
-    health: UdpHealthChecker,
+    health: UdpHealthChecker<Registry>,
+}
+
+/// The datagrams of the UDP probes, on the sockets the flows use
+/// ([`udp_connect`]) and watched by the event loop. The connections of their
+/// companion TCP probes are those of every other health check: see
+/// `Network for Registry` in `crates/lib/src/backends.rs`.
+impl UdpProbeNetwork for Registry {
+    type Datagram = UdpSocket;
+
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<UdpSocket> {
+        udp_connect(address).map_err(io::Error::other)
+    }
+
+    fn register_datagram(&self, socket: &mut UdpSocket, token: Token) -> io::Result<()> {
+        self.register(socket, token, Interest::READABLE)
+    }
+
+    fn deregister_datagram(&self, socket: &mut UdpSocket) -> io::Result<()> {
+        self.deregister(socket)
+    }
+
+    fn send(&self, socket: &UdpSocket, payload: &[u8]) -> io::Result<usize> {
+        socket.send(payload)
+    }
+
+    fn recv(&self, socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<usize> {
+        socket.recv(buffer)
+    }
 }
 
 impl UdpProxy {
@@ -614,7 +642,11 @@ impl UdpProxy {
     /// cluster, and silently skipped health probing whenever the worker was
     /// out of descriptors (`EMFILE`).
     pub fn health_poll(&mut self) {
-        self.health.poll(&self.backends, &self.registry);
+        // The clock is read only when there is something to give it to.
+        if !self.health.is_idle() {
+            self.health
+                .poll(&self.backends, &self.registry, Instant::now());
+        }
     }
 
     /// Record mio readiness for a UDP health-probe socket.
@@ -1398,7 +1430,7 @@ fn apply_udp_knobs(cfg: &mut ClusterConfig, udp: &sozu_command::proto::command::
 /// (`BackendMap::set_udp_health_prober`, `crates/lib/src/backends.rs`), so the reset
 /// of a cluster's backends that follows the loss of its HTTP/TCP health check
 /// leaves alone the `Backend.health` this prober writes.
-pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<health::UdpHealthSettings> {
+pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<UdpHealthSettings> {
     cluster.udp.as_ref().and_then(|udp| {
         udp.health.as_ref().and_then(|h| {
             let mode = h
@@ -1409,7 +1441,7 @@ pub(crate) fn udp_health_settings(cluster: &Cluster) -> Option<health::UdpHealth
                 // TCP_PROBE (default when a health block is present) and
                 // UDP_PROBE both schedule the TCP-probe state machine; the
                 // app UDP-probe payload rides along for the secondary check.
-                _ => Some(health::UdpHealthSettings::from_proto(h)),
+                _ => Some(UdpHealthSettings::from_proto(h)),
             }
         })
     })

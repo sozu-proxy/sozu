@@ -13,7 +13,7 @@ use std::{
 };
 
 use mio::{
-    Events, Interest, Poll, Token,
+    Events, Interest, Poll, Registry, Token,
     net::{TcpListener as MioTcpListener, TcpStream, UdpSocket as MioUdpSocket},
 };
 use slab::Slab;
@@ -1872,7 +1872,7 @@ pub struct Server {
     channel: ProxyChannel,
     config_state: ConfigState,
     current_poll_errors: i32,
-    health_checker: HealthChecker,
+    health_checker: HealthChecker<Registry>,
     http: Rc<RefCell<http::HttpProxy>>,
     https: Rc<RefCell<https::HttpsProxy>>,
     last_sessions_len: usize,
@@ -2522,8 +2522,11 @@ impl Server {
             self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
 
             self.zombie_check();
-            self.health_checker
-                .poll(&self.backends, self.poll.registry());
+            // The clock is read only for a worker that has a health check.
+            if !self.health_checker.is_idle(&self.backends) {
+                self.health_checker
+                    .poll(&self.backends, self.poll.registry(), Instant::now());
+            }
             // Drive the UDP endpoint health prober (TCP-probe + hysteresis +
             // fail-open). Non-blocking; no-op when no UDP cluster has health
             // configured.
@@ -14398,7 +14401,7 @@ mod initial_protected_bootstrap_tests {
         );
         server
             .health_checker
-            .poll(&server.backends, server.poll.registry());
+            .poll(&server.backends, server.poll.registry(), Instant::now());
         assert_eq!(
             server.health_checker.in_flight_len(),
             1,

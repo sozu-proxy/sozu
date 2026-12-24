@@ -14,9 +14,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 
 /// The files that read the clock. The others are given a `now`.
-const READ_THE_CLOCK: [&str; 19] = [
+const READ_THE_CLOCK: [&str; 17] = [
     "backends.rs",
-    "health_check.rs",
     "http.rs",
     "https.rs",
     "lib.rs",
@@ -33,13 +32,11 @@ const READ_THE_CLOCK: [&str; 19] = [
     "tcp.rs",
     "timer.rs",
     "udp.rs",
-    "udp/health.rs",
 ];
 
 /// The files that name mio, the runtime.
-const NAME_MIO: [&str; 31] = [
+const NAME_MIO: [&str; 29] = [
     "backends.rs",
-    "health_check.rs",
     "http.rs",
     "https.rs",
     "lib.rs",
@@ -68,7 +65,6 @@ const NAME_MIO: [&str; 31] = [
     "tcp.rs",
     "timer.rs",
     "udp.rs",
-    "udp/health.rs",
 ];
 
 /// What reads the clock, as [`production_code`] writes it. `Ulid::generate`

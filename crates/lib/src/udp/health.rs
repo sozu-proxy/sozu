@@ -28,31 +28,59 @@
 //! Everything runs **non-blocking in the event loop** — Sōzu has no worker
 //! background threads. Probes are scheduled off `probe_interval_seconds` and
 //! never block the loop.
+//!
+//! [`UdpHealthChecker`] opens no socket and reads no clock: like the HTTP
+//! `HealthChecker` (`crates/lib/src/health_check.rs`), it is handed the time and
+//! the network to probe over ([`UdpProbeNetwork`]).
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::SocketAddr,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use mio::{
-    Interest, Registry, Token,
-    net::{TcpStream, UdpSocket},
-};
 use sozu_command::{proto::command::UdpHealthConfig, state::ClusterId};
 
 use crate::backends::{Backend, BackendMap};
 use crate::metrics::names;
-use crate::socket::udp_connect;
+use crate::transport::{Network, Transport};
+use crate::{Interest, Token};
 
 /// Canonical log envelope tag for the UDP health prober.
 macro_rules! log_context {
     () => {
         "UDP-HEALTH"
     };
+}
+
+/// A network that carries the application probe as well: a [`Network`], whose
+/// connections serve the companion TCP probe, that also exchanges datagrams.
+pub trait UdpProbeNetwork: Network {
+    /// A socket that only exchanges datagrams with one backend. Dropping it
+    /// closes it.
+    type Datagram;
+
+    /// Open a socket towards `address`. Nothing is sent, so this says nothing
+    /// about the backend.
+    fn connect_datagram(&self, address: SocketAddr) -> io::Result<Self::Datagram>;
+
+    /// Report under `token` each time a datagram, or an error, reaches
+    /// `socket`. Edge-triggered, as [`Network::register`] is.
+    fn register_datagram(&self, socket: &mut Self::Datagram, token: Token) -> io::Result<()>;
+
+    /// Report nothing more about `socket`.
+    fn deregister_datagram(&self, socket: &mut Self::Datagram) -> io::Result<()>;
+
+    /// Send `payload` as one datagram.
+    fn send(&self, socket: &Self::Datagram, payload: &[u8]) -> io::Result<usize>;
+
+    /// Receive one datagram, cut to the size of `buffer`.
+    /// `ErrorKind::WouldBlock` means that none is waiting, another error that
+    /// the backend refused a datagram.
+    fn recv(&self, socket: &Self::Datagram, buffer: &mut [u8]) -> io::Result<usize>;
 }
 
 /// Base of the dedicated mio token namespace for UDP health-check sockets.
@@ -115,28 +143,28 @@ type ProbeTarget = (SocketAddr, Weak<RefCell<Backend>>);
 /// - `Udp` is the **secondary** app-level probe: a configured payload was sent
 ///   on a connected UDP socket; **any** readable reply within the timeout is the
 ///   success signal, silence (timeout) is failure.
-enum ProbeSocket {
-    Tcp(TcpStream),
-    Udp(UdpSocket),
+enum ProbeSocket<N: UdpProbeNetwork> {
+    Tcp(N::Stream),
+    Udp(N::Datagram),
 }
 
-impl ProbeSocket {
-    /// Deregister the underlying socket from the mio registry on completion.
-    fn deregister(&mut self, registry: &Registry) {
+impl<N: UdpProbeNetwork> ProbeSocket<N> {
+    /// Deregister the underlying socket from the network on completion.
+    fn deregister(&mut self, network: &N) {
         match self {
             ProbeSocket::Tcp(s) => {
-                let _ = registry.deregister(s);
+                let _ = network.deregister(s);
             }
             ProbeSocket::Udp(s) => {
-                let _ = registry.deregister(s);
+                let _ = network.deregister_datagram(s);
             }
         }
     }
 }
 
 /// An in-flight non-blocking probe (TCP companion or UDP app-level).
-struct InFlightProbe {
-    socket: ProbeSocket,
+struct InFlightProbe<N: UdpProbeNetwork> {
+    socket: ProbeSocket<N>,
     token: Token,
     cluster_id: ClusterId,
     /// The backend incarnation this probe was launched for; see
@@ -151,25 +179,36 @@ struct InFlightProbe {
 /// Timer-driven, non-blocking UDP backend health prober. Owned by `UdpProxy`;
 /// driven from the server event loop exactly like the HTTP `HealthChecker`
 /// (`poll` once per iteration, `ready(token)` on owned readiness).
-#[derive(Default)]
-pub struct UdpHealthChecker {
+pub struct UdpHealthChecker<N: UdpProbeNetwork> {
     /// Per-cluster resolved settings, set when an `AddCluster` carries a `udp`
     /// block with a health config.
     settings: HashMap<ClusterId, UdpHealthSettings>,
-    in_flight: Vec<InFlightProbe>,
+    in_flight: Vec<InFlightProbe<N>>,
     last_check: HashMap<ClusterId, Instant>,
     next_token_id: usize,
     ready_tokens: HashSet<Token>,
 }
 
-impl UdpHealthChecker {
+impl<N: UdpProbeNetwork> Default for UdpHealthChecker<N> {
+    fn default() -> Self {
+        UdpHealthChecker {
+            settings: HashMap::new(),
+            in_flight: Vec::new(),
+            last_check: HashMap::new(),
+            next_token_id: 0,
+            ready_tokens: HashSet::new(),
+        }
+    }
+}
+
+impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Register (or replace) a cluster's health settings. `None` removes them
     /// (health disabled for that cluster). When removing, in-flight probes for
-    /// the cluster are **deregistered from the mio registry before being
+    /// the cluster are **deregistered from the network before being
     /// dropped** — mirroring the completion path in `Self::progress`. Skipping
     /// the deregister (as the old code did) leaked the probe fd's registration
     /// until the socket was eventually closed, and could leave a stale token
@@ -178,7 +217,7 @@ impl UdpHealthChecker {
         &mut self,
         cluster_id: &str,
         settings: Option<UdpHealthSettings>,
-        registry: &Registry,
+        network: &N,
     ) {
         match settings {
             Some(s) => {
@@ -194,7 +233,7 @@ impl UdpHealthChecker {
                 let mut kept = Vec::with_capacity(self.in_flight.len());
                 for mut probe in self.in_flight.drain(..) {
                     if *probe.cluster_id == *cluster_id {
-                        probe.socket.deregister(registry);
+                        probe.socket.deregister(network);
                     } else {
                         kept.push(probe);
                     }
@@ -205,8 +244,8 @@ impl UdpHealthChecker {
     }
 
     /// Drop all state for a removed cluster, deregistering any in-flight probes.
-    pub fn remove_cluster(&mut self, cluster_id: &str, registry: &Registry) {
-        self.set_cluster(cluster_id, None, registry);
+    pub fn remove_cluster(&mut self, cluster_id: &str, network: &N) {
+        self.set_cluster(cluster_id, None, network);
     }
 
     /// Whether `token` falls in the reserved UDP-health namespace.
@@ -215,7 +254,7 @@ impl UdpHealthChecker {
             && token.0 < UDP_HEALTH_TOKEN_BASE + UDP_HEALTH_TOKEN_CAPACITY
     }
 
-    /// Record mio readiness for an owned probe socket.
+    /// Record readiness for an owned probe socket.
     pub fn ready(&mut self, token: Token) {
         self.ready_tokens.insert(token);
     }
@@ -255,19 +294,25 @@ impl UdpHealthChecker {
         None
     }
 
-    /// One event-loop step: start due probes, progress in-flight ones. Never
-    /// blocks. No-op when no cluster has health configured and nothing is in
-    /// flight.
-    pub fn poll(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
-        if self.settings.is_empty() && self.in_flight.is_empty() {
-            return;
-        }
-        self.initiate(backends, registry);
-        self.progress(backends, registry);
+    /// Whether [`Self::poll`] has nothing to do: no cluster has health
+    /// configured and nothing is in flight. The event loop asks before it reads
+    /// the clock.
+    pub fn is_idle(&self) -> bool {
+        self.settings.is_empty() && self.in_flight.is_empty()
     }
 
-    fn initiate(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
-        let now = Instant::now();
+    /// One event-loop step: start due probes, progress in-flight ones. Never
+    /// blocks. No-op when no cluster has health configured and nothing is in
+    /// flight. `now` never goes backwards from one call to the next.
+    pub fn poll(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
+        if self.is_idle() {
+            return;
+        }
+        self.initiate(backends, network, now);
+        self.progress(backends, network, now);
+    }
+
+    fn initiate(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let backend_map = backends.borrow();
 
         // Collect (cluster, settings, [(address, incarnation)]) to probe.
@@ -301,6 +346,9 @@ impl UdpHealthChecker {
             }
         }
         drop(backend_map);
+        // `HashMap` iterates in another order in every process. Launching in
+        // the order of the cluster ids lets a simulation replay a seed.
+        to_probe.sort_unstable_by(|one, other| one.0.cmp(&other.0));
 
         for (cluster_id, settings, targets) in to_probe {
             self.last_check.insert(cluster_id.to_owned(), now);
@@ -308,7 +356,7 @@ impl UdpHealthChecker {
                 // Primary: companion TCP probe (always runs).
                 self.spawn_tcp_probe(
                     backends,
-                    registry,
+                    network,
                     &cluster_id,
                     address,
                     &incarnation,
@@ -322,7 +370,7 @@ impl UdpHealthChecker {
                 if settings.udp_probe_payload.is_some() {
                     self.spawn_udp_probe(
                         backends,
-                        registry,
+                        network,
                         &cluster_id,
                         address,
                         &incarnation,
@@ -341,7 +389,7 @@ impl UdpHealthChecker {
     fn spawn_tcp_probe(
         &mut self,
         backends: &Rc<RefCell<BackendMap>>,
-        registry: &Registry,
+        network: &N,
         cluster_id: &str,
         address: SocketAddr,
         incarnation: &Weak<RefCell<Backend>>,
@@ -362,14 +410,14 @@ impl UdpHealthChecker {
                 settings.fall,
             )
         };
-        let mut stream = match TcpStream::connect(probe_addr) {
+        let mut stream = match network.dial(probe_addr, None) {
             Ok(stream) => stream,
             Err(_) => return record_failure(),
         };
         let Some(token) = self.allocate_token() else {
             return record_failure();
         };
-        if registry
+        if network
             .register(&mut stream, token, Interest::WRITABLE)
             .is_err()
         {
@@ -389,14 +437,14 @@ impl UdpHealthChecker {
 
     /// Spawn one secondary app-level UDP probe: a connected non-blocking UDP
     /// socket to the backend data port, the configured payload sent once, and
-    /// `Interest::READABLE` armed so any reply wakes [`Self::progress`]. A send
+    /// readability armed so any reply wakes [`Self::progress`]. A send
     /// or socket-setup error records a failure immediately; silence is failed by
     /// the timeout in `progress`.
     #[allow(clippy::too_many_arguments)]
     fn spawn_udp_probe(
         &mut self,
         backends: &Rc<RefCell<BackendMap>>,
-        registry: &Registry,
+        network: &N,
         cluster_id: &str,
         address: SocketAddr,
         incarnation: &Weak<RefCell<Backend>>,
@@ -418,14 +466,14 @@ impl UdpHealthChecker {
         };
         // The app probe always targets the backend data port (the UDP service),
         // never `tcp_port` (that is the companion-TCP override only).
-        let mut socket = match udp_connect(address) {
+        let mut socket = match network.connect_datagram(address) {
             Ok(socket) => socket,
             Err(_) => return record_failure(),
         };
         // Best-effort send of the probe payload. `WouldBlock` is treated as a
         // soft failure to send (rare on a fresh connected socket); a hard error
         // (e.g. immediate ECONNREFUSED) is a failure signal.
-        match socket.send(payload) {
+        match network.send(&socket, payload) {
             Ok(_) => {}
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => return record_failure(),
             Err(_) => return record_failure(),
@@ -433,10 +481,7 @@ impl UdpHealthChecker {
         let Some(token) = self.allocate_token() else {
             return record_failure();
         };
-        if registry
-            .register(&mut socket, token, Interest::READABLE)
-            .is_err()
-        {
+        if network.register_datagram(&mut socket, token).is_err() {
             return record_failure();
         }
         self.in_flight.push(InFlightProbe {
@@ -451,8 +496,7 @@ impl UdpHealthChecker {
         });
     }
 
-    fn progress(&mut self, backends: &Rc<RefCell<BackendMap>>, registry: &Registry) {
-        let now = Instant::now();
+    fn progress(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
         let ready = std::mem::take(&mut self.ready_tokens);
         let mut completed: Vec<(usize, bool)> = Vec::new();
 
@@ -466,20 +510,16 @@ impl UdpHealthChecker {
             }
             let success = match &mut probe.socket {
                 // A writable, error-free connected TCP socket = probe success. A
-                // refused/aborted connect surfaces either as a non-`None`
-                // `SO_ERROR` (via `take_error`) or as a `peer_addr` failure (the
-                // 3-way handshake never completed), so require both to be clean.
-                ProbeSocket::Tcp(stream) => {
-                    let no_so_error = matches!(stream.take_error(), Ok(None));
-                    no_so_error && stream.peer_addr().is_ok()
-                }
+                // refused/aborted connect, or one whose 3-way handshake never
+                // completed, is a failure.
+                ProbeSocket::Tcp(stream) => matches!(stream.connect_outcome(), Ok(true)),
                 // ANY readable reply on the connected UDP probe socket within the
                 // timeout is success; a `WouldBlock` here means the readiness was
                 // spurious (no datagram yet) — leave it in flight to either read
                 // a reply on a later edge or time out.
                 ProbeSocket::Udp(socket) => {
                     let mut scratch = [0u8; 16];
-                    match socket.recv(&mut scratch) {
+                    match network.recv(socket, &mut scratch) {
                         Ok(_) => true,
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
                         // A connected UDP socket surfaces a prior ICMP
@@ -494,7 +534,7 @@ impl UdpHealthChecker {
         completed.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (idx, success) in completed {
             let mut probe = self.in_flight.swap_remove(idx);
-            probe.socket.deregister(registry);
+            probe.socket.deregister(network);
             Self::record(
                 backends,
                 &probe.cluster_id,
@@ -566,6 +606,9 @@ impl UdpHealthChecker {
 mod tests {
     use super::*;
     use crate::backends::HealthState;
+
+    /// The prober of a worker.
+    type UdpHealthChecker = super::UdpHealthChecker<mio::Registry>;
 
     #[test]
     fn hysteresis_rise_fall() {
@@ -788,7 +831,7 @@ mod tests {
         let mut checker = UdpHealthChecker::new();
         checker.set_cluster(cluster, Some(settings), poll.registry());
 
-        checker.initiate(&backend_map, poll.registry());
+        checker.initiate(&backend_map, poll.registry(), Instant::now());
         assert_eq!(
             checker.in_flight.len(),
             1,
@@ -810,7 +853,7 @@ mod tests {
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
         checker.last_check.clear();
-        checker.initiate(&backend_map, poll.registry());
+        checker.initiate(&backend_map, poll.registry(), Instant::now());
         assert_eq!(
             checker.in_flight.len(),
             2,
