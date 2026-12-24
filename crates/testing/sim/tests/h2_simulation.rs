@@ -1,9 +1,3 @@
-// Gated on `--cfg tokio_unstable`: moonpool-sim seeds tokio's runtime RNG via the
-// unstable `RngSeed` API. Without the flag this whole test crate compiles to an
-// empty (0-test) binary and pulls no moonpool/tokio deps (see Cargo.toml), so a
-// plain `cargo test --workspace` stays free of tokio_unstable. Run the real sweep
-// with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test h2_simulation`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the sans-io H2 core
 //! (`sozu_lib::protocol::mux::ConnectionH2`) driven by the [moonpool-sim]
 //! engine, on the pattern [`udp_simulation.rs`] and [`tcp_preread_sim.rs`]
@@ -47,7 +41,7 @@
 //! `ConnectionH2::stream_count`.
 //!
 //! `crates/lib/` stays async-free — this crate is the only async home for the
-//! simulation (moonpool/tokio are dev-dependencies, gated on `tokio_unstable`).
+//! simulation (moonpool/tokio are dev-dependencies).
 //!
 //! # The determinism premise, measured
 //!

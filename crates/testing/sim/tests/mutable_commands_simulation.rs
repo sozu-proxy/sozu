@@ -1,6 +1,3 @@
-// Gated on `--cfg tokio_unstable`, like every simulator in this crate: without
-// the flag this file compiles to an empty test binary and pulls no moonpool deps.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the persisted `ConfigState` mutation surface.
 //!
 //! Every run starts with a fixed scenario that accepts all 30 persisted

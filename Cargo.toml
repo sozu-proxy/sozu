@@ -35,13 +35,15 @@ members = [
 # `sozu-lib` alone chooses its features. For the same reason a `--workspace`
 # command takes `--exclude kawa`, or it builds and tests a `sozu` with the
 # tolerant parser, and `kawa` is tested with `-p kawa`.
+#
+# `sozu-sim` is NOT here: nothing links it, its harnesses run thousands of
+# seeds, and they have a CI job of their own. Run them with `-p sozu-sim`.
 default-members = [
   "crates/lib",
   "crates/command",
   "crates/bin",
   "crates/poule",
   "crates/testing/e2e",
-  "crates/testing/sim",
 ]
 resolver = "2" # consistent with rust edition 2024, see https://doc.rust-lang.org/cargo/reference/resolver.html#features
 

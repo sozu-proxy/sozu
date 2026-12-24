@@ -16,10 +16,10 @@ name: Simulation sweep
 #
 # Every `(commit, seed)` pair is reproducible, so a failing seed printed here
 # (`seeds_failing=[...]`) replays locally with its harness's own knob:
-#   RUSTFLAGS="--cfg tokio_unstable" SOZU_UDP_SIM_SEED=<seed> \
+#   SOZU_UDP_SIM_SEED=<seed> \
 #     cargo test -p sozu-sim --test udp_simulation -- --nocapture
 # or, for the TCP preread sim:
-#   RUSTFLAGS="--cfg tokio_unstable" SOZU_TCP_PREREAD_SIM_SEED=<seed> \
+#   SOZU_TCP_PREREAD_SIM_SEED=<seed> \
 #     cargo test -p sozu-sim --test tcp_preread_sim -- --nocapture
 # (SOZU_H2_SIM_SEED, SOZU_METRICS_LEASE_SIM_SEED, SOZU_BACKEND_SELECTION_SIM_SEED,
 # SOZU_MUTABLE_COMMANDS_SIM_SEED for the others). A whole campaign reruns with
@@ -111,10 +111,7 @@ jobs:
   # │ Deterministic-simulation seed swarm over the sans-io UDP core │
   # │   via the moonpool-sim engine (sozu-sim crate). Debug build   │
   # │   is REQUIRED: the TigerStyle `debug_assert!` invariants are  │
-  # │   compiled out in release. `--cfg tokio_unstable` is scoped    │
-  # │   here via RUSTFLAGS (moonpool's tokio RngSeed determinism) —  │
-  # │   NOT workspace-wide; the cfg-gated deps keep the per-PR       │
-  # │   `cargo test --workspace` flag-free.                          │
+  # │   compiled out in release.                                    │
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation-sweep:
     name: UDP simulation seed sweep (moonpool-sim)
@@ -124,7 +121,6 @@ jobs:
     # Inputs are exposed as env vars (the safe pattern); the test parses them
     # and falls back to its built-in defaults on anything non-numeric.
     env:
-      RUSTFLAGS: '--cfg tokio_unstable'
       SOZU_UDP_SIM_SEEDS: ${{ github.event.inputs.seeds || '1024' }}
       SOZU_UDP_SIM_STEPS: ${{ github.event.inputs.steps || '3000' }}
       SOZU_SIM_SEED_BASE: ${{ needs.seed-base.outputs.base }}
@@ -169,7 +165,6 @@ jobs:
     # Inputs are exposed as env vars (the safe pattern); the test parses them
     # and falls back to its built-in defaults on anything non-numeric.
     env:
-      RUSTFLAGS: '--cfg tokio_unstable'
       SOZU_TCP_PREREAD_SIM_SEEDS: ${{ github.event.inputs.tcp_preread_seeds || '4096' }}
       SOZU_TCP_PREREAD_SIM_STEPS: ${{ github.event.inputs.tcp_preread_steps || '256' }}
       SOZU_SIM_SEED_BASE: ${{ needs.seed-base.outputs.base }}
@@ -238,8 +233,6 @@ jobs:
             seeds_var: SOZU_MUTABLE_COMMANDS_SIM_SEEDS
             seeds: 16
             campaigns: 64
-    env:
-      RUSTFLAGS: '--cfg tokio_unstable'
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'

@@ -1,7 +1,3 @@
-// Gated on `--cfg tokio_unstable`, like every simulator in this crate: without
-// the flag the file compiles to an empty test binary and pulls no moonpool deps.
-// Run the sweep with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of HTTP backend selection, driven by moonpool-sim
 //! ([#1684](https://github.com/sozu-proxy/sozu/issues/1684)).
 //!

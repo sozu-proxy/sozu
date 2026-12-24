@@ -1173,20 +1173,16 @@ jobs:
   # ┌──────────────────────────────────────────────────────────────┐
   # │ Group C‴ — moonpool-sim deterministic simulations (UDP core + │
   # │   TCP passthrough SNI-preread core, sozu-proxy/sozu#1279).    │
-  # │   The sozu-sim harness is cfg-gated off in the main matrix    │
-  # │   (no tokio_unstable), so run MODEST seeded sweeps here with   │
-  # │   the flag as the per-PR gate; the deep swarms run nightly     │
-  # │   (simulation-sweep.yml). Debug build keeps the in-core        │
-  # │   `debug_assert!` invariants live.                             │
+  # │   The main matrix leaves sozu-sim out (`default-members`), so │
+  # │   run MODEST seeded sweeps here as the per-PR gate; the deep  │
+  # │   swarms run nightly (simulation-sweep.yml). Debug build      │
+  # │   keeps the in-core `debug_assert!` invariants live.          │
   # └──────────────────────────────────────────────────────────────┘
   udp-simulation:
     name: UDP simulation (moonpool)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
     env:
-      # Scopes the unstable flag to THIS job; cfg-gated deps mean the rest of the
-      # workspace (and the main test matrix) never sets it.
-      RUSTFLAGS: '--cfg tokio_unstable'
       # Modest per-PR sweep — moonpool builds a fresh tokio runtime per seed
       # (~100x slower per seed-step than a pure loop); the nightly job goes deep.
       SOZU_UDP_SIM_SEEDS: '64'

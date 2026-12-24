@@ -1,9 +1,3 @@
-// Gated on `--cfg tokio_unstable`: moonpool-sim seeds tokio's runtime RNG via the
-// unstable `RngSeed` API. Without the flag this whole test crate compiles to an
-// empty (0-test) binary and pulls no moonpool/tokio deps (see Cargo.toml), so a
-// plain `cargo test --workspace` stays free of tokio_unstable. Run the real sweep
-// with `RUSTFLAGS="--cfg tokio_unstable" cargo test -p sozu-sim --test metrics_lease_sim`.
-#![cfg(tokio_unstable)]
 //! Deterministic simulation of the metrics cardinality-lease core
 //! (`sozu_lib::metrics::Aggregator`'s `lease_apply` / `lease_clear` /
 //! `lease_tick` machinery, plus the `remove_cluster` / `add_cluster` /
