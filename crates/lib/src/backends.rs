@@ -505,9 +505,10 @@ pub fn connect_backend(address: SocketAddr, unix_path: Option<&str>) -> std::io:
         stream,
     )));
     // POST: the descriptor is the UNIX socket just dialed, not a TCP one.
-    debug_assert_eq!(
-        socket2::SockRef::from(&stream).domain().ok(),
-        Some(socket2::Domain::UNIX),
+    debug_assert!(
+        socket2::SockRef::from(&stream)
+            .local_addr()
+            .is_ok_and(|local| local.is_unix()),
         "a unix_path backend dials a UNIX domain socket"
     );
     Ok(stream)

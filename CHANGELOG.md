@@ -740,6 +740,7 @@
 
 - `pid_file_path` missing from the configuration falls back again on the `SOZU_PID_FILE_PATH` given at build time, as the sample files say. Releases since 0.14.1 ignored it, so a package built with that variable wrote no PID file. As with the key, Sōzu does not start when it cannot write the file. A build also picks up a new value of the variable, where Cargo used to keep the old binary.
 - `sozu --version` names the features `exporter-pulsar` and `connector-pulsar`, with `+` or `-` like the others, so an operator can tell whether the binary has `sozu exporter pulsar` and `sozu connector pulsar`.
+- The code compiles for FreeBSD, NetBSD and macOS again, as far as `cargo check` can tell on Linux. NetBSD had no function to find the path of the running binary, and other code used calls that only Linux has. On FreeBSD, that function also freed the same memory twice. Nobody runs Sōzu nor its tests on these systems for the project: `doc/getting_started.md` says what was checked.
 
 <!-- changelog-slot:header-routing -->
 

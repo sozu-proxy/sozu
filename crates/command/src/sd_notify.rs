@@ -61,6 +61,7 @@ pub fn notify(state: &str) -> io::Result<bool> {
 /// Linux-abstract `AF_UNIX` send. The kernel address layout is a
 /// `sun_path` whose first byte is NUL followed by the abstract name
 /// (no terminator); `addrlen` covers `sun_family` + 1 + name bytes.
+#[cfg(target_os = "linux")]
 fn send_abstract(name: &[u8], payload: &[u8]) -> io::Result<()> {
     use std::mem::{MaybeUninit, size_of};
 
@@ -117,6 +118,12 @@ fn send_abstract(name: &[u8], payload: &[u8]) -> io::Result<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Only Linux has abstract sockets.
+#[cfg(not(target_os = "linux"))]
+fn send_abstract(_name: &[u8], _payload: &[u8]) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// `READY=1` — master finished spawning workers and loading state.

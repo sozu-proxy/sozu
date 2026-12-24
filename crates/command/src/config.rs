@@ -2436,9 +2436,9 @@ fn soft_rlimit_nofile() -> Option<u64> {
     // case we ignore the (uninitialised-by-contract) value and return None.
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
     if rc == 0 {
-        // `rlim_cur` is `rlim_t`, which is `u64` on the Tier-1 targets sozu
-        // builds for, so it already matches the `Option<u64>` return type.
-        Some(limit.rlim_cur)
+        // `rlim_t` is a signed integer on FreeBSD, and `u64` on Linux.
+        #[allow(clippy::useless_conversion)]
+        u64::try_from(limit.rlim_cur).ok()
     } else {
         None
     }

@@ -7011,8 +7011,7 @@ helper multiplies by 1000 before exposing the same `Duration`.
 
 `None` on AF_UNIX or any FSM state where `TCP_INFO` is not usable
 (pre-handshake, dead socket). Real implementations exist for Linux, FreeBSD,
-NetBSD, OpenBSD, DragonFly, macOS and iOS; non-Unix stub builds short-circuit
-to `None`.
+NetBSD, OpenBSD, macOS and iOS; non-Unix stub builds short-circuit to `None`.
 
 ##### When each cell is measured
 

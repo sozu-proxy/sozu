@@ -27,7 +27,6 @@
 extern crate sozu_lib as sozu;
 #[macro_use]
 extern crate sozu_command_lib;
-#[cfg(target_os = "linux")]
 use sozu_lib::metrics::names;
 
 // FreeBSD/NetBSD libc malloc is already jemalloc; the bundled `jemallocator`

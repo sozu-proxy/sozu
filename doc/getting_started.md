@@ -169,6 +169,12 @@ cd crates/bin && cargo build --release --locked --no-default-features --features
 > release workflow, the Dockerfile and the RPM and Arch packages do, set
 > `AWS_LC_SYS_USE_SYSTEM=0` (`AWS_LC_FIPS_SYS_USE_SYSTEM=0` for `fips`).
 >
+> CI builds and tests Sōzu on Linux only. The code has branches for FreeBSD,
+> NetBSD, OpenBSD and macOS, which nobody runs for the project. On 2026-12-24,
+> `cargo check` with the `crypto-ring` provider, run on Linux, found no error for
+> `x86_64-unknown-freebsd`, `x86_64-unknown-netbsd` and `x86_64-apple-darwin`. It
+> does not link and it runs no test, so you may still have to fix the build.
+>
 > On FreeBSD and NetBSD the bundled jemalloc is never linked, even with the
 > default feature set: the `jemallocator` Cargo dep is filtered out at the
 > manifest level on those targets because libc already provides jemalloc as
