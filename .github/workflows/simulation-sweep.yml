@@ -4,7 +4,7 @@ name: Simulation sweep
 # A deep sweep of every deterministic simulation (moonpool, `sozu-sim` crate)
 # and extended fuzzing, in the spirit of FoundationDB's nightly runs. Per-PR CI
 # runs a modest sweep of the same harnesses (the `udp-simulation` job of
-# ci.yml) and 300 s per fuzz target.
+# ci.yml), and the merge queue adds 300 s per fuzz target.
 #
 # Per-PR CI always runs seeds 0..n, so a PR's verdict depends on its code
 # alone. This workflow explores instead: every run draws a fresh seed base
@@ -230,7 +230,7 @@ jobs:
           done
 
   # ┌──────────────────────────────────────────────────────────────┐
-  # │ Extended fuzzing — longer than the per-PR 300s budget.        │
+  # │ Extended fuzzing — longer than the 300 s of the merge queue.  │
   # └──────────────────────────────────────────────────────────────┘
   extended-fuzz:
     name: Extended fuzz
