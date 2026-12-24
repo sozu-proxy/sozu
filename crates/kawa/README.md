@@ -451,4 +451,6 @@ A `Buffer` is shifted once more than half of it is unused, or all of it: until t
 free more. A full `Buffer` with nothing left in `out` has no write to wait for. It holds a message
 head that is not whole, or blocks whose converter waits for the ones that follow, and these cannot be
 read without room. `Kawa::consume` then shifts it at once, by calling `Kawa::make_room`. Call that
-method before you read as well: your last read may have filled the `Buffer` after the last write.
+method before you read as well: your last read may have filled the `Buffer` after the last write. It
+also frees what was parsed since that write and is of no more use, as the size of the last chunk in
+front of the trailers.

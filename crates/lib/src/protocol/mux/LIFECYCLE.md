@@ -2060,6 +2060,16 @@ Pinned by `a_pipe_goes_on_where_the_mux_was_in_the_request`,
 `test_upgrade_agreed_before_the_end_of_the_request_body_over_tls`
 (`crates/testing/e2e/src/tests/h1_upgrade_request_body_tests.rs`).
 
+The two parts make up what came, each byte once, wherever the body was cut: `kawa`
+writes nothing of a body ahead of the client. `kawa::h1::parse`
+(`crates/kawa/src/protocol/h1/parser/mod.rs`) used to write the line end of a chunk
+once its data was complete, and to read the one of the client with the header of the
+next chunk. A backend that agreed between the two chunks got both, an empty line
+where it wanted a chunk size. Pinned by
+`a_chunked_body_is_handed_over_from_any_byte` (`crates/kawa/tests/edge_cases.rs`)
+and `test_upgrade_agreed_between_two_chunks_of_the_request_body` (same file as the
+two tests above).
+
 The upgrade also consumes the `Mux` without ever running `Mux::close`, so it owes
 the backend accounting `Mux::close` would have settled. The connection it hands
 to the `Pipe` is released by `Pipe::close` (`crates/lib/src/protocol/pipe.rs`): the
@@ -2714,7 +2724,9 @@ them, and no room is left to read what follows: `ConnectionH1::poll_read_target`
 reads, with the blocks of a head that has started. The head of a request
 pipelined behind another is in the same place, and gets the same room. So do
 trailers that fill the buffer behind a body that has left: an H2 peer gets them
-in one header block, so none leaves before their end is read. `Kawa::consume`
+in one header block, so none leaves before their end is read. The size of the
+last chunk may stand in front of them, and nothing written to that peer frees
+it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 

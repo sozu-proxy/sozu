@@ -85,12 +85,16 @@ const TRAILERS: [(&str, &str); 7] = [
 ];
 /// What HTTP/2 refuses, most of the time: in the head of a request, in that of a
 /// response, and in any field block.
-const WRONG_IN_A_REQUEST: [(&str, &str); 15] = [
+const WRONG_IN_A_REQUEST: [(&str, &str); 20] = [
     (":method", "G(T"),
+    (":method", "GET "),
+    (":method", "connect"),
     (":method", "CONNECT"),
     (":method", ""),
     (":Method", "GET"),
     (":scheme", "ftp"),
+    (":scheme", "HTTP"),
+    (":scheme", "h2c"),
     (":scheme", ""),
     (":authority", "a\tb"),
     (":path", "a"),
@@ -100,6 +104,7 @@ const WRONG_IN_A_REQUEST: [(&str, &str); 15] = [
     (":status", "200"),
     ("host", "other"),
     ("host", "a:81"),
+    ("host", "a\x01"),
     ("cookie", "a=\x01"),
 ];
 const WRONG_IN_A_RESPONSE: [(&str, &str); 7] = [
@@ -193,8 +198,8 @@ impl Draft {
         if !draft.has_no_body() {
             draft.body = (0..rng.below(6)).map(|_| draw_text(most, rng)).collect();
         }
-        if rng.chance(1, 3) {
-            let most = if rng.chance(1, 8) { 16 } else { 3 };
+        if rng.chance(1, 2) {
+            let most = if rng.chance(1, 2) { 16 } else { 3 };
             draft.trailers = draw_fields(&TRAILERS, most, rng);
         }
         draft
@@ -232,7 +237,8 @@ impl Draft {
     }
 
     /// What an HTTP/1.1 connection carries, and the size of the largest part of
-    /// it that has to be in a buffer at once: a head, or the trailers.
+    /// it that has to be in a buffer at once: a head, the size of the last
+    /// chunk, or the trailers.
     pub fn to_http1(&self, rng: &mut Rng) -> (Vec<u8>, usize) {
         let mut wire = Vec::new();
         let mut largest = 0;
@@ -289,8 +295,10 @@ impl Draft {
             }
         }
         if is_chunked {
+            let digits = 1 + rng.index(20).unwrap_or_default();
+            wire.extend(format!("{:0digits$}\r\n", 0).into_bytes());
+            largest = largest.max(digits + 2);
             let trailers = wire.len();
-            wire.extend(b"0\r\n");
             for (name, value) in &self.trailers {
                 push_line(&mut wire, name, value, rng);
             }
@@ -298,8 +306,7 @@ impl Draft {
                 wire.push(b'\0');
             }
             wire.extend(b"\r\n");
-            // The end of the line before the last chunk is only read with it.
-            largest = largest.max(b"\r\n".len() + wire.len() - trailers);
+            largest = largest.max(wire.len() - trailers);
         }
         if rng.chance(1, 8) {
             wire.truncate(rng.index(wire.len()).unwrap_or_default());
@@ -319,7 +326,10 @@ impl Draft {
                     // As in a request made from HTTP/1.1 (RFC 7540 §8.1.2.3).
                     block.retain(|(name, _)| !name.is(":authority"));
                 }
-                block.push(("host".into(), draw_host(authority(start), rng)));
+                // RFC 9112 §3.2: a second one is wrong, be it the same or not.
+                for _ in 0..=usize::from(rng.chance(1, 8)) {
+                    block.push(("host".into(), draw_host(authority(start), rng)));
+                }
             }
             let is_sized = match start {
                 Start::Response(100..=199 | 204) => rng.chance(1, 8),
@@ -447,6 +457,8 @@ fn spoil(units: &mut Vec<Unit>, own: &[(&str, &str)], rng: &mut Rng) {
             units.insert(to, units[at].clone());
         }
         4 => {
+            // The first one may be an interim head, which never ends a stream.
+            let at = if rng.chance(1, 2) { 0 } else { at };
             if let Unit::Block(_, ends) = &mut units[at] {
                 *ends = !*ends;
                 units.push(Unit::Data(Text::default(), true));
