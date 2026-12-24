@@ -191,6 +191,13 @@ pub struct UdpManager<E: FlowKeyExtractor = SourceTupleExtractor> {
 
     /// FIFO of outputs the shell drains via [`poll_output`].
     outputs: VecDeque<Output>,
+    /// Why each flow named by an `Output::CloseFlow` of `outputs` is closed,
+    /// in the same order. [`poll_output`](Self::poll_output) takes one with
+    /// each `CloseFlow`, so an embedder that never asks for the reasons does
+    /// not make this grow.
+    close_reasons: VecDeque<CloseReason>,
+    /// The reason of the last `Output::CloseFlow` handed out.
+    last_close_reason: Option<CloseReason>,
     /// The single armed manager-wide deadline currently reflected to the shell
     /// via the last `ArmTimer`. `None` means no timer is armed — which
     /// [`handle_timeout`](Self::handle_timeout) sets on entry, because the
@@ -248,6 +255,8 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             extractor,
             draining: false,
             outputs: VecDeque::new(),
+            close_reasons: VecDeque::new(),
+            last_close_reason: None,
             armed_deadline: None,
             #[cfg(debug_assertions)]
             max_flows_high_water: max_flows,
@@ -276,7 +285,8 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         self.draining
     }
 
-    /// Borrow a flow by id (for the shell's access log on close).
+    /// Borrow a live flow by id, for the shell to read the client and the
+    /// backend it was given.
     pub fn flow(&self, flow: FlowId) -> Option<&UdpFlow> {
         self.flows.get(flow)
     }
@@ -840,7 +850,22 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
 
     /// Drain the next queued output, or `None` when the queue is empty.
     pub fn poll_output(&mut self) -> Option<Output> {
-        self.outputs.pop_front()
+        let output = self.outputs.pop_front();
+        if matches!(output, Some(Output::CloseFlow(_))) {
+            self.last_close_reason = self.close_reasons.pop_front();
+            debug_assert!(
+                self.last_close_reason.is_some(),
+                "a CloseFlow is queued with its reason"
+            );
+        }
+        output
+    }
+
+    /// Why the flow of the last `Output::CloseFlow` that
+    /// [`poll_output`](Self::poll_output) returned was closed. `None` before
+    /// the first one.
+    pub fn last_close_reason(&self) -> Option<CloseReason> {
+        self.last_close_reason
     }
 
     // ---- internals ---------------------------------------------------------
@@ -889,7 +914,7 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
     /// follows it reschedules once, over the table as the embedder will see
     /// it, and a pass of the slab for a table that exists for three statements
     /// is a pass the datagram pays for nothing.
-    fn remove_flow(&mut self, flow_id: FlowId, _reason: CloseReason) -> bool {
+    fn remove_flow(&mut self, flow_id: FlowId, reason: CloseReason) -> bool {
         let Some(flow) = self.flows.get_mut(flow_id) else {
             return false;
         };
@@ -924,6 +949,7 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
         self.outputs
             .push_back(Output::Metric(MetricEvent::FlowEvicted));
         self.outputs.push_back(Output::CloseFlow(flow_id));
+        self.close_reasons.push_back(reason);
 
         // Post: the slot is gone from the slab AND no table key still maps to it
         // (a stale table key would dangle — caught by check_invariants (1), but
@@ -1228,6 +1254,16 @@ impl<E: FlowKeyExtractor> UdpManager<E> {
             self.flows.len(),
             "the deadline index holds an entry that names no live flow"
         );
+
+        // (10) Each flow announced as closed is announced with its reason.
+        debug_assert_eq!(
+            self.close_reasons.len(),
+            self.outputs
+                .iter()
+                .filter(|output| matches!(output, Output::CloseFlow(_)))
+                .count(),
+            "each queued CloseFlow has one queued reason"
+        );
     }
 
     /// Run the full [`check_invariants`](Self::check_invariants) sweep, but only
@@ -1328,6 +1364,113 @@ mod tests {
             out.push(o);
         }
         out
+    }
+
+    /// The flows closed by the queued outputs, each with its reason, in order.
+    fn closed(mgr: &mut UdpManager) -> Vec<(FlowId, Option<CloseReason>)> {
+        let mut closed = Vec::new();
+        while let Some(output) = mgr.poll_output() {
+            if let Output::CloseFlow(flow) = output {
+                closed.push((flow, mgr.last_close_reason()));
+            }
+        }
+        closed
+    }
+
+    /// Each way a flow can end is named when its `CloseFlow` is handed out,
+    /// and two flows closed by one input keep their own reasons.
+    ///
+    /// To SEE THIS RED: in `poll_output`, take the last of `close_reasons`
+    /// instead of the first, or give `remove_flow` a constant reason.
+    #[test]
+    fn each_closed_flow_is_handed_out_with_its_reason() {
+        let now = Instant::now();
+        let datagram = |mgr: &mut UdpManager, port: u16| {
+            mgr.handle_input(
+                ManagerInput::ClientDatagram {
+                    src: client(1, port),
+                    dst: listener(),
+                    payload: b"query",
+                    backends: &mut TestBackends::one(),
+                },
+                now,
+            );
+        };
+        let manager = |cfg: ClusterConfig, max_flows| UdpManager::new(cfg, max_flows, 65535, 7);
+
+        let mut mgr = manager(cluster("dns"), 2);
+        assert_eq!(mgr.last_close_reason(), None);
+        datagram(&mut mgr, 1000);
+        mgr.handle_timeout(now + Duration::from_secs(3600));
+        assert_eq!(closed(&mut mgr), [(0, Some(CloseReason::Idle))]);
+
+        let mut mgr = manager(
+            ClusterConfig {
+                responses: 1,
+                ..cluster("dns")
+            },
+            2,
+        );
+        datagram(&mut mgr, 1000);
+        mgr.handle_input(
+            ManagerInput::BackendDatagram {
+                flow: 0,
+                payload: b"reply",
+            },
+            now,
+        );
+        assert_eq!(closed(&mut mgr), [(0, Some(CloseReason::ResponsesReached))]);
+
+        let mut mgr = manager(
+            ClusterConfig {
+                requests: 1,
+                ..cluster("dns")
+            },
+            2,
+        );
+        datagram(&mut mgr, 1000);
+        assert_eq!(closed(&mut mgr), [(0, Some(CloseReason::RequestsReached))]);
+
+        // One full table: two flows displaced, then an abort and a drain. All
+        // of it is queued before the first output is polled.
+        let mut mgr = manager(cluster("dns"), 2);
+        for port in 1000..1004 {
+            datagram(&mut mgr, port);
+        }
+        mgr.abort_flow(1, now, CloseReason::Aborted);
+        mgr.close_all(now);
+        assert_eq!(
+            closed(&mut mgr),
+            [
+                (0, Some(CloseReason::Displaced)),
+                (0, Some(CloseReason::Displaced)),
+                (1, Some(CloseReason::Aborted)),
+                (0, Some(CloseReason::Drain)),
+            ]
+        );
+    }
+
+    /// An embedder that never asks why a flow closed does not make the
+    /// manager keep the reasons.
+    #[test]
+    fn the_reasons_leave_with_the_outputs_when_nobody_reads_them() {
+        let mut mgr = UdpManager::new(cluster("dns"), 16, 65535, 7);
+        let now = Instant::now();
+        for port in 1000..1010 {
+            mgr.handle_input(
+                ManagerInput::ClientDatagram {
+                    src: client(1, port),
+                    dst: listener(),
+                    payload: b"query",
+                    backends: &mut TestBackends::one(),
+                },
+                now,
+            );
+        }
+        mgr.close_all(now);
+        assert_eq!(mgr.close_reasons.len(), 10);
+        drain(&mut mgr);
+        assert!(mgr.close_reasons.is_empty());
     }
 
     #[test]

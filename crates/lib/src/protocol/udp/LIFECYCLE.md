@@ -463,7 +463,10 @@ so host load cannot move the arming or the early fire past the deadline.)
 Every close path emits `FlowEvicted` then `CloseFlow` (`UdpManager::close_flow`,
 `manager.rs`); the shell's `on_close_flow` (`udp.rs`) closes the
 upstream socket, drops the token maps, frees the slab slot and decrements
-`udp.active_flows` **exactly once**. `abort_flow` / `close_all` reuse the same
+`udp.active_flows` **exactly once**. It then writes one `info` line, `flow closed: `
+followed by the reason (`idle`, `responses reached`, `requests reached`, `drain`,
+`aborted`, `displaced`: `CloseReason::as_str`, `flow.rs`), which it reads from
+`UdpManager::last_close_reason` (`manager.rs`). `abort_flow` / `close_all` reuse the same
 path, so the gauge cannot leak on listener remove / deactivate / soft-stop
 (`UdpProxy::remove_listener` / `give_back_listener` / `notify`'s stop arms, `udp.rs`,
 all through `close_all_flows`). Idempotent:

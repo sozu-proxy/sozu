@@ -207,9 +207,8 @@ pub enum Output {
     ArmTimer(std::time::Instant),
     /// A metric event for the shell to translate into `udp.*` counters/gauges.
     Metric(MetricEvent),
-    /// Tear down a flow (idle / responses-reached / requests-reached / drain).
-    /// The shell closes the upstream socket, frees the slab slot, and
-    /// decrements `udp.active_flows`.
+    /// Tear down a flow. The shell closes the upstream socket and frees the
+    /// slab slot; `UdpManager::last_close_reason` tells it why ([`CloseReason`]).
     CloseFlow(FlowId),
     /// A datagram was dropped before allocating any flow/buffer/socket
     /// ("silence is a virtue"). Carries the reason for whoever observes the

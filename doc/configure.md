@@ -1621,7 +1621,12 @@ added with.
 > **Note:** UDP emits no access log today, and nothing in the UDP datapath reads
 > a frontend's tags. On a UDP frontend `--tags` is identity and metadata only —
 > it is carried by `sozu frontend list` and `sozu cluster tags`, and it names
-> which frontend a `frontend udp remove` drops.
+> which frontend a `frontend udp remove` drops. The worker log has one line for
+> each flow that ends, at level `info`, which names the client, the backend and
+> why the flow ended: `idle` (it timed out), `responses reached`,
+> `requests reached`, `displaced` (it gave its slot in a full table), `aborted`
+> (its socket to the backend could not be opened) or `drain` (its listener was
+> removed or deactivated, or the worker stops).
 
 ###### Upgrading from a configuration with two frontends on one UDP address
 

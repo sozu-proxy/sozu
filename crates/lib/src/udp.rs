@@ -1591,7 +1591,7 @@ pub struct UdpListenerSession {
     flow_to_upstream: HashMap<FlowId, Token>,
     /// `FlowId -> admission Instant` for `udp.flow.duration` on close.
     flow_started: HashMap<FlowId, Instant>,
-    /// `FlowId -> (client, backend)` for the close access log.
+    /// `FlowId -> (client, backend)` for the log line of a closed flow.
     flow_endpoints: HashMap<FlowId, (SocketAddr, Option<SocketAddr>)>,
     /// `FlowId -> the backend that counts this flow` (`Backend::open_flow`):
     /// the backend itself, so that a flow is taken off the one it was given,
@@ -1827,7 +1827,10 @@ impl UdpListenerSession {
                     self.report_table_full(ev, now);
                     Self::record_metric(ev)
                 }
-                Output::CloseFlow(flow) => self.on_close_flow(flow),
+                Output::CloseFlow(flow) => {
+                    let reason = mgr.borrow().last_close_reason();
+                    self.on_close_flow(flow, reason);
+                }
                 // `UdpManager::drop_datagram` announces each drop twice, as
                 // `Output::Metric(MetricEvent::DatagramDropped)` and as this
                 // output. The counters move on the metric event alone
@@ -1883,6 +1886,11 @@ impl UdpListenerSession {
     }
 
     fn on_open_upstream(&mut self, flow: FlowId, backend: SocketAddr, now: Instant) {
+        // The client source for this flow is the one currently in flight. Kept
+        // before the socket opens, because a flow whose socket does not open
+        // closes too, and the line that says so names both ends.
+        let client = self.in_flight_client.unwrap_or(self.address);
+        self.flow_endpoints.insert(flow, (client, Some(backend)));
         let mut socket = match udp_connect(backend) {
             Ok(socket) => socket,
             Err(e) => {
@@ -1985,9 +1993,6 @@ impl UdpListenerSession {
             "flow_to_upstream must map the flow back to its upstream token"
         );
         self.flow_started.insert(flow, clock::now());
-        // The client source for this flow is the one currently in flight.
-        let client = self.in_flight_client.unwrap_or(self.address);
-        self.flow_endpoints.insert(flow, (client, Some(backend)));
         if let Some(src) = self.in_flight_client {
             self.client_key_to_flow.insert(src, flow);
             // The shadow flow-table only ever holds live flows: the flow we just
@@ -2318,7 +2323,7 @@ impl UdpListenerSession {
         });
     }
 
-    fn on_close_flow(&mut self, flow: FlowId) {
+    fn on_close_flow(&mut self, flow: FlowId, reason: Option<CloseReason>) {
         if let Some(token) = self.flow_to_upstream.remove(&flow) {
             if let Some(mut socket) = self.upstream_sockets.remove(&token)
                 && let Err(e) = self.registry.deregister(&mut socket)
@@ -2368,7 +2373,11 @@ impl UdpListenerSession {
             !self.client_key_to_flow.values().any(|&f| f == flow),
             "on_close_flow left client_key_to_flow referencing closed flow {flow}"
         );
-        info!("{} flow closed", log_flow_context!(flow, client, backend));
+        info!(
+            "{} flow closed: {}",
+            log_flow_context!(flow, client, backend),
+            reason.map_or("unknown", CloseReason::as_str)
+        );
     }
 
     fn record_metric(ev: MetricEvent) {
@@ -4227,6 +4236,73 @@ mod tests {
                 "a conversation must keep its flow when a newcomer is refused"
             );
         }
+    }
+
+    /// The line that says a flow closed says why. Before, a flow that had its
+    /// reply, one that timed out and one closed by a stop read the same.
+    ///
+    /// To SEE THIS RED: write the line without the reason.
+    #[test]
+    fn the_log_says_why_a_flow_closed() {
+        let logs = crate::capture_test_logs(|| {
+            let (_proxy, session) = loopback_listener_session();
+            let backend = loopback_backend(&session, "udp-close-reason", 4);
+            query_through(&session, &loopback_client(), &backend, b"query");
+            let token = session.borrow().listener_token;
+            session
+                .borrow_mut()
+                .timeout_at(token, Instant::now() + Duration::from_secs(3600));
+            query_through(&session, &loopback_client(), &backend, b"query");
+            session.borrow_mut().close();
+        });
+        let reasons: Vec<&str> = logs
+            .lines()
+            .filter_map(|line| line.split_once("flow closed: "))
+            .map(|(_, reason)| reason.trim_end())
+            .collect();
+        assert_eq!(reasons, ["idle", "drain"], "{logs}");
+    }
+
+    /// The line of a flow whose socket to the backend could not be opened
+    /// names the client and the backend, which nothing else in the log tells
+    /// together. The broadcast address is one that a UDP socket may not
+    /// connect to unless it asked for it.
+    ///
+    /// To SEE THIS RED: fill `flow_endpoints` at the end of
+    /// `on_open_upstream`. The line then gives the address of the listener as
+    /// the client, and no backend.
+    #[test]
+    fn the_log_names_both_ends_of_a_flow_that_never_opened() {
+        let client = loopback_client();
+        let source = client.local_addr().expect("the client has an address");
+        let logs = crate::capture_test_logs(move || {
+            const CLUSTER: &str = "udp-never-opened";
+            let (mut proxy, session) = loopback_listener_session();
+            route_to(
+                &mut proxy,
+                &session,
+                least_loaded_cluster(CLUSTER, Default::default()),
+            );
+            session.borrow().backends.borrow_mut().add_backend(
+                CLUSTER,
+                crate::backends::Backend::new(
+                    "broadcast",
+                    SocketAddr::from(([255, 255, 255, 255], 9)),
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            send_through(&session, &client);
+        });
+        let line = logs
+            .lines()
+            .find(|line| line.contains("flow closed: "))
+            .unwrap_or_else(|| panic!("the flow must close: {logs}"));
+        assert!(
+            line.contains(&format!("client={source}, backend=Some(255.255.255.255:9)")),
+            "{line}"
+        );
     }
 
     /// However many new flows a full table displaces, the listener says so in
