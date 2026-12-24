@@ -1084,12 +1084,17 @@ mod tests {
         const ROOM: usize = 1 << 16;
         // Which flight of the client is damaged, and how.
         type Damage = fn(&mut Vec<u8>);
-        let not_a_record: Damage = |hello| hello[0] = b'G';
+        let not_a_record: Damage = |flight| flight[0] = b'G';
         let wrong_tag: Damage = |finished| *finished.last_mut().expect("a record") ^= 1;
-        let cases = [
+        let mut cases = vec![
             (0, not_a_record, AlertDescription::DecodeError),
-            (1, wrong_tag, AlertDescription::BadRecordMac),
+            (1, not_a_record, AlertDescription::DecodeError),
         ];
+        // The OpenSSL provider reports a wrong tag as an error that rustls does
+        // not know, and rustls has no alert for those.
+        if crate::crypto::PROVIDER_FEATURE != "crypto-openssl" {
+            cases.push((1, wrong_tag, AlertDescription::BadRecordMac));
+        }
 
         for (good_flights, damage, alert) in cases {
             for room in [ROOM, 0] {

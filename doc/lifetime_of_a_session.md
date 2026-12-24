@@ -567,7 +567,9 @@ A client that rustls refuses (no version, group or ALPN protocol in common, a
 certificate it does not trust, a record it cannot read) gets the fatal alert that
 says why, then the end of the stream. `TlsHandshake::refuse`
 (`crates/lib/src/protocol/rustls.rs`) writes the alert once and waits for no room:
-a client that reads nothing does not keep its session.
+a client that reads nothing does not keep its session. With `crypto-openssl`, a
+record that does not decrypt gets no alert, because rustls has none for the error
+that this provider reports.
 
 ### 4.4 Handshake telemetry
 
