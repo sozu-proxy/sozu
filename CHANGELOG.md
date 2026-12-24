@@ -468,6 +468,7 @@
 ### Changed
 
 - `sozu top --lease-ttl-seconds` refuses a value above 300 on the command line. The help and the pages said that the server lowered such a value to 300; the workers refuse it, so the dashboard started without its lease and the BACKENDS pane stayed empty. With `0`, the default of the workers, the lease is renewed every 30 seconds instead of every second.
+- A line of `sozu events` begins with the date and the process that sent the event, without the level and the other columns of the log. With `--json`, each event is one JSON object on its line, with the keys `time`, `source`, `kind`, `cluster_id`, `backend_id`, `address`, `worker_id` and `metric_detail`.
 
 ### Fixed
 
@@ -481,6 +482,7 @@
 - `sozu top --tick-once` and `--snapshot N` draw their first frame once they have metrics, and exit with a status other than 0 when none come within 5 seconds and one `--refresh-ms`. The first frame could be an empty dashboard that says `no snapshot yet`, with a status of 0.
 - The CERTS pane of `sozu top` shows each certificate on the address of each HTTPS listener that holds it, with one row for each of its names. Every certificate was shown on `0.0.0.0:0`, with its first name only. The main process now gives the addresses in the new field `by_address` of `CertificatesWithFingerprints`, which `sozu --json certificate list` prints too. With a main process that does not have this field, the address is `-`.
 - `doc/metrics.md` names the gauge of the buffer pool `sozu.buffer.in_use`, its name since 2.0.0, and says that `sozu.zombies` is a counter. An alert on `sozu.buffer.number` never had data, and one that waits for `sozu.zombies` to come back to 0 never ends.
+- `sozu events` prints the events whatever the `log_level` of the configuration, and `sozu --json events` prints them at all. They were lines of the log of the command: with `log_level = "warn"` or `"error"`, or with `--json`, the command ran on and printed nothing, as if nothing happened to the proxy. An event of a kind that the command does not know is no longer shown as `backend down`.
 
 <!-- changelog-slot:crates-directory -->
 

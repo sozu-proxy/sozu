@@ -59,6 +59,8 @@ pub enum CtlError {
     BlockChannel(ChannelError),
     #[error("could not display response: {0}")]
     Display(DisplayError),
+    #[error("could not write an event on the standard output: {0}")]
+    WriteEvent(std::io::Error),
     #[error("could not read message on a blocking channel: {0}")]
     ReadBlocking(ChannelError),
     #[error("Request failed: {0}")]

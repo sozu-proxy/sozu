@@ -473,19 +473,34 @@ This CLI command:
 sozu --config /path/to/config.toml events
 ```
 
-prints a line for each event, until it is interrupted:
+prints each event of Sōzu on its standard output, one line each, until it is
+stopped:
 
 - a worker saw a backend go down or come back, or a cluster run out of available
   backends or recover;
+- a health check found a backend healthy or unhealthy;
 - the main process received an order that changes the configuration;
 - a worker died without being told to stop (`worker killed`), or the main process
   started one in its place (`worker relaunched`). The line ends with the
-  identifier of that worker:
+  identifier of that worker.
+
+The kinds are the ones of `EventKind` in `crates/command/src/command.proto`. A line
+has the date, the process that sent the event (`main`, or the id of a worker)
+and what happened:
 
 ```
-main, worker killed, backend=, cluster=, address=, worker=0
-main, worker relaunched, backend=, cluster=, address=, worker=1
+2026-01-02T03:04:05.000006Z 0, backend down, backend=api-0, cluster=api, address=127.0.0.1:8080
+2026-01-02T03:04:07.000008Z main, worker killed, backend=, cluster=, address=, worker=0
 ```
+
+With `--json`, a line is an object with the same information, always under the
+same keys:
+
+```json
+{"time":"2026-01-02T03:04:05.000006Z","source":"0","kind":"BACKEND_DOWN","cluster_id":"api","backend_id":"api-0","address":"127.0.0.1:8080","worker_id":null,"metric_detail":null}
+```
+
+`log_level` and `RUST_LOG` have no effect on the events.
 
 ## Exchange with Apache Pulsar
 

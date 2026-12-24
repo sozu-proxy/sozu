@@ -245,7 +245,7 @@ pub enum SubCmd {
     },
     #[clap(
         name = "events",
-        about = "print the events of Sōzu as they come: backends that go down and come back, workers that die, orders that clients send"
+        about = "follow the events of Sōzu, one line each: backends that go down and come back, workers that die, changes of the configuration"
     )]
     Events,
     #[clap(
