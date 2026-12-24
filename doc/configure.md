@@ -936,8 +936,9 @@ entry is the most preferred protocol.
 # HTTP/1.1 only — disables HTTP/2 on this listener
 alpn_protocols = ["http/1.1"]
 
-# HTTP/2 only — clients without H2 support will fail TLS negotiation
+# HTTP/2 only: see below what each of the two keys refuses
 alpn_protocols = ["h2"]
+disable_http11 = true
 
 # Prefer HTTP/1.1 over HTTP/2
 alpn_protocols = ["http/1.1", "h2"]
@@ -945,6 +946,12 @@ alpn_protocols = ["http/1.1", "h2"]
 
 When `alpn_protocols` is omitted or empty, the default `["h2", "http/1.1"]` is
 used. Clients that do not send an ALPN extension default to HTTP/1.1.
+
+`alpn_protocols = ["h2"]` alone does not require HTTP/2. It refuses, during the
+TLS handshake, a client that offers protocols without `h2`. A client that sends
+no ALPN extension is still served HTTP/1.1, unless `disable_http11 = true`
+closes its connection (see "Security and protocol settings"). Sōzu logs a
+warning at start for a listener with the first key and not the second.
 
 > **Note:** HTTP/2 is only supported over TLS (HTTPS listeners). Plain HTTP
 > listeners always use HTTP/1.1.

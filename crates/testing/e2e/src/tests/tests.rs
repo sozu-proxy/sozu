@@ -1,6 +1,7 @@
 use std::{
-    io::{ErrorKind, Read},
-    net::SocketAddr,
+    io::{ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +30,7 @@ use crate::{
         client::Client,
         h2_backend::H2Backend,
         https_client::{
-            build_h2_client, build_h2_or_h1_client, build_https_client,
+            Verifier, build_h2_client, build_h2_or_h1_client, build_https_client,
             resolve_concurrent_requests, resolve_post_request, resolve_request,
         },
         sync_backend::Backend as SyncBackend,
@@ -5051,6 +5052,52 @@ fn try_alpn_prefer_h1_with_h2_client() -> State {
     } else {
         State::Fail
     }
+}
+
+/// `alpn_protocols = ["h2"]` without `disable_http11`, as `doc/configure.md`
+/// describes it: a client that offers `http/1.1` alone fails its handshake,
+/// and one that offers no protocol is served HTTP/1.1.
+#[test]
+fn an_alpn_of_h2_alone_still_serves_a_client_without_alpn() {
+    let (mut worker, mut backends, front_port) =
+        setup_h2_test_with_alpn("ALPN-H2ONLY", 1, vec!["h2".to_owned()]);
+
+    let request = |alpn_protocols: Vec<Vec<u8>>| -> std::io::Result<Vec<u8>> {
+        let mut config = crate::crypto::client_config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Verifier))
+            .with_no_client_auth();
+        config.alpn_protocols = alpn_protocols;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let session = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", front_port))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut stream = rustls::StreamOwned::new(session, tcp);
+        stream.write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        Ok(response)
+    };
+
+    let refused = request(vec![b"http/1.1".to_vec()])
+        .expect_err("a client that offers http/1.1 alone fails its handshake");
+    assert!(
+        !matches!(refused.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "the worker ends the handshake, got: {refused}"
+    );
+    let served = request(Vec::new()).expect("a client that offers no protocol is served");
+    assert!(
+        served.starts_with(b"HTTP/1.1 200"),
+        "got: {}",
+        String::from_utf8_lossy(&served)
+    );
+
+    worker.soft_stop();
+    assert!(worker.wait_for_server_stop(), "the worker did not stop");
+    let backend = backends[0]
+        .stop_and_get_aggregator()
+        .expect("the counts of the backend");
+    assert_eq!(backend.requests_received, 1);
 }
 
 #[test]

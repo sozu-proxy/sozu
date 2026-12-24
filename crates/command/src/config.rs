@@ -2017,9 +2017,13 @@ impl ListenerBuilder {
                         address: self.address.to_string(),
                     });
                 }
-                if !protos.iter().any(|p| p == "http/1.1") {
+                if !protos.iter().any(|p| p == "http/1.1") && self.disable_http11 != Some(true) {
                     warn!(
-                        "ALPN protocols do not include 'http/1.1'. Clients without H2 support will fail TLS negotiation."
+                        "HTTPS listener {}: alpn_protocols holds no \"http/1.1\". A client that \
+                         offers protocols without \"h2\" fails its TLS handshake, but one that \
+                         offers none is still served HTTP/1.1: set disable_http11 = true to \
+                         refuse it too",
+                        self.address
                     );
                 }
                 // Deduplicate while preserving order
@@ -14169,5 +14173,37 @@ address = "127.0.0.1:9443"
             versions(Some(vec![TlsVersion::TlsV13])),
             [TlsVersion::TlsV13 as i32]
         );
+    }
+
+    /// `alpn_protocols = ["h2"]` alone does not require HTTP/2, and the load
+    /// says so. With `disable_http11` it does, and there is nothing to say.
+    ///
+    /// TO SEE THIS RED: give the warning whatever `disable_http11` is.
+    /// Measured: `the listener requires HTTP/2`.
+    #[test]
+    fn an_alpn_of_h2_alone_is_told_unless_http11_is_disabled() {
+        let warnings = |alpn_protocols: &str| {
+            let (config, warnings) = collect_warnings(|| {
+                build_toml(&format!(
+                    "[[listeners]]\nprotocol = \"https\"\naddress = \"127.0.0.1:8443\"\n{alpn_protocols}"
+                ))
+            });
+            config.expect("the file loads");
+            warnings
+        };
+        let told = warnings("alpn_protocols = [\"h2\"]");
+        assert_eq!(told.len(), 1, "{told:?}");
+        for part in [
+            "127.0.0.1:8443",
+            "is still served HTTP/1.1",
+            "disable_http11 = true",
+        ] {
+            assert!(told[0].contains(part), "{part:?} is missing: {told:?}");
+        }
+        assert!(
+            warnings("alpn_protocols = [\"h2\"]\ndisable_http11 = true").is_empty(),
+            "the listener requires HTTP/2"
+        );
+        assert!(warnings("").is_empty());
     }
 }

@@ -688,8 +688,11 @@ cipher_list = [
 # To disable HTTP/2 and force HTTP/1.1 only:
 # alpn_protocols = ["http/1.1"]
 #
-# To require HTTP/2 (clients without H2 support will fail TLS negotiation):
+# To require HTTP/2. Without `disable_http11`, a client that offers no protocol
+# is still served HTTP/1.1; one that offers protocols without "h2" is refused by
+# `alpn_protocols` alone:
 # alpn_protocols = ["h2"]
+# disable_http11 = true
 
 # H2 connection tuning (optional, defaults shown)
 # h2_initial_connection_window = 16777216 # 16 MiB, min 65535, max 2147483647
