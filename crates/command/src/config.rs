@@ -837,10 +837,9 @@ pub enum ConfigError {
         minimum: u64,
     },
     /// `redirect = "<value>"` on a frontend used a value the parser doesn't
-    /// recognise. Accepted values are `forward`, `permanent`, `unauthorized`,
-    /// `silent_close`, `answer` (case-insensitive).
+    /// recognise. [`parse_redirect_policy`] holds the accepted values.
     #[error(
-        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"unauthorized\", \"silent_close\", \"answer\""
+        "invalid redirect policy '{0}'. Valid values: \"forward\", \"permanent\", \"found\", \"permanent_redirect\", \"unauthorized\", \"silent_close\", \"answer\""
     )]
     InvalidRedirectPolicy(String),
     /// A frontend's `redirect = "answer"` and `answer_status` do not agree
@@ -2693,18 +2692,19 @@ pub struct FileClusterFrontendConfig {
     pub position: RulePosition,
     pub tags: Option<BTreeMap<String, String>>,
     /// Frontend-level redirect policy. Accepted values are `forward`
-    /// (default — route to the backend), `permanent` (return 301 with the
-    /// computed `Location`), `unauthorized` (return 401 with
+    /// (default — route to the backend), `permanent`, `found` or
+    /// `permanent_redirect` (return 301, 302 or 308 with the computed
+    /// `Location`), `unauthorized` (return 401 with
     /// `WWW-Authenticate: Basic realm=…`), `silent_close` (close without a
     /// response) or `answer` (return `answer_status`). Case-insensitive.
     pub redirect: Option<String>,
-    /// Scheme used when emitting a permanent redirect's `Location`. Accepted
-    /// values are `use-same` (default — preserve request scheme), `use-http`,
+    /// Scheme of the `Location` of a 301, 302 or 308. Accepted values are
+    /// `use-same` (default — preserve request scheme), `use-http`,
     /// `use-https`. Case-insensitive.
     pub redirect_scheme: Option<String>,
-    /// Optional template applied to the emitted permanent-redirect response
-    /// body. Supports the `%REDIRECT_LOCATION` and other variables
-    /// documented in `doc/configure.md`.
+    /// Optional template of the 301, 302 or 308 this frontend answers.
+    /// Supports the `%REDIRECT_LOCATION` and other variables documented in
+    /// `doc/configure.md`.
     pub redirect_template: Option<String>,
     /// Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders
     /// populated from regex captures collected during routing.
@@ -3216,11 +3216,14 @@ pub fn validate_sni_pattern(sni: &str) -> Result<String, ConfigError> {
     Ok(normalized)
 }
 
-/// Parse a `redirect` TOML value (case-insensitive) into the proto enum.
-pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, ConfigError> {
+/// Parse a redirect policy, in any case, into the proto enum: the value of
+/// `redirect` in the file, or of `--redirect` on the command line.
+pub fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, ConfigError> {
     match value.to_ascii_lowercase().as_str() {
         "forward" => Ok(RedirectPolicy::Forward),
         "permanent" => Ok(RedirectPolicy::Permanent),
+        "found" => Ok(RedirectPolicy::Found),
+        "permanent_redirect" => Ok(RedirectPolicy::PermanentRedirect),
         "unauthorized" => Ok(RedirectPolicy::Unauthorized),
         "silent_close" => Ok(RedirectPolicy::SilentClose),
         "answer" => Ok(RedirectPolicy::Answer),
@@ -3228,8 +3231,10 @@ pub(crate) fn parse_redirect_policy(value: &str) -> Result<RedirectPolicy, Confi
     }
 }
 
-/// Parse a `redirect_scheme` TOML value (case-insensitive) into the proto enum.
-pub(crate) fn parse_redirect_scheme(value: &str) -> Result<RedirectScheme, ConfigError> {
+/// Parse the scheme of a redirect, in any case, into the proto enum: the value
+/// of `redirect_scheme` in the file, or of `--redirect-scheme` on the command
+/// line.
+pub fn parse_redirect_scheme(value: &str) -> Result<RedirectScheme, ConfigError> {
     match value.to_ascii_lowercase().as_str() {
         "use-same" | "use_same" => Ok(RedirectScheme::UseSame),
         "use-http" | "use_http" => Ok(RedirectScheme::UseHttp),
@@ -7464,6 +7469,53 @@ mod tests {
         assert!(matches!(
             parse_redirect_policy("silent-close"),
             Err(ConfigError::InvalidRedirectPolicy(value)) if value == "silent-close"
+        ));
+    }
+
+    /// A frontend of the file reaches the worker with the policy it names, for
+    /// every policy: the page listed `found` and `permanent_redirect`, the
+    /// worker answers 302 and 308 for them, and the file was refused.
+    ///
+    /// TO SEE THIS RED: remove the two arms from `parse_redirect_policy`.
+    /// Measured: `redirect = "found" loads: InvalidRedirectPolicy("found")`.
+    #[test]
+    fn a_frontend_of_the_file_holds_every_redirect_policy() {
+        for (value, extra, expected) in [
+            ("forward", "", RedirectPolicy::Forward),
+            ("permanent", "", RedirectPolicy::Permanent),
+            ("found", "", RedirectPolicy::Found),
+            ("Found", "", RedirectPolicy::Found),
+            ("permanent_redirect", "", RedirectPolicy::PermanentRedirect),
+            ("PERMANENT_REDIRECT", "", RedirectPolicy::PermanentRedirect),
+            ("unauthorized", "", RedirectPolicy::Unauthorized),
+            ("silent_close", "", RedirectPolicy::SilentClose),
+            ("answer", "answer_status = 404", RedirectPolicy::Answer),
+        ] {
+            let config = build_toml(&format!(
+                "[[listeners]]\nprotocol = \"http\"\naddress = \"127.0.0.1:8080\"\n\
+                 [clusters.app]\nprotocol = \"http\"\nbackends = []\n\
+                 [[clusters.app.frontends]]\naddress = \"127.0.0.1:8080\"\n\
+                 hostname = \"app.test\"\nredirect = \"{value}\"\n{extra}"
+            ))
+            .unwrap_or_else(|error| panic!("redirect = \"{value}\" loads: {error:?}"));
+            let sent: Vec<Option<i32>> = config
+                .generate_config_messages()
+                .expect("the messages of the configuration")
+                .into_iter()
+                .filter_map(|message| match message.content.request_type {
+                    Some(
+                        RequestType::AddHttpFrontend(front)
+                        | RequestType::AddHttpFrontendWithSilentClose(front)
+                        | RequestType::AddHttpFrontendWithAnswer(front),
+                    ) => Some(front.redirect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [Some(expected as i32)], "redirect = \"{value}\"");
+        }
+        assert!(matches!(
+            parse_redirect_policy("permanent-redirect"),
+            Err(ConfigError::InvalidRedirectPolicy(value)) if value == "permanent-redirect"
         ));
     }
 

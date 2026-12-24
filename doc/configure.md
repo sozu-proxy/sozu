@@ -5129,6 +5129,8 @@ e.g. an API endpoint relocation. Pick `found` (302) for short-lived forwards
 (login flows, A/B-testing gates). `redirect = "unauthorized"` returns 401
 unconditionally — useful for blanket deny-by-default frontends that still want
 to surface a login prompt with the cluster's `www_authenticate` realm.
+`--redirect`, on `sozu frontend http add` and `sozu frontend https add`, takes
+the values of `redirect`.
 
 `redirect = "silent_close"` refuses the request without sending any response,
 the equivalent of nginx's `return 444`: on an HTTP/1.x frontend Sōzu closes the

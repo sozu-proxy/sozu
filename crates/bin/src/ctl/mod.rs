@@ -75,6 +75,8 @@ pub enum CtlError {
     LoadCertificate(CertificateError),
     #[error("wrong input to create listener")]
     CreateListener(ConfigError),
+    #[error("wrong input to create frontend: {0}")]
+    CreateFrontend(ConfigError),
     #[error("domain can not be empty")]
     NeedClusterDomain,
     #[error("wrong response from Sōzu: {0:?}")]

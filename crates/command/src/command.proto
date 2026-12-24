@@ -1369,7 +1369,8 @@ enum RedirectPolicy {
     ANSWER = 6;
 }
 
-// Scheme to use when building the `Location` header for a permanent redirect.
+// Scheme to use when building the `Location` header of a redirect (PERMANENT,
+// FOUND or PERMANENT_REDIRECT).
 // USE_SAME preserves the request scheme (default), USE_HTTP forces `http://`,
 // USE_HTTPS forces `https://`.
 enum RedirectScheme {
@@ -1458,10 +1459,10 @@ message RequestHttpFrontend {
     // `Authorization: Basic <user:pass>` header whose hash matches one of
     // `cluster.authorized_hashes`. Default: false.
     optional bool required_auth = 9;
-    // Scheme to use when emitting a 301 `Location` header. Default `USE_SAME`
-    // (preserve the request scheme).
+    // Scheme to use when emitting the `Location` header of a 301, 302 or 308.
+    // Default `USE_SAME` (preserve the request scheme).
     optional RedirectScheme redirect_scheme = 10 [default = USE_SAME];
-    // Optional template applied when emitting a permanent redirect. Supports
+    // Optional template applied when emitting a 301, 302 or 308. Supports
     // `%REDIRECT_LOCATION` and the variables documented in `doc/configure.md`.
     optional string redirect_template = 11;
     // Rewrite host template. Supports `$HOST[n]` / `$PATH[n]` placeholders

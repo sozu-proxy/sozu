@@ -7,7 +7,8 @@ use sozu_command_lib::{
     },
     config::{
         ForwardedHeadersMode, HEALTH_CHECK_MAX_HEADER_BYTES, ListenerBuilder,
-        parse_http_status_range, validate_health_check_config, validate_health_check_header_values,
+        parse_http_status_range, parse_redirect_policy, parse_redirect_scheme,
+        validate_health_check_config, validate_health_check_header_values,
     },
     logging::eprint_line,
     proto::command::{
@@ -2001,9 +2002,8 @@ fn find_cluster_configuration(content_type: ContentType, cluster_id: &str) -> Op
 /// `RequestType::AddHttpFrontend` and `RequestType::AddHttpsFrontend` so
 /// the two `frontend {http,https} add` paths stay in lock-step.
 ///
-/// Validates each policy field up front and returns a typed
-/// [`CtlError::ArgsNeeded`] on a malformed input rather than letting a
-/// silent default reach the worker.
+/// Validates each policy field up front and refuses a malformed input rather
+/// than letting a silent default reach the worker.
 fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, CtlError> {
     let HttpFrontendCmd::Add {
         hostname,
@@ -2039,25 +2039,12 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         ));
     };
 
-    // Map `--redirect <forward|permanent|unauthorized|silent_close|answer>` onto
-    // the proto enum. Unknown / mistyped value surfaces a typed error here.
-    let redirect_proto = match redirect.as_deref() {
-        None => None,
-        Some(s) => Some(match s.to_ascii_lowercase().as_str() {
-            "forward" => sozu_command_lib::proto::command::RedirectPolicy::Forward as i32,
-            "permanent" => sozu_command_lib::proto::command::RedirectPolicy::Permanent as i32,
-            "unauthorized" => sozu_command_lib::proto::command::RedirectPolicy::Unauthorized as i32,
-            "silent_close" => sozu_command_lib::proto::command::RedirectPolicy::SilentClose as i32,
-            "answer" => sozu_command_lib::proto::command::RedirectPolicy::Answer as i32,
-            other => {
-                return Err(CtlError::ArgsNeeded(
-                    "redirect in {forward, permanent, unauthorized, silent_close, answer}"
-                        .to_owned(),
-                    format!("got --redirect={other:?}"),
-                ));
-            }
-        }),
-    };
+    let redirect_proto = redirect
+        .as_deref()
+        .map(parse_redirect_policy)
+        .transpose()
+        .map_err(CtlError::CreateFrontend)?
+        .map(|policy| policy as i32);
 
     // `--redirect answer` and `--answer-status` go together
     // (sozu-proxy/sozu#1962), with the rule the main process and the workers
@@ -2071,26 +2058,12 @@ fn build_http_frontend_add(cmd: HttpFrontendCmd) -> Result<RequestHttpFrontend, 
         },
     )?;
 
-    let redirect_scheme_proto = match redirect_scheme.as_deref() {
-        None => None,
-        Some(s) => Some(match s.to_ascii_lowercase().as_str() {
-            "use-same" | "use_same" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseSame as i32
-            }
-            "use-http" | "use_http" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseHttp as i32
-            }
-            "use-https" | "use_https" => {
-                sozu_command_lib::proto::command::RedirectScheme::UseHttps as i32
-            }
-            other => {
-                return Err(CtlError::ArgsNeeded(
-                    "redirect-scheme in {use-same, use-http, use-https}".to_owned(),
-                    format!("got --redirect-scheme={other:?}"),
-                ));
-            }
-        }),
-    };
+    let redirect_scheme_proto = redirect_scheme
+        .as_deref()
+        .map(parse_redirect_scheme)
+        .transpose()
+        .map_err(CtlError::CreateFrontend)?
+        .map(|scheme| scheme as i32);
 
     if let Some(port) = rewrite_port
         && (port == 0 || port > u16::MAX as u32)
@@ -2998,6 +2971,63 @@ mod match_header_cli_tests {
                 "{args:?} must be refused"
             );
         }
+    }
+
+    /// `--redirect` takes the values of the file, in any case, and refuses the
+    /// others with the message of the file.
+    ///
+    /// TO SEE THIS RED: remove the arms `found` and `permanent_redirect` from
+    /// `parse_redirect_policy` (`crates/command/src/config.rs`). Measured:
+    /// `--redirect found: CreateFrontend(InvalidRedirectPolicy("found"))`.
+    #[test]
+    fn the_redirect_flag_takes_the_values_of_the_file() {
+        use clap::Parser;
+        use sozu_command_lib::proto::command::{RedirectPolicy, RedirectScheme};
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: HttpFrontendCmd,
+        }
+        let build = |policy: &str, scheme: &str| {
+            let Wrapper { cmd } = Wrapper::try_parse_from([
+                "frontend",
+                "add",
+                "--address",
+                "127.0.0.1:8080",
+                "--hostname",
+                "example.com",
+                "--redirect",
+                policy,
+                "--redirect-scheme",
+                scheme,
+                "deny",
+            ])
+            .expect("the flags must parse");
+            build_http_frontend_add(cmd)
+        };
+
+        for (value, policy) in [
+            ("permanent", RedirectPolicy::Permanent),
+            ("found", RedirectPolicy::Found),
+            ("Permanent_Redirect", RedirectPolicy::PermanentRedirect),
+        ] {
+            let front = build(value, "use-https")
+                .unwrap_or_else(|error| panic!("--redirect {value}: {error:?}"));
+            assert_eq!(front.redirect, Some(policy as i32));
+            assert_eq!(front.redirect_scheme, Some(RedirectScheme::UseHttps as i32));
+        }
+        let refused = |policy, scheme| build(policy, scheme).expect_err("refused").to_string();
+        let error = refused("fund", "use-https");
+        assert!(
+            error.contains("'fund'") && error.contains("\"found\""),
+            "the error names the value and the accepted ones, got: {error}"
+        );
+        let error = refused("found", "https");
+        assert!(
+            error.contains("'https'") && error.contains("use-https"),
+            "the error names the value and the accepted ones, got: {error}"
+        );
     }
 
     fn parse(raw: &[&str]) -> Result<Vec<HeaderPredicate>, CtlError> {
