@@ -1189,7 +1189,7 @@ mod order_tests {
 
     use super::{tests::frontend, *};
     use crate::command::{
-        requests::{load_state, load_static_config, worker_request},
+        requests::{begin_stop, load_state, load_static_config, worker_request},
         server::{CommandHub, PausedCommandHub, tests::read_gauge},
         sessions::extract_messages,
         system::{
@@ -1447,6 +1447,30 @@ mod order_tests {
             answer.message,
             "0: OK, 1: , 2 of 4 workers did not answer in time"
         );
+    }
+
+    /// A worker hangs. It answers neither the hard stop nor an order that a client sends
+    /// after it, and the main process ends when the time of the stop is over, before that
+    /// of the order. The client is told so before its connection closes.
+    ///
+    /// TO SEE THIS RED: delete the call of `CommandHub::answer_orders_in_flight` in
+    /// `CommandHub::finish_stop` (`crates/bin/src/command/server.rs`). The last thing the
+    /// client hears is then that its order is in progress.
+    #[test]
+    fn an_order_in_flight_is_answered_when_the_main_process_stops() {
+        let mut main = Supervised::with_workers(1);
+        begin_stop(&mut main.hub.server, None, true);
+        main.wait(TIMEOUT / 2);
+        main.order(add("a.example.com"));
+        main.wait(TIMEOUT / 2 + TICK);
+
+        let answer = main.last_answer();
+        assert_eq!(answer.status, ResponseStatus::Failure as i32);
+        assert_eq!(
+            answer.message,
+            "The main process stops before every worker answered"
+        );
+        assert!(!main.hub.run(), "the main process stops for good");
     }
 
     /// The verdict on a live order: undone as soon as every worker refused it,

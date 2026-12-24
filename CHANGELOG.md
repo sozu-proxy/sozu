@@ -145,6 +145,12 @@
 
 - A `wss` session closes as soon as its backend leaves, also when the client had no room for the `101` at first and nobody spoke since. Sōzu went on waiting for room that the client already had, so the session, and the connection of the client, stayed open until they timed out. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:orders-of-a-stopping-main -->
+
+### Fixed
+
+- A client whose order is still in progress when Sōzu stops gets an answer. The main process ends without the answers that its workers still owe: to an order that reached the last worker as it exited, at the end of `sozu shutdown` for example, or to one that a frozen worker holds. It closed the connection of the client without a word. It now says that the order failed, because the main process stops before every worker answered.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

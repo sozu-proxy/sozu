@@ -138,6 +138,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "A client whose order is in flight when the main process stops gets an answer too"
+tests = []
+gap = "The initial state closed its connection without a word. `an_order_in_flight_is_answered_when_the_main_process_stops` came with the fix."
+
+[[behaviour]]
 name = "`status` and `READY=1` describe what the workers really do"
 tests = [
   "sozu::command::requests::status_tests::*",
