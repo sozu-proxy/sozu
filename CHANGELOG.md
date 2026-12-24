@@ -377,6 +377,12 @@
 
 - An HTTP/2 client that goes on sending the body of a request Sōzu has already answered keeps its connection, however small its frames are. Sōzu reads the rest of such a body and drops it. When about 5,000 of its frames were waiting to be read at once, Sōzu took the work for an infinite loop, counted it in `http.infinite_loop.error` and closed the connection, with the client's other requests on it. The DATA frames it reads now count as progress, as the bytes it forwards already did: the session pauses, which `http.mux.loop_budget_yield` counts, lets the others run, and goes on.
 
+<!-- changelog-slot:early-response-during-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/1.1 client that is still sending its request when the backend answers it receives the whole response from a worker that is stopping too. After such a response Sōzu closes its side only, and reads what the client still sends for a while: closed at once, the connection answers those bytes with a reset, which destroys what the client has not read yet. During a soft stop, that of an upgrade included, Sōzu closed at once, and an upload refused early could lose most of the page that says why. The requests that end on an HTTP/1.1 connection during a soft stop are now logged as complete, and counted in `http.e2e.http11`, instead of as cut by the close of their session.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

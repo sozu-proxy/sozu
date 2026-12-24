@@ -1234,7 +1234,8 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   announces `Connection: close` only while the backend response headers are
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
   forwarded as received), and `ConnectionH1::handle_write` closes the
-  frontend once that response is sent. A client that stops reading it does not
+  frontend once that response is sent, with a linger when the client is still
+  sending its request, as for any early response. A client that stops reading it does not
   hold the worker: `front_timeout` closes the session, and
   `Mux::drive_frontend_shutdown_io`, which offers the client its response again
   on every call, does not move that deadline when the client takes nothing.

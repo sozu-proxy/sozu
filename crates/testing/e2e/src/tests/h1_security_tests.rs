@@ -1872,50 +1872,14 @@ const LINGER_UPLOAD_REST: usize = 2 * 1024 * 1024;
 /// sozu's socket when sozu closes.
 const LINGER_RESPONSE_BODY: usize = 1024 * 1024;
 
-/// The client keeps sending the body while it reads an early, complete
-/// response. RFC 9112 §9.6: a server that closes while the client may still
-/// be sending must half-close and keep reading for a while, or the reset its
-/// close provokes can destroy the response before the client reads it.
-fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
-    let label = "EARLY-RESPONSE-LINGER";
-    let front_address = create_local_address();
-
-    let (config, listeners, state) = Worker::empty_config();
-    let (mut worker, mut backends) =
-        setup_sync_test(label, config, listeners, state, front_address, 1, false);
-    let mut backend = backends.pop().unwrap();
-    backend.connect();
-
-    let first_part = "0123456789";
-    let head = format!(
-        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-        first_part.len() + LINGER_UPLOAD_REST
-    );
-    let mut stream = raw_connect(front_address);
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .write_all(format!("{head}{first_part}").as_bytes())
-        .expect("write the request head and the start of its body");
-
-    if !backend_accepts_within(&mut backend, 0, Duration::from_secs(2)) {
-        println!("{label}: the upload never reached the backend");
-        worker.soft_stop();
-        worker.wait_for_server_stop();
-        return State::Fail;
-    }
-    let upload = backend_drain(&mut backend, 0, Duration::from_millis(300));
-    if !upload.contains("POST /upload HTTP/1.1") {
-        println!("{label}: the backend did not receive the upload head: {upload:?}");
-        worker.soft_stop();
-        worker.wait_for_server_stop();
-        return State::Fail;
-    }
-
+/// The backend of an upload that has begun answers it early; the client keeps
+/// sending the body while it reads the response, up to the end of its
+/// connection. Returns what it received, and how the connection ended.
+fn answer_early_and_go_on_with_the_upload(
+    label: &str,
+    backend: &mut SyncBackend,
+    mut stream: TcpStream,
+) -> (Vec<u8>, std::io::Result<()>) {
     // The early, complete, keep-alive response, written whole by its own
     // thread: sozu takes it only as fast as the client reads.
     let mut upstream = backend
@@ -1991,6 +1955,54 @@ fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
         "{label}: sent {sent} of {LINGER_UPLOAD_REST} body bytes (write error: {write_error:?}), backend response written: {response_written:?}, received {} bytes, end: {end:?}",
         received.len()
     );
+    (received, end)
+}
+
+/// The client keeps sending the body while it reads an early, complete
+/// response. RFC 9112 §9.6: a server that closes while the client may still
+/// be sending must half-close and keep reading for a while, or the reset its
+/// close provokes can destroy the response before the client reads it.
+fn try_h1_early_response_survives_the_rest_of_the_upload() -> State {
+    let label = "EARLY-RESPONSE-LINGER";
+    let front_address = create_local_address();
+
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test(label, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let first_part = "0123456789";
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        first_part.len() + LINGER_UPLOAD_REST
+    );
+    let mut stream = raw_connect(front_address);
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(format!("{head}{first_part}").as_bytes())
+        .expect("write the request head and the start of its body");
+
+    if !backend_accepts_within(&mut backend, 0, Duration::from_secs(2)) {
+        println!("{label}: the upload never reached the backend");
+        worker.soft_stop();
+        worker.wait_for_server_stop();
+        return State::Fail;
+    }
+    let upload = backend_drain(&mut backend, 0, Duration::from_millis(300));
+    if !upload.contains("POST /upload HTTP/1.1") {
+        println!("{label}: the backend did not receive the upload head: {upload:?}");
+        worker.soft_stop();
+        worker.wait_for_server_stop();
+        return State::Fail;
+    }
+
+    let (received, end) = answer_early_and_go_on_with_the_upload(label, &mut backend, stream);
 
     worker.soft_stop();
     worker.wait_for_server_stop();
@@ -2026,6 +2038,66 @@ fn test_h1_early_response_survives_the_rest_of_the_upload() {
             3,
             "H1: an early response reaches a client that keeps sending its body",
             try_h1_early_response_survives_the_rest_of_the_upload,
+        ),
+        State::Success,
+    );
+}
+
+/// The same exchange with a worker that is asked to stop before the backend
+/// answers. The client was cut with a reset as soon as Sōzu had written the
+/// response, part of which it had not read yet.
+///
+/// TO SEE THIS RED: in `ConnectionH1::handle_write`
+/// (`crates/lib/src/protocol/mux/h1.rs`), take the `closing-context` exit
+/// whenever the stream is closing.
+fn try_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() -> State {
+    let label = "EARLY-RESPONSE-DRAIN";
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let (mut worker, mut backends) =
+        setup_sync_test(label, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+
+    let mut stream = raw_connect(front_address);
+    let timeout = Some(Duration::from_secs(5));
+    stream.set_write_timeout(timeout).unwrap();
+    stream.set_read_timeout(timeout).unwrap();
+    let start = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\nstart",
+        "start".len() + LINGER_UPLOAD_REST
+    );
+    stream.write_all(start.as_bytes()).unwrap();
+    let begun = backend_accepts_within(&mut backend, 0, Duration::from_secs(2))
+        && backend_drain(&mut backend, 0, Duration::from_millis(300)).ends_with("start");
+    assert!(begun, "the backend must get the start of the upload");
+
+    worker.soft_stop();
+    // Two ticks of the drain: the session knows that it must close.
+    thread::sleep(Duration::from_millis(200));
+    let (received, end) = answer_early_and_go_on_with_the_upload(label, &mut backend, stream);
+    worker.wait_for_server_stop();
+
+    let text = String::from_utf8_lossy(&received);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    if text.starts_with("HTTP/1.1 413") && body.len() == LINGER_RESPONSE_BODY && end.is_ok() {
+        State::Success
+    } else {
+        println!(
+            "{label}: {} of the {LINGER_RESPONSE_BODY} octets, end: {end:?}",
+            body.len()
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: an early response reaches a client that keeps sending its body to a worker that stops",
+            try_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop,
         ),
         State::Success,
     );

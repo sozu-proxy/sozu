@@ -13,11 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kawa::{
-    edit::edit_response_head,
-    h1::framing,
-    response::{holds_interim_head, holds_whole_response},
-};
+use kawa::{edit::edit_response_head, h1::framing, response::holds_whole_response};
 use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready};
 
@@ -1421,15 +1417,23 @@ impl ConnectionH1 {
             match self.position {
                 Position::Client(..) => self.readiness.interest.insert(Ready::READABLE),
                 Position::Server => {
-                    // A drain closes behind the response, not behind an
-                    // interim head: the backend still owes the response, and
-                    // the client may owe the body a 100 asks for. Unless the
-                    // backend is gone: nothing more will come, and the request
-                    // is logged once, by the interim arm below if it closed
-                    // the session first, by `Mux::close` otherwise.
-                    if stream.context.closing
-                        && !(stream.linked_token().is_some() && holds_interim_head(&stream.back))
-                    {
+                    // The arms below that close mark the stream closing. A
+                    // TLS close then waits for `close_notify` to be flushed,
+                    // and `writable` runs again: that pass has a request
+                    // already logged and counted, and only closes.
+                    let ended = stream.context.closing && self.close_notify_sent;
+                    // A drain marks the stream closing too, while its
+                    // response is on its way (`Mux::shutting_down_inner`).
+                    // That response ends as any other does, below: a client
+                    // still sending its request must not lose it to a reset.
+                    // Only a 101 closes here: it would hand the client to a
+                    // connection that is going away.
+                    let refused_upgrade = stream.context.closing
+                        && matches!(
+                            stream.back.detached.status_line,
+                            kawa::StatusLine::Response { code: 101, .. }
+                        );
+                    if ended || refused_upgrade {
                         return H1StepTarget::Close("closing-context");
                     }
                     let kawa = &mut stream.back;
@@ -1633,6 +1637,9 @@ impl ConnectionH1 {
                     // pooled: `ConnectionH1::end_stream` checks it, and a
                     // default answer leaves a request it never forwarded.
                     //
+                    // A drain keeps no connection either
+                    // (`HttpContext::closing`).
+                    //
                     // Pre: the decision is taken once, when the whole response
                     // has left, never while part of it is still queued.
                     debug_assert!(
@@ -1640,10 +1647,10 @@ impl ConnectionH1 {
                         "the keep-alive decision must follow a completely written response"
                     );
                     let request_complete = stream.front.is_terminated();
-                    let keep_alive = request_complete
-                        && stream.context.keep_alive_frontend
-                        && stream.context.keep_alive_backend;
-                    if keep_alive {
+                    let close_asked = stream.context.closing
+                        || !stream.context.keep_alive_frontend
+                        || !stream.context.keep_alive_backend;
+                    if request_complete && !close_asked {
                         self.timeout_deadline = now.checked_add(self.timeout_duration);
                         if let StreamState::Linked(token) = old_state {
                             endpoint.end_stream(token, stream_id, context);
@@ -1754,15 +1761,14 @@ impl ConnectionH1 {
                         }
                     } else {
                         // Pair: at least one side asked for the close, or
+                        // the worker drains, or
                         // the request was not received whole. A
                         // pipelined request already buffered is dropped with
                         // the connection, never answered on it; the client
                         // retries it on a new connection (RFC 9112 §9.3.2).
                         debug_assert!(
-                            !request_complete
-                                || !stream.context.keep_alive_frontend
-                                || !stream.context.keep_alive_backend,
-                            "the frontend closes only when one side asked to or the request is incomplete"
+                            !request_complete || close_asked,
+                            "the frontend closes only when one side asked to, the worker drains or the request is incomplete"
                         );
                         // A TLS close is deferred until `close_notify` is
                         // flushed, and `writable` runs again: mark the stream
@@ -1802,8 +1808,8 @@ impl ConnectionH1 {
                             endpoint.end_stream(token, stream_id, context);
                         }
                         let stream = &mut context.streams[stream_id];
-                        if stream.context.keep_alive_frontend && stream.context.keep_alive_backend {
-                            // Both sides wanted to keep it: only the
+                        if !close_asked {
+                            // Nobody asked for the close: only the
                             // incomplete request closes it.
                             debug_assert!(
                                 !request_complete,
@@ -5384,6 +5390,91 @@ mod tests {
                 frontend.readiness()
             );
         }
+    }
+
+    /// One H1 frontend whose stream a drain has marked closing, with
+    /// `response` read whole from a backend that is gone. Runs two write
+    /// passes, a TLS close needing both (`PendingCloseNotifySocket`), and
+    /// returns their results.
+    fn two_write_passes_of_a_drained_response(response: &[u8]) -> [MuxResult; 2] {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+        let mut context = test_context(&pool);
+        context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("the test pool must hand out stream buffers");
+        let (socket, _peer) = connected_socket();
+        let mut frontend = Connection::new_h1_server(
+            Ulid::generate(),
+            PendingCloseNotifySocket {
+                stream: socket,
+                closing: false,
+            },
+            Duration::from_secs(60),
+        );
+        if let Connection::H1(server) = &mut frontend {
+            server.stream = Some(0);
+        }
+        let stream = &mut context.streams[0];
+        stream.state = StreamState::Unlinked;
+        stream.context.closing = true;
+        stream.context.keep_alive_frontend = true;
+        stream.context.upgrade_requested = true;
+        stream.front.parsing_phase = kawa::ParsingPhase::Terminated;
+        stream.metrics.service_start();
+        stream.back.storage.space()[..response.len()].copy_from_slice(response);
+        stream.back.storage.fill(response.len());
+        kawa::h1::parse(&mut stream.back, &mut kawa::h1::NoCallbacks);
+        assert!(
+            stream.back.is_terminated(),
+            "premise: the response is whole"
+        );
+
+        let mut router = Router::new(Duration::from_secs(10), Duration::from_secs(10));
+        [(); 2].map(|()| {
+            frontend.readiness_mut().event.insert(Ready::WRITABLE);
+            frontend.writable(&mut context, EndpointClient(&mut router))
+        })
+    }
+
+    /// A drain marks the stream closing before its response has left. That
+    /// response is completed as any other is, on the first pass, and once: the
+    /// pass a deferred TLS close brings after it only closes.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, take the
+    /// `closing-context` exit whenever the stream is closing: the request is
+    /// never logged as complete. Never take it: it is logged twice.
+    #[test]
+    fn a_drained_response_is_completed_once() {
+        let output = crate::capture_test_logs(|| {
+            let passes = two_write_passes_of_a_drained_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            );
+            assert!(
+                matches!(passes, [MuxResult::Continue, MuxResult::CloseSession]),
+                "the close waits for `close_notify`, then the drain keeps no connection: {passes:?}"
+            );
+        });
+        assert_eq!(
+            output.matches("H1::Complete").count(),
+            1,
+            "one response, one log: {output}"
+        );
+    }
+
+    /// A 101 that comes during a drain closes the connection instead of
+    /// handing it to a `Pipe`.
+    ///
+    /// TO SEE THIS RED: drop `refused_upgrade` from
+    /// `ConnectionH1::handle_write`: the first pass answers `Upgrade`.
+    #[test]
+    fn a_drain_refuses_an_upgrade() {
+        let passes = two_write_passes_of_a_drained_response(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+        );
+        assert!(
+            matches!(passes, [MuxResult::Continue, MuxResult::CloseSession]),
+            "the client must not be handed to a connection that goes away: {passes:?}"
+        );
     }
 
     /// Once `writable` decided to close after a response, a deferred TLS

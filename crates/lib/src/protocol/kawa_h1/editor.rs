@@ -2271,7 +2271,8 @@ impl HttpContext {
         // (`may_end_too_early`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
-        // response too (`ConnectionH1::handle_write` tests `closing` first), in
+        // response too (`ConnectionH1::handle_write` keeps none once `closing`
+        // is set), in
         // HTTP/1.1 as in HTTP/1.0, and announces it the same way. Either
         // close merges the response's `Connection` options, Sōzu's own only
         // since `strip_connection_nominated_fields`, into one line ending in

@@ -9634,6 +9634,65 @@ mod tests {
         }
     }
 
+    /// A drain ends an exchange as any other close does. When the backend
+    /// answered an upload before its end, the client is still sending: a
+    /// connection closed at once answers those bytes with a reset, which
+    /// destroys what the client has not read of its response.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), take the `closing-context` exit
+    /// whenever the stream is closing. The pass that writes the response
+    /// closes the session.
+    #[test]
+    fn a_drain_lingers_behind_an_early_response() {
+        use std::io::Read;
+
+        const ANSWER: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let upload = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n";
+        let slots = read_h2_requests(&mut mux, &mut client, upload, 1);
+        let backend = Token(1);
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slots[0], backend);
+        mux.update_readiness(Token(0), Ready::WRITABLE);
+        serve(&mut mux);
+
+        assert!(!mux.shutting_down(), "the response is still owed");
+        assert!(
+            mux.context.streams[0].context.closing,
+            "premise: the drain marks the stream"
+        );
+        deliver(&mut mux, backend, &mut back_peer, ANSWER);
+        serve(&mut mux);
+        assert!(
+            matches!(&mux.frontend, Connection::H1(h1) if h1.is_lingering()),
+            "the client has not sent its whole request: {:?}",
+            mux.frontend
+        );
+
+        // The client sends more of its body, then reads its response.
+        deliver(&mut mux, Token(0), &mut client, b"0123456789");
+        serve(&mut mux);
+        assert!(!mux.shutting_down(), "the client may still be sending");
+        let mut received = Vec::new();
+        client
+            .set_nonblocking(false)
+            .and_then(|()| client.set_read_timeout(Some(Duration::from_secs(5))))
+            .and_then(|()| client.read_to_end(&mut received))
+            .expect("the client must read its response to the end, not a reset");
+        let received = String::from_utf8_lossy(&received);
+        assert!(
+            received.starts_with("HTTP/1.1 413 ")
+                && received.contains("\r\nConnection: close\r\n")
+                && received.ends_with("\r\n\r\nno"),
+            "the client must have its response whole: {received:?}"
+        );
+    }
+
     /// `request_timeout` of the frontends of the next three tests.
     const STAGED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 

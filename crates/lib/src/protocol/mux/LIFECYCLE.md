@@ -2550,9 +2550,8 @@ response is over asks `kawa::response::holds_whole_response`, which excludes one
 - `ConnectionH1::end_stream` pools a backend connection only after the final
   response. Pooled behind an interim head, the connection still owed that
   response, which then answered the next request of the session.
-- `ConnectionH1::handle_write` takes the `closing-context` exit a drain asks for
-  behind the final response, not behind an interim head whose stream is still
-  linked.
+- `ConnectionH1::handle_write` closes the connection of a drain behind the final
+  response, not behind an interim head whose stream is still linked.
 - `Mux::timeout_inner` counts a stream whose backend sent only an interim head
   as still waiting for it, and passive detection as one the backend owes a
   response. The bytes of that head may be out of `Stream::back` and still in
@@ -2705,13 +2704,25 @@ The close sets `stream.context.closing`, as every close this branch takes does:
 a TLS close is deferred until `close_notify` is flushed and `writable` runs
 again, and that pass then takes the `closing-context` exit instead of
 completing the response a second time — which logged the request twice and
-re-took the keep-alive decision after `close_notify`. Each close for an
+re-took the keep-alive decision after `close_notify`. A drain sets the same flag
+before the response has left (`Mux::shutting_down_inner`), so the flag alone
+does not take that exit: `ConnectionH1::close_notify_sent` tells the two apart.
+The response of a drained stream takes this branch, which keeps no connection
+then, and lingers when its request is incomplete. Taken for it, the exit closed
+at once, and the reset destroyed what an uploading client had not read of its
+response; it also left the request to `Mux::close`, which logged it as a
+`session close`. Only a 101 still takes it during a drain, since it cannot be
+handed to a `Pipe`. Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
-`test_h1_early_response_mid_chunked_upload` and
-`test_h1_early_response_survives_the_rest_of_the_upload`, and the unit
+`test_h1_early_response_mid_chunked_upload`,
+`test_h1_early_response_survives_the_rest_of_the_upload` and
+`test_h1_early_response_survives_the_rest_of_the_upload_during_a_soft_stop`, and the unit
 `a_backend_that_answered_before_the_whole_request_is_not_pooled`,
 `a_deferred_tls_close_completes_the_response_once`,
+`a_drained_response_is_completed_once`,
+`a_drain_refuses_an_upgrade`,
+`a_drain_lingers_behind_an_early_response`,
 `a_lingering_close_half_closes_then_drains_to_the_client_eof`,
 `a_lingering_close_stops_at_its_byte_budget_and_its_deadline`,
 `a_linger_started_by_a_timeout_write_keeps_its_own_deadline`,
