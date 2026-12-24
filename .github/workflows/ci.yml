@@ -462,6 +462,12 @@ jobs:
   # build plus 139 benchmarks in about 26 min.
   criterion:
     name: Criterion (${{ matrix.provider }})
+    # The benches take 165 of the 390 machine minutes of a run on the
+    # self-hosted pool, and no number they print is compared with a threshold.
+    # They and the jobs that only serve them therefore run on a push to `main`
+    # or of a tag, not where a merge waits for the result. `build-sozu` runs
+    # everywhere: it is the only release build with each crypto provider.
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 60
     strategy:
@@ -1351,6 +1357,7 @@ jobs:
   # └──────────────────────────────────────────────────────────────┘
   build-bombardier:
     name: Build bombardier
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Clone bombardier
@@ -1375,6 +1382,7 @@ jobs:
 
   build-lagging_server:
     name: Build lagging_server
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install rust 1.98.0
@@ -1402,6 +1410,7 @@ jobs:
 
   build-bench-logger:
     name: Build bench_logger
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     steps:
       - name: Install system dependencies
@@ -1491,6 +1500,7 @@ jobs:
 
   bench-bombardier:
     name: Bombardier bench (${{ matrix.provider }})
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-sozu, build-bombardier, build-lagging_server]
     strategy:
@@ -1584,6 +1594,7 @@ jobs:
 
   bench-logs:
     name: Bench logger
+    if: ${{ github.event_name == 'push' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     needs: [pipeline, build-bench-logger]
     # No Rust toolchain, no cargo cache and no `sozu` build in this job, deliberately.
