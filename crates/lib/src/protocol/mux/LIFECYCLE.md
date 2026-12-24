@@ -427,7 +427,13 @@ from `Mux::ready`. Termination may be triggered by:
   open stream's response buffer, `Mux::wait_for_client_at_loop_limit` keeps
   the session and waits for its next writable event
   ([#1819](https://github.com/sozu-proxy/sozu/issues/1819)).
-- Timeout (`Mux::timeout`, `mod.rs`).
+- Timeout (`Mux::timeout`, `mod.rs`). What is still owed to the client then goes
+  first: over TLS, a `close_notify` at least. No event of a socket asks for that
+  write, so the deadline leaves a mark (`MuxTimeouts::is_over`), on which
+  `Mux::needs_ready_pass` asks for a pass, and that pass closes the session once
+  nothing is left. Without it, an idle HTTP/2 client over TLS heard the
+  `close_notify` one timeout late, and the end of the connection two. Pinned by
+  `an_idle_h2_client_over_tls_leaves_when_its_time_is_over` (`mod.rs`).
 - Graceful shutdown initiated by the server (`Mux::shutting_down`,
   `mod.rs`).
 

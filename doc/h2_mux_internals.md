@@ -1909,7 +1909,8 @@ H2 stream state, GOAWAY sequencing, and rustls buffering interact:
   a final writable phase when the frontend still has TLS data or GOAWAY bytes
   buffered, unless the client is gone (`Mux::client_is_gone`) or the frontend
   lingers, its write side shut. On TLS frontends it first asks rustls to
-  generate `close_notify`.
+  generate `close_notify`. After a deadline that phase needs a pass of its own,
+  which `MuxTimeouts::is_over` asks for: no event of a socket announces it.
 - `Mux::drive_frontend_shutdown_io()` actively runs both `readable()` and
   `writable()` during worker drain. This matters because graceful H2 shutdown
   may require one more read to observe peer EOF / END_STREAM and one more write

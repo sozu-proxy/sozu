@@ -199,6 +199,12 @@
 
 - A client has `request_timeout` for its first request since it connected, as the documentation says, behind a PROXY protocol header (`expect_proxy`) and on an HTTP listener that looks for HTTP/2 (`h2c_prior_knowledge`) too. There, that time began again once the header was read, or once the first bytes told HTTP/1.1 from HTTP/2, so a slow client could take up to twice what the listener gives.
 
+<!-- changelog-slot:idle-h2-over-tls -->
+
+### Fixed
+
+- An idle HTTP/2 client over TLS leaves when its time is over. Sōzu heard the deadline, `request_timeout` before the first request and `front_timeout` behind it, but wrote its `close_notify` one timeout later and closed the connection one more timeout later. Each idle client kept its connection, and its place in `max_connections`, for three times what the listener gives: three minutes with the default `front_timeout`. HTTP/2 without TLS and HTTP/1.1 are not concerned.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

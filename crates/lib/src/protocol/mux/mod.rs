@@ -1916,6 +1916,9 @@ pub struct MuxTimeouts {
     /// whether the client took anything while it ran
     /// (`Mux::client_stopped_reading`).
     frontend_mark: (Option<Instant>, Option<usize>),
+    /// A deadline closed the session, which stays open only until its last bytes
+    /// are out (`Mux::delay_close_for_frontend_flush`).
+    is_over: bool,
 }
 
 impl MuxTimeouts {
@@ -1924,6 +1927,7 @@ impl MuxTimeouts {
             frontend,
             backends: InlineTokenMap::new(),
             frontend_mark: (None, None),
+            is_over: false,
         }
     }
 }
@@ -2626,12 +2630,13 @@ impl<
     /// Whether the last `Mux::timeout` left work that only `Mux::ready` can do and
     /// that no socket event will announce: a dial that failed, a request the
     /// timeout answered, whose frames still hold the frontend back, or a session
-    /// to close, whose client ended its stream and waits for nothing more. The
-    /// session answers `ProxySession::needs_ready_pass` with this, and
-    /// `Server::timeout` then runs the pass.
+    /// to close, whose time is over or whose client ended its stream and waits for
+    /// nothing more. The session answers `ProxySession::needs_ready_pass` with
+    /// this, and `Server::timeout` then runs the pass.
     pub fn needs_ready_pass(&self) -> bool {
         self.has_pending_backend_failure()
             || self.abandoned_request().is_some()
+            || self.timeouts.is_over
             || (self.frontend.readiness().event.is_hup() && !self.frontend_exchange_in_flight())
     }
 
@@ -4395,17 +4400,27 @@ impl<
                 // after every client hang-up. A HUP that comes from a
                 // half-close leaves the exchange in flight to be served
                 // (`Mux::frontend_exchange_in_flight`): the session closes
-                // here once its response is complete.
-                if self.frontend.readiness().event.is_hup()
+                // here once its response is complete. One that a deadline
+                // closed ends here too, behind its last bytes.
+                let end = if self.timeouts.is_over {
+                    Some("timeout")
+                } else if self.frontend.readiness().event.is_hup()
+                    && !self.frontend_exchange_in_flight()
+                {
+                    Some("frontend HUP")
+                } else {
+                    None
+                };
+                if let Some(reason) = end
                     && !self
                         .frontend
                         .has_pending_write_including_streams(&self.context)
-                    && !self.frontend_exchange_in_flight()
-                    && !self.delay_close_for_frontend_flush("frontend HUP")
+                    && !self.delay_close_for_frontend_flush(reason)
                 {
                     debug!(
-                        "{} Mux closing on frontend HUP: {:?}",
+                        "{} Mux closing on {}: {:?}",
                         log_context!(self),
+                        reason,
                         self.frontend
                     );
                     return SessionResult::Close;
@@ -5426,6 +5441,7 @@ impl<
                     token,
                     self.frontend
                 );
+                self.timeouts.is_over = true;
                 self.frontend.arm_timeout(self.context.now);
                 return StateResult::Continue;
             }
@@ -7894,11 +7910,12 @@ mod tests {
         }
 
         fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+            // What was buffered leaves with this write.
+            self.buffered = false;
             self.stream.socket_write(buf)
         }
 
         fn socket_write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> (usize, SocketResult) {
-            // What was buffered leaves with this write.
             self.buffered = false;
             self.stream.socket_write_vectored(bufs)
         }
@@ -9487,10 +9504,10 @@ mod tests {
     }
 
     /// A session over `frontend`, with no stream and no backend.
-    fn mux_over(
+    fn mux_over<Front: transport::Transport>(
         pool: &Rc<RefCell<Pool>>,
-        frontend: Connection<MeteredSocket>,
-    ) -> Mux<MeteredSocket, test_support::TestListener> {
+        frontend: Connection<Front>,
+    ) -> Mux<Front, test_support::TestListener> {
         Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
@@ -9552,7 +9569,9 @@ mod tests {
 
     /// Make the frontend deadline of `mux` one that has just passed, armed
     /// with what the client has taken so far.
-    fn front_timeout_elapsed(mux: &mut Mux<MeteredSocket, test_support::TestListener>) {
+    fn front_timeout_elapsed<Front: transport::Transport + std::fmt::Debug>(
+        mux: &mut Mux<Front, test_support::TestListener>,
+    ) {
         let deadline = Some(Instant::now() - Duration::from_millis(1));
         match &mut mux.frontend {
             Connection::H1(h1) => h1.timeout_deadline = deadline,
@@ -9802,8 +9821,8 @@ mod tests {
     }
 
     /// Give `mux` an event and let it run.
-    fn pass(
-        mux: &mut Mux<MeteredSocket, test_support::TestListener>,
+    fn pass<Front: transport::Transport + std::fmt::Debug>(
+        mux: &mut Mux<Front, test_support::TestListener>,
         token: Token,
         event: Ready,
     ) -> SessionResult {
@@ -9941,6 +9960,14 @@ mod tests {
             tls,
             held: 0,
         };
+        (h2_mux_past_its_preface_over(pool, socket), peer)
+    }
+
+    /// An H2 session past its preface, without any stream.
+    fn h2_mux_past_its_preface_over<Front: transport::Transport>(
+        pool: &Rc<RefCell<Pool>>,
+        socket: Front,
+    ) -> Mux<Front, test_support::TestListener> {
         let mut h2 = h2::H2Shell::new(
             Ulid::generate(),
             socket,
@@ -9957,7 +9984,7 @@ mod tests {
         )
         .expect("a pool with free buffers must yield an H2 connection");
         h2.core.state = H2State::Header;
-        (mux_over(pool, Connection::H2(h2)), peer)
+        mux_over(pool, Connection::H2(h2))
     }
 
     /// The same bound on an HTTP/2 connection, for the records TLS holds and,
@@ -9993,6 +10020,38 @@ mod tests {
                 "kept a client that takes nothing any more, tls: {tls}"
             );
         }
+    }
+
+    /// A session over TLS ends with a `close_notify`. An idle HTTP/2 client hears it
+    /// when its time is over, and the session closes behind it. No event of a socket
+    /// asks for that write, so the timeout asks for the pass that makes it: the session
+    /// used to stay for two more timeouts.
+    ///
+    /// TO SEE THIS RED: drop `self.timeouts.is_over` from `Mux::needs_ready_pass`, or
+    /// from the last check of the loop of `Mux::ready_inner`.
+    #[test]
+    fn an_idle_h2_client_over_tls_leaves_when_its_time_is_over() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (stream, _peer) = connected_socket();
+        let socket = BufferedTlsSocket {
+            stream,
+            buffered: false,
+        };
+        let mut mux = h2_mux_past_its_preface_over(&pool, socket);
+        front_timeout_elapsed(&mut mux);
+
+        let result = mux.timeout(Token(0), &mut SessionMetrics::new(None));
+        assert_eq!(result, StateResult::Continue, "a close_notify has to leave");
+        assert!(mux.needs_ready_pass(), "nothing else will wake the session");
+        assert_eq!(
+            pass(&mut mux, Token(0), Ready::EMPTY),
+            SessionResult::Close,
+            "nothing is left to say"
+        );
+        assert!(
+            !mux.frontend.socket_handler_mut().socket_wants_write(),
+            "the client has its close_notify"
+        );
     }
 
     /// The wheel may deliver a deadline early. The deadline stands, and so
