@@ -110,8 +110,8 @@ pub(crate) fn count_sibling_step() {
 /// same rule, since `BackendList` hands it one candidate per address, the
 /// representative [`outranks_at_address`] defines.
 ///
-/// Uses `std::hash::SipHasher13` indirectly via a tiny FNV-1a construction with
-/// an injected seed — fully reproducible, never `RandomState`.
+/// The hash is a seeded FNV-1a finished by [`splitmix64_finalize`]: the output of
+/// the hashers of `std` may change from one version of Rust to the next.
 fn hash_backend(seed: u64, key: u64, addr: &SocketAddr) -> u64 {
     let mut h = FnvHasher::with_seed(seed);
     h.write_u64(key);

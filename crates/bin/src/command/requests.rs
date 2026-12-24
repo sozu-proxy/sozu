@@ -4180,13 +4180,13 @@ fn validate_listener_request(request: &RequestType) -> Result<(), String> {
 /// `ConfigState` has no route-grammar check: `add_http_frontend` only converts
 /// the request (the sole failure being an out-of-range `position`), so a
 /// frontend whose hostname every worker's router refuses is still recorded by
-/// the main process. Once recorded it is authoritative — `SaveState` re-
-/// serialises it and every state replay re-injects it, and the replay path has
-/// no rollback at all. Running the worker's OWN insertion path here, against a
-/// disposable empty [`sozu_lib::router::Router`] and BEFORE
-/// `ConfigState::dispatch`, keeps the two in lockstep by construction (same
-/// binary, same code) and stops the poisoned entry at the door. This mirrors
-/// [`validate_listener_request`] (sozu#1301).
+/// the main process. It then goes to every worker, and `SaveState` serialises
+/// it, until the order ends, finds that no worker took it and reverts it.
+/// Running the worker's OWN insertion path here, against a disposable empty
+/// [`sozu_lib::router::Router`] and BEFORE `ConfigState::dispatch`, keeps the
+/// two in lockstep by construction (same binary, same code) and stops the
+/// poisoned entry at the door. This mirrors [`validate_listener_request`]
+/// (sozu#1301).
 ///
 /// The probe costs a `Router::new()` — two empty `Vec`s and a `TrieNode::root()`
 /// — plus exactly the work each worker would have done anyway, bounded by
@@ -5989,12 +5989,12 @@ fn load_state_from(
                     // sozu#1301: skip an unbuildable listener from the saved
                     // state without reserving its address, so a corrected
                     // reload can add it (mirrors the dispatch-failure skip).
-                    // sozu#1313: skip a frontend the workers' router refuses —
-                    // this replay path has NO rollback, so an entry dispatched
-                    // here stays in the main-process state for good and is re-
-                    // persisted by the next `SaveState`. `warn!`, not `debug!`:
-                    // an entry silently dropped from the state the operator
-                    // saved must be visible at the default log level.
+                    // sozu#1313: skip a frontend the workers' router refuses.
+                    // Dispatched, it would go to every worker, make the load
+                    // end in failure, and only then be reverted
+                    // (`revert_unacknowledged`). `warn!`, not `debug!`: an
+                    // entry silently dropped from the state the operator saved
+                    // must be visible at the default log level.
                     if let Some(request_type) = &request.content.request_type {
                         if let Err(reason) = validate_request(request_type, RequestOrigin::Replayed)
                         {

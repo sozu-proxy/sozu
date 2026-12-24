@@ -2573,19 +2573,17 @@ impl MethodRule {
 
 /// What to do with a request that matches a frontend.
 ///
-/// Three variants coexist today; the legacy two will retire once
-/// `HttpFrontend` itself carries the rich routing fields:
+/// [`Router::add_http_front_with_hsts_origin`] picks the variant from the
+/// [`HttpFrontend`]:
 ///
-/// - [`Route::ClusterId`] is the legacy "forward to this cluster" variant
-///   used by call sites that build routes directly from
-///   [`HttpFrontend::cluster_id`].
-/// - [`Route::Deny`] is the legacy "send 401" variant used when a frontend
-///   has no `cluster_id`.
-/// - [`Route::Frontend`] carries a richer [`Frontend`] decision (redirect
-///   policy, rewrite templates, header edits, auth gating). Once
-///   `HttpFrontend` carries the matching proto fields, `add_http_front`
-///   will build `Route::Frontend` directly and the two legacy variants
-///   above can retire.
+/// - [`Route::Frontend`] when the frontend sets a policy (redirect, rewrite,
+///   header edits, required authentication, HSTS, answer status) or tags.
+/// - [`Route::ClusterId`] when it only names a cluster.
+/// - [`Route::Deny`] when it sets nothing and names no cluster.
+///
+/// The last two stay so that a frontend without policy does not cost an
+/// `Rc<Frontend>`. A listener that gets an HSTS default promotes them (see
+/// [`Router::refresh_inheriting_hsts`]).
 ///
 /// `Eq`/`PartialEq` compare `Frontend` variants by `Rc` pointer identity to
 /// stay consistent with `Hash`/`Ord` on [`Rc`]; this is sufficient for the
@@ -2599,9 +2597,7 @@ pub enum Route {
     /// the cluster to which the frontend belongs
     ClusterId(ClusterId),
     /// rich routing decision carrying redirect, rewrite, header, and auth
-    /// configuration; supersedes the two legacy variants once the
-    /// in-memory frontend wiring is migrated to build `Route::Frontend`
-    /// directly.
+    /// configuration
     Frontend(Rc<Frontend>),
 }
 
@@ -3151,12 +3147,12 @@ impl Frontend {
     /// Build a [`Frontend`] from a domain/path rule pair and an
     /// [`HttpFrontend`] configuration.
     ///
-    /// The richer proto-level fields (`redirect`, `redirect_scheme`,
-    /// `redirect_template`, `rewrite_*`, `headers`, `required_auth`) are
-    /// not yet carried on `HttpFrontend`; until they are, this constructor
-    /// takes them as explicit arguments so the data flow is testable
-    /// today and the call sites in `add_http_front` only need a one-line
-    /// update once the fields are plumbed through.
+    /// The policy fields (`redirect`, `redirect_scheme`,
+    /// `redirect_template`, `rewrite_*`, `headers`, `required_auth`) come as
+    /// arguments of their own because `front` holds them as the protobuf
+    /// does: [`Router::add_http_front_with_hsts_origin`] resolves the enums,
+    /// the defaults and the port first. The tags, the HSTS policy and the
+    /// answer status are read from `front`.
     ///
     /// Coercions:
     /// - `redirect == UNAUTHORIZED` zeroes out rewrite/headers/auth — the
