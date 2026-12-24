@@ -160,12 +160,14 @@ services and do use them.
 `sozu config check` reads the two targets without opening them, so it creates
 no file and connects to no collector. It tells what the proxy will do at its
 start with a target that is not written as one (an unknown scheme, a `udp://`
-address that is not one), and with a `file://` path that is a directory or
-lies in a directory that does not exist: such a `log_target` is reported on
-the standard error and the configuration stays valid, because the proxy then
-logs to its standard output; such an `access_logs_target` is an error, because
-the proxy does not start. A file the proxy has no right to write, and a
-collector that does not answer, only show when the proxy starts.
+address that is not one, a `tcp://` target without a host or a port, a
+`unix://` path that is empty or too long for a socket), and with a `file://`
+path that is a directory or lies in a directory that does not exist: such a
+`log_target` is reported on the standard error and the configuration stays
+valid, because the proxy then logs to its standard output; such an
+`access_logs_target` is an error, because the proxy does not start. A file the
+proxy has no right to write, a host name that does not exist, and a collector
+that does not answer, only show when the proxy starts.
 
 If logs egress beyond Clever Cloud infrastructure, the per-session ULID plus
 peer IP plus SNI combination is a durable cross-system correlator — treat it

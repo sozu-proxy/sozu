@@ -212,6 +212,31 @@ fn config_check_refuses_an_access_log_no_account_can_create() {
     }
 }
 
+/// An access log sent to a collector named without its port stops the proxy at
+/// its start: `config check` refuses it, and says how to write it.
+///
+/// TO SEE THIS RED: in `parse_target` (`crates/command/src/logging/logs.rs`),
+/// take a `tcp://` target as it is. Measured: `config check accepted a
+/// collector without a port`.
+#[test]
+fn config_check_refuses_a_collector_without_a_port() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let config = write_config_with(directory.path(), "stdout", "tcp://collector");
+
+    let output = sozu(&config, &["config", "check"]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "config check accepted a collector without a port: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("tcp://collector") && stderr.contains("tcp://<host>:<port>"),
+        "the error names the target and its form, got: {stderr}"
+    );
+}
+
 /// A `log_target` the proxy cannot use does not stop it: its logs go to its
 /// standard output. `config check` says so and still finds the configuration
 /// valid.
