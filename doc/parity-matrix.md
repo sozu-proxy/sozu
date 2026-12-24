@@ -23,7 +23,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Hot upgrade](#hot-upgrade) | 7 | 106 | 40 |  |  |
 | [Command line](#command-line) | 9 | 49 | 13 |  |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
-| [`sozu-client`](#sozu-client) | 6 | 16 |  |  | 1 |
+| [`sozu-client`](#sozu-client) | 10 | 16 |  |  | 5 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
 | [Request routing](#request-routing) | 16 | 214 | 51 |  | 3 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1290 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1294 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -244,6 +244,10 @@ The asynchronous client of the command socket, used by the three connectors.
 | Every wait is bounded by the deadline of its request: connection, pool, write, answer<br><sub>`transport_deadline::test_*deadline*`</sub><br><sub>`transport_deadline::test_waiting_for_sozu_does_not_block_the_tokio_executor`</sub> | 8 |  |  |  |
 | A connection whose answer may still come is thrown away, never reused<br><sub>`transport_deadline::test_cancelled_request_*`</sub><br><sub>`transport_deadline::test_timed_out_connection_*`</sub><br><sub>`transport_deadline::test_unpooled_timeout_*`</sub> | 3 |  |  |  |
 | A connection in step is reused, and a burst of answers is read whole<br><sub>`transport_deadline::test_successful_requests_*`</sub><br><sub>`transport_deadline::test_response_burst_*`</sub> | 2 |  |  |  |
+| The last answer reaches its caller when the connection ends behind it, and a connection ended or in error serves no other request<br><sub>**Gap:** No test of the initial state. `connection_lifecycle::test_an_answer_*`, `test_a_connection_*` and `test_an_unknown_status_*` prove it since.</sub> |  |  |  |  |
+| A message that answers no request is never given as the answer to the next one<br><sub>**Gap:** No test of the initial state. `connection_lifecycle::test_a_message_that_answers_no_request_*` and `test_unpooled_client_does_not_use_*` prove it since.</sub> |  |  |  |  |
+| The client waits for Sōzu to listen, to answer and to read, and never spins<br><sub>**Gap:** No test of the initial state. `connection_lifecycle::test_connect_*` and `test_waiting_for_sozu_does_not_spin` prove it since.</sub> |  |  |  |  |
+| A batch reaches Sōzu as one file, which does not outlive its answer<br><sub>**Gap:** No test of the initial state. `connection_lifecycle::test_a_batch_*` proves it since.</sub> |  |  |  |  |
 | A refusal reaches the caller with the answer of Sōzu<br><sub>`failure_response::*`</sub> | 2 |  |  |  |
 | A 2.3 configuration goes through the client unchanged<br><sub>`config_2_3::*`</sub> | 1 |  |  |  |
 | A `command_socket` written relative to the configuration file is found<br><sub>**Gap:** `canonicalize_command_socket` resolves it against the file itself, not its directory, so the connection is refused. Known since December 2026, not fixed.</sub> |  |  |  |  |
