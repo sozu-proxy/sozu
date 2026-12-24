@@ -199,13 +199,19 @@ pub(super) fn end_stream_decision(stream: &Stream) -> EndStreamAction {
         } else {
             EndStreamAction::ForwardUnterminated
         }
-    } else if stream.back.is_error() && stream.back.consumed {
+    } else if stream.back.consumed
+        && (stream.back.is_error() || (stream.back.is_initial() && !stream.back.out.is_empty()))
+    {
         // The response failed after part of it was already handed to the
         // client (`Kawa::consume` sets `consumed` from the H1 write path and
         // the H2 converter). A default answer would clear the kawa and follow
         // those bytes as a second response: an H1 client would read it as body
         // bytes, an H2 client as DATA of the stream it already has HEADERS
         // for. End the stream in error instead (sozu-proxy/sozu#1633).
+        //
+        // An initial kawa with bytes queued is the same case for an interim
+        // head: its start has left, its rest is still in `out`, and the head
+        // that came behind it was refused ([`reopen_behind_interim_head`]).
         EndStreamAction::ForwardUnterminated
     } else if stream.front.consumed {
         // The request reached the upstream. That is only replayable in the
@@ -232,6 +238,26 @@ pub(super) fn end_stream_decision(stream: &Stream) -> EndStreamAction {
         EndStreamAction::SendDefault(502)
     } else {
         EndStreamAction::Reconnect
+    }
+}
+
+/// [`end_stream_decision`] for an H2 frontend.
+///
+/// A backend lost behind an interim head the client has not taken owes the
+/// response. An H1 frontend forwards the head and closes, which tells its
+/// client that nothing follows (`crates/lib/src/protocol/mux/LIFECYCLE.md`,
+/// §8.4). An H2 connection stays open, so the stream must end: with a 502 in
+/// place of the head, or with RST_STREAM once part of the head has left.
+pub(super) fn h2_end_stream_decision(stream: &Stream) -> EndStreamAction {
+    match end_stream_decision(stream) {
+        EndStreamAction::ForwardTerminated if holds_interim_head(&stream.back) => {
+            if stream.back.consumed {
+                EndStreamAction::ForwardUnterminated
+            } else {
+                EndStreamAction::SendDefault(502)
+            }
+        }
+        decision => decision,
     }
 }
 
@@ -268,6 +294,87 @@ pub(crate) fn drain_tls_close_notify<S: SocketHandler>(
     (socket.socket_wants_write(), drain_rounds)
 }
 
+/// Whether `kawa` holds the head of an interim (1xx) response.
+///
+/// Such a head ends as a message of its own, so [`kawa::Kawa::is_terminated`]
+/// holds for it while the response it announces is still to come (RFC 9110
+/// §15.2). Whoever asks whether a response is over must ask this too. A 101
+/// is final: the connection switches protocol behind it.
+pub(super) fn holds_interim_head<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> bool {
+    matches!(
+        kawa.detached.status_line,
+        kawa::StatusLine::Response {
+            code: 100 | 102..=199,
+            ..
+        }
+    )
+}
+
+/// Whether `kawa` holds a response the backend sent whole: terminated, and
+/// not an interim head the response is still to follow
+/// ([`holds_interim_head`]).
+pub(super) fn holds_whole_response<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> bool {
+    kawa.is_terminated() && !holds_interim_head(kawa)
+}
+
+/// Whether the final head of the response `kawa` is for is still to come:
+/// nothing decoded yet, or an interim head only.
+pub(super) fn awaits_final_head<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> bool {
+    kawa.is_initial() || holds_interim_head(kawa)
+}
+
+/// Whether an H1 backend sent more behind an interim head the client has not
+/// taken yet.
+///
+/// kawa parses nothing past that head, so the bytes, which may be the whole
+/// response, wait in the buffer for the head to leave and `kawa` to be
+/// cleared. Until then the backend owes nothing: its close, or its timeout,
+/// must not discard them. Bytes left in the middle of the head itself are not
+/// behind it: the backend owes their end.
+pub(super) fn holds_bytes_behind_interim_head<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> bool {
+    kawa.is_terminated() && holds_interim_head(kawa) && !kawa.storage.unparsed_data().is_empty()
+}
+
+/// Make room in `kawa` for the response that follows an interim head the
+/// client has not taken yet, and answer whether there was one.
+///
+/// Called for an H2 backend only. Its connection carries other streams and is
+/// read on while the client stalls, so the final HEADERS can arrive first,
+/// and must be decoded for the HPACK table of the connection to stay right.
+/// What an H1 backend sends there waits in the buffer
+/// ([`holds_bytes_behind_interim_head`]).
+///
+/// An interim head already encoded for the client stays queued, and the
+/// response is encoded behind it. One that is not is dropped: `kawa` holds a
+/// single status line, and a client about to receive the response needs no
+/// interim one (RFC 9110 §15.2). The two can be there together, when a second
+/// interim head came behind the first. Both converters encode a head whole,
+/// so `blocks` never holds the rest of a head `out` starts.
+pub(super) fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut kawa::Kawa<T>) -> bool {
+    if !kawa.is_terminated() || !holds_interim_head(kawa) {
+        return false;
+    }
+    debug_assert!(
+        kawa.blocks.is_empty() || matches!(kawa.blocks[0], kawa::Block::StatusLine),
+        "an interim head is dropped whole"
+    );
+    // `Kawa::clear`, but for what is queued and for `consumed`, which says
+    // whether the client has part of it.
+    let out = std::mem::take(&mut kawa.out);
+    let consumed = kawa.consumed;
+    kawa.clear();
+    if out.is_empty() && !consumed {
+        kawa.storage.clear();
+    }
+    kawa.out = out;
+    kawa.consumed = consumed;
+    debug_assert!(
+        kawa.is_initial() && kawa.blocks.is_empty(),
+        "a reopened response waits for its status line with no block queued"
+    );
+    true
+}
+
 /// Run the response header edits routing stashed for this request on the
 /// response head waiting in `kawa`, if there is one.
 ///
@@ -277,8 +384,7 @@ pub(crate) fn drain_tls_close_notify<S: SocketHandler>(
 /// is stripped of the headers the edits remove or replace, since a header
 /// the operator hides stays hidden, but takes none of the ones they add, and
 /// leaves the edits in place: spent on a 103, they decorated the 103 and the
-/// response went out without them. A 101 is final, since the connection
-/// switches protocol behind it.
+/// response went out without them.
 ///
 /// Without a head in `blocks` there is nothing to edit yet: the edits are
 /// there as soon as the request is routed, and the write path may run before
@@ -290,13 +396,7 @@ pub(super) fn edit_response_head<T: AsBuffer>(
     if edits.is_empty() || end_of_headers_index(kawa).is_none() {
         return;
     }
-    if matches!(
-        kawa.detached.status_line,
-        kawa::StatusLine::Response {
-            code: 100 | 102..=199,
-            ..
-        }
-    ) {
+    if holds_interim_head(kawa) {
         drop_edited_headers(kawa, edits);
         debug_assert!(!edits.is_empty(), "an interim head must leave the edits");
     } else {
@@ -490,7 +590,11 @@ pub(super) fn end_of_headers_index<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_response_header_edits, edit_response_head};
+    use super::{
+        apply_response_header_edits, awaits_final_head, edit_response_head,
+        holds_bytes_behind_interim_head, holds_interim_head, holds_whole_response,
+        reopen_behind_interim_head,
+    };
     use crate::protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot};
     use kawa::{
         AsBuffer, Block, Buffer, Flags, Kawa, Kind, Pair, SliceBuffer, StatusLine, Store, Version,
@@ -545,6 +649,137 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Parse `head` behind what `kawa` already holds.
+    fn parse_into<T: AsBuffer>(kawa: &mut Kawa<T>, head: &str) {
+        kawa.storage.space()[..head.len()].copy_from_slice(head.as_bytes());
+        kawa.storage.fill(head.len());
+        kawa::h1::parse(kawa, &mut kawa::h1::NoCallbacks);
+    }
+
+    /// What `kawa` has queued for the client, as the socket would take it.
+    fn queued<T: AsBuffer>(kawa: &mut Kawa<T>) -> String {
+        kawa.prepare(&mut kawa::h1::BlockConverter);
+        let bytes = kawa
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.to_vec())
+            .collect::<Vec<_>>();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    const EARLY_HINTS: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+    const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\nX-Final: 1\r\n\r\n";
+
+    /// An interim head ends as a message of its own, but only a final one is
+    /// the response. A 101 is final.
+    #[test]
+    fn an_interim_head_is_not_a_whole_response() {
+        for (status, interim) in [
+            (100, true),
+            (101, false),
+            (102, true),
+            (103, true),
+            (199, true),
+            (200, false),
+            (204, false),
+        ] {
+            let mut buf = [0; 128];
+            let mut kawa = make_kawa(&mut buf);
+            assert!(!holds_interim_head(&kawa) && !holds_whole_response(&kawa));
+            parse_into(
+                &mut kawa,
+                &format!("HTTP/1.1 {status} Any\r\nContent-Length: 0\r\n\r\n"),
+            );
+            assert!(kawa.is_terminated(), "{status}");
+            assert_eq!(holds_interim_head(&kawa), interim, "{status}");
+            assert_eq!(holds_whole_response(&kawa), !interim, "{status}");
+        }
+    }
+
+    /// The response follows an interim head already encoded for the client,
+    /// whether or not the client has taken part of it, and replaces one that
+    /// is not, a second one behind the first included. Nothing else makes
+    /// room for another head.
+    #[test]
+    fn a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other() {
+        for (encoded, taken, again) in [
+            (false, 0, false),
+            (true, 0, false),
+            (true, 9, false),
+            (false, 0, true),
+            (true, 0, true),
+            (true, 9, true),
+            (true, EARLY_HINTS.len(), true),
+        ] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(&mut buf);
+            parse_into(&mut kawa, EARLY_HINTS);
+            if encoded {
+                assert_eq!(queued(&mut kawa), EARLY_HINTS);
+                kawa.consume(taken);
+            }
+            assert!(reopen_behind_interim_head(&mut kawa));
+            assert!(kawa.is_initial());
+            assert_eq!(kawa.consumed, taken > 0, "the client's part is not lost");
+            if again {
+                parse_into(&mut kawa, "HTTP/1.1 102 Processing\r\nX-A: b\r\n\r\n");
+                assert!(reopen_behind_interim_head(&mut kawa), "a second one");
+                assert!(kawa.is_initial() && kawa.blocks.is_empty());
+                assert_eq!(kawa.consumed, taken > 0);
+            }
+            parse_into(&mut kawa, NO_CONTENT);
+            assert!(holds_whole_response(&kawa));
+            assert!(
+                !reopen_behind_interim_head(&mut kawa),
+                "a second response never follows the first"
+            );
+            let expected = if encoded {
+                format!("{}{NO_CONTENT}", &EARLY_HINTS[taken..])
+            } else {
+                NO_CONTENT.to_owned()
+            };
+            assert_eq!(
+                queued(&mut kawa),
+                expected,
+                "encoded={encoded} taken={taken} again={again}"
+            );
+        }
+        let mut buf = [0; 128];
+        let mut kawa = make_kawa(&mut buf);
+        assert!(!reopen_behind_interim_head(&mut kawa), "no head at all");
+        parse_into(&mut kawa, "HTTP/1.1 103 Early Hints\r\nLink: ");
+        assert!(!reopen_behind_interim_head(&mut kawa), "a head in parts");
+    }
+
+    /// What an H1 backend sends behind an interim head waits in the buffer:
+    /// it is not parsed, and it is what keeps the backend from being closed
+    /// or timed out.
+    #[test]
+    fn bytes_behind_an_interim_head_are_held_until_it_leaves() {
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(&mut buf);
+        assert!(awaits_final_head(&kawa));
+        parse_into(&mut kawa, EARLY_HINTS);
+        assert!(awaits_final_head(&kawa) && !holds_bytes_behind_interim_head(&kawa));
+        parse_into(&mut kawa, NO_CONTENT);
+        assert!(holds_interim_head(&kawa) && holds_bytes_behind_interim_head(&kawa));
+
+        assert_eq!(queued(&mut kawa), EARLY_HINTS);
+        kawa.consume(EARLY_HINTS.len());
+        kawa.clear();
+        parse_into(&mut kawa, "");
+        assert!(holds_whole_response(&kawa) && !awaits_final_head(&kawa));
+        assert!(!holds_bytes_behind_interim_head(&kawa));
+        assert_eq!(queued(&mut kawa), NO_CONTENT);
+
+        // A head received in part keeps no backend: the client waits for it.
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(&mut buf);
+        parse_into(&mut kawa, "HTTP/1.1 103 Early Hints\r\nLink: </a");
+        assert!(holds_interim_head(&kawa) && !kawa.storage.unparsed_data().is_empty());
+        assert!(!holds_bytes_behind_interim_head(&kawa));
     }
 
     /// The edits that add a header wait for the response, whatever the number

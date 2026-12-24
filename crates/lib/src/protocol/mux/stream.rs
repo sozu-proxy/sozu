@@ -1352,6 +1352,39 @@ mod tests {
         );
     }
 
+    /// A backend refused after its interim head: the answer that replaces its
+    /// response must not land inside that head.
+    ///
+    /// The head is dropped and the client answered 502 when none of it has
+    /// left, and when all of it has. Once the client has only its start, the
+    /// stream ends in error.
+    ///
+    /// TO SEE THIS RED: in `shared::end_stream_decision`, drop the
+    /// `is_initial` half of the `ForwardUnterminated` condition: the cut head
+    /// is followed by a 502, `left: SendDefault(502), right:
+    /// ForwardUnterminated`.
+    #[test]
+    fn no_answer_is_written_inside_an_interim_head() {
+        const HEAD: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 2, 16384)));
+        for (taken, expected) in [
+            (0, EndStreamAction::SendDefault(502)),
+            (9, EndStreamAction::ForwardUnterminated),
+            (HEAD.len(), EndStreamAction::SendDefault(502)),
+        ] {
+            let mut stream = test_stream(&pool);
+            stream.front.consumed = true;
+            let back = &mut stream.back;
+            back.storage.space()[..HEAD.len()].copy_from_slice(HEAD);
+            back.storage.fill(HEAD.len());
+            kawa::h1::parse(back, &mut kawa::h1::NoCallbacks);
+            back.prepare(&mut kawa::h1::BlockConverter);
+            back.consume(taken);
+            assert!(shared::reopen_behind_interim_head(back));
+            assert_eq!(shared::end_stream_decision(&stream), expected, "{taken}");
+        }
+    }
+
     /// Queue a GET request on `stream`'s request side, closed with
     /// END_STREAM, the way a parsed request waits for its backend.
     fn queue_get(stream: &mut Stream) {

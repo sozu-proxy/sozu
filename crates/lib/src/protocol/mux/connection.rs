@@ -392,8 +392,11 @@ impl<Front: SocketHandler> Connection<Front> {
     }
 
     /// Returns true if this connection could not read because its stream's
-    /// kawa buffer was full. Used to prevent the dead-backend check from
-    /// closing a backend that still has data in the OS socket buffer.
+    /// kawa buffer was full, or could not parse what it read because an
+    /// interim head waits for the client in front of it
+    /// (`shared::holds_bytes_behind_interim_head`). Used to prevent the
+    /// dead-backend check from closing a backend that still has data in the
+    /// OS socket buffer, or a response in the stream's.
     pub(super) fn has_buffer_pressure<L>(&self, context: &Context<L>) -> bool
     where
         L: ListenerHandler + L7ListenerHandler,
@@ -409,6 +412,8 @@ impl<Front: SocketHandler> Connection<Front> {
                     Position::Server => &context.streams[stream_id].front,
                 };
                 kawa.storage.available_space() == 0
+                    || (c.position.is_client()
+                        && super::shared::holds_bytes_behind_interim_head(kawa))
             }
             // H2 connections manage their own flow control via expect_read
             Connection::H2(_) => false,
@@ -426,7 +431,8 @@ impl<Front: SocketHandler> Connection<Front> {
     /// A dead backend the check keeps for the bytes it has left to deliver
     /// ([`Self::has_buffer_pressure`]) is not work: it waits for the client
     /// to drain the stream buffer, which [`Self::try_resume_reading`]
-    /// signals with READABLE. `HUP` and `ERROR` are always in a backend's
+    /// signals with READABLE, or to take the interim head, whose clearing
+    /// signals it too. `HUP` and `ERROR` are always in a backend's
     /// interest, and counting them there spun the loop to
     /// `MAX_LOOP_ITERATIONS` with nothing to progress (sozu-proxy/sozu#1819).
     pub(super) fn has_loop_work<L>(&self, context: &Context<L>) -> bool

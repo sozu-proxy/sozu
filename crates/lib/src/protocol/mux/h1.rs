@@ -727,6 +727,15 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         let parts = stream.split(&self.position);
         let kawa = parts.rbuffer;
 
+        // A response read behind an interim head can have filled the buffer
+        // before that head left. `kawa` was then cleared and refers to none of
+        // these bytes, and nothing is queued whose writing would make room:
+        // move them to the front, or the read parks below for good and the
+        // response is never parsed.
+        if kawa.storage.available_space() == 0 && kawa.is_initial() && kawa.out.is_empty() {
+            kawa.storage.shift();
+        }
+
         // If the buffer has no space, don't attempt a read — socket_read with
         // an empty buffer returns (0, Continue) which is indistinguishable from
         // a real EOF. Remove READABLE from the event so the inner loop doesn't
@@ -1434,7 +1443,16 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             match self.position {
                 Position::Client(..) => self.readiness.interest.insert(Ready::READABLE),
                 Position::Server => {
-                    if stream.context.closing {
+                    // A drain closes behind the response, not behind an
+                    // interim head: the backend still owes the response, and
+                    // the client may owe the body a 100 asks for. Unless the
+                    // backend is gone: nothing more will come, and the request
+                    // is logged once, by the interim arm below if it closed
+                    // the session first, by `Mux::close` otherwise.
+                    if stream.context.closing
+                        && !(stream.linked_token().is_some()
+                            && super::shared::holds_interim_head(&stream.back))
+                    {
                         return self.defer_close_for_tls_flush("closing-context");
                     }
                     let kawa = &mut stream.back;
@@ -2186,6 +2204,12 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 // keep alive should probably be used only if the http context is fully reset
                 // in case end_stream occurs due to an error the connection state is probably
                 // unrecoverable and should be terminated
+                //
+                // The final response must have come: an interim head still
+                // queued for the client is a terminated message too, and the
+                // response the backend owes after it would answer the next
+                // request pooled here.
+                //
                 // Both messages must be complete: a backend that answered
                 // before the whole request was written to it still expects
                 // the rest of the body, and would read the next request
@@ -2210,7 +2234,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 //   is still recorded, and `Self::probe_unsolicited_input`
                 //   asks the kernel what is behind it.
                 let exchange_complete = stream_context.keep_alive_backend
-                    && stream.back.is_terminated()
+                    && super::shared::holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
                 let surplus_buffered = !stream.back.storage.unparsed_data().is_empty();

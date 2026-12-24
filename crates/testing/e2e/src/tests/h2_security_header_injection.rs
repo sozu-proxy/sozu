@@ -1812,6 +1812,99 @@ fn test_h2_backend_interim_response_reaches_the_client() {
     }
 }
 
+/// An H2 backend sends a `103`, then ends the stream with DATA and no final
+/// head. The response is malformed (RFC 9113 §8.1): the client gets a `502`
+/// behind the `103`, and nothing of the DATA.
+///
+/// TO SEE THIS RED: drop `BackendResponseContent::Premature`
+/// (`crates/lib/src/protocol/mux/h2.rs`): the H2 client gets a stream that ends
+/// without a final head, and the H1 client reads the DATA where it expects
+/// the head.
+fn try_h2_backend_data_after_an_interim_head_is_a_502(h2_client: bool, body: &str) -> State {
+    let name = format!("H2-INTERIM-DATA-{h2_client}");
+    let send_only_an_interim_head = |backend: &RawH2ResponseBackend| {
+        backend.set_status("103");
+        if body.is_empty() {
+            backend.set_empty_data_end(true);
+        } else {
+            backend.set_body_with_delay(body, Duration::from_millis(100));
+        }
+    };
+    let (mut worker, received, h1_backend) = if h2_client {
+        let (worker, backend, front_port) = setup_h2_front_with_raw_h2_backend(&name);
+        send_only_an_interim_head(&backend);
+        let mut tls = raw_h2_connection(([127, 0, 0, 1], front_port).into());
+        h2_handshake(&mut tls);
+        tls.write_all(&H2Frame::headers(1, request_for(b"GET"), true, true).encode())
+            .unwrap();
+        tls.flush().unwrap();
+        let frames = read_h2_frames_until(&mut tls, Duration::from_secs(1), |frames| {
+            ends_stream(frames, 1)
+        });
+        log_frames("DATA after a 103, H2 client", &frames);
+        let statuses: Vec<_> = frames
+            .iter()
+            .filter(|(kind, _, id, _)| *kind == H2_FRAME_HEADERS && *id == 1)
+            .map(|(_, _, _, payload)| decode_status(payload))
+            .collect();
+        let data = String::from_utf8_lossy(&stream_data(&frames, 1)).into_owned();
+        let ok = statuses.last() == Some(&Some(502))
+            && (body.is_empty() || !data.contains(body))
+            && ends_stream(&frames, 1);
+        (worker, ok, None)
+    } else {
+        let (worker, backend, h1_backend, front_addr) = setup_h1_front_with_raw_h2_backend(&name);
+        send_only_an_interim_head(&backend);
+        let mut client = TcpStream::connect(front_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut wire = drain_client(&mut client);
+        while !wire.contains("HTTP/1.1 502 ") && Instant::now() < deadline {
+            wire.push_str(&drain_client(&mut client));
+        }
+        println!("DATA after a 103, H1 client: {wire:?}");
+        let answer = match wire.split_once("\r\n\r\n") {
+            Some((head, rest)) if head.starts_with("HTTP/1.1 103 ") => rest,
+            _ => wire.as_str(),
+        };
+        let ok = answer.starts_with("HTTP/1.1 502 ");
+        (worker, ok, Some(h1_backend))
+    };
+    if let Some(mut h1_backend) = h1_backend {
+        h1_backend.stop_and_get_aggregator();
+    }
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if received && stopped {
+        State::Success
+    } else {
+        println!("h2_client={h2_client} body={body:?} received={received} stopped={stopped}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_backend_data_after_an_interim_head_is_a_502() {
+    for h2_client in [false, true] {
+        for body in ["", "stray-body"] {
+            assert_eq!(
+                repeat_until_error_or(
+                    2,
+                    "H2 backend: DATA after a 103 and before the final head (RFC 9113 §8.1)",
+                    || try_h2_backend_data_after_an_interim_head_is_a_502(h2_client, body)
+                ),
+                State::Success,
+                "h2_client={h2_client} body={body:?}"
+            );
+        }
+    }
+}
+
 /// An H2 backend answers `:status 101`, which HTTP/2 does not support (RFC
 /// 9113 §8.6): the response is malformed, the backend stream is reset and
 /// the H1 client gets a 502, on a session that stays open.
