@@ -5525,9 +5525,11 @@ impl<
         // which is where a CONTINUATION read by `drive_frontend_shutdown_io`
         // leaves it. Closing on either loses a request the advisory GOAWAY
         // invited, and skips the final GOAWAY `ConnectionH2::finalize_write`
-        // sends once the stream is done (sozu-proxy/sozu#1647).
+        // sends once the stream is done (sozu-proxy/sozu#1647). So does closing
+        // in the middle of a frame that is dropped: that GOAWAY comes behind it.
         let front_is_h2 = matches!(self.frontend, Connection::H2(_));
-        let mut can_stop = !self.frontend.peer_header_block_in_progress();
+        let mut can_stop =
+            !self.frontend.peer_header_block_in_progress() && !self.frontend.is_discarding();
         for stream in &mut self.context.streams {
             match stream.state {
                 StreamState::Linked(_) => {
@@ -14192,6 +14194,50 @@ mod tests {
             h2_frames(&received)
         );
         assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// The final GOAWAY of a drain is sent between two frames of the client. A
+    /// frame that is dropped, here the DATA of a request that was already over,
+    /// is waited for like any other. The session used to close in the middle of
+    /// it: without that GOAWAY, and with a reset once the rest arrived.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, drop
+    /// `!self.frontend.is_discarding()`.
+    #[test]
+    fn a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/over");
+        read_h2_requests(&mut mux, &mut client, &request, 1);
+        // DATA behind the end of the request (RFC 9113 §5.1): a hundred octets,
+        // of which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        client.write_all(&late).expect("the client must send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux.frontend.is_discarding() {
+            assert!(
+                Instant::now() < deadline,
+                "premise: sozu must read the header of the frame"
+            );
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(&mut mux);
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            assert!(
+                !mux.shutting_down(),
+                "the client is in the middle of a frame"
+            );
+        }
+        client.write_all(&[b'd'; 90]).expect("the client must send");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::StreamClosed as u32]);
         assert_eq!(h2_goaways(&received), drained_after(1));
     }
 

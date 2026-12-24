@@ -485,6 +485,12 @@
 
 - A worker that is stopping no longer waits for the rest of an HTTP/2 upload that Sōzu has answered itself, with a 503 for example. The client kept sending it until `h2_graceful_shutdown_deadline_seconds`, 5 s by default, then its connection was cut. It now gets `RST_STREAM(NO_ERROR)`, as it already did when a backend had answered.
 
+<!-- changelog-slot:dropped-frame-cut-by-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that is in the middle of a DATA frame when its worker stops gets the final GOAWAY in every case. When Sōzu was dropping that frame, because the request was answered or cancelled, it closed the connection without waiting for the rest: the client did not learn which of its requests it could send again.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
