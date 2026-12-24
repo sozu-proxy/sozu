@@ -5737,7 +5737,7 @@ unchanged, but the main process has already recorded the patch.
 >
 > ```bash
 > sozu listener https remove -a 0.0.0.0:8443
-> sozu listener https add -a 0.0.0.0:8443 [...]
+> sozu listener https add --address 0.0.0.0:8443 [...]
 > ```
 >
 > Bind-only fields: `address`, `tls_versions`, `cipher_list`, `groups_list`,

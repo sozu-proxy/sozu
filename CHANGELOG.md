@@ -464,6 +464,7 @@
 ### Added
 
 - `sozu top` writes each cluster name in a colour of the `categorical` list of the skin, on the CLUSTERS and BACKENDS panes. A name always gets the same colour, so the eye follows it from one pane to the other and when the rows change places. The list was read from the skin file and used nowhere. A row with a critical or a pulse tint keeps that tint.
+- `sozu listener http add` and `sozu listener https add` take the address of the listener with `--address`, as the other commands do and as the pages wrote it. They accepted `-a` only, which stays.
 
 ### Changed
 

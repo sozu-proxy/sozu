@@ -114,8 +114,8 @@ without a cap of their own unlimited.
 And an http listener:
 
 ```bash
-sozu --config /etc/sozu/config.toml listener http add -a 0.0.0.0:80
-sozu --config /etc/sozu/config.toml listener http activate -a 0.0.0.0:80
+sozu --config /etc/sozu/config.toml listener http add --address 0.0.0.0:80
+sozu --config /etc/sozu/config.toml listener http activate --address 0.0.0.0:80
 ```
 
 The listener accepts connections once it is active. Give `--expect-proxy` to
@@ -172,15 +172,15 @@ sozu --config /etc/sozu/config.toml frontend http add --address 0.0.0.0:80 --hos
 And an https listener:
 
 ```bash
-sozu --config /etc/sozu/config.toml listener https add -a 0.0.0.0:443
-sozu --config /etc/sozu/config.toml listener https activate -a 0.0.0.0:443
+sozu --config /etc/sozu/config.toml listener https add --address 0.0.0.0:443
+sozu --config /etc/sozu/config.toml listener https activate --address 0.0.0.0:443
 ```
 
 It accepts TLS 1.2 and TLS 1.3. To choose, give one `--tls-versions` per
 version, `TLS_V12` or `TLS_V13`:
 
 ```bash
-sozu --config /etc/sozu/config.toml listener https add -a 0.0.0.0:443 --tls-versions TLS_V13
+sozu --config /etc/sozu/config.toml listener https add --address 0.0.0.0:443 --tls-versions TLS_V13
 ```
 
 Finally you have to create a frontend to allow sozu to send traffic from the listener to your backend:

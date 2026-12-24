@@ -1384,7 +1384,11 @@ pub enum ListenerCmd {
 pub enum HttpListenerCmd {
     #[clap(name = "add")]
     Add {
-        #[clap(short = 'a')]
+        #[clap(
+            short = 'a',
+            long = "address",
+            help = "listener address, format: IP:port"
+        )]
         address: SocketAddr,
         #[clap(
             long = "interface",
@@ -1725,7 +1729,11 @@ pub enum HttpListenerCmd {
 pub enum HttpsListenerCmd {
     #[clap(name = "add")]
     Add {
-        #[clap(short = 'a')]
+        #[clap(
+            short = 'a',
+            long = "address",
+            help = "listener address, format: IP:port"
+        )]
         address: SocketAddr,
         #[clap(
             long = "interface",
@@ -2655,6 +2663,61 @@ mod tests {
                 cmd: super::ListenerCmd::Https { cmd },
             } => cmd,
             other => panic!("expected listener https subcommand, got {other:?}"),
+        }
+    }
+
+    /// `-a` and `--address` give the address of any command that takes one.
+    #[test]
+    fn an_address_has_a_short_and_a_long_name() {
+        use clap::CommandFactory;
+
+        fn check(command: &clap::Command, path: &str, seen: &mut usize) {
+            for argument in command.get_arguments() {
+                if argument.get_id() == "address" {
+                    *seen += 1;
+                    assert_eq!(argument.get_short(), Some('a'), "{path}");
+                    assert_eq!(argument.get_long(), Some("address"), "{path}");
+                    assert!(argument.get_help().is_some(), "{path}");
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                check(
+                    subcommand,
+                    &format!("{path} {}", subcommand.get_name()),
+                    seen,
+                );
+            }
+        }
+
+        let mut seen = 0;
+        check(&super::Args::command(), "sozu", &mut seen);
+        assert!(seen > 0, "no command takes an address");
+    }
+
+    #[test]
+    fn a_listener_is_added_with_either_name_of_the_address() {
+        use super::*;
+
+        let expected: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        for protocol in ["http", "https"] {
+            for name in ["-a", "--address"] {
+                let args = ["sozu", "listener", protocol, "add", name, "127.0.0.1:8080"];
+                let args = Args::try_parse_from(args)
+                    .unwrap_or_else(|error| panic!("{protocol} {name}: {error}"));
+                let address = match args.cmd {
+                    SubCmd::Listener {
+                        cmd:
+                            ListenerCmd::Http {
+                                cmd: HttpListenerCmd::Add { address, .. },
+                            }
+                            | ListenerCmd::Https {
+                                cmd: HttpsListenerCmd::Add { address, .. },
+                            },
+                    } => address,
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_eq!(address, expected, "{protocol} {name}");
+            }
         }
     }
 
