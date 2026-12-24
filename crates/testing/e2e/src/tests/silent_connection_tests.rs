@@ -46,6 +46,11 @@
 //!   be served. Before the fix the cap closed the accept gate until the
 //!   silent sessions timed out, and the legitimate client waited in the
 //!   kernel backlog for `request_timeout`.
+//! - `test_a_tls_client_finds_buffers_at_the_end_of_its_handshake`: a TLS client
+//!   accepted while the pool had room, then the silent flood, then the client's
+//!   handshake and request. An HTTPS session takes its buffers when its
+//!   handshake ends: the request MUST be served, silent sessions giving theirs
+//!   back. Before the fix the client was closed right after its handshake.
 //! - `test_silent_plain_tcp_clients_are_not_evicted`: a plain TCP client may
 //!   stay silent by design (the backend speaks first: SMTP, MySQL, ...), so a
 //!   TCP pipe never counts as silent. With the pool held by two such clients
@@ -554,6 +559,26 @@ fn test_pool_held_by_active_sessions_evicts_with_the_knob() {
 /// so only `max_connections` holds silent ones.
 const HTTPS_MAX_CONNECTIONS: u64 = 4;
 
+/// Route `localhost` to `cluster_id` on the HTTPS listener at `address`, under
+/// the test certificate.
+fn serve_localhost_over_tls(worker: &mut Worker, cluster_id: &str, address: SocketAddr) {
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
+        hostname: "localhost".to_owned(),
+        ..Worker::default_http_frontend(cluster_id, address)
+    }));
+    worker.send_proxy_request_type(RequestType::AddCertificate(AddCertificate {
+        address: address.into(),
+        certificate: CertificateAndKey {
+            certificate: String::from(include_str!("../../../../lib/assets/local-certificate.pem")),
+            key: String::from(include_str!("../../../../lib/assets/local-key.pem")),
+            certificate_chain: vec![],
+            versions: vec![],
+            names: vec![],
+        },
+        expired_at: None,
+    }));
+}
+
 /// A worker with one HTTPS listener serving `localhost` with the test
 /// certificate, routing to one backend, under [`HTTPS_MAX_CONNECTIONS`].
 fn start_https_worker(name: &str) -> (Worker, SocketAddr, SyncBackend) {
@@ -581,21 +606,7 @@ fn start_https_worker(name: &str) -> (Worker, SocketAddr, SyncBackend) {
     worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
         "silent_tls_cluster",
     )));
-    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
-        hostname: "localhost".to_owned(),
-        ..Worker::default_http_frontend("silent_tls_cluster", front_address)
-    }));
-    worker.send_proxy_request_type(RequestType::AddCertificate(AddCertificate {
-        address: front_address.into(),
-        certificate: CertificateAndKey {
-            certificate: String::from(include_str!("../../../../lib/assets/local-certificate.pem")),
-            key: String::from(include_str!("../../../../lib/assets/local-key.pem")),
-            certificate_chain: vec![],
-            versions: vec![],
-            names: vec![],
-        },
-        expired_at: None,
-    }));
+    serve_localhost_over_tls(&mut worker, "silent_tls_cluster", front_address);
     worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
         "silent_tls_cluster",
         "silent_tls_back_0",
@@ -714,6 +725,80 @@ fn test_silent_flood_at_the_cap_does_not_starve_https() {
             3,
             "silent TLS connections at the connection cap do not starve a TLS request",
             try_silent_flood_at_the_cap_does_not_starve_https,
+        ),
+        State::Success,
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// HTTPS: a client admitted before the silent flood took the pool
+// ══════════════════════════════════════════════════════════════════════
+
+fn try_a_tls_client_finds_buffers_at_the_end_of_its_handshake() -> State {
+    let tls_address = create_local_address();
+    let (mut worker, front_address, mut backend) =
+        start_http_worker_beside_tls("SILENT-HANDSHAKE", false, Some(tls_address));
+    serve_localhost_over_tls(&mut worker, "silent_cluster", tls_address);
+    worker.read_to_last();
+
+    // Accepted, with its handshake still to come: `tls_client` only connects.
+    let Some(mut client) = tls_client(tls_address) else {
+        println!("the TLS client could not connect");
+        return State::Fail;
+    };
+    let admitted = await_metric(
+        &mut worker,
+        names::client::CONNECTIONS,
+        Duration::from_secs(5),
+        |connections| connections == 1,
+    );
+    let silent = open_silent_connections(front_address, SILENT_CONNECTIONS);
+    let held = await_metric(
+        &mut worker,
+        names::client::CONNECTIONS,
+        Duration::from_secs(5),
+        |connections| connections == 1 + SESSIONS_THE_POOL_BACKS,
+    );
+    if admitted != Some(1) || held != Some(1 + SESSIONS_THE_POOL_BACKS) {
+        println!("client.connections: {admitted:?}, then {held:?} with the silent ones in");
+        return State::Fail;
+    }
+
+    let sent = client.write_all(LEGITIMATE_REQUEST.as_bytes());
+    let started = Instant::now();
+    while sent.is_ok() && started.elapsed() < Duration::from_secs(5) {
+        if backend.accept(0) {
+            backend.receive(0);
+            backend.send(0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let response = read_until_contains(&mut client, "pong", Duration::from_secs(5));
+    let evicted_silent = query_metric(&mut worker, names::sessions::EVICTED_SILENT);
+    println!(
+        "TLS request sent: {sent:?}, response: {response:?}, \
+         sessions.evicted_silent: {evicted_silent:?}"
+    );
+
+    drop(silent);
+    worker.soft_stop();
+    worker.wait_for_server_stop();
+
+    if response.contains("200 OK") && response.contains("pong") {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_tls_client_finds_buffers_at_the_end_of_its_handshake() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "silent connections do not take the buffers of a client in its TLS handshake",
+            try_a_tls_client_finds_buffers_at_the_end_of_its_handshake,
         ),
         State::Success,
     );

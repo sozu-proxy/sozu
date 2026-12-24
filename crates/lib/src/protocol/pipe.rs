@@ -2007,6 +2007,10 @@ impl<Front: SocketHandler, L: ListenerHandler> SessionState for Pipe<Front, L> {
     fn pool_buffers(&self) -> usize {
         2
     }
+
+    fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]

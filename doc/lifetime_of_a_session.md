@@ -334,7 +334,24 @@ buffers when it is accepted, before its client has sent anything
 checks out two itself), so 1000 buffers back 500 sessions against a
 `max_connections` of 10000. An HTTPS
 session takes its buffers when its handshake ends; refusing it at accept when
-the pool cannot back it spares a handshake whose session could not serve.
+the pool cannot back it spares a handshake whose session could not serve. By
+the end of the handshake, or when an HTTP/2 client opens a stream, or when a
+request opens an HTTP/2 connection to a backend, silent connections accepted
+meanwhile may hold the whole pool. A session is therefore not run at once when
+the next request of its client, sent and not read yet, may take more buffers than
+the pool has left (`ProxySession::buffers_to_serve`, compared in
+`Server::may_lack_buffers`) and silent sessions hold some. It waits until every
+event of the poll has been delivered, so that a client whose first bytes came
+with that poll is not taken for a silent one; `Server::run_starved_sessions` then
+closes silent sessions as below, and runs it before any new connection is
+accepted. The event need not be one of its client: a session that stopped reading
+an upload for want of room reads on when its backend takes some of it, and finds
+the client's next stream behind. `Server::serve` makes room the same way for a
+session that runs after a yield or a timeout. A session that needs no more
+buffers, such as an HTTP/1.1 one whose backends speak HTTP/1.1, is never held
+back. Room is made for one request at a time: of the streams that an HTTP/2
+client opens in one segment, those behind the first can still be refused with
+`REFUSED_STREAM`, which the client may send again.
 
 When the worker gives up on a connection for want of room
 (`Server::refuse_a_session`), the accept gate closes

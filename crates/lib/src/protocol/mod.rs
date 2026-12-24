@@ -80,4 +80,13 @@ pub trait SessionState {
     fn pool_buffers(&self) -> usize {
         0
     }
+    /// The most buffers that the next request of the client, sent and not read
+    /// yet, may take from the worker's pool; see `ProxySession::buffers_to_serve`
+    /// (`crates/lib/src/lib.rs`). By default those of a stage that runs before
+    /// the first stream, when it ends: an HTTP/2 connection's own buffer, the
+    /// two of its first stream, and the own one of an HTTP/2 backend
+    /// connection.
+    fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        3 + usize::from(http2_backends)
+    }
 }

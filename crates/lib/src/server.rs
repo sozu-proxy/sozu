@@ -144,6 +144,11 @@ pub const BUFFERS_PER_SESSION: usize = 2;
 /// could be served waits.
 const GATE_LOOK_DELAY: Duration = Duration::from_millis(250);
 
+/// The most that `ProxySession::buffers_to_serve` answers: an HTTP/2
+/// connection's own buffer, the two of its first stream, and the own one of an
+/// HTTP/2 backend connection.
+const BUFFERS_PER_REQUEST: usize = 4;
+
 /// What `Server::make_room_for_a_session` decided for the connection at the
 /// head of the accept queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +209,24 @@ struct Evictions {
 impl Evictions {
     fn closed(&self) -> usize {
         self.silent + self.active
+    }
+
+    /// Count the evictions, and log them with what they were for.
+    fn report(&self, purpose: &str) {
+        if self.closed() == 0 {
+            return;
+        }
+        count!(names::sessions::EVICTED, self.closed() as i64);
+        if self.silent > 0 {
+            count!(names::sessions::EVICTED_SILENT, self.silent as i64);
+        }
+        warn!(
+            "evicted {} sessions {}: {} whose client had sent nothing, {} least recently active",
+            self.closed(),
+            purpose,
+            self.silent,
+            self.active
+        );
     }
 }
 
@@ -1919,6 +1942,15 @@ pub struct Server {
     /// closed accept gate. A deferral does not repeat on its own, since those
     /// sessions are past the cutoff on the next turn.
     admission_deferred: bool,
+    /// Sessions that got an event when the pool had fewer buffers left than
+    /// serving their client may take, keyed by frontend token.
+    /// `Server::run_starved_sessions` runs them once every event of the same poll
+    /// has been delivered.
+    starved_sessions: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>,
+    /// Whether no silent session holds a buffer: a look found none, and no
+    /// session was created since. Spares a worker whose pool is short with no
+    /// one to blame a walk of its slab at each event.
+    no_silent_holder: bool,
     /// Earliest instant of the next look of
     /// `Server::reopen_accept_gate_to_evict` at the sessions behind a closed
     /// accept gate, set by one that found nothing to close (see
@@ -2190,6 +2222,8 @@ impl Server {
             closing_sessions: Vec::new(),
             yielded_sessions: Vec::new(),
             admission_deferred: false,
+            starved_sessions: Vec::new(),
+            no_silent_holder: false,
             gate_look_at: None,
             protected_health_check: ProtectedWorker::default(),
             tcp,
@@ -2470,6 +2504,7 @@ impl Server {
                     token => self.ready_if_same_socket(token, Ready::from(event)),
                 }
             }
+            self.run_starved_sessions();
             self.resume_yielded_sessions(yielded);
 
             if let Some(t) = self.should_poll_at.as_ref()
@@ -3109,32 +3144,7 @@ impl Server {
     /// again is queued for the next turn (sozu-proxy/sozu#1906).
     fn resume_yielded_sessions(&mut self, pending: Vec<(Token, Weak<RefCell<dyn ProxySession>>)>) {
         for (token, weak) in pending {
-            let Some(session) = weak.upgrade() else {
-                continue;
-            };
-            let still_there = self
-                .sessions
-                .borrow()
-                .slab
-                .get(token.0)
-                .is_some_and(|entry| Rc::ptr_eq(entry, &session));
-            if !still_there {
-                trace!(
-                    "PROXY\t{:?} dropping the resumption of a yielded session that closed since",
-                    token
-                );
-                continue;
-            }
-            if session.borrow_mut().ready(session.clone()) {
-                debug!(
-                    "Server killing session from a resumed ready: token={:?}, protocol={:?}",
-                    token,
-                    session.borrow().protocol()
-                );
-                self.kill_session(session);
-            } else {
-                self.queue_if_yielded(&session);
-            }
+            self.resume(token, &weak);
         }
     }
 
@@ -5744,6 +5754,7 @@ impl Server {
                 }
                 Err(_) => break,
             }
+            self.no_silent_holder = false;
             let nb_before = self.sessions.borrow().nb_connections;
             self.sessions.borrow_mut().incr();
             // A successfully created session bumps the live count by one.
@@ -5844,6 +5855,12 @@ impl Server {
                 events.remove(Ready::READABLE);
             }
             session.borrow_mut().update_readiness(token, events);
+            // Whatever this event is: one of its backend, or room to write, may
+            // have the session read a client it had stopped reading.
+            if self.may_lack_buffers(&*session.borrow()) {
+                self.hold_back(&session);
+                return;
+            }
             if session.borrow_mut().ready(session.clone()) {
                 debug!(
                     "Server killing session from ready: token={:?}, protocol={:?}, events={:?}",
@@ -5854,6 +5871,146 @@ impl Server {
                 self.queue_if_yielded(&session);
             }
         }
+    }
+
+    /// Whether serving `session`'s client may take buffers that the pool lacks,
+    /// while sessions that may be closed for it hold some.
+    ///
+    /// The accept gate makes room for the two buffers a session takes when it
+    /// is accepted. An HTTPS one takes them when its handshake ends, an HTTP/2
+    /// one takes two more for each stream, and a request takes one more when
+    /// it opens an HTTP/2 connection to a backend. By then, silent connections
+    /// accepted meanwhile could hold the whole pool: the session was closed,
+    /// or its request refused, for clients that had asked for nothing.
+    fn may_lack_buffers(&self, session: &dyn ProxySession) -> bool {
+        // The first test is the cheap one, and with buffers left the only one.
+        self.pool.borrow().available() < BUFFERS_PER_REQUEST
+            && self.pool.borrow().available() < self.buffers_to_serve(session)
+            && session.silent_since().is_none()
+            && self.shutting_down.is_none()
+            && (!self.no_silent_holder || self.evicts_active_sessions_for(session))
+    }
+
+    /// Leave `session` to [`Self::run_starved_sessions`], once, however many
+    /// events of the poll are for it or its backends.
+    fn hold_back(&mut self, session: &Rc<RefCell<dyn ProxySession>>) {
+        let token = session.borrow().frontend_token();
+        if !self.starved_sessions.iter().any(|(held, _)| *held == token) {
+            self.starved_sessions.push((token, Rc::downgrade(session)));
+        }
+    }
+
+    /// The most buffers that the next request of `session`'s client may take.
+    fn buffers_to_serve(&self, session: &dyn ProxySession) -> usize {
+        let http2_backends = !self.backends.borrow().cluster_http2.is_empty();
+        let buffers = session.buffers_to_serve(http2_backends);
+        debug_assert!(
+            buffers <= BUFFERS_PER_REQUEST,
+            "a session may take {buffers} buffers at once"
+        );
+        buffers
+    }
+
+    /// Whether active sessions may be closed for `session`. With
+    /// `evict_on_queue_full` they are for a new connection, so also for a
+    /// session that holds no more buffers than one: its client would get as
+    /// much by connecting again.
+    fn evicts_active_sessions_for(&self, session: &dyn ProxySession) -> bool {
+        self.evict_on_queue_full && session.pool_buffers() <= BUFFERS_PER_SESSION
+    }
+
+    /// Run the sessions that [`Self::ready`] held back.
+    ///
+    /// Called once every event of the poll has been delivered: a client whose
+    /// first bytes came with that poll has spoken by then, and is not closed
+    /// for its silence. And before a new connection is accepted, which would
+    /// take these buffers.
+    fn run_starved_sessions(&mut self) {
+        for (token, weak) in std::mem::take(&mut self.starved_sessions) {
+            self.resume(token, &weak);
+        }
+        debug_assert!(
+            self.starved_sessions.is_empty(),
+            "a session run after the others must not wait again"
+        );
+    }
+
+    /// Run the session that was at `token`, unless it closed since, its key
+    /// possibly taken by another one.
+    fn resume(&mut self, token: Token, session: &Weak<RefCell<dyn ProxySession>>) {
+        let still_there = session.upgrade().filter(|session| {
+            self.sessions
+                .borrow()
+                .slab
+                .get(token.0)
+                .is_some_and(|entry| Rc::ptr_eq(entry, session))
+        });
+        match still_there {
+            Some(session) => self.serve(session),
+            None => trace!(
+                "PROXY\t{:?} not resuming a session that closed since",
+                token
+            ),
+        }
+    }
+
+    /// Run `session` on the readiness it has, after closing the ones that hold
+    /// the buffers its client may need: the silent ones, then the least recently
+    /// active ones, if [`Self::evicts_active_sessions_for`] it.
+    ///
+    /// Not while the events of a poll are being delivered: see
+    /// [`Self::run_starved_sessions`].
+    fn serve(&mut self, session: Rc<RefCell<dyn ProxySession>>) {
+        // Asked again for one that was held back: the sessions run before it may
+        // have closed, or left no one to close, and a stop may have been ordered.
+        if self.may_lack_buffers(&*session.borrow()) {
+            self.make_room_to_serve(&session);
+        }
+        if session.borrow_mut().ready(session.clone()) {
+            debug!(
+                "Server killing session from a resumed ready: token={:?}, protocol={:?}",
+                session.borrow().frontend_token(),
+                session.borrow().protocol()
+            );
+            self.kill_session(session);
+        } else {
+            self.queue_if_yielded(&session);
+        }
+    }
+
+    /// Close sessions until the pool has the buffers that serving `session`'s
+    /// client may take, or none is left to close for it.
+    fn make_room_to_serve(&mut self, session: &Rc<RefCell<dyn ProxySession>>) {
+        let wanted = self.buffers_to_serve(&*session.borrow());
+        let active_too = self.evicts_active_sessions_for(&*session.borrow());
+        let token = session.borrow().frontend_token();
+        let batch = self.eviction_batch();
+        let mut evictions = Evictions::default();
+        while self.pool.borrow().available() < wanted {
+            // Any session that holds a buffer helps: `wanted` is the most this
+            // client may need, and it may do with less.
+            let missing = Room {
+                buffers: 1,
+                ..Room::default()
+            };
+            match self.sessions_to_evict(missing, batch, active_too, Some(token)) {
+                EvictionRound::Close(tokens, round) => {
+                    debug_assert!(
+                        !tokens.contains(&token),
+                        "a session must not be closed to make room for itself"
+                    );
+                    self.shut_down_sessions_by_frontend_tokens(tokens);
+                    evictions.silent += round.silent;
+                    evictions.active += round.active;
+                }
+                EvictionRound::NextTurn(_) => break,
+                EvictionRound::Nothing => {
+                    self.no_silent_holder = true;
+                    break;
+                }
+            }
+        }
+        evictions.report("to make room for a request");
     }
 
     pub fn timeout(&mut self, token: Token) {
@@ -5874,16 +6031,7 @@ impl Server {
                 // event will come to trigger it: a backend whose connect timed
                 // out must be counted as failed and its requests sent to
                 // another backend (sozu-proxy/sozu#1800).
-                if session.borrow_mut().ready(session.clone()) {
-                    debug!(
-                        "Server killing session from ready after timeout: token={:?}, protocol={:?}",
-                        token,
-                        session.borrow().protocol()
-                    );
-                    self.kill_session(session);
-                } else {
-                    self.queue_if_yielded(&session);
-                }
+                self.serve(session);
             }
         }
     }
@@ -6074,7 +6222,8 @@ impl Server {
 
         let mut missing = self.missing_room();
         missing.connections = missing.connections.max(1);
-        self.gate_look_at = match self.sessions_to_evict(missing, 1) {
+        self.gate_look_at = match self.sessions_to_evict(missing, 1, self.evict_on_queue_full, None)
+        {
             EvictionRound::Close(..) => {
                 self.sessions.borrow_mut().reopen_accept_gate_to_evict();
                 None
@@ -6180,7 +6329,7 @@ impl Server {
             if missing == Room::default() {
                 break Admission::Admit;
             }
-            match self.sessions_to_evict(missing, batch) {
+            match self.sessions_to_evict(missing, batch, self.evict_on_queue_full, None) {
                 EvictionRound::Close(tokens, round) => {
                     self.shut_down_sessions_by_frontend_tokens(tokens);
                     evictions.silent += round.silent;
@@ -6215,19 +6364,7 @@ impl Server {
             }
         };
 
-        if evictions.closed() > 0 {
-            count!(names::sessions::EVICTED, evictions.closed() as i64);
-            if evictions.silent > 0 {
-                count!(names::sessions::EVICTED_SILENT, evictions.silent as i64);
-            }
-            warn!(
-                "evicted {} sessions to make room for a new connection: {} whose client had sent \
-                 nothing, {} least recently active",
-                evictions.closed(),
-                evictions.silent,
-                evictions.active
-            );
-        }
+        evictions.report("to make room for a new connection");
         if admission != Admission::Admit {
             self.refuse_a_session();
         } else if evictions.silent > 0 {
@@ -6239,14 +6376,15 @@ impl Server {
     }
 
     /// Choose up to `count` sessions to close for a connection that finds
-    /// `missing` room, without closing them.
+    /// `missing` room, without closing them. That connection is `spared` when it
+    /// is a session already.
     ///
     /// Sessions whose client has sent nothing since before `loop_start` go
     /// first, oldest silence first ([`ProxySession::silent_since`]). A silent
     /// session accepted since is never chosen: it has not had a poll to deliver
     /// its first bytes, and a burst of legitimate connections accepted in one
     /// pass would otherwise evict one another before any of them was read. With
-    /// `evict_on_queue_full`, the least recently active sessions that have
+    /// `active_too`, the least recently active sessions that have
     /// spoken fill what is left of the round, and only when no silent session
     /// is left at all, fresh ones included: while one is, the caller defers to
     /// the next turn, when it can be taken instead.
@@ -6262,7 +6400,13 @@ impl Server {
     /// Uses `select_nth_unstable_by_key` (introselect, O(n) average) to
     /// partition the oldest candidates in place rather than an O(n log n)
     /// sort.
-    fn sessions_to_evict(&self, missing: Room, count: usize) -> EvictionRound {
+    fn sessions_to_evict(
+        &self,
+        missing: Room,
+        count: usize,
+        active_too: bool,
+        spared: Option<Token>,
+    ) -> EvictionRound {
         debug_assert!(count > 0, "an eviction round must have something to close");
         debug_assert!(
             missing != Room::default(),
@@ -6292,6 +6436,10 @@ impl Server {
             ) {
                 continue;
             }
+            let token = session.frontend_token();
+            if spared == Some(token) {
+                continue;
+            }
             let silent_since = session.silent_since();
             let held = match silent_since {
                 Some(since) if since < cutoff => &mut held_by_silent,
@@ -6303,7 +6451,6 @@ impl Server {
             // judge the session once, at its frontend slot, so a round
             // closes `count` distinct sessions.
             held.slots += 1;
-            let token = session.frontend_token();
             if token.0 != key {
                 continue;
             }
@@ -6327,7 +6474,7 @@ impl Server {
         // the next turn (`Admission::Defer`), and closing an active session in
         // its stead would drop a request in flight to spare a client that has
         // asked for nothing.
-        let take_active = self.evict_on_queue_full && fresh_silent == 0;
+        let take_active = active_too && fresh_silent == 0;
         let given_back = if take_active {
             held_by_silent + held_by_active
         } else {
@@ -6335,7 +6482,7 @@ impl Server {
         };
         if !given_back.covers(&missing) {
             let mut on_the_next_turn = held_by_silent + held_by_fresh;
-            if self.evict_on_queue_full {
+            if active_too {
                 on_the_next_turn = on_the_next_turn + held_by_active;
             }
             return if fresh_silent > 0 && on_the_next_turn.covers(&missing) {
@@ -6370,7 +6517,7 @@ impl Server {
             tokens.len()
         );
         debug_assert!(
-            self.evict_on_queue_full || evictions.active == 0,
+            (active_too && self.evict_on_queue_full) || evictions.active == 0,
             "a session that has spoken was evicted without evict_on_queue_full"
         );
         debug_assert!(
@@ -14481,13 +14628,14 @@ mod initial_protected_bootstrap_tests {
 #[cfg(test)]
 mod silent_connection_tests {
     use std::{
+        cell::Cell,
         io::{ErrorKind, Read, Write},
-        net::TcpStream as StdTcpStream,
+        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream},
     };
 
     use sozu_command::{
         config::ListenerBuilder,
-        proto::command::{SocketAddress, filtered_metrics::Inner},
+        proto::command::{PathRule, RequestHttpFrontend, SocketAddress, filtered_metrics::Inner},
     };
 
     use super::*;
@@ -14638,6 +14786,15 @@ mod silent_connection_tests {
             "precondition: a session that read bytes is not silent"
         );
     }
+
+    /// An HTTP/2 client's preface, with an empty SETTINGS frame.
+    const H2_PREFACE: &[u8] =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    /// `GET http://localhost/` on stream 1, in one HEADERS frame.
+    const H2_GET: &[u8] = b"\x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost";
+    /// A PROXY v2 header: 192.0.2.1:1000 connected to 192.0.2.2:80 over TCP.
+    const PROXY_HEADER: &[u8] = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\
+        \xc0\x00\x02\x01\xc0\x00\x02\x02\x03\xe8\x00\x50";
 
     /// Whether the worker closed `client`'s connection.
     fn closed_by_the_worker(client: &mut StdTcpStream) -> bool {
@@ -15361,18 +15518,619 @@ mod silent_connection_tests {
         assert_eq!(close_and_count(&server, token), 0);
         // The connection's own buffer, before any stream.
         let (mut h2, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
-        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
-            .expect("the test client must write its preface and its SETTINGS");
+        h2.write_all(H2_PREFACE)
+            .expect("the test client must write");
         server.ready(token, Ready::READABLE);
         assert_eq!(close_and_count(&server, token), 1);
-        // And two for each stream slot: `GET http://localhost/` on stream 1.
+        // And two for each stream slot.
         let (mut h2, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
-        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
-            .expect("the test client must write its preface and its SETTINGS");
-        h2.write_all(b"\x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost")
-            .expect("the test client must write its HEADERS");
+        h2.write_all(H2_PREFACE)
+            .expect("the test client must write");
+        h2.write_all(H2_GET).expect("the test client must write");
         server.ready(token, Ready::READABLE);
         assert_eq!(close_and_count(&server, token), 1 + BUFFERS_PER_SESSION);
+    }
+
+    /// Deliver the first bytes of these sessions' clients in one poll, as the
+    /// event loop does.
+    fn deliver_together(server: &mut Server, tokens: &[Token]) {
+        next_turn(server);
+        for token in tokens {
+            server.ready(*token, Ready::READABLE);
+        }
+        server.run_starved_sessions();
+    }
+
+    /// The buffers the session at `token` holds, `None` once it has closed.
+    fn buffers_of(server: &Server, token: Token) -> Option<usize> {
+        let sessions = server.sessions.borrow();
+        let session = sessions.slab.get(token.0)?;
+        Some(session.borrow().pool_buffers())
+    }
+
+    /// A client admitted while the pool had room for it gets its buffers when it
+    /// needs them, although silent connections took the whole pool meanwhile. A
+    /// PROXY header stands for a TLS handshake here: neither holds a buffer, and
+    /// both sessions take theirs when that stage ends.
+    ///
+    /// To SEE THIS RED: in `Server::ready`, never hold a session back; the
+    /// client is closed when it has sent its header.
+    #[test]
+    fn a_client_admitted_without_buffers_gets_those_of_silent_sessions() {
+        let (mut server, listen, address) = http_worker(3 * BUFFERS_PER_SESSION, 100, false);
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        let mut silent: Vec<StdTcpStream> = (0..3)
+            .map(|_| {
+                next_turn(&mut server);
+                connect_new_session(&mut server, listen, address).0
+            })
+            .collect();
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+
+        client
+            .write_all(PROXY_HEADER)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION));
+        assert!(!closed_by_the_worker(&mut client));
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT) - silent_before,
+            2
+        );
+        assert!(
+            !closed_by_the_worker(&mut silent[2]),
+            "the pool had the buffers of a request before the third was needed"
+        );
+    }
+
+    /// A session whose first bytes came with the same poll has spoken, whatever
+    /// the order of the events, and is not closed for a silence that is over.
+    #[test]
+    fn a_first_byte_of_the_same_poll_saves_a_session_from_eviction() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        next_turn(&mut server);
+        let (mut speaking, speaking_token) = connect_new_session(&mut server, listen, address);
+        next_turn(&mut server);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(PROXY_HEADER)
+            .expect("the test client must write");
+        speaking
+            .write_all(b"GET /partial HTTP/1.1\r\nHost: localhost\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token, speaking_token]);
+
+        assert_eq!(buffers_of(&server, token), Some(BUFFERS_PER_SESSION));
+        assert!(
+            !closed_by_the_worker(&mut speaking),
+            "the older session, whose request came with this poll, must stay"
+        );
+        assert!(closed_by_the_worker(&mut silent));
+    }
+
+    /// An HTTP/2 connection takes two buffers for each stream. Silent
+    /// connections that hold the pool must not have its streams refused.
+    #[test]
+    fn a_stream_of_an_open_connection_gets_the_buffers_of_silent_sessions() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS + 1, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        client
+            .write_all(H2_PREFACE)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(buffers_of(&server, token), Some(1), "precondition");
+        let _silent: Vec<StdTcpStream> = (0..2)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(H2_GET)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(1 + BUFFERS_PER_SESSION),
+            "the stream must have been opened"
+        );
+    }
+
+    /// Route the requests for `localhost` of the listener at `address` to one
+    /// backend that speaks HTTP/2, and return its socket.
+    fn add_http2_backend(server: &mut Server, address: SocketAddr) -> StdTcpListener {
+        const CLUSTER: &str = "http2";
+        let backend = StdTcpListener::bind("127.0.0.1:0").expect("could not bind the test backend");
+        let backend_address = backend
+            .local_addr()
+            .expect("the test backend must have a local address");
+        for request in [
+            RequestType::AddCluster(Cluster {
+                cluster_id: CLUSTER.to_owned(),
+                http2: Some(true),
+                ..Default::default()
+            }),
+            RequestType::AddHttpFrontend(RequestHttpFrontend {
+                cluster_id: Some(CLUSTER.to_owned()),
+                address: address.into(),
+                hostname: "localhost".to_owned(),
+                path: PathRule::prefix("/"),
+                ..Default::default()
+            }),
+            RequestType::AddBackend(AddBackend {
+                cluster_id: CLUSTER.to_owned(),
+                backend_id: "http2-0".to_owned(),
+                address: backend_address.into(),
+                ..Default::default()
+            }),
+        ] {
+            server.notify_proxys(WorkerRequest {
+                id: "test-add-http2-backend".to_owned(),
+                content: request.into(),
+            });
+        }
+        backend
+    }
+
+    /// The connection to an HTTP/2 backend takes a buffer of its own. An
+    /// HTTP/1.1 client's request must not be answered 503 because silent
+    /// connections hold them all.
+    #[test]
+    fn a_request_for_an_http2_backend_gets_a_buffer_of_silent_sessions() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let _backend = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        next_turn(&mut server);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(BUFFERS_PER_SESSION + 1),
+            "the session must be connected to its backend"
+        );
+        assert!(closed_by_the_worker(&mut silent));
+    }
+
+    /// With `evict_on_queue_full`, a session that is still being admitted may
+    /// have active ones closed for it. It is one itself, and must stay.
+    #[test]
+    fn with_the_knob_a_session_is_not_closed_to_make_room_for_itself() {
+        let (mut server, listen, address) = http_worker(BUFFERS_PER_SESSION, 100, true);
+        let _backend = add_http2_backend(&mut server, address);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        let mut status = [0; 12];
+        client
+            .read_exact(&mut status)
+            .expect("the worker must answer");
+        assert_eq!(&status, b"HTTP/1.1 503", "no one else holds a buffer");
+    }
+
+    /// A client whose session holds all it needs closes no one: on a worker
+    /// that is full without an attack, each request of an open connection
+    /// would otherwise close the clients that have just connected.
+    #[test]
+    fn a_client_that_needs_no_buffer_closes_no_silent_session() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let (mut client, token) = connect_new_session(&mut server, listen, address);
+        next_turn(&mut server);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        server.ready(token, Ready::WRITABLE);
+
+        let mut status = [0; 12];
+        client
+            .read_exact(&mut status)
+            .expect("the worker must answer");
+        assert_eq!(&status, b"HTTP/1.1 404", "the worker has no frontend");
+        assert!(!closed_by_the_worker(&mut silent));
+    }
+
+    /// Nor does a request that takes the stream slot of an earlier one.
+    #[test]
+    fn a_stream_in_a_recycled_slot_closes_no_silent_session() {
+        let (mut server, listen, address) = http_worker(1 + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        client
+            .write_all(&[H2_PREFACE, H2_GET].concat())
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(1 + BUFFERS_PER_SESSION),
+            "precondition: the first stream, answered 404, left its slot"
+        );
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        let mut second = H2_GET.to_vec();
+        second[8] = 3;
+        client
+            .write_all(&second)
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+
+        assert_eq!(buffers_of(&server, token), Some(1 + BUFFERS_PER_SESSION));
+        assert!(!closed_by_the_worker(&mut silent));
+    }
+
+    /// Nor does writing to a client, or reading what its backend answers, even
+    /// where the client's next stream would lack buffers.
+    #[test]
+    fn only_what_a_client_sends_closes_silent_sessions() {
+        let (mut server, listen, address) = http_worker(2 + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let _backend = add_http2_backend(&mut server, h2c_address);
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        client
+            .write_all(&[H2_PREFACE, H2_GET].concat())
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(2 + BUFFERS_PER_SESSION),
+            "precondition: the stream waits for its backend"
+        );
+        let backend_token = server
+            .sessions
+            .borrow()
+            .slab
+            .iter()
+            .find(|(key, session)| *key != token.0 && session.borrow().frontend_token() == token)
+            .map(|(key, _)| Token(key))
+            .expect("the session must be connected to its backend");
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        next_turn(&mut server);
+        server.ready(token, Ready::WRITABLE);
+        server.ready(backend_token, Ready::READABLE);
+
+        assert!(server.starved_sessions.is_empty());
+        assert!(!closed_by_the_worker(&mut silent));
+    }
+
+    /// The slab key of the backend connection that the session of `token` holds.
+    fn backend_of(server: &Server, token: Token) -> Token {
+        server
+            .sessions
+            .borrow()
+            .slab
+            .iter()
+            .find(|(key, session)| *key != token.0 && session.borrow().frontend_token() == token)
+            .map(|(key, _)| Token(key))
+            .expect("the session must be connected to its backend")
+    }
+
+    /// A session held back until the end of the poll finds its buffers although
+    /// its backend has an event in the same poll too.
+    ///
+    /// To SEE THIS RED: in `Server::ready`, run a session held back for the
+    /// event of its backend; the stream is refused.
+    #[test]
+    fn an_event_of_its_backend_does_not_run_a_session_held_back() {
+        let (mut server, listen, address) =
+            http_worker(2 + BUFFERS_PER_SESSION + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let _backend = add_http2_backend(&mut server, h2c_address);
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        client
+            .write_all(&[H2_PREFACE, H2_GET].concat())
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(2 + BUFFERS_PER_SESSION),
+            "precondition: the first stream waits for its backend"
+        );
+        let backend_token = backend_of(&server, token);
+        let _silent: Vec<StdTcpStream> = (0..2)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        let mut second = H2_GET.to_vec();
+        second[8] = 3;
+        client
+            .write_all(&second)
+            .expect("the test client must write");
+        next_turn(&mut server);
+        server.ready(token, Ready::READABLE);
+        server.ready(backend_token, Ready::WRITABLE);
+        assert_eq!(server.starved_sessions.len(), 1, "it must wait once");
+        server.run_starved_sessions();
+
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(2 + TWO_SESSIONS),
+            "the second stream must have been opened"
+        );
+    }
+
+    /// A session stops reading its client when it has nowhere to put what it
+    /// reads, and goes on when its backend has taken some of it. The stream that
+    /// was waiting behind an upload finds its buffers then too, although
+    /// the client sends nothing more.
+    ///
+    /// To SEE THIS RED: in `Server::ready`, hold a session back only for what its
+    /// client has just sent; the second stream is refused.
+    #[test]
+    fn a_stream_behind_an_upload_gets_the_buffers_of_silent_sessions() {
+        /// The largest payload an HTTP/2 frame may have: with the head of its
+        /// request, more than one buffer holds.
+        const UPLOAD: usize = 16_384;
+        const H2_POST: &[u8] = b"\x00\x00\x0e\x01\x04\x00\x00\x00\x01\x83\x86\x84\x41\x09localhost";
+        const H2_DATA: &[u8] = b"\x00\x40\x00\x00\x00\x00\x00\x00\x01";
+        const H2_SETTINGS: &[u8] = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+
+        let (mut server, listen, address) =
+            http_worker(2 + BUFFERS_PER_SESSION + TWO_SESSIONS, 100, false);
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let backend = add_http2_backend(&mut server, h2c_address);
+        let (mut client, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        let mut second = H2_GET.to_vec();
+        second[8] = 3;
+        client
+            .write_all(&[H2_PREFACE, H2_POST, H2_DATA, &[0; UPLOAD], &second].concat())
+            .expect("the test client must write");
+        deliver_together(&mut server, &[token]);
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(2 + BUFFERS_PER_SESSION),
+            "precondition: the upload does not fit, and the second stream is behind it"
+        );
+        let backend_token = backend_of(&server, token);
+        server.ready(backend_token, Ready::WRITABLE);
+        let (mut backend, _) = backend.accept().expect("the worker must connect");
+        backend
+            .write_all(H2_SETTINGS)
+            .expect("the test backend must write");
+        let _silent: Vec<StdTcpStream> = (0..2)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+
+        // The backend is ready for requests, and takes the first one.
+        next_turn(&mut server);
+        server.ready(backend_token, Ready::READABLE);
+        server.run_starved_sessions();
+
+        assert_eq!(
+            buffers_of(&server, token),
+            Some(2 + TWO_SESSIONS),
+            "the second stream must have been opened"
+        );
+    }
+
+    /// Whatever makes a session run, the pool has the buffers that what its
+    /// client sent may take, for as long as silent sessions hold some.
+    ///
+    /// To SEE THIS RED: call `ready` in place of `Server::serve`, in
+    /// `Server::resume` or in `Server::timeout`.
+    #[test]
+    fn a_session_finds_its_buffers_whatever_makes_it_run() {
+        /// A session whose client opened a stream that it has not read yet. It
+        /// takes nothing, and notes what the pool has left when it runs.
+        struct Unread {
+            token: Token,
+            pool: Rc<RefCell<Pool>>,
+            found: Rc<Cell<Option<usize>>>,
+        }
+        impl ProxySession for Unread {
+            fn protocol(&self) -> Protocol {
+                Protocol::HTTP
+            }
+            fn ready(&mut self, _session: Rc<RefCell<dyn ProxySession>>) -> SessionIsToBeClosed {
+                self.found.set(Some(self.pool.borrow().available()));
+                false
+            }
+            fn needs_ready_pass(&self) -> bool {
+                true
+            }
+            fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
+                BUFFERS_PER_SESSION
+            }
+            fn frontend_token(&self) -> Token {
+                self.token
+            }
+            fn last_event(&self) -> Instant {
+                Instant::now()
+            }
+            fn timeout(&mut self, _token: Token) -> SessionIsToBeClosed {
+                false
+            }
+            fn shutting_down(&mut self) -> SessionIsToBeClosed {
+                true
+            }
+            fn update_readiness(&mut self, _token: Token, _events: Ready) {}
+            fn close(&mut self) {}
+            fn print_session(&self) {}
+        }
+
+        type Run = fn(&mut Server, Token);
+        let runs: [(&str, Run); 4] = [
+            ("what its client sends", |server, token| {
+                server.ready(token, Ready::READABLE);
+                server.run_starved_sessions();
+            }),
+            ("room for what it writes", |server, token| {
+                server.ready(token, Ready::WRITABLE);
+                server.run_starved_sessions();
+            }),
+            ("a yield", |server, token| {
+                let session = Rc::downgrade(&server.sessions.borrow().slab[token.0]);
+                server.resume_yielded_sessions(vec![(token, session)]);
+            }),
+            ("a timeout", |server, token| server.timeout(token)),
+        ];
+        for (reason, run) in runs {
+            let (mut server, listen, address) = http_worker(BUFFERS_PER_SESSION, 100, false);
+            let found = Rc::new(Cell::new(None));
+            let token = {
+                let mut sessions = server.sessions.borrow_mut();
+                sessions.incr();
+                let entry = sessions.slab.vacant_entry();
+                let token = Token(entry.key());
+                entry.insert(Rc::new(RefCell::new(Unread {
+                    token,
+                    pool: server.pool.clone(),
+                    found: found.clone(),
+                })));
+                token
+            };
+            let (mut silent, _) = connect_new_session(&mut server, listen, address);
+            assert_eq!(server.pool.borrow().available(), 0, "precondition");
+            next_turn(&mut server);
+
+            run(&mut server, token);
+
+            assert_eq!(
+                found.get(),
+                Some(BUFFERS_PER_SESSION),
+                "the buffers a session finds when it runs for {reason}"
+            );
+            assert!(closed_by_the_worker(&mut silent));
+        }
+    }
+
+    /// A worker that is stopping takes no new client, and closes no one for
+    /// those it has, whenever in the poll the order came.
+    #[test]
+    fn a_stop_ordered_with_the_same_poll_closes_no_silent_session() {
+        let (mut server, listen, address) = http_worker(BUFFERS_PER_SESSION, 100, false);
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        let (mut silent, _) = connect_new_session(&mut server, listen, address);
+        client
+            .write_all(PROXY_HEADER)
+            .expect("the test client must write");
+        next_turn(&mut server);
+        server.ready(token, Ready::READABLE);
+        assert_eq!(server.starved_sessions.len(), 1, "precondition");
+
+        server.shutting_down = Some("test-soft-stop".to_owned());
+        server.run_starved_sessions();
+
+        assert!(!closed_by_the_worker(&mut silent));
+    }
+
+    /// Sessions that have spoken keep their buffers without
+    /// `evict_on_queue_full`, and give them back with it: a connection that is
+    /// still being admitted is owed what a new one gets at the accept gate.
+    #[test]
+    fn a_client_admitted_without_buffers_evicts_active_sessions_only_with_the_knob() {
+        for knob in [false, true] {
+            let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, knob);
+            let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+                listener.with_expect_proxy(true);
+            });
+            let (mut client, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+            let mut active: Vec<StdTcpStream> = (0..2)
+                .map(|_| {
+                    let (mut client, token) = connect_new_session(&mut server, listen, address);
+                    speak(&mut server, &mut client, token);
+                    client
+                })
+                .collect();
+            assert_eq!(server.pool.borrow().available(), 0, "precondition");
+            let evicted_before = local_count(names::sessions::EVICTED);
+
+            client
+                .write_all(PROXY_HEADER)
+                .expect("the test client must write");
+            deliver_together(&mut server, &[token]);
+
+            let evicted = local_count(names::sessions::EVICTED) - evicted_before;
+            assert_eq!(closed_by_the_worker(&mut client), !knob, "knob: {knob}");
+            assert_eq!(
+                active
+                    .iter_mut()
+                    .filter_map(|a| closed_by_the_worker(a).then_some(()))
+                    .count(),
+                evicted as usize
+            );
+            assert_eq!(evicted > 0, knob, "knob: {knob}");
+        }
+    }
+
+    /// A worker whose pool is short because its clients are at work looks for
+    /// silent sessions once, then runs its sessions as they come until it takes
+    /// a new connection.
+    #[test]
+    fn a_short_pool_without_silent_sessions_holds_no_session_back() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (mut client, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        let active = [(); 2].map(|()| {
+            let (mut client, token) = connect_new_session(&mut server, listen, address);
+            speak(&mut server, &mut client, token);
+            (client, token)
+        });
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        client
+            .write_all(&PROXY_HEADER[..12])
+            .expect("the test client must write");
+
+        server.ready(token, Ready::READABLE);
+        assert_eq!(server.starved_sessions.len(), 1, "a look is due");
+        server.run_starved_sessions();
+        assert!(server.no_silent_holder, "the look found no silent session");
+
+        server.ready(token, Ready::READABLE);
+        assert!(server.starved_sessions.is_empty(), "nothing can be closed");
+
+        server.shut_down_sessions_by_frontend_tokens(HashSet::from([active[0].1]));
+        let _silent = connect_new_session(&mut server, listen, address);
+        server.ready(token, Ready::READABLE);
+        assert_eq!(
+            server.starved_sessions.len(),
+            1,
+            "the new session is silent, and holds the buffers this one needs"
+        );
     }
 
     #[test]

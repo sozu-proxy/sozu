@@ -1005,6 +1005,10 @@ impl ProxySession for HttpSession {
     fn pool_buffers(&self) -> usize {
         self.state.pool_buffers()
     }
+
+    fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        self.state.buffers_to_serve(http2_backends)
+    }
 }
 
 pub type Hostname = String;

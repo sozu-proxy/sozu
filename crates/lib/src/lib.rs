@@ -539,6 +539,21 @@ pub trait ProxySession {
     fn pool_buffers(&self) -> usize {
         0
     }
+    /// The most buffers that the next request of the client, sent and not read
+    /// yet, may take from the worker's pool, `0` for a session that took all of
+    /// its own when it was accepted. `http2_backends` tells whether a request may
+    /// open an HTTP/2 connection to a backend, which takes one.
+    ///
+    /// Of the streams that an HTTP/2 client opens at once, this counts the first.
+    /// Those behind it take what the pool has left, and are refused with
+    /// `REFUSED_STREAM` when that is nothing.
+    ///
+    /// `Server::may_lack_buffers` (`crates/lib/src/server.rs`) compares it with
+    /// what the pool has left before it runs the session, and the worker closes
+    /// silent sessions for the difference.
+    fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
+        0
+    }
 }
 
 /// Whether a session's client has spoken yet, the state behind
@@ -876,6 +891,7 @@ macro_rules! StateMachineBuilder {
                     _fn_impl!{shutting_down(&mut, self) -> SessionIsToBeClosed | _ => true}
                     _fn_impl!{targets(&, self, target: &$crate::SessionTarget) -> bool | _ => false}
                     _fn_impl!{pool_buffers(&, self) -> usize | _ => 0}
+                    _fn_impl!{buffers_to_serve(&, self, http2_backends: bool) -> usize | _ => 0}
                 }
             } else {}
         }

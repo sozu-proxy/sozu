@@ -2874,6 +2874,27 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             + usize::from(matches!(self.frontend, Connection::H2(_)))
             + h2_backends
     }
+
+    /// The two buffers of a new stream slot, unless the connection is HTTP/1,
+    /// which keeps its only one, or has one to recycle; and the one of an
+    /// HTTP/2 backend connection, unless the session is connected to a backend
+    /// already, which the next request most often goes to as well.
+    ///
+    /// None once the client is read to the end: only a request takes a buffer.
+    /// A frontend that stops reading, for want of room in a stream or in its
+    /// output, keeps its READABLE event.
+    fn buffers_to_serve(&self, http2_backends: bool) -> usize {
+        if !self.frontend.readiness().event.is_readable() {
+            return 0;
+        }
+        let new_slot = matches!(self.frontend, Connection::H2(_))
+            && !self
+                .context
+                .streams
+                .iter()
+                .any(|stream| stream.state == StreamState::Recycle);
+        2 * usize::from(new_slot) + usize::from(http2_backends && self.router.backends.is_empty())
+    }
 }
 
 /// The bodies the `SessionState` wrappers above drive. They are inherent
