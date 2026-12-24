@@ -44,7 +44,7 @@ use sozu_command_lib::{
     tags::ClusterTags,
 };
 
-use sozu_lib::metrics::names;
+use sozu_lib::metrics::{METRICS, names};
 
 use self::workers::ListenerForward;
 #[cfg(test)]
@@ -88,6 +88,12 @@ use crate::{
     util::{UtilError, disable_close_on_exec, enable_close_on_exec, get_executable_path},
     worker::WorkerError,
 };
+
+/// How long the event loop may wait when a metric of the main process is still to
+/// be sent to the statsd collector: a little more than the second that
+/// `Aggregator::send_and_flush` (`crates/lib/src/metrics/mod.rs`) leaves between
+/// two sendings of one metric.
+const METRICS_SEND_INTERVAL: Duration = Duration::from_millis(1010);
 
 /// Token of the read end of the `SIGTERM` self-pipe. `Token(0)` is the
 /// command socket and sessions count up from 1 (`next_session_token`), so the
@@ -1886,6 +1892,7 @@ impl CommandHub {
         debug!("running the command hub: {:?}", self);
         loop {
             if let ControlFlow::Break(upgrading) = self.turn() {
+                METRICS.with(|metrics| metrics.borrow_mut().send_and_flush_last());
                 return upgrading;
             }
         }
@@ -1915,6 +1922,13 @@ impl CommandHub {
         self.collect_unreferenced_restored_stopped_workers();
 
         let mut poll_timeout = self.next_poll_timeout(now);
+        // No event tells that a metric that changed again within a second of its
+        // last sending is due.
+        if METRICS.with(|metrics| metrics.borrow_mut().send_and_flush()) {
+            poll_timeout = Some(poll_timeout.map_or(METRICS_SEND_INTERVAL, |timeout| {
+                timeout.min(METRICS_SEND_INTERVAL)
+            }));
+        }
         // Process exit does not raise a mio event. Check again soon
         // while a wait status or pidfd readiness is pending.
         if waiting_for_exit {

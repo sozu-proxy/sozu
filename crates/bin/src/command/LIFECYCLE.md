@@ -121,6 +121,11 @@ turn:
   the next request. A worker's own `Event` answer is not queued there: it is
   forwarded to the subscribers as soon as `CommandHub::handle_worker_response`
   routes it;
+- sends the metrics of the main process to the statsd collector, when the
+  configuration names one (`Aggregator::send_and_flush`,
+  `crates/lib/src/metrics/mod.rs`). A metric is sent once per second at most:
+  while one that changed is waiting for that, `poll` blocks for a second at most.
+  `CommandHub::run` sends the last values when the loop ends;
 - forgets the sessions of workers with proven termination
   (`CommandHub::collect_unreferenced_restored_stopped_workers`, at the top of
   every iteration, after the task sweep). A `Stopped` session is removed, its

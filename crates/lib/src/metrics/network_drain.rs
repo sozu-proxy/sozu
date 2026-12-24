@@ -50,6 +50,19 @@ pub struct NetworkDrain {
     pub use_tagged_metrics: bool,
     pub origin: String,
     created: Instant,
+    /// What [`Self::flush`] failed with last. It is in the log once, however
+    /// many times it comes back.
+    reported_flush_error: Option<ErrorKind>,
+}
+
+/// How long a counter or a gauge waits before it is written to the collector again.
+const MIN_SEND_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether a stored metric is due: it changed, and `interval` has passed since it
+/// was last written.
+fn is_due(metric: &StoredMetricValue, now: Instant, interval: Option<Duration>) -> bool {
+    metric.updated
+        && interval.is_none_or(|interval| now.duration_since(metric.last_sent) > interval)
 }
 
 impl NetworkDrain {
@@ -68,6 +81,7 @@ impl NetworkDrain {
             use_tagged_metrics: false,
             origin: String::from("x"),
             created: clock::now(),
+            reported_flush_error: None,
         }
     }
 
@@ -192,9 +206,57 @@ impl NetworkDrain {
         );
     }
 
+    /// Write what changed, each counter and gauge once per second at most.
     pub fn send_metrics(&mut self) {
+        self.write_metrics(Some(MIN_SEND_INTERVAL));
+    }
+
+    /// Write everything that changed, whenever it was last written: this process
+    /// is about to stop, and there is no next second.
+    pub fn send_last_metrics(&mut self) {
+        self.write_metrics(None);
+    }
+
+    /// Send every line written so far, instead of when the lines to come have
+    /// filled the buffer.
+    pub fn flush(&mut self) {
+        // The kernel says here that nobody listened to an earlier datagram, and
+        // sends nothing. Once it has said so, the lines can leave.
+        let outcome = match self.flush_lines() {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => self.flush_lines(),
+            outcome => outcome,
+        };
+        if let Err(e) = outcome
+            && self.reported_flush_error != Some(e.kind())
+        {
+            error!("error flushing metrics socket: {:?}", e);
+            self.reported_flush_error = Some(e.kind());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flush_lines(&mut self) -> std::io::Result<()> {
+        self.remote.flush_lines()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn flush_lines(&mut self) -> std::io::Result<()> {
+        self.remote.flush()
+    }
+
+    /// Whether a counter or a gauge changed since it was last written.
+    pub fn has_pending(&self) -> bool {
+        self.proxy_metrics
+            .values()
+            .chain(self.cluster_metrics.values())
+            .chain(self.backend_metrics.values())
+            .any(|metric| metric.updated)
+    }
+
+    /// Write the metrics that changed and were not written during the last
+    /// `interval`, and every timing sample.
+    fn write_metrics(&mut self, interval: Option<Duration>) {
         let now = clock::now();
-        let secs = Duration::new(1, 0);
         let mut send_count = 0;
 
         // remove metrics that were not touched in the last 10mn
@@ -233,7 +295,7 @@ impl NetworkDrain {
             for (ref key, ref mut stored_metric) in self
                 .proxy_metrics
                 .iter_mut()
-                .filter(|(_, value)| value.updated && now.duration_since(value.last_sent) > secs)
+                .filter(|(_, value)| is_due(value, now, interval))
             {
                 //info!("will write {} -> {:#?}", key, stored_metric);
                 let res = match stored_metric.data {
@@ -333,7 +395,7 @@ impl NetworkDrain {
             for (key, stored_metric) in self
                 .cluster_metrics
                 .iter_mut()
-                .filter(|(_, value)| value.updated && now.duration_since(value.last_sent) > secs)
+                .filter(|(_, value)| is_due(value, now, interval))
             {
                 //info!("will write {:?} -> {:#?}", key, stored_metric);
                 let res = match stored_metric.data {
@@ -429,7 +491,7 @@ impl NetworkDrain {
             for (key, stored_metric) in self
                 .backend_metrics
                 .iter_mut()
-                .filter(|(_, value)| value.updated && now.duration_since(value.last_sent) > secs)
+                .filter(|(_, value)| is_due(value, now, interval))
             {
                 //info!("will write {:?} -> {:#?}", key, stored_metric);
                 let res = match stored_metric.data {
@@ -749,7 +811,10 @@ impl Subscriber for NetworkDrain {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        time::{Duration, Instant},
+    };
 
     use mio::net::UdpSocket;
 
@@ -784,6 +849,60 @@ mod tests {
             backend_id: backend.map(str::to_string),
             duration: 0,
         }
+    }
+
+    /// What `send_metrics` leaves for the next second stays pending, and the last sending
+    /// of a process leaves nothing.
+    ///
+    /// TO SEE THIS RED: in `send_last_metrics`, write with `Some(MIN_SEND_INTERVAL)`. The
+    /// second value of the gauge then never leaves.
+    #[test]
+    fn the_last_sending_does_not_wait_for_the_next_second() {
+        use crate::metrics::Subscriber;
+
+        let collector = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a collector");
+        collector
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let received = || {
+            let mut datagram = [0; 1024];
+            let length = collector.recv(&mut datagram).expect("a datagram");
+            let lines = std::str::from_utf8(&datagram[..length]).expect("text");
+            lines.trim().to_owned()
+        };
+        let socket = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind loopback UDP for test");
+        let mut drain = NetworkDrain::new(
+            "test".to_string(),
+            socket,
+            collector.local_addr().expect("local_addr"),
+        );
+        assert!(!drain.has_pending());
+
+        // Written two seconds ago, then changed: due.
+        drain.receive_metric("live", None, None, MetricValue::Gauge(1));
+        let two_seconds_ago = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("a machine that runs for two seconds");
+        let live = drain.proxy_metrics.get_mut("live").expect("the gauge");
+        live.last_sent = two_seconds_ago;
+        assert!(drain.has_pending());
+        drain.send_metrics();
+        drain.flush();
+        assert_eq!(received(), "test.x.live:1|g");
+        assert!(!drain.has_pending());
+
+        // Changed again within the second: pending, until the last sending. The date is
+        // ahead, so that a machine that stops this test for a while changes nothing.
+        let live = drain.proxy_metrics.get_mut("live").expect("the gauge");
+        live.last_sent += Duration::from_secs(60);
+        drain.receive_metric("live", None, None, MetricValue::Gauge(0));
+        drain.send_metrics();
+        assert!(drain.has_pending());
+        drain.send_last_metrics();
+        drain.flush();
+        assert_eq!(received(), "test.x.live:0|g");
+        assert!(!drain.has_pending());
     }
 
     #[test]

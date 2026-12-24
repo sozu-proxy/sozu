@@ -6068,11 +6068,19 @@ Metrics are sent at most once per second per key (if updated). Cluster/backend
 metrics that have not been updated for 10 minutes are automatically dropped from
 the network drain.
 
+A name says which process sends the metric: `sozu.WRK-00.<key>` for the first
+worker, `sozu.MAIN.<key>` for the main process, or the tag `origin=WRK-00` or
+`origin=MAIN` with `tagged_metrics = true`. The main process sends the
+`config.*` counters, the `configuration.*` gauges and the `events_socket.*`
+metrics.
+
 A datagram holds whole lines and at most 502 bytes, unless one line is longer.
-On Linux, each process keeps up to 16 kB of lines in memory and sends them in
-batches. While the collector refuses datagrams or the socket buffer is full, a
-line that does not fit is refused whole. A counter or a gauge then stays pending
-and is written again on a later turn of the event loop; the timing samples
+On Linux, a worker keeps up to 16 kB of lines in memory and sends them in
+batches; the main process, which has few, sends each line at once. A worker that
+ends a soft stop and a main process that stops send the last values of their
+metrics first. While the collector refuses datagrams or the socket buffer is
+full, a line that does not fit is refused whole. A counter or a gauge then stays
+pending and is written again on a later turn of the event loop; the timing samples
 queued at that moment are dropped.
 
 #### Metrics scopes (local CLI vs network drain)

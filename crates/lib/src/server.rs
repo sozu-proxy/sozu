@@ -1413,10 +1413,11 @@ impl Server {
         if new_sessions_count <= self.base_sessions_count {
             info!("last session stopped, shutting down!");
             // The run loop sends the metrics at the top of its next turn,
-            // which this worker will not take: send the drain gauges' last
-            // values now, so they do not stay at their previous count.
+            // which this worker will not take: send the last values now, so
+            // that `server.live` and the drain gauges do not stay at their
+            // previous ones.
             METRICS.with(|metrics| {
-                (*metrics.borrow_mut()).send_data();
+                (*metrics.borrow_mut()).send_and_flush_last();
             });
             if let Err(e) = self.channel.run() {
                 error!("Error while running the server channel: {}", e);

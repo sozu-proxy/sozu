@@ -17,7 +17,7 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -248,6 +248,14 @@ backends = [{{ address = "{backend}" }}]
         });
         self.request();
     }
+
+    /// Wait for the end of a process that was told to stop.
+    fn wait_for_exit(&mut self) {
+        let process = &mut self.process;
+        wait_until("end of the main process", || {
+            process.try_wait().expect("wait for the main process")
+        });
+    }
 }
 
 impl Drop for Sozu {
@@ -363,4 +371,86 @@ fn a_backend_added_by_the_command_line_shares_the_traffic_with_those_of_the_file
             .count();
         assert_eq!(served, share, "of 20 requests, --weight {weight:?}");
     }
+}
+
+/// A statsd collector: the lines it received, in order.
+struct Collector {
+    socket: UdpSocket,
+    lines: Vec<String>,
+}
+
+impl Collector {
+    fn new() -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a collector");
+        socket.set_nonblocking(true).expect("nonblocking");
+        Self {
+            socket,
+            lines: Vec::new(),
+        }
+    }
+
+    /// The `[metrics]` section that sends to this collector.
+    fn section(&self) -> String {
+        let address = self.socket.local_addr().expect("the collector's address");
+        format!("[metrics]\naddress = \"{address}\"\n")
+    }
+
+    /// The last value received for `key`, statsd type included.
+    fn last(&mut self, key: &str) -> Option<&str> {
+        let mut datagram = [0; 65_536];
+        while let Ok(length) = self.socket.recv(&mut datagram) {
+            let text = String::from_utf8_lossy(&datagram[..length]);
+            self.lines.extend(text.lines().map(ToOwned::to_owned));
+        }
+        self.lines
+            .iter()
+            .rev()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+    }
+
+    /// Wait for `key` to be received with `value`.
+    fn wait_for(&mut self, key: &str, value: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.last(key) != Some(value) {
+            assert!(
+                Instant::now() < deadline,
+                "`{key}:{value}` never came, the collector received {:#?}",
+                self.lines
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The main process sends its counters and gauges to the collector as they change, and
+/// each process sends the last values of its own when it stops.
+///
+/// TO SEE THIS RED: remove the call to `send_and_flush` from `CommandHub::turn`
+/// (`crates/bin/src/command/server.rs`) for the first two waits, and the one to
+/// `send_and_flush_last` from `Server::shut_down_sessions` (`crates/lib/src/server.rs`)
+/// for the wait on `server.live`.
+#[test]
+#[ignore = "spawns the sozu binary with a worker"]
+fn the_statsd_collector_receives_the_metrics_of_the_main_process_and_the_last_ones() {
+    let mut collector = Collector::new();
+    let mut sozu = Sozu::start(&collector.section());
+
+    collector.wait_for("sozu.MAIN.configuration.clusters", "1|g");
+    sozu.cli_ok(&[
+        "cluster",
+        "add",
+        "--id",
+        "added",
+        "--load-balancing-policy",
+        "round_robin",
+    ]);
+    collector.wait_for("sozu.MAIN.config.cluster_added", "1|c");
+    collector.wait_for("sozu.MAIN.configuration.clusters", "2|g");
+
+    // The worker writes this gauge once per second at most, and stops in between.
+    let (id, _) = sozu.worker();
+    let live = format!("sozu.WRK-{id:02}.server.live");
+    sozu.cli_ok(&["shutdown"]);
+    sozu.wait_for_exit();
+    assert_eq!(collector.last(&live), Some("0|g"), "{live}");
 }

@@ -210,7 +210,7 @@ fn register_panic_hook() {
     panic::set_hook(Box::new(move |panic_info| {
         incr!(names::misc::PANIC);
         METRICS.with(|metrics| {
-            (*metrics.borrow_mut()).send_data();
+            (*metrics.borrow_mut()).send_and_flush_last();
         });
 
         (*original_panic_hook)(panic_info)
