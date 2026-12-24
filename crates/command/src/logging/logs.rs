@@ -3,7 +3,7 @@ use std::{
     cmp, env,
     fmt::Arguments,
     fs::{self, File, OpenOptions},
-    io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, Write, stderr, stdout},
+    io::{Error as IoError, ErrorKind as IoErrorKind, Stdout, StdoutLock, Write, stderr, stdout},
     net::{SocketAddr, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
     os::unix::fs::OpenOptionsExt,
@@ -296,10 +296,10 @@ fn log_arguments(
     buffer: &mut LoggerBuffer,
 ) -> Result<(), IoError> {
     match backend {
-        // `Stdout` is a `LineWriter`, `File` a `MultiLineWriter`: both already
-        // collapse a record's fragments, so they take `args` directly.
         LoggerBackend::Stdout(stdout) => {
-            let _ = stdout.write_fmt(args);
+            let _ = buffer.fmt(args, |bytes| {
+                write_stdout_record(stdout, bytes).map(|()| bytes.len())
+            });
             Ok(())
         }
         // `Tcp` is the one backend with NO buffering of its own, so
@@ -315,6 +315,8 @@ fn log_arguments(
         LoggerBackend::Tcp(socket) => {
             buffer.fmt(args, |bytes| socket.write_all(bytes).map(|()| bytes.len()))
         }
+        // `File` is a `MultiLineWriter`: it gathers the fragments itself, and
+        // the lines with them.
         LoggerBackend::File(file) => file.write_fmt(args),
         // Datagram sinks must hand the kernel one contiguous record: there is no
         // incremental `write_str` that yields a single datagram. This is why the
@@ -344,6 +346,32 @@ fn encode_protobuf_access_log(
         .map_err(|e| IoError::new(IoErrorKind::InvalidData, e))?;
     buffer.extend_from_slice(&[0, 0]); // add two empty bytes after each protobuf access log
     Ok(())
+}
+
+/// The standard output, without the `LineWriter` that [`Stdout`] is.
+///
+/// That one sends a protobuf record up to the last byte that reads as a line
+/// break, and keeps the rest for later.
+struct UnbufferedStdout<'a>(StdoutLock<'a>);
+
+impl Write for UnbufferedStdout<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, IoError> {
+        Ok(nix::unistd::write(&self.0, bytes)?)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+/// Hand one complete record to the standard output, in one `write(2)`.
+///
+/// The processes of one Sōzu share their standard output: between two writes,
+/// a record of another process may come.
+fn write_stdout_record(stdout: &Stdout, record: &[u8]) -> Result<(), IoError> {
+    let mut stdout = stdout.lock();
+    stdout.flush()?;
+    write_stream_record(&mut UnbufferedStdout(stdout), record)
 }
 
 /// Hand one complete record to a stream sink.
@@ -404,13 +432,13 @@ impl InnerLogger {
                     let bytes = &self.buffer;
                     match backend {
                         LoggerBackend::Stdout(stdout) => {
-                            let _ = stdout.write(bytes);
+                            let _ = write_stdout_record(stdout, bytes);
                             return true;
                         }
                         LoggerBackend::Tcp(socket) => {
                             write_stream_record(socket, bytes).map(|()| bytes.len())
                         }
-                        LoggerBackend::File(file) => file.write(bytes),
+                        LoggerBackend::File(file) => file.write_record(bytes).map(|()| bytes.len()),
                         LoggerBackend::Unix(socket) => socket.send(bytes),
                         LoggerBackend::Udp(socket, address) => socket.send_to(bytes, *address),
                     }
@@ -1350,7 +1378,7 @@ mod tests {
     //! `perf(logging)` CHANGELOG entry).
     use super::{
         AccessLogFormat, InnerLogger, LogLevel, LoggerBackend, LoggerBuffer,
-        encode_protobuf_access_log, now, write_stream_record,
+        encode_protobuf_access_log, now, target_to_backend, write_stream_record,
     };
     use crate::{
         logging::{EndpointRecord, LogContext, RequestRecord},
@@ -1764,6 +1792,58 @@ mod tests {
             ));
         }
         Ok(tags)
+    }
+
+    /// Two workers append to one file. A protobuf record holds bytes that read
+    /// as line breaks, and a client chooses how long it is. It must reach the
+    /// file whole all the same: a reader finds the next record by the length of
+    /// this one, and never again once that is lost.
+    ///
+    /// TO SEE THIS RED: in `InnerLogger::log_access`, hand the record to the
+    /// `File` backend with `write_all`.
+    #[test]
+    fn protobuf_records_of_two_workers_stay_whole_in_one_file() {
+        const RECORDS: u64 = 200;
+        const TAGS: [&str; 2] = ["WRK-00", "WRK-01"];
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("access.log");
+        let log_target = format!("file://{}", path.display());
+        let mut workers = TAGS.map(|_| InnerLogger {
+            directives: Vec::new(),
+            backend: target_to_backend(&log_target).expect("the file opens"),
+            log_target: log_target.clone(),
+            colored: false,
+            access_backend: None,
+            access_logs_target: None,
+            access_format: AccessLogFormat::Protobuf,
+            access_colored: false,
+            buffer: LoggerBuffer(Vec::with_capacity(4096)),
+        });
+
+        // The longest messages are twice as long as the buffer of the file.
+        for id in 0..RECORDS {
+            let message = "m".repeat(id as usize * 40);
+            for (worker, tag) in workers.iter_mut().zip(TAGS) {
+                assert!(worker.log_access(protobuf_access_record(&message, tag, id.into())));
+            }
+        }
+        workers.iter_mut().for_each(InnerLogger::flush);
+
+        let written = std::fs::read(&path).expect("read the file");
+        let mut stream = written.as_slice();
+        let mut read: Vec<(String, u64)> = Vec::new();
+        while !stream.is_empty() {
+            let record = ProtobufAccessLog::decode_length_delimited(&mut stream)
+                .unwrap_or_else(|error| panic!("after {} records: {error}", read.len()));
+            stream = stream
+                .strip_prefix(&[0, 0])
+                .unwrap_or_else(|| panic!("no zero bytes after record {}", read.len()));
+            read.push((record.tag, record.bytes_in));
+        }
+        for tag in TAGS {
+            let of_worker = read.iter().filter(|(of, _)| of == tag).map(|(_, id)| *id);
+            assert!(of_worker.eq(0..RECORDS), "{tag}: every record, in order");
+        }
     }
 
     #[test]
