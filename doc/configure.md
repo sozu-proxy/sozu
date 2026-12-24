@@ -1498,11 +1498,14 @@ max_rx_datagram_size = 1500
 max_flows      = 0
 ```
 
-> **Note:** inbound UDP PROXY-protocol decode (`expect_proxy`) is **not
-> supported** on UDP listeners — the field is rejected. (Sōzu can still *send* a
-> PROXY v2 header to UDP backends; see the cluster `send_proxy_protocol` knob
-> below.) UDP listeners also have no `connect_timeout` (there is no connect
-> handshake) and no `request_timeout`.
+> **Note:** a UDP listener does **not** read a PROXY protocol header from its
+> clients. `expect_proxy = true` on it is ignored, and Sōzu writes a warning when
+> it loads the file. A header that a load balancer in front of Sōzu puts before a
+> datagram therefore reaches the backend as part of the payload, and Sōzu takes
+> the load balancer for the client: its affinity and its per-source limits apply
+> to that one address. (Sōzu can still *send* a PROXY v2 header to UDP backends;
+> see the cluster `send_proxy_protocol` knob below.) UDP listeners also have no
+> `connect_timeout` (there is no connect handshake) and no `request_timeout`.
 
 <a id="a-full-udp-flow-table"></a>
 

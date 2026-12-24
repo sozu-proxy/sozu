@@ -2256,8 +2256,8 @@ impl ListenerBuilder {
         Ok(tcp_listener_config)
     }
 
-    /// build a UDP listener. UDP has no `expect_proxy` / `connect_timeout`;
-    /// flows are keyed by 4-tuple and torn down on idle.
+    /// build a UDP listener. UDP has no `connect_timeout`; flows are keyed by
+    /// 4-tuple and torn down on idle.
     ///
     /// Timeouts: an unset `front_timeout` / `back_timeout` falls back to the
     /// UDP-specific defaults ([`DEFAULT_UDP_FRONT_TIMEOUT`] /
@@ -2268,6 +2268,8 @@ impl ListenerBuilder {
     /// only for `buffer_size` (the `max_rx_datagram_size` cap).
     ///
     /// Validation:
+    /// * `expect_proxy = true` emits a warning and does nothing: a UDP
+    ///   listener reads no PROXY protocol header from its clients.
     /// * `max_rx_datagram_size` is clamped to the effective `buffer_size`
     ///   (with a warning) so a datagram can never exceed the pool buffer.
     /// * an explicit non-zero `max_flows` that exceeds ~70% of the soft
@@ -2300,6 +2302,15 @@ impl ListenerBuilder {
             return Err(ConfigError::ProxyProtocolTrustedSourcesOnUdp(
                 self.address.to_string(),
             ));
+        }
+        // Warned about and not refused, unlike the two keys above: files that
+        // set it have always been loaded.
+        if self.expect_proxy == Some(true) {
+            warn!(
+                "UDP listener {}: expect_proxy = true is ignored, a UDP listener reads no PROXY \
+                     protocol header. One sent by a client reaches the backend as payload",
+                self.address
+            );
         }
 
         let mut max_rx_datagram_size = self
@@ -8783,6 +8794,33 @@ mod tests {
             .with_proxy_protocol_trusted_sources(Some(Vec::new()))
             .to_udp(None)
             .expect("an empty list names nobody, accepted everywhere");
+    }
+
+    /// A UDP listener reads no PROXY protocol header. `expect_proxy = true`
+    /// on it was dropped without a word, while the documentation said that the
+    /// file is refused: it is now warned about, and the file still loads.
+    ///
+    /// To SEE THIS RED: remove the `warn!` about `expect_proxy` from
+    /// `ListenerBuilder::to_udp`.
+    #[test]
+    fn expect_proxy_on_a_udp_listener_is_warned_about() {
+        let warnings_about = |expect_proxy: Option<bool>| {
+            let logs = crate::state::tests::capture_test_logs(move || {
+                let mut listener = ListenerBuilder::new_udp(
+                    "127.0.0.1:5353".parse::<SocketAddr>().unwrap().into(),
+                );
+                listener.expect_proxy = expect_proxy;
+                listener.to_udp(None).expect("the listener is built");
+                info!("the end of the capture");
+            });
+            logs.lines()
+                .filter(|line| line.contains("WARN") && line.contains("expect_proxy"))
+                .map(|line| line.contains("127.0.0.1:5353"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(warnings_about(Some(true)), [true], "the listener is named");
+        assert!(warnings_about(Some(false)).is_empty());
+        assert!(warnings_about(None).is_empty());
     }
 
     /// #347: builds the HTTP cluster `cluster` from a TOML backend list.

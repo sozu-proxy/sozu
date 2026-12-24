@@ -6401,7 +6401,7 @@ impl<'a, K: Ord, V: PartialEq, I1: Iterator<Item = (K, &'a V)>, I2: Iterator<Ite
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rand::{RngExt, rng, seq::SliceRandom};
 
     use super::*;
@@ -6415,7 +6415,7 @@ mod tests {
         UdpListenerConfig, UpdateUdpListenerConfig, UpgradeMain,
     };
 
-    fn capture_test_logs(run: impl FnOnce() + Send + 'static) -> String {
+    pub(crate) fn capture_test_logs(run: impl FnOnce() + Send + 'static) -> String {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0")
             .expect("test log receiver must bind to a loopback port");
         let target = format!(
