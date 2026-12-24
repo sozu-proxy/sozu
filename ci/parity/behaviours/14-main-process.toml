@@ -30,6 +30,11 @@ tests = []
 gap = "The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix."
 
 [[behaviour]]
+name = "An order that is undone is undone on the workers that started with it too"
+tests = []
+gap = "The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix."
+
+[[behaviour]]
 name = "A gathered answer is a success only when every worker answered it"
 tests = [
   "sozu::command::requests::query_clusters_completion_tests::*",

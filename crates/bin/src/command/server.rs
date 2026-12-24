@@ -2795,10 +2795,38 @@ impl Server {
         workers: &[WorkerId],
     ) -> TaskId {
         let task_id = self.new_task(job, timeout);
-        self.scatter_on_matching(request, task_id, 0, &|worker| {
+        self.scatter_on_workers(request, task_id, 0, workers);
+        task_id
+    }
+
+    /// Scatter `request` to those of `workers` that are not stopped, as the entry
+    /// `request_id` of the queued task `task_id`.
+    pub(crate) fn scatter_on_workers(
+        &mut self,
+        request: Request,
+        task_id: TaskId,
+        request_id: usize,
+        workers: &[WorkerId],
+    ) {
+        self.scatter_on_matching(request, task_id, request_id, &|worker| {
             workers.contains(&worker.id) && worker.run_state != RunState::Stopped
         });
-        task_id
+    }
+
+    /// Have the worker `worker_id` listen on what `requests` activates
+    /// (`ConfigState::generate_activate_requests`), as the entries of the queued
+    /// task `task_id` from `first_request_id` on.
+    pub(crate) fn have_worker_listen(
+        &mut self,
+        worker_id: WorkerId,
+        requests: Vec<Request>,
+        task_id: TaskId,
+        first_request_id: usize,
+    ) {
+        self.rollbacks.worker_listens(worker_id);
+        for (count, request) in requests.into_iter().enumerate() {
+            self.scatter_on(request, task_id, first_request_id + count, Some(worker_id));
+        }
     }
 
     fn scatter_on_matching(

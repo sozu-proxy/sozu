@@ -52,7 +52,9 @@ use sozu_lib::{
 };
 
 use crate::command::{
-    rollback::{PerEntryGatherer, RollbackTicket, compute_rollback, should_rollback_fanout},
+    rollback::{
+        PerEntryGatherer, RollbackTicket, Unwind, compute_rollback, should_rollback_fanout,
+    },
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
     },
@@ -4402,6 +4404,7 @@ fn revert_unacknowledged(
     timed_out: bool,
 ) -> usize {
     let mut reverted = 0usize;
+    let mut undone = Vec::new();
     for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
         // Counts only, never request content: a `RequestHttpFrontend`
         // rendering carries the operator-supplied hostname.
@@ -4409,6 +4412,7 @@ fn revert_unacknowledged(
             Ok(()) => {
                 reverted += usize::from(!unwound.deferred);
                 align_protected_journal(server, &unwound.inverse);
+                undone.push(unwound);
             }
             Err(revert_error) => error!(
                 "sozu#1313 rollback: could not revert an unacknowledged replay entry \
@@ -4421,6 +4425,7 @@ fn revert_unacknowledged(
             ),
         }
     }
+    undo_on_carriers(server, undone);
     if reverted > 0 {
         warn!(
             "sozu#1313 rollback: reverted {} replay entries no worker acknowledged \
@@ -5019,6 +5024,7 @@ impl GatheringTask for WorkerTask {
         // the same object may still be in flight, and then this revert waits
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
+        let mut undone = Vec::new();
         for unwound in
             server
                 .rollbacks
@@ -5028,11 +5034,14 @@ impl GatheringTask for WorkerTask {
             match server.state.dispatch(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
-                Ok(()) => warn!(
-                    "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
-                     (ok=0, errors={}, expected={}, timed_out={}){}",
-                    errors, expected, timed_out, note
-                ),
+                Ok(()) => {
+                    warn!(
+                        "sozu#1301/sozu#1314 rollback: reverted a change from main-process state \
+                         (ok=0, errors={}, expected={}, timed_out={}){}",
+                        errors, expected, timed_out, note
+                    );
+                    undone.push(unwound);
+                }
                 Err(revert_error) => error!(
                     "sozu#1301/sozu#1314 rollback: could not revert main-process state after an \
                      unacknowledged fan-out (ok=0, errors={}, expected={}, timed_out={}){}: {}",
@@ -5040,6 +5049,7 @@ impl GatheringTask for WorkerTask {
                 ),
             }
         }
+        undo_on_carriers(server, undone);
 
         if errors > 0 || timed_out {
             client.finish_failure(messages.join(", "));
@@ -5072,6 +5082,83 @@ fn worker_answers(responses: &[(WorkerId, WorkerResponse)]) -> Vec<String> {
             },
         )
         .collect()
+}
+
+/// The main process state no longer holds the orders of `undone`, which nobody
+/// acknowledged. Undo each one, in the same order, on the workers that got it from
+/// that state.
+fn undo_on_carriers(server: &mut Server, undone: Vec<Unwind>) {
+    if undone.iter().all(|unwound| unwound.carriers.is_empty()) {
+        return;
+    }
+    let task = UndoTask {
+        gatherer: DefaultGatherer::default(),
+        started_at: server.now(),
+    };
+    let task = server.new_task(Box::new(task), Timeout::Default);
+    for (index, unwound) in undone.into_iter().enumerate() {
+        server.scatter_on_workers(unwound.inverse, task, index, &unwound.carriers);
+    }
+}
+
+/// Waits for the workers that undo some orders ([`undo_on_carriers`]). No client
+/// asked for it.
+#[derive(Debug)]
+struct UndoTask {
+    gatherer: DefaultGatherer,
+    started_at: Instant,
+}
+
+impl GatheringTask for UndoTask {
+    fn client_token(&self) -> Option<Token> {
+        None
+    }
+
+    fn get_gatherer(&mut self) -> &mut dyn Gatherer {
+        &mut self.gatherer
+    }
+
+    /// The next main process waits for it as for an order whose client left.
+    fn snapshot(&self, timing: TaskSnapshotTiming) -> Result<TaskSnapshot, TaskSnapshotError> {
+        Ok(TaskSnapshot::Request(Box::new(
+            RequestTaskSnapshot::Worker(Box::new(WorkerTaskSnapshot {
+                // The token of the command socket, which no client has.
+                client_token: 0,
+                gatherer: self.gatherer.clone(),
+                started_at: ElapsedSnapshot::capture(self.started_at, timing)?,
+                author: None,
+                audit: None,
+                inline_audit: None,
+                metric_detail_audit: None,
+                clear_master_metrics_on_finish: false,
+                rollback: None,
+            })),
+        )))
+    }
+
+    fn on_finish(
+        self: Box<Self>,
+        _server: &mut Server,
+        _client: &mut OptionalClient,
+        timed_out: bool,
+    ) {
+        let DefaultGatherer {
+            ok,
+            errors,
+            expected_responses,
+            ..
+        } = self.gatherer;
+        if timed_out || errors > 0 {
+            warn!(
+                "rollback: {} of {} orders were not undone on the workers that started with them \
+                 (errors={}, timed_out={})",
+                expected_responses.saturating_sub(ok),
+                expected_responses,
+                errors,
+                timed_out
+            );
+        }
+    }
 }
 
 /// Elapsed milliseconds since `started_at`, saturating on overflow.

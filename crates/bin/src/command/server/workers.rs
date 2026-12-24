@@ -133,6 +133,7 @@ impl Server {
                 paused_transfer: paused_listener_handoff.map(|(_, transfer_id)| transfer_id),
             })
             .map_err(ServerError::ForkMain)?;
+        self.rollbacks.worker_started(worker_id);
 
         let token = self
             .register_worker(worker_id, pid, channel, scm_socket)?

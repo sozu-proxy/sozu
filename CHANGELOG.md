@@ -103,6 +103,12 @@
 
 - The main process keeps in its configuration what its workers have when an order got no answer in time. It undoes such an order for itself, and two cases went wrong when another order followed at once. A new listener was forgotten although a worker had accepted a change of this listener since. And a frontend whose removal got no answer came back after its cluster was removed. `sozu state save` then wrote a configuration that no worker had, and a worker started later received it.
 
+<!-- changelog-slot:undo-on-new-workers -->
+
+### Fixed
+
+- An order that failed no longer stays on a worker that started in the meantime. When no worker answers an order in time, the main process tells its client that it failed and undoes it in its own configuration. A worker that started while the order was waiting had received it with its first configuration, and kept it as long as it ran: it went on routing to a frontend that Sōzu did not list any more, for example. The same happened to a listener that was being activated while the upgrade of a worker was aborted. The main process now undoes the order on these workers too.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

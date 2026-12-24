@@ -47,6 +47,11 @@
 //! put one of them back have nothing left to undo
 //! ([`RollbackLedger::cluster_removed`]).
 //!
+//! The state that holds an order in flight also goes to workers: to one that
+//! starts, and to one that is made to listen again. Nobody sends them the order,
+//! so its end says nothing about them. The ledger names them
+//! ([`Unwind::carriers`]), and the undo of the order is sent to them.
+//!
 //! Every order that registers here MUST settle, whether it is reverted or
 //! kept, or it holds back the reverts of every older order on its object for
 //! the life of the process. A task that is dropped without finishing releases
@@ -198,6 +203,8 @@ struct Owed {
     /// object, which wait for its verdict.
     inverse: Option<Request>,
     verdict: Verdict,
+    /// The workers that got the order from the state of the main process.
+    carriers: Vec<WorkerId>,
 }
 
 /// An inverse [`RollbackLedger::settle`] released, to be dispatched to the
@@ -208,6 +215,9 @@ pub(crate) struct Unwind {
     /// `true` when the inverse belongs to an older order than the one that
     /// settled, which had to wait for it
     pub(crate) deferred: bool,
+    /// The workers that hold the order although none acknowledged it: they got it
+    /// from the state of the main process while it was in flight.
+    pub(crate) carriers: Vec<WorkerId>,
 }
 
 impl Unwind {
@@ -257,6 +267,7 @@ impl RollbackLedger {
             ticket,
             inverse,
             verdict: Verdict::Pending,
+            carriers: Vec::new(),
         });
         debug_assert_eq!(
             self.keys.len(),
@@ -272,6 +283,37 @@ impl RollbackLedger {
         for owed in self.stacks.values_mut().flatten() {
             owed.inverse
                 .take_if(|inverse| adds_a_frontend_to(inverse, cluster_id));
+        }
+    }
+
+    /// The worker `worker_id` starts from the state of the main process, with every
+    /// order in it that may still be undone.
+    pub(crate) fn worker_started(&mut self, worker_id: WorkerId) {
+        self.carry(worker_id, |_| true);
+    }
+
+    /// The worker `worker_id` is made to listen on every listener that the state of
+    /// the main process holds active, those included whose activation may still be
+    /// undone.
+    pub(crate) fn worker_listens(&mut self, worker_id: WorkerId) {
+        self.carry(worker_id, |inverse| {
+            matches!(
+                inverse.request_type,
+                Some(RequestType::DeactivateListener(_))
+            )
+        });
+    }
+
+    /// The worker `worker_id` now holds the orders that may still be undone and
+    /// whose inverse satisfies `is_held`.
+    fn carry(&mut self, worker_id: WorkerId, is_held: impl Fn(&Request) -> bool) {
+        for owed in self.stacks.values_mut().flatten() {
+            if owed.verdict != Verdict::Keep
+                && owed.inverse.as_ref().is_some_and(&is_held)
+                && !owed.carriers.contains(&worker_id)
+            {
+                owed.carriers.push(worker_id);
+            }
         }
     }
 
@@ -295,6 +337,7 @@ impl RollbackLedger {
                     vec![Unwind {
                         inverse: inverse.clone(),
                         deferred: false,
+                        carriers: Vec::new(),
                     }]
                 })
                 .unwrap_or_default(),
@@ -346,6 +389,7 @@ impl RollbackLedger {
                     unwind.extend(owed.inverse.clone().map(|inverse| Unwind {
                         inverse,
                         deferred: owed.ticket != ticket,
+                        carriers: owed.carriers.clone(),
                     }));
                 }
             }
@@ -873,7 +917,12 @@ mod tests {
     fn the_log_says_which_inverse_had_to_wait() {
         let note = |deferred| {
             let inverse = undo_add("a.example.com");
-            Unwind { inverse, deferred }.note()
+            Unwind {
+                inverse,
+                deferred,
+                carriers: Vec::new(),
+            }
+            .note()
         };
         assert_eq!(note(false), "");
         assert_eq!(
@@ -1048,10 +1097,11 @@ mod order_tests {
         channel::Channel,
         config::Config,
         proto::command::{
-            ActivateListener, Cluster, HeaderMatchKind, HeaderPredicate, HttpListenerConfig,
-            ListenerType, RedirectPolicy, RequestHttpFrontend, RequestTcpFrontend,
-            RequestUdpFrontend, Response, ResponseStatus, RunState, SocketAddress,
-            UpdateHttpListenerConfig, WorkerRequest, WorkerResponse, request::RequestType,
+            ActivateListener, Cluster, DeactivateListener, HeaderMatchKind, HeaderPredicate,
+            HttpListenerConfig, ListenerType, RedirectPolicy, RequestHttpFrontend,
+            RequestTcpFrontend, RequestUdpFrontend, Response, ResponseStatus, RunState,
+            SocketAddress, UpdateHttpListenerConfig, WorkerRequest, WorkerResponse,
+            request::RequestType,
         },
         ready::Ready,
         state::ConfigState,
@@ -1061,12 +1111,13 @@ mod order_tests {
     use super::{tests::frontend, *};
     use crate::command::{
         requests::{load_state, load_static_config, worker_request},
-        server::{CommandHub, tests::read_gauge},
+        server::{CommandHub, PausedCommandHub, tests::read_gauge},
         sessions::extract_messages,
         system::{
             System,
             tests::{Scripted, scripted_hub},
         },
+        upgrade::upgrade_worker,
     };
 
     /// How long the workers have to answer one order.
@@ -1086,6 +1137,8 @@ mod order_tests {
         client: Token,
         peer: Channel<Request, Response>,
         files: tempfile::TempDir,
+        /// The other end of each handle on a worker, open as long as it runs.
+        processes: Vec<UnixStream>,
     }
 
     impl Supervised {
@@ -1109,6 +1162,7 @@ mod order_tests {
                 client,
                 peer: Channel::new(peer, 4096, 65536),
                 files: tempfile::tempdir().expect("a temporary directory"),
+                processes: Vec::new(),
             };
             for worker in 0..count {
                 supervised.answer(worker, ResponseStatus::Ok);
@@ -1201,6 +1255,32 @@ mod order_tests {
                 self.hub.handle_worker_response(id, answer);
             }
             self.wait(Duration::ZERO);
+        }
+
+        /// The next main process takes over what this one hands it.
+        fn upgraded(mut self) -> Self {
+            for worker in self.hub.workers.values_mut() {
+                let (process, handle) = UnixStream::pair().expect("a handle on the worker");
+                worker.exit_handle = Some(handle.into());
+                self.processes.push(process);
+            }
+            let handed_over = self
+                .hub
+                .generate_upgrade_data(self.client)
+                .expect("a snapshot");
+            let handles = self
+                .hub
+                .workers
+                .values_mut()
+                .filter_map(|worker| worker.exit_handle.take())
+                .collect();
+            // The descriptors that the snapshot names now belong to the next one.
+            std::mem::forget(self.hub);
+            let system = Rc::clone(&self.system) as Rc<dyn System>;
+            let hub = CommandHub::prepare_with_system(system, handed_over, None, handles)
+                .and_then(PausedCommandHub::activate)
+                .expect("the next main process");
+            Self { hub, ..self }
         }
 
         /// The clock moves, and the tasks that are over end.
@@ -1581,6 +1661,105 @@ mod order_tests {
                 assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             }
         }
+    }
+
+    /// What the worker launched in position `worker` was asked since the last look.
+    fn asked(main: &mut Supervised, worker: usize) -> Vec<Request> {
+        let orders = main.received(worker);
+        orders.into_iter().map(|order| order.content).collect()
+    }
+
+    /// A worker that starts while an order is in flight finds it in its first state,
+    /// and nobody asks what it makes of the order. When the order is undone, it is on
+    /// that worker too, and on no other: the silent one never said it had it. The
+    /// undo goes on when the main process is replaced. An order that a worker
+    /// accepted stays on both.
+    ///
+    /// TO SEE THIS RED: delete the call of [`RollbackLedger::worker_started`] in
+    /// `Server::launch_worker_awaiting_status`
+    /// (`crates/bin/src/command/server/workers.rs`), or one call of
+    /// `undo_on_carriers` (`crates/bin/src/command/requests.rs`). The new worker
+    /// then routes to a frontend that the main process has forgotten, as long as
+    /// this worker runs.
+    #[test]
+    fn an_order_is_undone_on_the_worker_that_started_with_it() {
+        for replayed in [false, true] {
+            for accepted in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                if replayed {
+                    main.replay(&[add("a.example.com")]);
+                } else {
+                    main.order(add("a.example.com"));
+                }
+                main.hub
+                    .launch_new_worker(None)
+                    .expect("the system launches a worker");
+                main.answer(1, ResponseStatus::Ok);
+                if accepted {
+                    main.answer(0, ResponseStatus::Ok);
+                } else {
+                    assert_eq!(asked(&mut main, 0).len(), 1, "it is never answered");
+                }
+                main.wait(TIMEOUT + PER_ENTRY + TICK);
+
+                assert_eq!(main.frontends(), usize::from(accepted));
+                assert_eq!(asked(&mut main, 0), []);
+                if accepted {
+                    assert_eq!(asked(&mut main, 1), []);
+                    continue;
+                }
+                assert_eq!(main.hub.live_task_count(), 1);
+                let mut main = main.upgraded();
+                assert_eq!(asked(&mut main, 1), [remove("a.example.com").into()]);
+                main.wait(TICK);
+                assert_eq!(main.hub.live_task_count(), 1, "it waits for the worker");
+                main.wait(TIMEOUT);
+                assert_eq!(main.hub.live_task_count(), 0);
+            }
+        }
+    }
+
+    /// A worker whose upgrade is aborted has to listen again on what the main state
+    /// holds active. An activation that nobody has answered yet is part of it: when it
+    /// is undone, that worker stops listening. The other orders in flight are not
+    /// undone there, since the worker was not given them again.
+    ///
+    /// TO SEE THIS RED: delete the call of [`RollbackLedger::worker_listens`] in
+    /// `Server::have_worker_listen` (`crates/bin/src/command/server.rs`), or have it
+    /// take every order.
+    #[test]
+    fn an_activation_is_undone_on_the_worker_made_to_listen_with_it() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let mut main = Supervised::with_workers(1);
+        main.order(RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        }));
+        main.answer(0, ResponseStatus::Ok);
+        let activation = RequestType::ActivateListener(ActivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            from_scm: false,
+            interface: None,
+        });
+        main.order(activation.to_owned());
+        main.order(add("a.example.com"));
+        assert_eq!(asked(&mut main, 0).len(), 2, "they are never answered");
+
+        let (server, client) = main.hub.get_client_mut(&main.client).expect("the client");
+        upgrade_worker(server, client, 0);
+        main.answer(0, ResponseStatus::Failure);
+        assert_eq!(asked(&mut main, 0), [activation.into()]);
+
+        main.wait(TIMEOUT + TICK);
+        assert_eq!(main.frontends(), 0);
+        let undo = RequestType::DeactivateListener(DeactivateListener {
+            address,
+            proxy: ListenerType::Http.into(),
+            to_scm: false,
+            interface: None,
+        });
+        assert_eq!(asked(&mut main, 0), [undo.into()]);
     }
 
     /// The object of an unacknowledged order may be gone when the order is

@@ -434,9 +434,10 @@ pub(super) mod tests {
             Ok(ready)
         }
 
-        fn launch_worker(&self, _launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
+        fn launch_worker(&self, launch: WorkerLaunch<'_>) -> Result<LaunchedWorker, WorkerError> {
+            let ceiling = launch.config.max_command_buffer_size.max(4096);
             let (channel, worker_channel) =
-                Channel::generate_nonblocking(4096, 4096).expect("a pair of channels");
+                Channel::generate_nonblocking(4096, ceiling).expect("a pair of channels");
             let (scm_socket, worker_scm_socket) =
                 UnixStream::pair().expect("a pair of SCM sockets");
             self.launched
@@ -455,7 +456,7 @@ pub(super) mod tests {
         }
 
         fn check_exit_handle(&self, _handle: &OwnedFd) -> Result<(), HubError> {
-            unreachable!("no main process is upgraded")
+            Ok(())
         }
 
         fn kill_worker(&self, pid: pid_t) -> Result<(), Errno> {

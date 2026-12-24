@@ -1201,9 +1201,7 @@ impl UpgradeWorkerTask {
             }),
             Timeout::Default,
         );
-        for (count, request) in requests.into_iter().enumerate() {
-            server.scatter_on(request, task, count, Some(old_worker_id));
-        }
+        server.have_worker_listen(old_worker_id, requests, task, 0);
     }
 
     /// The new worker answered its initial `Status` with `Ok`: only now does
@@ -1277,14 +1275,8 @@ impl UpgradeWorkerTask {
         }
 
         // activate new worker
-        for (count, request) in server
-            .state
-            .generate_activate_requests()
-            .into_iter()
-            .enumerate()
-        {
-            server.scatter_on(request, finish_task, count + 1, Some(new_worker_id));
-        }
+        let requests = server.state.generate_activate_requests();
+        server.have_worker_listen(new_worker_id, requests, finish_task, 1);
     }
 }
 

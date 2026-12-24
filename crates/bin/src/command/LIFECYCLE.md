@@ -513,7 +513,12 @@ nothing undoes registers too when it changes a listener
 the activation of a listener that listens already. A worker that accepts one of
 them holds that listener, or no longer does, whatever became of its add. The
 removal of a cluster takes its frontends along, so `RollbackLedger::cluster_removed`
-drops the inverses that would put one of them back. A replay that
+drops the inverses that would put one of them back. The state that holds an order
+in flight also reaches workers that nobody sent the order to: one that starts from
+it, and one that is made to listen on every active listener
+(`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
+revert goes to them as an order that no client waits for (`undo_on_carriers`,
+`requests.rs`). A replay that
 `load_state` cancels gives its claims back with `Server::cancel_task`. The
 ledger is not part of an upgrade snapshot: a task restored by a main upgrade
 holds no claim and reverts on its own when it ends, exactly as before, so an
