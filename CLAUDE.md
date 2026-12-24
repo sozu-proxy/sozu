@@ -34,7 +34,7 @@ crates/
 
 `crates/testing/fuzz/` is an out-of-workspace cargo-fuzz crate with six targets: `fuzz_frame_parser`, `fuzz_hpack_decoder`, `fuzz_hpack_roundtrip`, `fuzz_udp_flow`, `fuzz_tcp_clienthello`, `fuzz_command_channel`.
 
-Dependency graph: `lib → command + kawa + poule`; `command → poule`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → bin + lib + command + sozu-client + poule` (+ moonpool, and nothing depends on `sim`); `sozu-client → command`; each connector `→ sozu-client + command`. `poule` and `kawa` are leaves: `libc` only for the first (plus `windows-sys` on Windows), `nom`, `memchr` and `log` for the second. Note the connector half of the graph never reaches `lib`, so a change to the proxy's protocol code cannot break them, and a connector's async dependency tree never enters the proxy.
+Dependency graph: `lib → command + kawa + poule`; `command → poule`; `bin → lib + command`; `e2e → lib + command` (`e2e-hooks`); `sim → bin + lib + command + sozu-client + poule + kawa` (+ moonpool, and nothing depends on `sim`); `sozu-client → command`; each connector `→ sozu-client + command`. `poule` and `kawa` are leaves: `libc` only for the first (plus `windows-sys` on Windows), `nom`, `memchr` and `log` for the second. Note the connector half of the graph never reaches `lib`, so a change to the proxy's protocol code cannot break them, and a connector's async dependency tree never enters the proxy.
 
 # Build
 

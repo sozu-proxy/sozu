@@ -56,5 +56,7 @@ prost = { workspace = true }
 serde_json = { workspace = true }
 # The buffer pool that `tests/pool_walk.rs` walks.
 poule = { workspace = true }
+# Holds the buffers of the HTTP sessions in `tests/checkout_walk.rs`.
+kawa = { workspace = true }
 # Writes the SaveState file `tests/mutable_commands_simulation.rs` replays.
 tempfile = { workspace = true }

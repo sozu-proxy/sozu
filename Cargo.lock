@@ -5759,6 +5759,7 @@ version = "2.3.8"
 dependencies = [
  "async-trait",
  "bb8",
+ "kawa",
  "mio",
  "moonpool-sim",
  "moonpool-walk",
