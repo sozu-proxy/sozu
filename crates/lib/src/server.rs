@@ -215,6 +215,7 @@ fn push_metric_detail_transition(
             transition_kind: transition_kind.to_owned(),
             client_id,
         }),
+        worker_id: None,
     });
 }
 

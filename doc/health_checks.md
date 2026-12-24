@@ -818,7 +818,7 @@ not required for the surface to function.
 ## Events
 
 Health state transitions emit events that can be consumed by subscribers (via
-`sozu events subscribe`):
+`sozu events`):
 
 - `HealthCheckHealthy` — a backend transitioned to healthy
 - `HealthCheckUnhealthy` — a backend transitioned to unhealthy
@@ -839,7 +839,8 @@ identity is moot — the event is about the cluster as a whole).
 health: it mixes those transitions with the whole control-plane audit trail
 (`CLUSTER_ADDED` through `EVENTS_SUBSCRIBED`), it requires a command-socket
 connection, which can also *change* the configuration, and its `Event` carries
-no tags and no worker identity.
+no tags. Its `worker_id` is that of a worker that died or was started, never that
+of the worker that saw a backend change.
 
 Setting [`events_socket`](configure.md) makes the main process publish the six
 backend-health transitions above — and only those — on a dedicated read-only

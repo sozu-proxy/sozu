@@ -1201,9 +1201,9 @@ impl CommandHub {
 
     /// Drain audit events queued by the [Server] and fan them out to every
     /// subscribed client (same path as worker-emitted backend events). Called
-    /// from the event loop after handling a request, and at the top of every
-    /// iteration right after [`Self::finish_ready_tasks`]: the events a task
-    /// raises when it completes come from no request handler.
+    /// from the event loop after handling a request or the end of a worker, and at
+    /// the top of every iteration right after [`Self::finish_ready_tasks`]: the
+    /// events a task raises when it completes come from no request handler.
     fn flush_pending_audit_events(&mut self) {
         let events: Vec<Event> = self.server.pending_audit_events.drain(..).collect();
         if events.is_empty() {
@@ -2769,8 +2769,8 @@ impl Server {
     }
 
     /// Queue an audit event for fan-out to subscribed clients. Drained by
-    /// `CommandHub::flush_pending_audit_events` after every request handler
-    /// and after every task sweep of the event loop.
+    /// `CommandHub::flush_pending_audit_events` after every request handler,
+    /// after the end of a worker and after every task sweep of the event loop.
     pub fn push_audit_event(&mut self, event: Event) {
         self.pending_audit_events.push_back(event);
     }
@@ -3000,8 +3000,13 @@ impl Server {
         // never an absolute total.
         let in_flight_before = self.task_table.in_flight.len();
 
+        let is_stop = matches!(
+            worker_request.content.request_type,
+            Some(RequestType::SoftStop(_) | RequestType::HardStop(_))
+        );
         for worker in self.workers.values_mut().filter(|w| matches(w)) {
             worker_count += 1;
+            worker.stop_requested |= is_stop;
             worker_request.id = scatter_request_id(worker.id, task_id, request_id);
             debug!("scattering to worker {}: {:?}", worker.id, worker_request);
             match worker.send(&worker_request) {
@@ -8341,6 +8346,56 @@ pub(super) mod tests {
         );
         assert_eq!(server.workers[&token].run_state, RunState::Stopped);
         assert!(alive(&mut child), "the child outlives every fence attempt");
+    }
+
+    /// The end of a worker is an event of `sozu events` when nothing asked for it:
+    /// once, however many times its channel is reported closed, and never for a
+    /// worker told to stop, nor while the whole proxy stops.
+    ///
+    /// TO SEE THIS RED: drop the call to `announce_dead_worker` from
+    /// `close_worker_with`, or any one of its three conditions
+    /// (`crates/bin/src/command/server/workers.rs`).
+    #[test]
+    fn only_a_worker_that_was_not_told_to_stop_is_announced_dead() {
+        let mut server = create_test_server();
+        let mut peers = Vec::new();
+        for worker_id in 5..8 {
+            peers.push(register_ready_test_worker(
+                &mut server,
+                worker_id,
+                4096,
+                65536,
+            ));
+        }
+        let task = server.new_task(
+            Box::new(TallyTask {
+                gatherer: DefaultGatherer::default(),
+                seen: Rc::default(),
+            }),
+            Timeout::None,
+        );
+        server.scatter_on(RequestType::SoftStop(SoftStop {}).into(), task, 0, Some(6));
+
+        let close = |server: &mut Server, worker_id: WorkerId| {
+            let token = server
+                .workers
+                .iter()
+                .find_map(|(token, worker)| (worker.id == worker_id).then_some(*token))
+                .expect("a registered worker");
+            server.close_worker_with(&token, |_| Ok(()));
+        };
+        for worker_id in [5, 6, 5] {
+            close(&mut server, worker_id);
+        }
+        server.run_state = ServerState::WorkersStopping;
+        close(&mut server, 7);
+
+        let announced: Vec<_> = server
+            .pending_audit_events
+            .iter()
+            .map(|event| (event.kind(), event.worker_id))
+            .collect();
+        assert_eq!(announced, [(EventKind::WorkerKilled, Some(5))]);
     }
 
     #[test]

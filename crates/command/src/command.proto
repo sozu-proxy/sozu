@@ -2281,7 +2281,9 @@ message ClusterInformation {
     repeated RequestUdpFrontend udp_frontends = 6;
 }
 
-// an event produced by a worker to notify about backends status
+// What `SubscribeEvents` streams: a change of the state of a backend, seen by a
+// worker, or something the main process did or saw, such as a change of the
+// configuration or the death of a worker.
 message Event {
     required EventKind kind = 1;
     optional string cluster_id = 2;
@@ -2296,18 +2298,22 @@ message Event {
     // See the `EventKind::METRIC_DETAIL_CHANGED` doc and the
     // `MetricDetailTransition` message below for the trust model.
     optional MetricDetailTransition metric_detail = 5;
+    // The worker that WORKER_KILLED and WORKER_RELAUNCHED are about. The main
+    // process sets it on these two kinds only.
+    optional uint32 worker_id = 6;
 }
 
 // One backend-state transition, as published on the dedicated read-only
 // events socket (the `events_socket` configuration key). This is NOT the
-// message the `SubscribeEvents` bus carries: that bus still carries
-// `Event`, unchanged, and never carries tags.
+// message the `SubscribeEvents` bus carries: that bus carries `Event`,
+// which has no tags.
 //
-// Why a separate message rather than fields on `Event`: `Event` is the
-// worker's message and also carries the 21 control-plane audit kinds, for
-// which "the tags folded from the cluster's frontends" is meaningless;
-// `tags` and `worker_id` are master-side knowledge; and `Event` is
-// serialized into `UpgradeSnapshot.pending_audit_events`.
+// Why a separate message rather than fields on `Event`: `Event` also
+// carries the control-plane audit kinds, for which "the tags folded from
+// the cluster's frontends" is meaningless; only the main process knows
+// `tags` and which worker reported a transition, while `Event.worker_id`
+// is the worker that died or was started; and `Event` is serialized into
+// `UpgradeSnapshot.pending_audit_events`.
 //
 // Delivery is at-most-once per reader: a reader whose queue is full loses
 // events rather than stalling the main process. A gap is detectable

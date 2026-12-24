@@ -1776,7 +1776,11 @@ impl Display for Event {
             self.backend_id(),
             self.cluster_id(),
             address,
-        )
+        )?;
+        match self.worker_id {
+            Some(worker_id) => write!(f, ", worker={worker_id}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1787,9 +1791,9 @@ mod tests {
     use prettytable::Table;
 
     use crate::proto::command::{
-        ClientAuthMode, ClusterHashes, ClusterMetrics, FilteredMetrics, HeaderMatchKind,
-        HeaderPredicate, HttpsListenerConfig, PathRule, RequestHttpFrontend, ResponseContent,
-        SocketAddress, WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
+        ClientAuthMode, ClusterHashes, ClusterMetrics, Event, EventKind, FilteredMetrics,
+        HeaderMatchKind, HeaderPredicate, HttpsListenerConfig, PathRule, RequestHttpFrontend,
+        ResponseContent, SocketAddress, WorkerMetrics, WorkerResponses, filtered_metrics::Inner,
         response_content::ContentType,
     };
 
@@ -1797,6 +1801,26 @@ mod tests {
         cluster_hashes_table, cluster_http_frontends_table, http_frontends_table,
         worker_has_metrics,
     };
+
+    /// Only an event about a worker names one, and the line of any other is what it
+    /// was before the field existed.
+    #[test]
+    fn an_event_names_the_worker_it_is_about() {
+        let mut event = Event {
+            kind: EventKind::WorkerKilled as i32,
+            worker_id: Some(3),
+            ..Event::default()
+        };
+        assert_eq!(
+            event.to_string(),
+            "worker killed, backend=, cluster=, address=, worker=3"
+        );
+        event.worker_id = None;
+        assert_eq!(
+            event.to_string(),
+            "worker killed, backend=, cluster=, address="
+        );
+    }
 
     const CA_PEM_SENTINEL: &str = "CLIENT_CA_PEM_BODY_SENTINEL";
     const CRL_PEM_SENTINEL: &str = "CLIENT_CRL_PEM_BODY_SENTINEL";

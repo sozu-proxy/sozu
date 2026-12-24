@@ -398,6 +398,7 @@ pub(crate) fn publish_passive_outcome(
             address: Some(address.into()),
             cluster_id: cluster_id.map(ToOwned::to_owned),
             metric_detail: None,
+            worker_id: None,
         });
     }
     if up {
@@ -409,6 +410,7 @@ pub(crate) fn publish_passive_outcome(
             address: Some(address.into()),
             cluster_id: cluster_id.map(ToOwned::to_owned),
             metric_detail: None,
+            worker_id: None,
         });
     }
 }
@@ -1232,6 +1234,7 @@ impl std::ops::Drop for Backend {
             address: Some(self.address.into()),
             cluster_id: None,
             metric_detail: None,
+            worker_id: None,
         });
     }
 }
@@ -1454,6 +1457,7 @@ impl BackendMap {
                     backend_id: None,
                     address: None,
                     metric_detail: None,
+                    worker_id: None,
                 });
             }
             (ClusterAvailability::AllDown, ClusterAvailability::Available) => {
@@ -1468,6 +1472,7 @@ impl BackendMap {
                     backend_id: None,
                     address: None,
                     metric_detail: None,
+                    worker_id: None,
                 });
             }
             _ => {}

@@ -3591,6 +3591,7 @@ fn audit_emit(
         // arm transitions only. See `command.proto`'s `Event` and
         // `MetricDetailTransition` comments.
         metric_detail: None,
+        worker_id: None,
     });
 }
 

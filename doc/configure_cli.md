@@ -461,7 +461,7 @@ Releases up to 2.3.8 fanned such a record out to every worker like the configura
 
 Anything else is refused before the main process reads, creates or writes anything, with the same message whether or not the path exists, and recorded in the audit log with `error_code=path_not_permitted`. The configured files are opened under the path of the configuration, never under the client's spelling of it. A state file owned by the client is how `sozu-client` batches requests, and keeps working for a connector that runs under its own account. Where the peer's user cannot be read (a platform without `SO_PEERCRED`), a socket only its owner can connect to (`0600`, the default) is taken to be reached by that owner, and a wider one confines every client.
 
-### Monitor status of backends with events
+### Watch events
 
 This CLI command:
 
@@ -469,8 +469,19 @@ This CLI command:
 sozu --config /path/to/config.toml events
 ```
 
-listens to events sent by Sōzu workers whenever a backend is down, up again,
-or when no backend is available.
+prints a line for each event, until it is interrupted:
+
+- a worker saw a backend go down or come back, or a cluster run out of available
+  backends or recover;
+- the main process received an order that changes the configuration;
+- a worker died without being told to stop (`worker killed`), or the main process
+  started one in its place (`worker relaunched`). The line ends with the
+  identifier of that worker:
+
+```
+main, worker killed, backend=, cluster=, address=, worker=0
+main, worker relaunched, backend=, cluster=, address=, worker=1
+```
 
 ## Live operator TUI (`sozu top`)
 

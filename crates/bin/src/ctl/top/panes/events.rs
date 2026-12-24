@@ -43,8 +43,9 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
         Cell::from("cluster"),
         Cell::from("backend"),
         Cell::from("address"),
-        // Only an event from the dedicated socket (#2001) can fill these; a
-        // SubscribeEvents one leaves them blank.
+        // An event from the dedicated socket (#2001) fills these. One of
+        // SubscribeEvents fills the first when a worker died or was replaced,
+        // and leaves the second blank.
         Cell::from("wrk"),
         Cell::from("tags"),
     ])
@@ -83,7 +84,9 @@ pub fn render(f: &mut Frame<'_>, area: Rect, app: &App, skin: &Skin) {
                     topev
                         .extras
                         .as_ref()
-                        .map(|extras| extras.worker_id.to_string())
+                        .map(|extras| extras.worker_id)
+                        .or(topev.event.worker_id)
+                        .map(|worker_id| worker_id.to_string())
                         .unwrap_or_default(),
                 ),
                 Cell::from(

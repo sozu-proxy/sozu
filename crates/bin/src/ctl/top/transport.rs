@@ -725,6 +725,7 @@ fn unwrap_backend_event(payload: &[u8]) -> Option<TopEvent> {
             backend_id: backend_event.backend_id.clone(),
             address: backend_event.address,
             metric_detail: None,
+            worker_id: None,
         },
         received_at: Instant::now(),
         extras: Some(EventExtras {

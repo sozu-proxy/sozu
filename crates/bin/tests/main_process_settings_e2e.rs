@@ -454,3 +454,95 @@ fn the_statsd_collector_receives_the_metrics_of_the_main_process_and_the_last_on
     sozu.wait_for_exit();
     assert_eq!(collector.last(&live), Some("0|g"), "{live}");
 }
+
+/// `sozu events` in the background, with the lines it printed so far.
+struct Events {
+    process: Child,
+    output: PathBuf,
+}
+
+impl Events {
+    fn subscribe(sozu: &Sozu) -> Self {
+        let output = sozu.config.with_file_name("events");
+        let events = Self {
+            process: Command::new(env!("CARGO_BIN_EXE_sozu"))
+                .args(["-c", sozu.config.to_str().unwrap(), "events"])
+                .stdout(File::create(&output).expect("the file of the events"))
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sozu events"),
+            output,
+        };
+        // The subscription is itself an event, and the first one of the stream.
+        events.wait_for("events subscribed");
+        events
+    }
+
+    fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.output)
+            .expect("read the events")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn wait_for(&self, text: &str) {
+        wait_until(text, || {
+            self.lines()
+                .iter()
+                .any(|line| line.contains(text))
+                .then_some(())
+        });
+    }
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// `sozu events` tells of a worker that dies and of the one that replaces it, and
+/// says nothing of a worker that `sozu upgrade --worker` replaces.
+///
+/// TO SEE THIS RED: remove either call to `push_worker_event`
+/// (`crates/bin/src/command/server/workers.rs`) for the first half; forget
+/// `stop_requested` in `Server::scatter_on_matching`
+/// (`crates/bin/src/command/server.rs`) for the second.
+#[test]
+#[ignore = "spawns the sozu binary with a worker, which it kills and upgrades"]
+fn the_events_tell_of_a_dead_worker_and_of_its_replacement() {
+    let sozu = Sozu::start("");
+    let events = Events::subscribe(&sozu);
+
+    let (dead, _) = sozu.worker();
+    sozu.replace_worker();
+    let (relaunched, _) = sozu.worker();
+    events.wait_for(&format!("worker={relaunched}"));
+
+    sozu.cli_ok(&["upgrade", "--worker", &relaunched.to_string()]);
+    wait_until("end of the upgraded worker", || {
+        (sozu.worker().0 != relaunched).then_some(())
+    });
+    // An event that must come after all those of the upgrade.
+    sozu.cli_ok(&["cluster", "remove", "--id", CLUSTER]);
+    events.wait_for("cluster removed");
+
+    let of_workers: Vec<String> = events
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("worker="))
+        .collect();
+    assert_eq!(of_workers.len(), 2, "{of_workers:?}");
+    assert!(
+        of_workers[0].contains("worker killed")
+            && of_workers[0].ends_with(&format!("worker={dead}")),
+        "{of_workers:?}"
+    );
+    assert!(
+        of_workers[1].contains("worker relaunched")
+            && of_workers[1].ends_with(&format!("worker={relaunched}")),
+        "{of_workers:?}"
+    );
+}

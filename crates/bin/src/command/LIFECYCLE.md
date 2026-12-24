@@ -108,11 +108,12 @@ turn:
   client answer it would give a real rejection: an old worker that closes
   before answering the `SoftStop` of an `upgrade --worker` fails that
   upgrade (§4).
-- serves the audit-event subscribers (`sozu events subscribe`). Audit events
+- serves the audit-event subscribers (`sozu events`). Audit events
   are queued on `Server::pending_audit_events` and reach the subscribers only
   through `CommandHub::flush_pending_audit_events`, which the loop calls right
   after the task sweep (`CommandHub::finish_ready_tasks`) at the top of every
-  iteration and after each handled client request. The sweep call is what
+  iteration, after each handled client request and once the channel of a worker
+  is closed (`CommandHub::on_worker_channel_closed`). The sweep call is what
   delivers the completion line of a task (`WorkerTask`, `LoadStateTask`, and
   `STATE_LOADED`, which a successful `load_state` raises at no other time):
   `GatheringTask::on_finish` runs only from that sweep, outside any request
@@ -120,7 +121,11 @@ turn:
   subscribers get the event in the iteration that finished the task, not at
   the next request. A worker's own `Event` answer is not queued there: it is
   forwarded to the subscribers as soon as `CommandHub::handle_worker_response`
-  routes it;
+  routes it. Two of the queued events are about a worker, and name it:
+  `WORKER_KILLED` when one dies, or is killed, without an order to stop
+  (`Server::announce_dead_worker`, which reads `WorkerSession::stop_requested`),
+  and `WORKER_RELAUNCHED` when `Server::automatic_worker_spawn` has started
+  another one;
 - sends the metrics of the main process to the statsd collector, when the
   configuration names one (`Aggregator::send_and_flush`,
   `crates/lib/src/metrics/mod.rs`). A metric is sent once per second at most:
