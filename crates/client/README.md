@@ -61,10 +61,16 @@ enabled. A timeout means the request may already have reached Sōzu, so
 discards the connection after a timeout or cancellation so a late response
 cannot be mistaken for the result of a later request.
 
+Before it sends a request, the client checks the connection it is about to use.
+If Sōzu closed it, as a restart does, or if it holds a message that answers no
+request, the client discards it and opens another one. The request then waits
+for Sōzu to listen again, until its deadline.
+
 The `unpooled` feature applies the same request deadline. Its
-`Client::connect_with_timeout` also bounds the initial connection. If a request
-is interrupted, that client reports `unpooled::Error::Unavailable` on later
-requests because its stream can no longer be synchronized safely.
+`Client::connect_with_timeout` also bounds the initial connection. That client
+has one connection and never opens another: once a request was interrupted, or
+the check above fails, every request answers `unpooled::Error::Unavailable`
+without being sent.
 
 When rolling back a controller built with an older `sozu-command-lib`, avoid
 rewriting clusters that use Sōzu 2.3 fields: an older `AddCluster` order

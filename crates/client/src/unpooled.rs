@@ -55,7 +55,10 @@ pub enum Error {
     Prepare(crate::channel::Error),
     #[error("Sōzu operation timed out after {0:?}; a request outcome may be unknown")]
     Timeout(Duration),
-    #[error("Sōzu connection is unavailable after an interrupted request")]
+    /// The only connection of this client cannot serve a request any more: one was
+    /// interrupted, Sōzu closed it, or it holds a message that answers no request.
+    /// Nothing was sent. Connect again.
+    #[error("Sōzu connection is unavailable, connect again")]
     Unavailable,
 }
 
@@ -94,6 +97,7 @@ impl Client {
         trace!("Retrieve a connection to Sōzu's socket");
         let mut slot = self.channel.lock().await;
         let mut conn = slot.take().ok_or(Error::Unavailable)?;
+        conn.check_idle().map_err(|_| Error::Unavailable)?;
 
         trace!("Send request to Sōzu");
         conn.write_message(&Request {

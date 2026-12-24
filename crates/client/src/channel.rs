@@ -3,6 +3,7 @@
 //! This module provides a connection manager over Sōzu channel
 
 use std::{
+    io::{ErrorKind, Read},
     os::fd::{AsRawFd, RawFd},
     path::PathBuf,
 };
@@ -182,8 +183,38 @@ impl Connection {
         self.reusable
     }
 
-    fn socket_error(&mut self) -> Result<Option<std::io::Error>, std::io::Error> {
-        self.io.get_mut().channel.sock.take_error()
+    /// Check that the connection can serve a request: Sōzu keeps it open, and
+    /// nothing is left on it. A connection that fails is never reusable again.
+    ///
+    /// A [`Response`] does not say which request it answers, so the client takes
+    /// the next one that comes. One that is here before the request is sent answers
+    /// something else. One that comes later cannot be told from the answer.
+    pub(crate) fn check_idle(&mut self) -> Result<(), std::io::Error> {
+        let channel = &mut self.io.get_mut().channel;
+        let left = match channel.front_buf.available_data() {
+            // The socket does not block. An error that it holds comes out here too.
+            0 => channel.sock.read(&mut [0]),
+            unread => Ok(unread),
+        };
+        let error = match left {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => error,
+            Ok(0) => {
+                std::io::Error::new(ErrorKind::ConnectionAborted, "Sōzu closed the connection")
+            }
+            Ok(_) => std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Sōzu sent a message that answers no request",
+            ),
+        };
+
+        self.reusable = false;
+        if error.kind() == ErrorKind::ConnectionAborted {
+            debug!("Sōzu closed an idle connection");
+        } else {
+            error!(error = error.to_string(), "connexion to sōzu has errors");
+        }
+        Err(error)
     }
 }
 
@@ -217,33 +248,12 @@ impl ManageConnection for ConnectionManager {
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
         // We do not perform a ping-pong message as we know that the unix socket
         // is working if it is present.
-        //
-        // We only check that the socket behind the connection has no error.
-        match conn.socket_error() {
-            Ok(Some(err)) | Err(err) => {
-                error!(error = err.to_string(), "connexion to sōzu has errors");
-                Err(Error::SocketError(err))
-            }
-            Ok(None) => Ok(()),
-        }
+        conn.check_idle().map_err(Error::SocketError)
     }
 
     #[tracing::instrument(skip_all)]
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        if !conn.reusable {
-            return true;
-        }
-
-        // Check if the connection could be reused by the connection pool.
-        //
-        // We only check that the socket behind the connection has no error.
-        match conn.socket_error() {
-            Ok(Some(err)) | Err(err) => {
-                error!(error = err.to_string(), "connexion to sōzu has errors");
-                true
-            }
-            Ok(None) => false,
-        }
+        !conn.reusable || conn.check_idle().is_err()
     }
 }
 

@@ -112,6 +112,13 @@
 
 - Every crate of the repository lives under `crates/`: `bin/`, `lib/`, `command/`, `poule/` and `sozu-client/` are now `crates/bin/`, `crates/lib/`, `crates/command/`, `crates/poule/` and `crates/client/`; the three connectors are `crates/connectors/{pki,prometheus,pulsar}/`; and `e2e/`, `sim/` and `fuzz/` are `crates/testing/{e2e,sim,fuzz}/`. Crate names, published packages, features and `target/release/sozu` do not change, and a Cargo `git` dependency finds its crate by name as before. The Dockerfile, RPM spec, PKGBUILD and release workflow of this repository follow the move; a build script of your own that reads a file by its path in the source tree (`bin/config.toml`, `lib/assets/…`, `command/assets/…`, `command/src/command.proto`) needs the new prefix. `cargo fuzz` now needs `--fuzz-dir crates/testing/fuzz`. Paths in the entries below are those of the time they were written.
 
+<!-- changelog-slot:client-idle-connections -->
+
+### Fixed
+
+- `sozu-client` no longer loses a request on a connection that Sōzu closed while no request used it. The pool checked an idle connection for a socket error only, and a normal close is not one: after a restart of Sōzu, each connection that the pool held made one request fail (`failed to send request, io write error`), although Sōzu was back. The Pulsar connector exits on such an error. A hot upgrade keeps the connections, and was not affected. The client now reads the idle connection before it uses it, in place of the call that asked for the socket error, and opens another one when Sōzu closed it. A request sent while Sōzu is down therefore waits for it until its deadline, as the first request of a client already did. The `unpooled` client, which has one connection, answers `Unavailable` at once. Covered by `test_a_connection_closed_while_idle_is_not_given_out_again`.
+- `sozu-client` never takes a message that answers no request for the answer to the next one. A response does not say which request it answers, so one message too many on a connection shifted every later answer by one request. No version of Sōzu is known to send one: each request gets exactly one final answer. The same check now discards a connection that holds such a message; one that arrives after the request was sent cannot be told from its answer. Covered by `test_a_message_that_answers_no_request_is_never_an_answer` and `test_unpooled_client_does_not_use_a_connection_spoiled_while_idle`.
+
 <!-- changelog-slot:vendored-crates-ci -->
 
 ### Changed

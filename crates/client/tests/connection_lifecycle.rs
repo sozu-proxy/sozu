@@ -295,6 +295,122 @@ fn test_an_unknown_status_ends_the_connection() {
     server.join().expect("server must exit cleanly");
 }
 
+/// Sōzu closes the connection while no request uses it, as it does when it stops.
+/// No request is lost for it: the next one goes to a fresh connection.
+#[test]
+fn test_a_connection_closed_while_idle_is_not_given_out_again() {
+    let (go_tx, go_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let (_directory, path, server) = sozu(move |listener| {
+        let mut first = channel(accept(&listener));
+        answer(&mut first, &[ok("first")]);
+        go_rx.recv_timeout(PATIENCE).expect("test must let go");
+        drop(first);
+        closed_tx.send(()).expect("test must wait for the close");
+        answer(&mut channel(accept(&listener)), &[ok("fresh")]);
+    });
+
+    runtime().block_on(async {
+        let client = Client::try_new(properties(&path))
+            .await
+            .expect("client must be created");
+        let first = client.send(status()).await.expect("first is accepted");
+        assert_eq!(first.message, "first");
+
+        stop_the_client_until(go_tx, closed_rx);
+        let second = client.send(status()).await.expect("a fresh connection");
+        assert_eq!(second.message, "fresh");
+    });
+    server.join().expect("server must exit cleanly");
+}
+
+/// An answer names no request, so one message too many would pass for the answer to
+/// the next request, and each answer after it for that of the request after its own.
+#[test]
+fn test_a_message_that_answers_no_request_is_never_an_answer() {
+    let (go_tx, go_rx) = mpsc::channel();
+    let (written_tx, written_rx) = mpsc::channel();
+    let (_directory, path, server) = sozu(move |listener| {
+        // Behind the answer: the client reads both at once.
+        let mut first = channel(accept(&listener));
+        answer(&mut first, &[ok("first"), ok("not an answer")]);
+        // Later, on a connection that waits in the pool.
+        let mut second = channel(accept(&listener));
+        answer(&mut second, &[ok("second")]);
+        go_rx.recv_timeout(PATIENCE).expect("test must let go");
+        second
+            .write_message(&ok("not an answer"))
+            .expect("message must be sent");
+        written_tx.send(()).expect("test must wait for the message");
+        answer(&mut channel(accept(&listener)), &[ok("third")]);
+    });
+
+    runtime().block_on(async {
+        let client = Client::try_new(properties(&path))
+            .await
+            .expect("client must be created");
+        for message in ["first", "second"] {
+            let response = client.send(status()).await.expect("request is accepted");
+            assert_eq!(response.message, message);
+        }
+        stop_the_client_until(go_tx, written_rx);
+        let third = client.send(status()).await.expect("a fresh connection");
+        assert_eq!(third.message, "third");
+    });
+    server.join().expect("server must exit cleanly");
+}
+
+/// The simple client has one connection: once it is spoiled, the client says so
+/// before it sends anything.
+#[cfg(feature = "unpooled")]
+#[test]
+fn test_unpooled_client_does_not_use_a_connection_spoiled_while_idle() {
+    for spoil in [
+        |_: Channel<Response, Request>| None,
+        |mut channel: Channel<Response, Request>| {
+            channel
+                .write_message(&ok("not an answer"))
+                .expect("message must be sent");
+            Some(channel)
+        },
+    ] {
+        let (go_tx, go_rx) = mpsc::channel();
+        let (spoiled_tx, spoiled_rx) = mpsc::channel();
+        let (ended_tx, ended_rx) = mpsc::channel::<()>();
+        let (_directory, path, server) = sozu(move |listener| {
+            let mut channel = channel(accept(&listener));
+            answer(&mut channel, &[ok("first")]);
+            go_rx.recv_timeout(PATIENCE).expect("test must let go");
+            let channel = spoil(channel);
+            spoiled_tx.send(()).expect("test must wait for it");
+            ended_rx.recv_timeout(PATIENCE).expect("test must end");
+            if let Some(mut channel) = channel {
+                let read = channel.sock.read(&mut [0]);
+                assert!(!matches!(read, Ok(1)), "no request may be sent");
+            }
+        });
+
+        runtime().block_on(async {
+            let client = sozu_client::unpooled::Client::connect(properties(&path))
+                .await
+                .expect("unpooled client must connect");
+            let first = client.send(status()).await.expect("first is accepted");
+            assert_eq!(first.message, "first");
+
+            stop_the_client_until(go_tx, spoiled_rx);
+            for _ in 0..2 {
+                let error = client.send(status()).await.expect_err("spoiled connection");
+                assert!(
+                    matches!(error, sozu_client::unpooled::Error::Unavailable),
+                    "got {error:?}"
+                );
+            }
+        });
+        ended_tx.send(()).expect("server must wait for the end");
+        server.join().expect("server must exit cleanly");
+    }
+}
+
 /// Read one byte of the request. Closing the stream while the rest waits in it
 /// leaves an error on the socket of the client.
 fn receive_one_byte(stream: &mut StdUnixStream) {
