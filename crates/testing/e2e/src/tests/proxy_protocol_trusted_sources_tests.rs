@@ -149,7 +149,7 @@ fn verdict(stream: &mut TcpStream) -> Verdict {
 }
 
 /// Poll `backend.accept(client_id)` until it succeeds or `deadline` elapses.
-/// Each `accept()` blocks up to 100 ms, so this waits without spinning.
+/// Each `accept()` blocks up to `EVENT_BUDGET`, so this waits without spinning.
 fn accept_within(backend: &mut SyncBackend, client_id: usize, deadline: Duration) -> bool {
     let started = Instant::now();
     loop {

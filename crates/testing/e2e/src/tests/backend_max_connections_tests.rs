@@ -43,8 +43,8 @@ const EXHAUSTED: &str = "backend.max_connections.exhausted";
 const SKIPPED: &str = "backend.max_connections.skipped";
 
 /// Accept the next connection the worker opens to `backend` as `client_id`,
-/// or give up at `deadline`. The listener accepts with a 100 ms timeout, so
-/// this polls.
+/// or give up at `deadline`. The listener gives up after `EVENT_BUDGET`,
+/// so this polls.
 fn accept_within(backend: &mut SyncBackend, client_id: usize, deadline: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < deadline {

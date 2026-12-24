@@ -231,7 +231,7 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
 }
 
 /// Accept one connection on `backend` as `client_id` before `within` elapses.
-/// Each `accept` blocks at most the listener's 100 ms `SO_RCVTIMEO`.
+/// Each `accept` blocks at most the listener's `SO_RCVTIMEO`, `EVENT_BUDGET`.
 pub(super) fn accept_within(backend: &mut SyncBackend, client_id: usize, within: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < within {
@@ -1099,7 +1099,7 @@ fn await_next_request(
     let mut pooled = Vec::new();
     let mut buffer = [0u8; 4096];
     while start.elapsed() < within {
-        // Connection 0 reads with a 100 ms timeout, `accept` waits as long.
+        // Connection 0 reads for at most `EVENT_BUDGET`, `accept` waits as long.
         if let Ok(n) = backend_stream(backend, 0).read(&mut buffer)
             && n > 0
         {

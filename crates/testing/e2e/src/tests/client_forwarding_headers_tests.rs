@@ -23,7 +23,7 @@
 //!    that an `UpdateHttpsListener` patch sets to `true` before the
 //!    connection is opened.
 
-use std::{io::Write, net::SocketAddr, thread, time::Duration};
+use std::{io::Write, net::SocketAddr, time::Duration};
 
 use sozu_command_lib::{
     config::ListenerBuilder,
@@ -32,7 +32,10 @@ use sozu_command_lib::{
     },
 };
 
-use super::h2_utils::{H2Frame, h2_handshake, raw_h2_connection, setup_h2_listener_only};
+use super::{
+    h1_unsolicited_upgrade_tests::accept_within,
+    h2_utils::{H2Frame, h2_handshake, raw_h2_connection, setup_h2_listener_only},
+};
 use crate::{
     http_utils::http_ok_response,
     mock::{client::Client, sync_backend::Backend as SyncBackend},
@@ -273,14 +276,7 @@ fn h2_round_trip(name: &str, patch: Option<bool>) -> Option<(String, u16)> {
     tls.flush().expect("the request HEADERS must be flushed");
 
     // Sōzu connects to the backend a few event-loop passes later.
-    let accepted = (0..200).any(|_| {
-        if backend.accept(0) {
-            true
-        } else {
-            thread::sleep(Duration::from_millis(10));
-            false
-        }
-    });
+    let accepted = accept_within(&mut backend, 0, Duration::from_secs(5));
     let received = if accepted { backend.receive(0) } else { None };
     backend.disconnect();
     drop(tls);

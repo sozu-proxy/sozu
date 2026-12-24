@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::BUFFER_SIZE;
+use crate::mock::EVENT_BUDGET;
 
 /// HTTP/TCP mock client
 /// Wrapper over a TCP connection
@@ -41,10 +42,10 @@ impl Client {
     pub fn connect(&mut self) {
         let stream = TcpStream::connect(self.address).expect("could not connect");
         stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(EVENT_BUDGET))
             .expect("could not set read timeout");
         stream
-            .set_write_timeout(Some(Duration::from_millis(100)))
+            .set_write_timeout(Some(EVENT_BUDGET))
             .expect("could not set write timeout");
         self.stream = Some(stream);
     }
@@ -191,10 +192,10 @@ impl Client {
     /// socket reads it takes, and count it only once it is whole.
     ///
     /// `receive` counts one response per `read()`, which holds only when the
-    /// whole response lands in a single segment within the 100 ms socket
-    /// timeout `connect` installs. Under load neither is guaranteed: a
-    /// response later than 100 ms is not counted at all, and one split across
-    /// two segments is counted twice. Returns `None`, and counts nothing, when
+    /// whole response lands in a single segment within `EVENT_BUDGET`, the
+    /// socket timeout `connect` installs. Under load neither is guaranteed: a
+    /// later response is not counted at all, and one split across two segments
+    /// is counted twice. Returns `None`, and counts nothing, when
     /// `deadline` elapses, the peer closes, or the bytes read are not exactly
     /// one response.
     pub fn receive_response(&mut self, deadline: Duration) -> Option<String> {

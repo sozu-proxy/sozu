@@ -38,7 +38,7 @@ use crate::{
 
 /// Wallclock budget for the H1 [`SyncBackend`] to register a single
 /// connection from sozu after the test sends its request. Calibrated
-/// for the listener's 100 ms internal poll plus several retries; large
+/// for the listener's own `EVENT_BUDGET` plus a retry; large
 /// enough to absorb a slow CI runner without bloating happy-path
 /// runtime (the loop exits on the first successful accept).
 const SYNC_BACKEND_ACCEPT_BUDGET_MS: u64 = 2000;
@@ -49,10 +49,10 @@ const SYNC_BACKEND_ACCEPT_BUDGET_MS: u64 = 2000;
 /// accept needs the budget of two cycles.
 const SYNC_BACKEND_TWO_SHOT_ACCEPT_BUDGET_MS: u64 = 4000;
 
-/// Sleep between [`SyncBackend::accept`] retries. Small enough that the
-/// 2 s budget gets ~400 attempts; large enough that a busy spin does
-/// not burn a CPU core. Does not extend the deadline (see
-/// `accept_with_retry`).
+/// Sleep between [`SyncBackend::accept`] retries. An attempt with nothing
+/// to accept already waits for `EVENT_BUDGET`: the sleep keeps an attempt
+/// that fails at once from burning a CPU core. Does not extend the deadline
+/// (see `accept_with_retry`).
 const SYNC_BACKEND_RETRY_SLEEP_MS: u64 = 5;
 
 /// Wallclock budget for the [`H2Backend`] mock to record at least one
@@ -121,7 +121,7 @@ fn add_backend(
 }
 
 /// Retry [`SyncBackend::accept`] for up to `total_ms` (the underlying
-/// listener has a 100 ms read timeout, so a single call can return
+/// listener gives up after `EVENT_BUDGET`, so a single call can return
 /// before sozu has opened its outbound connection on a slow CI runner).
 ///
 /// Sleeps [`SYNC_BACKEND_RETRY_SLEEP_MS`] between attempts so a busy

@@ -305,7 +305,7 @@ fn exchange_on(
     let mut accepted = None;
     'wait: while start.elapsed() < ARRIVAL {
         for (index, back) in backs.iter_mut().enumerate() {
-            // Each `accept` blocks at most the listener's 100 ms timeout.
+            // Each `accept` blocks at most the listener's `EVENT_BUDGET`.
             if back.backend.accept(back.accepted) {
                 accepted = Some((index, back.accepted));
                 back.accepted += 1;

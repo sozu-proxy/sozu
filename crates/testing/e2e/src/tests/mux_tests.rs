@@ -2350,12 +2350,12 @@ fn try_h1_rejects_ambiguous_cl_te() -> State {
     // Sozu may forward the request to backend. If it does, we need to
     // accept and respond so the smuggling request completes. Otherwise
     // the backend connection stays pending and blocks subsequent requests.
-    // Use a short sleep then try to accept (100ms timeout from listener).
+    // Use a short sleep then try to accept (`EVENT_BUDGET` from the listener).
     thread::sleep(Duration::from_millis(200));
 
     // Try to service the smuggling request on the backend side.
     // If sozu rejected it with 400, the backend never gets a connection
-    // and accept() returns false after the 100ms timeout.
+    // and accept() returns false after that timeout.
     let smuggling_forwarded = backend.accept(0);
     if smuggling_forwarded {
         backend.receive(0);
@@ -3283,7 +3283,7 @@ fn try_h1_close_delimited_body_is_not_followed_by_a_pipelined_response() -> Stat
         }
         // Answer the second request if sozu forwards it, so the defect shows
         // as its response inside the first body. `accept` waits at most the
-        // listener's 100 ms receive timeout.
+        // listener's receive timeout, `EVENT_BUDGET`.
         if !served_second && backend.accept(1) {
             backend.receive(1);
             backend.set_response(http_ok_response("pong1"));
