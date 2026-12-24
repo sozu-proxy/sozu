@@ -686,7 +686,7 @@ impl ProxySession for HttpSession {
     }
 
     fn needs_ready_pass(&self) -> bool {
-        matches!(&self.state, HttpStateMachine::Mux(mux) if mux.has_pending_backend_failure())
+        matches!(&self.state, HttpStateMachine::Mux(mux) if mux.needs_ready_pass())
     }
 
     fn yielded(&mut self) -> bool {

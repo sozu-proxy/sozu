@@ -5415,6 +5415,19 @@ impl ConnectionH2 {
         false
     }
 
+    /// The request a frontend has stopped reading for: the next frame does not
+    /// fit in what is left of its buffer. The whole connection waits with it,
+    /// because its frames can only be read in the order they came.
+    pub(super) fn request_without_room(&self, streams: &[Stream]) -> Option<GlobalStreamId> {
+        if self.readiness.interest.is_readable() || !self.position.is_server() {
+            return None;
+        }
+        let (H2StreamId::Other { gid, .. }, amount) = self.stream_table.expect_read()? else {
+            return None;
+        };
+        (streams[gid].front.storage.available_space() < amount).then_some(gid)
+    }
+
     /// Mark a stream's position-appropriate end-of-stream flag.
     ///
     /// Server reads from the front (client), so sets `front_received_end_of_stream`.

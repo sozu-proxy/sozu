@@ -1286,6 +1286,40 @@ header in behind it and took the RST for one of the backend's own frames
 (sozu-proxy/sozu#1597). It is queued in the ordered output queue now, like a
 PING or SETTINGS ACK, behind any half-written stream frame's rest.
 
+### 5.5 A request without room holds its connection back
+
+One buffer holds what a client uploads on a stream until a backend takes it.
+When the next DATA frame does not fit in what is left of it, the connection
+drops its READABLE interest and waits, `expect_read` naming that stream. All of
+it waits: frames are read in the order they came, so what the client sent for
+another stream, or a WINDOW_UPDATE, stays behind that DATA frame. The write that
+gives the upload to its backend makes room, and `Connection::try_resume_reading`
+resumes the read.
+
+Nothing makes room when nobody takes these bytes any more: the request was
+answered without its backend, or that backend is gone (`StreamState::Unlinked`),
+or it has closed its side behind the beginning of its answer, and
+`Mux::ready_inner` writes nothing more to it. The client and Sōzu then waited
+for each other until a timeout closed the connection with every stream on it,
+whenever the client had to send a frame for the exchange to go on, as the
+WINDOW_UPDATE the answer needs. `Mux::abandoned_request` finds that request,
+and `Mux::make_room_in_abandoned_request` drops what it holds, at each iteration
+of `Mux::ready_inner`; the rest of the upload goes the same way. A timeout
+answers a request outside `Mux::ready`, and no event announces frames that have
+been in the client's socket for long, so `Mux::needs_ready_pass` asks for the
+pass that reads them.
+
+A backend that is still there and takes nothing does hold the connection back,
+until it reads or a timeout answers for it.
+
+Pinned by `a_frame_behind_an_answered_upload_is_read`,
+`a_frame_behind_an_upload_that_timed_out_is_read` and
+`a_window_update_behind_an_upload_is_read_when_its_backend_has_closed`
+(`mod.rs`), and end to end by
+`test_h2_window_update_behind_a_refused_upload_is_read` and
+`test_h2_window_update_behind_an_upload_that_timed_out_is_read`
+(`crates/testing/e2e/src/tests/h2_window_update_tests.rs`).
+
 ---
 
 ## 6. `shrink_trailing_recycle` (mod.rs)
@@ -1579,7 +1613,7 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
 - A connection still `BackendStatus::Connecting` when it fires timed out on
   `connect_timeout`: no byte of any request reached the backend. The
   backend-token branch of `Mux::timeout_inner` flags its readiness `ERROR`, as
-  the kernel flags a refused dial, and returns; `Mux::has_pending_backend_failure`
+  the kernel flags a refused dial, and returns; `Mux::needs_ready_pass`
   makes `Server::timeout` run `ready` (`ProxySession::needs_ready_pass`), whose
   dead-backend branch counts the failure (`failures`, `retry_policy`,
   `backend.down`), records the address in each stream's

@@ -13,6 +13,9 @@
 //! one-shot enlargement, then one stream-0 WINDOW_UPDATE per half of the
 //! advertised connection window received. Stream-level credit is still
 //! returned per DATA frame; those frames are counted and printed only.
+//!
+//! The last two tests hold Sōzu to reading a WINDOW_UPDATE that sits behind
+//! an upload nobody takes any more.
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -25,7 +28,7 @@ use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, ListenerType, RequestHttpFrontend,
-        SocketAddress, request::RequestType,
+        SocketAddress, UpdateHttpsListenerConfig, request::RequestType,
     },
 };
 
@@ -389,4 +392,72 @@ fn test_h2_download_connection_window_updates_are_bounded() {
     assert_eq!(client.data_received, TRANSFER, "client body size");
     drop(client);
     finish(worker, front_port, backend);
+}
+
+/// A client that accepts no octet of a response yet sends three full DATA
+/// frames to a backend that takes none of them: both advertise a window of 0,
+/// and Sōzu, which gives a request one buffer, stops reading the connection.
+/// `refuse` is what the backend does once it knows the request. The answer
+/// then waits for a WINDOW_UPDATE that sits behind the upload: Sōzu has to
+/// read that far, although the request has no room left.
+///
+/// Returns the octets the client got as an answer.
+fn upload_that_nobody_takes(
+    name: &str,
+    refuse: impl FnOnce(&mut Peer<TcpStream>) + Send + 'static,
+) -> usize {
+    let back_address = create_local_address();
+    let listener = bind_std_listener(back_address, "raw H2 backend");
+    let (mut worker, front_port) = setup_h2_backend_cluster(name, back_address);
+    worker.send_proxy_request_type(RequestType::UpdateHttpsListener(
+        UpdateHttpsListenerConfig {
+            address: SocketAddress::new_v4(127, 0, 0, 1, front_port),
+            back_timeout: Some(1),
+            ..Default::default()
+        },
+    ));
+    worker.read_to_last();
+    let backend = thread::spawn(move || {
+        let mut sozu = accept_backend(&listener);
+        sozu.send(H2Frame::settings(&[(0x4, 0)]));
+        sozu.pump_until("the request", |peer| peer.headers);
+        // Let Sōzu fill its buffer.
+        thread::sleep(Duration::from_millis(300));
+        refuse(&mut sozu);
+        // Keep the connection up until the client read the answer.
+        thread::sleep(Duration::from_secs(3));
+    });
+
+    let mut client = connect_client(front_port);
+    client.send(H2Frame::settings(&[(0x4, 0)]));
+    client.send(H2Frame::headers(1, post_headers(), true, false));
+    client.send_body(1, 3 * MAX_FRAME);
+    client.pump_until("the head of the answer", |peer| peer.headers);
+    client.send(H2Frame::window_update(1, DEFAULT_STREAM_WINDOW));
+    client.io.flush().unwrap();
+    client.pump_until("the answer", |peer| peer.end_stream);
+    let received = client.data_received;
+    drop(client);
+    finish(worker, front_port, backend);
+    received
+}
+
+/// The backend refuses the rest of the upload, as RFC 9113 §8.1 has it: the
+/// whole response, then RST_STREAM with NO_ERROR.
+#[test]
+fn test_h2_window_update_behind_a_refused_upload_is_read() {
+    let received = upload_that_nobody_takes("H2-WU-REFUSED-UPLOAD", |sozu| {
+        let stream_id = sozu.headers_stream;
+        sozu.send(H2Frame::headers(stream_id, vec![STATUS_200], true, false));
+        sozu.send(H2Frame::data(stream_id, b"pong".to_vec(), true));
+        sozu.send(H2Frame::rst_stream(stream_id, 0));
+    });
+    assert_eq!(received, b"pong".len());
+}
+
+/// The backend says nothing: Sōzu answers 504 itself after `back_timeout`.
+#[test]
+fn test_h2_window_update_behind_an_upload_that_timed_out_is_read() {
+    let received = upload_that_nobody_takes("H2-WU-LATE-UPLOAD", |_| ());
+    assert_ne!(received, 0, "the page of the 504");
 }

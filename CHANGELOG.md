@@ -401,6 +401,12 @@
 
 - An HTTP/2 request that had arrived in part when a worker began to stop, an upgrade included, is served. Sōzu waited for the rest of it only when it came in a CONTINUATION frame ([#1647](https://github.com/sozu-proxy/sozu/issues/1647)). When the network had cut the HEADERS frame itself, the connection closed at once, without the final GOAWAY that tells the client which requests it may send again, and the client could lose the end of the response before it as well. The wait ends with `h2_graceful_shutdown_deadline_seconds`, as it did for a CONTINUATION.
 
+<!-- changelog-slot:upload-that-nobody-reads -->
+
+### Fixed
+
+- A backend that refuses a large upload no longer freezes the client's HTTP/2 connection. One buffer holds what Sōzu has read of a request body and no backend has taken, and Sōzu stops reading the connection while that buffer is full. When the backend had answered, with a 413 say, and closed, or when a timeout had answered in its place, nothing emptied the buffer any more: every other request of the connection waited behind the upload until `front_timeout` closed it, 60 s later by default. So did the answer itself when it needed a WINDOW_UPDATE to leave. Sōzu now drops what is left of such an upload and reads on.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added
