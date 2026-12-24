@@ -1,7 +1,7 @@
 mod protocol;
 mod storage;
 
-pub use protocol::{edit, field, h1, h2, response};
+pub use protocol::{edit, field, h1, h2, method, path, response, target};
 pub use storage::*;
 
 pub struct SliceBuffer<'a>(pub &'a mut [u8]);

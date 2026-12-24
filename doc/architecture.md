@@ -347,9 +347,21 @@ crates/kawa/src/protocol/h1/
 └── trailers.rs              Fields a parse added to the trailer section
 ```
 
-Two modules of `kawa` serve both versions: `crates/kawa/src/protocol/response.rs` tells an interim
-response from the final one and lists the statuses without content, and
-`crates/kawa/src/protocol/edit.rs` removes, sets and appends header lines in a parsed head.
+The rest of `kawa` serves both versions:
+
+```
+crates/kawa/src/protocol/
+├── edit.rs                  Header lines removed, set and appended in a parsed head
+├── field.rs                 Names, tokens and comma-separated lists of fields
+├── method.rs                Method, and whether a request may be sent twice
+├── path.rs                  The paths a server may read in a request target
+├── response.rs              Interim or final response, statuses without content
+└── target.rs                Origin form of an absolute target, whether a path can
+                             be looked up
+```
+
+The router looks a request up under each reading of `path.rs`
+(`crates/lib/src/router/canonical_path.rs`).
 
 The multiplexer that uses the HTTP/2 part is in `sozu-lib`:
 

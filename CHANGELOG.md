@@ -67,6 +67,12 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:kawa-request-target -->
+
+### Added
+
+- `kawa::path` gives the paths a server may read in a request target: its canonical form, and what other decodings and a URL parser make of it. `kawa::target` gives the origin form of an absolute target and tells whether a path can be looked up, and `kawa::method::Method` reads a method. The code was in `sozu-lib`, whose router still refuses a request that another reading of its path would send to another frontend. `kawa` now depends on `memchr`, which `nom` already brought. Nothing changes for the operators of Sōzu.
+
 <!-- changelog-slot:kawa-message-endings -->
 
 ### Added

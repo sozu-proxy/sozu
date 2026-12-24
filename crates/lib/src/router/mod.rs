@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+use kawa::path::{Decoding, Reading, Stage, is_stable};
 use regex::bytes::Regex;
 use sozu_command::{
     config::{validate_answer_policy, validate_header_predicate},
@@ -27,7 +28,6 @@ use crate::{
     router::pattern_trie::{InlineTrieMatches, InsertResult, TrieNode, TrieSubMatch},
     sozu_command::logging::ansi_palette,
 };
-pub(crate) use canonical_path::is_routable;
 use canonical_path::{PatternCensus, PatternForms};
 
 /// Module-level prefix tag for `crates/lib/src/router/`. Honours the runtime
@@ -155,7 +155,7 @@ pub enum RouterError {
     /// `crates/lib/src/router/canonical_path.rs`). The mux refuses with it too a
     /// path that does not start with `/`, other than an empty path, a bare
     /// query and `OPTIONS *`, before the lookup (`is_routable` in
-    /// `crates/lib/src/router/canonical_path.rs`). Answered 400. Carries lengths
+    /// `crates/kawa/src/protocol/target.rs`). Answered 400. Carries lengths
     /// only, never the path.
     #[error("path_divergence method={method:?} host_bytes={host_bytes} path_bytes={path_bytes}")]
     PathDivergence {
@@ -234,11 +234,7 @@ enum Patterns {
     /// Their form under this reading after this decoding at this stage,
     /// precomputed when the rule was added: the lookups of the divergence
     /// check.
-    Read(
-        canonical_path::Stage,
-        canonical_path::Decoding,
-        canonical_path::Reading,
-    ),
+    Read(Stage, Decoding, Reading),
 }
 
 /// The rule a lookup selected, borrowed from the router.
@@ -400,7 +396,7 @@ impl Router {
         // paying up to `MAX_CHECK_LOOKUPS` lookups of a long target that one
         // HTTP/2 client can resend for a few bytes through its HPACK table.
         if let Some(raw) = selected.as_ref().map(Selected::rule)
-            && (self.patterns.any_rewritten() || !canonical_path::is_stable(path_b))
+            && (self.patterns.any_rewritten() || !is_stable(path_b))
         {
             self.refuse_divergent_path(hostname_b, path_b, method, headers, raw)?;
         }

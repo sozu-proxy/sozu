@@ -49,7 +49,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `editor::HeaderEditMode`, `editor::HeaderEditSnapshot`, both re-exported from `kawa::edit` | `mux/router.rs`, `router/mod.rs` |
 | `answers::HttpAnswers` | `crates/lib/src/http.rs`, `crates/lib/src/https.rs`, `mux/answers.rs` |
 | `answers::DefaultAnswerStream`, `answers::merge_legacy_into_map` | `mux/answers.rs`, `crates/lib/src/http.rs`, `crates/lib/src/https.rs` |
-| `parser::Method`, `parser::hostname_and_port`, `parser::compare_no_case` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `router/mod.rs` |
+| `parser::hostname_and_port`, and `parser::Method` and `parser::compare_no_case`, both re-exported from `kawa` | `crates/lib/src/https.rs`, `crates/lib/src/http.rs`, `router/mod.rs` |
 | `DefaultAnswer` (in `mod.rs`) | `protocol/pipe.rs`, `crates/lib/src/http.rs`, `mux/answers.rs` |
 
 ### 1.2 Module layout
@@ -58,7 +58,7 @@ of synthesised replies. It has no `SessionState` implementation.
 |--------------|-------------------------------------------|--------------------------------------------------------------------------------------------|
 | `mod.rs`     | `crates/lib/src/protocol/kawa_h1/mod.rs`          | `DefaultAnswer` catalogue, its `u16` mapping, the `GenericHttpStream` alias and the crate's single `kawa::AsBuffer for Checkout` impl |
 | `editor.rs`  | `crates/lib/src/protocol/kawa_h1/editor.rs`       | `HttpContext`, header rewrites (`Forwarded`, `X-Forwarded-*`, `Sozu-Id`), `log_context()`     |
-| `parser.rs`  | `crates/lib/src/protocol/kawa_h1/parser.rs`       | `Method` enum, hostname/port helper, tolerant-vs-strict charset split                        |
+| `parser.rs`  | `crates/lib/src/protocol/kawa_h1/parser.rs`       | Hostname/port helper, tolerant-vs-strict charset split                                        |
 | `answers.rs` | `crates/lib/src/protocol/kawa_h1/answers.rs`      | `Template`, `HttpAnswers`, `DefaultAnswerStream` for synthesised 3xx/4xx/5xx replies          |
 
 ### 1.3 Key types
@@ -69,7 +69,7 @@ of synthesised replies. It has no `SessionState` implementation.
 | `GenericHttpStream`   | `crates/lib/src/protocol/kawa_h1/mod.rs`             | `kawa::Kawa<Checkout>` — the pooled-buffer parser stream            |
 | `HttpContext`         | `crates/lib/src/protocol/kawa_h1/editor.rs`          | Per-request mutable state used by Kawa parser callbacks             |
 | `HeaderEditMode` / `HeaderEditSnapshot` | `crates/kawa/src/protocol/edit.rs`        | Per-frontend header-edit programme and its pre-edit snapshot |
-| `Method`              | `crates/lib/src/protocol/kawa_h1/parser.rs`          | Owned-string-free method enum                                       |
+| `Method`              | `crates/kawa/src/protocol/method.rs`                 | Owned-string-free method enum                                       |
 | `HttpAnswers`         | `crates/lib/src/protocol/kawa_h1/answers.rs`         | Listener + cluster template registry                                |
 | `DefaultAnswerStream` | `crates/lib/src/protocol/kawa_h1/answers.rs`         | `Kawa<SharedBuffer>` carrying a rendered default answer             |
 

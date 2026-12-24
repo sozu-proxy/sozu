@@ -54,6 +54,34 @@ both, `holds_whole_response` for the final one only. `kawa::h1::framing::end_at_
 the close of a connection ends a response or truncates it, and the rest of that module leaves out what
 HTTP/1.1 cannot carry in a message received over HTTP/2.
 
+## Reading a request target
+
+`kawa::target::origin_form_target` gives the target to forward once the authority of an absolute-form
+request was rewritten. `kawa::method::Method` reads a method, with its case (RFC 9110 §9.1), and tells
+whether the request may be sent twice.
+
+A backend may decode, merge and resolve a path before it serves it, each its own way: `/%61dmin`,
+`//admin` and `/x/../admin` are `/admin` to some. `kawa::path` gives the paths it may read, for a
+proxy that applies a policy to some of them:
+
+```rs
+use kawa::path::{read_at, url_form, Decoding, Reading};
+
+let is_admin = |path: &[u8]| {
+    path.starts_with(b"/admin")
+        || Decoding::ALL.iter().any(|&decoding| {
+            Reading::ALL
+                .iter()
+                .any(|&reading| read_at(path, decoding, reading).starts_with(b"/admin"))
+        })
+};
+let protected = is_admin(path) || (path.starts_with(b"/") && is_admin(&url_form(path)));
+```
+
+The second half is for a backend that hands the target to a URL parser first: it reads `\` as a
+separator and removes the dot segments before any `%2F` is decoded, so that `/a%2Fa/..\admin` is
+`/admin` to it, and to it alone.
+
 # Principles
 
 Consider the following HTTP/1.1 response stored in a `Buffer`:

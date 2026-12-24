@@ -357,7 +357,7 @@ fn h1_request(front_address: SocketAddr, host: &str, path: &str) -> String {
 /// [`REFUSED_COUNTER`] and no longer in [`FRAGMENT_COUNTER`], so both counter
 /// comparisons fail. Make `Decoding::writes` keep `%2F` and `%5C` encoded,
 /// `Decoding::reads_backslash` answer `false` and `stage_reads` answer
-/// `stage == Stage::AsSent` (`crates/lib/src/router/canonical_path.rs`) and, in a
+/// `stage == Stage::AsSent` (`crates/kawa/src/protocol/path.rs`) and, in a
 /// debug build, the worker panics on `/files/..%2Ffiles/x`: the
 /// `debug_assert!` that ends `Router::refuse_divergent_path`
 /// (`crates/lib/src/router/canonical_path.rs`), which asserts that the check made
@@ -571,7 +571,7 @@ pub(super) fn collect_until_ended(tls: &mut impl Read, ids: &[u32]) -> Vec<(u8, 
 /// rewritten-path check, which answers it 400 and counts it in
 /// [`REFUSED_COUNTER`]: it is no longer reset, and no longer counted in
 /// [`INVALID_PATH_COUNTER`]. The two edits that redden the HTTP/1.1 test
-/// redden this one too: the `crates/lib/src/router/canonical_path.rs` edit panics
+/// redden this one too: the `crates/kawa/src/protocol/path.rs` edit panics
 /// the worker on the same `debug_assert!`, in a debug build, and the test
 /// then fails when it opens its next connection; the `separator_len` edit
 /// makes the separator (a) streams that come back answer 200.
