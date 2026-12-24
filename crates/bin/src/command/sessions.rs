@@ -803,7 +803,8 @@ pub struct WorkerSession<S: ChannelStream = MioUnixStream> {
     /// resume. Reconcile it before another handoff or a main upgrade.
     pub(crate) listener_handoff_recovery: Option<ListenerHandoffRecovery>,
     /// The main has handled the close of this worker's command channel at
-    /// least once (`Server::handle_worker_close`, `crates/bin/src/command/server.rs`).
+    /// least once (`Server::handle_worker_close`,
+    /// `crates/bin/src/command/server/workers.rs`).
     /// The poll keeps reporting a closed channel, readable and hung up, until
     /// the worker has exited, and each report runs the close again: only the
     /// first one is logged at `info`. Never part of a snapshot: a main started

@@ -143,6 +143,16 @@ no clock, no socket and no process: the loop gives it the time and runs the
 callbacks. Two sweeps with the same tasks and the same answers therefore end
 the same tasks in the same order, the oldest first.
 
+What a worker goes through, from its launch to the proof that its process is
+gone, is in `crates/bin/src/command/server/workers.rs`: the launch and its
+readiness check (`WorkerReadinessTask`), the fence (`Server::fence_worker`),
+the close of its command channel, the check of its exit, the removal of its
+session, and the pace of the automatic restarts. The workers are kept in the
+order of their registration, so the fan-out of an order writes to them in the
+same order each time. A debug build checks after each of these steps that no
+worker takes orders after its end and that nothing waits for a worker that has
+no session (`Server::check_worker_invariants`).
+
 The `Server` asks the operating system for the time, for the one wait of the
 loop and for the life of its worker processes (launch, exit handle, `SIGKILL`,
 wait status) through the `System` trait (`crates/bin/src/command/system.rs`).

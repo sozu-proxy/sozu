@@ -234,7 +234,7 @@ pub(super) fn signal_target(pid: pid_t) -> Result<Pid, Errno> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         cell::Cell,
         io::{ErrorKind, Write},
@@ -252,18 +252,18 @@ mod tests {
 
     /// The pid of the scripted worker, which no process can have: a call that
     /// goes past the system finds nobody.
-    const WORKER_PID: pid_t = pid_t::MAX;
+    pub(in crate::command) const WORKER_PID: pid_t = pid_t::MAX;
 
     /// A system without a real process, whose clock moves when the test says so
     /// and whose wait never sleeps: the clock jumps to its end.
-    struct Scripted {
+    pub(in crate::command) struct Scripted {
         now: Cell<Instant>,
         waits: RefCell<Vec<Option<Duration>>>,
         /// The worker's ends of the two sockets of each launch.
         launched: RefCell<Vec<(Channel<WorkerResponse, WorkerRequest>, UnixStream)>>,
-        killed: RefCell<Vec<pid_t>>,
+        pub(in crate::command) killed: RefCell<Vec<pid_t>>,
         /// What a worker process is found to be.
-        status: Cell<WaitStatus>,
+        pub(in crate::command) status: Cell<WaitStatus>,
         kernel: Kernel,
     }
 
@@ -334,7 +334,7 @@ mod tests {
         }
     }
 
-    fn scripted_hub(config: Config) -> (Rc<Scripted>, CommandHub) {
+    pub(in crate::command) fn scripted_hub(config: Config) -> (Rc<Scripted>, CommandHub) {
         let system = Rc::new(Scripted {
             now: Cell::new(Instant::now()),
             waits: RefCell::default(),

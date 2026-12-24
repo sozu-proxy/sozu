@@ -2239,7 +2239,7 @@ impl Server {
         // The supervisor delivers the descriptors over SCM before it sends
         // the initial `Status` request. `fork_main_into_worker`
         // (`crates/bin/src/worker.rs`) sends the single frame. For batched upgrades,
-        // `CommandHub::advance_listener_forwards` (`crates/bin/src/command/server.rs`)
+        // `CommandHub::advance_listener_forwards` (`crates/bin/src/command/server/workers.rs`)
         // sends the frames and terminator while the command FIFO is parked.
         // `ConfigState::produce_initial_state` carries one `ActivateListener`
         // per active listener. Receiving them afterwards left `scm_listeners`
