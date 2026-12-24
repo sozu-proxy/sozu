@@ -28,7 +28,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
 | [Request routing](#request-routing) | 17 | 214 | 51 |  | 4 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
-| [Health of the backends](#health-of-the-backends) | 12 | 72 | 24 |  | 7 |
+| [Health of the backends](#health-of-the-backends) | 13 | 72 | 24 |  | 8 |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1304 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1305 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -349,6 +349,7 @@ Active probes and passive detection, for HTTP/1.1, prior-knowledge HTTP/2, TCP a
 | The events, the counters and the gauges of health checks agree with the health of the backends<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
 | `UDP_PROBE` judges a UDP backend by its replies to the configured datagram, and by nothing else<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::test_udp_probe_*` proves it since.</sub> |  |  |  |  |
 | A value of `udp.health` that no probe can work with is replaced, and the backends are still judged<br><sub>**Gap:** No test of the initial state. `sozu_lib::udp::health::tests::an_unusable_value_*` proves it since.</sub> |  |  |  |  |
+| `backend.available` reads 1 only once neither the health check nor failed connections keep the backend out<br><sub>**Gap:** No test of the initial state. `passive_detection_tests::test_backend_available_*` proves it since.</sub> |  |  |  |  |
 | A worker that stops probes until its last session ends, and does not wait for a probe in flight<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since.</sub> |  |  |  |  |
 
 ## TLS
