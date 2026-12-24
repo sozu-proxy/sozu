@@ -19,6 +19,9 @@ publish = false
 [dependencies]
 # moonpool-sim drives the seeded runtime / virtual clock / RNG / fault injection.
 moonpool-sim = { workspace = true }
+# Read `seeds/known-failing.toml`.
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

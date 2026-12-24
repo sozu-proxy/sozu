@@ -6,16 +6,20 @@
 //!
 //! - [`Campaign`] reads from the environment which seeds to run, runs them,
 //!   and gives the command that runs a failing one again;
-//! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use.
+//! - [`Grammar`] and [`SwarmConfig`] draw the actions a seed may use;
+//! - `seeds/known-failing.toml` keeps the seeds that failed once
+//!   ([`KnownSeed`]), and every sweep runs them again.
 //!
 //! Nothing links this crate: moonpool and tokio must never enter `sozu-lib`
 //! (no `async fn` in `crates/lib/`). `doc/testing.md` says how to add a
 //! harness.
 
 mod campaign;
+mod registry;
 mod swarm;
 
 pub use campaign::{Campaign, Run, run_seeds};
+pub use registry::KnownSeed;
 pub use swarm::{Grammar, SwarmConfig, inclusive_seed, swarm_enabled};
 
 /// Environment variable naming the first seed of every harness's sweep,

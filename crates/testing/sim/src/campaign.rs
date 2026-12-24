@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use moonpool_sim::{SimulationBuilder, SimulationReport, Workload};
 
-use crate::{campaign_seeds, env_u64, env_usize, seed_base, swarm_enabled};
+use crate::{
+    KnownSeed, campaign_seeds, env_u64, env_usize, registry::known_failing, seed_base,
+    swarm_enabled,
+};
 
 /// The campaign of one harness: the numbers a sweep takes when the
 /// environment says nothing, and the names it goes by.
@@ -42,7 +45,7 @@ pub struct Run {
     /// Draw a [`SwarmConfig`](crate::SwarmConfig) for each seed.
     pub swarm: bool,
     /// The seeds are those of the sweep, so what they reach counts as its
-    /// coverage. False for a seed replayed alone.
+    /// coverage. False for a seed replayed alone and for a known one.
     pub counted: bool,
 }
 
@@ -74,8 +77,9 @@ impl Campaign {
 
     /// Run the sweep: what the `*_seed_sweep` test of a harness calls.
     ///
-    /// Its report is returned. When the environment names one seed, that one
-    /// runs alone and there is no campaign to report.
+    /// The seeds of `seeds/known-failing.toml` come first, then the campaign,
+    /// whose report is returned. When the environment names one seed, it runs
+    /// alone and there is no campaign to report.
     ///
     /// `budget` is the simulated time a seed may take for a number of steps,
     /// past which moonpool calls it stalled. It costs no real time.
@@ -91,12 +95,14 @@ impl Campaign {
         budget: impl Fn(usize) -> Duration,
         workload: impl Fn(Run) -> W,
     ) -> Option<SimulationReport> {
-        self.run(|seeds, run| self.simulate(seeds, run, budget(run.steps), workload(run)))
+        self.run(&known_failing(self.harness), |seeds, run| {
+            self.simulate(seeds, run, budget(run.steps), workload(run))
+        })
     }
 
-    /// Run the one seed the environment names, or the campaign. `judge` runs
-    /// some seeds and panics when one fails.
-    fn run<R>(&self, judge: impl Fn(Vec<u64>, Run) -> R) -> Option<R> {
+    /// Run the one seed the environment names, or the seeds of `known` then
+    /// the campaign. `judge` runs some seeds and panics when one fails.
+    fn run<R>(&self, known: &[KnownSeed], judge: impl Fn(Vec<u64>, Run) -> R) -> Option<R> {
         let run = Run {
             steps: self.steps(),
             verbose: false,
@@ -115,6 +121,16 @@ impl Campaign {
             );
             judge(vec![seed], run);
             return None;
+        }
+        for entry in known {
+            let run = Run {
+                steps: entry.steps,
+                verbose: false,
+                swarm: true,
+                counted: false,
+            };
+            eprintln!("== {}: known seed, {entry} ==", self.harness);
+            judge(vec![entry.seed], run);
         }
         let (seeds, base) = (self.seeds(), seed_base());
         eprintln!(
@@ -252,6 +268,18 @@ mod tests {
         Duration::from_secs(1)
     }
 
+    fn known(seed: u64) -> KnownSeed {
+        KnownSeed {
+            harness: "toy".to_owned(),
+            seed,
+            steps: 3,
+            moonpool: "0.9.0".to_owned(),
+            commit: "0123abc".to_owned(),
+            issue: "#1".to_owned(),
+            note: "a toy".to_owned(),
+        }
+    }
+
     type Seen = Arc<Mutex<Vec<(u64, usize, bool)>>>;
 
     /// Writes down what it is asked to run, and fails on one seed.
@@ -283,36 +311,38 @@ mod tests {
         steps: 7,
     };
 
-    #[test]
-    fn a_sweep_runs_its_seeds() {
+    fn run_toy(known: &[KnownSeed], fails_on: Option<u64>) -> Vec<(u64, usize, bool)> {
         let seen = Seen::default();
-        TOY.sweep(
-            |_| budget(),
-            |run| Toy {
+        TOY.run(known, |seeds, run| {
+            let toy = Toy {
                 run,
-                fails_on: None,
+                fails_on,
                 seen: Arc::clone(&seen),
-            },
+            };
+            TOY.simulate(seeds, run, budget(), toy)
+        });
+        let seen = seen.lock().expect("no toy panics with the lock");
+        seen.to_owned()
+    }
+
+    #[test]
+    fn a_sweep_runs_the_known_seeds_then_its_own() {
+        let mut expected = vec![(0x5eed, 3, false), (0xbad, 3, false)];
+        expected.extend(
+            campaign_seeds(seed_base(), 4)
+                .into_iter()
+                .map(|s| (s, 7, true)),
         );
-        let expected: Vec<_> = campaign_seeds(seed_base(), 4)
-            .into_iter()
-            .map(|s| (s, 7, true))
-            .collect();
-        assert_eq!(*seen.lock().expect("no toy panics with the lock"), expected);
+        assert_eq!(run_toy(&[known(0x5eed), known(0xbad)], None), expected);
     }
 
     #[test]
     #[should_panic(
-        expected = "== toy failed, replay it with: SOZU_TOY_SIM_SEED=0x5eed SOZU_TOY_SIM_STEPS=7 \
+        expected = "== toy failed, replay it with: SOZU_TOY_SIM_SEED=0x5eed SOZU_TOY_SIM_STEPS=3 \
                     cargo test -p sozu-sim --test toy seed_sweep -- --nocapture\nfailed_runs=1"
     )]
     fn a_failing_seed_comes_with_the_command_that_replays_it() {
-        let toy = Toy {
-            run: ALONE,
-            fails_on: Some(0x5eed),
-            seen: Seen::default(),
-        };
-        TOY.simulate(vec![0x5eed], ALONE, budget(), toy);
+        run_toy(&[known(0x5eed)], Some(0x5eed));
     }
 
     #[test]

@@ -5748,9 +5748,11 @@ dependencies = [
  "moonpool-sim",
  "rand 0.10.5",
  "rusty_ulid",
+ "serde",
  "sozu-command-lib",
  "sozu-lib",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
