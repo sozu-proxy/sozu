@@ -1162,7 +1162,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9889-9893
+```rust crates/lib/src/protocol/mux/h2.rs:9899-9903
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1351,7 +1351,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10071-10075
+```rust crates/lib/src/protocol/mux/h2.rs:10081-10085
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1850,7 +1850,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9381
+```rust crates/lib/src/protocol/mux/h2.rs:9391
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
