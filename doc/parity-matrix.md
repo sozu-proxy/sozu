@@ -17,7 +17,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 |---|--:|--:|--:|--:|--:|
 | [Configuration file](#configuration-file) | 20 | 157 | 9 |  |  |
 | [Command protocol](#command-protocol) | 15 | 141 | 3 |  |  |
-| [Configuration state](#configuration-state) | 11 | 176 | 12 | 6 |  |
+| [Configuration state](#configuration-state) | 12 | 176 | 12 | 6 | 1 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
 | [Main process](#main-process) | 20 | 232 | 32 |  |  |
 | [Hot upgrade](#hot-upgrade) | 7 | 106 | 40 |  |  |
@@ -26,7 +26,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu-client`](#sozu-client) | 6 | 16 |  |  | 1 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
 | [Buffer pool](#buffer-pool) | 8 | 52 |  |  | 2 |
-| [Request routing](#request-routing) | 13 | 214 | 51 |  |  |
+| [Request routing](#request-routing) | 14 | 214 | 51 |  | 1 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
 | [TLS](#tls) | 10 | 161 | 56 |  |  |
@@ -44,7 +44,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP features](#http-features) | 9 | 144 | 76 |  |  |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 265 | 3458 | 955 | 45 | |
+| **Distinct tests** | 267 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -106,6 +106,7 @@ What travels on the command socket and between the main process and its workers.
 | A listener patch changes the fields it names and preserves the others<br><sub>`sozu_command_lib::state::tests::update_*`</sub> | 32 |  |  |  |
 | A saved state replays to the same state<br><sub>`sozu_command_lib::state::tests::serialize`</sub><br><sub>`sozu_command_lib::state::tests::*survive*`</sub><br><sub>`sozu_command_lib::state::tests::*round*trip*`</sub><br><sub>`sozu_command_lib::state::tests::a_saved_state_*`</sub><br><sub>`sozu_command_lib::state::tests::a_removed_cluster_leaves_nothing_*`</sub><br><sub>`sozu_command_lib::state::tests::generate_requests_replay_*`</sub><br><sub>`sozu_command_lib::state::tests::a_mark_down_cluster_keeps_its_health_check`</sub><br><sub>`sozu_command_lib::state::tests::a_configuration_file_adds_*`</sub><br><sub>`sozu_command_lib::state::tests::an_answer_frontend_is_validated_replayed_*`</sub><br><sub>`sozu_command_lib::state::tests::https_listener_requests_carry_client_auth_*`</sub><br><sub>`mutable_commands_simulation::*`</sub> | 20 |  | 6 |  |
 | Rules are replayed in the order they were added, regex host names included<br><sub>`sozu_command_lib::state::tests::*regex*`</sub><br><sub>`sozu_command_lib::state::tests::*_replayed_*order*`</sub><br><sub>`sozu_command_lib::state::tests::a_removal_leaves_no_arrival_number_behind`</sub><br><sub>`sozu_command_lib::state::tests::a_state_without_its_counter_*`</sub><br><sub>`sozu_command_lib::state::tests::between_hostnames_*`</sub><br><sub>`sozu_command_lib::state::tests::removing_a_cluster_forgets_*`</sub><br><sub>`sozu_command_lib::state::tests::the_arrival_numbers_*`</sub><br><sub>`sozu_e2e::tests::state_replay_*`</sub> | 19 | 6 |  |  |
+| For a replay as for the router, all the spellings of an internationalized host name are one host name<br><sub>**Gap:** The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | The diff between two states is the smallest set of orders that leads from one to the other<br><sub>`sozu_command_lib::state::tests::diff*`</sub><br><sub>`sozu_command_lib::state::tests::listener_diff*`</sub><br><sub>`sozu_command_lib::state::tests::header_predicates_are_part_*`</sub><br><sub>`sozu_command_lib::state::tests::reload_adding_an_interface_*`</sub><br><sub>`sozu_command_lib::state::tests::a_reload_refreshes_*`</sub><br><sub>`sozu_command_lib::state::tests::rollback_keys_*`</sub><br><sub>`sozu_command_lib::state::tests::activation_rollback_*`</sub> | 19 |  |  |  |
 | Certificates keep their order, expiration and names through replacement, diff and replay<br><sub>`sozu_command_lib::state::tests::*certificate*`</sub><br><sub>`sozu_command_lib::state::tests::*legacy*metadata*`</sub><br><sub>`sozu_command_lib::state::tests::replacing_with_an_existing_*`</sub> | 19 |  |  |  |
 | A runtime order is accepted and never saved nor replayed<br><sub>`sozu_command_lib::state::tests::a_runtime_order_*`</sub><br><sub>`sozu_command_lib::state::tests::close_sessions_*`</sub><br><sub>`sozu_command_lib::state::tests::dispatch_passes_through_*`</sub><br><sub>`sozu_command_lib::state::tests::request_census_*`</sub> | 4 |  |  |  |
@@ -253,6 +254,7 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 |---|--:|--:|--:|--:|
 | A host name matches exactly, then by regex, then by wildcard, whatever the declaration order<br><sub>`sozu_lib::router::pattern_trie::tests::*`</sub><br><sub>`sozu_lib::router::tests::hostname_*`</sub><br><sub>`sozu_lib::router::tests::qc_router_*`</sub><br><sub>`sozu_lib::router::tests::a_hostname_*`</sub><br><sub>`sozu_lib::router::tests::multiple_children_*`</sub><br><sub>`sozu_lib::router::tests::router_*lookup*`</sub><br><sub>`sozu_lib::router::tests::router_insert_*`</sub><br><sub>`sozu_lib::router::tests::the_first_declared_regex_hostname_*`</sub><br><sub>`sozu_lib::router::tests::an_unsatisfied_predicated_hostname_*`</sub><br><sub>`sozu_lib::router::tests::an_exact_host_*`</sub><br><sub>`sozu_lib::router::tests::match_domain_rule*`</sub><br><sub>`sozu_lib::router::tests::parse_domain_rule`</sub><br><sub>`sozu_lib::router::tests::match_router`</sub><br><sub>`sozu_e2e::tests::router_hostname_tests::*`</sub> | 42 | 3 |  |  |
 | Host names compare without case, and in both relative and absolute (dotted) spelling<br><sub>`sozu_lib::router::tests::*uppercase*`</sub><br><sub>`sozu_lib::router::tests::*absolute_form*`</sub><br><sub>`sozu_lib::router::tests::*both_spellings*`</sub><br><sub>`sozu_lib::router::tests::*spelling*`</sub><br><sub>`sozu_lib::router::tests::case_normalisation_*`</sub><br><sub>`sozu_lib::router::tests::normalize_hostname_*`</sub><br><sub>`sozu_lib::router::tests::a_dotted_frontend_*`</sub><br><sub>`sozu_lib::router::tests::a_trailing_unicode_full_stop_*`</sub><br><sub>`sozu_lib::router::tests::a_unicode_*`</sub><br><sub>`sozu_lib::router::tests::a_listed_regex_that_requires_the_dot_*`</sub><br><sub>`sozu_lib::router::tests::twin*`</sub><br><sub>`sozu_lib::router::tests::has_hostname_*`</sub><br><sub>`sozu_lib::http::absolute_form_twin_tests::*`</sub><br><sub>`sozu_lib::https::absolute_form_twin_tests::*`</sub><br><sub>`sozu_e2e::tests::router_absolute_form_host_tests::*`</sub> | 33 | 3 |  |  |
+| A label that is not ASCII matches its ASCII spelling at every position, beside a regex too<br><sub>**Gap:** The initial state did not beside a regex, in a `PRE` or `POST` rule. `a_unicode_label_beside_a_regex_segment_is_punycoded_at_every_position` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | A host with an empty first label reaches no wildcard and no regex<br><sub>`sozu_lib::router::tests::a_host_with_an_empty_leftmost_label_*`</sub><br><sub>`sozu_e2e::tests::router_empty_label_tests::*`</sub> | 2 | 1 |  |  |
 | A regex is anchored on the whole label or path, in every branch of an alternation<br><sub>`sozu_lib::router::tests::*anchor*`</sub><br><sub>`sozu_lib::router::tests::*regex*`</sub><br><sub>`sozu_lib::router::tests::grouping_*`</sub><br><sub>`sozu_lib::router::tests::a_su*_shaped_path_regex_*`</sub><br><sub>`sozu_lib::router::tests::widening_*`</sub><br><sub>`sozu_lib::router::tests::a_literal_hostname_label_*`</sub><br><sub>`sozu_lib::router::tests::convert_regex`</sub> | 47 |  |  |  |
 | `PRE`, tree and `POST` rules apply in that order, and each keeps its own reading of `*`<br><sub>`sozu_lib::router::tests::a_bare_star_hostname_*`</sub><br><sub>`sozu_lib::router::tests::a_star_*`</sub><br><sub>`sozu_lib::router::tests::a_wildcard_in_a_hostname_segment_*`</sub><br><sub>`sozu_lib::router::tests::*pre_and_post*`</sub><br><sub>`sozu_lib::router::tests::*pre_or_post*`</sub><br><sub>`sozu_e2e::tests::frontend_position_tests::*`</sub> | 8 | 1 |  |  |
