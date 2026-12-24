@@ -84,6 +84,8 @@ struct RawResponse {
     /// response leave in one `write_all`, so sozu reads them together;
     /// [`Self::body_delay`] is then not consulted.
     single_write: bool,
+    /// Whether the HEADERS frame of the final response is left out.
+    no_head: bool,
 }
 
 impl Default for RawResponse {
@@ -98,6 +100,7 @@ impl Default for RawResponse {
             empty_data_end: false,
             serve_second_stream: false,
             single_write: false,
+            no_head: false,
         }
     }
 }
@@ -204,13 +207,15 @@ impl RawH2ResponseBackend {
                     let has_body =
                         response_snapshot.body.is_some() || has_trailers || empty_data_end;
                     let headers_flags: u8 = if has_body { 0x04 } else { 0x04 | 0x01 };
-                    out.push((len >> 16) as u8);
-                    out.push((len >> 8) as u8);
-                    out.push(len as u8);
-                    out.push(0x01); // HEADERS
-                    out.push(headers_flags);
-                    out.extend_from_slice(&1u32.to_be_bytes());
-                    out.extend_from_slice(&header_block);
+                    if !response_snapshot.no_head {
+                        out.push((len >> 16) as u8);
+                        out.push((len >> 8) as u8);
+                        out.push(len as u8);
+                        out.push(0x01); // HEADERS
+                        out.push(headers_flags);
+                        out.extend_from_slice(&1u32.to_be_bytes());
+                        out.extend_from_slice(&header_block);
+                    }
 
                     let single_write = response_snapshot.single_write;
                     if !single_write {
@@ -424,6 +429,12 @@ impl RawH2ResponseBackend {
     /// `false` (the default).
     pub fn set_single_write(&self, single_write: bool) {
         self.response.lock().unwrap().single_write = single_write;
+    }
+
+    /// Leave the HEADERS frame of the final response out of subsequent ones
+    /// when `true`: what is left of it is DATA.
+    pub fn set_no_head(&self, no_head: bool) {
+        self.response.lock().unwrap().no_head = no_head;
     }
 
     #[allow(dead_code)]

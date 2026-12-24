@@ -2483,7 +2483,9 @@ response is over asks `shared::holds_whole_response`, which excludes one:
   linked.
 - `Mux::timeout_inner` counts a stream whose backend sent only an interim head
   as still waiting for it, and passive detection as one the backend owes a
-  response.
+  response. The bytes of that head may be out of `Stream::back` and still in
+  the frontend connection: with nothing behind it, the stream waits on its
+  backend, and otherwise on the client (`response_waits_on_client`).
 - `ConnectionH2::end_stream` decides for an H2 frontend through
   `shared::h2_end_stream_decision`. The connection stays open, so the stream
   itself must end: with a 502 that replaces the head when none of it has left,
@@ -2495,10 +2497,13 @@ connection carries other streams, so the final HEADERS can arrive first.
 `shared::reopen_behind_interim_head` makes room for it: behind the interim head
 when that one is already encoded for the client, in its place otherwise. A
 further interim head is dropped the same way rather than refused: its block is
-decoded all the same, which keeps the HPACK table of the connection in step.
-The bytes of a dropped head stay in the buffer until the encoded one leaves, so
-a backend that sends many long ones behind a stalled client can still have its
-final head refused for lack of room. When that final head is refused behind one
+decoded all the same, which keeps the HPACK table of the connection in step. A
+`100 Continue` is the exception. A client may wait for it to send its body, so
+when what comes behind it is one more interim head, that one is dropped and the
+100 queued again (`shared::requeue_continue`). The bytes of a dropped head stay
+in the buffer until the encoded one leaves, so a backend that sends many long
+ones behind a stalled client can still have its final head refused for lack of
+room. When that final head is refused behind one
 the client has part of, `shared::end_stream_decision` resets the stream rather
 than write a 502 in the middle of a head. DATA in place of the final head is
 malformed (RFC 9113 §8.1): `ConnectionH2::handle_data_frame` resets the backend
@@ -2520,14 +2525,18 @@ being timed out: the client is what the stream waits for. An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
 bytes may fill the buffer. Once the interim head has left, nothing else moves
 them, and no room is left to read what follows: `ConnectionH1::readable` shifts
-them to the start of the buffer before it reads.
+them to the start of the buffer before it reads, with the blocks of a head that
+has started. The head of a request pipelined behind another is in the same
+place, and gets the same room.
 
 Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
+`a_continue_outlives_the_interim_heads_behind_it`,
 `bytes_behind_an_interim_head_are_held_until_it_leaves` (`shared.rs`),
+`a_frontend_timeout_does_not_take_an_interim_head_for_the_response` (`mod.rs`),
 `a_response_that_fails_on_a_parked_stream_is_reset` (`h2.rs`),
 `no_answer_is_written_inside_an_interim_head` (`stream.rs`),
-`test_h2_backend_data_after_an_interim_head_is_a_502`
+`test_h2_backend_data_before_the_final_head_is_a_502`
 (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`) and
 `crates/testing/e2e/src/tests/interim_response_tests.rs`.
 

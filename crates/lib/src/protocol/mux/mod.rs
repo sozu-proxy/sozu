@@ -222,10 +222,11 @@ const MAX_LOOP_ITERATIONS: i32 = 10_000;
 
 /// Whether a response in progress waits on the CLIENT rather than on its
 /// backend: Sōzu still holds response bytes for this stream that the client
-/// has not taken. `front_pending_write` is the frontend connection's own
-/// pending output (`Connection::has_pending_write`, a TLS record for
-/// instance); it is stream-specific only on an H1 frontend, so an H2
-/// frontend passes `false` and only the stream's own queued bytes count.
+/// has not taken, queued or read behind an interim head whose last bytes the
+/// frontend connection has yet to send. `front_pending_write` is that
+/// connection's own pending output (`Connection::has_pending_write`, a TLS
+/// record for instance); it is stream-specific only on an H1 frontend, so an
+/// H2 frontend passes `false` and only the stream's own bytes count.
 ///
 /// `back_timeout` and `front_timeout` bound the inactivity of one socket
 /// each (`doc/configure.md`). The two timeout arms of `Mux::timeout_inner`
@@ -244,7 +245,7 @@ fn response_waits_on_client(stream: &Stream, front_pending_write: bool) -> bool 
         !stream.back.is_completed(),
         "kawa's `is_completed` is exactly \"nothing queued\""
     );
-    queued || front_pending_write
+    queued || front_pending_write || holds_bytes_behind_interim_head(&stream.back)
 }
 
 /// Whether a `Mux::ready_inner` call that reached `MAX_LOOP_ITERATIONS`
@@ -4690,14 +4691,15 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             set_default_answer(stream, front_readiness, 504, &answers);
                             should_write = true;
                         } else if self.context.streams[stream_id].back.is_completed()
-                            && (self.context.streams[stream_id].back.is_terminated()
+                            && (holds_whole_response(&self.context.streams[stream_id].back)
                                 || self.context.streams[stream_id].back.is_error())
                         {
                             // Response fully proxied, stream can be closed.
                             // kawa's `is_completed` only says nothing is queued:
-                            // without the terminated/error half, a response
-                            // still waiting on its backend took this arm and
-                            // was cut, silently (sozu-proxy/sozu#1906).
+                            // without the whole/error half, a response still
+                            // waiting on its backend, behind an interim head
+                            // or not, took this arm and was cut, silently
+                            // (sozu-proxy/sozu#1906).
                         } else if holds_whole_response(&self.context.streams[stream_id].back)
                             || self.context.streams[stream_id].back.is_error()
                         {
@@ -8652,6 +8654,57 @@ mod tests {
             StreamState::Linked(backend_token),
             "the cut stream must be unlinked"
         );
+    }
+
+    /// An interim head whose last bytes wait in the frontend connection is
+    /// not a finished response: the frontend timeout leaves the stream to its
+    /// backend, which owes the response, or ends it with a word to the client
+    /// when the backend sent more behind that head.
+    ///
+    /// To SEE THIS RED: ask `is_terminated` instead of `holds_whole_response`
+    /// in the frontend-timeout branch of `Mux::timeout_inner`: both streams
+    /// are cut in silence. Drop the bytes held behind an interim head from
+    /// `response_waits_on_client` and the second one is never cut, each timer
+    /// leaving it to the other.
+    #[test]
+    fn a_frontend_timeout_does_not_take_an_interim_head_for_the_response() {
+        const EARLY_HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        for behind in [&b""[..], b"HTTP/1.1 204 No Content\r\n\r\n"] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, backend_token, _peer, _backend_peer) = mux_with_response_in_progress(
+                &pool,
+                false,
+                Instant::now() - Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(20),
+            );
+            let back = &mut mux.context.streams[0].back;
+            for bytes in [EARLY_HINTS, behind] {
+                back.storage.space()[..bytes.len()].copy_from_slice(bytes);
+                back.storage.fill(bytes.len());
+                kawa::h1::parse(back, &mut kawa::h1::NoCallbacks);
+            }
+            back.prepare(&mut kawa::h1::BlockConverter);
+            back.consume(EARLY_HINTS.len());
+            assert!(back.is_completed() && back.is_terminated(), "premise");
+            assert_eq!(holds_bytes_behind_interim_head(back), !behind.is_empty());
+            let mut metrics = SessionMetrics::new(None);
+
+            let result = mux.timeout(Token(0), &mut metrics);
+
+            let stream = &mux.context.streams[0];
+            let linked = stream.state == StreamState::Linked(backend_token);
+            if behind.is_empty() {
+                assert_eq!(result, StateResult::Continue);
+                assert!(linked, "the backend still owes the response");
+                assert_eq!(stream.context.access_log_message, None);
+            } else {
+                assert!(!linked, "the client is what the response waits for");
+                assert_eq!(
+                    stream.context.access_log_message,
+                    Some("client_timeout_during_response")
+                );
+            }
+        }
     }
 
     /// `front_timeout` of the staged listener: shorter than its

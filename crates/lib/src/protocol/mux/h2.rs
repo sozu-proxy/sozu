@@ -49,7 +49,8 @@ use crate::{
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
             LINGER_MAX_BYTES, Linger, LingerRead, drain_discard, drain_tls_close_notify,
-            h2_end_stream_decision, reopen_behind_interim_head,
+            h2_end_stream_decision, holds_interim_head, holds_unencoded_continue,
+            reopen_behind_interim_head, requeue_continue,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -2381,8 +2382,7 @@ impl ConnectionH2 {
                     let read_in_body = if self.position.is_server() {
                         stream.front.is_main_phase()
                     } else {
-                        stream.back.is_main_phase()
-                            && !super::shared::holds_interim_head(&stream.back)
+                        stream.back.is_main_phase() && !holds_interim_head(&stream.back)
                     };
                     //
                     // RFC 9113 §8.1.1: such a message is malformed, a stream
@@ -7363,6 +7363,7 @@ impl ConnectionH2 {
         };
         let stream = &mut context.streams[global_stream_id];
         let parts = &mut stream.split(&self.position);
+        let unencoded_continue = holds_unencoded_continue(parts.rbuffer);
         let was_initial = reopen_behind_interim_head(parts.rbuffer) || parts.rbuffer.is_initial();
         let elide_x_real_ip = parts.context.elide_x_real_ip;
         let (header_events, status) = pkawa::handle_header(
@@ -7377,6 +7378,11 @@ impl ConnectionH2 {
             self.flood_detector.config().max_header_fields(),
             elide_x_real_ip,
         );
+        if unencoded_continue && status.is_ok() && holds_interim_head(parts.rbuffer) {
+            // The block is decoded, which is all the HPACK table needs, but
+            // the client may be waiting for the 100 it replaced.
+            requeue_continue(parts.rbuffer);
+        }
         self.metric_events.extend(header_events);
         if self.header_reassembly.is_in_progress() {
             self.header_reassembly.finish();

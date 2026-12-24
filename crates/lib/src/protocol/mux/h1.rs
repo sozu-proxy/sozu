@@ -727,13 +727,14 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         let parts = stream.split(&self.position);
         let kawa = parts.rbuffer;
 
-        // A response read behind an interim head can have filled the buffer
-        // before that head left. `kawa` was then cleared and refers to none of
-        // these bytes, and nothing is queued whose writing would make room:
-        // move them to the front, or the read parks below for good and the
-        // response is never parsed.
-        if kawa.storage.available_space() == 0 && kawa.is_initial() && kawa.out.is_empty() {
-            kawa.storage.shift();
+        // The front of the buffer can hold what has already left, an interim
+        // head or the previous request of the connection, and the rest a head
+        // that is not whole yet. Nothing of such a head is written, so no
+        // write reclaims that room: do it here, or the read parks below for
+        // good and the head is never parsed.
+        if kawa.storage.available_space() == 0 && !kawa.is_main_phase() {
+            let reclaimed = kawa.storage.shift();
+            kawa.push_left(reclaimed as u32);
         }
 
         // If the buffer has no space, don't attempt a read — socket_read with
