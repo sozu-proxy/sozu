@@ -2131,15 +2131,18 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         self.container_backend_timeout.as_mut().map(|t| t.cancel());
     }
 
-    fn close(&mut self, _proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
+    fn close(&mut self, proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
         // Only a WebSocket pipe holds a `Backend` (`Pipe::from_mux`); the TCP proxy
         // passes `None` and releases its own connection. The upgrade moved the
         // backend connection out of the mux's `router.backends`, where `Mux::close`
         // would have released it, so this is the only place left to give back what
-        // the mux took for it: the `active_connections` reservation selection made,
-        // and the three gauges `Mux::attach_dialed` raised at dial. `take` lets a
-        // second close release nothing.
+        // the mux took for it: its entry of the slab, the `active_connections`
+        // reservation selection made, and the three gauges `Mux::attach_dialed` raised
+        // at dial. `take` lets a second close release nothing.
         if let Some(backend) = self.backend.take() {
+            if let Some(token) = self.backend_token {
+                proxy.borrow().remove_session(token);
+            }
             {
                 let mut backend = backend.borrow_mut();
                 backend.active_requests = backend.active_requests.saturating_sub(1);
@@ -4895,7 +4898,7 @@ mod tests {
             WebSocketContext::Tcp,
         );
 
-        // `Pipe::close` ignores its proxy argument; any `L7Proxy` will do.
+        // This pipe has no token to give back to its proxy; any `L7Proxy` will do.
         let parts = crate::testing::prebuild_server(4, 16_384, false)
             .expect("test server parts must build");
         let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(crate::http::HttpProxy::new(
@@ -4993,6 +4996,55 @@ mod tests {
              other connection's reservation and gauges held: \
              (backend.active_connections, backend.connections delta, \
              backend.pool.size delta)"
+        );
+    }
+
+    /// The mux took an entry of the slab for the connection when it dialed. Closing the
+    /// pipe frees that one, as `Mux::close` would have. The entry of the client stays,
+    /// for the session to free.
+    ///
+    /// To SEE THIS RED: delete the `remove_session` call from `Pipe::close`.
+    #[test]
+    fn closing_a_websocket_pipe_frees_the_token_of_its_backend() {
+        let (_frontend_peer, frontend_socket) = connected_pair();
+        let (_backend_peer, backend_socket) = connected_pair();
+        let parts = crate::testing::prebuild_server(4, 16_384, false)
+            .expect("test server parts must build");
+        let sessions = Rc::clone(&parts.sessions);
+        let proxy =
+            crate::http::HttpProxy::new(parts.registry, parts.sessions, parts.pool, parts.backends);
+        let session = crate::server::ListenSession {
+            protocol: Protocol::HTTPListen,
+        };
+        let session = Rc::new(RefCell::new(session));
+        let front = proxy.add_session(session.clone());
+        let back = proxy.add_session(session);
+
+        let address = "127.0.0.1:1".parse().expect("backend address");
+        let mut backend = Backend::new("backend-ws-token", address, None, None, None);
+        backend.inc_connections();
+        for name in [
+            names::backend::CONNECTIONS,
+            names::backend::POOL_SIZE,
+            names::backend::CONNECTIONS_PER_BACKEND,
+        ] {
+            gauge_add!(name, 1);
+        }
+        let mut pool = Pool::with_capacity(2, 2, 4096);
+        let mut pipe = plain_websocket_pipe(&mut pool, frontend_socket, backend_socket);
+        pipe.frontend_token = front;
+        pipe.backend = Some(Rc::new(RefCell::new(backend)));
+        pipe.set_back_token(back);
+
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        SessionState::close(&mut pipe, Rc::new(RefCell::new(proxy)), &mut metrics);
+
+        let sessions = sessions.borrow();
+        let holds = |token: Token| sessions.slab.contains(token.0);
+        assert_eq!(
+            (holds(front), holds(back)),
+            (true, false),
+            "entries of the client and of the backend once the pipe closed"
         );
     }
 }
