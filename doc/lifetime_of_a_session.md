@@ -381,11 +381,28 @@ and the connection count is under the threshold `decr` reopens at
 (`SessionManager::reopen_accept_gate_with_room`), so a gate closed at
 `max_connections` keeps its hysteresis.
 
+Room can also be made. Eviction, below, runs for a connection of the accept
+queue, and a closed gate keeps that queue empty. While a parked listener has
+connections waiting in the kernel backlog, the same turn therefore asks
+`Server::reopen_accept_gate_to_evict` whether sessions may be closed to serve
+one of them, the question eviction itself asks (`Server::sessions_to_evict`),
+and reopens the gate if so. A look that finds nothing to close is repeated after
+`GATE_LOOK_DELAY` (250 ms), since each one walks the slab, and `epoll_wait` is
+bounded by the next look: no event may come to wake the worker up for it.
+Without it, a gate that a refusal or a deferral had closed over silent sessions
+stayed closed until one of them timed out, with every other client waiting. A
+worker full of sessions it may not close keeps the hysteresis above.
+
 A refused connection is not necessarily dropped: `make_room_for_a_session`
 first evicts, in rounds of 1% of what the worker can hold (the lower of
 `max_connections` and the sessions the pool backs, at least one:
-`Server::eviction_batch`). Sessions whose client has not sent a byte go
-first, oldest first, whatever `evict_on_queue_full` says
+`Server::eviction_batch`), until there is room. `Server::sessions_to_evict`
+chooses among the sessions that hold what is missing, and chooses none when
+closing them all would not make room: when the pool is dry, a silent TLS
+connection, which holds no buffer (`ProxySession::pool_buffers`), is left alone
+and does not stand in front of the plain HTTP ones that hold it. Sessions whose
+client has not sent a byte go first, oldest first, whatever
+`evict_on_queue_full` says
 (`ProxySession::silent_since`, fed by `FrontendSilence::observe` in each
 session's `update_readiness`, `crates/lib/src/lib.rs`): they have asked for nothing,
 so closing one loses no request, and leaving them alone is what let a source

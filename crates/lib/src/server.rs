@@ -137,6 +137,13 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// pool cannot back serves nothing, before or after its TLS handshake.
 pub const BUFFERS_PER_SESSION: usize = 2;
 
+/// Pause between two looks at the sessions of a full worker while connections
+/// wait behind its closed accept gate (`Server::reopen_accept_gate_to_evict`).
+/// A look walks the whole slab, so the pause bounds its cost to a few walks per
+/// second however fast the loop turns, and it bounds how long a connection that
+/// could be served waits.
+const GATE_LOOK_DELAY: Duration = Duration::from_millis(250);
+
 /// What `Server::make_room_for_a_session` decided for the connection at the
 /// head of the accept queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,21 +159,65 @@ enum Admission {
     Refuse,
 }
 
-/// The sessions one eviction round closed, and the silent ones it spared.
+/// Room for sessions, counted at each admission gate: what the worker lacks to
+/// admit one more, or what closing sessions gives back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Room {
+    /// Connections, against `max_connections`.
+    connections: usize,
+    /// Slab slots, against [`SessionManager::accept_slab_threshold`].
+    slots: usize,
+    /// Pool buffers, against [`BUFFERS_PER_SESSION`].
+    buffers: usize,
+}
+
+impl Room {
+    /// Whether giving back `self` leaves nothing of `missing`.
+    fn covers(&self, missing: &Room) -> bool {
+        self.connections >= missing.connections
+            && self.slots >= missing.slots
+            && self.buffers >= missing.buffers
+    }
+}
+
+impl std::ops::Add for Room {
+    type Output = Room;
+
+    fn add(self, other: Room) -> Room {
+        Room {
+            connections: self.connections + other.connections,
+            slots: self.slots + other.slots,
+            buffers: self.buffers + other.buffers,
+        }
+    }
+}
+
+/// The sessions evicted to make room for one connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Evictions {
     /// Sessions whose client had sent nothing since before this turn.
     silent: usize,
     /// Least recently active sessions, taken only with `evict_on_queue_full`.
     active: usize,
-    /// Silent sessions accepted during this turn, never evicted by it.
-    fresh_silent: usize,
 }
 
 impl Evictions {
     fn closed(&self) -> usize {
         self.silent + self.active
     }
+}
+
+/// What `Server::sessions_to_evict` found to close.
+#[derive(Debug, PartialEq, Eq)]
+enum EvictionRound {
+    /// Close these sessions: they give back some of what is missing, and the
+    /// ones left can give back the rest.
+    Close(HashSet<Token>, Evictions),
+    /// Nothing yet: it takes silent sessions accepted during this event-loop
+    /// turn, this many of them, which may be closed on the next one.
+    NextTurn(usize),
+    /// Closing every session that may be closed would not make room.
+    Nothing,
 }
 
 pub type ProxyChannel = Channel<WorkerResponse, WorkerRequest>;
@@ -1376,6 +1427,20 @@ impl SessionManager {
         );
     }
 
+    /// Reopen a closed gate because sessions may be closed to serve the
+    /// connections that wait behind it (`Server::reopen_accept_gate_to_evict`).
+    /// The worker may well be full: the next connection it accepts makes its
+    /// own room.
+    fn reopen_accept_gate_to_evict(&mut self) {
+        debug!(
+            "connections wait and sessions may be closed for them (nb_connections: {}, \
+             max_connections: {}), accepting again",
+            self.nb_connections, self.max_connections
+        );
+        self.open_accept_gate();
+        debug_assert!(self.can_accept, "reopening must leave the gate open");
+    }
+
     pub fn to_session(token: Token) -> SessionToken {
         SessionToken(token.0)
     }
@@ -1854,6 +1919,11 @@ pub struct Server {
     /// closed accept gate. A deferral does not repeat on its own, since those
     /// sessions are past the cutoff on the next turn.
     admission_deferred: bool,
+    /// Earliest instant of the next look of
+    /// `Server::reopen_accept_gate_to_evict` at the sessions behind a closed
+    /// accept gate, set by one that found nothing to close (see
+    /// [`GATE_LOOK_DELAY`]). `None` when the next turn may look.
+    gate_look_at: Option<Instant>,
     tcp: Rc<RefCell<tcp::TcpProxy>>,
     udp: Rc<RefCell<udp::UdpProxy>>,
     zombie_check_interval: Duration,
@@ -2120,6 +2190,7 @@ impl Server {
             closing_sessions: Vec::new(),
             yielded_sessions: Vec::new(),
             admission_deferred: false,
+            gate_look_at: None,
             protected_health_check: ProtectedWorker::default(),
             tcp,
             udp,
@@ -2587,6 +2658,15 @@ impl Server {
         // blocking so that turn comes now, not a `poll_timeout` later.
         if self.admission_deferred {
             timeout = Some(Duration::ZERO);
+        }
+
+        // Connections wait behind the closed accept gate, and no event may
+        // come to have it looked at again: wake up for the next look.
+        if self.connections_wait_behind_the_gate() {
+            let next_look = self
+                .gate_look_at
+                .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+            timeout = Some(timeout.map_or(next_look, |current| current.min(next_look)));
         }
 
         self.loop_start = now;
@@ -5829,6 +5909,8 @@ impl Server {
         // HTTP/2 connection whose streams ended returns their buffers to the
         // pool and closes nothing, so no `decr` announces it either.
         self.reopen_accept_gate_with_room();
+        // And a full worker whose sessions may be closed can serve who waits.
+        self.reopen_accept_gate_to_evict();
 
         // After an `accept(2)` that failed on a live listener, the listener
         // stays armed in `accept_ready` and is retried here, once the pause
@@ -5915,6 +5997,23 @@ impl Server {
             && self.pool.borrow().available() >= BUFFERS_PER_SESSION
     }
 
+    /// What one more session lacks at each admission gate, nothing when
+    /// [`Self::has_room_for_a_session`].
+    fn missing_room(&self) -> Room {
+        let sessions = self.sessions.borrow();
+        let missing = Room {
+            connections: (sessions.nb_connections + 1).saturating_sub(sessions.max_connections),
+            slots: (sessions.session_slots() + 1).saturating_sub(sessions.accept_slab_threshold()),
+            buffers: BUFFERS_PER_SESSION.saturating_sub(self.pool.borrow().available()),
+        };
+        debug_assert_eq!(
+            missing == Room::default(),
+            self.has_room_for_a_session(),
+            "the worker lacks {missing:?} and its admission gates say otherwise"
+        );
+        missing
+    }
+
     /// Reopen a closed accept gate once every admission gate has room again,
     /// the buffer pool included. Called every turn by
     /// [`Self::handle_remaining_readiness`], before it re-drives the listeners
@@ -5932,6 +6031,62 @@ impl Server {
         debug_assert!(
             !self.sessions.borrow().can_accept || self.has_room_for_a_session(),
             "the accept gate was reopened with a gate saturated"
+        );
+    }
+
+    /// Whether a listener has connections to accept that the closed accept
+    /// gate keeps in the kernel backlog. Never while the listeners are paused
+    /// for a hot upgrade, nor during a soft stop, when nothing is evicted.
+    fn connections_wait_behind_the_gate(&self) -> bool {
+        !self.accept_ready.is_empty()
+            && !self.sessions.borrow().can_accept
+            && self.shutting_down.is_none()
+            && self.paused_listener_transfer.is_none()
+    }
+
+    /// Reopen a closed accept gate when connections wait behind it and closing
+    /// sessions can make room for one. Called every turn by
+    /// [`Self::handle_remaining_readiness`], before it re-drives the parked
+    /// listeners.
+    ///
+    /// [`Self::make_room_for_a_session`] evicts for the connections of the
+    /// accept queue, and a closed gate keeps that queue empty: once the gate
+    /// was closed, by a refusal or by a deferral alone, nothing was evicted any
+    /// more, and a connection waited for a tenth of the sessions to close on
+    /// their own although silent sessions held the worker, or
+    /// `evict_on_queue_full` allowed closing any. A client could shut the
+    /// others out that way.
+    ///
+    /// The look asks the question [`Self::make_room_for_a_session`] asks, so
+    /// the connection accepted next is served. Where there is room already,
+    /// under the threshold that holds the gate closed until a tenth of the
+    /// sessions are gone, it still takes one session to close: a worker full of
+    /// sessions it may not close keeps that hysteresis.
+    fn reopen_accept_gate_to_evict(&mut self) {
+        if !self.connections_wait_behind_the_gate() {
+            self.gate_look_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.gate_look_at.is_some_and(|look_at| now < look_at) {
+            return;
+        }
+
+        let mut missing = self.missing_room();
+        missing.connections = missing.connections.max(1);
+        self.gate_look_at = match self.sessions_to_evict(missing, 1) {
+            EvictionRound::Close(..) => {
+                self.sessions.borrow_mut().reopen_accept_gate_to_evict();
+                None
+            }
+            EvictionRound::NextTurn(_) => None,
+            EvictionRound::Nothing => Some(now + GATE_LOOK_DELAY),
+        };
+        // Pair: a gate left closed is looked at again, on the next turn or
+        // once the pause has elapsed.
+        debug_assert!(
+            self.gate_look_at.is_none() || !self.sessions.borrow().can_accept,
+            "a look that reopened the gate must not pause the next one"
         );
     }
 
@@ -5991,14 +6146,21 @@ impl Server {
     /// loses no request, and leaving them be is what let silent connections
     /// lock a worker out (sozu-proxy/sozu#1960). Sessions that have spoken are
     /// evicted only with `evict_on_queue_full`, least recently active first,
-    /// and only once no silent one is left, not even one accepted during this
-    /// turn. Nothing is evicted during a soft stop: it defeats the
+    /// and only once no silent one can make room, not even one accepted during
+    /// this turn. Nothing is evicted during a soft stop: it defeats the
     /// shutting-down semantics and is wasted work on a worker that is winding
     /// down.
     ///
     /// The eligibility cutoff is `loop_start`, the instant this turn's
     /// `epoll_wait` returned (`Server::run`): a session accepted before it has
     /// had that poll to show its first bytes, one accepted since has not.
+    ///
+    /// No session is closed for nothing: [`Self::sessions_to_evict`] chooses
+    /// among those that hold what is missing, and chooses none when closing
+    /// them all would not do. One round is enough for the connection cap and
+    /// for the pool; the slab can be further over its gate than one round
+    /// covers, since backend connections and UDP flows take slots without
+    /// asking.
     ///
     /// Every outcome but [`Admission::Admit`] goes through
     /// [`Self::refuse_a_session`], which closes the accept gate.
@@ -6012,150 +6174,210 @@ impl Server {
         }
 
         let batch = self.eviction_batch();
-        let evictions = self.evict_sessions(batch, self.evict_on_queue_full, self.loop_start);
-        if evictions.closed() == 0 {
-            self.refuse_a_session();
-            if evictions.fresh_silent > 0 {
-                debug!(
-                    "no room for a new connection; {} silent sessions accepted during this turn \
-                     are judged on the next one",
-                    evictions.fresh_silent
-                );
-                return Admission::Defer;
+        let mut evictions = Evictions::default();
+        let admission = loop {
+            let missing = self.missing_room();
+            if missing == Room::default() {
+                break Admission::Admit;
             }
-            if self.evict_on_queue_full {
-                // Informational, not an invariant break: the worker may be at
-                // boot, or every session is a system protocol
-                // (Channel/Metrics/Timer/listeners) and is ineligible. Stay at
-                // warn so operators see it in info-level production logs.
-                warn!("evict_on_queue_full enabled but no candidate sessions to evict");
+            match self.sessions_to_evict(missing, batch) {
+                EvictionRound::Close(tokens, round) => {
+                    self.shut_down_sessions_by_frontend_tokens(tokens);
+                    evictions.silent += round.silent;
+                    evictions.active += round.active;
+                    // Each session chosen gives something back. Should one
+                    // not, closing others would not help either.
+                    let gave_back = self.missing_room() != missing;
+                    debug_assert!(gave_back, "{round:?} sessions closed for nothing");
+                    if !gave_back {
+                        break Admission::Refuse;
+                    }
+                }
+                EvictionRound::NextTurn(fresh_silent) => {
+                    debug!(
+                        "no room for a new connection; {} silent sessions accepted during this \
+                         turn are judged on the next one",
+                        fresh_silent
+                    );
+                    break Admission::Defer;
+                }
+                EvictionRound::Nothing => {
+                    if self.evict_on_queue_full {
+                        // Informational, not an invariant break: the worker may
+                        // be at boot, or every session is a system protocol
+                        // (Channel/Metrics/Timer/listeners) and is ineligible.
+                        // Stay at warn so operators see it in info-level
+                        // production logs.
+                        warn!("evict_on_queue_full enabled but no candidate sessions to evict");
+                    }
+                    break Admission::Refuse;
+                }
             }
-            return Admission::Refuse;
-        }
+        };
 
-        count!(names::sessions::EVICTED, evictions.closed() as i64);
-        if evictions.silent > 0 {
-            count!(names::sessions::EVICTED_SILENT, evictions.silent as i64);
+        if evictions.closed() > 0 {
+            count!(names::sessions::EVICTED, evictions.closed() as i64);
+            if evictions.silent > 0 {
+                count!(names::sessions::EVICTED_SILENT, evictions.silent as i64);
+            }
+            warn!(
+                "evicted {} sessions to make room for a new connection: {} whose client had sent \
+                 nothing, {} least recently active",
+                evictions.closed(),
+                evictions.silent,
+                evictions.active
+            );
         }
-        warn!(
-            "evicted {} sessions to make room for a new connection: {} whose client had sent \
-             nothing, {} least recently active",
-            evictions.closed(),
-            evictions.silent,
-            evictions.active
-        );
-
-        if !self.has_room_for_a_session() {
+        if admission != Admission::Admit {
             self.refuse_a_session();
-            return Admission::Refuse;
-        }
-        if evictions.silent > 0 {
+        } else if evictions.silent > 0 {
             self.sessions
                 .borrow_mut()
                 .reopen_accept_gate_after_eviction();
         }
-        Admission::Admit
+        admission
     }
 
-    /// Close up to `count` sessions to make room for a new connection, and
-    /// report what was closed.
+    /// Choose up to `count` sessions to close for a connection that finds
+    /// `missing` room, without closing them.
     ///
-    /// Sessions whose client has sent nothing since before `cutoff` go first,
-    /// oldest silence first ([`ProxySession::silent_since`]). A silent
-    /// session accepted at or after `cutoff` is never closed, only counted in
-    /// [`Evictions::fresh_silent`]: it has not had a poll to deliver its first
-    /// bytes, and a burst of legitimate connections accepted in one pass
-    /// would otherwise evict one another before any of them was read. With
-    /// `include_active`, the least recently active sessions that have spoken
-    /// fill what is left of the round, and only when no silent session is
-    /// left at all, fresh ones included: while one is, the caller defers to
+    /// Sessions whose client has sent nothing since before `loop_start` go
+    /// first, oldest silence first ([`ProxySession::silent_since`]). A silent
+    /// session accepted since is never chosen: it has not had a poll to deliver
+    /// its first bytes, and a burst of legitimate connections accepted in one
+    /// pass would otherwise evict one another before any of them was read. With
+    /// `evict_on_queue_full`, the least recently active sessions that have
+    /// spoken fill what is left of the round, and only when no silent session
+    /// is left at all, fresh ones included: while one is, the caller defers to
     /// the next turn, when it can be taken instead.
+    ///
+    /// Only sessions that hold what is missing count, the silent ones
+    /// included. Every session holds a connection and a slab slot, but a dry
+    /// pool gets nothing from one in its TLS handshake, or waiting for a PROXY
+    /// header ([`ProxySession::pool_buffers`]). Taking the oldest silent
+    /// sessions whatever they held let a few silent TLS connections shield the
+    /// silent plain HTTP ones that held the pool: the round closed the former,
+    /// gained nothing, and the connection was refused.
     ///
     /// Uses `select_nth_unstable_by_key` (introselect, O(n) average) to
     /// partition the oldest candidates in place rather than an O(n log n)
-    /// sort. The candidate `Vec`s are unavoidable because of `RefCell` borrow
-    /// rules — the immutable borrow on `self.sessions` must drop before
-    /// `shut_down_sessions_by_frontend_tokens` can take its mutable borrow.
-    fn evict_sessions(&self, count: usize, include_active: bool, cutoff: Instant) -> Evictions {
+    /// sort.
+    fn sessions_to_evict(&self, missing: Room, count: usize) -> EvictionRound {
         debug_assert!(count > 0, "an eviction round must have something to close");
+        debug_assert!(
+            missing != Room::default(),
+            "looking for sessions to evict where there is room"
+        );
 
-        let (tokens, evictions) = {
-            let sessions = self.sessions.borrow();
-            let mut silent: Vec<(Token, Instant)> = Vec::new();
-            let mut active: Vec<(Token, Instant)> = Vec::new();
-            let mut fresh_silent = 0;
-            for (key, session) in sessions.slab.iter() {
-                let session = session.borrow();
-                if matches!(
-                    session.protocol(),
-                    Protocol::HTTPListen
-                        | Protocol::HTTPSListen
-                        | Protocol::TCPListen
-                        | Protocol::UDPListen
-                        | Protocol::Channel
-                        | Protocol::Metrics
-                        | Protocol::Timer
-                ) {
-                    continue;
-                }
-                // A session sits in the slab under its frontend token and
-                // under each backend token it dialled: judge it once, at its
-                // frontend slot, so a round closes `count` distinct sessions.
-                let token = session.frontend_token();
-                if token.0 != key {
-                    continue;
-                }
-                match session.silent_since() {
-                    Some(since) if since < cutoff => silent.push((token, since)),
-                    Some(_) => fresh_silent += 1,
-                    None if include_active => active.push((token, session.last_event())),
-                    None => {}
-                }
+        let cutoff = self.loop_start;
+        let sessions = self.sessions.borrow();
+        let mut silent: Vec<(Token, Instant)> = Vec::new();
+        let mut active: Vec<(Token, Instant)> = Vec::new();
+        let mut fresh_silent = 0;
+        // What closing all the sessions of each kind would give back.
+        let mut held_by_silent = Room::default();
+        let mut held_by_fresh = Room::default();
+        let mut held_by_active = Room::default();
+        for (key, session) in sessions.slab.iter() {
+            let session = session.borrow();
+            if matches!(
+                session.protocol(),
+                Protocol::HTTPListen
+                    | Protocol::HTTPSListen
+                    | Protocol::TCPListen
+                    | Protocol::UDPListen
+                    | Protocol::Channel
+                    | Protocol::Metrics
+                    | Protocol::Timer
+            ) {
+                continue;
             }
+            let silent_since = session.silent_since();
+            let held = match silent_since {
+                Some(since) if since < cutoff => &mut held_by_silent,
+                Some(_) => &mut held_by_fresh,
+                None => &mut held_by_active,
+            };
+            // A session sits in the slab under its frontend token and
+            // under each backend token it dialled: count every slot, and
+            // judge the session once, at its frontend slot, so a round
+            // closes `count` distinct sessions.
+            held.slots += 1;
+            let token = session.frontend_token();
+            if token.0 != key {
+                continue;
+            }
+            held.connections += 1;
+            if missing.buffers > 0 {
+                let buffers = session.pool_buffers();
+                if buffers == 0 {
+                    continue;
+                }
+                held.buffers += buffers;
+            }
+            match silent_since {
+                Some(since) if since < cutoff => silent.push((token, since)),
+                Some(_) => fresh_silent += 1,
+                None => active.push((token, session.last_event())),
+            }
+        }
 
-            let silent_taken = oldest_candidates(&mut silent, count);
-            // A session that has spoken pays only once no silent session is
-            // left, not even one accepted during this turn: that one is
-            // judged on the next turn (`Admission::Defer`), and closing an
-            // active session in its stead would drop a request in flight to
-            // spare a client that has asked for nothing.
-            let active_room = if fresh_silent == 0 {
-                count - silent_taken.len()
-            } else {
-                0
-            };
-            let active_taken = oldest_candidates(&mut active, active_room);
-            let tokens: HashSet<Token> = silent_taken
-                .iter()
-                .chain(active_taken)
-                .map(|&(token, _)| token)
-                .collect();
-            let evictions = Evictions {
-                silent: silent_taken.len(),
-                active: active_taken.len(),
-                fresh_silent,
-            };
-            // Pair: the round closes at most `count` distinct sessions, and
-            // reaches past the silent ones only with `include_active`.
-            debug_assert!(
-                tokens.len() == evictions.closed() && evictions.closed() <= count,
-                "an eviction round must close at most {count} distinct sessions, not {}",
-                tokens.len()
-            );
-            debug_assert!(
-                include_active || evictions.active == 0,
-                "a session that has spoken was evicted without evict_on_queue_full"
-            );
-            debug_assert!(
-                evictions.active == 0 || evictions.fresh_silent == 0,
-                "a session that has spoken was evicted while {} silent sessions were spared",
-                evictions.fresh_silent
-            );
-            (tokens, evictions)
+        // A session that has spoken pays only once no silent session is
+        // left, not even one accepted during this turn: that one is judged on
+        // the next turn (`Admission::Defer`), and closing an active session in
+        // its stead would drop a request in flight to spare a client that has
+        // asked for nothing.
+        let take_active = self.evict_on_queue_full && fresh_silent == 0;
+        let given_back = if take_active {
+            held_by_silent + held_by_active
+        } else {
+            held_by_silent
         };
+        if !given_back.covers(&missing) {
+            let mut on_the_next_turn = held_by_silent + held_by_fresh;
+            if self.evict_on_queue_full {
+                on_the_next_turn = on_the_next_turn + held_by_active;
+            }
+            return if fresh_silent > 0 && on_the_next_turn.covers(&missing) {
+                EvictionRound::NextTurn(fresh_silent)
+            } else {
+                EvictionRound::Nothing
+            };
+        }
 
-        self.shut_down_sessions_by_frontend_tokens(tokens);
-        evictions
+        let silent_taken = oldest_candidates(&mut silent, count);
+        let active_room = if take_active {
+            count - silent_taken.len()
+        } else {
+            0
+        };
+        let active_taken = oldest_candidates(&mut active, active_room);
+        let tokens: HashSet<Token> = silent_taken
+            .iter()
+            .chain(active_taken)
+            .map(|&(token, _)| token)
+            .collect();
+        let evictions = Evictions {
+            silent: silent_taken.len(),
+            active: active_taken.len(),
+        };
+        // Pair: the round closes at least one session and at most `count`
+        // distinct ones, and reaches past the silent ones only with
+        // `evict_on_queue_full`.
+        debug_assert!(
+            tokens.len() == evictions.closed() && (1..=count).contains(&tokens.len()),
+            "an eviction round must close one to {count} distinct sessions, not {}",
+            tokens.len()
+        );
+        debug_assert!(
+            self.evict_on_queue_full || evictions.active == 0,
+            "a session that has spoken was evicted without evict_on_queue_full"
+        );
+        debug_assert!(
+            evictions.active == 0 || fresh_silent == 0,
+            "a session that has spoken was evicted while {fresh_silent} silent sessions were spared"
+        );
+        EvictionRound::Close(tokens, evictions)
     }
 }
 
@@ -14615,7 +14837,7 @@ mod silent_connection_tests {
     /// legitimate client, the only session left to take, was evicted with its
     /// request in flight.
     ///
-    /// To SEE THIS RED: in `Server::evict_sessions`, fill the round with
+    /// To SEE THIS RED: in `Server::sessions_to_evict`, fill the round with
     /// active sessions whatever `fresh_silent` is.
     #[test]
     fn the_knob_spares_an_active_session_while_a_silent_one_of_this_turn_is_left() {
@@ -14760,6 +14982,397 @@ mod silent_connection_tests {
             1
         );
         assert!(!closed_by_the_worker(&mut first) && !closed_by_the_worker(&mut second));
+    }
+
+    /// Add to `server` a second activated HTTP listener built by `configure`.
+    fn add_http_listener(
+        server: &mut Server,
+        configure: impl FnOnce(&mut ListenerBuilder),
+    ) -> (ListenToken, SocketAddr) {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, provide_port());
+        let mut builder = ListenerBuilder::new_http(address);
+        configure(&mut builder);
+        let config = builder
+            .to_http(None)
+            .expect("could not build an HttpListenerConfig for the test");
+        let listen_token = Token(
+            server
+                .sessions
+                .borrow_mut()
+                .slab
+                .insert(Rc::new(RefCell::new(ListenSession {
+                    protocol: Protocol::HTTPListen,
+                }))),
+        );
+        let mut http = server.http.borrow_mut();
+        http.add_listener(config, listen_token)
+            .expect("could not add the test HTTP listener");
+        http.activate_listener(&address.into(), None)
+            .expect("could not activate the test HTTP listener");
+        (ListenToken(listen_token.0), SocketAddr::from(address))
+    }
+
+    /// Three clients of one accept pass on a worker of two sessions: the last
+    /// two to connect get them, and the first is deferred to the next turn,
+    /// which closes the accept gate. Returns the deferred client, then the
+    /// others with the tokens of their sessions.
+    fn a_burst_that_closes_the_gate(
+        server: &mut Server,
+        listen: ListenToken,
+        address: SocketAddr,
+    ) -> (StdTcpStream, [(StdTcpStream, Token); 2]) {
+        // A turn starting now, not `next_turn`'s instant ahead, which would
+        // count the burst as accepted before it.
+        server.loop_start = Instant::now();
+        let connect = || StdTcpStream::connect(address).expect("the test client must connect");
+        let (deferred, second, first) = (connect(), connect(), connect());
+        server.accept(listen, Protocol::HTTPListen);
+        server.create_sessions();
+        assert!(
+            server.admission_deferred && !server.sessions.borrow().can_accept,
+            "precondition: the third connection was deferred, and the gate closed"
+        );
+        let mut tokens: Vec<usize> = http_session_tokens(server).into_iter().collect();
+        tokens.sort_unstable();
+        assert_eq!(tokens.len(), 2, "precondition: two sessions");
+        (
+            deferred,
+            [(first, Token(tokens[0])), (second, Token(tokens[1]))],
+        )
+    }
+
+    /// Whether the worker took `client` out of the kernel backlog and gave it a
+    /// session, when it is the last to have connected.
+    fn is_served(server: &Server, client: &mut StdTcpStream) -> bool {
+        server.accept_ready.is_empty()
+            && server.accept_queue.is_empty()
+            && !closed_by_the_worker(client)
+    }
+
+    /// Run the end of the next event-loop turn.
+    fn finish_a_turn(server: &mut Server) {
+        next_turn(server);
+        server.handle_remaining_readiness();
+        server.create_sessions();
+    }
+
+    /// Connect a client, and run the turn that sees its listener readable, as
+    /// the event loop does: behind a closed gate the listener is parked.
+    fn arrive(server: &mut Server, listen: ListenToken, address: SocketAddr) -> StdTcpStream {
+        let client = StdTcpStream::connect(address).expect("the test client must connect");
+        next_turn(server);
+        server.ready(Token(listen.0), Ready::READABLE);
+        server.handle_remaining_readiness();
+        server.create_sessions();
+        client
+    }
+
+    /// Silent sessions that hold no pool buffer, older than those that do, do
+    /// not shield them: a TLS handshake or an awaited PROXY header takes no
+    /// buffer, so closing such a session gives a dry pool nothing.
+    ///
+    /// To SEE THIS RED: in `Server::sessions_to_evict`, let every session count
+    /// when the pool is what is short; the awaited PROXY header is closed, and
+    /// the new connection is refused all the same.
+    #[test]
+    fn silent_sessions_without_buffers_do_not_shield_those_that_hold_the_pool() {
+        let (mut server, listen, address) = http_worker(TWO_SESSIONS, 100, false);
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (mut shield, _) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        next_turn(&mut server);
+        let (mut oldest, _) = connect_new_session(&mut server, listen, address);
+        next_turn(&mut server);
+        let (mut younger, _) = connect_new_session(&mut server, listen, address);
+        assert_eq!(server.pool.borrow().available(), 0, "precondition");
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+        let capped_before = local_count(names::listener::CONNECTION_CAPPED);
+
+        let mut admitted = arrive(&mut server, listen, address);
+
+        assert!(
+            !closed_by_the_worker(&mut admitted),
+            "a silent session that holds two buffers must make room"
+        );
+        assert_eq!(
+            local_count(names::listener::CONNECTION_CAPPED),
+            capped_before
+        );
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT) - silent_before,
+            1
+        );
+        assert!(closed_by_the_worker(&mut oldest));
+        assert!(!closed_by_the_worker(&mut younger));
+        assert!(
+            !closed_by_the_worker(&mut shield),
+            "a session is not closed for nothing"
+        );
+        assert!(server.sessions.borrow().can_accept);
+    }
+
+    /// A deferral closes the accept gate, and the deferred connection may then
+    /// find room without an eviction, because a session ended meanwhile. The
+    /// gate must not stay closed over a worker that silent sessions fill: the
+    /// next client is served, at once.
+    ///
+    /// To SEE THIS RED: drop the `reopen_accept_gate_to_evict` call from
+    /// `Server::handle_remaining_readiness`; the client stays in the kernel
+    /// backlog until both silent sessions have timed out.
+    #[test]
+    fn a_gate_closed_by_a_deferral_reopens_for_the_next_client() {
+        let (mut server, listen, address) = http_worker(4 * TWO_SESSIONS, 2, false);
+        let (mut deferred, [(_ended, ended), (mut oldest, _)]) =
+            a_burst_that_closes_the_gate(&mut server, listen, address);
+        server.shut_down_sessions_by_frontend_tokens(HashSet::from([ended]));
+        finish_a_turn(&mut server);
+        assert!(
+            is_served(&server, &mut deferred) && !closed_by_the_worker(&mut oldest),
+            "precondition: the deferred connection took the room that came back"
+        );
+        assert!(!server.sessions.borrow().can_accept, "precondition");
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+
+        let mut client = arrive(&mut server, listen, address);
+
+        assert!(is_served(&server, &mut client));
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT) - silent_before,
+            1
+        );
+        assert!(
+            closed_by_the_worker(&mut oldest) && !closed_by_the_worker(&mut deferred),
+            "the oldest silence makes room"
+        );
+        assert!(server.sessions.borrow().can_accept);
+    }
+
+    /// With `evict_on_queue_full`, a full worker keeps serving new clients
+    /// after a deferral too. Its silent sessions have usually spoken by the
+    /// next turn, so what the deferred connection evicts is an active session,
+    /// and that alone reopened nothing.
+    #[test]
+    fn with_the_knob_a_gate_closed_by_a_deferral_reopens_for_the_next_client() {
+        let (mut server, listen, address) = http_worker(4 * TWO_SESSIONS, 2, true);
+        let (mut deferred, mut others) = a_burst_that_closes_the_gate(&mut server, listen, address);
+        for (client, token) in &mut others {
+            speak(&mut server, client, *token);
+        }
+        let evicted_before = local_count(names::sessions::EVICTED);
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+        finish_a_turn(&mut server);
+        assert!(is_served(&server, &mut deferred));
+        assert_eq!(local_count(names::sessions::EVICTED) - evicted_before, 1);
+        // The slab hands back the key that the eviction freed.
+        speak(&mut server, &mut deferred, others[0].1);
+
+        let mut client = arrive(&mut server, listen, address);
+
+        assert!(is_served(&server, &mut client));
+        assert_eq!(local_count(names::sessions::EVICTED) - evicted_before, 2);
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT),
+            silent_before,
+            "precondition: every session evicted had spoken"
+        );
+        assert!(server.sessions.borrow().can_accept);
+    }
+
+    /// While a client waits behind the gate of a worker full of sessions it may
+    /// not close, the gate stays closed, and the worker looks again every
+    /// `GATE_LOOK_DELAY` without an event: the loop neither spins nor sleeps
+    /// past the next look.
+    #[test]
+    fn a_look_that_finds_nothing_to_close_is_repeated_after_a_pause() {
+        let (mut server, listen, address) = http_worker(4 * TWO_SESSIONS, 2, false);
+        let (mut first, first_token) = connect_new_session(&mut server, listen, address);
+        let (mut second, second_token) = connect_new_session(&mut server, listen, address);
+        speak(&mut server, &mut first, first_token);
+        speak(&mut server, &mut second, second_token);
+        next_turn(&mut server);
+        let _refused = connect(&mut server, listen, address);
+        assert!(!server.sessions.borrow().can_accept, "precondition");
+        assert_eq!(
+            server.reset_loop_time_and_get_timeout(),
+            server.poll_timeout,
+            "nobody waits, so nothing is due before the poll timeout"
+        );
+
+        let before = Instant::now();
+        let mut client = arrive(&mut server, listen, address);
+
+        assert_eq!(server.sessions.borrow().nb_connections, 2);
+        assert!(!server.sessions.borrow().can_accept);
+        let next_look = server.gate_look_at.expect("the look found nothing");
+        assert!(next_look >= before + GATE_LOOK_DELAY, "a pause is due");
+        assert!(
+            server
+                .reset_loop_time_and_get_timeout()
+                .is_some_and(|timeout| timeout <= GATE_LOOK_DELAY),
+            "the loop must wake up for the next look"
+        );
+
+        // Until then, the client that waits neither has the sessions looked at
+        // again nor keeps the loop awake.
+        let far_look = Instant::now() + Duration::from_secs(3600);
+        server.gate_look_at = Some(far_look);
+        finish_a_turn(&mut server);
+        assert_eq!(server.gate_look_at, Some(far_look));
+        assert_eq!(
+            server.reset_loop_time_and_get_timeout(),
+            server.poll_timeout
+        );
+
+        // The pause has elapsed, and a session may now be closed.
+        server.gate_look_at = Some(Instant::now());
+        server.evict_on_queue_full = true;
+        finish_a_turn(&mut server);
+        assert!(is_served(&server, &mut client));
+        assert!(server.sessions.borrow().can_accept);
+        assert_eq!(server.gate_look_at, None);
+    }
+
+    /// Nothing is evicted during a soft stop, and paused listeners accept
+    /// nothing: the clients behind the gate must not keep the loop awake.
+    #[test]
+    fn who_waits_behind_the_gate_does_not_wake_a_stopping_or_paused_worker() {
+        let (mut server, listen, address) = http_worker(4 * TWO_SESSIONS, 2, false);
+        let _burst = a_burst_that_closes_the_gate(&mut server, listen, address);
+        server.accept_queue.clear();
+        server.admission_deferred = false;
+        server.accept_ready.insert(listen);
+        assert_eq!(
+            server.reset_loop_time_and_get_timeout(),
+            Some(Duration::ZERO),
+            "precondition: a look is due"
+        );
+
+        server.paused_listener_transfer = Some("test".to_owned());
+        assert_eq!(
+            server.reset_loop_time_and_get_timeout(),
+            server.poll_timeout
+        );
+        server.paused_listener_transfer = None;
+
+        server.shutting_down = Some("test".to_owned());
+        assert!(
+            server
+                .reset_loop_time_and_get_timeout()
+                .is_some_and(|timeout| !timeout.is_zero()),
+            "a stopping worker has its own tick"
+        );
+        server.handle_remaining_readiness();
+        assert!(!server.sessions.borrow().can_accept);
+    }
+
+    /// The slab can be further over its gate than one session covers, since
+    /// backend connections and UDP flows take slots without asking. Silent
+    /// sessions are then closed until there is room, and none is when closing
+    /// them all would not do.
+    #[test]
+    fn a_slab_over_its_gate_is_emptied_as_far_as_needed_or_not_at_all() {
+        /// Take slab slots, as UDP flows do, until `slots` are charged.
+        fn fill_the_slab(server: &Server, slots: usize) {
+            let mut sessions = server.sessions.borrow_mut();
+            while sessions.session_slots() < slots {
+                sessions.slab.insert(Rc::new(RefCell::new(ListenSession {
+                    protocol: Protocol::UDPListen,
+                })));
+            }
+        }
+
+        let (mut server, listen, address) = http_worker(8 * TWO_SESSIONS, 5, false);
+        let gate = server.sessions.borrow().accept_slab_threshold();
+        let mut silent: Vec<StdTcpStream> = (0..3)
+            .map(|_| connect_new_session(&mut server, listen, address).0)
+            .collect();
+        fill_the_slab(&server, gate + 2);
+        let silent_before = local_count(names::sessions::EVICTED_SILENT);
+        let capped_before = local_count(names::listener::CONNECTION_CAPPED);
+
+        let mut admitted = arrive(&mut server, listen, address);
+
+        assert!(!closed_by_the_worker(&mut admitted));
+        assert!(silent.iter_mut().all(closed_by_the_worker));
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT) - silent_before,
+            3
+        );
+        assert_eq!(
+            local_count(names::listener::CONNECTION_CAPPED),
+            capped_before
+        );
+
+        // Two slots over the gate, and one session to close.
+        fill_the_slab(&server, gate + 1);
+        let mut refused = arrive(&mut server, listen, address);
+
+        assert!(closed_by_the_worker(&mut refused));
+        assert!(
+            !closed_by_the_worker(&mut admitted),
+            "a session must not be closed when that makes no room"
+        );
+        assert_eq!(
+            local_count(names::sessions::EVICTED_SILENT) - silent_before,
+            3
+        );
+        assert_eq!(
+            local_count(names::listener::CONNECTION_CAPPED) - capped_before,
+            1
+        );
+    }
+
+    /// `ProxySession::pool_buffers` is what the pool gets back when the session
+    /// closes, at each stage of an HTTP session.
+    #[test]
+    fn a_session_tells_the_buffers_that_closing_it_gives_back() {
+        fn close_and_count(server: &Server, token: Token) -> usize {
+            let told = server.sessions.borrow().slab[token.0]
+                .borrow()
+                .pool_buffers();
+            let available = server.pool.borrow().available();
+            server.shut_down_sessions_by_frontend_tokens(HashSet::from([token]));
+            assert_eq!(
+                server.pool.borrow().available() - available,
+                told,
+                "the session told {told} buffers"
+            );
+            told
+        }
+
+        let (mut server, listen, address) = http_worker(8 * TWO_SESSIONS, 100, false);
+        let (_http, token) = connect_new_session(&mut server, listen, address);
+        assert_eq!(close_and_count(&server, token), BUFFERS_PER_SESSION);
+        let (mut http, token) = connect_new_session(&mut server, listen, address);
+        speak(&mut server, &mut http, token);
+        assert_eq!(close_and_count(&server, token), BUFFERS_PER_SESSION);
+
+        let (proxy_listen, proxy_address) = add_http_listener(&mut server, |listener| {
+            listener.with_expect_proxy(true);
+        });
+        let (_header, token) = connect_new_session(&mut server, proxy_listen, proxy_address);
+        assert_eq!(close_and_count(&server, token), 0);
+
+        let (h2c_listen, h2c_address) = add_http_listener(&mut server, |listener| {
+            listener.with_h2c_prior_knowledge(true);
+        });
+        let (_preface, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        assert_eq!(close_and_count(&server, token), 0);
+        // The connection's own buffer, before any stream.
+        let (mut h2, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .expect("the test client must write its preface and its SETTINGS");
+        server.ready(token, Ready::READABLE);
+        assert_eq!(close_and_count(&server, token), 1);
+        // And two for each stream slot: `GET http://localhost/` on stream 1.
+        let (mut h2, token) = connect_new_session(&mut server, h2c_listen, h2c_address);
+        h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .expect("the test client must write its preface and its SETTINGS");
+        h2.write_all(b"\x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost")
+            .expect("the test client must write its HEADERS");
+        server.ready(token, Ready::READABLE);
+        assert_eq!(close_and_count(&server, token), 1 + BUFFERS_PER_SESSION);
     }
 
     #[test]

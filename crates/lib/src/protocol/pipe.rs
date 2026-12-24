@@ -2002,6 +2002,11 @@ impl<Front: SocketHandler, L: ListenerHandler> SessionState for Pipe<Front, L> {
             target.matches(cluster_id, self.backend_id.as_deref(), self.backend_address)
         })
     }
+
+    /// One buffer per direction, for as long as the pipe lives.
+    fn pool_buffers(&self) -> usize {
+        2
+    }
 }
 
 #[cfg(test)]

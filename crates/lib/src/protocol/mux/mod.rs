@@ -2859,6 +2859,21 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 Position::Server => false,
             })
     }
+
+    /// Two buffers per stream slot, recycled ones included, and the one each
+    /// HTTP/2 connection reads its frames into. An HTTP/2 client that opened
+    /// no stream yet holds that one alone.
+    fn pool_buffers(&self) -> usize {
+        let h2_backends = self
+            .router
+            .backends
+            .iter()
+            .filter(|(_, backend)| matches!(backend, Connection::H2(_)))
+            .count();
+        2 * self.context.streams.len()
+            + usize::from(matches!(self.frontend, Connection::H2(_)))
+            + h2_backends
+    }
 }
 
 /// The bodies the `SessionState` wrappers above drive. They are inherent

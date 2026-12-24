@@ -73,4 +73,11 @@ pub trait SessionState {
     fn targets(&self, _target: &crate::SessionTarget) -> bool {
         false
     }
+    /// The buffers of the worker's pool this state holds; see
+    /// `ProxySession::pool_buffers` (`crates/lib/src/lib.rs`). None by default:
+    /// a stage that runs before the first stream (a PROXY header, a TLS
+    /// handshake, an h2c preface) takes no buffer until it ends.
+    fn pool_buffers(&self) -> usize {
+        0
+    }
 }

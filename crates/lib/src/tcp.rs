@@ -48,7 +48,7 @@ use crate::{
         },
         tcp_preread::{AlpnMatcher, PrereadConfig, shell::SniPreread},
     },
-    server::{ListenToken, SessionManager},
+    server::{BUFFERS_PER_SESSION, ListenToken, SessionManager},
     socket::{server_bind, stats::socket_rtt},
     sozu_command::{
         proto::command::{
@@ -2426,6 +2426,12 @@ impl ProxySession for TcpSession {
 
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
+    }
+
+    /// A TCP session takes its two buffers when it is accepted, and whichever
+    /// stage it is in, it or its state holds them until it closes.
+    fn pool_buffers(&self) -> usize {
+        BUFFERS_PER_SESSION
     }
 }
 

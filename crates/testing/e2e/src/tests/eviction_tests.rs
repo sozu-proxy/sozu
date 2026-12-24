@@ -4,7 +4,7 @@
 //! either drop the queued sockets (default, `evict_on_queue_full = false`)
 //! or evict the least-recently-active sessions to make room
 //! (`evict_on_queue_full = true`, see `Server::make_room_for_a_session` and
-//! `Server::evict_sessions` in `crates/lib/src/server.rs`).
+//! `Server::sessions_to_evict` in `crates/lib/src/server.rs`).
 //!
 //! The danglers below send part of a request, so they are not silent:
 //! sessions whose client has sent nothing are evicted first whatever the
@@ -16,7 +16,7 @@
 //!   enabled and the slab saturated by long-lived idle clients, a fresh
 //!   connection MUST be admitted (eviction made room) and the
 //!   `sessions.evicted` counter MUST advance. The eviction predicate is
-//!   `last_event()`-based (`Server::evict_sessions`) so the
+//!   `last_event()`-based (`Server::sessions_to_evict`) so the
 //!   OLDEST connection is the one chosen. The fresh connection is served,
 //!   so `listener.connection_capped` MUST stay at zero.
 //! - `test_evict_on_queue_full_disabled_drops_overflow` — with the knob

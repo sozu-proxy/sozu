@@ -1404,6 +1404,10 @@ impl ProxySession for HttpsSession {
     fn silent_since(&self) -> Option<Instant> {
         self.silence.since()
     }
+
+    fn pool_buffers(&self) -> usize {
+        self.state.pool_buffers()
+    }
 }
 
 pub type HostName = String;

@@ -529,6 +529,16 @@ pub trait ProxySession {
     fn silent_since(&self) -> Option<Instant> {
         None
     }
+    /// The buffers of the worker's pool that closing this session gives back,
+    /// `0` for a listener or a channel.
+    ///
+    /// `Server::sessions_to_evict` (`crates/lib/src/server.rs`) asks it when the
+    /// pool cannot back one more session, to close only sessions that hold
+    /// some of it. A session in its TLS handshake holds none, and closing it
+    /// makes no room there.
+    fn pool_buffers(&self) -> usize {
+        0
+    }
 }
 
 /// Whether a session's client has spoken yet, the state behind
@@ -865,6 +875,7 @@ macro_rules! StateMachineBuilder {
                     _fn_impl!{close(&mut, self, proxy: Rc<RefCell<dyn L7Proxy>>, metrics: &mut SessionMetrics) | _ => {}}
                     _fn_impl!{shutting_down(&mut, self) -> SessionIsToBeClosed | _ => true}
                     _fn_impl!{targets(&, self, target: &$crate::SessionTarget) -> bool | _ => false}
+                    _fn_impl!{pool_buffers(&, self) -> usize | _ => 0}
                 }
             } else {}
         }
