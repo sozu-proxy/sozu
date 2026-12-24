@@ -11,9 +11,9 @@ use sozu_command_lib::{
     logging::setup_default_logging,
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, Cluster, CustomHttpAnswers,
-        HealthCheckConfig, HealthCheckMode, ListenerType, QueryMetricsOptions, RemoveBackend,
-        RequestHttpFrontend, ResponseStatus, SetHealthCheck, SocketAddress, TlsVersion,
-        UpdateHttpListenerConfig, filtered_metrics, request::RequestType,
+        HealthCheckConfig, HealthCheckMode, ListenerType, PathRule, QueryMetricsOptions,
+        RemoveBackend, RequestHttpFrontend, ResponseStatus, SetHealthCheck, SocketAddress,
+        TlsVersion, UpdateHttpListenerConfig, filtered_metrics, request::RequestType,
         response_content::ContentType,
     },
     scm_socket::Listeners,
@@ -34,6 +34,7 @@ use crate::{
         },
         sync_backend::Backend as SyncBackend,
     },
+    port_registry::bind_std_listener,
     sched::{current_tid, run_queue_delay},
     sozu::worker::Worker,
     tests::{
@@ -4983,12 +4984,53 @@ fn test_alpn_prefer_h1_with_h2_client() {
     );
 }
 
+/// The h2spec cases that hold whether or not the response is complete when the
+/// last frame of the case reaches Sōzu: all of them but `http2/6.3/2`.
+const H2SPEC_ANSWERED: &[&str] = &[
+    "generic",
+    "hpack",
+    "http2/3",
+    "http2/4",
+    "http2/5",
+    "http2/6.1",
+    "http2/6.2",
+    "http2/6.3/1",
+    "http2/6.4",
+    "http2/6.5",
+    "http2/6.7",
+    "http2/6.8",
+    "http2/6.9",
+    "http2/6.10",
+    "http2/7",
+    "http2/8",
+];
+
+/// The h2spec case that needs its stream to be still open, run on
+/// [`H2SPEC_UNANSWERED_PATH`].
+///
+/// It sends a whole request, then a PRIORITY frame of four octets
+/// in separate writes, and expects FRAME_SIZE_ERROR. Sōzu resets the stream
+/// while it is open and drops the frame once it is closed, where RFC 9113
+/// §5.1 forbids a RST_STREAM
+/// (`ConnectionH2::handle_priority_frame_size_error`,
+/// `crates/lib/src/protocol/mux/h2.rs`). Behind a backend that answers at
+/// once, the case failed when h2spec waited for a CPU between its writes.
+const H2SPEC_UNANSWERED: &[&str] = &["http2/6.3/2"];
+
+/// Path of the cluster whose backend never answers.
+const H2SPEC_UNANSWERED_PATH: &str = "/unanswered";
+
+/// Cases of h2spec 2.6.0 without `--strict`.
+const H2SPEC_CASES: u32 = 146;
+
 /// Run h2spec HTTP/2 conformance tests against Sozu.
 ///
 /// This test exercises 146 RFC 9113 conformance scenarios using h2spec 2.6.0.
 ///
-/// Requires the `h2spec` binary in PATH. Install via a prebuilt release or:
-///   go install github.com/summerwind/h2spec/cmd/h2spec@latest
+/// Requires the `h2spec` binary in PATH. Install via a prebuilt release or
+/// from the commit of 2.6.0, because `@latest` is 2.2.1, with one case less.
+/// Built this way, any version prints `Version: 2.0.0`:
+///   go install github.com/summerwind/h2spec/cmd/h2spec@70ac2294010887f48b18e2d64f5cccd48421fad1
 ///
 /// When the binary is not available (e.g. CI legs without the install step)
 /// the test logs a notice and returns cleanly instead of panicking — CI can
@@ -5008,9 +5050,8 @@ fn test_h2spec_conformance() {
         Ok(_) | Err(_) => {
             eprintln!(
                 "test_h2spec_conformance: h2spec binary not available in PATH — skipping. \
-                 Install with a prebuilt release or \
-                 `go install github.com/summerwind/h2spec/cmd/h2spec@latest` to enable the \
-                 conformance gate locally."
+                 Install a prebuilt release of h2spec 2.6.0 to enable the conformance gate \
+                 locally."
             );
             return;
         }
@@ -5022,68 +5063,88 @@ fn test_h2spec_conformance() {
 
     let (mut worker, _backends, front_port) = setup_h2_test("H2SPEC", 1);
 
+    // A second cluster, whose backend never answers: nothing accepts, the
+    // kernel completes the connection and keeps the request.
+    let silent_address = create_local_address();
+    let _silent_backend = bind_std_listener(silent_address, "h2spec silent backend");
+    let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
+    worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(
+        "unanswered",
+    )));
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(RequestHttpFrontend {
+        path: PathRule::prefix(H2SPEC_UNANSWERED_PATH.to_owned()),
+        ..Worker::default_http_frontend("unanswered", front_address.into())
+    }));
+    worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+        "unanswered",
+        "unanswered-0",
+        silent_address,
+        None,
+    )));
+    worker.read_to_last();
+
     // Give the worker time to bind the listener and become ready
     thread::sleep(Duration::from_millis(300));
 
-    let output = Command::new("h2spec")
-        .args([
-            "-h",
-            "localhost",
-            "-p",
-            &front_port.to_string(),
-            "-t", // TLS mode
-            "-k", // skip cert verification
-            "-o",
-            "5", // 5 second timeout per test
-        ])
-        .output()
-        .expect("Failed to execute h2spec");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    println!("h2spec stdout:\n{stdout}");
-    if !stderr.is_empty() {
-        println!("h2spec stderr:\n{stderr}");
-    }
-
-    // Parse results from the summary line: "N tests, N passed, N skipped, N failed"
     let mut passed = 0u32;
     let mut failed = 0u32;
     let mut skipped = 0u32;
     let mut total = 0u32;
-    for line in stdout.lines().rev().take(5) {
-        if line.contains("passed") && line.contains("failed") {
-            for part in line.split(',') {
-                let part = part.trim();
-                if part.ends_with("passed") {
-                    passed = part
+    for (cases, path) in [
+        (H2SPEC_ANSWERED, "/"),
+        (H2SPEC_UNANSWERED, H2SPEC_UNANSWERED_PATH),
+    ] {
+        let mut h2spec = Command::new("h2spec");
+        // Go 1.12 built the released h2spec. It speaks TLS 1.2 without the
+        // extended master secret, which rustls refuses in FIPS mode, unless it
+        // is asked for TLS 1.3.
+        if cfg!(feature = "fips") {
+            h2spec.env("GODEBUG", "tls13=1");
+        }
+        let output = h2spec
+            .args(cases)
+            .args([
+                "-h",
+                "localhost",
+                "-p",
+                &front_port.to_string(),
+                "-P",
+                path,
+                "-t", // TLS mode
+                "-k", // skip cert verification
+                "-o",
+                "5", // 5 second timeout per test
+            ])
+            .output()
+            .expect("Failed to execute h2spec");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        println!("h2spec stdout:\n{stdout}");
+        if !stderr.is_empty() {
+            println!("h2spec stderr:\n{stderr}");
+        }
+
+        // Parse results from the summary line: "N tests, N passed, N skipped, N failed"
+        for line in stdout.lines().rev().take(5) {
+            if line.contains("passed") && line.contains("failed") {
+                for part in line.split(',') {
+                    let part = part.trim();
+                    let count: u32 = part
                         .split_whitespace()
                         .next()
-                        .unwrap_or("0")
-                        .parse()
+                        .and_then(|count| count.parse().ok())
                         .unwrap_or(0);
-                } else if part.ends_with("failed") {
-                    failed = part
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("0")
-                        .parse()
-                        .unwrap_or(0);
-                } else if part.ends_with("skipped") {
-                    skipped = part
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("0")
-                        .parse()
-                        .unwrap_or(0);
-                } else if part.ends_with("tests") {
-                    total = part
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("0")
-                        .parse()
-                        .unwrap_or(0);
+                    if part.ends_with("passed") {
+                        passed += count;
+                    } else if part.ends_with("failed") {
+                        failed += count;
+                    } else if part.ends_with("skipped") {
+                        skipped += count;
+                    } else if part.ends_with("tests") {
+                        total += count;
+                    }
                 }
             }
         }
@@ -5097,6 +5158,12 @@ fn test_h2spec_conformance() {
     assert_eq!(
         failed, 0,
         "h2spec: {failed} out of {total} tests failed (see output above)"
+    );
+    // Without it, a case that was skipped or that neither list names, or an
+    // h2spec that stopped before its summary, would pass.
+    assert_eq!(
+        passed, H2SPEC_CASES,
+        "h2spec must pass every case of 2.6.0 (see output above)"
     );
 }
 
