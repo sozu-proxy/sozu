@@ -5407,12 +5407,13 @@ fn front_order_group(front: &HttpFrontend) -> String {
 }
 
 /// `hostname` spelled the way the worker's routing trie keys it: its literal
-/// labels ASCII-lowercased, because the router matches them
-/// case-insensitively, and its regex labels (`/…/`) verbatim, because the trie
-/// tells two regex segments apart by their source (`tree_hostname_to_ascii`,
-/// `crates/lib/src/router/mod.rs`; `TrieNode::insert_recursive`,
-/// `crates/lib/src/router/pattern_trie.rs`). A hostname without a regex label, or
-/// outside that grammar, which the trie refuses, is ASCII-lowercased whole.
+/// labels in ASCII ([`ascii_labels`]), because the router takes all the
+/// spellings of a name for one, and its regex labels (`/…/`) verbatim, because
+/// the trie tells two regex segments apart by their source
+/// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`;
+/// `TrieNode::insert_recursive`, `crates/lib/src/router/pattern_trie.rs`). A
+/// hostname without a regex label, or outside that grammar, which the trie
+/// refuses, is converted whole.
 ///
 /// A trailing dot is kept, although the trie keys `x.example.net.` under
 /// `x.example.net` (`tree_rule_key`, `crates/lib/src/router/mod.rs`): the two
@@ -5422,28 +5423,41 @@ fn front_order_group(front: &HttpFrontend) -> String {
 /// answer between them.
 fn trie_hostname(hostname: &str) -> String {
     if !hostname.contains('/') {
-        return hostname.to_ascii_lowercase();
+        return ascii_labels(hostname);
     }
     match trie_labels(hostname) {
         Some(labels) => labels
-            .iter()
-            .map(|(label, _)| label.as_str())
+            .into_iter()
+            .map(|(label, regex)| match regex {
+                true => label.to_owned(),
+                false => ascii_labels(label),
+            })
             .collect::<Vec<_>>()
             .join("."),
-        None => hostname.to_ascii_lowercase(),
+        None => ascii_labels(hostname),
     }
+}
+
+/// Literal `labels` as IDNA spells them in ASCII, which is how the router keys
+/// them: `xn--bcher-kva.test` for `bücher.test` and for `BÜCHER。test`. An ASCII
+/// name only loses its case. The router refuses a name that IDNA refuses, so
+/// what this one becomes orders nothing.
+fn ascii_labels(labels: &str) -> String {
+    if labels.is_ascii() {
+        return labels.to_ascii_lowercase();
+    }
+    idna::domain_to_ascii(labels).unwrap_or_else(|_| labels.to_ascii_lowercase())
 }
 
 /// The labels of `hostname`, left to right, each with whether it is a regex
 /// label, split as `tree_hostname_to_ascii` (`crates/lib/src/router/mod.rs`) splits
 /// them: a regex label runs from a `/` that starts a label to the next `/`, and
-/// may hold a `.`. A literal label is ASCII-lowercased, a regex label kept
-/// verbatim. `None` when `hostname` is not of that grammar: an empty
+/// may hold a `.`. `None` when `hostname` is not of that grammar: an empty
 /// hostname, a trailing `.`, an unclosed `/`, or a regex label followed by
 /// anything but a `.`.
-fn trie_labels(hostname: &str) -> Option<Vec<(String, bool)>> {
+fn trie_labels(hostname: &str) -> Option<Vec<(&str, bool)>> {
     let bytes = hostname.as_bytes();
-    let mut labels: Vec<(String, bool)> = Vec::new();
+    let mut labels: Vec<(&str, bool)> = Vec::new();
     let mut index = 0;
     loop {
         if index >= bytes.len() {
@@ -5459,12 +5473,7 @@ fn trie_labels(hostname: &str) -> Option<Vec<(String, bool)>> {
         };
         // `index` and `end` sit on an ASCII `/` or `.`, or at an end of the
         // string, so both are character boundaries.
-        let label = &hostname[index..end];
-        labels.push(if regex {
-            (label.to_owned(), true)
-        } else {
-            (label.to_ascii_lowercase(), false)
-        });
+        labels.push((&hostname[index..end], regex));
         index = end;
         if index == bytes.len() {
             break;
@@ -5501,17 +5510,17 @@ fn regex_segments(front: &HttpFrontend) -> Vec<String> {
     if front.position != RulePosition::Tree || !front.hostname.contains('/') {
         return Vec::new();
     }
-    let Some(labels) = trie_labels(&front.hostname) else {
+    let hostname = trie_hostname(&front.hostname);
+    // IDNA turns the last full stop of a name into the dot of its absolute
+    // form, which the trie does not hold.
+    let Some(labels) = trie_labels(hostname.strip_suffix('.').unwrap_or(&hostname)) else {
         return Vec::new();
     };
     let segments: Vec<String> = (0..labels.len())
         .rev()
         .filter(|start| labels[*start].1)
         .map(|start| {
-            let suffix: Vec<&str> = labels[start..]
-                .iter()
-                .map(|(label, _)| label.as_str())
-                .collect();
+            let suffix: Vec<&str> = labels[start..].iter().map(|(label, _)| *label).collect();
             format!("{};{}", front.address, suffix.join("."))
         })
         .collect();
@@ -10836,6 +10845,84 @@ mod tests {
                 [&upper, &open, &lower].map(|front| replayed_route(https, front)),
                 "the segments are created in the order they entered the trie"
             );
+        }
+    }
+
+    /// The router takes `bücher.test` and `xn--bcher-kva.test` for one hostname
+    /// (`tree_hostname_to_ascii`, `crates/lib/src/router/mod.rs`), whose path
+    /// rules answer by the order they were added in. The replay kept each
+    /// spelling apart, sorted by key: an open `REGEX /.*` on the second, added
+    /// before a protected `EQUALS /admin` on the first, came after it, and
+    /// answered `/admin` on every worker built from the state.
+    ///
+    /// To SEE THIS RED: in `ascii_labels`, ASCII-lowercase every hostname.
+    #[test]
+    fn the_spellings_of_one_hostname_are_replayed_in_the_order_they_were_added() {
+        for (open, protected) in [
+            ("xn--bcher-kva.test", "bücher.test"),
+            ("xn--bcher-kva.test.", "BÜCHER.test."),
+            // IDNA maps this full stop to a dot.
+            ("example。test", "example.test"),
+            ("/app[0-9]+/.xn--bcher-kva.test", "/app[0-9]+/.bücher.test"),
+        ] {
+            let open = ordered_front(open, PathRule::regex("/.*"), RulePosition::Tree);
+            let protected =
+                ordered_front(protected, PathRule::equals("/admin"), RulePosition::Tree);
+            let added = [open.to_string(), protected.to_string()];
+            assert!(added[0] > added[1], "the pair is in the order of its keys");
+            let mut state = state_with_cluster();
+            for front in [open, protected] {
+                dispatch_ok(&mut state, RequestType::AddHttpFrontend(front));
+            }
+            assert_eq!(replayed_routes(&state), added);
+        }
+    }
+
+    /// Hostnames cross one regex segment of the trie whatever the spelling of
+    /// their other labels. The segment therefore keeps its place when its
+    /// oldest hostname leaves and another spelling stays.
+    ///
+    /// To SEE THIS RED: in `regex_segments`, split `front.hostname` as it is
+    /// written. The segment that stays is then the youngest of its node.
+    #[test]
+    fn the_spellings_of_one_hostname_share_their_regex_segments() {
+        for (oldest, younger, respelled) in [
+            (
+                "/[a-z0-9]+/.bücher.test",
+                "/app[0-9]+/.xn--bcher-kva.test",
+                "/[a-z0-9]+/.xn--bcher-kva.test",
+            ),
+            // IDNA maps this full stop to a dot, which ends the hostname, or
+            // starts a regex label.
+            (
+                "/[a-z0-9]+/.example.test。",
+                "/app[0-9]+/.example.test",
+                "/[a-z0-9]+/.example.test",
+            ),
+            (
+                "foo。/[a-z0-9]+/.example.test",
+                "/app[0-9]+/.example.test",
+                "/[a-z0-9]+/.example.test",
+            ),
+        ] {
+            for https in [false, true] {
+                let front =
+                    |hostname| regex_test_front(https, hostname, PathRule::prefix("/admin"));
+                let mut state = state_with_cluster();
+                for request in [
+                    add_front(https, &front(oldest)),
+                    add_front(https, &front(younger)),
+                    add_front(https, &front(respelled)),
+                    remove_front(https, &front(oldest)),
+                ] {
+                    dispatch_ok(&mut state, request);
+                }
+                assert_eq!(
+                    replayed_routes(&state),
+                    [respelled, younger].map(|hostname| replayed_route(https, &front(hostname))),
+                    "the segment of {oldest} outlives it"
+                );
+            }
         }
     }
 

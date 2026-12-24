@@ -66,6 +66,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "For a replay as for the router, all the spellings of an internationalized host name are one host name"
+tests = []
+gap = "The initial state replayed each spelling apart, as its documentation said. `the_spellings_of_one_hostname_*` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "The diff between two states is the smallest set of orders that leads from one to the other"
 tests = [
   "sozu_command_lib::state::tests::diff*",

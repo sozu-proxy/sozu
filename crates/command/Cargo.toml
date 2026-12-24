@@ -28,6 +28,7 @@ include = [
 getrandom = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+idna = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 time = { workspace = true }

@@ -4286,9 +4286,10 @@ the worker, and that is not always the order of the configuration file:
   one that left and comes back is created last. With a protected `/admin` rule
   on `/app[0-9]+/.example.com` added before an open `REGEX /.*` on
   `/[a-z0-9]+/.example.com`, the running workers and the next one alike send
-  `app1.example.com/admin` to the protected rule. Hostnames that differ only in
-  the ASCII case of their literal labels count as one trie hostname; a regex
-  label is kept as written, as the router keeps it. The main process and each
+  `app1.example.com/admin` to the protected rule. The spellings of one hostname
+  count as one trie hostname, as they do for the router (`bücher.test`,
+  `BÜCHER.test` and `xn--bcher-kva.test`); a regex label is kept as written, as
+  the router keeps it. The main process and each
   worker record a regex segment under its hostname from its regex label to the
   end, so a hostname takes a number of bytes quadratic in its regex labels: one
   at the 4,096-byte bound the main process checks, holding 1,365 empty regex
@@ -4332,21 +4333,8 @@ the worker, and that is not always the order of the configuration file:
   order. A `sozu state load` of a file an earlier release saved numbers its
   frontends in the sorted order that file lists them.
 
-Still open, with one example each:
+Still open:
 
-- **Hostnames are grouped by ASCII case only.** The router treats two
-  spellings of one internationalized hostname as one trie hostname
-  (`bücher.test`, `BÜCHER.test` and `xn--bcher-kva.test` share their routes),
-  but the state keeps each spelling apart and replays them one after the
-  other, sorted by key. An open `REGEX /.*` on `xn--bcher-kva.test` added before
-  a protected `EQUALS /admin` on `bücher.test` is replayed after it, because
-  `b` sorts before `x`, and then answers `/admin`. The same holds to the right
-  of a regex label: `/app[0-9]+/.bücher.test` and `/app[0-9]+/.xn--bcher-kva.test`
-  share one regex segment in the router and are two in the state, so removing
-  every rule of the older spelling replays the other after the regex segments
-  of its trie node created since the older one, where the running workers keep
-  it ahead of them. Write every rule of a hostname with one spelling. Read in
-  the code, not run.
 - **A removal no worker applies puts the frontend back last.** When every
   worker refuses the removal of a frontend, or none answers it within
   `worker_timeout`, the main process puts the frontend back in its state, and a

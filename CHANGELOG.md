@@ -388,9 +388,10 @@
 
   **What changes.** The main process and each worker number every HTTP and HTTPS frontend when
   it is added. They replay the `PRE` rules of each address in that order whatever their
-  hostname, then the trie rules hostname by hostname, each hostname's in that order, then the
-  `POST` rules in that order, to a new worker, into a `sozu state save` file, and, from each
-  worker's own state, into a listener added back. Removing a frontend and adding it again
+  hostname, then the trie rules hostname by hostname, each hostname's in that order whatever its
+  spelling (`bücher.test` or `xn--bcher-kva.test`), then the `POST` rules in that order, to a
+  new worker, into a `sozu state save` file, and, from each worker's own state, into a listener
+  added back. Removing a frontend and adding it again
   numbers it last, as the running workers append it last. At start the clusters are sent sorted
   by cluster id, each with its frontends in file order: when rules whose order matters route to
   different backends, name their clusters so that they sort in that order, for example `10-web`
@@ -429,19 +430,13 @@
   Sōzu from its configuration file, or remove its rules and add them again in the intended
   order; a frontend added outside the configuration file has no other record of its order.
 
-  **Still open.** Two spellings of one internationalized hostname are replayed one after the
-  other in key order: an open `REGEX /.*` on `xn--bcher-kva.test` added before a protected
-  `EQUALS /admin` on `bücher.test` is replayed after it, and answers `/admin`. The same holds
-  to the right of a regex label: `/app[0-9]+/.bücher.test` and `/app[0-9]+/.xn--bcher-kva.test`
-  share one regex segment in the router and are two in the state, so removing every rule of the
-  older spelling replays the other after the regex segments of its trie node created since the
-  older one, where the running workers keep it ahead of them (both read in the code, not run).
-  A frontend removal every worker refuses, which happens only when no worker's router holds the
-  rule, puts the frontend back last: with the last listener of an address removed, removing a
-  protected `PRE` rule added before an open catch-all brings it back after the catch-all (read
-  in the code, not run).
+  **Still open.** A frontend removal every worker refuses, which happens only when no worker's
+  router holds the rule, puts the frontend back last: with the last listener of an address
+  removed, removing a protected `PRE` rule added before an open catch-all brings it back after
+  the catch-all (read in the code, not run).
 
   Covered by `the_rules_of_one_hostname_are_replayed_in_the_order_they_were_added`,
+  `the_spellings_of_one_hostname_are_replayed_in_the_order_they_were_added`,
   `the_pre_and_post_rules_of_an_address_are_replayed_in_the_order_they_were_added`,
   `between_hostnames_the_trie_rules_keep_the_key_order`,
   `removing_a_cluster_forgets_the_order_of_its_frontends`,
@@ -549,7 +544,8 @@
   `an_inherited_regex_segment_keeps_its_place_when_a_hostname_joins_it`,
   `an_inherited_regex_segment_keeps_its_place_when_its_first_hostname_leaves`,
   `the_regex_segment_rule_counts_match_a_recount_over_random_changes`,
-  `two_regex_labels_differing_only_in_ascii_case_are_two_segments` and
+  `two_regex_labels_differing_only_in_ascii_case_are_two_segments`,
+  `the_spellings_of_one_hostname_share_their_regex_segments` and
   `the_regex_segments_of_the_longest_hostname_hold_a_quadratic_number_of_bytes`
   (`command/src/state.rs`),
   `test_a_worker_built_from_the_state_keeps_protecting_admin_on_a_regex_hostname`,
