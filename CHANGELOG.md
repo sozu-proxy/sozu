@@ -229,6 +229,12 @@
 
 - A request that an HTTP/2 client sends right behind its settings is served also when the client has no room yet for those of Sōzu. The session did not see it, and closed at its timeout.
 
+<!-- changelog-slot:h2-reads-behind-a-cut-frame -->
+
+### Fixed
+
+- The requests of an HTTP/2 client that is slow to read are served while it still has a response to take. Sōzu could stop reading this client after a single `PING`, or a few, when the client had taken only the first bytes of the frame under way: its next requests then waited until it read again.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

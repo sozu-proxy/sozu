@@ -94,6 +94,9 @@ pub struct H2Output {
     /// How many of the unsent bytes were already counted to their stream. They are
     /// taken off the first bytes sent, so what is queued ahead of them is counted later.
     prepaid: usize,
+    /// How many of the unsent bytes are the rest of a stream frame that a partial write
+    /// cut. They are the first ones: only an empty queue adopts them.
+    cut: usize,
 }
 
 impl Default for H2Output {
@@ -105,6 +108,7 @@ impl Default for H2Output {
             spilled: false,
             head: 0,
             prepaid: 0,
+            cut: 0,
         }
     }
 }
@@ -125,6 +129,11 @@ impl H2Output {
 
     pub fn len(&self) -> usize {
         self.stored() - self.head
+    }
+
+    /// What waits behind the rest of a stream frame that a partial write cut.
+    pub fn len_behind_cut_frame(&self) -> usize {
+        self.len() - self.cut
     }
 
     fn stored(&self) -> usize {
@@ -209,6 +218,7 @@ impl H2Output {
         debug_assert!(size <= self.len(), "consumed more output than queued");
         let size = size.min(self.len());
         self.head += size;
+        self.cut = self.cut.saturating_sub(size);
         let prepaid = size.min(self.prepaid);
         self.prepaid -= prepaid;
         if self.is_empty() {
@@ -245,6 +255,7 @@ impl H2Output {
         self.head = 0;
         self.end = 0;
         self.prepaid = 0;
+        self.cut = 0;
         self.spilled = false;
         if self.heap.capacity() > RETAINED_CAPACITY {
             self.heap = Vec::new();
@@ -266,6 +277,7 @@ impl H2Output {
             "a stream frame rest can only be adopted by an empty output queue"
         );
         self.adopt(kawa, tail);
+        self.cut = self.len();
     }
 
     /// Move every frame `kawa.out` holds here, behind what is queued, and

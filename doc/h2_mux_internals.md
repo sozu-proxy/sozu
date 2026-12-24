@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10042-10046
+```rust crates/lib/src/protocol/mux/h2.rs:10049-10053
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10224-10228
+```rust crates/lib/src/protocol/mux/h2.rs:10231-10235
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1583,7 +1583,8 @@ Reading is independent of the queue, but bounded by it: past one buffer of
 queued output (`output_read_cap`, the size of `zero`) the peer is not reading
 what it asked for, so `poll_read_target` withdraws READABLE until
 `consume_output` drains the queue below the cap — HAProxy's
-`H2_CF_DEM_MROOM`.
+`H2_CF_DEM_MROOM`. The rest of a cut stream frame does not count
+(`output_is_full`): it can take a whole buffer, and the peer sent nothing for it.
 
 ### write_streams(), poll_write_target() and handle_write()
 
@@ -1879,7 +1880,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9532
+```rust crates/lib/src/protocol/mux/h2.rs:9539
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 

@@ -4559,6 +4559,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     queued output (`ConnectionH2::output_read_cap`) `poll_read_target`
     withdraws READABLE until `ConnectionH2::consume_output` drains it below
     the cap, as HAProxy's demux stops on a full `mbuf` (`H2_CF_DEM_MROOM`).
+    The rest of a cut stream frame does not count
+    (`ConnectionH2::output_is_full`): it can take a whole buffer, and nothing
+    that the peer sent made it.
     Before #1604, `zero` was both the frame-header input buffer and the
     control-frame output buffer, stream frames were serialised against it
     only through `expect_write`, and a stream removed while parked mid-frame
@@ -4571,8 +4574,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `a_peer_reset_of_a_half_written_stream_still_completes_its_frame` (red
     on `a0785505`), `a_cut_header_block_is_completed_before_the_ack`, the
     #1601 half-written-frame tests, `h2_transmit`'s
-    `frame_tail_cases`, `h2_output`'s unit tests and
-    `a_full_output_queue_stops_reading_until_it_drains`.
+    `frame_tail_cases`, `h2_output`'s unit tests,
+    `a_full_output_queue_stops_reading_until_it_drains` and
+    `the_rest_of_a_cut_frame_does_not_stop_reading`.
 
 29. **A backend stream the backend has never seen gets no frame.** On
     `Position::Client`, until `front.consumed` is set no byte of the
