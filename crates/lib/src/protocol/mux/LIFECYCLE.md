@@ -2118,7 +2118,16 @@ Two GOAWAY frames in `ConnectionH2::graceful_goaway` (`h2.rs`):
 1. **Initial GOAWAY** — send GOAWAY with `last_stream_id = 0x7FFFFFFF`
    (`STREAM_ID_MAX`, `h2.rs`); keep `READABLE` so in-flight request bodies
    can still arrive. Called first time from `Mux::shutting_down_inner`
-   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set.
+   (`crates/lib/src/protocol/mux/mod.rs`). Draining flag set. A client whose
+   SETTINGS are still to come (`ConnectionH2::awaits_client_settings`) gets the
+   final GOAWAY instead, behind Sōzu's own SETTINGS, which a server sends before
+   anything else (RFC 9113 §3.4). It names stream 0: no request was read, so
+   the client may send every one of them again elsewhere. Alone, the advisory
+   GOAWAY was the first frame of the connection, which is a connection error for
+   the client. Pinned by
+   `a_drain_greets_an_h2_client_before_it_says_goodbye` (`mod.rs`) and
+   `test_a_drain_greets_a_client_before_it_says_goodbye`
+   (`crates/testing/e2e/src/tests/h2_drain_tests.rs`).
 2. **Final GOAWAY** — on the second invocation (draining already true), call
    `goaway(NoError)` (`ConnectionH2::goaway`, `h2.rs`) with the actual `highest_peer_stream_id`,
    remove `READABLE` interest (same function), transition to `H2State::GoAway`.
@@ -2492,13 +2501,27 @@ shutdown or listener reload. It:
    RST_STREAM(STREAM_CLOSED), an error for a request the client had the
    response to. Pinned by
    `a_drain_refuses_the_rest_of_an_answered_upload_without_error` and
-   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A stream whose
+   `test_a_drain_refuses_the_rest_of_an_answered_h2_upload`. A request that
+   Sōzu answered itself, or whose backend is gone, needs no backend to have what
+   was received of it (`StreamState::Unlinked`): it held the session until the
+   forced close. Pinned by
+   `a_drain_refuses_the_rest_of_a_request_that_sozu_answered` (`mod.rs`) and
+   `test_a_drain_refuses_the_rest_of_a_request_that_sozu_answered`. A stream whose
    response is still to come is left alone: the upload would be cut in the
    middle of the drain. Pinned by `test_a_drain_lets_a_slow_h2_upload_finish`.
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,
    and, on an H2 frontend, no peer header block is in progress, no stream
-   awaits its link (`StreamState::Link`) — invariant 31 — and no RST_STREAM
-   waits to be sent (`ConnectionH2::has_pending_control_write`).
+   awaits its link (`StreamState::Link`) — invariant 31 — no RST_STREAM
+   waits to be sent (`ConnectionH2::has_pending_control_write`), and no frame is
+   being dropped (`Connection::is_discarding`): the final GOAWAY comes behind the
+   rest of it, and the client never got it. A stream is quiesced
+   (`Stream::is_quiesced`, `stream.rs`) once nothing of its response is left to
+   send. An answer of Sōzu's own keeps its bytes outside of the storage, so what
+   is left of one shows in the blocks: such an answer, larger than the window of
+   its client, was cut by the drain. Pinned by
+   `a_drain_waits_for_the_rest_of_a_frame_that_is_dropped` and
+   `a_drain_waits_for_the_window_that_a_page_of_sozu_needs` (`mod.rs`), and by
+   two e2e tests of the same names (`h2_drain_tests.rs`).
 
 The forced-close deadline is armed inside
 [`H2DrainState::begin_graceful_drain`](h2_drain.rs), which

@@ -537,6 +537,15 @@ impl<Front: transport::Transport> Connection<Front> {
         }
     }
 
+    /// True while an HTTP/2 connection drops the rest of a frame as it comes. Its
+    /// write pass sends no stream frame and no GOAWAY before the next one.
+    pub(super) fn is_discarding(&self) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => matches!(c.core.state, h2::H2State::Discard),
+        }
+    }
+
     /// True while a frontend drains what its client still sends before it
     /// closes: an H1 connection after a response that completed before its
     /// request, an H2 connection after its final GOAWAY. See

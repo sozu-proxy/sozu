@@ -43,29 +43,29 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
-type RawFrame = (u8, u8, u32, Vec<u8>);
+pub(super) type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+pub(super) type RawFrame = (u8, u8, u32, Vec<u8>);
 
 const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
 const MAX_WINDOW: u32 = (1 << 31) - 1;
-const H2_ERROR_CANCEL: u32 = 8;
-const BUDGET: Duration = Duration::from_secs(5);
+pub(super) const H2_ERROR_CANCEL: u32 = 8;
+pub(super) const BUDGET: Duration = Duration::from_secs(5);
 /// Long enough for Sōzu to act on what its peers just sent.
 const SETTLE: Duration = Duration::from_millis(200);
 const EARLY_HINTS: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
 
 /// The header block of a request for `path` on `localhost`, `method` being
 /// the static index of `GET` or `POST`.
-fn request(method: u8, path: &str) -> Vec<u8> {
+pub(super) fn request(method: u8, path: &str) -> Vec<u8> {
     let mut block = vec![method, 0x04, path.len() as u8];
     block.extend_from_slice(path.as_bytes());
     block.extend_from_slice(b"\x87\x01\x09localhost");
     block
 }
-const GET: u8 = 0x82;
-const POST: u8 = 0x83;
+pub(super) const GET: u8 = 0x82;
+pub(super) const POST: u8 = 0x83;
 
-fn accept(backend: &mut SyncBackend, connection: usize) -> bool {
+pub(super) fn accept(backend: &mut SyncBackend, connection: usize) -> bool {
     let deadline = Instant::now() + BUDGET;
     while !backend.accept(connection) {
         if Instant::now() >= deadline {
@@ -77,7 +77,12 @@ fn accept(backend: &mut SyncBackend, connection: usize) -> bool {
 
 /// What the backend reads on `connection` within `budget`, once it holds
 /// `needle`.
-fn receive(backend: &mut SyncBackend, connection: usize, needle: &str, budget: Duration) -> bool {
+pub(super) fn receive(
+    backend: &mut SyncBackend,
+    connection: usize,
+    needle: &str,
+    budget: Duration,
+) -> bool {
     let deadline = Instant::now() + budget;
     let mut received = String::new();
     while !received.contains(needle) {
@@ -89,13 +94,16 @@ fn receive(backend: &mut SyncBackend, connection: usize, needle: &str, budget: D
     true
 }
 
-fn send(backend: &mut SyncBackend, connection: usize, bytes: impl Into<String>) {
+pub(super) fn send(backend: &mut SyncBackend, connection: usize, bytes: impl Into<String>) {
     backend.set_response(bytes);
     backend.send(connection);
 }
 
 /// Reads frames until `done` holds, for [`BUDGET`] at most.
-fn frames_until(tls: &mut TlsStream, done: &dyn Fn(&[RawFrame]) -> bool) -> Vec<RawFrame> {
+pub(super) fn frames_until(
+    tls: &mut TlsStream,
+    done: &dyn Fn(&[RawFrame]) -> bool,
+) -> Vec<RawFrame> {
     tls.sock
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
@@ -117,7 +125,7 @@ fn frames_until(tls: &mut TlsStream, done: &dyn Fn(&[RawFrame]) -> bool) -> Vec<
     parse_h2_frames(&data)
 }
 
-fn body_of(frames: &[RawFrame], stream_id: u32) -> String {
+pub(super) fn body_of(frames: &[RawFrame], stream_id: u32) -> String {
     let body = frames
         .iter()
         .filter(|(kind, _, id, _)| *kind == H2_FRAME_DATA && *id == stream_id)
@@ -201,7 +209,7 @@ impl StalledClient {
     }
 }
 
-fn setup(name: &str) -> (Worker, SyncBackend, SocketAddr) {
+pub(super) fn setup(name: &str) -> (Worker, SyncBackend, SocketAddr) {
     behind_h2(name, setup_h2_listener_only(name))
 }
 
@@ -224,7 +232,7 @@ fn behind_h2(
 }
 
 /// As [`setup`], behind an HTTP/1.1 listener.
-fn setup_http(name: &str) -> (Worker, SyncBackend, SocketAddr) {
+pub(super) fn setup_http(name: &str) -> (Worker, SyncBackend, SocketAddr) {
     let front = create_local_address();
     let (config, listeners, state) = Worker::empty_http_config(front);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
@@ -269,13 +277,13 @@ fn read_until(client: &mut Client, needle: &str) -> String {
     received
 }
 
-fn finish(mut worker: Worker, test: &str, checks: &[(&str, bool)]) -> State {
+pub(super) fn finish(mut worker: Worker, test: &str, checks: &[(&str, bool)]) -> State {
     worker.hard_stop();
     finish_stopped(worker, test, checks)
 }
 
 /// As [`finish`], for a worker that is already stopping.
-fn finish_stopped(worker: Worker, test: &str, checks: &[(&str, bool)]) -> State {
+pub(super) fn finish_stopped(worker: Worker, test: &str, checks: &[(&str, bool)]) -> State {
     worker.wait_for_server_stop();
     if checks.iter().all(|(_, held)| *held) {
         State::Success

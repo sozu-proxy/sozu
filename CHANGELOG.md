@@ -473,6 +473,30 @@
 
 - Sōzu acknowledges the new settings of an HTTP/2 peer behind the frames it had made under the old ones. While the peer's socket was full, the acknowledgement overtook them. A peer that has just shrunk its windows or its header table holds what comes behind the acknowledgement to the new values (RFC 9113 §6.5.3), and could close the connection over a frame that was right when Sōzu made it.
 
+<!-- changelog-slot:greeting-of-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client whose connection has just begun when its worker stops, an upgrade included, is told that it can send its requests again. Sōzu sent a GOAWAY alone, in front of the SETTINGS frame that must come first (RFC 9113 §3.4), so the client reported a protocol error and could not know what had become of its requests. It now gets its SETTINGS, then a GOAWAY that says that Sōzu took none of them.
+
+<!-- changelog-slot:page-behind-a-closed-window -->
+
+### Fixed
+
+- An HTTP/2 client whose flow-control window is full gets the whole of a page that Sōzu writes itself, such as a 404 or a 502, from a worker that is stopping. The connection closed behind the head of that page, while its body waited for a WINDOW_UPDATE.
+
+<!-- changelog-slot:rest-of-an-upload-that-sozu-answered -->
+
+### Fixed
+
+- A worker that is stopping no longer waits for the rest of an HTTP/2 upload that Sōzu has answered itself, with a 503 for example. The client kept sending it until `h2_graceful_shutdown_deadline_seconds`, 5 s by default, then its connection was cut. It now gets `RST_STREAM(NO_ERROR)`, as it already did when a backend had answered.
+
+<!-- changelog-slot:dropped-frame-cut-by-a-soft-stop -->
+
+### Fixed
+
+- An HTTP/2 client that is in the middle of a DATA frame when its worker stops gets the final GOAWAY in every case. When Sōzu was dropping that frame, because the request was answered or cancelled, it closed the connection without waiting for the rest: the client did not learn which of its requests it could send again.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

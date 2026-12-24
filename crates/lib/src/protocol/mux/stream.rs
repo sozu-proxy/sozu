@@ -483,13 +483,15 @@ impl Stream {
     /// Returns true when both front and back kawa buffers are in a terminal
     /// or initial state with no pending data. Used during shutdown to skip
     /// streams that have already completed their work.
+    ///
+    /// An answer of Sōzu's own keeps its bytes outside of the storage, so what
+    /// is left of it to send only shows in its blocks.
     pub fn is_quiesced(&self) -> bool {
         let front_done =
             (self.front.is_initial() || self.front.is_completed() || self.front.is_terminated())
                 && self.front.storage.is_empty();
         let back_done =
-            (self.back.is_initial() || self.back.is_completed() || self.back.is_terminated())
-                && self.back.storage.is_empty();
+            (self.back.is_initial() || self.back.is_completed()) && self.back.storage.is_empty();
         front_done && back_done
     }
 

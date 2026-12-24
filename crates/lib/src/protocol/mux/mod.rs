@@ -5525,9 +5525,11 @@ impl<
         // which is where a CONTINUATION read by `drive_frontend_shutdown_io`
         // leaves it. Closing on either loses a request the advisory GOAWAY
         // invited, and skips the final GOAWAY `ConnectionH2::finalize_write`
-        // sends once the stream is done (sozu-proxy/sozu#1647).
+        // sends once the stream is done (sozu-proxy/sozu#1647). So does closing
+        // in the middle of a frame that is dropped: that GOAWAY comes behind it.
         let front_is_h2 = matches!(self.frontend, Connection::H2(_));
-        let mut can_stop = !self.frontend.peer_header_block_in_progress();
+        let mut can_stop =
+            !self.frontend.peer_header_block_in_progress() && !self.frontend.is_discarding();
         for stream in &mut self.context.streams {
             match stream.state {
                 StreamState::Linked(_) => {
@@ -10310,8 +10312,26 @@ mod tests {
         Mux<mio::net::TcpStream, test_support::TestListener>,
         std::net::TcpStream,
     ) {
+        let (mut mux, front_peer) = h2_mux_to_greet(pool, 9);
+        let Connection::H2(h2) = &mut mux.frontend else {
+            unreachable!("the frontend speaks HTTP/2")
+        };
+        h2.core.state = H2State::Header;
+        (mux, front_peer)
+    }
+
+    /// An H2 frontend on a live loopback socket whose client has sent nothing
+    /// yet, not even its preface, and the client end of that socket. Its first
+    /// read asks for `expected` octets.
+    fn h2_mux_to_greet(
+        pool: &Rc<RefCell<Pool>>,
+        expected: usize,
+    ) -> (
+        Mux<mio::net::TcpStream, test_support::TestListener>,
+        std::net::TcpStream,
+    ) {
         let (socket, front_peer) = connected_socket();
-        let mut h2 = h2::H2Shell::new(
+        let h2 = h2::H2Shell::new(
             Ulid::generate(),
             socket,
             Position::Server,
@@ -10321,12 +10341,11 @@ mod tests {
             STAGED_BACK_TIMEOUT,
             None,
             STAGED_FRONT_TIMEOUT,
-            Some((h2::H2StreamId::Zero, 9)),
+            Some((h2::H2StreamId::Zero, expected)),
             Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR,
             Instant::now(),
         )
         .expect("a pool with free buffers must yield an H2 connection");
-        h2.core.state = H2State::Header;
         let mux = Mux {
             configured_frontend_timeout: STAGED_FRONT_TIMEOUT,
             frontend_token: Token(0),
@@ -13969,6 +13988,257 @@ mod tests {
                 "a request that arrived whole is served"
             );
         }
+    }
+
+    /// Run the session of a worker that stops, its passes and its looks at the
+    /// drain, until `done` or until it closes. Answers whether it closed.
+    fn drain_until(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        client: &mut std::net::TcpStream,
+        received: &mut Vec<u8>,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(received) {
+            assert!(
+                Instant::now() < deadline,
+                "the drain must go on, the client has {:?}",
+                h2_frames(received)
+            );
+            let readiness = mux.frontend.readiness_mut();
+            readiness.event.insert(Ready::READABLE | Ready::WRITABLE);
+            let (result, _) = counted_ready_pass(mux);
+            let closed = result == SessionResult::Close || mux.shutting_down();
+            std::thread::sleep(Duration::from_millis(1));
+            drain_into(client, received);
+            if closed {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The last stream and the error code of each GOAWAY that `wire` carries.
+    fn h2_goaways(wire: &[u8]) -> Vec<(u32, u32)> {
+        let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four octets"));
+        h2_frames(wire)
+            .iter()
+            .filter(|&&(kind, ..)| kind == 7)
+            .map(|&(_, _, _, payload)| (number(&payload[..4]), number(&payload[4..8])))
+            .collect()
+    }
+
+    /// The GOAWAYs of a drain: the advisory one, then the one that names the
+    /// last stream that sozu looked at (RFC 9113 §6.8).
+    fn drained_after(last_stream: u32) -> [(u32, u32); 2] {
+        let no_error = H2Error::NoError as u32;
+        [(0x7FFF_FFFF, no_error), (last_stream, no_error)]
+    }
+
+    /// Whether `wire` ends as a drain does, behind stream 1.
+    fn is_drained(wire: &[u8]) -> bool {
+        h2_goaways(wire).len() == 2
+    }
+
+    /// Sōzu answers the request of `slot` itself, as it does when no backend
+    /// can take it.
+    fn answer_with_a_page(
+        mux: &mut Mux<mio::net::TcpStream, test_support::TestListener>,
+        slot: GlobalStreamId,
+    ) {
+        let stream = &mut mux.context.streams[slot];
+        let answers = stream.answers.clone();
+        set_default_answer(stream, mux.frontend.readiness_mut(), 503, &answers.borrow());
+        assert_eq!(
+            stream.state,
+            StreamState::Unlinked,
+            "premise: no backend has anything to do with it"
+        );
+    }
+
+    /// The SETTINGS of a server come before anything else that it sends (RFC
+    /// 9113 §3.4), and Sōzu sends its own once it has those of the client. A
+    /// drain that comes before says goodbye to a client that was not greeted:
+    /// it sends the SETTINGS too, then the final GOAWAY at once, since it read
+    /// no request.
+    ///
+    /// The client used to get the advisory GOAWAY as the first frame of the
+    /// connection, which is a connection error to it.
+    ///
+    /// TO SEE THIS RED: drop the arm on `awaits_client_settings` of
+    /// `ConnectionH2::graceful_goaway`.
+    #[test]
+    fn a_drain_greets_an_h2_client_before_it_says_goodbye() {
+        use std::io::Write;
+
+        // The preface, then the header of a SETTINGS frame without its payload.
+        let preface = [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &[0, 0, 6, 4, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        for said in [&[][..], &preface[..]] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let (mut mux, mut client) = h2_mux_to_greet(&pool, h2::CLIENT_PREFACE_SIZE);
+            client.write_all(said).expect("the client must send");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !said.is_empty()
+                && matches!(&mux.frontend, Connection::H2(h2)
+                    if matches!(h2.core.state, H2State::ClientPreface))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "premise: sozu must read the preface"
+                );
+                mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+                ready_pass(&mut mux);
+            }
+
+            let mut received = Vec::new();
+            assert!(!mux.shutting_down(), "the client was told nothing yet");
+            drain_until(&mut mux, &mut client, &mut received, |wire| {
+                !h2_goaways(wire).is_empty()
+            });
+            let kinds: Vec<(u8, u8)> = h2_frames(&received)
+                .iter()
+                .map(|&(kind, flags, ..)| (kind, flags))
+                .collect();
+            assert_eq!(kinds, [(4, 0), (7, 0)], "SETTINGS, then GOAWAY");
+            assert_eq!(h2_goaways(&received), [(0, H2Error::NoError as u32)]);
+        }
+    }
+
+    /// A page that Sōzu answers with has the same rights as the response of a
+    /// backend: a drain waits until the client took it all, here until it opens
+    /// its window. The session used to close under the page.
+    ///
+    /// TO SEE THIS RED: in `Stream::is_quiesced`, let a response that is
+    /// terminated be done, whatever is left of it to send.
+    #[test]
+    fn a_drain_waits_for_the_window_that_a_page_of_sozu_needs() {
+        use std::io::Write;
+
+        /// SETTINGS_INITIAL_WINDOW_SIZE = 0.
+        const NO_WINDOW: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/lost");
+        let frames = [&NO_WINDOW[..], &request[..]].concat();
+        let slots = read_h2_requests(&mut mux, &mut client, &frames, 1);
+        // The backend takes the request and leaves: Sōzu answers with a 502.
+        let mut backend = link_to_new_h1_backend(&mut mux, slots[0], BACKEND);
+        backend_reads_request(&mut mux, &mut backend, "/lost");
+        drop(backend);
+        std::thread::sleep(Duration::from_millis(1));
+        let connection = mux.router.backends.get_mut(&BACKEND).expect("linked above");
+        connection.readiness_mut().event = Ready::READABLE | Ready::HUP;
+
+        let mut received = Vec::new();
+        let has_head = |wire: &[u8]| h2_frames(wire).iter().any(|frame| frame.0 == 1);
+        assert!(!mux.shutting_down(), "the request holds the session");
+        let closed = drain_until(&mut mux, &mut client, &mut received, has_head);
+        assert!(!closed, "the client has the head of the page only");
+        let stream = &mux.context.streams[slots[0]];
+        assert!(
+            stream.state == StreamState::Unlinked
+                && stream.back.is_terminated()
+                && stream.front.storage.is_empty()
+                && !h2_stream_ended(&received, 1),
+            "premise: nothing but the closed window keeps the page from its client"
+        );
+        for _ in 0..5 {
+            assert!(!mux.shutting_down(), "the page still holds the session");
+        }
+
+        client
+            .write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0x7F, 0xFF])
+            .expect("the client must open its window");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// A drain does not wait for the rest of a request that Sōzu answered
+    /// itself, any more than for that of an upload its backend answered
+    /// ([`a_drain_refuses_the_rest_of_an_answered_upload_without_error`]). The
+    /// stream used to hold the session until its idle timeout, or until the
+    /// deadline of the drain.
+    ///
+    /// TO SEE THIS RED: in
+    /// `ConnectionH2::refuse_the_rest_of_answered_requests`, ask for the
+    /// request to be given to a backend whatever the state of the stream.
+    #[test]
+    fn a_drain_refuses_the_rest_of_a_request_that_sozu_answered() {
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        // A request whose body is still to come: END_HEADERS alone.
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let mut upload = h2_get_frame(&mut encoder, 1, b"/nowhere");
+        upload[4] = parser::FLAG_END_HEADERS;
+        let slots = read_h2_requests(&mut mux, &mut client, &upload, 1);
+        answer_with_a_page(&mut mux, slots[0]);
+
+        let mut received = Vec::new();
+        assert!(!mux.shutting_down(), "the page holds the session");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert!(
+            h2_stream_ended(&received, 1) && !h2_stream_data(&received, 1).is_empty(),
+            "the client has the whole page: {:?}",
+            h2_frames(&received)
+        );
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::NoError as u32]);
+        assert_eq!(h2_goaways(&received), drained_after(1));
+    }
+
+    /// The final GOAWAY of a drain is sent between two frames of the client. A
+    /// frame that is dropped, here the DATA of a request that was already over,
+    /// is waited for like any other. The session used to close in the middle of
+    /// it: without that GOAWAY, and with a reset once the rest arrived.
+    ///
+    /// TO SEE THIS RED: in `Mux::shutting_down_inner`, drop
+    /// `!self.frontend.is_discarding()`.
+    #[test]
+    fn a_drain_waits_for_the_rest_of_a_frame_that_is_dropped() {
+        use std::io::Write;
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/over");
+        read_h2_requests(&mut mux, &mut client, &request, 1);
+        // DATA behind the end of the request (RFC 9113 §5.1): a hundred octets,
+        // of which ten arrive.
+        let mut late = vec![0, 0, 100, 0, 0, 0, 0, 0, 1];
+        late.resize(9 + 10, b'd');
+        client.write_all(&late).expect("the client must send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux.frontend.is_discarding() {
+            assert!(
+                Instant::now() < deadline,
+                "premise: sozu must read the header of the frame"
+            );
+            mux.frontend.readiness_mut().event.insert(Ready::READABLE);
+            ready_pass(&mut mux);
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            assert!(
+                !mux.shutting_down(),
+                "the client is in the middle of a frame"
+            );
+        }
+        client.write_all(&[b'd'; 90]).expect("the client must send");
+        drain_until(&mut mux, &mut client, &mut received, is_drained);
+        assert_eq!(h2_reset_codes(&received, 1), [H2Error::StreamClosed as u32]);
+        assert_eq!(h2_goaways(&received), drained_after(1));
     }
 
     /// The rest of an upload that is already answered is read and dropped: it
