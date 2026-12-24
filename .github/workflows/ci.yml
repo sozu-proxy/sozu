@@ -1041,11 +1041,21 @@ jobs:
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘
   fuzz:
-    name: Fuzz (nightly)
+    name: Fuzz (${{ matrix.part }}, nightly)
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
-    timeout-minutes: 45
+    timeout-minutes: 30
+    # Two machines rather than one: in a single job the four targets took 26
+    # minutes, longer than any cell, and a merge waits for the longest job.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: H2
+            targets: fuzz_frame_parser fuzz_hpack_decoder
+          - part: UDP and TCP
+            targets: fuzz_udp_flow fuzz_tcp_clienthello
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -1054,16 +1064,10 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      # No cache: the fuzz crate builds in a `target/` of its own, and with a
+      # nightly that changes every day.
       - name: Install rust nightly
         uses: dtolnay/rust-toolchain@nightly
-
-      - name: Cache cargo target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          cache-all-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          prefix-key: ci-fuzz-${{ runner.environment }}
-          workspaces: . -> target/
 
       # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
@@ -1073,34 +1077,27 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --locked
 
-      # Budget: 4 × 300 s of fuzzing ≈ 20 min wall, PLUS each
-      # `cargo +nightly fuzz run` first building its target (per-target
-      # sanitizer builds, partially cold cache) and the toolchain +
-      # cargo-fuzz install above — observed ~30 min total on a cold-ish
-      # cache (run 29088526469 was cancelled at 30:16 mid-last-target),
-      # hence the 45-min job timeout. cargo-fuzz writes crash artefacts
-      # to `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
+      # Budget: 2 × 300 s of fuzzing, plus 4 min 30 s for the first
+      # `cargo +nightly fuzz run` to build the proxy with the sanitizer and a
+      # few seconds for the second. cargo-fuzz writes crash artefacts to
+      # `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
       #
       # `-close_fd_mask=1` drops what the targets print on stdout: the code of
       # the proxy logs there each input it refuses, 2.1 GB per run for the
       # frame parser alone. libFuzzer and a panic write on stderr.
-      - name: Fuzz fuzz_frame_parser (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_frame_parser -- -close_fd_mask=1 -max_total_time=300
-
-      - name: Fuzz fuzz_hpack_decoder (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_hpack_decoder -- -close_fd_mask=1 -max_total_time=300
-
-      - name: Fuzz fuzz_udp_flow (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_udp_flow -- -close_fd_mask=1 -max_total_time=300
-
-      - name: Fuzz fuzz_tcp_clienthello (300s)
-        run: cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_tcp_clienthello -- -close_fd_mask=1 -max_total_time=300
+      - name: Fuzz ${{ matrix.targets }} (300s each)
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          for target in $TARGETS; do
+            cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300
+          done
 
       - name: Upload fuzz crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: fuzz-crashes
+          name: fuzz-crashes-${{ strategy.job-index }}
           path: crates/testing/fuzz/artifacts
           retention-days: 14
 

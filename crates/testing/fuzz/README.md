@@ -429,7 +429,7 @@ ClusterFuzzLite itself is **not** wired up: there is no `.clusterfuzzlite/`
 directory at the repository root and no
 `google/clusterfuzzlite/actions/run_fuzzers` job. CI does, however, run a
 dedicated `fuzz` job (`.github/workflows/ci.yml`, nightly Rust toolchain,
-`timeout-minutes: 45`) in the merge queue, on a tag and on a push to `main` that the
+`timeout-minutes: 30`, two machines) in the merge queue, on a tag and on a push to `main` that the
 queue did not test, but not on a pull request (`doc/testing.md` §3): it installs
 `cargo-fuzz` and runs each of the four *originally-wired* targets for
 `-max_total_time=300` seconds, uploading `crates/testing/fuzz/artifacts/` on failure.

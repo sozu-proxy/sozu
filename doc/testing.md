@@ -266,8 +266,8 @@ Notes:
   returns clean) when the nightly toolchain or `cargo-fuzz` is missing, so the
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
   tests::fuzz_tests::`) and runs real fuzzing in the dedicated `fuzz` job
-  (nightly toolchain, 300 s per target in every full run, §3), which has a step for
-  each of the four targets, including `fuzz_tcp_clienthello` (see §6). A fifth
+  (nightly toolchain, 300 s per target in every full run, §3), which runs the
+  four targets two by two, including `fuzz_tcp_clienthello` (see §6). A fifth
   target, `fuzz_command_channel` (the command-channel IPC framing, see §6), is
   not yet wired into either the wrapper or the CI job -- that wiring is
   proposed, not added, alongside this target's introduction.

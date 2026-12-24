@@ -250,15 +250,9 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      # No cache: see the `fuzz` job of `ci.yml`.
       - name: Install rust nightly
         uses: dtolnay/rust-toolchain@nightly
-
-      - name: Cache cargo target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          cache-all-crates: true
-          prefix-key: sim-sweep-fuzz-${{ runner.environment }}
-          workspaces: . -> target/
 
       # `+nightly` is REQUIRED here: the repo's `rust-toolchain` file pins
       # 1.98.0, and that directory override beats the nightly default installed
