@@ -413,6 +413,12 @@
 
 - An HTTP/1.1 client that sends its next request right behind the response of an HTTP/2 backend has its answer. A server that streams a body often ends it with an empty DATA frame, a little after the content. The client has its `Content-Length` octets by then, and a request that reached Sōzu in between was never read: the client waited until `front_timeout` closed the connection.
 
+<!-- changelog-slot:settings-acknowledged-in-order -->
+
+### Fixed
+
+- Sōzu acknowledges the new settings of an HTTP/2 peer behind the frames it had made under the old ones. While the peer's socket was full, the acknowledgement overtook them. A peer that has just shrunk its windows or its header table holds what comes behind the acknowledgement to the new values (RFC 9113 §6.5.3), and could close the connection over a frame that was right when Sōzu made it.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

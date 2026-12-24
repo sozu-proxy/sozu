@@ -27,10 +27,10 @@ use sozu_command_lib::{
 
 use super::{
     h2_utils::{
-        H2_CLIENT_PREFACE, H2_FRAME_DATA, H2_FRAME_GOAWAY, H2Frame,
-        connect_with_small_receive_buffer, contains_rst_stream, extract_rst_streams, h2_handshake,
-        parse_h2_frames, raw_h2_connection, setup_h2_listener_only, setup_h2_listener_with,
-        stream_status_matches,
+        H2_CLIENT_PREFACE, H2_FLAG_ACK, H2_FRAME_DATA, H2_FRAME_GOAWAY, H2_FRAME_SETTINGS, H2Frame,
+        connect_with_small_receive_buffer, contains_rst_stream, extract_rst_streams,
+        grow_receive_buffer, h2_handshake, parse_h2_frames, raw_h2_connection,
+        setup_h2_listener_only, setup_h2_listener_with, stream_status_matches,
     },
     tests::create_local_address,
 };
@@ -998,6 +998,51 @@ fn test_a_drain_refuses_the_rest_of_an_answered_h2_upload() {
             2,
             "H2->H1: a soft stop behind the response to an unfinished upload",
             try_a_drain_refuses_the_rest_of_an_answered_h2_upload
+        ),
+        State::Success
+    );
+}
+
+/// The client closes its windows while it is not reading. It holds Sōzu to
+/// them from the acknowledgement on (RFC 9113 §6.5.3): the DATA that Sōzu had
+/// already cut to the old windows comes before it, and none comes behind.
+fn try_no_data_follows_the_acknowledgement_of_closed_windows() -> State {
+    let (worker, mut backend, front) = setup("SETTINGS-ACK-ORDER");
+    let mut client = StalledClient::new(front, &mut backend, "/large");
+    client.write(H2Frame::settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]));
+    grow_receive_buffer(&client.tls.sock);
+
+    let ends_with_an_acknowledgement = |frames: &[RawFrame]| {
+        frames
+            .last()
+            .is_some_and(|(kind, flags, ..)| *kind == H2_FRAME_SETTINGS && flags & H2_FLAG_ACK != 0)
+    };
+    let frames = frames_until(&mut client.tls, &ends_with_an_acknowledgement);
+    println!(
+        "{} octets of the file, last frame: {:?}",
+        body_of(&frames, 1).len(),
+        frames.last().map(|(kind, flags, id, _)| (kind, flags, id))
+    );
+    finish(
+        worker,
+        "closed windows",
+        &[
+            ("DATA was waiting", !body_of(&frames, 1).is_empty()),
+            (
+                "nothing follows the acknowledgement",
+                ends_with_an_acknowledgement(&frames),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_no_data_follows_the_acknowledgement_of_closed_windows() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: the windows are closed while DATA waits for the socket",
+            try_no_data_follows_the_acknowledgement_of_closed_windows
         ),
         State::Success
     );

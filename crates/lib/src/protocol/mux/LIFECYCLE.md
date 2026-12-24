@@ -4228,7 +4228,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     control frame the connection serialises and the unsent rest of the one
     stream frame a partial write cut; each entry is a whole frame (or the
     rest of one already started) when it is queued. `zero` is input only.
-    Two properties MUST hold:
+    Three properties MUST hold:
     - **A stream's `kawa.out` starts on a frame boundary outside a header
       block.** A stream transmit gathers the output queue first, then the
       stream's frames (`h2_transmit::gather_after`). When the socket stops
@@ -4248,6 +4248,16 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       assertions off, the wire assertions of the half-written-frame tests are
       what catch it — see the `TO SEE THIS RED` recipe of
       `a_ping_during_a_half_written_frame_is_acknowledged_after_it` (`h2.rs`).
+    - **A SETTINGS acknowledgement follows every frame encoded before it.** The
+      peer holds what it reads behind the acknowledgement to the new values
+      (RFC 9113 §6.5.3): DATA past a window it has shrunk, or a header block
+      that names entries of a table it has shrunk, may cost the connection.
+      Only the stream parked in `expect_write` can hold such frames, so
+      `ConnectionH2::handle_settings_frame` has the queue adopt them all
+      (`ConnectionH2::queue_parked_frames`) before the acknowledgement. Pinned by
+      `settings_are_acknowledged_after_the_data_cut_to_the_old_ones` and
+      `settings_are_acknowledged_after_the_field_block_encoded_under_the_old_ones`
+      (`h2.rs`).
     - **A header block encoded and dropped unsent resets the HPACK encoder's
       table before the next block is encoded (sozu-proxy/sozu#1627).** The
       framing guarantee above does not cover HPACK: an unsent

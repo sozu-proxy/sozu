@@ -4114,6 +4114,58 @@ impl ConnectionH2 {
         pass.phase = H2WritePhase::Prepare { cursor: 0 };
     }
 
+    /// Count `committed` bytes of `stream_id` as sent: the socket took them, or
+    /// [`Self::output`] did and sends them whatever becomes of the stream.
+    fn count_stream_output<L>(
+        &mut self,
+        context: &mut Context<L>,
+        stream_id: H2StreamId,
+        committed: usize,
+    ) where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let event = self.position.bytes_out_event(committed);
+        self.metric_events.push(event);
+        if let H2StreamId::Other { gid, .. } = stream_id {
+            self.position
+                .count_bytes_out(&mut context.streams[gid].metrics, committed);
+            if self.position.is_server() {
+                context.client_bytes_out = context.client_bytes_out.wrapping_add(committed);
+            }
+            context.stream_bytes_out = context.stream_bytes_out.wrapping_add(committed);
+        }
+    }
+
+    /// Move the frames the parked stream has encoded and not sent into
+    /// [`Self::output`].
+    ///
+    /// The acknowledgement of a SETTINGS frame has to follow them: the peer holds
+    /// everything it reads behind that acknowledgement to the new values (RFC 9113
+    /// §6.5.3), and these frames were cut to the old ones. Their DATA may pass the window
+    /// the peer has just shrunk, their field block may name what its table no longer holds.
+    /// No other stream has any such frame ([`Self::parked_header_block`]).
+    fn queue_parked_frames<L>(&mut self, context: &mut Context<L>)
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let Some(parked @ H2StreamId::Other { .. }) = self.stream_table.expect_write() else {
+            return;
+        };
+        let kawa = write_buffer(&mut self.zero, &mut context.streams, &self.position, parked);
+        // What was dropped from the stream meanwhile stays recorded: the next
+        // `H2WritePhase::Start` gives its credit back and resets the encoder's table.
+        self.parked_data -= parked_data_credit(kawa);
+        debug_assert!(
+            self.parked_data >= 0,
+            "nothing adds DATA to a parked stream before it resumes"
+        );
+        if h2_transmit::holds_header_frame(kawa) {
+            self.parked_header_block = false;
+        }
+        let adopted = self.output.adopt_frames(kawa);
+        self.count_stream_output(context, parked, adopted);
+    }
+
     /// Tell the core what the caller's write actually did.
     ///
     /// The second half of [`Self::poll_write_target`]'s protocol, and the
@@ -4195,19 +4247,8 @@ impl ConnectionH2 {
         context
             .debug
             .push(DebugEvent::SocketIO(debug_site, global_stream_id, size));
-        let event = self.position.bytes_out_event(committed);
-        self.metric_events.push(event);
-        if let H2StreamId::Other {
-            gid: global_stream_id,
-            ..
-        } = stream_id
-        {
-            self.position
-                .count_bytes_out(&mut context.streams[global_stream_id].metrics, committed);
-            if self.position.is_server() {
-                context.client_bytes_out = context.client_bytes_out.wrapping_add(committed);
-            }
-            context.stream_bytes_out = context.stream_bytes_out.wrapping_add(committed);
+        self.count_stream_output(context, stream_id, committed);
+        if matches!(stream_id, H2StreamId::Other { .. }) {
             // LIFECYCLE §9 invariant 9, write side. Outbound APPLICATION data
             // is activity; an acknowledgement is not. Both halves of this
             // condition are load-bearing and neither is implied by reaching
@@ -7919,6 +7960,7 @@ impl ConnectionH2 {
             // from the peer (RFC 9113 §6.9).
         }
 
+        self.queue_parked_frames(context);
         self.output.push(&serializer::SETTINGS_ACKNOWLEDGEMENT);
         self.queue_output();
         MuxResult::Continue
@@ -13932,6 +13974,24 @@ pub(super) mod tests {
         drop_block: impl FnOnce(&mut H2Shell<PacedSocket>, &mut Context<TestListener>, &mut Router),
     ) -> (Vec<(u32, bool)>, Vec<Vec<u8>>) {
         let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(0);
+        answer_404(&mut connection, &mut context, &mut router);
+        assert!(
+            connection.socket.wire.is_empty()
+                && connection.core.stream_table.expect_write().is_some(),
+            "premise: stream 1's block was encoded and parked unsent"
+        );
+        drop_block(&mut connection, &mut context, &mut router);
+        connection.socket.budget = usize::MAX;
+        drive_both_ways(&mut connection, &mut context, &mut router);
+        peer_header_blocks(&connection.socket.wire)
+    }
+
+    /// Answer 404 to every open request, and write what the socket takes of it.
+    fn answer_404(
+        connection: &mut H2Shell<PacedSocket>,
+        context: &mut Context<TestListener>,
+        router: &mut Router,
+    ) {
         let answers = context.listener.borrow().get_answers().clone();
         let open: Vec<GlobalStreamId> = connection
             .core
@@ -13949,16 +14009,7 @@ pub(super) mod tests {
             );
         }
         connection.core.readiness.event.insert(Ready::WRITABLE);
-        connection.writable(&mut context, EndpointClient(&mut router));
-        assert!(
-            connection.socket.wire.is_empty()
-                && connection.core.stream_table.expect_write().is_some(),
-            "premise: stream 1's block was encoded and parked unsent"
-        );
-        drop_block(&mut connection, &mut context, &mut router);
-        connection.socket.budget = usize::MAX;
-        drive_both_ways(&mut connection, &mut context, &mut router);
-        peer_header_blocks(&connection.socket.wire)
+        connection.writable(context, EndpointClient(router));
     }
 
     /// An H2 server connection over a [`PacedSocket`] taking `budget` bytes,
@@ -15132,6 +15183,95 @@ pub(super) mod tests {
             i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
             "the window is debited for the DATA octets sent, and only those"
         );
+    }
+
+    /// The client shrinks its stream windows to 5 octets while a full socket
+    /// holds back a response already cut to the old ones. It counts what it
+    /// reads against the new windows from the acknowledgement on (RFC 9113
+    /// §6.5.3), and may close the connection on DATA past them, so all of that
+    /// response goes first. It is sent, and counted, once.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, delete the
+    /// `self.queue_parked_frames(context)` call: `left: 16384, right: 65535`.
+    /// Verified 2026-12-24.
+    #[test]
+    fn settings_are_acknowledged_after_the_data_cut_to_the_old_ones() {
+        const FIVE_OCTET_WINDOWS: &[u8] =
+            b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x05";
+        // A 10-octet HEADERS (`:status: 200`), then 109 octets of the first DATA frame.
+        let (mut connection, mut context, mut router, _first, _third) =
+            park_a_window_sized_body_on_stream_1(10 + 9 + 100);
+        connection.socket.inbound.extend(FIVE_OCTET_WINDOWS);
+        for _ in 0..4 {
+            connection.core.readiness.event.insert(Ready::READABLE);
+            connection.readable(&mut context, EndpointClient(&mut router));
+        }
+        connection.socket.budget = usize::MAX;
+        drive_both_ways(&mut connection, &mut context, &mut router);
+
+        let wire = &connection.socket.wire;
+        let ack = wire
+            .windows(serializer::SETTINGS_ACKNOWLEDGEMENT.len())
+            .position(|bytes| bytes == serializer::SETTINGS_ACKNOWLEDGEMENT)
+            .expect("the SETTINGS are acknowledged");
+        assert_eq!(
+            data_on_wire(&wire[..ack], 1),
+            DEFAULT_INITIAL_WINDOW_SIZE as usize,
+            "the DATA cut to the old windows is ahead of the acknowledgement"
+        );
+        assert_eq!(
+            data_on_wire(wire, 1),
+            DEFAULT_INITIAL_WINDOW_SIZE as usize,
+            "and none follows: the new windows are closed"
+        );
+        assert_eq!(
+            connection.core.flow_control.window(),
+            0,
+            "the connection window is debited for it once"
+        );
+        assert_eq!(
+            context.stream_bytes_out,
+            wire.len() - serializer::SETTINGS_ACKNOWLEDGEMENT.len(),
+            "every byte but the acknowledgement is counted to the stream, once"
+        );
+    }
+
+    /// The same order for a field block: encoded with the table the client had, it
+    /// names entries that are gone once the client has shrunk that table. The next
+    /// block follows the acknowledgement, and starts with the size update it owes
+    /// (RFC 7541 §4.2).
+    ///
+    /// TO SEE THIS RED: in `ConnectionH2::handle_settings_frame`, delete the
+    /// `self.queue_parked_frames(context)` call: `left: [(4, 0), (1, 1), (1, 3)]`.
+    /// Verified 2026-12-24.
+    #[test]
+    fn settings_are_acknowledged_after_the_field_block_encoded_under_the_old_ones() {
+        const EMPTY_TABLE: &[u8] = b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+        let (_pool, mut connection, mut context, mut router, _peer) = two_requests_read(0);
+        answer_404(&mut connection, &mut context, &mut router);
+        assert!(
+            connection.core.stream_table.expect_write().is_some(),
+            "premise: the first block is encoded, and none of it is sent"
+        );
+        connection.socket.inbound.extend(EMPTY_TABLE);
+        for _ in 0..4 {
+            connection.core.readiness.event.insert(Ready::READABLE);
+            connection.readable(&mut context, EndpointClient(&mut router));
+        }
+        connection.socket.budget = usize::MAX;
+        drive_both_ways(&mut connection, &mut context, &mut router);
+        let frames = peer_frames(&connection.socket.wire).unwrap();
+        let order: Vec<(u8, u32)> = frames
+            .iter()
+            .filter(|(kind, ..)| matches!(kind, 1 | 4))
+            .map(|(kind, _, stream_id, _)| (*kind, *stream_id))
+            .collect();
+        assert_eq!(order, [(1, 1), (4, 0), (1, 3)]);
+        let (_, _, _, block) = frames
+            .iter()
+            .find(|(kind, _, stream_id, _)| (*kind, *stream_id) == (1, 3))
+            .unwrap();
+        assert_eq!(block[0], 0x20, "a dynamic table size update to 0");
     }
 
     /// An H1 backend answers chunked with `Connection: close`, sends the

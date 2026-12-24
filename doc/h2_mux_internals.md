@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5216-5229
+```rust crates/lib/src/protocol/mux/h2.rs:5257-5270
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5267-5273
+```rust crates/lib/src/protocol/mux/h2.rs:5308-5314
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -1184,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9836-9840
+```rust crates/lib/src/protocol/mux/h2.rs:9878-9882
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1373,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:10018-10022
+```rust crates/lib/src/protocol/mux/h2.rs:10060-10064
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1559,6 +1559,12 @@ The HPACK tables are kept by a separate mechanism: an unsent header block was
 already encoded, so dropping it resets the encoder's table (see "A dropped
 header block resets both tables" below,
 [#1627](https://github.com/sozu-proxy/sozu/issues/1627)).
+
+A SETTINGS frame that arrives while the socket is full makes one more copy. The
+peer holds what it reads behind the acknowledgement to the new values (RFC 9113
+§6.5.3), so `ConnectionH2::queue_parked_frames` first has the queue adopt every
+frame the parked stream had encoded under the old ones. The acknowledgement
+then leaves behind them, as it does in HAProxy's ring.
 
 The copy is bounded by one frame or one header block and happens only on a
 partial write. HAProxy owns its in-flight bytes by copying every frame into
@@ -1873,7 +1879,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9326
+```rust crates/lib/src/protocol/mux/h2.rs:9368
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2122,7 +2128,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7838-7840
+```rust crates/lib/src/protocol/mux/h2.rs:7879-7881
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2130,7 +2136,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7852-7858
+```rust crates/lib/src/protocol/mux/h2.rs:7893-7899
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.
