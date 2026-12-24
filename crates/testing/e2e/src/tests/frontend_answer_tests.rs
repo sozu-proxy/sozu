@@ -906,7 +906,7 @@ fn test_answers_go_on_past_the_size_of_the_buffer() {
 /// default, and read the answer to a request sent behind as more of the page.
 ///
 /// TO SEE THIS RED, replace `states_its_length(&rendered)` with `true` in
-/// `set_default_answer_with_retry_after`
+/// `set_default_answer_with`
 /// (`crates/lib/src/protocol/mux/answers.rs`).
 fn try_answer_without_a_length_ends_with_the_connection() -> State {
     const HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\nX-Page: unframed\r\n\r\n";

@@ -2161,32 +2161,33 @@ impl HttpContext {
                 && !names_h2c
                 && !switches_only_to_offered_protocols(response, &self.upgrade_offer);
             if !self.upgrade_requested || names_h2c || switches_to_unoffered {
+                // The page of the 502 gives the reason to the client: it must
+                // hold no word of the status line that the backend sent.
                 incr!(names::http::BACKEND_UNSOLICITED_UPGRADE);
                 if names_h2c {
                     warn!(
                         "{} rejecting response: 101 Switching Protocols names h2c, which Sōzu never forwards",
                         self.log_context()
                     );
-                    response.parsing_phase.error(
-                        "101 Switching Protocols names h2c, which Sōzu never forwards".into(),
-                    );
+                    response
+                        .parsing_phase
+                        .error("a 101 that names h2c, which Sōzu never forwards".into());
                 } else if switches_to_unoffered {
                     warn!(
                         "{} rejecting response: 101 Switching Protocols names no protocol, or one the request did not offer",
                         self.log_context()
                     );
                     response.parsing_phase.error(
-                        "101 Switching Protocols names no protocol, or one the request did not offer"
-                            .into(),
+                        "a 101 that names no protocol, or one the request did not offer".into(),
                     );
                 } else {
                     warn!(
                         "{} rejecting response: 101 Switching Protocols to a request that did not ask for an upgrade",
                         self.log_context()
                     );
-                    response.parsing_phase.error(
-                        "101 Switching Protocols to a request that did not ask for it".into(),
-                    );
+                    response
+                        .parsing_phase
+                        .error("a 101 to a request that did not ask for an upgrade".into());
                 }
                 // Post: the refused 101 can no longer be forwarded, and its
                 // status was not captured for the access log.

@@ -183,7 +183,8 @@ use crate::{
 
 use crate::protocol::mux::answers::silent_close_answer;
 pub(crate) use crate::protocol::mux::answers::{
-    forcefully_terminate_answer, set_default_answer, set_default_answer_with_retry_after,
+    forcefully_terminate_answer, set_default_answer, set_default_answer_after,
+    set_default_answer_with_retry_after,
 };
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
@@ -4974,11 +4975,18 @@ impl<
             // client: the frontend timeout leaves them linked, to their
             // backend's timeout (sozu-proxy/sozu#1906).
             let mut waiting_on_backend: Vec<GlobalStreamId> = Vec::new();
+            // A head has `request_timeout`, the rest `front_timeout`.
+            let front_timeout = self.configured_frontend_timeout;
+            let (first_request, request_timeout) = match &self.frontend {
+                Connection::H1(h1) => (h1.core.requests == 0, h1.core.request_timeout),
+                Connection::H2(_) => (false, front_timeout),
+            };
             let front_readiness = self.frontend.readiness_mut();
             for stream_id in 0..self.context.streams.len() {
                 match self.context.streams[stream_id].state {
                     StreamState::Idle => {
-                        // In h1 an Idle stream is always the first request, so we can send a 408
+                        // In h1 an Idle stream waits for a request, the first of the
+                        // connection or a later one, so we can send a 408.
                         // In h2 an Idle stream doesn't necessarily hold a request yet,
                         // in most cases it was just reserved, so we can just ignore them.
                         if !front_is_h2 {
@@ -4989,7 +4997,18 @@ impl<
                             let answers = answers_rc.borrow();
                             let stream = &mut self.context.streams[stream_id];
                             stream.context.access_log_message = Some("client_timeout");
-                            set_default_answer(stream, front_readiness, 408, &answers);
+                            let elapsed = if first_request || !stream.front.storage.is_empty() {
+                                request_timeout
+                            } else {
+                                front_timeout
+                            };
+                            set_default_answer_after(
+                                stream,
+                                front_readiness,
+                                408,
+                                &answers,
+                                elapsed,
+                            );
                             should_write = true;
                         }
                     }
@@ -5038,7 +5057,13 @@ impl<
                             let stream = &mut self.context.streams[stream_id];
                             stream.context.access_log_message =
                                 Some("client_timeout_during_response");
-                            set_default_answer(stream, front_readiness, 504, &answers);
+                            set_default_answer_after(
+                                stream,
+                                front_readiness,
+                                504,
+                                &answers,
+                                front_timeout,
+                            );
                             should_write = true;
                         } else if self.context.streams[stream_id].back.is_completed()
                             && (holds_whole_response(&self.context.streams[stream_id].back)
@@ -5218,6 +5243,7 @@ impl<
             // timeout leaves it linked, to the frontend's timeout
             // (sozu-proxy/sozu#1906).
             let mut waiting_on_client = false;
+            let back_timeout = self.router.configured_backend_timeout;
             let front_readiness = self.frontend.readiness_mut();
             let linked_ids: Vec<GlobalStreamId> = self
                 .context
@@ -5291,7 +5317,7 @@ impl<
                     let answers = answers_rc.borrow();
                     let stream = &mut self.context.streams[stream_id];
                     stream.context.access_log_message = Some("backend_timeout");
-                    set_default_answer(stream, front_readiness, 504, &answers);
+                    set_default_answer_after(stream, front_readiness, 504, &answers, back_timeout);
                     should_write = true;
                 } else {
                     trace!(
@@ -9698,6 +9724,76 @@ mod tests {
                 output.matches(" | ").count(),
                 1,
                 "one request, one access log: {output}"
+            );
+        }
+    }
+
+    /// The page of a timeout gives the time that ran out: `request_timeout` for
+    /// the head of a request, `back_timeout` for a silent backend, and
+    /// `front_timeout` for a connection between two requests, or for a request
+    /// that it ends before `back_timeout` does.
+    ///
+    /// TO SEE THIS RED: in `Mux::timeout_inner`, swap `request_timeout` and
+    /// `front_timeout` in the 408 arm, or `front_timeout` and `back_timeout`
+    /// in the two 504 arms.
+    #[test]
+    fn the_page_of_a_timeout_gives_the_time_that_ran_out() {
+        let due = || Instant::now() - Duration::from_secs(1);
+        let page = |mux: &mut Mux<_, _>, token, client: &mut std::net::TcpStream| {
+            let _ = mux.timeout(token, &mut SessionMetrics::new(None));
+            let mut received = Vec::new();
+            drain_into(client, &mut received);
+            String::from_utf8_lossy(&received).into_owned()
+        };
+
+        for (served, head, expected) in [
+            (false, "", STAGED_REQUEST_TIMEOUT),
+            (false, "GET /", STAGED_REQUEST_TIMEOUT),
+            (true, "", STAGED_FRONT_TIMEOUT),
+            (true, "GET /", STAGED_REQUEST_TIMEOUT),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT);
+            if served {
+                mark_served_once(&mut mux);
+            } else if let Connection::H1(h1) = &mut mux.frontend {
+                h1.request_timeout = STAGED_REQUEST_TIMEOUT;
+            }
+            if !head.is_empty() {
+                deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+                serve(&mut mux);
+            }
+            arm_frontend_at(&mut mux, Some(due()));
+            let answer = page(&mut mux, Token(0), &mut client);
+            assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+            assert!(
+                answer.contains(&format!("Request timed out after {expected:?}.")),
+                "served {served}, head {head:?}: {answer}"
+            );
+        }
+
+        for (backend_fires, expected) in [(false, "60s"), (true, "30s")] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+            let later = Instant::now() + Duration::from_secs(20);
+            let (front, back) = if backend_fires {
+                (later, due())
+            } else {
+                (due(), later)
+            };
+            let (mut mux, backend_token, mut client, _backend_peer) =
+                mux_with_response_in_progress(&pool, false, front, back);
+            mux.reschedule();
+            mux.context.streams[0].back.consumed = false;
+            let token = if backend_fires {
+                backend_token
+            } else {
+                Token(0)
+            };
+            let answer = page(&mut mux, token, &mut client);
+            assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+            assert!(
+                answer.contains(&format!("Response timed out after {expected}.")),
+                "backend {backend_fires}: {answer}"
             );
         }
     }

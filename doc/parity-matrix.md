@@ -71,11 +71,11 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, sticky sessions](#http-sticky-sessions) | 11 | 9 |  |  | 2 |
 | [HTTP, frontend policies](#http-frontend-policies) | 42 | 40 | 21 |  | 3 |
 | [HTTP, forwarded and correlation headers](#http-forwarded-and-correlation-headers) | 37 | 43 | 15 | 1 | 2 |
-| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 37 | 34 | 12 |  | 3 |
+| [HTTP, answers from Sōzu](#http-answers-from-sōzu) | 38 | 34 | 12 |  | 4 |
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 54 | 45 | 75 |  | 16 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1335 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1336 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -1726,6 +1726,7 @@ The pages Sōzu writes itself, and their templates.
 | A page that uses a header-only variable in its body is refused<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_header_only_in_body`</sub> | 1 |  |  |  |
 | A page that uses a single-use variable twice is refused<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_rejects_variable_once_reused`</sub> | 1 |  |  |  |
 | The variables of a page's body are replaced with the values of the request, even when they follow each other<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_adjacent_body_variables`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_substitutes_body_variable`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_known_variable`</sub> | 3 |  |  |  |
+| The page of a 400, 408, 502, 503 or 504 says what went wrong: the reason, where the parser stopped, the timeout that ran out, and the refused octets of a request but never those of a backend<br><sub>**Gap:** The initial state left all of it empty in these pages. `an_answer_says_what_the_parser_or_the_timer_knows_of_its_cause`, `the_page_of_a_timeout_gives_the_time_that_ran_out` and `test_a_default_answer_says_what_went_wrong` came with the fix.</sub> |  |  |  |  |
 | A page's header whose variable is empty is left out of the answer (WWW-Authenticate without a realm)<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_fill_elides_header_when_empty`</sub> | 1 |  |  |  |
 | A Content-Length written in a page is recomputed from the rendered body and sent exactly once<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::a_markup_body_escapes_the_bytes_the_client_chose`</sub><br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_accepts_literal_content_length`</sub> | 2 |  |  |  |
 | A page without Content-Length is sent without one<br><sub>`sozu_lib::protocol::kawa_h1::answers::tests::template_new_does_not_synthesise_content_length`</sub> | 1 |  |  |  |

@@ -94,6 +94,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "The page of a 400, 408, 502, 503 or 504 says what went wrong: the reason, where the parser stopped, the timeout that ran out, and the refused octets of a request but never those of a backend"
+tests = []
+gap = "The initial state left all of it empty in these pages. `an_answer_says_what_the_parser_or_the_timer_knows_of_its_cause`, `the_page_of_a_timeout_gives_the_time_that_ran_out` and `test_a_default_answer_says_what_went_wrong` came with the fix."
+
+[[behaviour]]
 name = "A page's header whose variable is empty is left out of the answer (WWW-Authenticate without a realm)"
 tests = ["sozu_lib::protocol::kawa_h1::answers::tests::template_fill_elides_header_when_empty"]
 

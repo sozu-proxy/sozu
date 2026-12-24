@@ -4903,15 +4903,33 @@ dependencies.
 Each template is a complete HTTP response (status line + headers + body) with
 optional placeholders. Sōzu substitutes the placeholders at render time:
 
-| Placeholder                                                                                             | Scope         | Meaning                                             |
-| ------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------- |
-| `%REQUEST_ID`                                                                                           | header & body | Per-request ULID (matches `Sozu-Id`)                |
-| `%CLUSTER_ID`                                                                                           | header & body | Cluster the request was routed to (or empty)        |
-| `%BACKEND_ID`                                                                                           | header & body | Backend the request was forwarded to (or empty)     |
-| `%ROUTE`                                                                                                | header & body | Request method + authority + path                   |
-| `%REDIRECT_LOCATION`                                                                                    | header & body | Resolved `Location` URL (301 only)                  |
-| `%WWW_AUTHENTICATE`                                                                                     | header only   | Realm string for 401 (header is elided when empty)  |
-| `%MESSAGE`, `%PHASE`, `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`, `%CAPACITY`, `%DURATION` | varies        | Diagnostic detail for parse / size / timeout errors |
+| Placeholder                                                  | Statuses                 | Scope         | Meaning                                                                |
+| ------------------------------------------------------------ | ------------------------ | ------------- | ---------------------------------------------------------------------- |
+| `%REQUEST_ID`                                                | all                      | header & body | Per-request ULID (matches `Sozu-Id`)                                   |
+| `%ROUTE`                                                     | all                      | header & body | Request method + authority + path                                      |
+| `%CLUSTER_ID`                                                | 429, 502, 503, 504, 507  | header & body | Cluster the request was routed to (or empty)                           |
+| `%BACKEND_ID`                                                | 502, 503, 504, 507       | header & body | Backend the request was forwarded to (or empty)                        |
+| `%REDIRECT_LOCATION`                                         | 301, 302, 308            | header & body | Resolved `Location` URL                                                |
+| `%WWW_AUTHENTICATE`                                          | 401                      | header only   | Realm string (header is elided when empty)                             |
+| `%RETRY_AFTER`                                               | 429                      | header only   | Seconds to wait before the next attempt (header is elided when empty)  |
+| `%MESSAGE`                                                   | 400, 413, 502, 503, 507  | body only     | One sentence on what went wrong                                        |
+| `%PHASE`                                                     | 400, 413, 502, 507       | header & body | Where the parser was in the request (400, 413) or in the response (502, 507): `StatusLine`, `Headers`, `Cookies`, `Body`, `Chunks`, `Trailers` or `Terminated` |
+| `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED`, `%INVALID`      | 400, 502                 | body only     | The first line of the request, the octets of the header or cookie that the parser refused before the one at fault, and those from the fault to the end of its line. A long part keeps its first and its last 16 octets. `null` when no octet of the head is at fault, and always on a 502 |
+| `%DURATION`                                                  | 408, 504                 | header & body | The timeout that ran out, such as `10s`                                |
+| `%CAPACITY`                                                  | 413, 507                 | header & body | Size of the buffer that was full, in bytes                             |
+
+A placeholder that a status does not offer is left in the answer as it is
+written: `%DURATION` in a 503 reads `%DURATION`. One that is used outside its
+scope makes Sōzu refuse the template.
+
+The page of a 502 says where the parser stopped and why, and shows no octet of
+the response: a client must not read there what the backend sent by mistake. The
+page of a 400 shows the client two lines that it sent, the first one and the one
+that was refused. It shows no other: a proxy in front of Sōzu can add a secret to
+a request, and send that of another client behind it. The value of a refused
+`Cookie`, `Authorization` or `Proxy-Authorization` is replaced by `*` (`2a`): a
+browser hides them from the scripts of a page, and a script can read the answer
+to the request that it made.
 
 A value substituted into the **body** is escaped for the kind of document the
 template declares, because some values carry bytes the client chose: `%ROUTE`
@@ -4929,9 +4947,10 @@ A template with no `Content-Type` is escaped as markup, because a browser
 sniffs such a body and may render it as HTML; so is a template whose
 `Content-Type` lines disagree. A value substituted into a **header** is never
 escaped. `%SUCCESSFULLY_PARSED`, `%PARTIALLY_PARSED` and `%INVALID` are never
-escaped either: Sōzu writes each as a literal, `null` or a quoted string of
-hexadecimal digits, to be used without quotes as a value in a script or a JSON
-document, as the built-in 400 and 502 pages do.
+escaped either: Sōzu writes each as a literal, `null` or a quoted string, to be
+used without quotes as a value in a script or a JSON document, as the built-in
+400 and 502 pages do. The string holds two hexadecimal digits for each octet,
+separated by a space, and ` … ` in place of the octets left out of a long part.
 
 The markup escaping makes a value inert as the text of an element and inside a
 quoted attribute value. It does not make it safe inside a `<script>` or

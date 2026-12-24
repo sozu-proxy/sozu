@@ -23,8 +23,9 @@ while the same binary panicked immediately under the function's own unit test.
 `TimeoutStatus`, `ResponseStream`, `save_http_status_metric`, **this module's**
 `handle_connection_result` (`crates/lib/src/tcp.rs` keeps its own separate copy,
 which is live), this module's `log_context!` macro (and with it the `KAWA-H1`
-log tag) and the whole `diagnostics.rs` module went with it, because nothing
-else reached them. sozu#1347 — a frontend timeout consumed without
+log tag) and the `diagnostics.rs` module of that time went with it, because
+nothing else reached them; the module of the same name today is another one,
+which the mux calls. sozu#1347 — a frontend timeout consumed without
 re-arming — was closed by that removal rather than patched.
 
 **For the H1 session lifecycle read `crates/lib/src/protocol/mux/LIFECYCLE.md`.**
@@ -395,7 +396,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   length and may have content. The response then says what is done, `close` or
   `keep-alive`, which the backend had no reason to say when it speaks another
   version. A page of Sōzu keeps the connection when it lists `keep-alive`
-  itself (`set_default_answer_with_retry_after`,
+  itself (`set_default_answer_with`,
   `crates/lib/src/protocol/mux/answers.rs`). What the version does not have is
   taken out as the response is written, by `ConnectionH1::fit_http10_client`
   (`crates/lib/src/protocol/mux/h1.rs`): the head of an interim response, which a
@@ -1251,12 +1252,17 @@ template-rendered Kawa streams. The relevant pieces:
   HEAD request ends with its head (rule 1), so it needs no length. Pinned by
   `an_answer_without_a_length_closes_the_connection` (same file) and
   `test_answer_without_a_length_ends_with_the_connection`
-  (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`). The mux fills the
-  parse-detail fields (`message`, `phase`, `successfully_parsed`, …) with
-  neutral placeholders (`default_answer_for_code`, `mux/answers.rs`): it
-  has no H1 parse state to report, which is why the `kawa_h1::diagnostics`
-  hex-dump renderer had no live consumer and was removed with the `Http`
-  session on 2026-09-20.
+  (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`).
+  `default_answer_for_code` (`mux/answers.rs`) fills what a page
+  says of its cause before the response it replaces is cleared.
+  `ParseDetail::of` (`diagnostics.rs`) reads the phase and the error from the
+  kawa that failed: the request for a 400, the response for a 502. For a 400 it
+  also takes the request line and the line that was refused, whose value it
+  hides when it holds credentials. It takes neither another line nor the body: a
+  proxy may have added the first, and what follows a head can be the request of
+  another client. The octets of a response are never written. The timeout behind
+  a 408 or a 504 comes from `Mux::timeout_inner` (`mux/mod.rs`), through
+  `set_default_answer_after`.
 
 Status mapping `DefaultAnswer → u16` lives in `impl From<&DefaultAnswer> for u16`
 (`mod.rs`), and the status
