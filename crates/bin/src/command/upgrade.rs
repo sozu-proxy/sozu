@@ -24,6 +24,7 @@ use sozu_command_lib::{
 use crate::{
     command::{
         requests::{AuditExtras, AuditResult, audit_emit_inline},
+        rollback::RollbackLedgerSnapshot,
         server::{
             ClientId, CommandHub, HubError, InitialStatusVerdict, MessageClient, Server,
             ServerState, SessionId, WorkerId, judge_initial_status,
@@ -2300,6 +2301,10 @@ pub(crate) struct UpgradeSnapshot {
     /// which is the honest signal. `0` from a main that predates the field.
     #[serde(default)]
     pub events_sequence: u64,
+    /// The orders that may still have to be undone (`Server::rollbacks`). Empty from
+    /// a main that predates the field, whose tasks hold no claim on them either.
+    #[serde(default)]
+    pub rollbacks: RollbackLedgerSnapshot,
 }
 
 /// The old main keeps running after a failed main upgrade: close again what
@@ -2656,6 +2661,7 @@ pub(crate) mod tests {
         upgrade_main, validate_listener_manifest, validate_prepared,
     };
     use crate::command::{
+        rollback::RollbackLedgerSnapshot,
         server::{CommandHub, PeerCred, ServerState, WorkerId},
         sessions::ClientSession,
         system::{
@@ -2699,6 +2705,7 @@ pub(crate) mod tests {
             boot_generation: 16,
             events_socket_fd: Some(17),
             events_sequence: 18,
+            rollbacks: RollbackLedgerSnapshot::default(),
         })
     }
 

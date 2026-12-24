@@ -519,12 +519,12 @@ it, and one that is made to listen on every active listener
 (`Server::have_worker_listen`). The ledger names them (`Unwind::carriers`), and the
 revert goes to them as an order that no client waits for (`undo_on_carriers`,
 `requests.rs`). A replay that
-`load_state` cancels gives its claims back with `Server::cancel_task`. The
-ledger is not part of an upgrade snapshot: a task restored by a main upgrade
-holds no claim and reverts on its own when it ends, exactly as before, so an
-unacknowledged order that straddles a main upgrade can still be reverted out of
-order, and a revert already parked in the ledger behind a newer order is lost
-with the old process, its task having ended. `cargo test -p sozu --lib stacked_unacknowledged_orders` and the
+`load_state` cancels gives its claims back with `Server::cancel_task`. A main
+upgrade hands the ledger over (`UpgradeSnapshot::rollbacks`, `upgrade.rs`), and each
+task its claims, so the next main process undoes what is in flight as this one would
+have. A task restored from a main process that did not hand them over holds no claim
+and reverts on its own when it ends.
+`cargo test -p sozu --lib stacked_unacknowledged_orders` and the
 tests of `rollback.rs` lock the ordering.
 
 A listener patch (`Update*Listener`) has no inverse either, so it relies on two

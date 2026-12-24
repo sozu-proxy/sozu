@@ -284,6 +284,10 @@ pub(crate) struct WorkerTaskSnapshot {
     /// Absent from the snapshot of a main process that did not keep it.
     #[serde(default)]
     pub(crate) author: Option<ClientIdentity>,
+    /// Absent from the snapshot of a main process that kept its
+    /// `Server::rollbacks` for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rollback_ticket: Option<RollbackTicket>,
 }
 
 #[cfg(test)]
@@ -350,6 +354,7 @@ impl RequestTaskSnapshot {
                     clear_master_metrics_on_finish,
                     rollback,
                     author,
+                    rollback_ticket,
                 } = *snapshot;
                 Box::new(WorkerTask {
                     client_token: Token(client_token),
@@ -361,9 +366,7 @@ impl RequestTaskSnapshot {
                     metric_detail_audit,
                     clear_master_metrics_on_finish,
                     rollback,
-                    // The ledger of the main process that took the snapshot
-                    // did not cross the handover.
-                    rollback_ticket: None,
+                    rollback_ticket,
                 })
             }
             Self::SetMetricDetail {
@@ -4927,6 +4930,7 @@ impl GatheringTask for WorkerTask {
                 clear_master_metrics_on_finish: self.clear_master_metrics_on_finish,
                 rollback: self.rollback.clone(),
                 author: self.author.clone(),
+                rollback_ticket: self.rollback_ticket,
             })),
         )))
     }
@@ -5132,6 +5136,7 @@ impl GatheringTask for UndoTask {
                 metric_detail_audit: None,
                 clear_master_metrics_on_finish: false,
                 rollback: None,
+                rollback_ticket: None,
             })),
         )))
     }

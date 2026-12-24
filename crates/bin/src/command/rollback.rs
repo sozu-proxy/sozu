@@ -55,12 +55,11 @@
 //! Every order that registers here MUST settle, whether it is reverted or
 //! kept, or it holds back the reverts of every older order on its object for
 //! the life of the process. A task that is dropped without finishing releases
-//! its claims through [`RollbackLedger::settle`] with `revert = false`. The
-//! ledger is never part of an upgrade snapshot: a task restored by a main
-//! process upgrade holds no claim and reverts on its own, as it did before the
-//! ledger existed. A revert that was parked in the ledger when the upgrade
-//! began, because a newer order on its object was still in flight, is lost with
-//! the old process: its task has already ended, so nothing restores it.
+//! its claims through [`RollbackLedger::settle`] with `revert = false`.
+//!
+//! An upgrade of the main process hands the ledger over
+//! ([`RollbackLedgerSnapshot`]), and each task its claims. A task that comes from
+//! a main process that did not do so holds no claim and reverts on its own.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -180,13 +179,13 @@ pub(super) fn should_rollback_fanout(
     expected > 0 && ok == 0 && (errors > 0 || timed_out)
 }
 
-/// The claim of one order on the ledger. Unique for the life of the process,
+/// The claim of one order on the ledger. Unique for the life of the ledger,
 /// so two orders with equal inverses (add, remove, add) never share one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RollbackTicket(u64);
 
 /// What the fan-out of an order decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Verdict {
     /// the fan-out is still in flight
     Pending,
@@ -196,7 +195,7 @@ enum Verdict {
     Revert,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Owed {
     ticket: RollbackTicket,
     /// `None` when nothing undoes the order. It is there for the older ones on its
@@ -240,7 +239,46 @@ pub(crate) struct RollbackLedger {
     keys: HashMap<RollbackTicket, String>,
 }
 
+/// The ledger as an upgrade of the main process hands it over: the stacks, which
+/// name every live ticket. Empty when it comes from a main process that kept the
+/// ledger for itself.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct RollbackLedgerSnapshot {
+    next_ticket: u64,
+    stacks: HashMap<String, Vec<Owed>>,
+}
+
 impl RollbackLedger {
+    pub(crate) fn snapshot(&self) -> RollbackLedgerSnapshot {
+        RollbackLedgerSnapshot {
+            next_ticket: self.next_ticket,
+            stacks: self.stacks.clone(),
+        }
+    }
+
+    /// The reverse of [`Self::snapshot`]. `None` when a ticket names two orders, or
+    /// could name a second one later.
+    pub(crate) fn restore(snapshot: RollbackLedgerSnapshot) -> Option<Self> {
+        let RollbackLedgerSnapshot {
+            next_ticket,
+            stacks,
+        } = snapshot;
+        let mut keys = HashMap::new();
+        for (key, stack) in &stacks {
+            for owed in stack {
+                let is_taken = keys.insert(owed.ticket, key.to_owned()).is_some();
+                if is_taken || owed.ticket.0 >= next_ticket {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            next_ticket,
+            stacks,
+            keys,
+        })
+    }
+
     /// Register an order the main process state has just accepted, with the
     /// inverse that restores the state as it was before the order.
     ///
@@ -321,8 +359,8 @@ impl RollbackLedger {
     /// [`should_rollback_fanout`] as `revert`, and return the inverses that may
     /// be dispatched to the main process state now, newest first.
     ///
-    /// An order with no claim (no inverse, or restored by a main process
-    /// upgrade) reverts on its own, as it did before the ledger.
+    /// An order with no claim (no inverse, or received without one from the main
+    /// process that this one replaced) reverts on its own.
     pub(super) fn settle_order(
         &mut self,
         ticket: Option<RollbackTicket>,
@@ -534,10 +572,9 @@ pub(super) struct ScatteredEntry {
     /// inverse of the scattered request; `None` when it has no unambiguous one
     /// (see [`compute_rollback`])
     pub(super) rollback: Option<Request>,
-    /// the claim of this entry on [`Server::rollbacks`], when the main process
-    /// that scattered it holds one. Never part of a snapshot, so an entry
-    /// restored by a main process upgrade reverts on its own.
-    #[serde(skip)]
+    /// the claim of this entry on [`Server::rollbacks`]. Absent from the snapshot
+    /// of a main process that did not hand it over: the entry reverts on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ticket: Option<RollbackTicket>,
 }
 
@@ -909,6 +946,46 @@ mod tests {
         assert_eq!(ledger.live_tickets(), 0);
     }
 
+    /// The next main process gets the ledger as it is, and refuses one where a ticket
+    /// names two orders, or could name a second one later: one of them would then
+    /// settle the claim of the other.
+    ///
+    /// TO SEE THIS RED: return `Some` whatever the tickets are in
+    /// [`RollbackLedger::restore`].
+    #[test]
+    fn a_ledger_whose_tickets_can_name_two_orders_is_refused() {
+        let mut ledger = RollbackLedger::default();
+        let ticket = ledger
+            .owe(undo_add("a.example.com"))
+            .expect("a keyed inverse");
+        ledger
+            .owe(undo_add("b.example.com"))
+            .expect("a keyed inverse");
+        let snapshot = serde_json::to_value(ledger.snapshot()).expect("the payload");
+        let restore = |snapshot: serde_json::Value| {
+            RollbackLedger::restore(serde_json::from_value(snapshot).expect("the payload"))
+        };
+
+        let mut restored = restore(snapshot.to_owned()).expect("the ledger is sound");
+        assert_eq!(restored.live_tickets(), 2);
+        let unwind = restored.settle(ticket, true);
+        assert_eq!(released(&unwind), vec![&undo_add("a.example.com")]);
+
+        let mut reused = snapshot.to_owned();
+        reused["next_ticket"] = 1.into();
+        assert!(restore(reused).is_none(), "the next order takes ticket 1");
+
+        let mut shared = snapshot;
+        for stack in shared["stacks"]
+            .as_object_mut()
+            .expect("the stacks")
+            .values_mut()
+        {
+            stack[0]["ticket"] = 0.into();
+        }
+        assert!(restore(shared).is_none(), "both orders hold ticket 0");
+    }
+
     /// The log tells the inverse that waited for a newer order from the one that
     /// ran when its own order ended.
     ///
@@ -1046,7 +1123,7 @@ mod tests {
     /// An entry of a replay is one change to the state, however many times it is
     /// scattered: it keeps the inverse and the claim of the first time, and waits
     /// for the answers of every time. The JSON is what a main process hands over
-    /// to the next one during an upgrade; the claim stays behind.
+    /// to the next one during an upgrade.
     ///
     /// TO SEE THIS RED: let a second scatter replace the inverse, the claim or
     /// the expected answers of [`ScatteredEntry`], or rename one of its fields.
@@ -1071,6 +1148,7 @@ mod tests {
                         "ok": 0,
                         "errors": 0,
                         "rollback": undo_add("a.example.com"),
+                        "ticket": 0,
                     },
                 },
             })
@@ -1093,6 +1171,7 @@ mod order_tests {
     };
 
     use mio::{Token, net::UnixStream};
+    use serde_json::Value;
     use sozu_command_lib::{
         channel::Channel,
         config::Config,
@@ -1258,7 +1337,12 @@ mod order_tests {
         }
 
         /// The next main process takes over what this one hands it.
-        fn upgraded(mut self) -> Self {
+        fn upgraded(self) -> Self {
+            self.upgraded_with(|_| {})
+        }
+
+        /// The same, where `edit` changes what is handed over.
+        fn upgraded_with(mut self, edit: impl FnOnce(&mut Value)) -> Self {
             for worker in self.hub.workers.values_mut() {
                 let (process, handle) = UnixStream::pair().expect("a handle on the worker");
                 worker.exit_handle = Some(handle.into());
@@ -1276,6 +1360,9 @@ mod order_tests {
                 .collect();
             // The descriptors that the snapshot names now belong to the next one.
             std::mem::forget(self.hub);
+            let mut handed_over = serde_json::to_value(handed_over).expect("the payload");
+            edit(&mut handed_over);
+            let handed_over = serde_json::from_value(handed_over).expect("the payload");
             let system = Rc::clone(&self.system) as Rc<dyn System>;
             let hub = CommandHub::prepare_with_system(system, handed_over, None, handles)
                 .and_then(PausedCommandHub::activate)
@@ -1660,6 +1747,85 @@ mod order_tests {
                 assert_eq!(main.frontends(), left, "{add:?} and {removed_cluster}");
                 assert_eq!(main.hub.rollbacks.live_tickets(), 0);
             }
+        }
+    }
+
+    /// Two unanswered orders on one frontend, and the main process is replaced: while
+    /// both wait, or once the first one has failed and waits for the second one. The
+    /// next main process undoes both, newest first, as this one would have.
+    ///
+    /// TO SEE THIS RED: restore an empty ledger in `CommandHub::prepare_with_system`
+    /// (`crates/bin/src/command/server.rs`), or restore a task without its
+    /// `rollback_ticket` in `RequestTaskSnapshot::restore`
+    /// (`crates/bin/src/command/requests.rs`), or skip [`ScatteredEntry::ticket`]
+    /// when an entry is serialized. The undo of the removal then puts back a frontend
+    /// that no worker ever had.
+    #[test]
+    fn unanswered_orders_are_undone_newest_first_across_an_upgrade() {
+        for replayed in [false, true] {
+            for first_is_over in [false, true] {
+                let mut main = Supervised::with_workers(1);
+                if replayed {
+                    main.replay(&[add("a.example.com")]);
+                } else {
+                    main.order(add("a.example.com"));
+                }
+                main.wait(TIMEOUT / 2);
+                main.order(remove("a.example.com"));
+                if first_is_over {
+                    main.wait(TIMEOUT / 2 + PER_ENTRY + TICK);
+                }
+                assert_eq!(asked(&mut main, 0).len(), 2, "they are never answered");
+                assert_eq!(main.hub.rollbacks.live_tickets(), 2);
+
+                let mut main = main.upgraded();
+                assert_eq!(main.hub.rollbacks.live_tickets(), 2);
+                if !first_is_over {
+                    main.wait(TIMEOUT / 2 + PER_ENTRY + TICK);
+                }
+                assert_eq!(main.frontends(), 0, "the removal is in flight");
+                main.wait(TIMEOUT / 2);
+                assert_eq!(main.frontends(), 0);
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// What a main process that kept its ledger for itself handed over.
+    fn without_claims(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for name in ["rollbacks", "rollback_ticket", "ticket"] {
+                    fields.remove(name);
+                }
+                fields.values_mut().for_each(without_claims);
+            }
+            Value::Array(values) => values.iter_mut().for_each(without_claims),
+            _ => {}
+        }
+    }
+
+    /// Sōzu is upgraded from a version whose main process kept its ledger. The next
+    /// one gets the orders in flight without their claims, and undoes each on its own.
+    ///
+    /// TO SEE THIS RED: delete one `serde(default)` of `UpgradeSnapshot::rollbacks`
+    /// (`crates/bin/src/command/upgrade.rs`),
+    /// `WorkerTaskSnapshot::rollback_ticket` (`crates/bin/src/command/requests.rs`) or
+    /// [`ScatteredEntry::ticket`]: the upgrade is refused.
+    #[test]
+    fn an_order_of_an_older_main_process_is_undone_on_its_own() {
+        for replayed in [false, true] {
+            let mut main = Supervised::with_workers(1);
+            if replayed {
+                main.replay(&[add("a.example.com")]);
+            } else {
+                main.order(add("a.example.com"));
+            }
+            let mut main = main.upgraded_with(without_claims);
+            assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            assert_eq!(main.frontends(), 1);
+            main.wait(TIMEOUT + PER_ENTRY + TICK);
+            assert_eq!(main.frontends(), 0);
         }
     }
 
