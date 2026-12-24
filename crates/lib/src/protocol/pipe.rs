@@ -95,6 +95,19 @@ pub enum WebSocketContext {
     Tcp,
 }
 
+/// The events that a [`Pipe`] inherits with a connection of the mux.
+///
+/// The mux takes READABLE away from a connection whose buffer is full
+/// (`ConnectionH1::poll_read_target`, `crates/lib/src/protocol/mux/h1.rs`). The bytes
+/// that wait in the kernel were announced already, and nothing announces them again:
+/// only the event can make the pipe read them, once it has room.
+fn inherited_events(connection: &mux::ConnectionH1) -> Ready {
+    match connection.parked_on_buffer_pressure {
+        true => connection.readiness.event | Ready::READABLE,
+        false => connection.readiness.event,
+    }
+}
+
 /// Why an HTTP/1.1 session that switches protocols got no [`Pipe`]. The session closes.
 ///
 /// [`Self::NotLinked`] comes with a client that is slow to read its `101`. When a
@@ -320,12 +333,10 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         // The cores own no wheel handle, the `Mux` adapter does. The pipe inherits
         // the live entries of both connections.
         let mut frontend_timeout = mux.timeouts.frontend;
-        let (frontend_readiness, frontend) = match mux.frontend {
-            mux::Connection::H1(mux::H1Shell {
-                core: mux::ConnectionH1 { readiness, .. },
-                socket,
-                ..
-            }) => (readiness, socket),
+        let (frontend_events, frontend) = match mux.frontend {
+            mux::Connection::H1(mux::H1Shell { core, socket, .. }) => {
+                (inherited_events(&core), socket)
+            }
             mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
         };
 
@@ -342,20 +353,19 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             .backends
             .remove(&back_token)
             .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
-        let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
-            mux::Connection::H1(mux::H1Shell {
-                core:
-                    mux::ConnectionH1 {
-                        position:
-                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
-                        readiness,
-                        ..
-                    },
-                socket,
-                ..
-            }) => (cluster_id, backend, readiness, socket),
-            mux::Connection::H1(_) => return Err(UpgradeError::BackendGone),
-            mux::Connection::H2(_) => return Err(UpgradeError::NotHttp1),
+        let mux::Connection::H1(mux::H1Shell {
+            core: backend,
+            socket: backend_socket,
+            ..
+        }) = backend
+        else {
+            return Err(UpgradeError::NotHttp1);
+        };
+        let backend_events = inherited_events(&backend);
+        let mux::Position::Client(cluster_id, backend_id, mux::BackendStatus::Connected) =
+            backend.position
+        else {
+            return Err(UpgradeError::BackendGone);
         };
 
         // The mux core carries an opaque `BackendId` (#1340, Q12) and the pipe owns
@@ -390,7 +400,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             websocket_context,
         );
         pipe.set_cluster_metrics_incarnation(backend_id.metric_incarnation());
-        pipe.restore_readiness_events(frontend_readiness.event, backend_readiness.event);
+        pipe.restore_readiness_events(frontend_events, backend_events);
         pipe.set_back_token(back_token);
         // What the handshake settled, for the access log of the tunnel: the four are
         // `None` in the clear.
@@ -404,13 +414,8 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         // A lost event would park the tunnel without a wake-up. One more can be there:
         // the pipe arms the write of the bytes that it inherits.
         debug_assert!(
-            pipe.frontend_readiness
-                .event
-                .contains(frontend_readiness.event)
-                && pipe
-                    .backend_readiness
-                    .event
-                    .contains(backend_readiness.event),
+            pipe.frontend_readiness.event.contains(frontend_events)
+                && pipe.backend_readiness.event.contains(backend_events),
             "a pipe must inherit every event of the mux"
         );
         debug_assert_eq!(
@@ -2449,6 +2454,43 @@ mod tests {
             pipe.readable(&mut metrics),
         ];
         assert!(ends.contains(&SessionResult::Close), "{ends:?}");
+    }
+
+    /// A `101` waits for room at the client, and what the backend sent behind it fills
+    /// the buffer: the mux puts the next read off and drops its event. Once the client
+    /// has the `101`, the pipe reads the rest, though the backend sends no more and the
+    /// kernel says nothing.
+    ///
+    /// To SEE THIS RED: answer `connection.readiness.event` alone from
+    /// `inherited_events`.
+    #[test]
+    fn a_pipe_makes_the_read_that_a_full_buffer_put_off() {
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+        for (parked, handed) in [(true, "the rest"), (false, "")] {
+            let connection = mux::Connection::new_h1_server(
+                Ulid::generate(),
+                transport::MemoryTransport::default(),
+                Duration::ZERO,
+            );
+            let mux::Connection::H1(mut backend) = connection else {
+                unreachable!("new_h1_server builds an H1 connection")
+            };
+            backend.core.parked_on_buffer_pressure = parked;
+            backend.socket.arrived = b"the rest".to_vec();
+            let client = transport::MemoryTransport {
+                room: 100,
+                ..Default::default()
+            };
+
+            let mut pool = Pool::with_capacity(2, 2, 4096);
+            let events = inherited_events(&backend.core);
+            let mut pipe = pipe_between(&mut pool, Protocol::HTTP, client, backend.socket);
+            pipe.restore_readiness_events(Ready::WRITABLE, events);
+            let (session, proxy) = unused_handles();
+            let result = pipe.ready(session, proxy, &mut metrics);
+            assert_eq!(result, SessionResult::Continue);
+            assert_eq!(String::from_utf8_lossy(&pipe.frontend.sent), handed);
+        }
     }
 
     #[test]
