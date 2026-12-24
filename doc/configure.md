@@ -7058,12 +7058,12 @@ behind each reject reason.
 | Metric                             | Type    | Scope | Description                                                                             |
 | ---------------------------------- | ------- | ----- | --------------------------------------------------------------------------------------- |
 | `socket.write.infinite_loop.error` | counter | proxy | TCP socket write loop safety breaker triggered                                          |
-| `tcp.read.error`                   | counter | proxy | TCP socket read error                                                                   |
+| `tcp.read.error`                   | counter | proxy | Read or splice that failed on a plain TCP socket, frontend or backend, with an error other than a peer reset (`tcp.read.reset`) or a refused connection: a peer that stopped answering, for instance |
 | `tcp.read.reset`                   | counter | proxy | Peer reset seen by a plain TCP read or splice from the socket                           |
-| `tcp.write.error`                  | counter | proxy | TCP socket write error, a peer reset met by a `send` included                           |
+| `tcp.write.error`                  | counter | proxy | Write or splice that failed on a plain TCP socket, a peer reset met by a `send` included (one met by a splice is in `tcp.write.reset` alone) |
 | `tcp.write.reset`                  | counter | proxy | Peer reset seen by a plain TCP write or splice to the socket                            |
 | `tcp.infinite_loop.error`          | counter | proxy | TCP session event loop safety breaker triggered                                         |
-| `rustls.read.error`                | counter | proxy | TLS read error                                                                          |
+| `rustls.read.error`                | counter | proxy | TLS frontend read that failed: an error of the socket other than a peer reset (`rustls.read.reset`), or, after the handshake, a record that does not decrypt or parse or a fatal alert from the client. A handshake that fails on what the client sent is in `tls.handshake.failed.*` |
 | `rustls.read.reset`                | counter | proxy | Peer reset seen by a TLS frontend read, during the handshake or after it                |
 | `rustls.write.error`               | counter | proxy | TLS write error, a peer reset included                                                  |
 | `rustls.write.reset`               | counter | proxy | Peer reset seen by a TLS frontend write, during the handshake or after it               |

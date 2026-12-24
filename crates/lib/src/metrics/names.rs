@@ -633,6 +633,10 @@ pub mod proxy_protocol {
 
 /// `rustls`-specific counters for read/write infinite-loop guards.
 pub mod rustls {
+    /// A TLS frontend's read failed: its `recv(2)` answered an error other than
+    /// a reset ([`READ_RESET`]), during the handshake or after it, or a record
+    /// received after the handshake did not decrypt or parse. A handshake that
+    /// fails on what the client sent is in `tls.handshake.failed.*`.
     pub const READ_ERROR: &str = "rustls.read.error";
     pub const READ_INFINITE_LOOP_ERROR: &str = "rustls.read.infinite_loop.error";
     /// A TLS frontend's `recv(2)` answered `ECONNRESET`/`ECONNABORTED`: the
@@ -686,6 +690,10 @@ pub mod socket {
 /// TCP protocol counters.
 pub mod tcp {
     pub const INFINITE_LOOP_ERROR: &str = "tcp.infinite_loop.error";
+    /// A plain TCP socket's `recv(2)` or `splice(2)` failed with something
+    /// other than a reset ([`READ_RESET`]) or a refused connection: a peer
+    /// that stopped answering, for instance. Frontend and backend sockets
+    /// alike.
     pub const READ_ERROR: &str = "tcp.read.error";
     /// A plain TCP socket's `recv(2)` or `splice(2)` answered
     /// `ECONNRESET`/`ECONNABORTED`: the peer reset the connection
@@ -697,6 +705,9 @@ pub mod tcp {
     pub const UPGRADE_RELAY_FAILED: &str = "tcp.upgrade.relay.failed";
     pub const UPGRADE_SEND_FAILED: &str = "tcp.upgrade.send.failed";
     pub const UPGRADE_SNI_PREREAD_FAILED: &str = "tcp.upgrade.sni_preread.failed";
+    /// A plain TCP socket's `send(2)`/`writev(2)` failed, a reset included, or
+    /// its `splice(2)` failed with something other than a reset
+    /// ([`WRITE_RESET`]).
     pub const WRITE_ERROR: &str = "tcp.write.error";
     /// A plain TCP socket's `send(2)`/`writev(2)` or `splice(2)` answered
     /// `ECONNRESET`/`ECONNABORTED`. The `send` paths still count it under
