@@ -52,6 +52,12 @@
 
 - A worker with `min_buffers = 0` serves its clients. Its buffer pool grows by doubling, so it never grew from zero: the worker closed every connection, and logged `buffer pool exhausted` with all its buffers free. The setting has done that since it came, in 0.13.0. `0` now means that no buffer is preallocated, and the pool grows on demand up to `max_buffers`.
 
+<!-- changelog-slot:checkout-read-room -->
+
+### Fixed
+
+- `sozu_lib::pool::Checkout` has room again once it is read through `std::io::Read`. A buffer that had been full stayed without room after all its bytes were read, so `write` accepted nothing more until a call to `shift` or `reset`. **Sōzu never reads a buffer that way.**
+
 <!-- changelog-slot:poule-grow-to-less -->
 
 ### Fixed

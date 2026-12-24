@@ -70,6 +70,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "An empty buffer has room"
+tests = []
+gap = "The initial state loses it once a full buffer is read through `Read`, which Sōzu never does. `a_buffer_that_was_full_has_room_once_it_is_read` came with the fix."
+
+[[behaviour]]
 name = "A slice is replaced, inserted or deleted in place, or refused when it does not fit"
 tests = [
   "sozu_lib::pool::tests::test_delete_*",

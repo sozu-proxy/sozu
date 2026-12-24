@@ -629,21 +629,9 @@ impl Write for Checkout {
 
 impl Read for Checkout {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = cmp::min(self.available_data(), buf.len());
-        // SAFETY: `len = min(available_data, buf.len())`, so the source
-        // range `position..position+len` lies inside `self.inner.extra` and
-        // the destination `buf[..len]` fits the caller's `&mut [u8]`. The
-        // two slices are in different allocations; `ptr::copy` is
-        // overlap-safe regardless.
-        unsafe {
-            ptr::copy(
-                self.inner.extra()[self.inner.position..self.inner.position + len].as_ptr(),
-                buf.as_mut_ptr(),
-                len,
-            );
-            self.inner.position += len;
-        }
-        Ok(len)
+        let len = self.data().read(buf)?;
+        // `consume` also makes room: an empty buffer can always be filled.
+        Ok(self.consume(len))
     }
 }
 
@@ -808,6 +796,22 @@ mod tests {
         let n = buf.read(&mut out).unwrap();
         assert_eq!(n, 5);
         assert_eq!(&out, b"hello");
+    }
+
+    /// `Read` used to leave the free space where it was, behind the bytes that
+    /// it gave: a buffer that had been full was empty, and had no room.
+    #[test]
+    fn a_buffer_that_was_full_has_room_once_it_is_read() {
+        let mut pool = create_test_pool(64, 1);
+        let mut buf = checkout_with_data(&mut pool, &[b'x'; 64]);
+        assert_eq!(buf.available_space(), 0);
+
+        let mut out = [0u8; 64];
+        assert_eq!(buf.read(&mut out).unwrap(), 64);
+        assert_eq!(out, [b'x'; 64]);
+        assert!(buf.empty());
+        assert_eq!(buf.write(b"more").unwrap(), 4);
+        assert_eq!(buf.data(), b"more");
     }
 
     #[test]
