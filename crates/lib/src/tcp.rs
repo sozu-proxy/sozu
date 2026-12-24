@@ -1350,7 +1350,7 @@ impl<N: Network> TcpSession<N> {
     /// hostile traffic — so a violation is a bug in Sōzu, not a malformed
     /// peer. Compiled out in release.
     #[cfg(debug_assertions)]
-    fn check_invariants(&self) {
+    fn check_invariants(&mut self, stays_open: bool) {
         // Connection-attempt budget: every retry path increments
         // `connection_attempt` and `connect_to_backend` refuses once the
         // counter reaches the cluster's `max_connection_attempts`, so the
@@ -1402,6 +1402,19 @@ impl<N: Network> TcpSession<N> {
             debug_assert!(
                 !self.cluster_ip_tracked,
                 "a closed session must have untracked its (cluster, source-IP) slot"
+            );
+        }
+
+        // The next `ready_inner` takes any event of a connecting backend for the
+        // end of its connect, so only the kernel may raise one.
+        if stays_open
+            && self.backend_connected.is_connecting()
+            && let Some(event) = self.back_readiness().map(|readiness| readiness.event)
+        {
+            debug_assert_eq!(
+                event,
+                Ready::EMPTY,
+                "a session must not wait for its connect with an event of its own"
             );
         }
     }
@@ -1681,6 +1694,7 @@ impl<N: Network> TcpSession<N> {
         }
 
         while counter < MAX_LOOP_ITERATIONS {
+            self.hold_connecting_backend();
             let mut front_interest = self.front_readiness().interest & self.front_readiness().event;
             if front_hup_deferred {
                 front_interest.remove(Ready::HUP);
@@ -1815,6 +1829,23 @@ impl<N: Network> TcpSession<N> {
         }
 
         SessionResult::Continue
+    }
+
+    /// Forget the backend events that the session gave itself while its connect is
+    /// pending.
+    ///
+    /// The kernel's own events end the connect at the top of `ready_inner`, so what
+    /// is left is what a [`Pipe`] arms when it reads request bytes. Acting on it
+    /// writes to a socket whose connect may already be refused: the write takes the
+    /// error, and the session closes with no other backend tried and none charged.
+    /// Leaving it makes the next event of the client pass for the end of the connect.
+    /// The bytes wait in the buffer, and the connect's own event sends them.
+    fn hold_connecting_backend(&mut self) {
+        if self.back_connected().is_connecting()
+            && let Some(readiness) = self.back_readiness()
+        {
+            readiness.event = Ready::EMPTY;
+        }
     }
 
     /// TCP session closes its backend on its own, without defering this task to the state
@@ -2363,7 +2394,7 @@ impl<N: Network> ProxySession for TcpSession<N> {
         // `ready()` pass. Cfg-guarded so the call (and `check_invariants`
         // itself) is absent from release builds.
         #[cfg(debug_assertions)]
-        self.check_invariants();
+        self.check_invariants(!to_bo_closed);
 
         to_bo_closed
     }
@@ -6936,76 +6967,155 @@ mod sni_routing_tests {
         }
     }
 
+    /// A session of the cluster `memory`, on a [`MemoryNetwork`]. The test raises the
+    /// events.
+    struct MemorySession {
+        session: Rc<RefCell<TcpSession<MemoryNetwork>>>,
+        sessions: Rc<RefCell<SessionManager>>,
+        backends: Vec<Rc<RefCell<Backend>>>,
+        front_token: Token,
+    }
+
+    impl MemorySession {
+        /// Its client already sent `request`.
+        fn new(request: &[u8], backends_count: u8) -> Self {
+            let ServerParts {
+                sessions,
+                pool,
+                backends,
+                ..
+            } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
+            for host in 1..=backends_count {
+                let address = SocketAddr::from(([192, 0, 2, host], 5432));
+                let backend = Backend::new(&format!("memory-{host}"), address, None, None, None);
+                backends.borrow_mut().add_backend("memory", backend);
+            }
+            let listed = backends.borrow().backends["memory"].backends().to_vec();
+            let proxy = TcpProxy::new(MemoryNetwork, sessions.clone(), pool.clone(), backends);
+            let checkout = || pool.borrow_mut().checkout().expect("a buffer of the pool");
+            let front_token = Token(sessions.borrow().slab.vacant_key());
+            let session = Rc::new(RefCell::new(TcpSession::new(
+                checkout(),
+                None,
+                Some("memory".into()),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                checkout(),
+                front_token,
+                Rc::new(RefCell::new(test_listener())),
+                None,
+                Rc::new(RefCell::new(proxy)),
+                MemoryTransport {
+                    arrived: request.to_vec(),
+                    room: 64,
+                    ..Default::default()
+                },
+                SocketAddr::from(([198, 51, 100, 1], 40000)),
+                Duration::ZERO,
+            )));
+            sessions.borrow_mut().slab.insert(session.clone());
+            MemorySession {
+                session,
+                sessions,
+                backends: listed,
+                front_token,
+            }
+        }
+
+        /// What the event loop does with an event. The answer says whether the
+        /// session stays open.
+        fn event(&self, token: Token, ready: Ready) -> bool {
+            let mut session = self.session.borrow_mut();
+            session.update_readiness(token, ready);
+            !session.ready(self.session.clone())
+        }
+
+        fn back_token(&self) -> Token {
+            let token = self.session.borrow().backend_token;
+            token.expect("the session dialed")
+        }
+
+        fn with_backend<T>(&self, look: impl FnOnce(&mut MemoryTransport) -> T) -> T {
+            let mut session = self.session.borrow_mut();
+            look(session.back_socket_mut().expect("the session dialed"))
+        }
+
+        fn failures_of(&self, address: Option<SocketAddr>) -> usize {
+            let mut backends = self.backends.iter().map(|backend| backend.borrow());
+            let backend = backends.find(|backend| Some(backend.address) == address);
+            backend.expect("a backend of the cluster").failures
+        }
+    }
+
     /// A session needs nothing from the kernel: on a network held in memory it
     /// dials its backend, relays both ways, and gives the backend's token back
     /// when it closes.
     #[test]
     fn a_session_runs_on_a_network_held_in_memory() {
-        let ServerParts {
-            sessions,
-            pool,
-            backends,
-            ..
-        } = prebuild_server(16, 16384, false).expect("could not prebuild a test server");
-        let backend = SocketAddr::from(([192, 0, 2, 1], 5432));
-        backends.borrow_mut().add_backend(
-            "memory",
-            Backend::new("memory-1", backend, None, None, None),
-        );
-        let proxy = TcpProxy::new(MemoryNetwork, sessions.clone(), pool.clone(), backends);
-        let checkout = || pool.borrow_mut().checkout().expect("a buffer of the pool");
-        let front_token = Token(sessions.borrow().slab.vacant_key());
-        let session = Rc::new(RefCell::new(TcpSession::new(
-            checkout(),
-            None,
-            Some("memory".into()),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            checkout(),
-            front_token,
-            Rc::new(RefCell::new(test_listener())),
-            None,
-            Rc::new(RefCell::new(proxy)),
-            MemoryTransport {
-                arrived: b"ping".to_vec(),
-                room: 64,
-                ..Default::default()
-            },
-            SocketAddr::from(([192, 0, 2, 2], 40000)),
-            Duration::ZERO,
-        )));
-        let handle: Rc<RefCell<dyn ProxySession>> = session.clone();
-        sessions.borrow_mut().slab.insert(handle.clone());
-
+        let memory = MemorySession::new(b"ping", 1);
         let both = Ready::READABLE | Ready::WRITABLE;
-        session.borrow_mut().update_readiness(front_token, both);
-        assert!(!session.borrow_mut().ready(handle.clone()));
-        let back_token = session.borrow().backend_token.expect("the session dialed");
-        session
-            .borrow_mut()
-            .back_socket_mut()
-            .expect("a dialed session holds its backend connection")
-            .arrived = b"pong".to_vec();
-        session.borrow_mut().update_readiness(back_token, both);
-        assert!(!session.borrow_mut().ready(handle));
+        assert!(memory.event(memory.front_token, both));
+        let back_token = memory.back_token();
+        memory.with_backend(|backend| backend.arrived = b"pong".to_vec());
+        assert!(memory.event(back_token, both));
 
+        let backend = SocketAddr::from(([192, 0, 2, 1], 5432));
+        memory.with_backend(|connection| {
+            assert_eq!(connection.peer, Some(backend));
+            assert_eq!(connection.sent, b"ping");
+        });
         {
-            let session = session.borrow();
+            let session = memory.session.borrow();
             let TcpStateMachine::Pipe(pipe) = &session.state else {
                 panic!("a cluster without a PROXY protocol relays from the start");
             };
-            let connection = pipe.back_socket().expect("the backend is connected");
-            assert_eq!(connection.peer, Some(backend));
-            assert_eq!(connection.sent, b"ping");
             assert_eq!(pipe.front_transport().sent, b"pong");
         }
 
-        session.borrow_mut().close();
+        memory.session.borrow_mut().close();
         assert!(
-            !sessions.borrow().slab.contains(back_token.0),
+            !memory.sessions.borrow().slab.contains(back_token.0),
             "a closed session gives the backend's token back"
         );
+    }
+
+    /// A backend refuses the connect, and the worker hears of the client's first
+    /// bytes before it hears of the refusal, in the same turn of its event loop. The
+    /// session keeps the bytes, charges the backend that refused, and sends them to
+    /// the next one.
+    ///
+    /// To SEE THIS RED: delete the call to `hold_connecting_backend` in
+    /// `ready_inner`. The session then writes the request on the refused connection,
+    /// takes the refusal for the end of its backend, and closes: "a client that
+    /// speaks does not end its session" fails.
+    #[test]
+    fn a_client_that_speaks_before_a_refusal_is_heard_gets_another_backend() {
+        let memory = MemorySession::new(b"ping", 2);
+        assert!(memory.event(memory.front_token, Ready::WRITABLE));
+        let refusing = memory.with_backend(|backend| {
+            backend.error.set(Some(ErrorKind::ConnectionRefused));
+            backend.peer
+        });
+
+        assert!(
+            memory.event(memory.front_token, Ready::READABLE),
+            "a client that speaks does not end its session"
+        );
+        assert_eq!(memory.failures_of(refusing), 0, "nobody said so yet");
+
+        let refusal = Ready::READABLE | Ready::WRITABLE | Ready::HUP | Ready::ERROR;
+        assert!(
+            memory.event(memory.back_token(), refusal),
+            "there is another backend to call"
+        );
+        assert_eq!(memory.failures_of(refusing), 1);
+
+        assert!(memory.event(memory.back_token(), Ready::WRITABLE));
+        memory.with_backend(|backend| {
+            assert_ne!(backend.peer, refusing);
+            assert_eq!(backend.sent, b"ping");
+        });
     }
 
     /// A session dialed from a state that is not `Pipe` yet, plus everything

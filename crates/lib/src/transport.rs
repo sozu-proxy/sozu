@@ -418,6 +418,9 @@ pub(crate) struct MemoryTransport {
     pub(crate) room: usize,
     /// What was written to the peer.
     pub(crate) sent: Vec<u8>,
+    /// What went wrong. The next call is told, and it is forgotten, as in the
+    /// kernel. A read takes what arrived first.
+    pub(crate) error: std::cell::Cell<Option<ErrorKind>>,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) local: Option<SocketAddr>,
 }
@@ -434,6 +437,9 @@ impl Read for MemoryTransport {
 #[cfg(test)]
 impl Write for MemoryTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(error) = self.error.take() {
+            return Err(error.into());
+        }
         if self.room == 0 && !buf.is_empty() {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -483,6 +489,11 @@ impl Transport for MemoryTransport {
     }
 
     fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.arrived.is_empty()
+            && let Some(error) = self.error.take()
+        {
+            return Err(error.into());
+        }
         if self.arrived.is_empty() && !self.ended {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -494,7 +505,9 @@ impl Transport for MemoryTransport {
     }
 
     fn connect_outcome(&self) -> io::Result<bool> {
-        Ok(true)
+        self.error
+            .take()
+            .map_or(Ok(true), |error| Err(error.into()))
     }
 
     fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {

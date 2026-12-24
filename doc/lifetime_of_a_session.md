@@ -959,7 +959,10 @@ and an ERROR still closes at once.
    arms `Backend::retry_policy` (which keeps the backend out of selection for
    its back-off window) and counts `backend.connections.error`, then the
    connect is retried while the cluster's `max_connection_attempts` (5 by
-   default) lasts. A connect still unanswered when `connect_timeout`
+   default) lasts. What the client sends in the meantime waits in the session's
+   buffer: `TcpSession::hold_connecting_backend` keeps the session from writing
+   to a connecting socket, since that write could take the refusal and close the
+   session without a retry. A connect still unanswered when `connect_timeout`
    expires reaches the session through the backend timer alone, and
    `Server::timeout` runs no `ready` pass for TCP: `TcpSession::timeout`
    charges the backend itself with the same `TcpSession::fail_backend_connection`
