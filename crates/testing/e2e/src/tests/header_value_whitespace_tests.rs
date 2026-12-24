@@ -115,6 +115,7 @@ fn h1_status(front_address: SocketAddr, path: &str, header: Option<(&str, &[u8])
     tcp.set_read_timeout(Some(Duration::from_millis(100)))
         .expect("set read timeout");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
     let mut request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
     if let Some((name, value)) = header {
         request.extend_from_slice(name.as_bytes());

@@ -59,7 +59,7 @@ use super::{
 };
 use crate::{
     mock::{
-        aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
+        EVENT_BUDGET, aggregator::SimpleAggregator, async_backend::BackendHandle as AsyncBackend,
         h2_backend::H2Backend, raw_h2_response_backend::RawH2ResponseBackend,
         sync_backend::Backend as SyncBackend,
     },
@@ -1493,7 +1493,8 @@ fn setup_h1_front_with(
 }
 
 /// Read what the client connection holds until a read returns nothing once
-/// something arrived, within about one second.
+/// something arrived: ten reads at most, each within the read timeout that the
+/// caller gave the socket.
 fn drain_client(client: &mut TcpStream) -> String {
     let mut received = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -2067,9 +2068,9 @@ fn try_h2_backend_interim_response_reaches_the_client(h2_client: bool) -> State 
         backend.push_interim("103");
         backend.set_body_with_delay(b"hello".to_vec(), Duration::ZERO);
         let mut client = TcpStream::connect(front_addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // `drain_client` stops at the first silence, which must not be the time
+        // between the interim response and the final one.
+        client.set_read_timeout(Some(EVENT_BUDGET)).unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();

@@ -4315,6 +4315,8 @@ fn try_h1_unframed_request_has_no_body(front: UnframedFront, target: UnframedTar
                     rustls::ClientConnection::new(std::sync::Arc::new(tls_config), server_name)
                         .expect("TLS client connection");
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
+                super::h2_utils::finish_tls_handshake(&mut tls)
+                    .expect("the TLS handshake with sozu completes");
                 unframed_request_case(&label, method, target, &mut tls, &mut backends)
             }
         };

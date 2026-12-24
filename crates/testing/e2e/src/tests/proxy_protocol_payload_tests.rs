@@ -502,8 +502,8 @@ fn https_exchange(front_address: SocketAddr, header: &[u8], coalesced: bool) -> 
 
     let tcp = send(front_address, header, &client_hello, coalesced);
     let mut tls = rustls::StreamOwned::new(connection, tcp);
-    if tls
-        .write_all(&http_request())
+    if super::h2_utils::finish_tls_handshake(&mut tls)
+        .and_then(|()| tls.write_all(&http_request()))
         .and_then(|()| tls.flush())
         .is_err()
     {

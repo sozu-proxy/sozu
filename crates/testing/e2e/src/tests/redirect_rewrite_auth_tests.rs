@@ -2210,6 +2210,7 @@ pub fn try_silent_close_https_h1_keep_alive_writes_nothing() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(100)))
         .expect("set read timeout");
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     tls.write_all(http_request("GET", "/", "", "localhost").as_bytes())
         .expect("send the allowed request");

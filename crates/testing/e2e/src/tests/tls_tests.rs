@@ -2434,6 +2434,8 @@ fn try_wss_server_speaks_first_after_upgrade() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();
     tcp.set_write_timeout(Some(Duration::from_millis(500))).ok();
     let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls_stream)
+        .expect("the TLS handshake with sozu completes");
 
     let request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     if tls_stream.write_all(request.as_bytes()).is_err() {
@@ -2568,6 +2570,8 @@ fn try_wss_client_frame_after_upgrade_receives_pusher_pong() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();
     tcp.set_write_timeout(Some(Duration::from_millis(500))).ok();
     let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls_stream)
+        .expect("the TLS handshake with sozu completes");
 
     let request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     if tls_stream.write_all(request.as_bytes()).is_err() {
@@ -2739,6 +2743,8 @@ fn try_wss_backend_close_sends_tls_close_notify() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();
     tcp.set_write_timeout(Some(Duration::from_millis(500))).ok();
     let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls_stream)
+        .expect("the TLS handshake with sozu completes");
 
     let request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     tls_stream

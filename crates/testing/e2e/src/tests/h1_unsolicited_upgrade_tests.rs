@@ -198,15 +198,11 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
     let tcp = TcpStream::connect(front_address).expect("could not connect to sozu");
     tcp.set_write_timeout(Some(ARRIVAL))
         .expect("set write timeout");
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("set read timeout");
     match front {
-        Front::Http => {
-            tcp.set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("set read timeout");
-            Box::new(tcp)
-        }
+        Front::Http => Box::new(tcp),
         Front::Https => {
-            tcp.set_read_timeout(Some(ARRIVAL))
-                .expect("set read timeout");
             let mut config = crate::crypto::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(Verifier))
@@ -217,14 +213,8 @@ pub(super) fn connect_client(front: Front, front_address: SocketAddr) -> Box<dyn
             let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
                 .expect("the TLS client builds");
             let mut tls = rustls::StreamOwned::new(conn, tcp);
-            while tls.conn.is_handshaking() {
-                tls.conn
-                    .complete_io(&mut tls.sock)
-                    .expect("the TLS handshake with sozu completes");
-            }
-            tls.sock
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("set read timeout");
+            super::h2_utils::finish_tls_handshake(&mut tls)
+                .expect("the TLS handshake with sozu completes");
             Box::new(tls)
         }
     }

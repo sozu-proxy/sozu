@@ -8048,10 +8048,10 @@ fn try_h2_with_proxy_protocol_v2() -> State {
     let tcp = TcpStream::connect(front_addr).expect("could not connect");
     tcp.set_nodelay(true)
         .expect("set TCP_NODELAY on test socket");
-    // Use a short read timeout to prevent rustls StreamOwned::complete_io from
-    // blocking for seconds in read_tls after writes. The default 5s timeout
-    // causes the server's SETTINGS ACK timer to expire before the client's
-    // ACK actually reaches the server (complete_io writes then blocks in read).
+    // Use a short read timeout: `h2_handshake` acknowledges the server's
+    // SETTINGS once a read has timed out, so the ACK waits for that long, and
+    // the server closes the connection after 5 s without it. The TLS handshake
+    // has five seconds of its own, in `finish_tls_handshake`.
     tcp.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("set read timeout on test socket");
     tcp.set_write_timeout(Some(Duration::from_secs(5)))
@@ -8073,6 +8073,7 @@ fn try_h2_with_proxy_protocol_v2() -> State {
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(tls_config), server_name.to_owned()).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     // Perform H2 handshake
     h2_handshake(&mut tls);

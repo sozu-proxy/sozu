@@ -185,8 +185,8 @@ fn drain_gauge(worker: &mut Worker, name: &str) -> Option<u64> {
     }
 }
 
-/// Poll the drain gauge `name` until it reads `expected`, within `BUDGET`.
-fn gauge_reaches(worker: &mut Worker, name: &str, expected: u64) -> bool {
+/// Poll the gauge `name` until it reads `expected`, within `BUDGET`.
+pub(super) fn gauge_reaches(worker: &mut Worker, name: &str, expected: u64) -> bool {
     let deadline = Instant::now() + BUDGET;
     loop {
         let value = drain_gauge(worker, name);
@@ -833,6 +833,7 @@ fn try_wss_drain_until_the_client_closes() -> State {
     tcp.set_read_timeout(Some(Duration::from_millis(100))).ok();
     tcp.set_write_timeout(Some(Duration::from_millis(500))).ok();
     let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
 
     let upgraded = tls.write_all(UPGRADE_REQUEST.as_bytes()).is_ok()
         && tls.flush().is_ok()

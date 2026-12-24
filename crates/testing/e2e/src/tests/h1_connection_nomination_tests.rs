@@ -217,7 +217,9 @@ fn tls_client(front: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection
     let tcp = TcpStream::connect(front).expect("could not connect to sozu");
     tcp.set_read_timeout(Some(Duration::from_millis(100)))
         .expect("set read timeout");
-    rustls::StreamOwned::new(connection, tcp)
+    let mut tls = rustls::StreamOwned::new(connection, tcp);
+    super::h2_utils::finish_tls_handshake(&mut tls).expect("the TLS handshake with sozu completes");
+    tls
 }
 
 /// A backend that records the raw head of every request it accepts and

@@ -305,6 +305,10 @@ fn build_client_hello_no_sni(alpn: &[&[u8]]) -> Vec<u8> {
     buf
 }
 
+/// How long a client waits for an answer that must come, on a connection that
+/// Sōzu closes after it.
+const ANSWER_BUDGET: Duration = Duration::from_secs(5);
+
 /// Connect a raw TCP stream with short read/write timeouts, for tests
 /// that drive their own hand-built bytes rather than a `rustls` stream.
 fn raw_connect(addr: SocketAddr) -> TcpStream {
@@ -1123,12 +1127,15 @@ fn try_tcp_sni_reject_preread_timeout() -> State {
 
     let hello = build_client_hello("known.example.com", &[]);
     let partial_len = hello.len().min(10);
+    // Read before the connection starts the deadline, so that a late test thread
+    // does not shorten the measure. The timer of the worker can still fire up to
+    // 99 ms early (`crates/lib/src/timer.rs`), hence the lower bound of 800 ms.
+    let start = Instant::now();
     let mut stream = raw_connect(front_address);
     stream
         .write_all(&hello[..partial_len])
         .expect("write partial ClientHello");
 
-    let start = Instant::now();
     let closed = expect_closed_within(&mut stream, Duration::from_secs(4));
     let elapsed = start.elapsed();
 
@@ -1267,6 +1274,7 @@ fn try_tcp_sni_alpn_routes_by_client_preference() -> State {
     stream_h2
         .write_all(&hello_h2_pref)
         .expect("write h2-preferring ClientHello");
+    stream_h2.set_read_timeout(Some(ANSWER_BUDGET)).unwrap();
     let response_h2 = raw_read_all(&mut stream_h2);
 
     // Client offers ONLY http/1.1 -> no OneOf entry matches -> Any
@@ -1276,6 +1284,9 @@ fn try_tcp_sni_alpn_routes_by_client_preference() -> State {
     stream_catchall
         .write_all(&hello_h1_only)
         .expect("write http/1.1-only ClientHello");
+    stream_catchall
+        .set_read_timeout(Some(ANSWER_BUDGET))
+        .unwrap();
     let response_catchall = raw_read_all(&mut stream_catchall);
 
     let capture_h2 = handle_h2.join().expect("h2 backend thread panicked");

@@ -62,7 +62,7 @@ use crate::{
     tests::{State, repeat_until_error_or},
 };
 
-use super::tests::create_local_address;
+use super::{drain_tests::gauge_reaches, tests::create_local_address};
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -198,7 +198,9 @@ fn try_evict_on_queue_full_accepts_after_eviction() -> State {
         Some(s) => s,
         None => return State::Fail,
     };
-    thread::sleep(Duration::from_millis(150));
+    if !gauge_reaches(&mut worker, "client.connections", 2) {
+        return State::Fail;
+    }
 
     // Fresh client tries to admit. Without eviction this would either
     // time out in the accept queue or get refused; with the knob on,
@@ -330,7 +332,9 @@ fn try_evict_disabled_drops_overflow() -> State {
         Some(s) => s,
         None => return State::Fail,
     };
-    thread::sleep(Duration::from_millis(150));
+    if !gauge_reaches(&mut worker, "client.connections", 2) {
+        return State::Fail;
+    }
 
     // Fresh client. Without eviction the backend must NOT see a request
     // for at least the accept-queue-timeout window — sōzu either drops
