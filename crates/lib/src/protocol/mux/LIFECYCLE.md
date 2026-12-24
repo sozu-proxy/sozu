@@ -1614,14 +1614,16 @@ re-validates every delivery and puts an early one back — §7.6.
     pending on the connection, and the guards of §7.2 bound it.
 - Access-log discriminator: before each `set_default_answer` or
   `forcefully_terminate_answer`, the arm sets
-  `stream.context.access_log_message` to a stable token surfaced via
-  `Stream::generate_access_log` (`stream.rs`): `client_timeout` for the H1
+  `stream.context.access_log_message` to a stable token, which
+  `Stream::generate_access_log` (`stream.rs`) logs instead of the message of
+  its caller (`H1::Complete`, `H2::Complete`, `session close`), and which
+  `HttpContext::reset` clears for the next request: `client_timeout` for the H1
   `Idle` 408 arm (mux H2 `Idle` is silently ignored, not a timeout from the
   operator's view), and `client_timeout_during_response` for both the `Linked`
   504 arm and the `Linked` `forcefully_terminate_answer(InternalError)` arm. The
   503 arm in `StreamState::Link` (no backend resolved yet) is not a timeout and
-  leaves `access_log_message = None`. See `doc/configure.md` § "Access log
-  message field" for the full vocabulary.
+  leaves `access_log_message = None`. See `doc/configure.md` § "Access-log
+  `message` field on timeout" for the full vocabulary.
 - Silent close (sozu-proxy/sozu#767): a `RedirectPolicy::SilentClose`
   frontend makes `Router::route_from_request` (`router.rs`) answer
   `RetrieveClusterError::SilentClose` before any other policy, and the
@@ -1630,9 +1632,9 @@ re-validates every delivery and puts an early one back — §7.6.
   `forcefully_terminate_answer(Cancel)` with nothing queued — an H2 frontend
   resets that stream alone, an H1 frontend closes without writing — and emits
   the access log itself, status 444 and message `silent_close`, then resets
-  the stream's metrics. It does not go through `access_log_message`: every
-  later emission site passes its own message, which `Stream::generate_access_log`
-  prefers, and the reset metrics are what `Mux::close` and
+  the stream's metrics. It is not left to a later emission site: `Mux::close`
+  would log the response in error as a failed request (`http.errors`). The
+  reset metrics are what `Mux::close` and
   `ConnectionH2::try_recycle_server_stream` read as "already logged". Pinned
   by `a_silent_close_writes_nothing_and_logs_444_silent_close` (`answers.rs`)
   and `a_silent_close_frontend_refuses_without_an_answer_bound_or_clusterless`
@@ -1754,9 +1756,9 @@ deadlines are compared against `ConnectionH2.now` (§7.5):
   `stream.context.access_log_message = Some("backend_timeout")`; the "response
   in progress" `forcefully_terminate_answer(InternalError)` arm sets it to
   `Some("backend_response_timeout")`. Both tokens map the same
-  `MuxState::timeout` branch onto stable, HAProxy-aligned strings on the
-  access-log `message` field — see `doc/configure.md` § "Access log message
-  field".
+  `Mux::timeout_inner` branch onto stable, HAProxy-aligned strings on the
+  access-log `message` field — see `doc/configure.md` § "Access-log `message`
+  field on timeout".
 
 ### 7.4 Interaction order on a loaded connection
 
@@ -3024,8 +3026,15 @@ for its `close_notify`. Its metrics have no start any more, which is what
 `Mux::close` goes by, and `Mux::ready_inner` starts the service time of the
 streams that have one only. It did so for every open stream: each pass gave the
 logged request a start again, and the close logged it a second time as a
-`session close`, and counted its status twice. Pinned by
-`a_request_is_logged_once_when_its_session_lingers` (`mod.rs`). Each close for an
+`session close`, and counted its status twice. The read of a TLS connection that
+waits for its `close_notify` did so too: `ConnectionH1::poll_read_target` starts
+the request of an idle stream only. A request that Sōzu answers before a read
+started it, such as one that came behind another, gets its start from
+`set_default_answer` (`answers.rs`), and `Mux::close` logs it when the client does
+not take the answer. Pinned by
+`a_request_is_logged_once_when_its_session_lingers`,
+`a_request_answered_before_its_end_is_logged_once_while_close_notify_waits` and
+`a_request_whose_answer_is_not_taken_is_logged_once` (`mod.rs`). Each close for an
 incomplete request increments `http.close.request_incomplete`. Pinned by the
 e2e `test_h1_early_response_mid_content_length_upload`,
 `test_h1_early_response_mid_chunked_upload`,

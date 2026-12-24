@@ -752,14 +752,12 @@ impl Stream {
         let mut events: [Option<MetricEvent>; 2] = [None, None];
         let context = &self.context;
         let metric_incarnation = self.context.cluster_metrics_incarnation();
-        // Fall back to the per-stream timeout discriminator
-        // (`access_log_message`) when the caller did not supply an explicit
-        // `message`. The discriminator is set by `MuxState::timeout` before
-        // `set_default_answer` / `forcefully_terminate_answer` so the
-        // access log can distinguish a timeout-driven 408/504 from a
-        // backend-error 504. Caller-supplied `message` (e.g. parsing
-        // errors) takes precedence when both are present.
-        let message = message.or(context.access_log_message);
+        // `Mux::timeout_inner` (`crates/lib/src/protocol/mux/mod.rs`) names the
+        // timer that decided the outcome of this request. That name wins over
+        // the caller's message, which says where the stream was retired: a
+        // request answered 504 by a timer is retired by `H1::Complete` or
+        // `H2::Complete` like one its backend answered.
+        let message = context.access_log_message.or(message);
         // Pair the `http.active_requests` gauge `-1` with `request_counted`:
         // it must transition true -> false exactly once so a re-entry (H1
         // keep-alive, double access-log on the same stream) cannot
@@ -1658,6 +1656,33 @@ mod tests {
             None,
             None,
         );
+    }
+
+    /// The timer that ended a request is what its access log says, whatever
+    /// the caller passes; without one, the caller's message is logged.
+    ///
+    /// TO SEE THIS RED: in `Stream::generate_access_log`, prefer `message`
+    /// over `access_log_message`.
+    #[test]
+    fn the_timer_of_a_request_is_logged_before_the_message_of_the_caller() {
+        for (timer, expected) in [
+            (Some("backend_timeout"), " | backend_timeout"),
+            (None, " | H1::Complete"),
+        ] {
+            let output = crate::capture_test_logs(move || {
+                let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 2, 4096)));
+                let mut stream = test_stream(&pool);
+                stream.context.access_log_message = timer;
+                let _ = stream.generate_access_log(
+                    false,
+                    Some("H1::Complete"),
+                    Rc::new(RefCell::new(TestListener::new())),
+                    None,
+                    None,
+                );
+            });
+            assert!(output.contains(expected), "{expected}: {output}");
+        }
     }
 
     // ── The access log of an H2 request whose field block was refused ──

@@ -500,6 +500,12 @@
 
 - A `GET`, or any other idempotent request, that two backends in a row failed to answer could wait for its response until a timeout. The first of them closed the connection that Sōzu had kept open and was about to send the request on, and the second one took the request on a new connection, then closed it without an answer. Sōzu keeps a copy of the request it sends on a kept connection, to send it again when that connection turns out to be closed; the copy of the first attempt, empty, was still there, and Sōzu sent it to a third backend: nothing at all. The client gets its `502` at once, as for any request lost on a new connection.
 
+<!-- changelog-slot:http-answers-and-logs -->
+
+### Fixed
+
+- The access log names the timeout that ended an HTTP request. `doc/configure.md` lists `client_timeout`, `client_timeout_during_response`, `backend_timeout` and `backend_response_timeout` for the `message` of such a line, and none of them was ever logged: a request answered `408` or `504` by a timeout read `H1::Complete` or `H2::Complete`, like one that a backend answered, and a response cut by one read `session close` or `H2::Complete`. A log rule that finds timeouts with those messages and the status has to look for the four tokens instead. The documentation now also lists the messages of the requests that no timeout ended; it said that they had none.
+
 <!-- changelog-slot:replay-next-backend -->
 
 ### Fixed

@@ -5691,25 +5691,34 @@ event get the recovery side for free without polling
 
 #### Access-log `message` field on timeout
 
-When a session terminates on a timeout, Sōzu populates the access-log `message`
-field with a stable, structured token so dashboards and log-pipeline rules can
-attribute the outcome without inspecting the HTTP status. The vocabulary is
-closed (operator-visible API once shipped):
+When a timeout ends a request, the `message` field of its access log is a fixed
+token that names the timeout, so that dashboards and log rules can tell which
+side was late without reading the HTTP status:
 
-| Token                            | Trigger                                                                                                                                                                                                                                                                                                                                       | Status seen by client                      |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `client_timeout`                 | Frontend timer fired while waiting for the request to arrive (`StreamState::Idle` in the mux path, which serves both H1 and H2)                                                                                                                                                                                                   | `408 Request Timeout`                      |
-| `client_timeout_during_response` | Frontend timer fired while the request was linked to a backend that had not yet answered, including during connection failover before any backend accepted — ambiguous case where timeout responsibility should already have switched. Mapped to gateway-timeout for client clarity | `504 Gateway Timeout`                      |
-| `backend_timeout`                | Backend timer fired on an established backend connection before any response byte arrived — backend stuck pre-headers (a connection still being established fails over to another backend instead, see `max_connection_attempts`). The invariant-break arm (an idle stream on the backend side) collapses into the same token because the operator-visible cause is identical; the internal `error!` log keeps the diagnostic signal for sozu maintainers | `504 Gateway Timeout`                      |
-| `backend_response_timeout`       | Backend timer fired while the response body was streaming — partial response in flight. Mux replies with `RST_STREAM` (`H2Error::InternalError`); H1 forcibly closes the session because no default-answer can replace an in-flight response body                                                                                             | `RST_STREAM` (mux) / connection close (H1) |
+| Token                            | Trigger | Status seen by client |
+| -------------------------------- | ------- | --------------------- |
+| `client_timeout`                 | Frontend timer of an HTTP/1.1 connection that waits for a request: its head did not arrive whole within `request_timeout`, or a kept-alive connection sent nothing for `front_timeout`. An HTTP/2 connection that waits for a request is closed without an access log | `408 Request Timeout` |
+| `client_timeout_during_response` | Frontend timer while the request waits on a backend that has sent no response byte, including while the connections to the backends fail over; or while part of the response waits for a client that takes none of it | `504 Gateway Timeout`, or a cut response once it has started |
+| `backend_timeout`                | Backend timer on an established backend connection before any response byte arrived (a connection still being established fails over to another backend instead, see `max_connection_attempts`) | `504 Gateway Timeout` |
+| `backend_response_timeout`       | Backend timer after the response started. No answer can replace a response under way: HTTP/2 resets the stream with `RST_STREAM(INTERNAL_ERROR)`, HTTP/1.1 closes the connection | a cut response |
+| `H2::IdleTimeout`                | An HTTP/2 stream moved no byte in either direction for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
+| `H2::WindowStall`                | An HTTP/2 client kept its receive window closed on a response for `h2_stream_idle_timeout_seconds` | `RST_STREAM(CANCEL)` |
 
-Non-timeout default-answer paths (e.g. 503 from `Router::route_from_request`,
-401 from auth, 301 from redirects) leave the field as `None` and the access log
-emits `message: None` exactly as before. One non-timeout outcome carries its own token: a request
-refused by a `redirect = "silent_close"` frontend is logged with message
-`silent_close` and status `444`, a status that never reaches the wire (the
-client gets a closed connection or an `RST_STREAM(CANCEL)`). Sessions that complete normally are
-also unaffected.
+Every other HTTP request has a message too, which says how it ended:
+
+| Message                         | Meaning |
+| ------------------------------- | ------- |
+| `H1::Complete`, `H2::Complete`  | The response has been written, whether a backend sent it or Sōzu answered itself (301, 401, 404, 503...). Read the status to tell a success from a failure |
+| `H1::Upgrade`                   | The client has the `101` of an upgrade; the tunnel that follows logs its own line when it ends |
+| `H1::Interim`                   | The backend was lost behind an interim response (`1xx`), and the connection closes without a final one |
+| `H2::ResetFrame`                | The client reset the stream |
+| `H2::Reset`                     | Sōzu reset the stream, for a request it refuses for example |
+| `session close`                 | The client connection closed, or was closed, before the end of the response |
+| `silent_close`                  | A `redirect = "silent_close"` frontend refused the request. The status is `444`, which never reaches the wire: the client gets a closed connection or an `RST_STREAM(CANCEL)` |
+
+A TCP or WebSocket session that ends normally has no message; one that ends on
+an error or a timeout has a text that describes it, such as
+`backend socket timeout`.
 
 #### Backend health checks
 

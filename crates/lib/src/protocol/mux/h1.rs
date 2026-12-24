@@ -667,7 +667,11 @@ impl ConnectionH1 {
             self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
-        if stream.metrics.start.is_none() {
+        // An answered request that has no start left is logged already: over TLS,
+        // its connection still waits for `close_notify` to leave. What comes is
+        // the rest of it, and `Mux::log_and_recycle_open_streams`
+        // (`crates/lib/src/protocol/mux/mod.rs`) would log it again.
+        if stream.metrics.start.is_none() && stream.state == StreamState::Idle {
             stream.metrics.mark_request_start();
         }
         let kawa = stream.split(&self.position).rbuffer;

@@ -280,6 +280,13 @@ pub(crate) fn set_default_answer_with_retry_after(
     retry_after: Option<u32>,
 ) {
     let metric_incarnation = stream.context.cluster_metrics_incarnation();
+    // A request behind another one of its connection can be answered before a
+    // read gives it a start: refused as the parser reaches it, or never sent.
+    // `Mux::close` (`crates/lib/src/protocol/mux/mod.rs`) logs no stream without
+    // one, and the client may not take this answer.
+    if stream.metrics.start.is_none() {
+        stream.metrics.mark_request_start();
+    }
     let context = &mut stream.context;
     let kawa = &mut stream.back;
     kawa.clear();
@@ -464,13 +471,13 @@ pub(super) const SILENT_CLOSE_MESSAGE: &str = "silent_close";
 /// `ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`).
 ///
 /// The access log is emitted here, not left to the path that later retires
-/// the stream, because each of those paths (`Mux::close` in
-/// `crates/lib/src/protocol/mux/mod.rs`, `ConnectionH2::try_recycle_server_stream`
-/// in `crates/lib/src/protocol/mux/h2.rs`) passes its own message, which
-/// `Stream::generate_access_log` prefers over `access_log_message`. Resetting
-/// the metrics afterwards is what both of them read as "already logged". The
-/// line is not an error: the refusal is the frontend's configured policy, like
-/// a 401 or a redirect.
+/// the stream (`Mux::close` in `crates/lib/src/protocol/mux/mod.rs`,
+/// `ConnectionH2::try_recycle_server_stream` in
+/// `crates/lib/src/protocol/mux/h2.rs`), because `Mux::close` logs a response
+/// that ends in error as an error, and counts it in `http.errors`. This line is
+/// not one: the refusal is the frontend's configured policy, like a 401 or a
+/// redirect. Resetting the metrics afterwards is what both of them read as
+/// "already logged".
 #[must_use]
 pub(super) fn silent_close_answer<L>(
     stream: &mut Stream,

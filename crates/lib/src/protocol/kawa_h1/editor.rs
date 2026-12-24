@@ -908,16 +908,18 @@ pub struct HttpContext {
     /// Connection-scoped: `reset` keeps it. `None` until the first request
     /// is edited.
     pub(crate) forwarding_hop: Option<ForwardingHop>,
-    /// Stable, structured discriminator surfaced as the access-log
-    /// `message` field when the session terminates on a timeout. Set by
-    /// the `MuxState::timeout` handler
-    /// **before** the default-answer or `forcefully_terminate_answer`
-    /// path consumes it. The vocabulary is operator-visible API once
-    /// shipped — see the access-log section of `doc/configure.md` for
-    /// the full token list (`client_timeout`,
-    /// `client_timeout_during_response`, `backend_timeout`,
-    /// `backend_response_timeout`). `None` for non-timeout sessions, in
-    /// which case the access log emits `message: None` as before.
+    /// The timer that ended this request, logged as the `message` of its
+    /// access log. Set by `Mux::timeout_inner`
+    /// (`crates/lib/src/protocol/mux/mod.rs`) when it answers or cuts the
+    /// request, to one of `client_timeout`,
+    /// `client_timeout_during_response`, `backend_timeout` and
+    /// `backend_response_timeout`: operators match on them, see the
+    /// access-log section of `doc/configure.md`. `None` when no timer ended
+    /// the request: `Stream::generate_access_log`
+    /// (`crates/lib/src/protocol/mux/stream.rs`) then logs the message of its
+    /// caller, such as `H1::Complete`. Request-scoped: `reset` clears it, or
+    /// the next request of a connection that a 504 page keeps open would be
+    /// logged as timed out too.
     pub access_log_message: Option<&'static str>,
     /// The routed cluster has backends, but none could be selected for this
     /// request — every one failing its health check, backing off after
@@ -2756,6 +2758,7 @@ impl HttpContext {
         self.redirect_status = None;
         self.headers_response.clear();
         self.trailer_fields = 0;
+        self.access_log_message = None;
         self.backends_unavailable = false;
         // A stale `true` would let the next request's backend answer 101 to
         // a request that never asked for it, and a stale offer would let it
@@ -2789,6 +2792,7 @@ impl HttpContext {
                 && self.redirect_status.is_none()
                 && self.headers_response.is_empty()
                 && self.trailer_fields == 0
+                && self.access_log_message.is_none()
                 && !self.backends_unavailable
                 && !self.request_has_two_framings
                 && !self.response_has_two_framings
@@ -3215,6 +3219,20 @@ mod tests {
             "a request to a frontend that does not stick must not carry the \
              previous request's cookie, got {second:?}"
         );
+    }
+
+    /// The timer that ended a request is not carried into the next one: a 504
+    /// whose template leaves out `Connection: close` keeps the connection
+    /// open, and the request that follows it timed out nowhere.
+    ///
+    /// TO SEE THIS RED: drop `self.access_log_message = None` from
+    /// `HttpContext::reset`.
+    #[test]
+    fn reset_clears_the_timeout_of_the_previous_request() {
+        let mut ctx = make_context();
+        ctx.access_log_message = Some("backend_timeout");
+        ctx.reset(Ulid::generate());
+        assert_eq!(ctx.access_log_message, None);
     }
 
     // ── write_forwarded_for_by (RFC 7239 §6 IP-literal bracketing) ──────
