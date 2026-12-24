@@ -736,21 +736,29 @@ fn a_descriptor_closed_during_the_scan_is_scanned_again() {
     // time `read_link` reaches it, as the main's end of a finished `sozu
     // status` connection can be.
     let stop = Arc::new(AtomicBool::new(false));
+    let churning = Arc::new(AtomicBool::new(false));
     let churn = {
         let stop = Arc::clone(&stop);
+        let churning = Arc::clone(&churning);
         thread::spawn(move || {
             let mut pairs = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 drop(UnixStream::pair().expect("socket pair"));
                 pairs += 1;
+                churning.store(true, Ordering::Relaxed);
             }
             pairs
         })
     };
     let this_process = [("this test".to_owned(), std::process::id())];
     let scanned = std::panic::catch_unwind(|| {
-        for _ in 0..500 {
+        // On a loaded machine, 500 scans can be over before the thread has had its
+        // first turn.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut scans = 0;
+        while scans < 500 || (!churning.load(Ordering::Relaxed) && Instant::now() < deadline) {
             descriptors("self scan", &this_process);
+            scans += 1;
         }
     });
     stop.store(true, Ordering::Relaxed);
