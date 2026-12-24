@@ -16,11 +16,11 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | Family | Behaviours | Unit | E2E | Simulation | Without a test |
 |---|--:|--:|--:|--:|--:|
 | [Configuration file](#configuration-file) | 20 | 157 | 9 |  |  |
-| [Command protocol](#command-protocol) | 15 | 141 | 3 |  |  |
+| [Command protocol](#command-protocol) | 16 | 141 | 3 |  | 1 |
 | [Configuration state](#configuration-state) | 14 | 176 | 12 | 6 | 3 |
 | [Protected health-check headers](#protected-health-check-headers) | 9 | 180 | 3 |  |  |
-| [Main process](#main-process) | 22 | 232 | 32 |  | 2 |
-| [Hot upgrade](#hot-upgrade) | 8 | 106 | 40 |  | 1 |
+| [Main process](#main-process) | 24 | 232 | 32 |  | 4 |
+| [Hot upgrade](#hot-upgrade) | 9 | 106 | 40 |  | 2 |
 | [Command line](#command-line) | 9 | 49 | 13 |  |  |
 | [`sozu top`](#sozu-top) | 9 | 52 | 2 |  |  |
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1309 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1313 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -117,6 +117,7 @@ What travels on the command socket and between the main process and its workers.
 | A channel is frozen and restored with its pending bytes, and an invalid snapshot is refused<br><sub>`sozu_command_lib::channel::tests::channel_snapshot_*`</sub> | 7 |  |  |  |
 | Listeners cross processes as descriptors, in bounded batches, and close on error<br><sub>`sozu_command_lib::scm_socket::tests::*`</sub> | 19 |  |  |  |
 | Each verb keeps its wire tag, and an older worker refuses what it cannot honour<br><sub>`sozu_command_lib::request::tests::*`</sub> | 16 |  |  |  |
+| A client gets a refusal for a request that this version does not know, or that no client may send<br><sub>**Gap:** The initial state did not answer. `an_order_that_no_client_may_give_is_refused` came with the fix.</sub> |  |  |  |  |
 | Listener keys carry an optional interface and keep the bare address form<br><sub>`sozu_command_lib::listener_key::tests::*`</sub><br><sub>`crates/command/src/listener_key.rs::listener_interface_is_refused_off_linux`</sub> | 7 |  |  |  |
 | Certificates are named from their SAN, or from the CN without one<br><sub>`sozu_command_lib::certificate::tests::*`</sub> | 3 |  |  |  |
 | Basic-auth entries parse in both forms and are salted once<br><sub>`sozu_command_lib::basic_auth::tests::*`</sub> | 10 |  |  |  |
@@ -173,8 +174,10 @@ The supervisor: it validates a request, spreads it over the workers, gathers the
 | A mutation changes the saved state and the traffic together, for every kind of object<br><sub>`mutable_commands_runtime_e2e::*`</sub> |  | 24 |  |  |
 | A change no worker accepted is reverted; one acknowledgement keeps it<br><sub>`sozu::command::requests::rollback_predicate_tests::*`</sub><br><sub>`sozu::command::rollback::tests::*`</sub><br><sub>`sozu::command::server::tests::*unwind*`</sub><br><sub>`sozu::command::server::tests::stacked_unacknowledged_orders_*`</sub><br><sub>`sozu::command::server::tests::cancelling_*`</sub> | 21 |  |  |  |
 | The undo of an order leaves alone what a worker accepted since<br><sub>**Gap:** The initial state took back a listener although a worker had accepted a later order on it, and put back the frontend of a cluster that was gone. `a_listener_stands_once_a_worker_accepted_a_later_order_on_it` and `a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster` came with the fix.</sub> |  |  |  |  |
+| An order that is undone is undone on the workers that started with it too<br><sub>**Gap:** The initial state undid it for the main process only. `an_order_is_undone_on_the_worker_that_started_with_it` and `an_activation_is_undone_on_the_worker_made_to_listen_with_it` came with the fix.</sub> |  |  |  |  |
 | A gathered answer is a success only when every worker answered it<br><sub>`sozu::command::requests::query_clusters_completion_tests::*`</sub><br><sub>`sozu::command::requests::close_sessions_outcome_tests::*`</sub><br><sub>`sozu::command::requests::replayed_runtime_order_tests::*`</sub><br><sub>`sozu::command::requests::mutating_verb_policy_tests::*`</sub><br><sub>`sozu::command::server::tests::only_the_destination_worker_can_answer_*`</sub><br><sub>`sozu::command::server::tests::handle_finishing_task_*`</sub><br><sub>`sozu::command::server::tests::a_request_that_cannot_be_queued_*`</sub><br><sub>`sozu::command::server::tests::reversible_ops_*`</sub><br><sub>`soft_stop_waits_for_drain_e2e::*`</sub> | 22 | 1 |  |  |
 | An order ends as soon as no worker is left to answer it<br><sub>**Gap:** The initial state waited for the deadline of the orders sent to a worker that failed while it started, and for ever at the end of a worker upgrade that had nobody left to ask. `the_orders_of_a_worker_fenced_before_its_close_is_read_fail_at_once` and `a_task_that_waits_for_nobody_ends_without_an_event` came with the fix.</sub> |  |  |  |  |
+| The failure of an order says how many workers did not answer in time<br><sub>**Gap:** The initial state only told what the others had answered. `a_client_is_told_how_many_workers_did_not_answer_in_time` came with the fix.</sub> |  |  |  |  |
 | Certificates are found by domain, with the wildcard and expiration rules of the workers<br><sub>`sozu::command::requests::certificate_domain_filter_tests::*`</sub> | 9 |  |  |  |
 | A reload with a probe port and a Unix backend swapping converges<br><sub>`sozu::command::requests::health_check_port_transition_tests::*`</sub> | 4 |  |  |  |
 | A state file is private, replaced and not rewritten, and never written through a link<br><sub>`sozu::command::requests::save_state_file_tests::*`</sub> | 6 |  |  |  |
@@ -203,6 +206,7 @@ Replacing a worker, or the main process itself, without closing a listener or lo
 | Listeners are handed over in batches, reconciled when a batch is late or wrong<br><sub>`sozu::command::server::tests::listener_*`</sub><br><sub>`sozu::command::server::tests::candidate_preparation_*`</sub><br><sub>`sozu::command::upgrade::tests::*handoff*`</sub><br><sub>`sozu::command::upgrade::tests::legacy_reconciliation_*`</sub><br><sub>`sozu::command::upgrade::tests::dropping_staged_*`</sub><br><sub>`sozu_lib::server::scm_listener_handoff_tests::*`</sub><br><sub>`upgrade_fd_inheritance_e2e::*`</sub> | 18 | 5 |  |  |
 | The main process is replaced with its clients, tasks, routes and pending bytes<br><sub>`sozu::command::server::tests::hub_snapshot_*`</sub><br><sub>`sozu::command::server::tests::re*tored_*`</sub><br><sub>`sozu::command::server::tests::retained_*`</sub><br><sub>`sozu::command::server::tests::prepare_from_upgrade_data_*`</sub><br><sub>`sozu::command::server::tests::inherited_*`</sub><br><sub>`sozu::command::server::tests::worker_exit_handle_*`</sub><br><sub>`sozu::command::server::tests::main_upgrade_*`</sub><br><sub>`sozu::command::sessions::tests::*worker*`</sub><br><sub>`sozu::command::sessions::tests::main_upgrade_*`</sub><br><sub>`sozu::command::requests::upgrade_task_snapshot_tests::*`</sub><br><sub>`sozu::command::upgrade::tests::*`</sub><br><sub>`main_upgrade_notify_e2e::*`</sub><br><sub>`upgrade_keeps_draining_worker_e2e::*`</sub> | 41 | 2 |  |  |
 | The main process sleeps while the workers that an upgrade replaced exit<br><sub>**Gap:** The initial state kept a core busy until each one had exited. `the_loop_sleeps_while_a_worker_that_closed_its_channel_exits` came with the fix.</sub> |  |  |  |  |
+| The orders in flight are undone newest first after the main process was replaced too<br><sub>**Gap:** The initial state undid each one on its own, the oldest first. `unanswered_orders_are_undone_newest_first_across_an_upgrade` and `an_order_of_an_older_main_process_is_undone_on_its_own` came with the fix.</sub> |  |  |  |  |
 | The snapshot is bounded, authenticated by its frame, and wiped on both sides<br><sub>`sozu::upgrade::tests::*`</sub><br><sub>`main_upgrade_v3_memory_e2e::*`</sub> | 10 | 10 |  |  |
 | A candidate that refuses, dies or is stopped leaves the old main process in charge<br><sub>`main_upgrade_transfer_rejection_e2e::*`</sub><br><sub>`upgrade_pid_file_failure_e2e::*`</sub><br><sub>`sozu::command::server::tests::precommit_sigterm_*`</sub> | 1 | 5 |  |  |
 | Upgrading from a published version keeps the traffic, or refuses with it intact<br><sub>`main_upgrade_compatibility_matrix_e2e::*`</sub><br><sub>`crates/bin/tests/main_upgrade_compatibility_matrix_e2e.rs::*`</sub><br><sub>`sozu::command::server::tests::legacy_*`</sub><br><sub>`sozu::command::sessions::tests::legacy_*`</sub> | 6 | 7 |  |  |
