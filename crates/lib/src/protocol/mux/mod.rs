@@ -186,6 +186,7 @@ pub(crate) use crate::protocol::mux::answers::{
 };
 use crate::protocol::mux::connection::{EndpointClient, EndpointServer};
 pub(crate) use crate::protocol::mux::shared::drain_tls_close_notify;
+use crate::protocol::mux::shared::{holds_bytes_behind_interim_head, holds_whole_response};
 pub use crate::protocol::mux::{
     answers::terminate_default_answer,
     buffer_source::{BufferSource, PoolBufferSource},
@@ -3856,7 +3857,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                                 ids.iter().any(|&stream_id| {
                                                     let stream = &self.context.streams[stream_id];
                                                     !stream.back_received_end_of_stream
-                                                        && !stream.back.is_terminated()
+                                                        && !holds_whole_response(&stream.back)
                                                 })
                                             },
                                         );
@@ -4697,7 +4698,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             // without the terminated/error half, a response
                             // still waiting on its backend took this arm and
                             // was cut, silently (sozu-proxy/sozu#1906).
-                        } else if self.context.streams[stream_id].back.is_terminated()
+                        } else if holds_whole_response(&self.context.streams[stream_id].back)
                             || self.context.streams[stream_id].back.is_error()
                         {
                             // Response is terminated/error but not fully written to frontend.
@@ -4868,14 +4869,13 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 // This stream is linked to the backend that timedout
                 // The backend's own response is whole, or failed: it owes
                 // this stream nothing more.
-                let settled = self.context.streams[stream_id].back.is_terminated()
+                let settled = holds_whole_response(&self.context.streams[stream_id].back)
                     || self.context.streams[stream_id].back.is_error();
+                let stream = &self.context.streams[stream_id];
                 if !settled
-                    && self.context.streams[stream_id].back.consumed
-                    && response_waits_on_client(
-                        &self.context.streams[stream_id],
-                        front_pending_write,
-                    )
+                    && (holds_bytes_behind_interim_head(&stream.back)
+                        || (stream.back.consumed
+                            && response_waits_on_client(stream, front_pending_write)))
                 {
                     // Sōzu holds response bytes the client has not taken, so
                     // it stopped reading this backend itself: the backend is
@@ -5201,6 +5201,11 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             // never armed it, so such a linger runs to its own deadline.
             return false;
         }
+        // The write pass keeps a stream whose response is complete until the
+        // client ends its request. A drain does not wait for the rest of an
+        // upload the backend took and answered, but it does for the one a
+        // response still depends on: marked before that response is complete,
+        // the stream refused the client's next DATA as STREAM_CLOSED.
         if matches!(self.frontend, Connection::H2(_)) && self.frontend.is_draining() {
             for stream in &mut self.context.streams {
                 if stream.front_received_end_of_stream {
@@ -5209,7 +5214,10 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 if !matches!(stream.state, StreamState::Linked(_) | StreamState::Unlinked) {
                     continue;
                 }
-                if stream.front.consumed
+                let answered = stream.back.is_completed()
+                    && (holds_whole_response(&stream.back) || stream.back.is_error());
+                if answered
+                    && stream.front.consumed
                     && stream.front.storage.is_empty()
                     && stream.front.is_completed()
                 {

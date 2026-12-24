@@ -49,7 +49,7 @@ use crate::{
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
             LINGER_MAX_BYTES, Linger, LingerRead, drain_discard, drain_tls_close_notify,
-            end_stream_decision,
+            h2_end_stream_decision, reopen_behind_interim_head,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -698,12 +698,12 @@ pub struct H2ByteAccounting {
 enum BackendResponseContent {
     /// The response may carry content: the payload is forwarded.
     Forwarded,
-    /// A response to HEAD, which SHOULD NOT carry content (RFC 9110
-    /// §9.3.2): the payload is discarded.
+    /// A response to HEAD (RFC 9110 §9.3.2): the payload is discarded.
     Discarded,
-    /// A 204 or a 304, which cannot carry content (RFC 9110 §15.3.5,
-    /// §15.4.5): a payload resets the backend stream.
+    /// A 204 or a 304 (RFC 9110 §15.3.5, §15.4.5): a payload is an error.
     Forbidden,
+    /// The final head has not come (RFC 9113 §8.1): any DATA is an error.
+    Premature,
 }
 
 pub struct ConnectionH2 {
@@ -2372,17 +2372,17 @@ impl ConnectionH2 {
                     // than stream existence: on Position::Client the stream is
                     // created when we send the request to the backend, so the
                     // initial backend response HEADERS legitimately arrives on
-                    // an existing stream. Similarly, 1xx→final transitions on
-                    // either side may yield multiple HEADERS frames before the
-                    // body begins (kawa clears back to initial / terminated on
-                    // 1xx; neither is main_phase). Only HEADERS arriving once
-                    // the read side has transitioned to Body/Chunks parsing —
-                    // i.e. after headers were fully consumed and body framing
-                    // is in progress — may be a trailer.
+                    // an existing stream. Similarly, a response may follow any
+                    // number of 1xx ones: its HEADERS then finds an initial
+                    // kawa, or the interim head the client has not taken yet,
+                    // which is main_phase though no body follows it. Only
+                    // HEADERS arriving once the read side is in a body or past
+                    // it may be a trailer.
                     let read_in_body = if self.position.is_server() {
                         stream.front.is_main_phase()
                     } else {
                         stream.back.is_main_phase()
+                            && !super::shared::holds_interim_head(&stream.back)
                     };
                     //
                     // RFC 9113 §8.1.1: such a message is malformed, a stream
@@ -3538,7 +3538,9 @@ impl ConnectionH2 {
                         return H2WriteTarget::Done(MuxResult::Continue);
                     }
                     self.stream_table.set_expect_write(None);
-                    if (kawa.is_terminated() || kawa.is_error())
+                    // An error is a RST_STREAM the scheduler pass below still owes.
+                    let rst_owed = !self.stream_table.rst_sent_contains(stream_id);
+                    if (kawa.is_terminated() || (kawa.is_error() && !rst_owed))
                         && kawa.is_completed()
                         && !Self::handle_1xx_reset(kawa, stream_state, endpoint)
                     {
@@ -3555,11 +3557,9 @@ impl ConnectionH2 {
                             client_rtt,
                             server_rtt,
                         ) {
-                            // Remove the recycled stream from the connection maps
-                            // before endpoint.end_stream() can trigger teardown.
-                            // Otherwise session close can observe a stale `Recycle`
-                            // entry in self.streams and mis-handle the connection as
-                            // if it still had an active H2 stream.
+                            // Before endpoint.end_stream(), whose teardown would
+                            // otherwise find a stale `Recycle` entry in self.streams
+                            // and take it for an active H2 stream.
                             self.remove_dead_stream(dead_id, global_stream_id);
                             if let Some(token) = token {
                                 remove_backend_stream(
@@ -4236,8 +4236,8 @@ impl ConnectionH2 {
 
     /// After forwarding a 1xx informational response (100 Continue, 103 Early
     /// Hints), reset the back buffer and re-enable backend readable so the
-    /// final response can arrive on the same stream. Returns true if the
-    /// response was 1xx.
+    /// final response can arrive on the same stream. Returns whether it did: not
+    /// for another response, nor behind a 1xx in error, whose stream ends.
     fn handle_1xx_reset<E: Endpoint>(
         kawa: &mut GenericHttpStream,
         stream_state: StreamState,
@@ -4247,7 +4247,7 @@ impl ConnectionH2 {
             kawa.detached.status_line,
             kawa::StatusLine::Response { code, .. } if (100..200).contains(&code)
         );
-        if !is_1xx {
+        if !is_1xx || !kawa.is_terminated() {
             return false;
         }
         debug!(
@@ -6885,10 +6885,12 @@ impl ConnectionH2 {
         // RFC 9113 §5.2: padding counts against flow-control windows.
         let wire_len = wire_payload_len as usize;
         let cl_exempt = self.content_length_exempt(&stream.context);
-        let content = if self.position.is_client() {
-            Self::backend_response_content(&stream.context)
-        } else {
+        let content = if !self.position.is_client() {
             BackendResponseContent::Forwarded
+        } else if super::shared::awaits_final_head(&stream.back) {
+            BackendResponseContent::Premature
+        } else {
+            Self::backend_response_content(&stream.context)
         };
 
         // Extract declared content-length and update position-aware data counter
@@ -6918,15 +6920,13 @@ impl ConnectionH2 {
             self.queue_window_update(0, increment);
         }
 
-        // RFC 9110 §15.3.5, §15.4.5, RFC 9113 §8.1.1: a 204 or a 304 cannot
-        // contain content, so DATA carrying a payload makes it malformed:
-        // reset the backend stream before the payload is queued, so it never
-        // reaches the client (an H1 client would read it as the start of the
-        // next response). `content_length_exempt` skips the length checks
-        // below for these responses, so they would not catch it. A response
-        // to HEAD only SHOULD NOT carry content (RFC 9110 §9.3.2): its payload
-        // is discarded below instead.
-        if content == BackendResponseContent::Forbidden && content_len > 0 {
+        // RFC 9110 §15.3.5, §15.4.5, RFC 9113 §8.1.1: a payload on a 204 or a
+        // 304 is malformed, and so is DATA before the final head: the stream is
+        // reset and the client, which would take it for a response, gets none
+        // of it. One on a response to HEAD (RFC 9110 §9.3.2) is discarded below.
+        if content == BackendResponseContent::Premature
+            || (content == BackendResponseContent::Forbidden && content_len > 0)
+        {
             error!(
                 "{} DATA with a {}-byte payload on a {:?} response (RFC 9110 §6.4.1)",
                 log_context!(self),
@@ -7363,7 +7363,7 @@ impl ConnectionH2 {
         };
         let stream = &mut context.streams[global_stream_id];
         let parts = &mut stream.split(&self.position);
-        let was_initial = parts.rbuffer.is_initial();
+        let was_initial = reopen_behind_interim_head(parts.rbuffer) || parts.rbuffer.is_initial();
         let elide_x_real_ip = parts.context.elide_x_real_ip;
         let (header_events, status) = pkawa::handle_header(
             self.hpack.decoder_mut(),
@@ -8803,7 +8803,7 @@ impl ConnectionH2 {
             Position::Server => {
                 let stream = &mut context.streams[stream_gid];
                 let answers_rc = stream.answers.clone();
-                match end_stream_decision(stream) {
+                match h2_end_stream_decision(stream) {
                     EndStreamAction::ForwardTerminated => {
                         #[cfg(debug_assertions)]
                         context
@@ -15016,6 +15016,47 @@ pub(super) mod tests {
             DEFAULT_INITIAL_WINDOW_SIZE as i32,
             "the connection window is back where it was before the prepare"
         );
+    }
+
+    /// A response that fails while its stream is parked ends the stream with a
+    /// RST_STREAM, as one that fails on any other stream does: the peer has
+    /// part of it and waits for the rest. An interim head cut in the middle of
+    /// its frame is parked like any other, and is no exception: in error, it is
+    /// not reopened for a response that will not come.
+    ///
+    /// TO SEE THIS RED: in the `H2WritePhase::Resume` arm of
+    /// `ConnectionH2::poll_write_target`, retire the stream for `kawa.is_error()`
+    /// whatever `rst_owed` says: the `200` ends with no frame. Drop
+    /// `!kawa.is_terminated()` from `ConnectionH2::handle_1xx_reset` too, and
+    /// neither ends.
+    #[test]
+    fn a_response_that_fails_on_a_parked_stream_is_reset() {
+        for status in [200, 103] {
+            let (mut connection, mut context, mut router, first, _third) =
+                park_a_window_sized_body_on_stream_1(1000);
+            let back = &mut context.streams[first].back;
+            assert!(back.consumed, "premise: the peer has part of the response");
+            if let kawa::StatusLine::Response { code, .. } = &mut back.detached.status_line {
+                *code = status;
+            }
+            crate::protocol::mux::answers::forcefully_terminate_answer(
+                &mut context.streams[first],
+                &mut connection.core.readiness,
+                H2Error::InternalError,
+            );
+            connection.socket.budget = usize::MAX;
+            drive_both_ways(&mut connection, &mut context, &mut router);
+            let resets = peer_frames(&connection.socket.wire)
+                .unwrap()
+                .iter()
+                .filter(|(kind, _, id, _)| *kind == 3 && *id == 1)
+                .count();
+            assert_eq!(resets, 1, "one RST_STREAM ends the cut {status}");
+            assert!(
+                !connection.core.stream_table.streams().contains_key(&1),
+                "and the stream of the cut {status} is retired behind it"
+            );
+        }
     }
 
     /// The peer grows the connection window to 2^31-1 while stream 1's

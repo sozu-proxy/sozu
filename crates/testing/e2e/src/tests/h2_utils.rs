@@ -1222,10 +1222,20 @@ pub(crate) fn setup_h2_test_with_large_bodies(
 /// Setup HTTPS listener with TLS and a cluster, but do NOT add backends.
 /// The caller is responsible for adding backends and calling `worker.read_to_last()`.
 pub(crate) fn setup_h2_listener_only(name: &str) -> (Worker, u16, SocketAddress) {
+    setup_h2_listener_with(name, |_| ())
+}
+
+/// As [`setup_h2_listener_only`], where `configure` gets the listening socket
+/// before the worker does: what it sets there, each accepted socket inherits.
+pub(crate) fn setup_h2_listener_with(
+    name: &str,
+    configure: impl FnOnce(std::os::fd::RawFd),
+) -> (Worker, u16, SocketAddress) {
     let front_port = provide_port();
     let front_address = SocketAddress::new_v4(127, 0, 0, 1, front_port);
 
     let (config, listeners, state) = Worker::empty_https_config(front_address.clone().into());
+    configure(listeners.tls[0].1);
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
 
     worker.send_proxy_request_type(RequestType::AddHttpsListener(

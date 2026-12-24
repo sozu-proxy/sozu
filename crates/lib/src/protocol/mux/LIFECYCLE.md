@@ -2294,8 +2294,13 @@ shutdown or listener reload. It:
    already-draining path, which never reaches `graceful_goaway`. Without that
    unconditional refresh a silent draining session would freeze `now` at its
    last `ready()` pass and the budget would never expire.
-4. Marks `front_received_end_of_stream` on streams whose request is already
-   complete and consumed.
+4. Marks `front_received_end_of_stream` on streams whose response is complete
+   and written, and whose request, forwarded so far, may still be uploading:
+   the backend answered it, and nobody waits for the rest. A stream whose
+   response is still to come is not marked: the next DATA frame would find a
+   half-closed stream and be refused with RST_STREAM(STREAM_CLOSED), and the
+   upload cut in the middle of the drain. Pinned by
+   `test_a_drain_lets_a_slow_h2_upload_finish`.
 5. Returns `true` when no `Linked` or non-quiesced `Unlinked` streams remain,
    and, on an H2 frontend, no peer header block is in progress and no stream
    awaits its link (`StreamState::Link`) — invariant 31.
@@ -2466,6 +2471,66 @@ pass as well, counting its status bucket each time. Pinned by
 `a_deferred_tls_close_after_an_interim_response_logs_the_request_once`
 (`h1.rs`).
 
+**An interim head is a terminated message, not a response.**
+`kawa::Kawa::is_terminated` holds for a queued 1xx, so whoever asks whether the
+response is over asks `shared::holds_whole_response`, which excludes one:
+
+- `ConnectionH1::end_stream` pools a backend connection only after the final
+  response. Pooled behind an interim head, the connection still owed that
+  response, which then answered the next request of the session.
+- `ConnectionH1::writable` takes the `closing-context` exit a drain asks for
+  behind the final response, not behind an interim head whose stream is still
+  linked.
+- `Mux::timeout_inner` counts a stream whose backend sent only an interim head
+  as still waiting for it, and passive detection as one the backend owes a
+  response.
+- `ConnectionH2::end_stream` decides for an H2 frontend through
+  `shared::h2_end_stream_decision`. The connection stays open, so the stream
+  itself must end: with a 502 that replaces the head when none of it has left,
+  with RST_STREAM otherwise.
+
+An H2 backend is read while the client holds an interim head back, since its
+connection carries other streams, so the final HEADERS can arrive first.
+`ConnectionH2::handle_header_state` does not take it for a trailer block, and
+`shared::reopen_behind_interim_head` makes room for it: behind the interim head
+when that one is already encoded for the client, in its place otherwise. A
+further interim head is dropped the same way rather than refused: its block is
+decoded all the same, which keeps the HPACK table of the connection in step.
+The bytes of a dropped head stay in the buffer until the encoded one leaves, so
+a backend that sends many long ones behind a stalled client can still have its
+final head refused for lack of room. When that final head is refused behind one
+the client has part of, `shared::end_stream_decision` resets the stream rather
+than write a 502 in the middle of a head. DATA in place of the final head is
+malformed (RFC 9113 §8.1): `ConnectionH2::handle_data_frame` resets the backend
+stream before it queues a byte, which an HTTP/1.1 client would have read as the
+start of a response.
+
+A response that fails while its head is parked behind an exhausted window ends
+with RST_STREAM. The arm of `ConnectionH2::poll_write_target` that resumes the
+parked stream leaves its end to the scheduler arm, which emits the frame:
+retired as soon as its last bytes had left, the stream ended with neither
+END_STREAM nor RST_STREAM and the client waited for ever. `ConnectionH2::handle_1xx_reset` reopens a stream behind a
+1xx only when that head is whole, so that a failed one ends the same way.
+
+An H1 backend is not read ahead: kawa parses nothing past the interim head, so
+what the backend sent behind it, which may be the whole response, waits in the
+buffer (`shared::holds_bytes_behind_interim_head`). It keeps the backend from
+being closed when it hangs up (`Connection::has_buffer_pressure`) and from
+being timed out: the client is what the stream waits for. An interim head that
+is itself cut short keeps nothing, since only the backend can finish it. Those
+bytes may fill the buffer. Once the interim head has left, nothing else moves
+them, and no room is left to read what follows: `ConnectionH1::readable` shifts
+them to the start of the buffer before it reads.
+
+Pinned by `an_interim_head_is_not_a_whole_response`,
+`a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
+`bytes_behind_an_interim_head_are_held_until_it_leaves` (`shared.rs`),
+`a_response_that_fails_on_a_parked_stream_is_reset` (`h2.rs`),
+`no_answer_is_written_inside_an_interim_head` (`stream.rs`),
+`test_h2_backend_data_after_an_interim_head_is_a_502`
+(`crates/testing/e2e/src/tests/h2_security_header_injection.rs`) and
+`crates/testing/e2e/src/tests/interim_response_tests.rs`.
+
 **Neither connection outlives a response that completed before its request**
 (sozu-proxy/sozu#1721). A backend may answer early — a 413 or a 401 on an
 upload — while the client is still sending the body, and so may a default
@@ -2629,7 +2694,8 @@ backend sent no `content-length`. A 1xx is interim: like kawa's H1 parser,
 the final response follows on the same stream once the frontend has written
 it (`ConnectionH2::handle_1xx_reset` on an H2 frontend). A 204, a 304 or a
 response to HEAD whose HEADERS frame carries END_STREAM is complete there, like
-any message that ends its stream. Without END_STREAM, a 204, a
+any message that ends its stream; one that would end it on a 1xx is malformed
+(RFC 9113 §8.1) and refused as a stream error. Without END_STREAM, a 204, a
 304, a response to HEAD or any other response whose `content-length` is 0
 stays open (`ParsingPhase::Body`) until the backend ends its
 stream with an empty DATA frame or a trailer HEADERS frame (RFC 9113 §8.1):

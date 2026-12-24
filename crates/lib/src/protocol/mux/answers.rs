@@ -334,6 +334,9 @@ pub(crate) fn set_default_answer_with_retry_after(
     // The template's resolved status may differ from the requested code
     // when a fallback template is selected (e.g. unknown status).
     context.status = Some(resolved_status);
+    // The reason phrase, if any, came with a response this answer replaces: a
+    // 502 sent in place of an unsent 103 was logged as `502 Early Hints`.
+    context.reason = None;
     stream.state = StreamState::Unlinked;
     readiness.arm_writable();
     incr!(names::h2::SIGNAL_WRITABLE_REARMED_DEFAULT_ANSWER);
@@ -517,6 +520,20 @@ mod tests {
             "set_default_answer must pair the insert with signal_pending_write so \
              ET epoll sees WRITABLE on the event side: {readiness:?}"
         );
+    }
+
+    /// The answer replaces a response the client never got, its reason phrase
+    /// included: the access log names the answer alone.
+    #[test]
+    fn a_default_answer_forgets_the_reason_of_the_response_it_replaces() {
+        let (_pool, mut stream) = make_stream();
+        stream.context.status = Some(103);
+        stream.context.reason = Some("Early Hints".into());
+        let answers = HttpAnswers::new(&std::collections::BTreeMap::new())
+            .expect("HttpAnswers::new with empty map must succeed");
+        set_default_answer(&mut stream, &mut Readiness::new(), 502, &answers);
+        assert_eq!(stream.context.status, Some(502));
+        assert_eq!(stream.context.reason, None);
     }
 
     /// Every status a `redirect = answer` frontend may answer with renders

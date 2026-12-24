@@ -917,8 +917,51 @@ where
     Ok(invalid_headers)
 }
 
+/// Decode a HEADERS field block into `kawa`: the head of a message when
+/// `kawa` is in its initial phase, its trailers otherwise.
+///
+/// A refused head leaves no block behind. Its status line may never have been
+/// set, and an H1 frontend writes while an interim head is still queued in
+/// front of the refused one (`shared::reopen_behind_interim_head`,
+/// `crates/lib/src/protocol/mux/shared.rs`): the blocks left would reach a
+/// converter that has no way to write them.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_header<C>(
+    decoder: &mut crate::protocol::mux::hpack::Decoder,
+    prioriser: &mut Prioriser,
+    stream_id: StreamId,
+    kawa: &mut GenericHttpStream,
+    input: &[u8],
+    end_stream: bool,
+    callbacks: &mut C,
+    max_header_list_size: u32,
+    max_header_fields: u32,
+    elide_x_real_ip: bool,
+) -> (Vec<MetricEvent>, Result<(), (H2Error, bool)>)
+where
+    C: ParserCallbacks<Checkout>,
+{
+    let is_head = kawa.is_initial();
+    let (events, status) = decode_field_block(
+        decoder,
+        prioriser,
+        stream_id,
+        kawa,
+        input,
+        end_stream,
+        callbacks,
+        max_header_list_size,
+        max_header_fields,
+        elide_x_real_ip,
+    );
+    if is_head && status.is_err() {
+        kawa.blocks.clear();
+    }
+    (events, status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_field_block<C>(
     decoder: &mut crate::protocol::mux::hpack::Decoder,
     prioriser: &mut Prioriser,
     stream_id: StreamId,
@@ -1387,6 +1430,17 @@ where
                 metric_reject(RejectReason::InvalidStatus, &mut events);
                 return (events, Err((H2Error::ProtocolError, false)));
             }
+            // RFC 9113 §8.1: a HEADERS frame with END_STREAM that carries an
+            // informational status is malformed. Forwarded, it left the client
+            // waiting for a response the backend had already given up on.
+            if end_stream && (100..200).contains(&code) {
+                error!(
+                    "{} END_STREAM on an informational response (RFC 9113 §8.1)",
+                    log_module_context!()
+                );
+                metric_reject(RejectReason::InvalidStatus, &mut events);
+                return (events, Err((H2Error::ProtocolError, false)));
+            }
             // Past the validity gate, :status was exactly three ASCII digits
             // (the in-loop guard rejected anything else), so the decimal `code`
             // is in 100..=999 and `status` is a stored, non-empty slice.
@@ -1657,14 +1711,15 @@ pub fn handle_trailer(
     // change. The elision below covers x-real-ip unconditionally so
     // the listener flag is no longer a gate for trailer-side defence.
     let _ = elide_x_real_ip;
-    if !end_stream {
-        return Err((H2Error::ProtocolError, false));
-    }
     // Where the trailer fields start, for the end-of-body marker queued in
     // front of them once the block is accepted.
     let first_trailer_block = kawa.blocks.len();
     let max_header_fields = max_header_fields as usize;
-    let mut invalid_trailers = false;
+    // A trailer block ends the stream (RFC 9113 §8.1). One that does not is
+    // refused below, once decoded: the refusal costs the stream only, and the
+    // connection's later blocks refer to the entries this one adds to the
+    // HPACK table (RFC 9113 §4.3).
+    let mut invalid_trailers = !end_stream;
     let mut budget_exceeded = false;
     let mut field_limit_exceeded = false;
     let mut field_count: usize = 0;
@@ -3278,6 +3333,112 @@ mod tests {
             try_decode_response_headers(&mut pool, &[(b":status", b"103")], false),
             Ok(())
         );
+    }
+
+    /// RFC 9113 §8.1: an interim response never ends the stream, so a 1xx
+    /// that carries END_STREAM is malformed, a stream error (PROTOCOL_ERROR).
+    ///
+    /// TO SEE THIS RED: drop the check of `end_stream` on a 1xx in
+    /// `handle_header`.
+    #[test]
+    fn an_interim_response_that_ends_the_stream_is_a_stream_protocol_error() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for status in [&b"100"[..], b"102", b"103", b"199"] {
+            for (end_stream, expected) in [
+                (false, Ok(())),
+                (true, Err((H2Error::ProtocolError, false))),
+            ] {
+                assert_eq!(
+                    try_decode_response_headers(&mut pool, &[(b":status", status)], end_stream),
+                    expected,
+                    "{} end_stream={end_stream}",
+                    String::from_utf8_lossy(status)
+                );
+            }
+        }
+    }
+
+    /// Hand `block` to [`handle_header`] as a frame of a backend response.
+    fn decode_response_block(
+        decoder: &mut crate::protocol::mux::hpack::Decoder,
+        kawa: &mut GenericHttpStream,
+        block: &[u8],
+        end_stream: bool,
+    ) -> Result<(), (H2Error, bool)> {
+        handle_header(
+            decoder,
+            &mut Prioriser::default(),
+            1,
+            kawa,
+            block,
+            end_stream,
+            &mut kawa::h1::NoCallbacks,
+            65_536,
+            100,
+            false,
+        )
+        .1
+    }
+
+    /// An H1 frontend may write while an interim head is still queued in front
+    /// of a refused one. The blocks of the latter reached its converter with
+    /// no status line, which it cannot write: the worker panicked.
+    #[test]
+    fn a_refused_head_leaves_no_block_behind() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        for (block, end_stream, expected) in [
+            (
+                &b"\x88\xff\xff\xff\xff\xff\xff"[..],
+                false,
+                (H2Error::CompressionError, true),
+            ),
+            (b"\x08\x03abc", false, (H2Error::ProtocolError, false)),
+            (b"\x08\x03103", true, (H2Error::ProtocolError, false)),
+            (b"\x88\x0f\x0d\x015", true, (H2Error::ProtocolError, false)),
+        ] {
+            let mut kawa =
+                GenericHttpStream::new(Kind::Response, kawa::Buffer::new(pool.checkout().unwrap()));
+            let mut decoder = crate::protocol::mux::hpack::Decoder::new();
+            assert_eq!(
+                decode_response_block(&mut decoder, &mut kawa, block, end_stream),
+                Err(expected),
+                "{block:x?}"
+            );
+            assert!(kawa.blocks.is_empty(), "{block:x?}");
+            kawa.prepare(&mut kawa::h1::BlockConverter);
+            assert!(kawa.out.is_empty(), "{block:x?}");
+        }
+    }
+
+    /// RFC 9113 §4.3: a trailer block refused because it does not end the
+    /// stream is decoded all the same. The connection outlives the stream,
+    /// and its next blocks name the entries this one added.
+    ///
+    /// TO SEE THIS RED: refuse the block at the top of `handle_trailer`.
+    #[test]
+    fn a_trailer_block_that_does_not_end_the_stream_is_decoded_before_it_is_refused() {
+        let mut pool = crate::pool::Pool::with_capacity(2, 2, 4096);
+        let mut decoder = crate::protocol::mux::hpack::Decoder::new();
+        let mut kawa = make_generic_kawa(&mut pool, Kind::Response);
+        assert_eq!(
+            decode_response_block(&mut decoder, &mut kawa, b"\x88", false),
+            Ok(())
+        );
+        assert_eq!(
+            decode_response_block(&mut decoder, &mut kawa, b"\x40\x03x-a\x01b", false),
+            Err((H2Error::ProtocolError, false))
+        );
+        // `x-a: b`, by the index it took in the dynamic table.
+        let mut next = make_generic_kawa(&mut pool, Kind::Response);
+        assert_eq!(
+            decode_response_block(&mut decoder, &mut next, b"\x88\xbe", true),
+            Ok(())
+        );
+        let buf = next.storage.buffer();
+        assert!(next.blocks.iter().any(|block| matches!(
+            block,
+            Block::Header(Pair { key, val }) if key.data(buf) == b"x-a" && val.data(buf) == b"b"
+        )));
     }
 
     #[test]
