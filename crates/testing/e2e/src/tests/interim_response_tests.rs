@@ -520,6 +520,84 @@ fn test_a_large_response_sent_with_an_interim_one_is_forwarded() {
     );
 }
 
+/// Two messages share Sōzu's buffer, a small one and a head that fits it alone
+/// but not with the first one in front, and that head comes in two parts: the
+/// room the first message leaves is used for the second part.
+///
+/// `response`: a 103 and the response behind it. Otherwise two requests of
+/// one client, the second sent before the answer to the first.
+///
+/// TO SEE THIS RED: in `ConnectionH1::readable`
+/// (`crates/lib/src/protocol/mux/h1.rs`), shift the buffer in the `is_initial`
+/// phase only: the head has started, nothing makes room for its end, and the
+/// client gets the answer of a timeout.
+fn try_a_head_uses_the_room_of_the_message_before_it(response: bool) -> State {
+    let (mut worker, mut backend, front) = setup_http("INTERIM-SPLIT-HEAD");
+    let small = "a".repeat(4_000);
+    let large = "b".repeat(14_000);
+    let mut client = Client::new("INTERIM-SPLIT-HEAD", front, "");
+    client.connect();
+    let mut checks = Vec::new();
+    if response {
+        client.set_request("GET /hinted HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        client.send();
+        let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/hinted", BUDGET);
+        checks.push(("the backend got the request", asked));
+        send(
+            &mut backend,
+            0,
+            format!("HTTP/1.1 103 Early Hints\r\nLink: {small}\r\n\r\nHTTP/1.1 200 OK\r\nX-A: "),
+        );
+        thread::sleep(SETTLE);
+        send(
+            &mut backend,
+            0,
+            format!("{large}\r\nContent-Length: 4\r\n\r\npong"),
+        );
+    } else {
+        client.set_request(format!(
+            "GET /first HTTP/1.1\r\nHost: localhost\r\nX-A: {small}\r\n\r\nGET /second HTTP/1.1\r\nX-A: "
+        ));
+        client.send();
+        let asked = accept(&mut backend, 0) && receive(&mut backend, 0, "/first", BUDGET);
+        checks.push(("the backend got the first request", asked));
+        send(&mut backend, 0, "HTTP/1.1 204 No Content\r\n\r\n");
+        let first = read_until(&mut client, "\r\n\r\n");
+        checks.push(("it was answered", first.starts_with("HTTP/1.1 204 ")));
+        client.set_request(format!("{large}\r\nHost: localhost\r\n\r\n"));
+        client.send();
+        let asked = receive(&mut backend, 0, "/second", BUDGET);
+        checks.push(("the backend got the second request", asked));
+        send(
+            &mut backend,
+            0,
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong",
+        );
+    }
+    let received = read_until(&mut client, "\r\n\r\npong");
+    checks.push((
+        "the client got the last response",
+        received.contains("HTTP/1.1 200 OK\r\n") && received.ends_with("\r\n\r\npong"),
+    ));
+    worker.hard_stop();
+    finish_stopped(worker, "a head read in two parts behind a message", &checks)
+}
+
+#[test]
+fn test_a_head_uses_the_room_of_the_message_before_it() {
+    for response in [true, false] {
+        assert_eq!(
+            repeat_until_error_or(
+                2,
+                "H1->H1: a head in two parts, behind a message of the same buffer",
+                || try_a_head_uses_the_room_of_the_message_before_it(response)
+            ),
+            State::Success,
+            "response: {response}"
+        );
+    }
+}
+
 /// Make the sockets `listener` accepts hold a few kilobytes of what Sōzu
 /// writes, where the kernel would let them grow to megabytes.
 fn shrink_send_buffer(listener: RawFd) {
@@ -602,12 +680,10 @@ fn test_a_response_cut_while_its_client_is_stalled_is_reset() {
     );
 }
 
-/// The final response of an HTTP/2 backend arrives while its 103 is still
-/// waiting for the client, a second interim response behind it: it is a
-/// response, not a malformed trailer block.
-fn try_a_response_behind_an_unsent_interim_one_is_accepted(body: Option<&str>) -> State {
-    let (mut worker, front_port, front_address) = setup_h2_listener_only("INTERIM-H2-BACK");
-    let front: SocketAddr = ([127, 0, 0, 1], front_port).into();
+/// A client whose `/large` is served by the first backend, everything else by
+/// the second one, over HTTP/2.
+fn setup_h2_backend(name: &str) -> (Worker, SocketAddr, SyncBackend, RawH2ResponseBackend) {
+    let (mut worker, front_port, front_address) = setup_h2_listener_only(name);
     let [large, back] = [create_local_address(), create_local_address()];
     worker.send_proxy_request_type(RequestType::AddCluster(Cluster {
         http2: Some(true),
@@ -630,6 +706,24 @@ fn try_a_response_behind_an_unsent_interim_one_is_accepted(body: Option<&str>) -
     let mut large = SyncBackend::new("LARGE", large, "");
     large.connect();
     let backend = RawH2ResponseBackend::new(back);
+    (worker, ([127, 0, 0, 1], front_port).into(), large, backend)
+}
+
+/// Until Sōzu has read the heads `backend` answers its first request with.
+fn wait_for_the_heads(backend: &RawH2ResponseBackend) {
+    let deadline = Instant::now() + BUDGET;
+    while backend.connections_received() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The mock backend reads for this long before it answers.
+    thread::sleep(Duration::from_secs(1));
+}
+
+/// The final response of an HTTP/2 backend arrives while its 103 is still
+/// waiting for the client, a second interim response behind it: it is a
+/// response, not a malformed trailer block.
+fn try_a_response_behind_an_unsent_interim_one_is_accepted(body: Option<&str>) -> State {
+    let (worker, front, mut large, backend) = setup_h2_backend("INTERIM-H2-BACK");
     backend.push_interim("103");
     backend.push_interim("102");
     match body {
@@ -639,12 +733,7 @@ fn try_a_response_behind_an_unsent_interim_one_is_accepted(body: Option<&str>) -
 
     let mut client = StalledClient::new(front, &mut large, "/large");
     client.write(H2Frame::headers(3, request(GET, "/"), true, true));
-    let deadline = Instant::now() + BUDGET;
-    while backend.connections_received() == 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    // The mock backend reads for this long before it answers.
-    thread::sleep(Duration::from_secs(1));
+    wait_for_the_heads(&backend);
 
     let status = if body.is_some() { 200 } else { 204 };
     let answered = |frames: &[RawFrame]| {
@@ -675,6 +764,46 @@ fn test_a_response_behind_an_unsent_interim_one_is_accepted() {
             "body: {body:?}"
         );
     }
+}
+
+/// An HTTP/2 backend sends a 103 behind a 100 the client has not read yet, and
+/// waits for the body the client keeps until it gets that 100: the 103 does
+/// not take its place.
+fn try_a_continue_outlives_the_interim_response_behind_it() -> State {
+    let (worker, front, mut large, backend) = setup_h2_backend("INTERIM-CONTINUE");
+    backend.push_interim("100");
+    backend.push_interim("103");
+    // The response comes long after the client reads again.
+    backend.set_no_head(true);
+    backend.set_body_with_delay("late", BUDGET);
+
+    let mut client = StalledClient::new(front, &mut large, "/large");
+    client.write(H2Frame::headers(3, request(POST, "/"), true, false));
+    wait_for_the_heads(&backend);
+
+    let continued = |frames: &[RawFrame]| stream_status_matches(frames, 3, 100);
+    let hinted = |frames: &[RawFrame]| stream_status_matches(frames, 3, 103);
+    let frames = client.resume(&|frames| continued(frames) || hinted(frames));
+    finish(
+        worker,
+        "a 100 behind which a 103 came",
+        &[
+            ("a backend was asked", backend.connections_received() == 1),
+            ("the client can send its body", continued(&frames)),
+        ],
+    )
+}
+
+#[test]
+fn test_a_continue_outlives_the_interim_response_behind_it() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H2: a 103 read while the 100 before it is queued",
+            try_a_continue_outlives_the_interim_response_behind_it
+        ),
+        State::Success
+    );
 }
 
 /// A soft stop lets the requests in flight finish. An interim response that

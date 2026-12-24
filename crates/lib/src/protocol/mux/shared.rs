@@ -347,7 +347,9 @@ pub(super) fn holds_bytes_behind_interim_head<T: AsBuffer>(kawa: &kawa::Kawa<T>)
 /// An interim head already encoded for the client stays queued, and the
 /// response is encoded behind it. One that is not is dropped: `kawa` holds a
 /// single status line, and a client about to receive the response needs no
-/// interim one (RFC 9110 §15.2). The two can be there together, when a second
+/// interim one (RFC 9110 §15.2). When what follows is not the response but
+/// another interim head, a dropped `100 Continue` comes back in its place
+/// ([`requeue_continue`]). The two can be there together, when a second
 /// interim head came behind the first. Both converters encode a head whole,
 /// so `blocks` never holds the rest of a head `out` starts.
 pub(super) fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut kawa::Kawa<T>) -> bool {
@@ -373,6 +375,48 @@ pub(super) fn reopen_behind_interim_head<T: AsBuffer>(kawa: &mut kawa::Kawa<T>) 
         "a reopened response waits for its status line with no block queued"
     );
     true
+}
+
+/// Whether `kawa` holds a `100 Continue` the client has nothing of yet, not
+/// even encoded.
+///
+/// It is the one interim head a client may wait for, before it sends the body
+/// its backend waits for in turn (RFC 9110 §10.1.1), so no other interim head
+/// may take its place: see [`requeue_continue`].
+pub(super) fn holds_unencoded_continue<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> bool {
+    kawa.is_terminated()
+        && !kawa.blocks.is_empty()
+        && matches!(
+            kawa.detached.status_line,
+            kawa::StatusLine::Response { code: 100, .. }
+        )
+}
+
+/// Put a `100 Continue` back in place of the interim head `kawa` holds, which
+/// took the place of one ([`holds_unencoded_continue`]).
+///
+/// A 100 says nothing but its status, so nothing had to be kept of the first.
+pub(super) fn requeue_continue<T: AsBuffer>(kawa: &mut kawa::Kawa<T>) {
+    let reopened = reopen_behind_interim_head(kawa);
+    debug_assert!(reopened, "a 100 takes the place of an interim head only");
+    kawa.detached.status_line = kawa::StatusLine::Response {
+        version: kawa::Version::V20,
+        code: 100,
+        status: kawa::Store::Static(b"100"),
+        reason: kawa::Store::Static(b"Continue"),
+    };
+    kawa.push_block(kawa::Block::StatusLine);
+    kawa.push_block(kawa::Block::Flags(kawa::Flags {
+        end_body: false,
+        end_chunk: false,
+        end_header: true,
+        end_stream: false,
+    }));
+    kawa.parsing_phase = kawa::ParsingPhase::Terminated;
+    debug_assert!(
+        holds_unencoded_continue(kawa),
+        "the client is still to get its 100"
+    );
 }
 
 /// Run the response header edits routing stashed for this request on the
@@ -592,8 +636,8 @@ pub(super) fn end_of_headers_index<T: AsBuffer>(kawa: &kawa::Kawa<T>) -> Option<
 mod tests {
     use super::{
         apply_response_header_edits, awaits_final_head, edit_response_head,
-        holds_bytes_behind_interim_head, holds_interim_head, holds_whole_response,
-        reopen_behind_interim_head,
+        holds_bytes_behind_interim_head, holds_interim_head, holds_unencoded_continue,
+        holds_whole_response, reopen_behind_interim_head, requeue_continue,
     };
     use crate::protocol::http::editor::{HeaderEditMode, HeaderEditSnapshot};
     use kawa::{
@@ -751,6 +795,40 @@ mod tests {
         assert!(!reopen_behind_interim_head(&mut kawa), "no head at all");
         parse_into(&mut kawa, "HTTP/1.1 103 Early Hints\r\nLink: ");
         assert!(!reopen_behind_interim_head(&mut kawa), "a head in parts");
+    }
+
+    /// A client may wait for a 100 before it sends its body, and for no other
+    /// interim head: one that is not encoded yet takes the place of the head
+    /// that dropped it, behind what is already on its way.
+    #[test]
+    fn a_continue_outlives_the_interim_heads_behind_it() {
+        const CONTINUE: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+        for encoded in [false, true] {
+            let mut buf = [0; 256];
+            let mut kawa = make_kawa(&mut buf);
+            if encoded {
+                parse_into(&mut kawa, EARLY_HINTS);
+                assert!(!holds_unencoded_continue(&kawa), "a 103 can be dropped");
+                assert_eq!(queued(&mut kawa), EARLY_HINTS);
+                assert!(reopen_behind_interim_head(&mut kawa));
+            }
+            parse_into(&mut kawa, CONTINUE);
+            assert!(holds_unencoded_continue(&kawa));
+            for _ in 0..2 {
+                assert!(reopen_behind_interim_head(&mut kawa));
+                assert!(!holds_unencoded_continue(&kawa));
+                parse_into(&mut kawa, EARLY_HINTS);
+                requeue_continue(&mut kawa);
+                assert!(holds_unencoded_continue(&kawa) && holds_interim_head(&kawa));
+            }
+            let on_its_way = if encoded { EARLY_HINTS } else { "" };
+            assert_eq!(queued(&mut kawa), format!("{on_its_way}{CONTINUE}"));
+            assert!(!holds_unencoded_continue(&kawa), "it is on its way too");
+        }
+        let mut buf = [0; 256];
+        let mut kawa = make_kawa(&mut buf);
+        parse_into(&mut kawa, NO_CONTENT);
+        assert!(!holds_unencoded_continue(&kawa));
     }
 
     /// What an H1 backend sends behind an interim head waits in the buffer:
