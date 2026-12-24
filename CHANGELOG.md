@@ -181,6 +181,12 @@
 
 - A WebSocket (`ws` or `wss`) begins also when its client is slow to take the `101`. When the client had no room for all of it yet, Sōzu let the backend go if it left in the meantime, if its `back_timeout` elapsed, or if the `front_timeout` of the client did while it went on reading. The client then got a whole `101` with nobody behind it: its connection closed, and what the backend had said was lost. The simulation of a WebSocket session found it.
 
+<!-- changelog-slot:refused-handshake-alert -->
+
+### Fixed
+
+- A client whose TLS handshake Sōzu refuses reads why. Sōzu closed the connection without sending the alert that rustls had ready, so the client could only report an unexpected end of stream, whether it had offered an old version of TLS, no cipher, group or ALPN protocol that the listener takes, or a certificate that the listener does not trust. RFC 8446 asks for this alert, and RFC 7301 requires it for ALPN.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed

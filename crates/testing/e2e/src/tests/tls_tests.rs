@@ -19,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::{
+    AlertDescription,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
 use sozu_command_lib::{
     config::ListenerBuilder,
     proto::command::{
@@ -3512,6 +3515,80 @@ fn test_mtls_policy_patch_applies_to_new_handshakes() {
             3,
             "TLS mTLS: a client auth policy patch decides the next handshakes of a running listener",
             try_mtls_policy_patch_applies_to_new_handshakes,
+        ),
+        State::Success,
+    );
+}
+
+/// Offer `alpn` to the listener without a client certificate, and return the
+/// alert that ends the connection, or how it ended without one.
+fn refusal_alert(front_port: u16, alpn: &[u8]) -> Result<AlertDescription, String> {
+    let mut tls_config = crate::crypto::client_config_builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Verifier))
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![alpn.to_vec()];
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut client = rustls::ClientConnection::new(Arc::new(tls_config), server_name).unwrap();
+
+    let address: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tcp =
+        TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect to sozu");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    loop {
+        match client.complete_io(&mut tcp) {
+            Ok((0, 0)) => return Err("the stream ended without an alert".to_owned()),
+            // A TLS 1.3 client is done before the server has judged it: read on.
+            Ok(_) => {}
+            Err(e) => {
+                return match e.get_ref().and_then(|e| e.downcast_ref()) {
+                    Some(rustls::Error::AlertReceived(alert)) => Ok(*alert),
+                    _ => Err(e.to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// A client that a listener refuses reads the fatal alert that says why (RFC
+/// 8446 section 6.2), which RFC 7301 section 3.2 requires when they have no ALPN
+/// protocol in common. Sōzu closed the connection without a word, and the client
+/// could only report an unexpected end of stream.
+fn try_refused_handshake_ends_with_its_alert() -> State {
+    let listener =
+        MtlsListener::start("TLS-REFUSAL-ALERT", ClientAuthMode::ClientAuthRequired, &[]);
+    let refusals = [
+        // Refused from its ClientHello.
+        (
+            b"spdy/3".as_slice(),
+            AlertDescription::NoApplicationProtocol,
+        ),
+        // Refused from its last flight, where its certificate should be.
+        (
+            b"http/1.1".as_slice(),
+            AlertDescription::CertificateRequired,
+        ),
+    ]
+    .map(|(alpn, expected)| (refusal_alert(listener.front_port, alpn), Ok(expected)));
+    let requests_received = listener.stop();
+
+    println!("refusals={refusals:?} requests_received={requests_received}");
+    let all_told = refusals.iter().all(|(read, expected)| read == expected);
+    if all_told && requests_received == 0 {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_refused_handshake_ends_with_its_alert() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "TLS: a client that the listener refuses reads the alert that says why",
+            try_refused_handshake_ends_with_its_alert,
         ),
         State::Success,
     );

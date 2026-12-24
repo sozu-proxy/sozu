@@ -179,8 +179,8 @@ fn handshake_read<R: Read>(
     Ok(())
 }
 
-/// One `write_tls` of [`TlsHandshake::writable`], generic over the transport
-/// so tests can interrupt it.
+/// One `write_tls` of the handshake, generic over the transport so tests can
+/// interrupt it.
 ///
 /// A write the kernel interrupted (`EINTR`) is retried at once, as
 /// `flush_tls` (`crates/lib/src/socket.rs`) does after the handshake: it says nothing
@@ -190,12 +190,21 @@ fn handshake_write<W: Write>(
     session: &mut ServerConnection,
     stream: &mut W,
 ) -> std::io::Result<usize> {
-    loop {
+    let written = loop {
         match session.write_tls(stream) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             written => break written,
         }
+    };
+    if let Err(e) = &written
+        && matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        )
+    {
+        incr!(names::rustls::WRITE_RESET);
     }
+    written
 }
 
 pub enum TlsState {
@@ -327,10 +336,7 @@ impl<S: Read + Write> TlsHandshake<S> {
                 );
                 return SessionResult::Close;
             }
-            Err(HandshakeReadFault::ProcessPackets(e)) => {
-                self.log_handshake_error(&e);
-                return SessionResult::Close;
-            }
+            Err(HandshakeReadFault::ProcessPackets(e)) => return self.refuse(&e),
         }
 
         // Handshake completion is monotonic: a handshake that had already
@@ -424,12 +430,6 @@ impl<S: Read + Write> TlsHandshake<S> {
                             can_write = false
                         }
                         _ => {
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-                            ) {
-                                incr!(names::rustls::WRITE_RESET);
-                            }
                             error!(
                                 "{} Could not perform handshake: {:?}",
                                 log_context!(self),
@@ -441,8 +441,7 @@ impl<S: Read + Write> TlsHandshake<S> {
                 }
 
                 if let Err(e) = self.session.process_new_packets() {
-                    self.log_handshake_error(&e);
-                    return SessionResult::Close;
+                    return self.refuse(&e);
                 }
             }
 
@@ -498,6 +497,24 @@ impl<S: Read + Write> TlsHandshake<S> {
             }
             SessionResult::Upgrade
         }
+    }
+
+    /// Close a handshake that rustls refuses, and tell the client why.
+    ///
+    /// rustls queues a fatal alert with most of its errors. RFC 8446 §6.2 asks
+    /// for it, and RFC 7301 §3.2 requires the one that answers an ALPN offer
+    /// with no protocol in common. Nothing writes to the client after this, so
+    /// the alert goes out here, behind what is left of an earlier flight. It
+    /// gets one write, which waits for no room: a client that reads nothing
+    /// must not keep its session open.
+    fn refuse(&mut self, err: &RustlsError) -> SessionResult {
+        self.log_handshake_error(err);
+        if self.session.wants_write()
+            && let Err(e) = handshake_write(&mut self.session, &mut self.stream)
+        {
+            debug!("{} Could not send the alert: {:?}", log_context!(self), e);
+        }
+        SessionResult::Close
     }
 
     pub fn log_context(&self) -> LogContext<'_> {
@@ -1053,6 +1070,69 @@ mod tests {
             client.wants_write(),
             "the client got the whole server flight and answers it"
         );
+    }
+
+    /// A client that rustls refuses is told why. It read the end of the stream
+    /// and nothing else, whatever it had done wrong. The alert waits for no
+    /// room: a client that reads nothing is closed at once all the same.
+    ///
+    /// TO SEE THIS RED: drop the `handshake_write` from `TlsHandshake::refuse`.
+    #[test]
+    fn a_refused_client_is_told_why() {
+        use crate::{socket::rustls_read_tests::fresh_pair, transport::MemoryTransport};
+
+        const ROOM: usize = 1 << 16;
+        // Which flight of the client is damaged, and how.
+        type Damage = fn(&mut Vec<u8>);
+        let not_a_record: Damage = |hello| hello[0] = b'G';
+        let wrong_tag: Damage = |finished| *finished.last_mut().expect("a record") ^= 1;
+        let cases = [
+            (0, not_a_record, AlertDescription::DecodeError),
+            (1, wrong_tag, AlertDescription::BadRecordMac),
+        ];
+
+        for (good_flights, damage, alert) in cases {
+            for room in [ROOM, 0] {
+                let (server, mut client) = fresh_pair(Vec::new());
+                let mut handshake = TlsHandshake::new(
+                    TimeoutContainer::new_empty(std::time::Duration::from_secs(10)),
+                    server,
+                    MemoryTransport {
+                        room: ROOM,
+                        ..Default::default()
+                    },
+                    Token(7),
+                    Ulid::generate(),
+                    None,
+                );
+                for _ in 0..good_flights {
+                    handshake.stream.arrived.extend(flight(&mut client));
+                    assert_eq!(handshake.readable(), SessionResult::Continue);
+                    assert_eq!(handshake.writable(), SessionResult::Continue);
+                    deliver(&mut client, &std::mem::take(&mut handshake.stream.sent));
+                }
+
+                let mut damaged = flight(&mut client);
+                damage(&mut damaged);
+                handshake.stream.arrived.extend(damaged);
+                handshake.stream.room = room;
+                assert_eq!(handshake.readable(), SessionResult::Close);
+
+                let mut sent = &handshake.stream.sent[..];
+                if room == 0 {
+                    assert!(sent.is_empty(), "there was no room for {alert:?}");
+                    continue;
+                }
+                client
+                    .read_tls(&mut sent)
+                    .expect("the client must read what was sent");
+                let told = client
+                    .process_new_packets()
+                    .expect_err("the client must learn that it is refused");
+                assert_eq!(told, RustlsError::AlertReceived(alert));
+                assert!(sent.is_empty(), "nothing comes behind the alert");
+            }
+        }
     }
 
     /// A client sends `hello_len` bytes of its ClientHello, then its FIN, and
