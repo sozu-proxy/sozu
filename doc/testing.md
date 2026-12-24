@@ -267,7 +267,7 @@ Notes:
   rest of the e2e suite still runs. CI skips it in the per-cell pipeline (`--skip
   tests::fuzz_tests::`) and runs real fuzzing in the dedicated `fuzz` job
   (nightly toolchain, 300 s per target in every full run, §3), which runs the
-  four targets two by two, including `fuzz_tcp_clienthello` (see §6). A fifth
+  four targets at the same time, `fuzz_tcp_clienthello` included (see §6). A fifth
   target, `fuzz_command_channel` (the command-channel IPC framing, see §6), is
   not yet wired into either the wrapper or the CI job -- that wiring is
   proposed, not added, alongside this target's introduction.
@@ -881,7 +881,7 @@ cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz fuzz_command_channel
 **CI.** The dedicated `fuzz` job (`.github/workflows/ci.yml`; nightly
 toolchain — cargo-fuzz requires it) installs `cargo-fuzz` and runs all four
 *originally-wired* targets — `fuzz_frame_parser`, `fuzz_hpack_decoder`,
-`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — for 300 s each in every full run (§3),
+`fuzz_udp_flow`, and `fuzz_tcp_clienthello` — at the same time, for 300 s each, in every full run (§3),
 uploading any crash artefacts from `crates/testing/fuzz/artifacts/`. The per-cell pipeline
 skips the e2e `fuzz_tests` wrapper to avoid rebuilding the fuzz crate under
 every crypto-provider cache; the wrapper's 10 s smoke runs (§2),

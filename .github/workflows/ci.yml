@@ -1052,21 +1052,13 @@ jobs:
   # │ Group C — dedicated fuzz job (nightly toolchain, real fuzzing)│
   # └──────────────────────────────────────────────────────────────┘
   fuzz:
-    name: Fuzz (${{ matrix.part }}, nightly)
+    name: Fuzz (nightly)
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.tests != 'none' && needs.plan.outputs.tests != 'short' }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'clever-sozu' }}
     timeout-minutes: 30
-    # Two machines rather than one: in a single job the four targets took 26
-    # minutes, longer than any cell, and a merge waits for the longest job.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: H2
-            targets: fuzz_frame_parser fuzz_hpack_decoder
-          - part: UDP and TCP
-            targets: fuzz_udp_flow fuzz_tcp_clienthello
+    env:
+      TARGETS: fuzz_frame_parser fuzz_hpack_decoder fuzz_udp_flow fuzz_tcp_clienthello
     steps:
       - name: Install system dependencies
         if: runner.environment == 'github-hosted'
@@ -1088,27 +1080,47 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --locked
 
-      # Budget: 2 × 300 s of fuzzing, plus 4 min 30 s for the first
-      # `cargo +nightly fuzz run` to build the proxy with the sanitizer and a
-      # few seconds for the second. cargo-fuzz writes crash artefacts to
-      # `crates/testing/fuzz/artifacts/<target>/`, picked up by the upload step.
+      # The first target builds the proxy with the sanitizer, about 4 min 30 s;
+      # each of the others adds a few seconds.
+      - name: Build the targets
+        run: |
+          for target in $TARGETS; do
+            cargo +nightly fuzz build --fuzz-dir crates/testing/fuzz "$target"
+          done
+
+      # A target keeps one CPU busy, so the four run at the same time: one
+      # after the other they took 20 minutes, more than any cell, and a merge
+      # waits for the longest job. Each line of the log starts with its target.
+      # A target that finds a crash does not stop the others. cargo-fuzz writes
+      # crash artefacts to `crates/testing/fuzz/artifacts/<target>/`, picked up
+      # by the upload step.
       #
       # `-close_fd_mask=1` drops what the targets print on stdout: the code of
       # the proxy logs there each input it refuses, 2.1 GB per run for the
       # frame parser alone. libFuzzer and a panic write on stderr.
-      - name: Fuzz ${{ matrix.targets }} (300s each)
-        env:
-          TARGETS: ${{ matrix.targets }}
+      - name: Fuzz the targets (300 s each)
         run: |
+          set -o pipefail
+          declare -A running
           for target in $TARGETS; do
-            cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300
+            (cargo +nightly fuzz run --fuzz-dir crates/testing/fuzz "$target" -- -close_fd_mask=1 -max_total_time=300 2>&1 \
+              | sed -u "s/^/$target: /") &
+            running[$target]=$!
           done
+          failed=""
+          for target in $TARGETS; do
+            wait "${running[$target]}" || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::these targets failed:$failed"
+            exit 1
+          fi
 
       - name: Upload fuzz crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: fuzz-crashes-${{ strategy.job-index }}
+          name: fuzz-crashes
           path: crates/testing/fuzz/artifacts
           retention-days: 14
 

@@ -429,9 +429,9 @@ ClusterFuzzLite itself is **not** wired up: there is no `.clusterfuzzlite/`
 directory at the repository root and no
 `google/clusterfuzzlite/actions/run_fuzzers` job. CI does, however, run a
 dedicated `fuzz` job (`.github/workflows/ci.yml`, nightly Rust toolchain,
-`timeout-minutes: 30`, two machines) in the merge queue, on a tag and on a push to `main` that the
+`timeout-minutes: 30`, one machine) in the merge queue, on a tag and on a push to `main` that the
 queue did not test, but not on a pull request (`doc/testing.md` §3): it installs
-`cargo-fuzz` and runs each of the four *originally-wired* targets for
+`cargo-fuzz` and runs the four *originally-wired* targets at the same time, each for
 `-max_total_time=300` seconds, uploading `crates/testing/fuzz/artifacts/` on failure.
 Those four harnesses are therefore exercised in three places: that CI job,
 local `cargo +nightly fuzz run` (§3), and the `crates/testing/e2e/src/tests/fuzz_tests.rs`
@@ -441,8 +441,8 @@ crypto-provider cache key — see the comment above that step in `ci.yml`).
 
 `fuzz_command_channel` (§2.5) is not part of the `fuzz` CI job, the
 `extended-fuzz` matrix in `simulation-sweep.yml`, or the
-`crates/testing/e2e/src/tests/fuzz_tests.rs` wrapper. A `Fuzz fuzz_command_channel (300s)`
-step mirroring the `fuzz_tcp_clienthello` step (`ci.yml`), a
+`crates/testing/e2e/src/tests/fuzz_tests.rs` wrapper. A
+`fuzz_command_channel` in the `TARGETS` of the `fuzz` job (`ci.yml`), a
 `fuzz_command_channel` entry in the `extended-fuzz` matrix
 (`simulation-sweep.yml`), and a fifth `#[test]` wrapper in
 `fuzz_tests.rs` are proposed as this target's natural CI wiring — see the
