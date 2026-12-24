@@ -3721,9 +3721,17 @@ mod tests {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("Pipe::ready never asks the proxy")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+            unreachable!("Pipe::ready never asks the proxy")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut crate::socket::SessionTcpStream,
             _token: Token,
             _interest: mio::Interest,
         ) -> Result<(), std::io::Error> {

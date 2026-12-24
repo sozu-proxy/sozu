@@ -129,6 +129,7 @@ use crate::{
         check_rewritten_host,
     },
     socket::SessionTcpStream,
+    transport,
 };
 
 use crate::metrics::names;
@@ -642,12 +643,12 @@ pub(super) enum ConnectPlan {
 /// HAProxy needs no container here because a stream has one server
 /// connection, reached by pointer (`include/haproxy/stream-t.h`, `scb`); a
 /// mux session can hold several, hence the overflow map.
-pub struct BackendConnections {
-    first: Option<(Token, Connection<SessionTcpStream>)>,
-    rest: BTreeMap<Token, Connection<SessionTcpStream>>,
+pub struct BackendConnections<Back: transport::Transport = SessionTcpStream> {
+    first: Option<(Token, Connection<Back>)>,
+    rest: BTreeMap<Token, Connection<Back>>,
 }
 
-impl BackendConnections {
+impl<Back: transport::Transport> BackendConnections<Back> {
     pub const fn new() -> Self {
         Self {
             first: None,
@@ -667,14 +668,14 @@ impl BackendConnections {
         self.get(token).is_some()
     }
 
-    pub fn get(&self, token: &Token) -> Option<&Connection<SessionTcpStream>> {
+    pub fn get(&self, token: &Token) -> Option<&Connection<Back>> {
         match &self.first {
             Some((first, connection)) if first == token => Some(connection),
             _ => self.rest.get(token),
         }
     }
 
-    pub fn get_mut(&mut self, token: &Token) -> Option<&mut Connection<SessionTcpStream>> {
+    pub fn get_mut(&mut self, token: &Token) -> Option<&mut Connection<Back>> {
         match &mut self.first {
             Some((first, connection)) if first == token => Some(connection),
             _ => self.rest.get_mut(token),
@@ -685,8 +686,8 @@ impl BackendConnections {
     pub fn insert(
         &mut self,
         token: Token,
-        connection: Connection<SessionTcpStream>,
-    ) -> Option<Connection<SessionTcpStream>> {
+        connection: Connection<Back>,
+    ) -> Option<Connection<Back>> {
         match &mut self.first {
             None => {
                 self.first = Some((token, connection));
@@ -703,7 +704,7 @@ impl BackendConnections {
     }
 
     /// Remove and return the connection under `token`.
-    pub fn remove(&mut self, token: &Token) -> Option<Connection<SessionTcpStream>> {
+    pub fn remove(&mut self, token: &Token) -> Option<Connection<Back>> {
         match &self.first {
             Some((first, _)) if first == token => {
                 let removed = std::mem::replace(&mut self.first, self.rest.pop_first());
@@ -714,15 +715,15 @@ impl BackendConnections {
     }
 
     /// The connections in ascending `Token` order.
-    pub fn iter(&self) -> BackendConnectionsIter<'_> {
-        let split: fn(&BackendEntry) -> (&Token, &Connection<SessionTcpStream>) =
+    pub fn iter(&self) -> BackendConnectionsIter<'_, Back> {
+        let split: fn(&BackendEntry<Back>) -> (&Token, &Connection<Back>) =
             |(token, connection)| (token, connection);
         self.first.iter().map(split).chain(self.rest.iter())
     }
 
     /// The connections in ascending `Token` order, mutably.
-    pub fn iter_mut(&mut self) -> BackendConnectionsIterMut<'_> {
-        let split: fn(&mut BackendEntry) -> (&Token, &mut Connection<SessionTcpStream>) =
+    pub fn iter_mut(&mut self) -> BackendConnectionsIterMut<'_, Back> {
+        let split: fn(&mut BackendEntry<Back>) -> (&Token, &mut Connection<Back>) =
             |(token, connection)| (&*token, connection);
         self.first.iter_mut().map(split).chain(self.rest.iter_mut())
     }
@@ -731,64 +732,64 @@ impl BackendConnections {
         self.iter().map(|(token, _)| token)
     }
 
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection<SessionTcpStream>> {
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection<Back>> {
         self.iter_mut().map(|(_, connection)| connection)
     }
 }
 
-type BackendEntry = (Token, Connection<SessionTcpStream>);
+type BackendEntry<Back> = (Token, Connection<Back>);
 
 /// [`BackendConnections::iter`]: the inline connection, then the overflow map.
-pub type BackendConnectionsIter<'a> = std::iter::Chain<
+pub type BackendConnectionsIter<'a, Back = SessionTcpStream> = std::iter::Chain<
     std::iter::Map<
-        std::option::Iter<'a, BackendEntry>,
-        fn(&'a BackendEntry) -> (&'a Token, &'a Connection<SessionTcpStream>),
+        std::option::Iter<'a, BackendEntry<Back>>,
+        fn(&'a BackendEntry<Back>) -> (&'a Token, &'a Connection<Back>),
     >,
-    std::collections::btree_map::Iter<'a, Token, Connection<SessionTcpStream>>,
+    std::collections::btree_map::Iter<'a, Token, Connection<Back>>,
 >;
 
 /// [`BackendConnections::iter_mut`]: the inline connection, then the overflow map.
-pub type BackendConnectionsIterMut<'a> = std::iter::Chain<
+pub type BackendConnectionsIterMut<'a, Back = SessionTcpStream> = std::iter::Chain<
     std::iter::Map<
-        std::option::IterMut<'a, BackendEntry>,
-        fn(&'a mut BackendEntry) -> (&'a Token, &'a mut Connection<SessionTcpStream>),
+        std::option::IterMut<'a, BackendEntry<Back>>,
+        fn(&'a mut BackendEntry<Back>) -> (&'a Token, &'a mut Connection<Back>),
     >,
-    std::collections::btree_map::IterMut<'a, Token, Connection<SessionTcpStream>>,
+    std::collections::btree_map::IterMut<'a, Token, Connection<Back>>,
 >;
 
-impl<'a> IntoIterator for &'a BackendConnections {
-    type Item = (&'a Token, &'a Connection<SessionTcpStream>);
-    type IntoIter = BackendConnectionsIter<'a>;
+impl<'a, Back: transport::Transport> IntoIterator for &'a BackendConnections<Back> {
+    type Item = (&'a Token, &'a Connection<Back>);
+    type IntoIter = BackendConnectionsIter<'a, Back>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-impl<'a> IntoIterator for &'a mut BackendConnections {
-    type Item = (&'a Token, &'a mut Connection<SessionTcpStream>);
-    type IntoIter = BackendConnectionsIterMut<'a>;
+impl<'a, Back: transport::Transport> IntoIterator for &'a mut BackendConnections<Back> {
+    type Item = (&'a Token, &'a mut Connection<Back>);
+    type IntoIter = BackendConnectionsIterMut<'a, Back>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }
 }
 
-impl Default for BackendConnections {
+impl<Back: transport::Transport> Default for BackendConnections<Back> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl std::fmt::Debug for BackendConnections {
+impl<Back: transport::Transport + std::fmt::Debug> std::fmt::Debug for BackendConnections<Back> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
 #[derive(Debug)]
-pub struct Router {
-    pub backends: BackendConnections,
+pub struct Router<Back: transport::Transport = SessionTcpStream> {
+    pub backends: BackendConnections<Back>,
     pub configured_backend_timeout: Duration,
     pub configured_connect_timeout: Duration,
     /// Fallback readiness used when a backend token is missing from the map.
@@ -805,6 +806,17 @@ pub struct Router {
 
 impl Router {
     pub fn new(configured_backend_timeout: Duration, configured_connect_timeout: Duration) -> Self {
+        Self::with_timeouts(configured_backend_timeout, configured_connect_timeout)
+    }
+}
+
+impl<Back: transport::Transport + std::fmt::Debug> Router<Back> {
+    /// [`Router::new`], for backend connections that are not the sockets of a
+    /// worker.
+    pub fn with_timeouts(
+        configured_backend_timeout: Duration,
+        configured_connect_timeout: Duration,
+    ) -> Self {
         Self {
             backends: BackendConnections::new(),
             configured_backend_timeout,
@@ -1309,7 +1321,7 @@ impl Router {
         stream_id: GlobalStreamId,
         context: &mut Context<L>,
         token: Token,
-        connection: Connection<SessionTcpStream>,
+        connection: Connection<Back>,
     ) {
         // No timer arming here: the connection arms its own connect-timeout
         // DEADLINE at construction and the `Mux` adapter reflects it onto the
@@ -6804,9 +6816,17 @@ mod backend_selection_order_tests {
         fn kind(&self) -> ListenerType {
             self.0.borrow().kind()
         }
+        fn dial(
+            &self,
+            session: Ulid,
+            address: SocketAddr,
+            unix_path: Option<&str>,
+        ) -> Result<SessionTcpStream, std::io::Error> {
+            self.0.borrow().dial(session, address, unix_path)
+        }
         fn register_socket(
             &self,
-            _socket: &mut mio::net::TcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: mio::Interest,
         ) -> Result<(), std::io::Error> {

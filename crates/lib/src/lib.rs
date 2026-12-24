@@ -385,7 +385,8 @@ use mio::net::TcpStream;
 pub use mio::{Interest, Token};
 use protocol::http::{answers::HttpAnswers, answers::TemplateError, parser::Method};
 use router::RouterError;
-use socket::ServerBindError;
+use rusty_ulid::Ulid;
+use socket::{ServerBindError, SessionTcpStream};
 use sozu_command::{
     AsStr, ObjectKind,
     logging::{CachedTags, LogContext},
@@ -1426,12 +1427,27 @@ pub trait ProxyConfiguration {
     ) -> Result<(), AcceptError>;
 }
 
-pub trait L7Proxy {
+/// The proxy that an HTTP session runs in: its configuration, and the network of
+/// its worker. `S` is a connection to a backend: the socket of a worker, or the one
+/// a simulation holds in memory.
+pub trait L7Proxy<S = SessionTcpStream> {
     fn kind(&self) -> ListenerType;
 
+    /// Start to connect to a backend on behalf of `session`, whose name the
+    /// connection puts in its log lines. See
+    /// [`Network::dial`](transport::Network::dial).
+    fn dial(
+        &self,
+        session: Ulid,
+        address: SocketAddr,
+        unix_path: Option<&str>,
+    ) -> Result<S, std::io::Error>;
+
+    /// Report the events of `socket` under `token`. See
+    /// [`Network::register`](transport::Network::register).
     fn register_socket(
         &self,
-        socket: &mut TcpStream,
+        socket: &mut S,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error>;

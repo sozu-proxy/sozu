@@ -61,7 +61,8 @@ use crate::{
         },
         update_readiness_after_read, update_readiness_after_write,
     },
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
+    transport,
 };
 
 /// Protocol label + session descriptor used as a prefix on every
@@ -8975,9 +8976,10 @@ impl ConnectionH2 {
 /// The split issue #1339 Q10 decided, in the shape it decided: the core is
 /// byte-in / byte-out and knows nothing about sockets, while everything that
 /// reaches one lives here. `Connection::H2` holds this rather than the core,
-/// so `Connection<Front: SocketHandler>` keeps its bound and `Router::backends`
-/// keeps its declared type — the parameter did not leave the mux, it moved off
-/// the state machine.
+/// so `Connection` keeps its `Front` parameter — it did not leave the mux, it
+/// moved off the state machine. `Front` is a
+/// [`Transport`](transport::Transport): the socket of a worker, or a connection
+/// that a simulation holds in memory.
 ///
 /// Both halves sit in this module, so this impl reaches the core's private
 /// fields exactly as the methods it inherited used to. Nothing was widened to
@@ -8985,7 +8987,7 @@ impl ConnectionH2 {
 /// exists for a driver OUTSIDE this crate — `crates/testing/sim/tests/h2_simulation.rs` is
 /// the first, and it builds its own shell over the same poll/handle pairs
 /// this one uses.
-pub struct H2Shell<Front: SocketHandler> {
+pub struct H2Shell<Front: transport::Transport> {
     /// The socket-free state machine.
     pub core: ConnectionH2,
     /// The only socket in the H2 frontend or backend path.
@@ -9019,7 +9021,7 @@ pub struct H2Shell<Front: SocketHandler> {
 /// [`ConnectionH2`]'s own `Debug` stopped rendering, and for the same reasons
 /// it gives. Wrapping the core in a new type must not hand that back through
 /// the wrapper.
-impl<Front: SocketHandler> std::fmt::Debug for H2Shell<Front> {
+impl<Front: transport::Transport> std::fmt::Debug for H2Shell<Front> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.core.fmt(f)
     }
@@ -9053,24 +9055,24 @@ impl<Front: SocketHandler> std::fmt::Debug for H2Shell<Front> {
 /// contribution would leak upward permanently, with no resync and no
 /// underflow to notice — which is what
 /// `dropping_a_connection_releases_its_ready_incremental_contribution` pins.
-impl<Front: SocketHandler> Drop for H2Shell<Front> {
+impl<Front: transport::Transport> Drop for H2Shell<Front> {
     fn drop(&mut self) {
         self.core.release_connection_gauges();
         self.record_pending_metrics();
     }
 }
 
-impl<Front: SocketHandler> H2Shell<Front> {
+impl<Front: transport::Transport> H2Shell<Front> {
     /// The TLS layer is holding encrypted records — handshake, alert, session
     /// ticket or already-accepted application data — that it must push before
     /// this connection can call a pass finished.
     ///
     /// **Not "the socket is writable".** The name of the underlying
-    /// [`SocketHandler`] method says socket, and that is what made this look
+    /// [`Transport`](transport::Transport) method says socket, and that is what made this look
     /// like an I/O question for as long as it was spelled out at every site.
     /// It is a question about a buffer that happens to live behind the socket:
     /// `FrontRustls` is the only production handler that overrides it, the
-    /// trait's default answer is `false`, and `Router::backends` is declared
+    /// trait's default answer is `false`, and a worker's `Router::backends` holds
     /// `Connection<SessionTcpStream>` whatever the frontend is — so every
     /// backend H2 connection already resolves every one of these queries
     /// statically to `false`. The same core is monomorphised twice today, once
@@ -9516,7 +9518,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
 /// rather than dissolving it. `H2Harness::write_streams` in
 /// `crates/testing/sim/tests/h2_simulation.rs` opens and closes its own bracket inside its
 /// own single function, for the same reason and with the same shape.
-impl<Front: SocketHandler> H2Shell<Front> {
+impl<Front: transport::Transport> H2Shell<Front> {
     /// Answer a core step, settling any [`H2ForceDisconnectTarget`] it parked
     /// on the way.
     ///
@@ -9767,7 +9769,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             self.core.linger = Linger::Pending { deadline };
             return MuxResult::Continue;
         }
-        if let Err(e) = super::shutdown_write(self.socket.socket_ref(), false) {
+        if let Err(e) = super::shutdown_write(&self.socket, false) {
             debug!(
                 "{} H2 closing without lingering after the final GOAWAY: shutdown failed: {:?}",
                 log_context!(self.core),
@@ -9810,7 +9812,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
             );
             return MuxResult::CloseSession;
         }
-        let result = match drain_discard(self.socket.socket_ref(), &mut remaining, |size| {
+        let result = match drain_discard(&mut self.socket, &mut remaining, |size| {
             record_metric(MetricEvent::FrontendBytesIn(size as i64));
         }) {
             LingerRead::Wait => {
@@ -10197,7 +10199,7 @@ pub(super) mod tests {
                 test_support::{TestListener, connected_socket, test_context},
             },
         },
-        socket::SessionTcpStream,
+        socket::{SessionTcpStream, SocketHandler},
     };
 
     // ── H2FloodDetector / H2FloodViolation ─────────────────────────────

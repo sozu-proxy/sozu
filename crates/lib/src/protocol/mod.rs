@@ -28,24 +28,27 @@ pub use crate::protocol::{
 };
 use crate::{
     L7Proxy, ProxySession, SessionIsToBeClosed, SessionMetrics, SessionResult, StateResult,
+    socket::SessionTcpStream,
 };
 
 /// All States should satisfy this trait in order to receive and handle Session events
-pub trait SessionState {
+///
+/// `S` is a connection to a backend, see [`L7Proxy`].
+pub trait SessionState<S = SessionTcpStream> {
     /// if a session received an event or can still execute, the event loop will
     /// call this method. Its result indicates if it can still execute or if the
     /// session can be closed
     fn ready(
         &mut self,
         session: Rc<RefCell<dyn ProxySession>>,
-        proxy: Rc<RefCell<dyn L7Proxy>>,
+        proxy: Rc<RefCell<dyn L7Proxy<S>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult;
     /// if the event loop got an event for a token associated with the session,
     /// it will call this method
     fn update_readiness(&mut self, token: Token, events: Ready);
     /// close the state
-    fn close(&mut self, _proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {}
+    fn close(&mut self, _proxy: Rc<RefCell<dyn L7Proxy<S>>>, _metrics: &mut SessionMetrics) {}
     /// if a timeout associated with the session triggers, the event loop will
     /// call this method with the timeout's token
     fn timeout(&mut self, token: Token, metrics: &mut SessionMetrics) -> StateResult;

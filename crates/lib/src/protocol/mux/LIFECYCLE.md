@@ -124,7 +124,7 @@ SNI. Coalesced acceptances (matched SAN != initial SNI) bump
 
 | Type                                 | Declaration                     | Purpose                                                              |
 | ------------------------------------ | ------------------------------- | -------------------------------------------------------------------- | ------------ |
-| `Mux<Front, L>`                      | `mod.rs`                        | Top-level session state                                              |
+| `Mux<Front, L, Back>`                | `mod.rs`                        | Top-level session state                                              |
 | `Context<L>`                         | `mod.rs`                        | Per-session context                                                  |
 | `Connection<Front>`                  | `connection.rs`                 | `H1                                                                  | H2` dispatch |
 | `ConnectionH2`                       | `h2.rs`                         | H2 connection state (no socket)                                      |
@@ -3285,7 +3285,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
       the choice, so the next selection weighs it before anything connects —
       the view a select-and-dial in one call gave, without the dial in the
       selector ([#1684](https://github.com/sozu-proxy/sozu/issues/1684)).
-      `Mux::dial_backend` then connects to the reserved backend. A
+      `Mux::dial_backend` then connects to the reserved backend through
+      `L7Proxy::dial` (`crates/lib/src/lib.rs`): the network belongs to the
+      proxy, so a simulation can give the session another one. A
       `connect(2)` that fails pushes `BackendChange::DialFailed`, whose
       application releases the reservation and records the failure
       (`failures += 1`, `retry_policy.fail`); the drain before the next

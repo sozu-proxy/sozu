@@ -759,9 +759,17 @@ mod expect_test {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("the expect stage never asks the proxy")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+            unreachable!("the expect stage never asks the proxy")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut crate::socket::SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {

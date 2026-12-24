@@ -171,6 +171,18 @@ pub trait Transport {
         false
     }
 
+    /// How many bytes the kernel took from this connection since it began
+    /// (wrapping), or `None` when nothing counts them. This tells a peer that
+    /// still reads, however slowly, from one that stopped. The answers of
+    /// [`Self::socket_write`] do not: a TLS connection takes bytes that it holds.
+    fn bytes_sent(&self) -> Option<usize> {
+        None
+    }
+
+    /// Give up on the bytes still held, for a session that closes without them:
+    /// [`Self::socket_wants_write`] answers `false` from then on.
+    fn discard_pending(&mut self) {}
+
     /// Queue the end of the outgoing stream behind the bytes already taken: the
     /// `close_notify` of TLS. The connection itself stays open. To be called once.
     fn socket_close(&mut self) {}
@@ -255,6 +267,14 @@ impl<S: SocketHandler> Transport for S {
 
     fn socket_wants_write(&self) -> bool {
         SocketHandler::socket_wants_write(self)
+    }
+
+    fn bytes_sent(&self) -> Option<usize> {
+        SocketHandler::bytes_sent(self)
+    }
+
+    fn discard_pending(&mut self) {
+        SocketHandler::discard_pending(self)
     }
 
     fn socket_close(&mut self) {

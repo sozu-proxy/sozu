@@ -617,11 +617,6 @@ impl Backend {
         self
     }
 
-    /// Open a nonblocking connection to this backend, see [`connect_backend`].
-    pub fn connect_socket(&self) -> std::io::Result<TcpStream> {
-        connect_backend(self.address, self.unix_path.as_deref())
-    }
-
     pub fn set_closing(&mut self) {
         self.status = BackendStatus::Closing;
     }

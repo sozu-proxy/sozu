@@ -32,6 +32,7 @@ use rustls::{
     pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
+use rusty_ulid::Ulid;
 use socket2::SockRef;
 use sozu_command::{
     certificate::Fingerprint,
@@ -73,7 +74,7 @@ use crate::{
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::{FrontRustls, RecvMemory, server_bind},
+    socket::{FrontRustls, RecvMemory, SessionTcpStream, server_bind},
     timer::TimeoutContainer,
     tls::MutexCertificateResolver,
 };
@@ -3601,13 +3602,22 @@ impl L7Proxy for HttpsProxy {
         ListenerType::Https
     }
 
+    fn dial(
+        &self,
+        session: Ulid,
+        address: StdSocketAddr,
+        unix_path: Option<&str>,
+    ) -> Result<SessionTcpStream, std::io::Error> {
+        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    }
+
     fn register_socket(
         &self,
-        socket: &mut MioTcpStream,
+        socket: &mut SessionTcpStream,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(socket, token, interest)
+        self.registry.register(&mut socket.stream, token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {

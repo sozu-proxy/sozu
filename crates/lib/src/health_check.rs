@@ -414,9 +414,9 @@ impl<N: Network> HealthChecker<N> {
 
             for (backend_id, address, incarnation) in backends_to_check {
                 // Dialed like traffic is, so a `unix_path` backend is probed
-                // over its UNIX socket; `address` is the probed one, which
-                // `Backend::connect_socket` would lose. A backend removed
-                // since the list was taken is not probed.
+                // over its UNIX socket; `address` is the probed one, whose port
+                // `health_check.port` can set. A backend removed since the list
+                // was taken is not probed.
                 // `health_check.port` and `unix_path` never meet in a cluster
                 // (`HEALTH_CHECK_PORT_UNIX_REFUSED`).
                 let dialed = match incarnation.upgrade() {

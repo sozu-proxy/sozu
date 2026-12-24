@@ -667,7 +667,7 @@ must be attributed proportionally.
 
 A **free function**, not a method:
 
-```rust crates/lib/src/protocol/mux/h2.rs:473-481
+```rust crates/lib/src/protocol/mux/h2.rs:474-482
 fn distribute_overhead(
     metrics: &mut SessionMetrics,
     overhead_bin: &mut usize,
@@ -744,7 +744,7 @@ the free function directly rather than through the `&mut self` wrapper — a
 spelling choice, not a constraint, since the wrapper would credit the same
 shares at this site:
 
-```rust crates/lib/src/protocol/mux/h2.rs:5163-5176
+```rust crates/lib/src/protocol/mux/h2.rs:5164-5177
 let stream_bytes = (
     stream.metrics.bin + stream.metrics.backend_bin,
     stream.metrics.bout + stream.metrics.backend_bout,
@@ -770,7 +770,7 @@ This one keeps a line rather than a symbol: `generate_access_log` has four call
 sites in `h2.rs` and the paragraph below is about this call's arguments, not the
 method.
 
-```rust crates/lib/src/protocol/mux/h2.rs:5214-5220
+```rust crates/lib/src/protocol/mux/h2.rs:5215-5221
 let events = stream.generate_access_log(
     false,
     Some("H2::Complete"),
@@ -810,7 +810,7 @@ taken at the top of `H2WritePhase::Flush`'s post-flush tail
 (`ConnectionH2::poll_write_target`, `crates/lib/src/protocol/mux/h2.rs`) and passes `stream.linked_token()` straight
 out of it:
 
-```rust crates/lib/src/protocol/mux/h2.rs:3850-3851
+```rust crates/lib/src/protocol/mux/h2.rs:3851-3852
                         let (client_rtt, server_rtt) =
                             self.snapshot_rtts(endpoint, stream.linked_token());
 ```
@@ -873,7 +873,7 @@ The name of the underlying trait method says *socket*, and that is what made
 this read as an I/O question for as long as it was spelled out at every site.
 It is a question about a buffer that happens to live behind the socket:
 `FrontRustls` is the only production `SocketHandler` that overrides it, the
-trait's default answer is `false`, and `Router::backends` is declared
+trait's default answer is `false`, and a worker's `Router::backends` holds
 `Connection<SessionTcpStream>` whatever the frontend is — so every **backend**
 H2 connection resolves every one of these queries statically to `false`.
 
@@ -1013,10 +1013,11 @@ Three consequences, in the order they matter:
   and the `mio` dev-dependency it forced are both gone.
 
 `ConnectionH2` requires **nothing** of `SocketHandler`: it does not name the
-trait and has no `Front` parameter. `H2Shell` requires `socket_read`,
-`socket_write`, `socket_write_vectored`, `socket_wants_write`, `socket_close`,
-`socket_write_then_close` and `peer_addr` — and `socket_ref` only through `Connection::socket`, which the
-event loop needs for registration. `H2Shell`'s own `Debug` is hand-written
+trait and has no `Front` parameter. `H2Shell` requires a `Transport`
+(`crates/lib/src/transport.rs`), which every `SocketHandler` is and which names
+no socket: a connection held in memory can stand on either side of a `Mux`.
+Only `Connection::socket` still asks for `socket_ref`, for the frontends that
+are sockets of the kernel. `H2Shell`'s own `Debug` is hand-written
 rather than derived for exactly the reason this section gives: a derive would
 render `socket` through `Front`'s `Debug` and hand the descriptor straight back
 through the wrapper.
@@ -1035,7 +1036,7 @@ alone, as `H2Shell`'s does. Pinned by
 
 ### The H1 connection has the same two halves
 
-`H1Shell<Front: SocketHandler> { core: ConnectionH1, socket: Front, .. }`
+`H1Shell<Front: Transport> { core: ConnectionH1, socket: Front, .. }`
 (`crates/lib/src/protocol/mux/h1.rs`) is what `Connection::H1` holds.
 `ConnectionH1` names no socket, so a driver without one can run it. An H1
 connection carries one stream, so its core needs four questions where H2 needs
@@ -1183,7 +1184,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9722-9726
+```rust crates/lib/src/protocol/mux/h2.rs:9724-9728
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1372,7 +1373,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9904-9908
+```rust crates/lib/src/protocol/mux/h2.rs:9906-9910
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1872,7 +1873,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9212
+```rust crates/lib/src/protocol/mux/h2.rs:9214
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2120,7 +2121,7 @@ SETTINGS are acknowledged:
 
 On receiving a SETTINGS ACK from the peer:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7726-7728
+```rust crates/lib/src/protocol/mux/h2.rs:7727-7729
 self.hpack.set_decoder_max_allowed_table_size(
     self.local_settings.settings_header_table_size as usize,
 );
@@ -2128,7 +2129,7 @@ self.hpack.set_decoder_max_allowed_table_size(
 
 On receiving the peer's own SETTINGS, in the `SETTINGS_HEADER_TABLE_SIZE` arm:
 
-```rust crates/lib/src/protocol/mux/h2.rs:7740-7746
+```rust crates/lib/src/protocol/mux/h2.rs:7741-7747
 parser::SETTINGS_HEADER_TABLE_SIZE => {
 // Cap to the configured maximum — a malicious peer can
 // advertise up to 4 GB to inflate HPACK encoder memory.

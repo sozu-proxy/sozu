@@ -174,8 +174,9 @@ use crate::{
     pool::{Checkout, Pool},
     protocol::{SessionState, http::editor::HttpContext},
     retry::RetryPolicy,
-    socket::{FrontRustls, SessionTcpStream, SocketHandler, SocketResult, stats::socket_rtt},
+    socket::{FrontRustls, SessionTcpStream, SocketHandler, SocketResult},
     timer::TimeoutContainer,
+    transport,
 };
 
 use crate::protocol::mux::answers::silent_close_answer;
@@ -310,7 +311,7 @@ fn progressed_through_loop_budget(bytes_out_at_entry: usize, bytes_out_now: usiz
 /// hits, and green e2e shows absence of COVERAGE, not absence of the path. The
 /// claim is about the two `Mux::timeout` loops, so the assertion is too.
 #[cfg(debug_assertions)]
-fn debug_assert_h1_owns_stream<Front: SocketHandler>(
+fn debug_assert_h1_owns_stream<Front: transport::Transport>(
     connection: &Connection<Front>,
     stream_id: GlobalStreamId,
 ) {
@@ -993,11 +994,11 @@ pub trait Endpoint: Debug {
 ///
 /// One function so the tests can count the reads: under `cfg(test)` each call
 /// bumps a thread-local counter, read back by [`tcp_info_reads`]. The
-/// production body is the bare `socket_rtt` call.
-pub(super) fn sample_rtt<A: std::os::fd::AsRawFd>(socket: &A) -> Option<Duration> {
+/// production body is the bare [`rtt`](transport::Transport::rtt) call.
+pub(super) fn sample_rtt<S: transport::Transport>(socket: &S) -> Option<Duration> {
     #[cfg(test)]
     TCP_INFO_READS.with(|reads| reads.set(reads.get() + 1));
-    socket_rtt(socket)
+    socket.rtt()
 }
 
 /// The smoothed RTT of `socket`, read at most once for the connection that
@@ -1019,9 +1020,9 @@ pub(super) fn sample_rtt<A: std::os::fd::AsRawFd>(socket: &A) -> Option<Duration
 /// keeps moving over the connection's life and the access log reports the
 /// sample taken at its first request. A `Cell` because `Endpoint::peer_rtt`
 /// and `Endpoint::local_rtt` take `&self`.
-pub(super) fn memoized_rtt<A: std::os::fd::AsRawFd>(
+pub(super) fn memoized_rtt<S: transport::Transport>(
     memo: &std::cell::Cell<Option<Option<Duration>>>,
-    socket: &A,
+    socket: &S,
 ) -> Option<Duration> {
     if let Some(sample) = memo.get() {
         return sample;
@@ -1075,7 +1076,10 @@ pub(super) fn tcp_info_reads() -> usize {
 ///
 /// Under `cfg(test)` each shutdown actually issued bumps a thread-local
 /// counter, read back by [`shutdown_writes`].
-pub(crate) fn shutdown_write(socket: &TcpStream, peer_closed: bool) -> std::io::Result<()> {
+pub(crate) fn shutdown_write<S: transport::Transport>(
+    socket: &S,
+    peer_closed: bool,
+) -> std::io::Result<()> {
     if peer_closed {
         return Ok(());
     }
@@ -2019,18 +2023,16 @@ enum ConnectOutcome {
 
 /// Read the outcome of the non-blocking `connect(2)` behind `socket`.
 ///
-/// The kernel reports it through the socket's pending error (`SO_ERROR`,
-/// POSIX `connect(2)`): a WRITABLE edge means the attempt finished, not that
-/// it succeeded, and reading the error clears it. An empty error proves
-/// nothing alone, because the WRITABLE may be one sozu signalled itself while
-/// the dial is still in flight, so `getpeername(2)` then tells an
-/// established connection from a pending one (`ENOTCONN`). An error reading
-/// either is a failed connect: nothing past it could use the socket
-/// (sozu-proxy/sozu#1800).
-fn connect_outcome(socket: &TcpStream) -> ConnectOutcome {
-    match socket.take_error() {
-        Ok(None) => {}
-        Ok(Some(error)) | Err(error) => {
+/// A WRITABLE edge means the attempt finished, not that it succeeded, and it may
+/// also be one sozu signalled itself while the dial is still in flight:
+/// [`Transport::connect_outcome`](transport::Transport::connect_outcome) tells
+/// the three apart. An error reading it is a failed connect: nothing past it could
+/// use the socket (sozu-proxy/sozu#1800).
+fn connect_outcome<S: transport::Transport>(socket: &S) -> ConnectOutcome {
+    match socket.connect_outcome() {
+        Ok(true) => ConnectOutcome::Connected,
+        Ok(false) => ConnectOutcome::Pending,
+        Err(error) => {
             // The level of the synchronous refusal the pending-links loop
             // of `Mux::ready_inner` logs before it retries.
             debug!(
@@ -2038,15 +2040,8 @@ fn connect_outcome(socket: &TcpStream) -> ConnectOutcome {
                 log_module_context!(),
                 error
             );
-            return ConnectOutcome::Failed;
+            ConnectOutcome::Failed
         }
-    }
-    // `socket2` rather than std's `peer_addr`, which refuses the AF_UNIX
-    // address of a `unix_path` backend (`backends::connect_backend`).
-    match socket2::SockRef::from(socket).peer_addr() {
-        Ok(_) => ConnectOutcome::Connected,
-        Err(error) if error.kind() == ErrorKind::NotConnected => ConnectOutcome::Pending,
-        Err(_) => ConnectOutcome::Failed,
     }
 }
 
@@ -2060,11 +2055,17 @@ pub(super) fn remove_backend_stream(
     }
 }
 
-pub struct Mux<Front: SocketHandler, L: ListenerHandler + L7ListenerHandler> {
+/// `Back` is a connection to a backend: the socket of a worker, unless a
+/// simulation gives its own.
+pub struct Mux<
+    Front: transport::Transport,
+    L: ListenerHandler + L7ListenerHandler,
+    Back: transport::Transport = SessionTcpStream,
+> {
     pub configured_frontend_timeout: Duration,
     pub frontend_token: Token,
     pub frontend: Connection<Front>,
-    pub router: Router,
+    pub router: Router<Back>,
     pub context: Context<L>,
     /// The adapter's wheel handles, one per live token (the frontend plus
     /// every backend in `router.backends`).
@@ -2169,11 +2170,20 @@ fn consult_ip_gate(
     router::IpGateVerdict::Admitted
 }
 
-impl<Front: SocketHandler, L: ListenerHandler + L7ListenerHandler> Mux<Front, L> {
+impl<Front: SocketHandler, L: ListenerHandler + L7ListenerHandler, Back: transport::Transport>
+    Mux<Front, L, Back>
+{
     pub fn front_socket(&self) -> &TcpStream {
         self.frontend.socket()
     }
+}
 
+impl<
+    Front: transport::Transport,
+    L: ListenerHandler + L7ListenerHandler,
+    Back: transport::Transport,
+> Mux<Front, L, Back>
+{
     /// Take the flag the last `ready` pass set when it yielded at
     /// `MAX_LOOP_ITERATIONS` with work left (`Context::loop_budget_yielded`).
     /// The session answers `ProxySession::yielded` with it.
@@ -2219,7 +2229,12 @@ impl<Front: SocketHandler, L: ListenerHandler + L7ListenerHandler> Mux<Front, L>
     }
 }
 
-impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHandler> Mux<Front, L> {
+impl<
+    Front: transport::Transport + std::fmt::Debug,
+    L: ListenerHandler + L7ListenerHandler,
+    Back: transport::Transport + std::fmt::Debug,
+> Mux<Front, L, Back>
+{
     fn sync_upgrade_buffers(&mut self) {
         for stream in &mut self.context.streams {
             stream
@@ -2669,8 +2684,11 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     }
 }
 
-impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHandler> SessionState
-    for Mux<Front, L>
+impl<
+    Front: transport::Transport + std::fmt::Debug,
+    L: ListenerHandler + L7ListenerHandler,
+    Back: transport::Transport + std::fmt::Debug,
+> SessionState<Back> for Mux<Front, L, Back>
 {
     /// Thin wrapper over `Mux::ready_inner` whose only job is to run
     /// `Mux::reschedule` on the way out. `ready_inner` has a dozen `return`
@@ -2679,7 +2697,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     fn ready(
         &mut self,
         session: Rc<RefCell<dyn ProxySession>>,
-        proxy: Rc<RefCell<dyn L7Proxy>>,
+        proxy: Rc<RefCell<dyn L7Proxy<Back>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let result = self.ready_inner(session, proxy, metrics);
@@ -2788,7 +2806,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         }
     }
 
-    fn close(&mut self, proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
+    fn close(&mut self, proxy: Rc<RefCell<dyn L7Proxy<Back>>>, _metrics: &mut SessionMetrics) {
         if self.context.debug.is_interesting() {
             warn!("{} {:?}", log_context!(self), self.context.debug.events);
         }
@@ -2889,7 +2907,12 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
 /// methods rather than trait methods so the wrappers can own the one thing
 /// every exit path needs: the [`Mux::reschedule`] that pushes the cores'
 /// deadlines onto the timer wheel.
-impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHandler> Mux<Front, L> {
+impl<
+    Front: transport::Transport + std::fmt::Debug,
+    L: ListenerHandler + L7ListenerHandler,
+    Back: transport::Transport + std::fmt::Debug,
+> Mux<Front, L, Back>
+{
     /// Hand back the slots, and their pool buffers, that the pass just ended
     /// left recycled past what the session keeps: see
     /// `Context::release_idle_slots`. The connections are asked which slots
@@ -3012,7 +3035,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     /// (`Pipe::close`). Every other caller passes `None`.
     fn close_backend_connections(
         &mut self,
-        proxy: &Rc<RefCell<dyn L7Proxy>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
         except: Option<Token>,
     ) {
         for (token, client) in &mut self.router.backends {
@@ -3021,7 +3044,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             }
             let proxy_borrow = proxy.borrow();
             let peer_closed = client.peer_closed();
-            let socket = client.socket_mut();
+            let socket = client.socket_handler_mut();
             // No `EPOLL_CTL_DEL`: the socket stays in `router.backends` until
             // this `Mux` drops with its session, before the event loop's next
             // `epoll_wait`, and its last close removes it from the epoll set —
@@ -3139,7 +3162,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     pub(crate) fn release_backend_connections_except(
         &mut self,
         kept: Option<Token>,
-        proxy: &Rc<RefCell<dyn L7Proxy>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
     ) {
         self.close_backend_connections(proxy, kept);
         self.apply_backend_deltas();
@@ -3169,7 +3192,10 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     ///
     /// Idempotent: a second call finds nothing open and no backend. A
     /// graceful linger is left alone: its stream table is already empty.
-    fn release_streams_and_backends_for_error_linger(&mut self, proxy: &Rc<RefCell<dyn L7Proxy>>) {
+    fn release_streams_and_backends_for_error_linger(
+        &mut self,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
+    ) {
         if !self.frontend.lingers_after_error_goaway() {
             return;
         }
@@ -3247,13 +3273,13 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     /// the caller can keep its `&mut self.context` binding across the call.
     #[allow(clippy::too_many_arguments)]
     fn dial_backend(
-        router: &mut Router,
+        router: &mut Router<Back>,
         backend_registry: &mut BackendRegistry,
         backends: &RefCell<BackendMap>,
         stream_id: GlobalStreamId,
         context: &mut Context<L>,
         session: &Rc<RefCell<dyn ProxySession>>,
-        proxy: &Rc<RefCell<dyn L7Proxy>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
         // Owned: moved into the new connection's `Position::Client`, a handle
         // on the stream's routed id rather than a copy of it (#1583).
         cluster_id: sozu_command::state::ClusterId,
@@ -3295,12 +3321,17 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         // A backend with a `unix_path` is dialed over that UNIX socket, and
         // TCP_NODELAY means nothing there. An id without a registry handle
         // (an embedder's own selector) names a TCP backend.
-        let (dialed, nodelay) = match backend_registry.handle(&backend) {
-            Some(handle) => {
-                let handle = handle.borrow();
-                (handle.connect_socket(), handle.unix_path.is_none())
-            }
-            None => (mio::net::TcpStream::connect(backend.address), true),
+        let (dialed, nodelay) = {
+            let handle = backend_registry
+                .handle(&backend)
+                .map(|handle| handle.borrow());
+            let unix_path = handle
+                .as_ref()
+                .and_then(|handle| handle.unix_path.as_deref());
+            let dialed = proxy
+                .borrow()
+                .dial(context.session_ulid, backend.address, unix_path);
+            (dialed, unix_path.is_none())
         };
         let socket = match dialed {
             Ok(socket) => socket,
@@ -3374,15 +3405,15 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     /// all of them.
     #[allow(clippy::too_many_arguments)]
     fn attach_dialed(
-        router: &mut Router,
+        router: &mut Router<Back>,
         stream_id: GlobalStreamId,
         context: &mut Context<L>,
         session: &Rc<RefCell<dyn ProxySession>>,
-        proxy: &Rc<RefCell<dyn L7Proxy>>,
+        proxy: &Rc<RefCell<dyn L7Proxy<Back>>>,
         cluster_id: sozu_command::state::ClusterId,
         h2: bool,
         backend: BackendId,
-        socket: mio::net::TcpStream,
+        socket: Back,
         nodelay: bool,
     ) -> Result<(), BackendConnectionError> {
         if nodelay && let Err(e) = socket.set_nodelay(true) {
@@ -3393,14 +3424,6 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 e
             );
         }
-
-        // Cache the backend's configured address so SOCKET log lines fired on
-        // ECONNREFUSED (or any failed async `connect()`) can still render
-        // `peer=<backend>` — `getpeername(2)` returns ENOTCONN in that state,
-        // so the live lookup path would show `peer=None` exactly when the
-        // operator needs the backend id.
-        let backend_peer = Some(backend.address);
-        let socket = SessionTcpStream::new(socket, context.session_ulid, backend_peer);
 
         let flood_config = context.listener.borrow().get_h2_flood_config();
         let connection_config = context.listener.borrow().get_h2_connection_config();
@@ -3480,9 +3503,8 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         let token = proxy.borrow().add_session(session.clone());
 
         {
-            let socket_ref = connection.socket_mut();
             if let Err(e) = proxy.borrow().register_socket(
-                socket_ref,
+                connection.socket_handler_mut(),
                 token,
                 Interest::READABLE | Interest::WRITABLE,
             ) {
@@ -3533,7 +3555,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
     fn ready_inner(
         &mut self,
         session: Rc<RefCell<dyn ProxySession>>,
-        proxy: Rc<RefCell<dyn L7Proxy>>,
+        proxy: Rc<RefCell<dyn L7Proxy<Back>>>,
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
@@ -3669,7 +3691,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             Position::Client(_, _, BackendStatus::Connecting(_))
                         )
                     {
-                        match connect_outcome(client.socket()) {
+                        match connect_outcome(client.socket_handler_mut()) {
                             ConnectOutcome::Connected => {}
                             ConnectOutcome::Pending => {
                                 client.readiness_mut().event.remove(Ready::WRITABLE);
@@ -4022,7 +4044,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                             // the epoll set — see `HttpsSession::close`
                             // (`crates/lib/src/https.rs`).
                             let peer_closed = client.peer_closed();
-                            let socket = client.socket_mut();
+                            let socket = client.socket_handler_mut();
                             // invariant: write-only shutdown — Shutdown::Both on a TLS frontend
                             // discards the receive buffer and elicits TCP RST, truncating the
                             // already-queued response. Canonical write-up: `HttpsSession::close`
@@ -8096,9 +8118,17 @@ mod tests {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("Mux::close without a backend never asks the proxy")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<SessionTcpStream, std::io::Error> {
+            unreachable!("Mux::close without a backend never asks the proxy")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {
@@ -11584,9 +11614,17 @@ mod tests {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("closing a backend only removes its session")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<SessionTcpStream, std::io::Error> {
+            unreachable!("closing a backend only removes its session")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {
@@ -11619,9 +11657,17 @@ mod tests {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("pending_links routed a stream of an error-GOAWAY linger")
         }
+        fn dial(
+            &self,
+            _session: Ulid,
+            _address: SocketAddr,
+            _unix_path: Option<&str>,
+        ) -> Result<SessionTcpStream, std::io::Error> {
+            unreachable!("pending_links routed a stream of an error-GOAWAY linger")
+        }
         fn register_socket(
             &self,
-            _socket: &mut TcpStream,
+            _socket: &mut SessionTcpStream,
             _token: Token,
             _interest: Interest,
         ) -> Result<(), std::io::Error> {

@@ -18,7 +18,7 @@ use rusty_ulid::Ulid;
 use socket2::{Domain, Protocol, Socket, Type};
 use sozu_command::{config::MAX_LOOP_ITERATIONS, logging::ansi_palette, ready::Ready};
 
-use crate::metrics::names;
+use crate::{metrics::names, transport::Network};
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerBindError {
@@ -634,6 +634,21 @@ impl SessionTcpStream {
             configured_peer,
             bytes_sent: 0,
         }
+    }
+
+    /// Start to connect to a backend on `network`, on behalf of the session
+    /// `session_ulid`. The connection keeps `address`, so that SOCKET log lines
+    /// fired on ECONNREFUSED (or any failed async `connect()`) can still render
+    /// `peer=<backend>`: `getpeername(2)` returns ENOTCONN in that state, exactly
+    /// when the operator needs to know which backend it is.
+    pub fn dial(
+        network: &impl Network<Stream = TcpStream>,
+        session_ulid: Ulid,
+        address: SocketAddr,
+        unix_path: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let stream = network.dial(address, unix_path)?;
+        Ok(Self::new(stream, session_ulid, Some(address)))
     }
 }
 

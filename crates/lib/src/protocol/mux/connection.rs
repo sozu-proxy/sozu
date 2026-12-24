@@ -34,7 +34,9 @@ use super::{
     h2_flood_detector, memoized_rtt,
 };
 use crate::metrics::names;
-use crate::{L7ListenerHandler, ListenerHandler, Readiness, clock, socket::SocketHandler};
+use crate::{
+    L7ListenerHandler, ListenerHandler, Readiness, clock, socket::SocketHandler, transport,
+};
 
 /// Module-level prefix used on every log line emitted from this module.
 /// Produces a bold bright-white `MUX-CONN` label (uniform across every
@@ -51,7 +53,7 @@ macro_rules! log_module_context {
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
-pub enum Connection<Front: SocketHandler> {
+pub enum Connection<Front: transport::Transport> {
     H1(H1Shell<Front>),
     H2(H2Shell<Front>),
 }
@@ -83,7 +85,7 @@ macro_rules! forward {
     };
 }
 
-impl<Front: SocketHandler> Connection<Front> {
+impl<Front: transport::Transport> Connection<Front> {
     pub fn new_h1_server(
         session_ulid: Ulid,
         front_stream: Front,
@@ -211,26 +213,14 @@ impl<Front: SocketHandler> Connection<Front> {
     pub fn position_mut(&mut self) -> &mut Position {
         forward!(&mut self, position)
     }
-    pub fn socket(&self) -> &TcpStream {
-        match self {
-            Connection::H1(c) => c.socket.socket_ref(),
-            Connection::H2(c) => c.socket.socket_ref(),
-        }
-    }
     /// Smoothed RTT of this connection's own socket, sampled once for the
     /// connection's whole life by [`memoized_rtt`] and reused by every
     /// access log that reports it: `client_rtt` for a frontend, `server_rtt`
     /// for a backend.
     pub(super) fn rtt(&self) -> Option<Duration> {
         match self {
-            Connection::H1(c) => memoized_rtt(&c.local_rtt, c.socket.socket_ref()),
-            Connection::H2(c) => memoized_rtt(&c.local_rtt, c.socket.socket_ref()),
-        }
-    }
-    pub fn socket_mut(&mut self) -> &mut TcpStream {
-        match self {
-            Connection::H1(c) => c.socket.socket_mut(),
-            Connection::H2(c) => c.socket.socket_mut(),
+            Connection::H1(c) => memoized_rtt(&c.local_rtt, &c.socket),
+            Connection::H2(c) => memoized_rtt(&c.local_rtt, &c.socket),
         }
     }
     /// The socket handler itself, for what only it knows how to record:
@@ -630,7 +620,8 @@ impl<Front: SocketHandler> Connection<Front> {
         forward!(self, has_pending_write())
     }
 
-    /// [`SocketHandler::bytes_sent`] of this connection's socket.
+    /// [`Transport::bytes_sent`](transport::Transport::bytes_sent) of this
+    /// connection's socket.
     pub(super) fn bytes_sent(&self) -> Option<usize> {
         match self {
             Connection::H1(c) => c.socket.bytes_sent(),
@@ -778,14 +769,29 @@ impl<Front: SocketHandler> Connection<Front> {
     }
 }
 
+impl<Front: SocketHandler> Connection<Front> {
+    pub fn socket(&self) -> &TcpStream {
+        match self {
+            Connection::H1(c) => c.socket.socket_ref(),
+            Connection::H2(c) => c.socket.socket_ref(),
+        }
+    }
+    pub fn socket_mut(&mut self) -> &mut TcpStream {
+        match self {
+            Connection::H1(c) => c.socket.socket_mut(),
+            Connection::H2(c) => c.socket.socket_mut(),
+        }
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct EndpointServer<'a, Front: SocketHandler>(pub &'a mut Connection<Front>);
+pub(super) struct EndpointServer<'a, Front: transport::Transport>(pub &'a mut Connection<Front>);
 #[derive(Debug)]
-pub(super) struct EndpointClient<'a>(pub &'a mut Router);
+pub(super) struct EndpointClient<'a, Back: transport::Transport>(pub &'a mut Router<Back>);
 
 // note: EndpointServer are used by client Connection, they do not know the frontend Token
 // they will use the Stream's Token which is their backend token
-impl<Front: SocketHandler + Debug> Endpoint for EndpointServer<'_, Front> {
+impl<Front: transport::Transport + Debug> Endpoint for EndpointServer<'_, Front> {
     fn readiness(&self, _token: Token) -> &Readiness {
         self.0.readiness()
     }
@@ -823,7 +829,7 @@ impl<Front: SocketHandler + Debug> Endpoint for EndpointServer<'_, Front> {
         self.0.start_stream(stream, context)
     }
 }
-impl Endpoint for EndpointClient<'_> {
+impl<Back: transport::Transport + Debug> Endpoint for EndpointClient<'_, Back> {
     fn readiness(&self, token: Token) -> &Readiness {
         match self.0.backends.get(&token) {
             Some(backend) => backend.readiness(),

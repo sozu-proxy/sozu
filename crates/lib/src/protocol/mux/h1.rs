@@ -37,7 +37,8 @@ use crate::{
         },
         shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
+    transport,
 };
 
 /// Prefix applied to every [`ConnectionH1`] log line. Matches the RUSTLS
@@ -2299,7 +2300,7 @@ impl ConnectionH1 {
 
 /// A [`ConnectionH1`] and the socket it speaks through: the only socket of
 /// the H1 frontend or backend path. `Connection::H1` holds one.
-pub struct H1Shell<Front: SocketHandler> {
+pub struct H1Shell<Front: transport::Transport> {
     /// The socket-free state machine.
     pub core: ConnectionH1,
     pub socket: Front,
@@ -2320,7 +2321,7 @@ pub struct H1Shell<Front: SocketHandler> {
 
 /// Renders the core and nothing else: a socket's own `Debug` is a file
 /// descriptor and two live address lookups, see `H2Shell`'s.
-impl<Front: SocketHandler> std::fmt::Debug for H1Shell<Front> {
+impl<Front: transport::Transport> std::fmt::Debug for H1Shell<Front> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.core.fmt(f)
     }
@@ -2329,7 +2330,7 @@ impl<Front: SocketHandler> std::fmt::Debug for H1Shell<Front> {
 /// The unit tests read and stage the state machine through the connection
 /// they drive.
 #[cfg(test)]
-impl<Front: SocketHandler> std::ops::Deref for H1Shell<Front> {
+impl<Front: transport::Transport> std::ops::Deref for H1Shell<Front> {
     type Target = ConnectionH1;
 
     fn deref(&self) -> &ConnectionH1 {
@@ -2338,13 +2339,13 @@ impl<Front: SocketHandler> std::ops::Deref for H1Shell<Front> {
 }
 
 #[cfg(test)]
-impl<Front: SocketHandler> std::ops::DerefMut for H1Shell<Front> {
+impl<Front: transport::Transport> std::ops::DerefMut for H1Shell<Front> {
     fn deref_mut(&mut self) -> &mut ConnectionH1 {
         &mut self.core
     }
 }
 
-impl<Front: SocketHandler> H1Shell<Front> {
+impl<Front: transport::Transport> H1Shell<Front> {
     /// Wrap a new connection around the socket it speaks through.
     ///
     /// The one read of `peer_addr()` on the connection's whole lifetime is
@@ -2536,7 +2537,7 @@ impl<Front: SocketHandler> H1Shell<Front> {
             "a linger starts on a frontend with nothing left to flush"
         );
         // The FIN follows the response; the client reads it all, then EOF.
-        if let Err(e) = shutdown_write(self.socket.socket_ref(), false) {
+        if let Err(e) = shutdown_write(&self.socket, false) {
             debug!(
                 "{} H1 closing without lingering after {}: shutdown failed: {:?}",
                 log_context!(self.core),
@@ -2582,7 +2583,7 @@ impl<Front: SocketHandler> H1Shell<Front> {
             return MuxResult::CloseSession;
         }
         let position = &self.core.position;
-        let result = match drain_discard(self.socket.socket_ref(), &mut remaining, |size| {
+        let result = match drain_discard(&mut self.socket, &mut remaining, |size| {
             // Bytes the client sent: counted like any frontend read.
             crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
         }) {
@@ -2640,7 +2641,7 @@ impl<Front: SocketHandler> H1Shell<Front> {
         UNSOLICITED_PROBES.with(|probes| probes.set(probes.get() + 1));
         let mut probe = [0u8; STATUS_CODE_PREFIX_LEN];
         let found = loop {
-            match socket.socket_ref().peek(&mut probe) {
+            match socket.peek(&mut probe) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) => break UnsolicitedInput::Closed,
                 Ok(peeked) if is_request_timeout_status_line(&probe[..peeked]) => {
@@ -2837,7 +2838,7 @@ mod tests {
                 test_support::{connected_socket, test_context, wait_for_input},
             },
         },
-        socket::SessionTcpStream,
+        socket::{SessionTcpStream, SocketHandler},
     };
 
     // ── The `peer=` slot of the MUX-H1 log prefix ───────────────────────

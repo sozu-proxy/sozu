@@ -23,9 +23,7 @@ use kawa::response::holds_interim_head;
 use mio::Token;
 
 use crate::{
-    L7ListenerHandler, ListenerHandler, Readiness,
-    socket::{SocketHandler, SocketResult},
-    transport::Transport,
+    L7ListenerHandler, ListenerHandler, Readiness, socket::SocketResult, transport::Transport,
 };
 
 use super::{Context, Endpoint, GlobalStreamId, Stream, memoized_rtt};
@@ -119,20 +117,19 @@ pub(super) enum LingerRead {
 /// ([`LingerRead::Wait`]), the client's EOF, an error, or `remaining` reaches
 /// zero ([`LingerRead::Close`]); `remaining` is decremented by every byte
 /// read, and `on_read` is told each read's size.
-pub(super) fn drain_discard(
-    socket: &mio::net::TcpStream,
+pub(super) fn drain_discard<S: Transport>(
+    socket: &mut S,
     remaining: &mut usize,
     mut on_read: impl FnMut(usize),
 ) -> LingerRead {
-    use std::io::{ErrorKind, Read};
+    use std::io::ErrorKind;
     let mut buf = [0u8; LINGER_READ_CHUNK];
-    let mut socket = socket;
     loop {
         if *remaining == 0 {
             return LingerRead::Close;
         }
         let len = (*remaining).min(buf.len());
-        match socket.read(&mut buf[..len]) {
+        match socket.raw_read(&mut buf[..len]) {
             Ok(0) => return LingerRead::Close,
             Ok(size) => {
                 debug_assert!(size <= *remaining, "a read never exceeds its buffer");
@@ -328,7 +325,7 @@ impl<'a, E, Front> ShellEndpoint<'a, E, Front> {
     }
 }
 
-impl<E: Endpoint, Front: SocketHandler> std::fmt::Debug for ShellEndpoint<'_, E, Front> {
+impl<E: Endpoint, Front: Transport> std::fmt::Debug for ShellEndpoint<'_, E, Front> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShellEndpoint")
             .field("inner", &self.inner)
@@ -337,7 +334,7 @@ impl<E: Endpoint, Front: SocketHandler> std::fmt::Debug for ShellEndpoint<'_, E,
     }
 }
 
-impl<E: Endpoint, Front: SocketHandler> Endpoint for ShellEndpoint<'_, E, Front> {
+impl<E: Endpoint, Front: Transport> Endpoint for ShellEndpoint<'_, E, Front> {
     fn readiness(&self, token: Token) -> &Readiness {
         self.inner.readiness(token)
     }
@@ -348,7 +345,7 @@ impl<E: Endpoint, Front: SocketHandler> Endpoint for ShellEndpoint<'_, E, Front>
         self.inner.peer_rtt(token)
     }
     fn local_rtt(&self) -> Option<Duration> {
-        memoized_rtt(self.sample, self.socket.socket_ref())
+        memoized_rtt(self.sample, self.socket)
     }
     fn end_stream<L: ListenerHandler + L7ListenerHandler>(
         &mut self,

@@ -13,6 +13,7 @@ use mio::{
     Interest, Registry, Token,
     net::{TcpListener as MioTcpListener, TcpStream},
 };
+use rusty_ulid::Ulid;
 use socket2::SockRef;
 use sozu_command::{
     listener_key::ListenerKey,
@@ -51,7 +52,7 @@ use crate::{
     },
     router::{RequestHeaders, RouteResult, Router, RouterError},
     server::{ListenToken, SessionManager},
-    socket::server_bind,
+    socket::{SessionTcpStream, server_bind},
     timer::TimeoutContainer,
 };
 
@@ -72,7 +73,7 @@ StateMachineBuilder! {
         Expect(ExpectProxyProtocol<TcpStream>),
         Sniff(H2cPrefaceSniff),
         Mux(MuxClear),
-        WebSocket(Pipe<crate::socket::SessionTcpStream, HttpListener>),
+        WebSocket(Pipe<SessionTcpStream, HttpListener>),
     }
 }
 
@@ -187,7 +188,7 @@ impl HttpSession {
             // PROXY header at `upgrade_expect`.
             let session_address = Some(peer);
             let session_ulid = clock::ulid();
-            let sock = crate::socket::SessionTcpStream::new(sock, session_ulid, session_address);
+            let sock = SessionTcpStream::new(sock, session_ulid, session_address);
 
             let frontend = mux::Connection::new_h1_server(
                 session_ulid,
@@ -418,11 +419,7 @@ impl HttpSession {
                 let session_ulid = clock::ulid();
                 let frontend = mux::Connection::new_h1_server(
                     session_ulid,
-                    crate::socket::SessionTcpStream::new(
-                        expect.frontend,
-                        session_ulid,
-                        Some(session_address),
-                    ),
+                    SessionTcpStream::new(expect.frontend, session_ulid, Some(session_address)),
                     expect.container_frontend_timeout.duration(),
                 );
                 let router = mux::Router::new(
@@ -521,11 +518,8 @@ impl HttpSession {
         }
 
         let session_ulid = clock::ulid();
-        let front_stream = crate::socket::SessionTcpStream::new(
-            sniff.frontend,
-            session_ulid,
-            sniff.session_address,
-        );
+        let front_stream =
+            SessionTcpStream::new(sniff.frontend, session_ulid, sniff.session_address);
         let router = mux::Router::new(
             self.configured_backend_timeout,
             self.configured_connect_timeout,
@@ -799,7 +793,7 @@ impl HttpSession {
 
     fn upgrade_websocket(
         &self,
-        ws: Pipe<crate::socket::SessionTcpStream, HttpListener>,
+        ws: Pipe<SessionTcpStream, HttpListener>,
     ) -> Option<HttpStateMachine> {
         // what do we do here?
         error!(
@@ -2440,13 +2434,22 @@ impl L7Proxy for HttpProxy {
         ListenerType::Http
     }
 
+    fn dial(
+        &self,
+        session: Ulid,
+        address: SocketAddr,
+        unix_path: Option<&str>,
+    ) -> Result<SessionTcpStream, std::io::Error> {
+        SessionTcpStream::dial(&self.registry, session, address, unix_path)
+    }
+
     fn register_socket(
         &self,
-        source: &mut TcpStream,
+        source: &mut SessionTcpStream,
         token: Token,
         interest: Interest,
     ) -> Result<(), std::io::Error> {
-        self.registry.register(source, token, interest)
+        self.registry.register(&mut source.stream, token, interest)
     }
 
     fn add_session(&self, session: Rc<RefCell<dyn ProxySession>>) -> Token {
