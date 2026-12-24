@@ -54,6 +54,9 @@ const LENGTH_PREFIX: usize = size_of::<u64>();
 /// so a corrupted prefix cannot make the exporter allocate without limit.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// How much is read from the events socket at a time.
+const READ_BYTES: usize = 16 * 1024;
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("failed to create the pulsar client, {0}")]
@@ -149,7 +152,7 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
                 backoff = min_backoff;
                 // Returns on EOF, which a main upgrade causes routinely.
                 pump(stream, &producer, &mut last_sequence).await?;
-                info!("Sōzu closed the events socket, reconnecting");
+                info!("The connection to the events socket is over, reconnecting");
             }
             Err(error) => {
                 // Expected during a main upgrade: the path is briefly absent
@@ -167,39 +170,17 @@ async fn export(config: ExporterConfiguration) -> Result<(), Error> {
     }
 }
 
-/// Read frames off one connection and publish each, until EOF.
+/// Read frames off one connection and publish each, until it is over.
 async fn pump(
     mut stream: UnixStream,
     producer: &Producer,
     last_sequence: &mut Option<u64>,
 ) -> Result<(), Error> {
     let mut buffer = Vec::new();
-    let mut scratch = [0u8; 16 * 1024];
 
     loop {
-        let read = match stream.read(&mut scratch).await {
-            Ok(0) => {
-                if !buffer.is_empty() {
-                    // A short write at the upgrade COMMIT can truncate the
-                    // last frame. Per the contract this is a reconnect
-                    // signal, not corruption — logging it as an error on every
-                    // `sozu upgrade` would train operators to ignore it.
-                    debug!(
-                        bytes = buffer.len(),
-                        "events socket closed mid-frame, discarding the partial frame"
-                    );
-                }
-                return Ok(());
-            }
-            Ok(read) => read,
-            Err(error) => {
-                warn!(error = error.to_string(), "events socket read failed");
-                return Ok(());
-            }
-        };
-        buffer.extend_from_slice(&scratch[..read]);
-
-        while let Some(payload) = next_frame(&mut buffer)? {
+        let read = read_frames(&mut stream, &mut buffer).await?;
+        for payload in read.frames {
             match decode(&payload) {
                 Some(event) => {
                     note_sequence(&event, last_sequence);
@@ -210,6 +191,62 @@ async fn pump(
                     // socket today, so this means a version skew worth seeing.
                     warn!("ignoring a frame on the events socket that is not a BackendEvent");
                 }
+            }
+        }
+        if read.over {
+            return Ok(());
+        }
+    }
+}
+
+/// What one read of the events socket gave.
+#[derive(Debug, Default, PartialEq)]
+struct Read {
+    /// The payloads of the frames that are now complete, in order.
+    frames: Vec<Vec<u8>>,
+    /// Nothing more can be read from this connection.
+    over: bool,
+}
+
+/// Wait for bytes on `stream` and split the frames they complete off `buffer`,
+/// where the start of the next one stays.
+async fn read_frames(stream: &mut UnixStream, buffer: &mut Vec<u8>) -> Result<Read, Error> {
+    let mut read = Read::default();
+
+    buffer.reserve(READ_BYTES);
+    match stream.read_buf(buffer).await {
+        Ok(0) => {
+            if !buffer.is_empty() {
+                // A short write at the upgrade COMMIT can truncate the
+                // last frame. Per the contract this is a reconnect
+                // signal, not corruption — logging it as an error on every
+                // `sozu upgrade` would train operators to ignore it.
+                debug!(
+                    bytes = buffer.len(),
+                    "events socket closed mid-frame, discarding the partial frame"
+                );
+            }
+            read.over = true;
+            return Ok(read);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(error = error.to_string(), "events socket read failed");
+            read.over = true;
+            return Ok(read);
+        }
+    }
+
+    loop {
+        let pending = buffer.len();
+        match next_frame(buffer)? {
+            Some(payload) => read.frames.push(payload),
+            None => {
+                // `next_frame` keeps the bytes of an incomplete frame and
+                // drops those of one it refuses. Where the next frame starts
+                // is then unknown, and so is the length of everything after.
+                read.over = buffer.len() < pending;
+                return Ok(read);
             }
         }
     }
@@ -298,6 +335,8 @@ async fn publish(producer: &Producer, event: &BackendEvent) -> Result<(), Error>
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     fn frame(payload: &[u8]) -> Vec<u8> {
@@ -348,6 +387,62 @@ mod tests {
             );
             assert!(buffer.is_empty(), "the connection's buffer is discarded");
         }
+    }
+
+    /// The bytes that follow a refused length are the middle of something: read
+    /// as frames, they gave one wrong length after the other.
+    #[tokio::test]
+    async fn a_refused_frame_ends_the_connection() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("a pair of sockets");
+        let mut buffer = Vec::new();
+
+        let whole = frame(b"first");
+        writer.write_all(&whole[..10]).await.expect("to write");
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read::default(),
+            "a frame that is not whole yet is waited for"
+        );
+        assert_eq!(buffer, whole[..10]);
+
+        let mut rest = whole[10..].to_vec();
+        rest.extend_from_slice(&(MAX_FRAME_BYTES as u64 + 1).to_le_bytes());
+        rest.extend_from_slice(&frame(b"second"));
+        writer.write_all(&rest).await.expect("to write");
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read {
+                frames: vec![b"first".to_vec()],
+                over: true,
+            },
+            "nothing is read past the refused frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_ends_the_connection() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("a pair of sockets");
+        let mut buffer = Vec::new();
+
+        let mut bytes = frame(b"first");
+        bytes.extend_from_slice(&frame(b"cut short")[..12]);
+        writer.write_all(&bytes).await.expect("to write");
+        drop(writer);
+
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("bytes"),
+            Read {
+                frames: vec![b"first".to_vec()],
+                over: false,
+            }
+        );
+        assert_eq!(
+            read_frames(&mut reader, &mut buffer).await.expect("an end"),
+            Read {
+                frames: Vec::new(),
+                over: true,
+            }
+        );
     }
 
     #[test]
