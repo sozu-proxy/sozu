@@ -1166,8 +1166,11 @@ skipping it produced a real flaky-test or papered-over-bug commit.
   The mechanism and the mutation table live in
   `crates/testing/e2e/COVERAGE.md > Clock-driven behaviour: what the wire can falsify`.
 - **One e2e test exercises external conformance:** `test_h2spec_conformance`
-  (`crates/testing/e2e/src/tests/tests.rs`) runs ~145 RFC 9113 scenarios via the `h2spec`
-  binary; CI installs it. It skips cleanly when `h2spec` is absent from `PATH`.
+  (`crates/testing/e2e/src/tests/tests.rs`) runs 146 RFC 9113 scenarios via the `h2spec`
+  binary; CI installs it. It skips cleanly when `h2spec` is absent from `PATH`. One case,
+  `http2/6.3/2`, needs its stream to be still open, so it runs on a path whose backend never
+  answers (`H2SPEC_UNANSWERED`): behind a backend that answers at once, it depended on whether
+  h2spec or the response was faster.
 
 ---
 
