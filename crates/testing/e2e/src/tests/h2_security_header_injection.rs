@@ -44,10 +44,11 @@ use sozu_command_lib::{
 };
 
 use super::h2_utils::{
-    H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_HEADERS, H2Frame, collect_response_frames,
-    contains_goaway, contains_rst_stream, decode_status, h2_handshake, log_frames, parse_h2_frames,
-    raw_h2_connection, rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test,
-    stream_status_matches, teardown, verify_sozu_alive,
+    H2_ERROR_PROTOCOL_ERROR, H2_FLAG_END_STREAM, H2_FRAME_DATA, H2_FRAME_HEADERS, H2Frame,
+    collect_response_frames, contains_goaway, contains_rst_stream, contains_rst_stream_with_error,
+    decode_status, h2_handshake, log_frames, parse_h2_frames, raw_h2_connection,
+    rejected_with_goaway_or_rst, setup_h2_listener_only, setup_h2_test, stream_status_matches,
+    teardown, verify_sozu_alive,
 };
 use crate::{
     mock::{
@@ -964,6 +965,153 @@ fn test_h2_repeated_content_length_reaches_an_h1_backend_once() {
             2,
             "H2->H1: a content-length repeated with one value is forwarded once (RFC 9110 §8.6)",
             try_h2_repeated_content_length_reaches_an_h1_backend_once
+        ),
+        State::Success
+    );
+}
+
+/// RFC 9113 §8.1.1: a request whose DATA does not add up to its
+/// `content-length` is malformed, whatever the backend has answered in the
+/// meantime. An HTTP/1.1 backend that answers `100 Continue` or `103 Early
+/// Hints` before the body used to lift the check: the DATA the client sent
+/// past its `content-length` was written after the body, where that backend,
+/// which delimits the body by `content-length`, reads a second request that
+/// Sōzu never routed (CWE-444). The stream is reset with PROTOCOL_ERROR and
+/// the surplus never leaves Sōzu; a body of the announced length still goes
+/// through.
+///
+/// TO SEE THIS RED: let `ConnectionH2::content_length_exempt`
+/// (`crates/lib/src/protocol/mux/h2.rs`) return true for a 1xx status on the
+/// server side too. The backend then reads `GET /hidden` behind each of the
+/// two long bodies, and no stream is reset.
+fn try_h2_interim_response_keeps_the_request_content_length_check() -> State {
+    type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+    type RawFrame = (u8, u8, u32, Vec<u8>);
+    const LONG: &[u8] = b"helloGET /hidden HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let (mut worker, mut backend, front_port) = setup_h2_with_sync_backend("H2-SEC-CL-INTERIM");
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake(&mut tls);
+    // Reads until `done` holds, and returns every frame read. The reads of
+    // `collect_response_frames` last two seconds each, too long here.
+    let frames_until = |tls: &mut TlsStream, done: &dyn Fn(&[RawFrame]) -> bool| {
+        tls.sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !done(&parse_h2_frames(&data)) && Instant::now() < deadline {
+            if let Ok(read) = tls.read(&mut buffer) {
+                data.extend_from_slice(&buffer[..read]);
+            }
+        }
+        parse_h2_frames(&data)
+    };
+
+    let mut post = request_prefix_localhost();
+    post[0] = 0x83; // :method POST
+    push_literal(&mut post, b"content-length", b"5");
+    let mut trailers = Vec::new();
+    push_literal(&mut trailers, b"grpc-status", b"0");
+
+    let interims = [
+        (100, "HTTP/1.1 100 Continue\r\n\r\n"),
+        (103, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"),
+    ];
+    // The DATA the client sends once it has the interim head, whether a
+    // trailer HEADERS frame ends the request instead of the DATA frame, and
+    // whether the stream has to be reset.
+    let bodies: [(&[u8], bool, bool); 4] = [
+        (LONG, false, true),
+        (b"hel", false, true),
+        (b"hel", true, true),
+        (b"hello", false, false),
+    ];
+
+    let mut failed = false;
+    let mut case = 0;
+    for (status, interim) in interims {
+        for (body, ended_by_trailers, malformed) in bodies {
+            // Every stream gets a backend connection of its own: a reset
+            // closes it, and so does the `Connection: close` of the 200.
+            let stream_id = 2 * case as u32 + 1;
+            tls.write_all(&H2Frame::headers(stream_id, post.clone(), true, false).encode())
+                .unwrap();
+            tls.flush().unwrap();
+            let accepted = (0..50).any(|_| backend.accept(case));
+            let head = (0..50)
+                .find_map(|_| backend.receive(case))
+                .unwrap_or_default();
+            backend.set_response(interim);
+            backend.send(case);
+            let answered = |frames: &[RawFrame]| stream_status_matches(frames, stream_id, status);
+            let interim_seen = answered(&frames_until(&mut tls, &answered));
+
+            tls.write_all(&H2Frame::data(stream_id, body.to_vec(), !ended_by_trailers).encode())
+                .unwrap();
+            if ended_by_trailers {
+                tls.write_all(&H2Frame::headers(stream_id, trailers.clone(), true, true).encode())
+                    .unwrap();
+            }
+            tls.flush().unwrap();
+
+            let (outcome, received) = if malformed {
+                let reset = |frames: &[RawFrame]| {
+                    contains_rst_stream_with_error(frames, stream_id, H2_ERROR_PROTOCOL_ERROR)
+                };
+                let was_reset = reset(&frames_until(&mut tls, &reset));
+                let received: String = (0..3).filter_map(|_| backend.receive(case)).collect();
+                (
+                    was_reset && b"hello".starts_with(received.as_bytes()),
+                    received,
+                )
+            } else {
+                let received = (0..50)
+                    .find_map(|_| backend.receive(case))
+                    .unwrap_or_default();
+                backend.set_response(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+                backend.send(case);
+                let done = |frames: &[RawFrame]| stream_status_matches(frames, stream_id, 200);
+                let completed = done(&frames_until(&mut tls, &done));
+                (completed && received == "hello", received)
+            };
+            if !(accepted && head.starts_with("POST / HTTP/1.1\r\n") && interim_seen && outcome) {
+                println!(
+                    "interim {status}, body {:?}, trailers {ended_by_trailers}: FAIL — \
+                     accepted={accepted} head={head:?} interim_seen={interim_seen} \
+                     backend received {received:?}",
+                    String::from_utf8_lossy(body)
+                );
+                failed = true;
+            }
+            backend.close(case);
+            case += 1;
+        }
+    }
+
+    backend.disconnect();
+    drop(tls);
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if !failed && stopped {
+        State::Success
+    } else {
+        println!("interim response and content-length FAIL — stopped={stopped}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_interim_response_keeps_the_request_content_length_check() {
+    assert_eq!(
+        repeat_until_error_or(
+            2,
+            "H2->H1: an interim response does not lift the request content-length check \
+             (RFC 9113 §8.1.1)",
+            try_h2_interim_response_keeps_the_request_content_length_check
         ),
         State::Success
     );

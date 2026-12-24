@@ -2660,7 +2660,13 @@ still linked, whether it arrives in the read of the head or later.
 `handle_data_frame` classifies the backend response
 (`ConnectionH2::backend_response_content`), where
 `ConnectionH2::content_length_exempt` skips the `content-length` checks for
-these responses. A 204 or a 304 cannot carry content (RFC 9110 §15.3.5,
+these responses. It skips them for a response only: on the server side
+`HttpContext::status` is the status of the response, which a backend may start
+before the request body has arrived, and a 100 or a 103 used to exempt the
+request still being read from its own `content-length` (pinned by
+`a_response_status_never_exempts_the_request_from_its_content_length` (`h2.rs`)
+and `test_h2_interim_response_keeps_the_request_content_length_check`
+(`crates/testing/e2e/src/tests/h2_security_header_injection.rs`)). A 204 or a 304 cannot carry content (RFC 9110 §15.3.5,
 §15.4.5), so a payload makes it malformed (RFC 9113 §8.1.1): the backend
 stream is reset with PROTOCOL_ERROR before the payload is queued, and
 `h2.bodiless_response_data_reset` is incremented. An H1 client that was

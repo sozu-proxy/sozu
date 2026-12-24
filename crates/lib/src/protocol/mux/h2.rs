@@ -6806,22 +6806,22 @@ impl ConnectionH2 {
     /// - 1xx informational responses
     /// - 204 No Content
     /// - 304 Not Modified
+    ///
+    /// Never for a request, which is what the server side reads: there
+    /// `context.status` describes the response, and a backend may start it
+    /// while the request body is still on its way. A 100 or a 103 that
+    /// exempted the request let a client send more DATA than its
+    /// `content-length` announced. An HTTP/1.1 backend delimits the body by
+    /// that field, so it read the surplus as the next request, one Sōzu had
+    /// neither routed nor checked (CWE-444).
     fn content_length_exempt(
         &self,
         context: &crate::protocol::kawa_h1::editor::HttpContext,
     ) -> bool {
         use crate::protocol::kawa_h1::parser::Method;
-        // HEAD method responses (only relevant when reading backend responses)
-        if self.position.is_client() && context.method == Some(Method::Head) {
-            return true;
-        }
-        // 1xx, 204, 304 status codes
-        if let Some(status) = context.status
-            && ((100..200).contains(&status) || status == 204 || status == 304)
-        {
-            return true;
-        }
-        false
+        self.position.is_client()
+            && (context.method == Some(Method::Head)
+                || matches!(context.status, Some(100..=199 | 204 | 304)))
     }
 
     /// What `handle_data_frame` does with the DATA payload of a backend
@@ -17244,6 +17244,62 @@ pub(super) mod tests {
             "a valid HEADERS after {N} resets must still open a stream, got rst={:?}",
             valid_rst.get(&valid_id)
         );
+    }
+
+    /// The status a backend has already answered never exempts the request
+    /// still being read from its `content-length` (RFC 9113 §8.1.1): on the
+    /// server side `HttpContext::status` describes the response, and a 100 or
+    /// a 103 usually precedes the request body. DATA past the announced
+    /// length, or an END_STREAM short of it, resets the stream.
+    ///
+    /// TO SEE THIS RED: drop `self.position.is_client()` from
+    /// `ConnectionH2::content_length_exempt`.
+    #[test]
+    fn a_response_status_never_exempts_the_request_from_its_content_length() {
+        // `:method POST`, `:path /`, `:scheme https`, `:authority localhost`
+        // and `content-length: 5`, as in
+        // `content_length_reset_recycles_stream_slot`.
+        let mut block = vec![0x83, 0x84, 0x87, 0x01, 0x09];
+        block.extend_from_slice(b"localhost");
+        block.extend_from_slice(&[0x0f, 0x0d, 0x01, b'5']);
+
+        for status in [None, Some(100), Some(103), Some(200), Some(204), Some(304)] {
+            for (flags, body) in [
+                (0, b"hello, and more".as_slice()),
+                (parser::FLAG_END_STREAM, b"hel".as_slice()),
+            ] {
+                let pool = default_limits_pool();
+                let (mut connection, mut context, mut router, _peer) = slot_recycle_fixture(&pool);
+                let headers =
+                    orphan_frame(1, parser::FLAG_END_HEADERS, 1, block.len() as u32, &block);
+                assert!(feed_and_drive(
+                    &mut connection,
+                    &mut context,
+                    &mut router,
+                    &headers
+                ));
+                let gid = connection
+                    .core
+                    .stream_table
+                    .get(1)
+                    .expect("premise: the request opened its stream");
+                context.streams[gid].context.status = status;
+                let data = orphan_frame(0, flags, 1, body.len() as u32, body);
+                assert!(feed_and_drive(
+                    &mut connection,
+                    &mut context,
+                    &mut router,
+                    &data
+                ));
+                let (rst, goaway) = rst_codes_and_goaways(&connection.socket.wire);
+                assert_eq!(
+                    (rst.get(&1).map(Vec::as_slice), goaway),
+                    (Some([PROTOCOL_ERROR_CODE].as_slice()), 0),
+                    "status {status:?}, body of {} bytes",
+                    body.len()
+                );
+            }
+        }
     }
 
     /// The same for a stream that got further: a valid request announcing
