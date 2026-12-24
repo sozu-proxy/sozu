@@ -254,6 +254,14 @@ Declared in `h2.rs` (`pub enum H2State`):
   used at an earlier revision — a collision the drift rule cannot tell from
   staleness, because it keys on the citation and not on where it sits. Do not
   convert it back.
+- A frontend reads nothing in `ServerSettings`. The client may send its requests
+  right behind its SETTINGS, and this state has no frame to expect yet, so the
+  arm that enters it withdraws READABLE. The `ServerSettings` arm of
+  `ConnectionH2::dispatch_writable_state`, which runs once the settings of Sōzu
+  are out, turns it on again. Left on, a read pass spent the READABLE edge of
+  those requests for nothing when the client had no room yet for the settings,
+  and the session slept until its timeout. Pinned by
+  `the_bytes_behind_the_settings_are_read_once_those_of_sozu_are_out` (`mod.rs`).
 - `Discard` (stream refused, a frame dropped for a stream reset by a stream
   error or earlier by us — RFC 9113 §5.1 —, or an orphaned DATA remainder
   skipped — see §5.4) is set in `refuse_stream_and_discard`,

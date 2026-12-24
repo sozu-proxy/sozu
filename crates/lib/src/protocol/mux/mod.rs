@@ -10057,6 +10057,72 @@ mod tests {
         );
     }
 
+    /// What a client sends right behind its settings waits until those of Sōzu are out.
+    /// Its READABLE edge has to wait as well, because no other one comes: a pass that
+    /// had nothing to read yet used to spend it, and the session slept until its
+    /// timeout.
+    ///
+    /// TO SEE THIS RED: in the `H2State::ClientSettings` arm of
+    /// `ConnectionH2::handle_read`, leave the interest in READABLE as it is.
+    #[test]
+    fn the_bytes_behind_the_settings_are_read_once_those_of_sozu_are_out() {
+        use std::io::Write;
+
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let (stream, mut client) = connected_socket();
+        let socket = MeteredSocket {
+            stream,
+            room: 10,
+            sent: 0,
+            tls: false,
+            held: 0,
+        };
+        let h2 = h2::H2Shell::new(
+            Ulid::generate(),
+            socket,
+            Position::Server,
+            &mut PoolBufferSource::new(Rc::downgrade(&pool)),
+            H2FloodConfig::default(),
+            H2ConnectionConfig::default(),
+            STAGED_BACK_TIMEOUT,
+            None,
+            STAGED_FRONT_TIMEOUT,
+            Some((h2::H2StreamId::Zero, h2::CLIENT_PREFACE_SIZE)),
+            Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
+        )
+        .expect("a pool with free buffers must yield an H2 connection");
+        let mut mux = mux_over(&pool, Connection::H2(h2));
+        let unread = |mux: &Mux<MeteredSocket, _>| {
+            mux.frontend
+                .socket()
+                .peek(&mut [0; 100])
+                .unwrap_or_default()
+        };
+
+        let wire = [PREFACE, &SETTINGS, &PING].concat();
+        client.write_all(&wire).expect("the client must send");
+        while unread(&mux) < wire.len() {
+            std::thread::yield_now();
+        }
+        let edge = Ready::READABLE | Ready::WRITABLE;
+        assert_eq!(pass(&mut mux, Token(0), edge), SessionResult::Continue);
+        assert!(
+            mux.frontend.has_pending_write() && unread(&mux) == PING.len(),
+            "premise: the settings of Sōzu wait for the client"
+        );
+
+        mux.frontend.socket_handler_mut().room = usize::MAX;
+        assert_eq!(
+            pass(&mut mux, Token(0), Ready::WRITABLE),
+            SessionResult::Continue
+        );
+        assert_eq!(unread(&mux), 0, "nothing else will announce the PING");
+    }
+
     /// The page of a client that is late, or wrong, leaves whole however slow that
     /// client is to take it. It may end its stream in the meantime, or go on with
     /// something that no request can hold: either used to close the session in the

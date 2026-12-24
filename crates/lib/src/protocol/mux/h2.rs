@@ -3147,6 +3147,11 @@ impl ConnectionH2 {
 
                 self.state = H2State::ServerSettings;
                 self.readiness.signal_pending_write();
+                // Nothing is read before the settings are out. A read pass
+                // without a frame to expect would spend the READABLE edge of
+                // what the client sent behind its own: the write that ends
+                // this state turns the interest back on.
+                self.readiness.interest.remove(Ready::READABLE);
                 return self.handle_frame(settings, 0, context, endpoint);
             }
             (H2State::ServerSettings, Position::Client(..)) => {
@@ -5129,6 +5134,7 @@ impl ConnectionH2 {
                 // arm serialises both into `zero`, which the preamble above
                 // drained in one write.
                 self.expect_header();
+                self.readiness.interest.insert(Ready::READABLE);
                 H2WritableStateTarget::Done(MuxResult::Continue)
             }
             // Proxying states — writing application data (request/response).

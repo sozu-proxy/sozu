@@ -211,6 +211,12 @@
 
 - A client that Sōzu answers itself, with a `400` or a `408`, gets the whole page. When the page did not fit at once in the socket of the client, it was cut if the client ended its stream while it read, or if it went on with something that is not HTTP.
 
+<!-- changelog-slot:h2-behind-the-settings -->
+
+### Fixed
+
+- A request that an HTTP/2 client sends right behind its settings is served also when the client has no room yet for those of Sōzu. The session did not see it, and closed at its timeout.
+
 <!-- changelog-slot:websocket-late-drain -->
 
 ### Fixed
