@@ -1,4 +1,7 @@
-use std::{cmp::min, io, ptr};
+use std::{
+    cmp::{max, min},
+    io, ptr,
+};
 
 /// AsBuffer is the trait used by Buffer to oparate on an arbitrary buffer.
 /// This is to allow the user to use Kawa over any type as long as it exposes a continious slice
@@ -125,6 +128,8 @@ impl<T: AsBuffer> Buffer<T> {
     pub fn consume(&mut self, count: usize) -> usize {
         let count = min(count, self.available_data());
         self.start += count;
+        // Bytes that leave without being parsed are not to be parsed any more.
+        self.head = max(self.head, self.start);
         count
     }
 
@@ -204,8 +209,59 @@ impl<T: AsBuffer> io::Read for Buffer<T> {
                 buf.as_mut_ptr(),
                 len,
             );
-            self.start += len;
         }
-        Ok(len)
+        Ok(self.consume(len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    struct Memory([u8; 16]);
+
+    impl AsBuffer for Memory {
+        fn as_buffer(&self) -> &[u8] {
+            &self.0
+        }
+        fn as_mut_buffer(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    /// A tunnel forwards what it reads without parsing it. `head` stayed behind `start` then:
+    /// the bytes that had left were still to parse, and `shift` took more off it than it had.
+    #[test]
+    fn bytes_that_leave_are_not_to_parse_any_more() {
+        let mut buffer = Buffer::new(Memory([0; 16]));
+        assert_eq!(buffer.write(b"0123456789").expect("a buffer"), 10);
+        let mut left = [0; 9];
+        assert_eq!(buffer.read(&mut left).expect("a buffer"), 9);
+        assert_eq!(&left, b"012345678");
+        assert_eq!(buffer.data(), b"9");
+        assert_eq!(buffer.unparsed_data(), b"9");
+
+        assert!(buffer.should_shift());
+        assert_eq!(buffer.shift(), 9);
+        assert_eq!(buffer.data(), b"9");
+        assert_eq!(buffer.unparsed_data(), b"9");
+        assert_eq!(buffer.available_space(), 15);
+    }
+
+    /// Parsed bytes that leave do not move `head`, which is past them.
+    #[test]
+    fn parsed_bytes_leave_what_is_to_parse() {
+        let mut buffer = Buffer::new(Memory([0; 16]));
+        assert_eq!(buffer.write(b"0123456789").expect("a buffer"), 10);
+        buffer.head = 6;
+        assert_eq!(buffer.consume(4), 4);
+        assert_eq!(buffer.unparsed_data(), b"6789");
+        assert_eq!(buffer.shift(), 4);
+        assert_eq!(buffer.data(), b"456789");
+        assert_eq!(buffer.unparsed_data(), b"6789");
+        assert_eq!(buffer.consume(16), 6);
+        assert!(buffer.is_empty() && buffer.unparsed_data().is_empty());
     }
 }
