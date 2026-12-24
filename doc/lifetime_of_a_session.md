@@ -896,8 +896,10 @@ stream whose request was received whole is open
 (`Mux::frontend_exchange_in_flight`), neither the entry check nor the in-loop
 check closes the session or queues `close_notify`, and the session closes once
 the response is complete. A request left incomplete at the client's EOF closes
-the session at once, and a full hang-up closes it whatever is in flight or left
-to flush (`Mux::client_is_gone`). A
+the session at once. So does an HTTP/2 response that waits for a window when
+nothing else is in flight: no WINDOW_UPDATE follows the EOF
+(`ConnectionH2::waits_for_window`). A full hang-up closes it whatever is in
+flight or left to flush (`Mux::client_is_gone`). A
 hang-up is ERROR or WRITE_CLOSED: `Ready::from(&Event)` raises WRITE_CLOSED
 for mio's `is_write_closed` (`EPOLLHUP` or `EPOLLERR`), which a half-close
 (`EPOLLRDHUP` alone) never raises. ERROR alone is not enough, because a reset

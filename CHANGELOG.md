@@ -383,6 +383,12 @@
 
 - An HTTP/1.1 client that is still sending its request when the backend answers it receives the whole response from a worker that is stopping too. After such a response Sōzu closes its side only, and reads what the client still sends for a while: closed at once, the connection answers those bytes with a reset, which destroys what the client has not read yet. During a soft stop, that of an upgrade included, Sōzu closed at once, and an upload refused early could lose most of the page that says why. The requests that end on an HTTP/1.1 connection during a soft stop are now logged as complete, and counted in `http.e2e.http11`, instead of as cut by the close of their session.
 
+<!-- changelog-slot:half-close-behind-a-closed-window -->
+
+### Fixed
+
+- An HTTP/2 client that stops sending while a response waits for one of its flow-control windows has its connection closed at once. No `WINDOW_UPDATE` can follow, so the rest of that response could never leave; Sōzu kept the connection, its buffers and its connection to the backend until a timeout. The client's other requests, if Sōzu received them whole, are still answered first.
+
 <!-- changelog-slot:passive-detection -->
 
 ### Added

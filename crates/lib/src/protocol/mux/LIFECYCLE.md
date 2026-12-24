@@ -386,7 +386,11 @@ from `Mux::ready`. Termination may be triggered by:
   received whole is open — the session serves the exchange and closes once
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
-  incomplete at the client's EOF holds nothing, and a full hang-up
+  incomplete at the client's EOF holds nothing. Nor does a response whose next
+  octets wait for a flow-control window (`ConnectionH2::waits_for_window`,
+  `h2.rs`): no WINDOW_UPDATE follows the EOF, so those octets can never leave,
+  and the close does not wait for them either
+  (`ConnectionH2::holds_stream_output`, `h2.rs`). A full hang-up
   (`Mux::client_is_gone`) is never in flight, nor does the close then wait for
   a flush: ERROR, or WRITE_CLOSED (mio's
   `is_write_closed`, `EPOLLHUP` or `EPOLLERR`, which a half-close never
@@ -3218,6 +3222,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Mux::frontend_exchange_in_flight` holds: it queues `close_notify` on its
     first line, and a half-closed client (RFC 9293 §3.6) is still owed the
     whole response ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)).
+    What a closed window holds back from a half-closed client delays no close
+    either (`ConnectionH2::holds_stream_output`, `h2.rs`): the session used to
+    wait for a WINDOW_UPDATE that could not come, until a timeout.
 12. **Loop budget.** Every inner loop in `Mux::ready` and
     `drive_frontend_shutdown_io` bounds iterations at
     `MAX_LOOP_ITERATIONS = 10_000` (`mod.rs`). A `Mux::ready` call that
@@ -3495,8 +3502,9 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     9218 incremental rotation and any future yield site) can leave bytes
     buffered without `expect_write` being set; stripping `WRITABLE` in that
     state strands the stream because edge-triggered epoll never re-fires for
-    sozu-owned buffers. Defence-in-depth for invariant 15. The same helper backs
-    `ConnectionH2::has_pending_write_full`, consulted by
+    sozu-owned buffers. Defence-in-depth for invariant 15. The same probe, less
+    what no client can release any more (invariant 11), backs
+    `H2Shell::has_pending_write_full`, consulted by
     `delay_close_for_frontend_flush` so shutdown-drain does not close before the
     stream bytes land on the socket.
 17. **RFC 9218 incremental peer count is bucket-scoped, ready-only, and kept

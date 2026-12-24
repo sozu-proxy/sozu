@@ -553,10 +553,27 @@ fn any_stream_has_pending_back(
     context_streams: &[Stream],
 ) -> bool {
     any_stream_id_matches(streams, |gid| {
-        context_streams
-            .get(gid)
-            .is_some_and(|s| !s.back.out.is_empty() || !s.back.blocks.is_empty())
+        context_streams.get(gid).is_some_and(has_pending_back)
     })
+}
+
+/// Whether outbound kawa bytes are queued on `stream`.
+fn has_pending_back(stream: &Stream) -> bool {
+    !stream.back.out.is_empty() || !stream.back.blocks.is_empty()
+}
+
+/// Whether the next output of a stream waits for a send window to open: a
+/// block of body, behind a `window` that takes none of it.
+///
+/// Frames already encoded in `kawa.out` do not wait, since their credit is
+/// spent. An empty block needs none (RFC 9113 §6.9.1).
+fn waits_for_window(kawa: &GenericHttpStream, window: i32) -> bool {
+    match kawa.blocks.front() {
+        Some(kawa::Block::Chunk(chunk)) if kawa.out.is_empty() => {
+            window < i32::from(!chunk.data.is_empty())
+        }
+        _ => false,
+    }
 }
 
 /// Iteration core of [`any_stream_has_pending_back`], split out so the
@@ -1852,6 +1869,32 @@ fn decode_discarded_field_block(
 }
 
 impl ConnectionH2 {
+    /// Whether the response of `stream` waits for the client of this frontend
+    /// to open a window, the stream's or the connection's.
+    pub(super) fn waits_for_window(&self, stream: &Stream) -> bool {
+        debug_assert!(
+            matches!(self.position, Position::Server),
+            "a client opens the windows of a frontend connection"
+        );
+        waits_for_window(
+            &stream.back,
+            min(stream.front_window, self.flow_control.window()),
+        )
+    }
+
+    /// Whether a stream holds output that can still leave.
+    ///
+    /// What waits for a window cannot, once the client's end of input was
+    /// read: no WINDOW_UPDATE follows it.
+    fn holds_stream_output(&self, streams: &[Stream]) -> bool {
+        let input_ended = self.readiness.event.is_hup() && !self.readiness.event.is_readable();
+        any_stream_id_matches(self.stream_table.streams(), |gid| {
+            streams.get(gid).is_some_and(|stream| {
+                has_pending_back(stream) && !(input_ended && self.waits_for_window(stream))
+            })
+        })
+    }
+
     /// Whether the client of a draining frontend can receive nothing more.
     ///
     /// A hang-up is `WRITE_CLOSED` (mio's `is_write_closed`: `EPOLLHUP` or
@@ -9198,14 +9241,15 @@ impl<Front: transport::Transport> H2Shell<Front> {
     /// back-buffer probe (LIFECYCLE §9 invariant 16). Used by shutdown-drain
     /// paths that must not close while any open stream still has outbound
     /// kawa bytes queued — a voluntary scheduler yield can leave `back.out`
-    /// or `back.blocks` non-empty without `expect_write` being set.
+    /// or `back.blocks` non-empty without `expect_write` being set. What
+    /// nothing can release any more does not count
+    /// (`ConnectionH2::holds_stream_output`).
     pub fn has_pending_write_full<L>(&self, context: &Context<L>) -> bool
     where
         L: ListenerHandler + L7ListenerHandler,
     {
         !self.write_failed
-            && (self.has_pending_write()
-                || any_stream_has_pending_back(self.core.stream_table.streams(), &context.streams))
+            && (self.has_pending_write() || self.core.holds_stream_output(&context.streams))
     }
 
     /// Flush the ordered output queue to the socket, counting its own bytes

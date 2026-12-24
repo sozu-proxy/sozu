@@ -32,6 +32,7 @@ use super::{
     h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
+    stream::Stream,
 };
 use crate::metrics::names;
 use crate::{
@@ -584,6 +585,15 @@ impl<Front: transport::Transport> Connection<Front> {
                 c.core.readiness.filter_interest().is_readable() || c.core.parked_on_buffer_pressure
             }
             Connection::H2(_) => self.readiness().event.is_readable(),
+        }
+    }
+
+    /// Whether the response of `stream` waits for the client to open an
+    /// HTTP/2 window ([`h2::ConnectionH2::waits_for_window`]).
+    pub(super) fn waits_for_window(&self, stream: &Stream) -> bool {
+        match self {
+            Connection::H1(_) => false,
+            Connection::H2(c) => c.core.waits_for_window(stream),
         }
     }
 
