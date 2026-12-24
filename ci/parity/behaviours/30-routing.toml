@@ -109,6 +109,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex"
+tests = []
+gap = "The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it."
+
+[[behaviour]]
 name = "Adding or removing a rule touches that rule only, and a refused rule is never stored"
 tests = [
   "sozu_lib::router::tests::add_*",

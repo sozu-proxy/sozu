@@ -3318,11 +3318,18 @@ impl Frontend {
         // template can reference for this rule pair. Index 0 is always the
         // full hostname/path; subsequent indices are wildcard tail / regex
         // groups.
+        //
+        // On the trie, `*` captures the leftmost label wherever it stands. A
+        // pre or post rule reads it as any host when it is alone
+        // (`DomainRule::Any`) and as a literal beside a regex label
+        // (`convert_regex_domain_rule`), and captures nothing for it.
+        let star_on_the_trie = front.position == RulePosition::Tree
+            && (front.hostname == "*" || front.hostname.starts_with("*."));
         let mut capture_cap_host = match domain_rule {
-            DomainRule::Any => 1,
+            DomainRule::Any => 1 + usize::from(star_on_the_trie),
             DomainRule::Exact(_) => 1,
             DomainRule::Wildcard(_) => 2,
-            DomainRule::Regex(regex) => regex.captures_len(),
+            DomainRule::Regex(regex) => regex.captures_len() + usize::from(star_on_the_trie),
         };
         let mut capture_cap_path = match path_rule {
             PathRule::Equals(_) | PathRule::EqualsPath(_) => 1,
@@ -8849,6 +8856,64 @@ mod tests {
                 Some("1-x-9"),
                 "{position:?}: $HOST[n] must number the captures left to right",
             );
+        }
+    }
+
+    /// On the trie, `*` captures the leftmost label, whether it stands alone
+    /// or beside regex labels, so `$HOST[n]` goes one capture further than the
+    /// groups of the regexes. `Frontend::new` counted the captures of a pre or
+    /// post rule, which reads `*` alone as any host and `*` beside a regex
+    /// label as itself: it refused a template that named the last capture.
+    /// Those two positions still have nothing to capture there.
+    ///
+    /// To SEE THIS RED: drop `star_on_the_trie` from `Frontend::new`.
+    #[test]
+    fn a_star_label_is_a_host_capture_on_the_trie_only() {
+        let rewritten_host =
+            |position: RulePosition, hostname: &str, template: &str, asked: &str| {
+                let mut front = test_http_frontend();
+                front.hostname = hostname.to_owned();
+                front.position = position;
+                front.rewrite_host = Some(template.to_owned());
+                let mut router = Router::new();
+                router.add_http_front(&front)?;
+                Ok(router.lookup(asked, "/", &Method::Get)?.rewritten_host)
+            };
+
+        for (hostname, template, asked, expected, one_too_many) in [
+            (
+                "*",
+                "$HOST[1].internal",
+                "localhost",
+                "localhost.internal",
+                "$HOST[2]",
+            ),
+            (
+                "*./app([0-9]+)/.example.com",
+                "$HOST[2]-$HOST[1].internal",
+                "blue.app7.example.com",
+                "7-blue.internal",
+                "$HOST[3]",
+            ),
+        ] {
+            assert_eq!(
+                rewritten_host(RulePosition::Tree, hostname, template, asked),
+                Ok(Some(expected.to_owned())),
+                "{hostname}: `*` is a capture on the trie",
+            );
+            for (position, template) in [
+                (RulePosition::Tree, one_too_many),
+                (RulePosition::Pre, template),
+                (RulePosition::Post, template),
+            ] {
+                assert!(
+                    matches!(
+                        rewritten_host(position, hostname, template, asked),
+                        Err(RouterError::InvalidHostRewrite(_)),
+                    ),
+                    "{position:?} {hostname}: {template} names a capture that does not exist",
+                );
+            }
         }
     }
 

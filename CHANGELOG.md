@@ -83,6 +83,11 @@
 ### Fixed
 
 - The main process reads all the answers of a worker that sends more than `max_command_buffer_size` bytes at once, after a large `sozu state load` for example. An answer cut in two by the end of the read buffer could stay in the socket until that worker sent something else, and the command that waited for it ended with its timeout.
+<!-- changelog-slot:tree-star-capture -->
+
+### Fixed
+
+- `rewrite_host` and `rewrite_path` can name the label that `*` takes when the hostname of a `TREE` frontend (the default position) is `*` alone or has `*` beside a regex label. `doc/configure.md` counts that label among the captures, but a template that named the last capture was refused with `Could not parse host rewrite` or `Could not parse path rewrite`: `$HOST[1]` for `*`, `$HOST[2]` for `*./app([0-9]+)/.example.com`. A hostname such as `*.example.com` was not concerned. Affects 2.0.0 to 2.3.8. Found by the simulation `router_walk`.
 
 <!-- changelog-slot:kawa-api-cleanup -->
 
