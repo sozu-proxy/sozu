@@ -625,6 +625,16 @@ pub enum ConfigError {
     DeserializeToml(String),
     #[error("Can not set this frontend on a {0:?} listener")]
     WrongFrontendProtocol(ListenerProtocol),
+    /// A frontend on an HTTPS listener has no certificate, neither its own nor
+    /// the one of the listener.
+    #[error(
+        "the frontend {hostname} on the HTTPS listener {address} has no certificate: set \
+         `certificate` and `key` on the frontend, or on the listener, to files that can be read"
+    )]
+    MissingCertificate {
+        address: SocketAddr,
+        hostname: String,
+    },
     #[error("Can not build a {expected:?} listener from a {found:?} config")]
     WrongListenerProtocol {
         expected: ListenerProtocol,
@@ -5921,9 +5931,10 @@ impl ConfigBuilder {
                                     if frontend.certificate.is_none() {
                                         debug!("known addresses: {:?}", self.known_addresses);
                                         debug!("frontend: {:?}", frontend);
-                                        return Err(ConfigError::WrongFrontendProtocol(
-                                            ListenerProtocol::Https,
-                                        ));
+                                        return Err(ConfigError::MissingCertificate {
+                                            address: frontend.address,
+                                            hostname: frontend.hostname.to_owned(),
+                                        });
                                     }
                                 }
                             }
@@ -8365,6 +8376,58 @@ mod tests {
             panic!("MyCluster is an HTTP cluster");
         };
         assert_eq!(cluster.answers["503"], "MyCluster.503");
+    }
+
+    /// The example of the section on HTTPS listeners loads as it is written,
+    /// with its certificate files: two listeners, and one frontend on each.
+    /// Without the certificate, the error names the frontend and the two keys.
+    ///
+    /// TO SEE THIS RED: remove the certificate from the example, as the page
+    /// had it. Measured: `must load: the frontend subdomain.domain.tld on the
+    /// HTTPS listener [::]:443 has no certificate`. For the error, return
+    /// `WrongFrontendProtocol` from `ConfigBuilder::populate_clusters`:
+    /// `got: Can not set this frontend on a Https listener`.
+    #[test]
+    fn the_documented_https_listener_example_loads() {
+        let blocks =
+            configure_md_toml_blocks("### HTTPS listener pairing — frontends and cluster protocol");
+        let [example] = blocks.as_slice() else {
+            panic!("one TOML example is expected, got {blocks:?}");
+        };
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/assets");
+        let example = example.replace("/etc/sozu/certificates/subdomain.domain.tld", assets);
+
+        let config =
+            build_toml(&example).unwrap_or_else(|error| panic!("{example}\nmust load: {error}"));
+
+        assert_eq!(config.http_listeners.len(), 1);
+        assert_eq!(config.https_listeners.len(), 1);
+        let ClusterConfig::Http(cluster) = &config.clusters["example"] else {
+            panic!("the example is an HTTP cluster");
+        };
+        let ports: Vec<(u16, bool)> = cluster
+            .frontends
+            .iter()
+            .map(|front| (front.address.port(), front.certificate.is_some()))
+            .collect();
+        assert_eq!(ports, [(80, false), (443, true)]);
+
+        let bare: String = example
+            .lines()
+            .filter(|line| !line.contains("certificate") && !line.starts_with("key"))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let error = build_toml(&bare).expect_err("a frontend without a certificate");
+        for part in [
+            "subdomain.domain.tld",
+            "[::]:443",
+            "`certificate` and `key`",
+        ] {
+            assert!(
+                error.to_string().contains(part),
+                "the error says {part}, got: {error}"
+            );
+        }
     }
 
     /// The three configuration files the repository ships carry no root

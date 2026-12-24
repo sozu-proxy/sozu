@@ -3448,24 +3448,34 @@ address = "[::]:80"
 [[listeners]]
 protocol = "https"
 address = "[::]:443"
-# Certificates are loaded via the runtime API or [listeners.https.certificates]
-# (see "Listeners" §Certificates and TLS).
 
 [clusters.example]
 protocol = "http"  # plaintext after TLS termination at the listener
-frontends = [
-  { address = "[::]:80",  hostname = "subdomain.domain.tld" },
-  { address = "[::]:443", hostname = "subdomain.domain.tld" },
-]
 backends = [
   { address = "[::1]:8080" },
 ]
+
+[[clusters.example.frontends]]
+address = "[::]:80"
+hostname = "subdomain.domain.tld"
+
+[[clusters.example.frontends]]
+address = "[::]:443"
+hostname = "subdomain.domain.tld"
+certificate = "/etc/sozu/certificates/subdomain.domain.tld/certificate.pem"
+certificate_chain = "/etc/sozu/certificates/subdomain.domain.tld/certificate_chain.pem"
+key = "/etc/sozu/certificates/subdomain.domain.tld/key.pem"
 ```
 
-Sōzu refuses to start when an HTTPS listener has no matching frontend — no
-graceful fallback. The listener-end-to-end design is intentional: TLS settings
-(cipher list, ALPN, SNI binding, X-Real-IP elision) live on the listener;
-per-cluster TLS-to-backend remains a separate v2.1.0 feature
+A frontend of the file on an HTTPS listener needs a certificate: its own
+`certificate` and `key`, or those of the listener. Sōzu refuses a file that
+gives neither, and names the frontend. An HTTPS listener without any frontend
+does start: it answers 404 to every request until frontends are added through
+the command socket.
+
+The listener-end-to-end design is intentional: TLS settings (cipher list, ALPN,
+SNI binding, X-Real-IP elision) live on the listener; per-cluster TLS-to-backend
+remains a separate v2.1.0 feature
 ([#1218](https://github.com/sozu-proxy/sozu/issues/1218)).
 
 ### Path matching precedence within a frontend
