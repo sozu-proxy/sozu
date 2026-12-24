@@ -126,6 +126,7 @@ jobs:
           - {harness: pool_walk, knob: POOL, seeds: 65536, steps: 400}
           - {harness: checkout_walk, knob: CHECKOUT, seeds: 32768, steps: 400}
           - {harness: kawa_h1_walk, knob: KAWA_H1, seeds: 16384, steps: 600}
+          - {harness: kawa_hpack_walk, knob: KAWA_HPACK, seeds: 8192, steps: 200}
           - {harness: certificate_walk, knob: CERTIFICATE, seeds: 2048, steps: 150}
           - {harness: router_walk, knob: ROUTER, seeds: 512, steps: 150}
           - {harness: health_check_walk, knob: HEALTH_CHECK, seeds: 4096, steps: 600}
