@@ -61,6 +61,12 @@ WORKDIR /usr/src/sozu
 RUN mkdir -p .cargo
 RUN cargo vendor --locked >.cargo/config.toml
 
+# Unset, both leave the release profile of `Cargo.toml` as it is, which is what
+# a published image is built with. The merge queue turns link-time optimisation
+# off, most of the time of this build (`dockerhub` in `.github/workflows/ci.yml`).
+ARG CARGO_PROFILE_RELEASE_LTO
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+
 # `-p sozu`: Cargo unifies features over the packages it builds together, and
 # `sozu-e2e`, another default member, turns on the test hooks of `sozu-lib`.
 RUN cargo build -p sozu --release --frozen --no-default-features --features jemallocator,${CRYPTO_PROVIDER}

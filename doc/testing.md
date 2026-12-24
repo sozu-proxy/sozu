@@ -302,7 +302,7 @@ The whole matrix costs about four hours of machines, so CI runs it once per chan
 | Event | Run | Left out |
 |---|---|---|
 | Pull request | `short`: the `msrv-full` cell (build, tests), `lint` (fmt, clippy, doc), two of the nine `proc-observer` cells, the simulations, the in-tree crates, `cargo audit`, both `Parity` checks, the systemd unit | the eight other cells, seven `proc-observer` cells, `fuzz`, the release builds, the Docker image |
-| Merge queue | `full` | nothing |
+| Merge queue | `full` | nothing; the Docker image is built without link-time optimisation |
 | Push to `main` that the queue tested | `none`: the Docker image, and the jobs a pull request has beside its cell and `lint` | the nine cells, `lint`, seven `proc-observer` cells, `fuzz`, the release builds, `Parity (tests)` |
 | Push to `main` that the queue did not test | `full` | nothing |
 | Tag | `full` | the Docker image, which `release.yml` builds |
@@ -311,6 +311,8 @@ A pull request can therefore be green and fail in the queue, on another crypto p
 example, or on a `Dockerfile` that does not build. The queue then takes it out, and the failed job is in the run of
 the `merge_group` event. To see such a failure before the queue does, run the cell locally with its flags, which are
 in the matrix of `pipeline-full`, or `docker build .`.
+The first link of the image with link-time optimisation is on the push to `main`. A failure there leaves that commit
+without an image on Docker Hub, and `docker build .` reproduces it.
 `Parity (tests)` holds a pull request to the jobs it has. They repeat all the tests of the initial state but sixteen,
 which need ring, OpenSSL or FIPS, so a move that is not declared shows on the pull request.
 

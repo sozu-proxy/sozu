@@ -100,7 +100,7 @@ Every artefact built from this tree defaults to `crypto-aws-lc-rs`, and each kee
 
 For stable tags (`X.Y.Z`), the workflow also pushes `clevercloud/sozu:${VERSION}` and `clevercloud/sozu:latest` to Docker Hub. RC tags (`X.Y.Z-rc.N`) are marked as GitHub prereleases and skip the `:latest` move; they also do not push a tagged Docker image. `workflow_dispatch` rebuilds of an existing stable tag publish only `clevercloud/sozu:${VERSION}` and do **not** move `clevercloud/sozu:latest`. A tag up to 2.3.8 predates the move of the crates under `crates/`: dispatch its rebuild from the tag itself (`gh workflow run release.yml --ref <tag> -f tag=<tag>`), so that the workflow and the tree agree on the paths. To deliberately move `:latest` you must push the corresponding git tag (force-push of an immutable tag is blocked by repo policy — bump the patch version instead).
 
-The pre-existing `dockerhub` job in `.github/workflows/ci.yml` is gated off on tag pushes — version-pinned and `:latest` images come exclusively from the release workflow. A push to `main` produces the `clevercloud/sozu:${SHA}` alias. The merge queue builds the image without pushing it, and a pull request does not build it.
+The pre-existing `dockerhub` job in `.github/workflows/ci.yml` is gated off on tag pushes — version-pinned and `:latest` images come exclusively from the release workflow. A push to `main` produces the `clevercloud/sozu:${SHA}` alias. The merge queue builds the image without link-time optimisation and without pushing it, and a pull request does not build it.
 
 Verify the Docker Hub tag, then click 'Publish' on the draft release.
 
