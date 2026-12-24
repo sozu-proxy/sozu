@@ -463,6 +463,15 @@ response). Both write paths built that vector per pass.
   2.00** and `fcntl` 5.00 → 0 per H1 request (H2: 8.10 → 2.00 and 6.10 → 0). It
   also stopped skipping UDP health probing when the worker was out of
   descriptors.
+- **A turn no longer goes through every health check.** `HealthChecker::poll` and
+  `UdpHealthChecker::poll`, called once per loop turn, looked up the last cycle of
+  every cluster that has a check to find those that were due. Both now keep them in
+  the order of their dates (`ProbeSchedule`, `crates/lib/src/probe_schedule.rs`), and
+  a turn only looks at those that are due. A turn on which none is due, measured with
+  `crates/lib/benches/health_check_turn.rs` on both versions: **66 µs → 21 ns** with
+  1 000 clusters under an HTTP or TCP check and 1.3 ms → 34 ns with 10 000; 43 µs →
+  26 ns and 0.9 ms → 25 ns under `udp.health`. A worker without any health check
+  executes the same instructions as before.
 
 ### 3.11 Session setup
 

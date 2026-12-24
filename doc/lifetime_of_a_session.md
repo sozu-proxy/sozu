@@ -55,8 +55,10 @@ Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the worker's `Registry` instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed
-([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). Loop time is observable
-through the `epoll_time` and `event_loop_time` metrics
+([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). The checkers keep the
+clusters that they probe in the order of their dates (`ProbeSchedule`,
+`crates/lib/src/probe_schedule.rs`), so that a turn only looks at those that are due.
+Loop time is observable through the `epoll_time` and `event_loop_time` metrics
 (`names::event_loop`, `crates/lib/src/metrics/names.rs`). Clocks are read through the
 vDSO and cost no system call: the mux samples the clock once per pass
 (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.5).

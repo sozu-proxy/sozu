@@ -887,7 +887,8 @@ the bus — is diagrammed in [architecture.md](architecture.md#events).
 
 - **Non-blocking**: Health checks share the mio event loop with normal proxy
   operations. There are no additional threads, and checks never block request
-  processing.
+  processing. A turn of that loop only looks at the clusters that are due and at the
+  probes in flight, however many clusters have a check.
 - **Per-cluster configuration**: Each cluster can have its own probe mode, port,
   URI, interval, thresholds, and accepted statuses. Clusters without a `health_check`
   section are not checked.
