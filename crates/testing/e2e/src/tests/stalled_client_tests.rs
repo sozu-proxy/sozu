@@ -312,8 +312,9 @@ fn try_clients_that_stopped_reading(
 ///
 /// TO SEE THIS RED: drop the `client_stopped_reading` close from the
 /// `should_write` tail of `Mux::timeout_inner`
-/// (`crates/lib/src/protocol/mux/mod.rs`), or, over HTTP/1.1, make `ahead`
-/// false in `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`).
+/// (`crates/lib/src/protocol/mux/mod.rs`), or, over HTTP/1.1, make
+/// `ConnectionH1::reads_ahead` (`crates/lib/src/protocol/mux/h1.rs`) answer
+/// `false`.
 fn front_timeout_closes_a_client_that_stopped_reading(protocol: Protocol) {
     let state = repeat_until_error_or(3, "front_timeout: a client that stopped reading", || {
         try_clients_that_stopped_reading("STALLED-TIMEOUT", protocol, |worker| {

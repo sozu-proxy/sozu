@@ -2838,7 +2838,7 @@ fn abandon_worker(mut worker: Worker, reason: String) -> State {
 ///
 /// To SEE THIS RED, three recipes, one per check:
 ///
-/// - in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) invert the
+/// - in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) invert the
 ///   `if stream.context.keep_alive_frontend` arm that resets the slot to
 ///   `Idle` — sozu then closes every frontend after one response, and the
 ///   liveness check reports "there was no idle keep-alive session left for
@@ -5322,7 +5322,7 @@ fn test_h1_to_h2_basic_request() {
 /// as its SETTINGS_INITIAL_WINDOW_SIZE. Both backends read every request
 /// body to its end before answering.
 ///
-/// TO SEE THIS RED: in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`),
+/// TO SEE THIS RED: in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`),
 /// drop the clearing of `back_received_end_of_stream` from the keep-alive
 /// reset: in a debug build the fresh-backend-leg `debug_assert!` of
 /// `ConnectionH2::start_stream` panics on the second request, and in a

@@ -181,7 +181,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `test_h1_websocket_upgrade_survives_a_dropped_connection_option`
   (`crates/testing/e2e/src/tests/h1_connection_nomination_tests.rs`).
   A request whose `Connection` lines list the `close` option clears
-  `keep_alive_frontend`, so `ConnectionH1::writable`
+  `keep_alive_frontend`, so `ConnectionH1::handle_write`
   (`crates/lib/src/protocol/mux/h1.rs`) closes the client connection after the
   response (RFC 9112 §9.6). `close` is matched as a case-insensitive list
   token across every `Connection` line (RFC 9110 §7.6.1), as
@@ -195,7 +195,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   (`crates/testing/e2e/src/tests/mux_tests.rs`).
   While Sōzu shuts down (`HttpContext::closing`, set by
   `Mux::shutting_down_inner`, `crates/lib/src/protocol/mux/mod.rs`),
-  `ConnectionH1::writable` closes the client connection after the response
+  `ConnectionH1::handle_write` closes the client connection after the response
   whatever the flags say, and the request announces it (sozu-proxy/sozu#1690):
   `merge_connection_options_into_close`
   (`crates/kawa/src/protocol/h1/connection.rs`) elides every
@@ -210,7 +210,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   with every `Upgrade` field it nominates, so the backend answers in
   HTTP/1.1, which it always may (RFC 9110 §7.8), and the client retries
   the upgrade on a new connection. Keeping it would not upgrade either:
-  `ConnectionH1::writable` tests `closing` before it handles a 101, so the
+  `ConnectionH1::handle_write` tests `closing` before it handles a 101, so the
   client would be switched to a connection that closes at once. Covered by
   `a_shutting_down_request_announces_only_the_close` and
   `a_shutting_down_request_does_not_upgrade` (unit, in `editor.rs`). The
@@ -236,7 +236,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   `Transfer-Encoding` excepted, and the line keeps only `close`,
   `keep-alive` and `upgrade`, so a proxy between Sōzu and the client cannot
   be told to delete the `Sozu-Id` pushed here or the response edits and
-  HSTS `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) adds after
+  HSTS `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) adds after
   the callback. The walk's reading stands, since the strip keeps both
   options, and a response that needs no strip pays no walk for it. A 101
   keeps its `Connection: Upgrade`. A backend's trailer section is not
@@ -298,7 +298,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   RST_STREAM to an H2 client and a closed connection to an H1 one
   (`crates/lib/src/protocol/mux/LIFECYCLE.md` §8.4). It is also what closes an H1
   client connection after the response, cleanly ended or not:
-  `ConnectionH1::writable` keeps the connection only while both
+  `ConnectionH1::handle_write` keeps the connection only while both
   `keep_alive_frontend` and `keep_alive_backend` hold (RFC 9112 §9.6,
   sozu-proxy/sozu#1642). The callback never clears `keep_alive_frontend`
   itself: `HttpContext` also serves H2 frontends, where that flag sends a
@@ -330,7 +330,7 @@ mutable companion to the Kawa parser. Its `kawa::h1::ParserCallbacks` impl
   so `Connection: keep-alive, close` closes the backend too. While Sōzu
   shuts down, every final response gets the same merged line ending in
   `close`, in HTTP/1.1 as in HTTP/1.0 and with or without a `Connection` of
-  its own, since `ConnectionH1::writable` closes the client connection after
+  its own, since `ConnectionH1::handle_write` closes the client connection after
   it; the backend's own `close` still clears `keep_alive_backend`, and a 1xx
   is left alone as above (sozu-proxy/sozu#1690, covered by
   `a_shutting_down_response_announces_only_the_close` and
@@ -550,7 +550,7 @@ already refuses a non-digit `content-length` with `RejectReason::DuplicateCl` be
 `on_response_headers` applies the same check first, before the 204/304/1xx
 override of `body_size`, and increments
 `names::http::BACKEND_CONTENT_LENGTH_INVALID`. The failed response parse makes
-`ConnectionH1::readable` end the backend stream, and
+`ConnectionH1::handle_read` end the backend stream, and
 `shared::end_stream_decision` answers the client 502 because no byte of the
 response was consumed.
 
@@ -572,7 +572,7 @@ root `Cargo.toml`, in place of the path dependency) and delete the clause: the `
 rows then parse clean.
 
 The resulting `ParsingPhase::Error` is observed by the mux H1 connection in
-`ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`), which checks
+`ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), which checks
 `kawa.is_error()` immediately after `kawa::h1::parse` and, on the server side,
 calls
 `set_default_answer(..., 400, ...)` and returns — before routing or the
@@ -609,9 +609,9 @@ Content-Length clause above this one fires on traffic kawa accepts, and deleting
 tests red. The guard increments
 `names::http::FRONTEND_REQUEST_TARGET_FRAGMENT`, logs a `warn!` and errors the
 parse, which is answered 400 before routing at both frontend parse sites of
-`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::readable`, which
+`ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`): `ConnectionH1::handle_read`, which
 also counts `http.frontend_parse_errors`, and the keep-alive branch of
-`ConnectionH1::writable` that parses a pipelined request, which does not.
+`ConnectionH1::handle_write` that parses a pipelined request, which does not.
 
 The clause cannot fire for an H2 request: `kawa::h2::headers::decode_head` already
 refuses a `:path` carrying `#` with `RejectReason::InvalidPath`
@@ -677,9 +677,9 @@ request, `kawa::h1::parse` maps `BodySize::Empty` to
 `ParsingPhase::Terminated` before calling `callbacks.on_headers`, pushes the
 end-of-headers `Flags` block with `end_stream: true`, and leaves the bytes
 that follow in `unparsed_data()`. Responses keep the close-delimited mapping.
-The request is therefore forwarded complete, `ConnectionH1::readable` stops
+The request is therefore forwarded complete, `ConnectionH1::handle_read` stops
 reading the frontend, and the pipelined request stays unparsed until the
-keep-alive branch of `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+keep-alive branch of `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
 parses, routes and edits it on its own. `body_size` stays `Empty`: nothing is
 injected on the wire, the phase alone ends the message.
 
@@ -743,8 +743,8 @@ block, and nothing bounded the number of trailer fields but the buffer.
 
 `HttpContext::filter_request_trailers` (`editor.rs`) closes both paths. Both
 frontend parse sites of `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`) call it
-right after `kawa::h1::parse`: `ConnectionH1::readable`, and the keep-alive
-branch of `ConnectionH1::writable` that parses a pipelined request.
+right after `kawa::h1::parse`: `ConnectionH1::handle_read`, and the keep-alive
+branch of `ConnectionH1::handle_write` that parses a pipelined request.
 
 - **Client attribution.** Every field named in `TRAILER_SPOOF_VECTOR_HEADERS`
   (`editor.rs`), compared without case, is elided: `X-Real-IP`,
@@ -786,7 +786,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   kawa in error, so the parse-error branch of the call site answers it: 400
   when no response started, or a cut response when the backend already
   answered (the `Position::Server` arms of that branch in
-  `ConnectionH1::readable`). Both arms first end the backend stream when the
+  `ConnectionH1::handle_read`). Both arms first end the backend stream when the
   stream is linked, because the head and body may already sit on the backend
   as a request cut before its trailer section. On an H1 backend the
   connection then closes and is never pooled. The 400 arm clears the response
@@ -798,7 +798,7 @@ branch of `ConnectionH1::writable` that parses a pipelined request.
   connection stays open for its other streams (sozu-proxy/sozu#1716). The
   client connection closes once the answer is flushed, whatever the answer's
   `Connection` header says: the rejected request was never received whole, so
-  `ConnectionH1::writable` reads no further request from that connection
+  `ConnectionH1::handle_write` reads no further request from that connection
   (RFC 9112 §6.3, sozu-proxy/sozu#1721). The field over the bound is never forwarded. The request
   is refused rather than trimmed, as H2 resets the stream with
   `ENHANCE_YOUR_CALM`, because a peer sending that many trailer fields is
@@ -885,7 +885,7 @@ receives and the answer the client gets. The H2 side is covered by
 ### 2.4 A 101 answers only a request that asked for it
 
 A backend's `101 Switching Protocols` hands the rest of the client connection
-to that backend: `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+to that backend: `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
 answers a forwarded 101 with `MuxResult::Upgrade`, and
 `HttpSession::upgrade_mux` (`crates/lib/src/http.rs`) or `HttpsSession::upgrade_mux`
 (`crates/lib/src/https.rs`) turns the session into a `Pipe`, which forwards every
@@ -961,15 +961,15 @@ Content-Length clause of §2.1
 and before the status is captured. It
 increments `names::http::BACKEND_UNSOLICITED_UPGRADE`, logs a `warn!` and
 errors the parse. The decision has to be made there. A parsed head is
-serialised to the client, and the 101 arm of `ConnectionH1::writable` runs
+serialised to the client, and the 101 arm of `ConnectionH1::handle_write` runs
 only once the response is completely written, so by then the 101 is on the
 wire and can no longer become a 502. The failed parse takes the path of §2.1:
-`ConnectionH1::readable` ends the backend stream and, the response being
+`ConnectionH1::handle_read` ends the backend stream and, the response being
 neither terminated nor kept alive, force-disconnects that backend connection,
 whose protocol state is now unknown. `shared::end_stream_decision` then
 answers 502 to the client, H1 or H2. No byte of the 101 has left by then,
 even when its head arrives over several backend reads: the H1 frontend's
-`ConnectionH1::writable` writes nothing of a response whose head has not
+`ConnectionH1::poll_write_target` writes nothing of a response whose head has not
 finished parsing, and `ConnectionH2::write_streams`
 (`crates/lib/src/protocol/mux/h2.rs`) prepares nothing before the main phase. Before
 that gate an H1 client could read the partial 101 head, cut or followed by
@@ -979,7 +979,7 @@ final response. The access log records that 502 under the routed cluster,
 and `names::http::BACKEND_PARSE_ERRORS` counts it too. A backend that closes
 inside the 101 head is never judged as a 101 and is not counted: the stream
 ends on a dead backend, which is also a 502. The 101 arm of
-`ConnectionH1::writable` keeps a `debug_assert!` on the flag and, should a
+`ConnectionH1::handle_write` keeps a `debug_assert!` on the flag and, should a
 101 ever reach it unasked, counts it, marks the stream closing, and closes
 the connection instead of tunnelling. That 101 has already been written, so
 the client gets no 502 there. The H2-backend twin is the 101 refusal of
@@ -1202,7 +1202,7 @@ a wedged session, or a security regression.
    mode, and the rendered `sozu_id_header` label
    (`editor.rs`). The request id (`HttpContext::id`, `editor.rs`) IS
    rotated per request: `reset` takes the next request's id as its argument,
-   and the keep-alive branch of `ConnectionH1::writable`
+   and the keep-alive branch of `ConnectionH1::handle_write`
    (`crates/lib/src/protocol/mux/h1.rs`) mints it with `Context::next_request_id`
    (`crates/lib/src/protocol/mux/mod.rs`), the per-session source that also numbers
    H2 streams — no syscall, no allocation. `Sozu-Id` (request and response),

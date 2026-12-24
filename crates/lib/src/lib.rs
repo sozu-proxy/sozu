@@ -2118,7 +2118,7 @@ impl SessionMetrics {
     ///
     /// Overwrites, exactly like [`Self::backend_stop`] and for the same
     /// reason: a 1xx informational response is forwarded and the back buffer
-    /// is then cleared — `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+    /// is then cleared — `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
     /// in its 100-Continue and other-interim (102-199) arms, `ConnectionH2::handle_1xx_reset`
     /// (`crates/lib/src/protocol/mux/h2.rs`) — so the final response re-enters that
     /// transition from the initial parsing phase. Last write wins, which anchors

@@ -79,12 +79,12 @@ impl StreamState {
 /// The bound is `2 * MAX_ARMED_REPLAY_CAPTURES * buffer_size` and not a byte
 /// budget, because each capture is independently bounded — a write that would
 /// carry one past its front kawa's `storage.capacity()` drops it whole
-/// (`super::h1::ConnectionH1::writable`), which is HAProxy's "Requests not
+/// (`super::h1::ConnectionH1::capture_request`), which is HAProxy's "Requests not
 /// fitting in a single buffer will never be retried". Counting captures is
 /// therefore a memory bound, not a proxy for one.
 ///
 /// The factor of two is `Vec`'s amortized growth and is part of the bound,
-/// not a footnote to it. `ConnectionH1::writable` calls `Vec::reserve`, which
+/// not a footnote to it. `ConnectionH1::capture_request` calls `Vec::reserve`, which
 /// grows to `max(2 * old_capacity, required)`, while the guard beside it
 /// bounds `len` — not `capacity` — by `storage.capacity()`. A capture written
 /// in one pass has `capacity == len`; one assembled over several partial
@@ -628,7 +628,7 @@ impl Stream {
     ///   This is pingora's `RetryType::ReusedOnly`. It is a POLICY, not a
     ///   diagnosis: sozu cannot tell a stale pool socket from an origin
     ///   that half-closed after processing the request, or from one that
-    ///   crashed mid-request — `super::h1::ConnectionH1::readable` treats
+    ///   crashed mid-request — `super::h1::ConnectionH1::handle_read` treats
     ///   every `size == 0` alike. Restricting replay to pooled connections
     ///   narrows it to the case where an unobserved idle close is
     ///   plausible; the conjunct below is what makes re-issuing permissible.
@@ -667,7 +667,7 @@ impl Stream {
     ///
     /// The bytes go back into `front.out` as an owned `Store::Alloc`, and
     /// they are PREPENDED. `out` is not necessarily empty at this point:
-    /// [`super::h1::ConnectionH1::writable`] answers a partial
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) answers a partial
     /// `socket_write_vectored` by signalling a pending write and returning,
     /// and `kawa::Kawa::consume` pushes the partially consumed store back to
     /// the FRONT of `out` (kawa-0.7.1 `storage/repr.rs`), so the bytes the

@@ -834,7 +834,7 @@ fn test_answer_to_head_has_no_body() {
 /// timeout.
 ///
 /// TO SEE THIS RED, drop `stream.front.consume(0)` from the keep-alive arm of
-/// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`).
+/// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`).
 fn try_answers_go_on_past_the_size_of_the_buffer() -> State {
     const REQUESTS: usize = 40;
     // No `Connection: close`, so the connection is kept.

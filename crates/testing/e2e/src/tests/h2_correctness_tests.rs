@@ -2732,7 +2732,7 @@ fn setup_single_h1_backend_listener(
 
 /// Firefox shape: no `priority` header, H1 backend with Content-Length,
 /// 80 892 bytes (HAR-exact value from Sébastien Brunat's 2026-04-23 AM
-/// report). Exercises `ConnectionH1::readable`
+/// report). Exercises `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) on the write path — the site where C1
 /// (`signal_pending_write` missing on `Ready::WRITABLE` insert)
 /// historically parked large asset deliveries.
@@ -2866,7 +2866,7 @@ fn test_h2_chrome_shape_h1_cl_drains_fully() {
 
 /// PHP/Apache shape: chunked + per-chunk `flush()` cadence from
 /// [`ChunkedFlushH1Backend`], 312 215 bytes (HAR-exact `big.svg`). Pre-C1
-/// fix this would park because `ConnectionH1::readable`
+/// fix this would park because `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) flipped `Ready::WRITABLE` on the peer
 /// without `signal_pending_write()` and edge-triggered epoll never
 /// re-fired for the queued bytes. Post-fix the stream drains within 5 s.
@@ -3266,7 +3266,7 @@ fn test_h2_coalesced_chrome_firefox_streams_drain() {
 //   yield with no `expect_write`. Fixed by `3f9f5e38`, which scopes the
 //   count per urgency bucket and looks it up per-stream by urgency —
 //   today `ReadyIncrementalCensus` in `mux/h2_scheduler.rs`.
-// * **Bug 1 (H1→H2 wake-gap)**: `ConnectionH1::readable`
+// * **Bug 1 (H1→H2 wake-gap)**: `ConnectionH1::handle_read`
 //   (`crates/lib/src/protocol/mux/h1.rs`) wraps the Linked-peer
 //   `signal_pending_write()` call inside `if kawa.is_main_phase()`.
 //   kawa 0.6.8 `storage/repr.rs` declares `Terminated` as a main-phase
@@ -3427,7 +3427,7 @@ fn test_h2_mixed_urgency_incremental_solo_drains() {
 /// sōzu's H1 reader at `mux/h1.rs` receives headers+body in a single
 /// `socket_read` cycle. `kawa::h1::parse` transitions kawa from
 /// `Headers` → `Body` → `Terminated` within one call. At the
-/// `kawa.is_main_phase()` guard of `ConnectionH1::readable`
+/// `kawa.is_main_phase()` guard of `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`), `kawa.is_main_phase() == false` after
 /// the transition, so the Linked-peer `signal_pending_write()` call inside
 /// that guard is skipped. The close-delimited fallback in the same method

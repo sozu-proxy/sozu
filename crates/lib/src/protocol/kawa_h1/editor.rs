@@ -173,7 +173,7 @@ fn keeps_connection_line(val: &[u8]) -> bool {
 /// forwarding headers `HttpContext::on_request_headers` pushes after this strip
 /// and the operator's request edits, appended later at routing; on a response,
 /// the `Sozu-Id` pushed after it and the response edits and HSTS that
-/// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) adds after the
+/// `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) adds after the
 /// callback. `strip_h2c_upgrade` and the shutdown merge decide the upgrade.
 fn strip_connection_nominated_fields(message: &mut GenericHttpStream) {
     kawa::h1::connection::strip_connection_nominated_fields(message, is_own_connection_option);
@@ -1877,10 +1877,10 @@ impl HttpContext {
             }));
         }
         // A shutting-down Sōzu closes the client connection after this
-        // response (`ConnectionH1::writable`, `crates/lib/src/protocol/mux/h1.rs`),
+        // response (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`),
         // so the request announces the close too. Only Sōzu's own options
         // are left to merge with it (`strip_connection_nominated_fields`,
-        // above). It refuses a protocol upgrade: `writable` tests
+        // above). It refuses a protocol upgrade: `handle_write` tests
         // `closing` before it handles a 101, so an upgrade would switch the
         // client to a connection that closes at once. Dropping the `upgrade`
         // option with its `Upgrade` field lets the backend answer in
@@ -1987,7 +1987,7 @@ impl HttpContext {
         // The response mirror of the request's Content-Length clause: a
         // proxy that receives an invalid Content-Length MUST discard the
         // response and answer 502 (RFC 9112 §6.3 rule 5). Failing the parse
-        // here does that: `ConnectionH1::readable` ends the backend stream,
+        // here does that: `ConnectionH1::handle_read` ends the backend stream,
         // and `shared::end_stream_decision` answers the client 502 since no
         // byte of the response was consumed. Checked before the 204/304/1xx
         // override of `body_size`, which leaves the field line in place.
@@ -2007,7 +2007,7 @@ impl HttpContext {
         }
 
         // A 101 switches the rest of the client connection to whatever the
-        // backend speaks: `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`)
+        // backend speaks: `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`)
         // answers it with `MuxResult::Upgrade`, and `HttpSession::upgrade_mux`
         // (`crates/lib/src/http.rs`) / `HttpsSession::upgrade_mux` (`crates/lib/src/https.rs`)
         // hand the session to a `Pipe` that forwards every later client byte
@@ -2020,11 +2020,11 @@ impl HttpContext {
         // header editing, `strict_sni_binding` and the access log. Such a
         // response is invalid: failing the parse here, before the status is
         // captured, takes the same path as the Content-Length clause above —
-        // `ConnectionH1::readable` ends the backend stream and closes that
+        // `ConnectionH1::handle_read` ends the backend stream and closes that
         // connection, whose protocol state is now unknown, and
         // `shared::end_stream_decision` answers the client 502. No byte of
         // the 101 has reached the client by then: the H1 frontend's
-        // `ConnectionH1::writable` holds a head back until its parse
+        // `ConnectionH1::poll_write_target` holds a head back until its parse
         // completes, and the H2 frontend's `ConnectionH2::write_streams`
         // (`crates/lib/src/protocol/mux/h2.rs`) prepares nothing before the main
         // phase. An interim response forwarded before the 101 was cleared
@@ -2187,7 +2187,7 @@ impl HttpContext {
         // nominates is for this hop only, and the line keeps only Sōzu's own
         // options, so a proxy between Sōzu and the client cannot be told to
         // delete the `Sozu-Id` pushed below or the response edits and HSTS
-        // `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) adds after
+        // `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) adds after
         // this callback. A 101 keeps its `Connection: Upgrade`. After the
         // walk above, which flags it, so a response that needs no strip pays
         // no header walk for it: the walk read only `close` and
@@ -2229,7 +2229,7 @@ impl HttpContext {
         // that resets an H2 stream or drops the unwritten tail of an H1 one
         // (`shared::end_stream_decision`, `ForwardUnterminated`), and an H1
         // client connection closes after the response
-        // (`ConnectionH1::writable`).
+        // (`ConnectionH1::handle_write`).
         let close_delimited = !is_interim
             && response.parsing_phase == kawa::ParsingPhase::Body
             && response.body_size == kawa::BodySize::Empty;
@@ -2263,7 +2263,7 @@ impl HttpContext {
         // backend EOF end a close-delimited body
         // (`ConnectionH1::terminate_close_delimited`,
         // `crates/lib/src/protocol/mux/h1.rs`) and closes an H1 client connection
-        // after the response (`ConnectionH1::writable`), and announces that
+        // after the response (`ConnectionH1::handle_write`), and announces that
         // close (RFC 9112 §9.6). An HTTP/1.1 close-delimited response is
         // forwarded as the backend sent it: its framing already tells the
         // client the body ends with the close, so no `Connection` header is
@@ -2271,7 +2271,7 @@ impl HttpContext {
         // (`may_end_too_early`, above).
         //
         // A shutting-down Sōzu closes the client connection after the
-        // response too (`ConnectionH1::writable` tests `closing` first), in
+        // response too (`ConnectionH1::handle_write` tests `closing` first), in
         // HTTP/1.1 as in HTTP/1.0, and announces it the same way. Either
         // close merges the response's `Connection` options, Sōzu's own only
         // since `strip_connection_nominated_fields`, into one line ending in
@@ -3237,7 +3237,7 @@ mod tests {
 
     /// Parse `bytes` as a `kind` message through the real parser, and so
     /// through `on_request_headers` / `on_response_headers`, on a fresh
-    /// context — the way `ConnectionH1::readable` drives it.
+    /// context — the way `ConnectionH1::handle_read` drives it.
     fn parse_framed(
         pool: &mut crate::pool::Pool,
         kind: kawa::Kind,
@@ -3856,7 +3856,7 @@ mod tests {
     }
 
     /// The bytes `kawa` would send upstream, serialised the way
-    /// `ConnectionH1::writable` serialises them.
+    /// `ConnectionH1::poll_write_target` serialises them.
     fn serialized_request(kawa: &mut GenericHttpStream) -> String {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
@@ -5188,7 +5188,7 @@ mod tests {
     // ── request framing: no Content-Length, no Transfer-Encoding ───────
 
     /// Parse `bytes` as a `kind` message through the real parser and a fresh
-    /// context, as `ConnectionH1::readable` does.
+    /// context, as `ConnectionH1::handle_read` does.
     fn parse_message(
         pool: &mut crate::pool::Pool,
         kind: kawa::Kind,
@@ -5436,7 +5436,7 @@ mod tests {
     /// HTTP/1.1, the client would take it for persistent, so the response
     /// carries `Connection: close` (RFC 9112 §9.6) and `keep_alive_backend`
     /// is cleared, which closes the client connection after the response
-    /// (`ConnectionH1::writable`) and lets the backend EOF end a
+    /// (`ConnectionH1::handle_write`) and lets the backend EOF end a
     /// close-delimited body (`ConnectionH1::terminate_close_delimited`).
     ///
     /// TO SEE THIS RED, delete the `Version::V10` branch of
@@ -6834,7 +6834,7 @@ mod tests {
 
     /// A shutting-down Sōzu refuses a protocol upgrade: it closes the client
     /// connection as soon as the response is written
-    /// (`ConnectionH1::writable`, `crates/lib/src/protocol/mux/h1.rs`, tests
+    /// (`ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`, tests
     /// `closing` before it handles a 101), so a 101 would hand the client a
     /// switched protocol on a connection that is already closing. The
     /// `upgrade` option is dropped with the `Upgrade` field it nominates
@@ -7018,7 +7018,7 @@ mod tests {
     /// field its `Connection` field nominates (§7.6.1), and ignores
     /// `Upgrade` in an HTTP/1.0 request. A 101 to any other request is an
     /// invalid response; forwarded, it would hand the rest of the client
-    /// connection to that backend (`ConnectionH1::writable` answers it with
+    /// connection to that backend (`ConnectionH1::handle_write` answers it with
     /// `MuxResult::Upgrade`). It fails the parse, which the mux answers 502,
     /// and its status is never recorded.
     ///
@@ -8090,7 +8090,7 @@ mod tests {
     }
 
     /// Append `bytes` to `kawa`, parse them, and filter the trailer fields
-    /// that parse appended with `context`, as `ConnectionH1::readable` does.
+    /// that parse appended with `context`, as `ConnectionH1::handle_read` does.
     fn feed_and_filter(
         context: &mut HttpContext,
         kawa: &mut GenericHttpStream,

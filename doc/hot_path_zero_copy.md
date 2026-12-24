@@ -540,7 +540,7 @@ that they compare with each other.
   and ring handshake costs per connection (§2.3); `0` removes both, at the cost
   of session resumption. A configuration trade, not a defect.
 - **The HTTP/1.1 replay capture** of a pooled upstream connection reserves one
-  buffer per request (`ConnectionH1::writable`); it was measured and left
+  buffer per request (`ConnectionH1::capture_request`); it was measured and left
   ([#1628](https://github.com/sozu-proxy/sozu/pull/1628)).
 - **TLS allocations of an H1 keep-alive request:** 4 per request beyond the
   clear-text path, measured on 2026-09-28 with rustls 0.23.45 (§2.3). None is

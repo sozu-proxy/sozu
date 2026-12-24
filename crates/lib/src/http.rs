@@ -646,8 +646,10 @@ impl HttpSession {
         // used to inherit from `ConnectionH1`.
         let mut container_frontend_timeout = mux.timeouts.frontend;
         let (frontend_readiness, frontend_socket) = match mux.frontend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                readiness, socket, ..
+            mux::Connection::H1(mux::H1Shell {
+                core: mux::ConnectionH1 { readiness, .. },
+                socket,
+                ..
             }) => (readiness, socket),
             mux::Connection::H2(_) => {
                 error!(
@@ -689,9 +691,14 @@ impl HttpSession {
             .remove(&back_token)
             .unwrap_or_else(|| TimeoutContainer::new_empty(mux.router.configured_backend_timeout));
         let (cluster_id, backend_id, backend_readiness, backend_socket) = match backend {
-            mux::Connection::H1(mux::ConnectionH1 {
-                position: mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
-                readiness,
+            mux::Connection::H1(mux::H1Shell {
+                core:
+                    mux::ConnectionH1 {
+                        position:
+                            mux::Position::Client(cluster_id, backend, mux::BackendStatus::Connected),
+                        readiness,
+                        ..
+                    },
                 socket,
                 ..
             }) => (cluster_id, backend, readiness, socket),

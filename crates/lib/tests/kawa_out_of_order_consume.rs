@@ -6,7 +6,7 @@
 //! release the buffer only up to the lowest offset any queued store still
 //! points at.
 //!
-//! No Sōzu type is involved: this is the sequence `ConnectionH1::writable`
+//! No Sōzu type is involved: this is the sequence `H1Shell::writable`
 //! (`crates/lib/src/protocol/mux/h1.rs`) runs, reduced to the kawa calls, with the
 //! socket replaced by a closure that says how many bytes one write accepted.
 //! Every case compares the bytes that left through partial writes with the

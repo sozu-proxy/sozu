@@ -923,8 +923,8 @@ used to reach the socket from somewhere the shell cannot stand:
   protected.
 - **`ConnectionH2::close`** hands `&mut self.socket` whole to
   `shared::drain_tls_close_notify`, which runs its own drain loop on the far
-  side. It moved to the shell entire; `ConnectionH1::close` shares that helper
-  byte-for-byte and is untouched.
+  side. It moved to the shell entire; `H1Shell::close` shares that helper
+  byte-for-byte.
 - **`ConnectionH2::force_disconnect`** is the one that could not simply move.
   See below.
 
@@ -1027,13 +1027,33 @@ reasons. It was the last `Debug` in `protocol/mux/` still handing
 connection rendered two different peers depending on which struct a trace
 carried: the H2 one the snapshot, the H1 one a live `getpeername(2)` taken at
 format time — which answers `ENOTCONN` once the peer has reset — alongside a
-file descriptor. The third reason does not transfer. `ConnectionH1` is still
-generic over `Front: SocketHandler`, and the three `sample_rtt` reads (the
-counted wrapper over `stats::socket_rtt` in `protocol/mux/mod.rs`) in
-`ConnectionH1::writable` still reach `socket_ref`; those read a round-trip
-time rather than an address, and they stay. Pinned by
+file descriptor. Since `ConnectionH1` was split from its socket (next section)
+the third reason holds for it too, and `H1Shell`'s `Debug` renders the core
+alone, as `H2Shell`'s does. Pinned by
 `debug_renders_the_proxy_advertised_peer_not_the_transport_socket`
 (`crates/lib/src/protocol/mux/h1.rs`).
+
+### The H1 connection has the same two halves
+
+`H1Shell<Front: SocketHandler> { core: ConnectionH1, socket: Front, .. }`
+(`crates/lib/src/protocol/mux/h1.rs`) is what `Connection::H1` holds.
+`ConnectionH1` names no socket, so a driver without one can run it. An H1
+connection carries one stream, so its core needs four questions where H2 needs
+a phase machine:
+
+| pass | the core asks | the shell does | then calls |
+|---|---|---|---|
+| read | `ConnectionH1::poll_read_target` | one `socket_read` into `ConnectionH1::read_space` | `ConnectionH1::handle_read` |
+| write | `ConnectionH1::poll_write_target` | `H1Shell::transmit`: one `gather`, one vectored write, one `confirm` | `ConnectionH1::handle_write` |
+| write, nothing to send | the same | a flush of the TLS records | `ConnectionH1::handle_tls_flush` |
+| end of an exchange | `ConnectionH1::end_stream` | `H1Shell::probe_unsolicited_input` | `ConnectionH1::end_exchange` |
+
+What the TLS layer still holds (`socket_wants_write`) is read by the shell
+after the write and handed over in the arguments, never asked by the core.
+`ConnectionH1::handle_read` and `ConnectionH1::handle_write` answer
+`H1StepTarget::Close` when the client connection has to close: the
+`close_notify`, the `shutdown(2)` and the lingering drain are the shell's
+(`H1Shell::defer_close_for_tls_flush`).
 
 ### What the RTT read cost to remove
 
@@ -1133,7 +1153,7 @@ and the H1 sites and `Endpoint::peer_rtt` read their socket at every access
 log. On an H1 keep-alive connection that was two `getsockopt(TCP_INFO)` per
 request, about 17 % of the worker's syscalls. Each connection now reads its
 socket once: `memoized_rtt` (`crates/lib/src/protocol/mux/mod.rs`) stores the first
-sample in the connection (`ConnectionH1::rtt`, `H2Shell::local_rtt`) and
+sample in the connection (`H1Shell::local_rtt`, `H2Shell::local_rtt`) and
 `Connection::rtt` answers every later ask from it, frontend and backend alike,
 including a backend connection reused from the keep-alive pool.
 `Mux::expire_client_rtt` and `H2Shell::expire_local_rtt` are gone.
@@ -1163,7 +1183,7 @@ frontend reads go away.
 
 ### readable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9799-9803
+```rust crates/lib/src/protocol/mux/h2.rs:9730-9734
 pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1352,7 +1372,7 @@ each CONTINUATION frame's payload has actually been read, not derived from a
 
 ### writable() entry point
 
-```rust crates/lib/src/protocol/mux/h2.rs:9981-9985
+```rust crates/lib/src/protocol/mux/h2.rs:9912-9916
 pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
 where
     E: Endpoint,
@@ -1782,7 +1802,7 @@ because a QUIC datagram is all-or-nothing; there is no `poll_transmit` in this
 repository at all, and the sibling UDP core's coarser `UdpManager::poll_output`
 drains a manager-wide queue rather than one stream's `Kawa`.
 
-**A second caller: the H1 write pass.** `ConnectionH1::writable` walks the
+**A second caller: the H1 write pass.** `H1Shell::transmit` walks the
 same `kawa.out` the same way for the one stream it carries, so it calls this
 pair instead of keeping its own loop. It keeps the `Vec<IoSlice<'static>>` as
 the connection's `io_slices` field, so only the vector's capacity survives a
@@ -1852,7 +1872,7 @@ invariant 26 for why the trailing urgency buckets are the ones that suffer.
 
 ### flush_output_to_socket()
 
-```rust crates/lib/src/protocol/mux/h2.rs:9291
+```rust crates/lib/src/protocol/mux/h2.rs:9222
 fn flush_output_to_socket(&mut self) -> bool {
 ```
 
@@ -2457,7 +2477,7 @@ locks those fixes in:
 
 - `test_h2_php_apache_chunked_flush_drains_fully` — 312 KiB chunked body with
   per-chunk flush cadence exercising the peer-readiness re-arm in
-  `ConnectionH1::readable` — its three `peer.arm_writable()` sites, cited by
+  `ConnectionH1::handle_read` — its three `peer.arm_writable()` sites, cited by
   symbol because no single range covers them (`crates/lib/src/protocol/mux/h1.rs`)
   (C1).
 - `test_h2_slow_backend_idle_timeout_cancels` — 64 KiB chunked body streamed

@@ -1928,7 +1928,7 @@ fn test_h2_backend_data_before_the_final_head_is_a_502() {
 ///
 /// TO SEE THIS RED: drop the `101` check of `read_head`
 /// (`crates/kawa/src/protocol/h2/headers.rs`): the response reaches the upgrade
-/// branch of `ConnectionH1::readable`, which closes the session.
+/// branch of `ConnectionH1::handle_write`, which closes the session.
 fn try_h2_backend_101_is_a_bad_gateway() -> State {
     let (mut worker, backend, mut h1_backend, front_addr) =
         setup_h1_front_with_raw_h2_backend("H2-101-BAD-GATEWAY");

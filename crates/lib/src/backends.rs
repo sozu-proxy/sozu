@@ -456,7 +456,7 @@ pub struct Backend {
 /// families: `read(2)`, `write(2)`, `writev(2)`, `shutdown(2)`, `SO_ERROR`,
 /// `getpeername(2)` through `socket2` (std's `peer_addr` rejects a non-INET
 /// family), `recv(2)` with `MSG_PEEK` (the probe of an idle H1 connection,
-/// `ConnectionH1::probe_unsolicited_input` in `crates/lib/src/protocol/mux/h1.rs`),
+/// `H1Shell::probe_unsolicited_input` in `crates/lib/src/protocol/mux/h1.rs`),
 /// and epoll registration. The TCP-only options are skipped by the
 /// callers (`TCP_NODELAY`) or already optional (`TCP_INFO` in
 /// `socket::stats::socket_rtt` answers `None`), and the peer the logs render

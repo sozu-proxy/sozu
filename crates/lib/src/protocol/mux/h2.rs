@@ -56,8 +56,8 @@ use crate::{
         pkawa, remove_backend_stream, serializer, set_default_answer,
         shared::{
             ERROR_GOAWAY_LINGER_MAX_BYTES, ERROR_GOAWAY_LINGER_TIMEOUT, EndStreamAction,
-            LINGER_MAX_BYTES, Linger, LingerRead, drain_discard, drain_tls_close_notify,
-            h2_end_stream_decision,
+            LINGER_MAX_BYTES, Linger, LingerRead, ShellEndpoint, drain_discard,
+            drain_tls_close_notify, h2_end_stream_decision,
         },
         update_readiness_after_read, update_readiness_after_write,
     },
@@ -7020,7 +7020,7 @@ impl ConnectionH2 {
                 self.mark_end_of_stream(stream, &mut context.backend_deltas, context.now);
             }
             if let StreamState::Linked(token) = stream_state {
-                // Mirror of `ConnectionH1::readable`'s close-delimited EOF branch
+                // Mirror of `ConnectionH1::handle_read`'s close-delimited EOF branch
                 // for the H2-backend → H2-frontend path: edge-triggered epoll will
                 // NOT re-fire for bytes we just pushed into stream.back; the
                 // synthetic event is the only wake path. LIFECYCLE invariant 15.
@@ -7368,7 +7368,7 @@ impl ConnectionH2 {
             // `SessionMetrics::backend_stop` also anchors on.
             stream.metrics.backend_headers_received();
             // Passive layer-7 detection, on the same edge as the H1 twin in
-            // `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`): the
+            // `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): the
             // backend's final status. An interim 1xx re-enters this edge with
             // the final response, so it is skipped here.
             if let (Position::Client(_, backend, _), kawa::StatusLine::Response { code, .. }) =
@@ -9063,75 +9063,6 @@ impl<Front: SocketHandler> std::fmt::Debug for H2Shell<Front> {
 /// contribution would leak upward permanently, with no resync and no
 /// underflow to notice — which is what
 /// `dropping_a_connection_releases_its_ready_incremental_contribution` pins.
-/// The [`Endpoint`] the shell hands its core: every call forwards to `inner`,
-/// except [`Endpoint::local_rtt`], which the shell answers from its own socket.
-///
-/// The core asks for the local round-trip time only when it logs a stream
-/// (`ConnectionH2::snapshot_rtts`), so the `getsockopt(TCP_INFO)` happens then
-/// and only then, once per connection: the first ask samples and stores into
-/// `sample`, every later one on the connection reuses it. Built per core
-/// call from disjoint borrows of the shell's fields, so the core never holds
-/// the socket. Issue #1590.
-struct ShellEndpoint<'a, E, Front> {
-    inner: &'a mut E,
-    socket: &'a Front,
-    sample: &'a Cell<Option<Option<Duration>>>,
-}
-
-impl<'a, E, Front> ShellEndpoint<'a, E, Front> {
-    fn new(
-        inner: &'a mut E,
-        socket: &'a Front,
-        sample: &'a Cell<Option<Option<Duration>>>,
-    ) -> Self {
-        ShellEndpoint {
-            inner,
-            socket,
-            sample,
-        }
-    }
-}
-
-impl<E: Endpoint, Front: SocketHandler> std::fmt::Debug for ShellEndpoint<'_, E, Front> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShellEndpoint")
-            .field("inner", &self.inner)
-            .field("sample", &self.sample.get())
-            .finish()
-    }
-}
-
-impl<E: Endpoint, Front: SocketHandler> Endpoint for ShellEndpoint<'_, E, Front> {
-    fn readiness(&self, token: mio::Token) -> &Readiness {
-        self.inner.readiness(token)
-    }
-    fn readiness_mut(&mut self, token: mio::Token) -> &mut Readiness {
-        self.inner.readiness_mut(token)
-    }
-    fn peer_rtt(&self, token: mio::Token) -> Option<Duration> {
-        self.inner.peer_rtt(token)
-    }
-    fn local_rtt(&self) -> Option<Duration> {
-        super::memoized_rtt(self.sample, self.socket.socket_ref())
-    }
-    fn end_stream<L: ListenerHandler + L7ListenerHandler>(
-        &mut self,
-        token: mio::Token,
-        stream: GlobalStreamId,
-        context: &mut Context<L>,
-    ) {
-        self.inner.end_stream(token, stream, context)
-    }
-    fn start_stream<L: ListenerHandler + L7ListenerHandler>(
-        &mut self,
-        token: mio::Token,
-        stream: GlobalStreamId,
-        context: &mut Context<L>,
-    ) -> bool {
-        self.inner.start_stream(token, stream, context)
-    }
-}
-
 impl<Front: SocketHandler> Drop for H2Shell<Front> {
     fn drop(&mut self) {
         self.core.release_connection_gauges();
@@ -10000,7 +9931,7 @@ impl<Front: SocketHandler> H2Shell<Front> {
         self.core.check_slot_ownership(context);
         if self.write_failed {
             // The client is gone or its socket can never be flushed: close
-            // at once, as an H1 frontend does (`ConnectionH1::writable`).
+            // at once, as an H1 frontend does (`ConnectionH1::client_write_failed`).
             debug!(
                 "{} H2 closing the frontend after a failed write",
                 log_context!(self.core)
@@ -14498,7 +14429,7 @@ pub(super) mod tests {
     /// H2 backend encoded but did not send, an H1 client must receive an
     /// error response, not silence. The first fix answered with
     /// `forcefully_terminate_answer(REFUSED_STREAM)`, an empty response kawa
-    /// in `Error`, which `ConnectionH1::writable` cannot write: it withdraws
+    /// in `Error`, which `H1Shell::writable` cannot write: it withdraws
     /// WRITABLE and the client waits for its timeout.
     ///
     /// TO SEE THIS RED: in [`ConnectionH2::handle_goaway_frame`], answer the
@@ -27310,7 +27241,7 @@ pub(super) mod tests {
     //
     // DO NOT READ THIS TEST AS COVERING H1. It drives
     // `ConnectionH2::handle_headers_frame` only. The H1 twin lives in
-    // `ConnectionH1::readable` (`crates/lib/src/protocol/mux/h1.rs`) and is pinned by
+    // `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`) and is pinned by
     // its own test there.
 
     /// Stage a response field block in the connection's stream-0 storage and

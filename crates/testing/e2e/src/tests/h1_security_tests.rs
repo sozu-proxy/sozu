@@ -2610,8 +2610,8 @@ fn try_h1_trailer_fields_dropped(kind: &str, trailers: &str, split: TrailerSplit
 }
 
 /// A chunked request pipelined behind a keep-alive `GET` in the same write
-/// is parsed by the keep-alive branch of `ConnectionH1::writable`
-/// (`crates/lib/src/protocol/mux/h1.rs`), not by `ConnectionH1::readable`, once the
+/// is parsed by the keep-alive branch of `ConnectionH1::handle_write`
+/// (`crates/lib/src/protocol/mux/h1.rs`), not by `ConnectionH1::handle_read`, once the
 /// first response is written: its trailer section must be filtered there
 /// too.
 fn try_h1_pipelined_trailer_fields_dropped(kind: &str, trailers: &str) -> State {
@@ -2962,7 +2962,7 @@ fn test_h1_trailer_field_limit_exceeded_rejected_split() {
 // so the close can only come from the incomplete request.
 // =========================================================================
 
-/// This test no longer goes red when the block of `ConnectionH1::readable`
+/// This test no longer goes red when the block of `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) that ends the linked backend stream before
 /// the `Position::Server` arm answers 400 is removed: since
 /// sozu-proxy/sozu#1721, the incomplete request closes the client session,

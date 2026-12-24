@@ -2,8 +2,9 @@
 //!
 //! [`Connection`] is the H1/H2 dispatch enum used everywhere in the mux
 //! layer. Most of the methods are trivial pass-through forwarders to the
-//! underlying [`ConnectionH1`] or [`h2::ConnectionH2`] implementation — the
-//! local `forward!` macro removes the boilerplate.
+//! underlying [`H1Shell`] or [`H2Shell`], or to the state machine it holds
+//! ([`super::ConnectionH1`], [`h2::ConnectionH2`]) — the local `forward!` macro
+//! removes the boilerplate.
 //!
 //! The two `Endpoint` adaptors (`EndpointServer`, `EndpointClient`) are
 //! also defined here: they let a connection call back into either the
@@ -16,7 +17,6 @@
 //! protocol-specific writers.
 
 use std::{
-    cell::Cell,
     fmt::Debug,
     net::SocketAddr,
     time::{Duration, Instant},
@@ -27,9 +27,9 @@ use rusty_ulid::Ulid;
 use sozu_command::{logging::ansi_palette, ready::Ready, state::ClusterId};
 
 use super::{
-    BackendChange, BackendId, BackendStatus, ConnectionH1, Context, Endpoint, GlobalStreamId,
-    MuxResult, Position, Router,
-    h1::UnsolicitedInput,
+    BackendChange, BackendId, BackendStatus, Context, Endpoint, GlobalStreamId, MuxResult,
+    Position, Router,
+    h1::{H1Shell, UnsolicitedInput},
     h2::{self, H2Shell, H2StreamId},
     h2_flood_detector, memoized_rtt,
 };
@@ -52,7 +52,7 @@ macro_rules! log_module_context {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Connection<Front: SocketHandler> {
-    H1(ConnectionH1<Front>),
+    H1(H1Shell<Front>),
     H2(H2Shell<Front>),
 }
 
@@ -66,20 +66,18 @@ macro_rules! forward {
             Connection::H2(c) => c.$method($($args)*),
         }
     };
-    // The H2 arm reaches one level further in. `Connection::H2` holds an
-    // `H2Shell`, whose state machine is `H2Shell::core`; `ConnectionH1` still
-    // carries its own fields directly. The asymmetry is the split, not an
-    // oversight, and it is confined to these two arms — every METHOD forwarded
-    // above is one `H2Shell` answers itself.
+    // A field is one level further in: both arms hold a shell, whose state
+    // machine is `H1Shell::core` or `H2Shell::core`. Every METHOD forwarded
+    // above is one the shell answers itself.
     (&$self:expr, $field:ident) => {
         match $self {
-            Connection::H1(c) => &c.$field,
+            Connection::H1(c) => &c.core.$field,
             Connection::H2(c) => &c.core.$field,
         }
     };
     (&mut $self:expr, $field:ident) => {
         match $self {
-            Connection::H1(c) => &mut c.$field,
+            Connection::H1(c) => &mut c.core.$field,
             Connection::H2(c) => &mut c.core.$field,
         }
     };
@@ -91,33 +89,14 @@ impl<Front: SocketHandler> Connection<Front> {
         front_stream: Front,
         timeout_duration: Duration,
     ) -> Connection<Front> {
-        // The one read of `peer_addr()` on this connection's whole lifetime,
-        // taken before `front_stream` is moved into `socket`. `ConnectionH1::
-        // peer_address` documents why the answer is snapshotted, not re-read.
-        let peer_address = front_stream.peer_addr();
-        Connection::H1(ConnectionH1 {
-            socket: front_stream,
-            peer_address,
-            position: Position::Server,
-            readiness: Readiness {
-                interest: Ready::READABLE | Ready::HUP | Ready::ERROR,
-                event: Ready::EMPTY,
-            },
-            requests: 0,
-            stream: Some(0),
-            timeout_duration,
-            timeout_deadline: Instant::now().checked_add(timeout_duration),
-            parked_on_buffer_pressure: false,
-            write_failed: false,
-            close_notify_sent: false,
+        Connection::H1(H1Shell::new(
             session_ulid,
-            reused_from_pool: false,
-            io_slices: Vec::new(),
-            rtt: Cell::new(None),
-            // A frontend is built with the listener's request timeout.
-            request_timeout: timeout_duration,
-            linger: super::h1::Linger::Off,
-        })
+            front_stream,
+            Position::Server,
+            timeout_duration,
+            Ready::READABLE | Ready::HUP | Ready::ERROR,
+            Instant::now(),
+        ))
     }
     pub fn new_h1_client(
         session_ulid: Ulid,
@@ -126,37 +105,15 @@ impl<Front: SocketHandler> Connection<Front> {
         backend: BackendId,
         timeout_duration: Duration,
     ) -> Connection<Front> {
-        // Same single read as the server constructor. On the dial path the
-        // handler already carries the cluster-configured backend address, so
-        // this answers it even while the async `connect()` is still in flight
-        // and `getpeername(2)` would refuse.
-        let peer_address = front_stream.peer_addr();
-        Connection::H1(ConnectionH1 {
-            socket: front_stream,
-            peer_address,
-            position: Position::Client(
-                cluster_id,
-                backend,
-                BackendStatus::Connecting(Instant::now()),
-            ),
-            readiness: Readiness {
-                interest: Ready::WRITABLE | Ready::READABLE | Ready::HUP | Ready::ERROR,
-                event: Ready::EMPTY,
-            },
-            stream: None,
-            requests: 0,
-            timeout_duration,
-            timeout_deadline: Instant::now().checked_add(timeout_duration),
-            parked_on_buffer_pressure: false,
-            write_failed: false,
-            close_notify_sent: false,
+        let now = Instant::now();
+        Connection::H1(H1Shell::new(
             session_ulid,
-            reused_from_pool: false,
-            io_slices: Vec::new(),
-            rtt: Cell::new(None),
-            request_timeout: Duration::ZERO,
-            linger: super::h1::Linger::Off,
-        })
+            front_stream,
+            Position::Client(cluster_id, backend, BackendStatus::Connecting(now)),
+            timeout_duration,
+            Ready::WRITABLE | Ready::READABLE | Ready::HUP | Ready::ERROR,
+            now,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -239,7 +196,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// Whether the peer has closed its side of this connection: its readiness
     /// carries `Ready::HUP`, recorded by epoll (`EPOLLRDHUP`/`EPOLLHUP`, see
     /// `Ready::from(&mio::event::Event)`) or, on an H1 backend, by a read that
-    /// met the EOF or a reset (`ConnectionH1::readable`).
+    /// met the EOF or a reset (`ConnectionH1::handle_read`).
     ///
     /// A backend that sozu itself is dropping does not count:
     /// `force_disconnect` writes HUP into the readiness of a live backend
@@ -267,7 +224,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// for a backend.
     pub(super) fn rtt(&self) -> Option<Duration> {
         match self {
-            Connection::H1(c) => memoized_rtt(&c.rtt, c.socket.socket_ref()),
+            Connection::H1(c) => memoized_rtt(&c.local_rtt, c.socket.socket_ref()),
             Connection::H2(c) => memoized_rtt(&c.local_rtt, c.socket.socket_ref()),
         }
     }
@@ -321,7 +278,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// the arm / re-arm discipline wrong. See `LIFECYCLE.md` §7.7.
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self {
-            Connection::H1(c) => c.poll_timeout(),
+            Connection::H1(c) => c.core.poll_timeout(),
             Connection::H2(c) => c.core.poll_timeout(),
         }
     }
@@ -331,7 +288,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// hands it to `Pipe`, which re-arms from it).
     pub fn timeout_duration(&self) -> Duration {
         match self {
-            Connection::H1(c) => c.timeout_duration,
+            Connection::H1(c) => c.core.timeout_duration,
             Connection::H2(c) => c.core.timeout_duration,
         }
     }
@@ -340,7 +297,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// `timeout_container().set(token)` / `.reset()` at the adapter's sites.
     pub fn arm_timeout(&mut self, now: Instant) {
         match self {
-            Connection::H1(c) => c.arm_timeout(now),
+            Connection::H1(c) => c.core.arm_timeout(now),
             // `ConnectionH2::arm_timeout` reads the connection's own snapshot,
             // which the adapter has not necessarily mirrored yet at the sites
             // that call this; re-arm against the caller's `now` instead.
@@ -354,7 +311,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// Ask for no timer at all. Replaces `timeout_container().cancel()`.
     pub fn clear_timeout(&mut self) {
         match self {
-            Connection::H1(c) => c.clear_timeout(),
+            Connection::H1(c) => c.core.clear_timeout(),
             Connection::H2(c) => c.core.clear_timeout(),
         }
     }
@@ -363,7 +320,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// `timeout_container().set_duration(d)`.
     pub fn set_timeout_duration(&mut self, duration: Duration, now: Instant) {
         match self {
-            Connection::H1(c) => c.set_timeout_duration(duration, now),
+            Connection::H1(c) => c.core.set_timeout_duration(duration, now),
             Connection::H2(c) => c.core.set_timeout_duration(duration, now),
         }
     }
@@ -403,16 +360,16 @@ impl<Front: SocketHandler> Connection<Front> {
     {
         match self {
             Connection::H1(c) => {
-                let Some(stream_id) = c.stream else {
+                let Some(stream_id) = c.core.stream else {
                     // No stream assigned — no buffer pressure.
                     return false;
                 };
-                let kawa = match c.position {
+                let kawa = match c.core.position {
                     Position::Client(..) => &context.streams[stream_id].back,
                     Position::Server => &context.streams[stream_id].front,
                 };
                 kawa.storage.available_space() == 0
-                    || (c.position.is_client()
+                    || (c.core.position.is_client()
                         && kawa::response::holds_bytes_behind_interim_head(kawa))
             }
             // H2 connections manage their own flow control via expect_read
@@ -463,13 +420,13 @@ impl<Front: SocketHandler> Connection<Front> {
     {
         match self {
             Connection::H1(c) => {
-                if !c.parked_on_buffer_pressure {
+                if !c.core.parked_on_buffer_pressure {
                     return false;
                 }
-                let Some(stream_id) = c.stream else {
+                let Some(stream_id) = c.core.stream else {
                     return false;
                 };
-                let kawa = match c.position {
+                let kawa = match c.core.position {
                     Position::Client(..) => &context.streams[stream_id].back,
                     Position::Server => &context.streams[stream_id].front,
                 };
@@ -484,12 +441,12 @@ impl<Front: SocketHandler> Connection<Front> {
                     // edge-triggered epoll won't re-fire on its own, so this is
                     // the sole re-arm path.
                     debug_assert!(
-                        c.parked_on_buffer_pressure,
+                        c.core.parked_on_buffer_pressure,
                         "re-arm only fires for a connection parked on buffer pressure"
                     );
-                    c.readiness.signal_pending_read();
+                    c.core.readiness.signal_pending_read();
                     debug_assert!(
-                        c.readiness.event.is_readable(),
+                        c.core.readiness.event.is_readable(),
                         "signal_pending_read must leave a READABLE event queued"
                     );
                     true
@@ -508,8 +465,10 @@ impl<Front: SocketHandler> Connection<Front> {
     /// connection that still carries a stream.
     pub(super) fn idle_pooled_backend(&self) -> Option<&BackendId> {
         match self {
-            Connection::H1(c) => match &c.position {
-                Position::Client(_, backend, BackendStatus::KeepAlive) if c.stream.is_none() => {
+            Connection::H1(c) => match &c.core.position {
+                Position::Client(_, backend, BackendStatus::KeepAlive)
+                    if c.core.stream.is_none() =>
+                {
                     Some(backend)
                 }
                 _ => None,
@@ -526,7 +485,7 @@ impl<Front: SocketHandler> Connection<Front> {
     }
 
     /// What this connection received while idle in the H1 keep-alive pool:
-    /// see [`ConnectionH1::unsolicited_input`]. An H2 connection has no
+    /// see [`H1Shell::unsolicited_input`]. An H2 connection has no
     /// such state: an idle one legitimately receives SETTINGS, PING and
     /// GOAWAY frames, and it reads them.
     pub(super) fn unsolicited_input(&mut self) -> UnsolicitedInput {
@@ -537,10 +496,10 @@ impl<Front: SocketHandler> Connection<Front> {
     }
 
     /// Whether this is an idle pooled H1 connection with an input edge
-    /// nobody examined yet: see [`ConnectionH1::has_unexamined_input`].
+    /// nobody examined yet: see [`super::ConnectionH1::has_unexamined_input`].
     pub(super) fn has_unexamined_input(&self) -> bool {
         match self {
-            Connection::H1(c) => c.has_unexamined_input(),
+            Connection::H1(c) => c.core.has_unexamined_input(),
             Connection::H2(_) => false,
         }
     }
@@ -590,7 +549,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// [`super::shared::Linger`].
     pub(super) fn is_lingering(&self) -> bool {
         match self {
-            Connection::H1(c) => c.is_lingering(),
+            Connection::H1(c) => c.core.is_lingering(),
             Connection::H2(c) => c.core.is_lingering(),
         }
     }
@@ -602,7 +561,7 @@ impl<Front: SocketHandler> Connection<Front> {
     /// drops no slot below it.
     pub(super) fn slots_named(&self) -> usize {
         match self {
-            Connection::H1(c) => c.stream.map_or(0, |gid| gid + 1),
+            Connection::H1(c) => c.core.stream.map_or(0, |gid| gid + 1),
             Connection::H2(c) => c.core.slots_named(),
         }
     }
@@ -628,12 +587,12 @@ impl<Front: SocketHandler> Connection<Front> {
     /// Whether the client may have sent bytes this connection has not read:
     /// a read is due, or the read stopped on buffer pressure with the rest
     /// still in the kernel. An H1 connection parks with its READABLE event
-    /// cleared (`ConnectionH1::readable`), an H2 one with its READABLE
+    /// cleared (`ConnectionH1::poll_read_target`), an H2 one with its READABLE
     /// interest cleared and the event kept (`ConnectionH2::try_resume_reading`).
     pub(super) fn has_unread_input(&self) -> bool {
         match self {
             Connection::H1(c) => {
-                c.readiness.filter_interest().is_readable() || c.parked_on_buffer_pressure
+                c.core.readiness.filter_interest().is_readable() || c.core.parked_on_buffer_pressure
             }
             Connection::H2(_) => self.readiness().event.is_readable(),
         }

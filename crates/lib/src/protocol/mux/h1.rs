@@ -1,9 +1,11 @@
-//! H1 mux connection wrapper.
+//! H1 mux connection: a socket-free state machine and the shell that drives it.
 //!
-//! Hosts the single active H1 stream (`stream: GlobalStreamId`) and wires
-//! Kawa-owned H1 parsing + serialization into the shared mux `Context` so the
-//! same routing / shutdown / readiness machinery applies across H1 and H2
-//! connections. Long-form lifecycle: `crates/lib/src/protocol/mux/LIFECYCLE.md`.
+//! [`ConnectionH1`] hosts the single active H1 stream (`stream:
+//! GlobalStreamId`) and wires Kawa-owned H1 parsing + serialization into the
+//! shared mux `Context` so the same routing / shutdown / readiness machinery
+//! applies across H1 and H2 connections. It reaches no socket: [`H1Shell`]
+//! owns it, as `H2Shell` does for `ConnectionH2`. Long-form lifecycle:
+//! `crates/lib/src/protocol/mux/LIFECYCLE.md`.
 
 use std::{
     cell::Cell,
@@ -24,14 +26,16 @@ use crate::metrics::names;
 use crate::{
     L7ListenerHandler, ListenerHandler, Readiness,
     protocol::mux::{
-        BackendChange, BackendStatus, Context, DebugEvent, Endpoint, GlobalStreamId, MuxResult,
-        Observation, Position, StreamState, forcefully_terminate_answer, memoized_rtt,
+        BackendChange, BackendStatus, Context, DebugEvent, Endpoint, GenericHttpStream,
+        GlobalStreamId, MuxResult, Observation, Position, StreamState, forcefully_terminate_answer,
+        h2_transmit,
         parser::H2Error,
         remove_backend_stream, set_default_answer,
         shared::{
-            EndStreamAction, LingerRead, drain_discard, drain_tls_close_notify, end_stream_decision,
+            EndStreamAction, LingerRead, ShellEndpoint, drain_discard, drain_tls_close_notify,
+            end_stream_decision,
         },
-        update_readiness_after_read, update_readiness_after_write,
+        shutdown_write, update_readiness_after_read, update_readiness_after_write,
     },
     socket::{SocketHandler, SocketResult},
 };
@@ -124,11 +128,15 @@ macro_rules! log_module_context {
 /// handling request/response forwarding through kawa buffers. Supports
 /// keep-alive, chunked transfer encoding, close-delimited responses,
 /// and upgrade (e.g., WebSocket).
-pub struct ConnectionH1<Front: SocketHandler> {
+///
+/// Byte-in / byte-out, like `ConnectionH2`: a pass answers the one socket
+/// operation it needs (`H1ReadTarget`, `H1WriteTarget`, `H1EndStreamTarget`)
+/// and is told what came of it. [`H1Shell`] owns the socket and performs
+/// them.
+pub struct ConnectionH1 {
     pub position: Position,
     pub readiness: Readiness,
     pub requests: usize,
-    pub socket: Front,
     /// Peer address of this connection, captured once at construction from
     /// [`SocketHandler::peer_addr`](crate::socket::SocketHandler::peer_addr)
     /// and never re-read.
@@ -170,7 +178,7 @@ pub struct ConnectionH1<Front: SocketHandler> {
     /// Next instant this connection wants `timeout()` called at, or `None`
     /// when it wants no timer at all.
     pub(super) timeout_deadline: Option<Instant>,
-    /// Set when `readable` exits early because the kawa buffer was full.
+    /// Set when a read pass ends early because the kawa buffer was full.
     /// Edge-triggered epoll will not re-fire READABLE for data already in the
     /// kernel socket buffer, so the cross-readiness mechanism must re-arm it
     /// via `try_resume_reading` once the peer drains the buffer.
@@ -195,10 +203,10 @@ pub struct ConnectionH1<Front: SocketHandler> {
     /// It does NOT prove what the peer did. An EOF with no response is
     /// indistinguishable at this layer from a stale pool socket, from an
     /// origin that half-closed after processing the request but before
-    /// answering, and from one that crashed mid-request: `readable` treats
-    /// every `size == 0` alike, and an empty back buffer proves only that no
-    /// response byte arrived. What this bit does is bound the window in
-    /// which sozu is willing to re-issue: a connection that came out of the
+    /// answering, and from one that crashed mid-request: `Self::handle_read`
+    /// treats every `size == 0` alike, and an empty back buffer proves only
+    /// that no response byte arrived. What this bit does is bound the window
+    /// in which sozu is willing to re-issue: a connection that came out of the
     /// pool has been idle long enough for its peer to have closed it
     /// unobserved, a freshly dialled one has not. What makes re-issuing
     /// permissible at all is the idempotence gate (RFC 9110 §9.2.2) in
@@ -207,24 +215,6 @@ pub struct ConnectionH1<Front: SocketHandler> {
     /// request capture (sozu-proxy/sozu#1442). Always false on a
     /// `Position::Server` connection.
     pub reused_from_pool: bool,
-    /// `writable`'s vectored-write scratch, kept for the connection's
-    /// lifetime so a write pass reuses its capacity instead of allocating
-    /// and growing a fresh vector (sozu-proxy/sozu#1580).
-    ///
-    /// Empty outside one `h2_transmit::gather` / `h2_transmit::confirm`
-    /// bracket inside `writable`: only the capacity survives a pass, never a
-    /// descriptor. `pub(super)` rather than private (as in `H2Shell`) only
-    /// because `ConnectionH1` has no constructor in this module: both are
-    /// struct literals in `connection.rs`. Nothing else in `mux` touches it.
-    pub(super) io_slices: Vec<IoSlice<'static>>,
-    /// This connection's one `getsockopt(TCP_INFO)` sample, `None` until its
-    /// first access log asks for it. Read through `Connection::rtt` and
-    /// [`Self::rtt`], both of which go through
-    /// [`memoized_rtt`](super::memoized_rtt); never reset, so a keep-alive
-    /// connection pays one read, not one per request. `pub(super)` for the
-    /// same reason as `io_slices`: the struct literals live in
-    /// `connection.rs`.
-    pub(super) rtt: Cell<Option<Option<Duration>>>,
     /// The listener's `request_timeout`, which a frontend connection is built
     /// with: how long the head of a request may take to arrive, and how long
     /// a lingering close may drain the rest of a request. Unused on a backend
@@ -232,6 +222,67 @@ pub struct ConnectionH1<Front: SocketHandler> {
     pub(super) request_timeout: Duration,
     /// Lingering-close state of a frontend connection. See [`Linger`].
     pub(super) linger: Linger,
+}
+
+/// What [`ConnectionH1::poll_read_target`] wants its caller to do.
+enum H1ReadTarget {
+    /// The pass ends without a read: the connection carries no stream, or the
+    /// buffer of its stream is full.
+    Done(MuxResult),
+    /// Read once into [`ConnectionH1::read_space`], which is never empty, and
+    /// hand what came to [`ConnectionH1::handle_read`].
+    Fill { stream_id: GlobalStreamId },
+}
+
+/// What [`ConnectionH1::poll_write_target`] wants its caller to do.
+enum H1WriteTarget {
+    /// The pass ends without a write.
+    Done(MuxResult),
+    /// The stream has nothing to write, but the TLS layer may hold records:
+    /// push them, then call [`ConnectionH1::handle_tls_flush`].
+    FlushTls,
+    /// Write what [`ConnectionH1::write_buffer`] holds prepared, then call
+    /// [`ConnectionH1::handle_write`].
+    ///
+    /// `ended` says that the response has ended and that nothing of it is
+    /// left to write: the pass goes on without a byte to send, because
+    /// [`ConnectionH1::handle_write`] decides what the connection becomes.
+    Transmit {
+        stream_id: GlobalStreamId,
+        ended: bool,
+    },
+}
+
+/// What the write of an [`H1WriteTarget::Transmit`] did.
+struct H1Written {
+    /// What the socket took, already confirmed on the stream's `kawa`.
+    size: usize,
+    status: SocketResult,
+    /// The stream had no byte to offer: the write only pushed TLS records.
+    flush_only: bool,
+    /// The TLS layer still holds records
+    /// ([`SocketHandler::socket_wants_write`], read after the write).
+    tls_wants_write: bool,
+}
+
+/// How [`ConnectionH1::handle_read`] and [`ConnectionH1::handle_write`] end
+/// their pass.
+enum H1StepTarget {
+    Done(MuxResult),
+    /// The client connection closes, for this reason, once the TLS layer has
+    /// nothing left to push: [`H1Shell::defer_close_for_tls_flush`].
+    Close(&'static str),
+}
+
+/// What [`ConnectionH1::end_stream`] wants its caller to do.
+#[derive(Debug, PartialEq, Eq)]
+enum H1EndStreamTarget {
+    Done,
+    /// The exchange of a backend connection is complete and its buffer holds
+    /// nothing more. Ask the socket what came later
+    /// ([`H1Shell::probe_unsolicited_input`]), then call
+    /// [`ConnectionH1::end_exchange`].
+    Probe,
 }
 
 /// What the socket of an H1 backend connection holds while no request is
@@ -263,7 +314,7 @@ pub(super) enum UnsolicitedInput {
 }
 
 /// The bytes a status line needs before its status code can be read:
-/// `HTTP/1.x 408`. [`ConnectionH1::probe_unsolicited_input`] peeks that many.
+/// `HTTP/1.x 408`. [`H1Shell::probe_unsolicited_input`] peeks that many.
 const STATUS_CODE_PREFIX_LEN: usize = 12;
 
 /// Whether `input` starts with the status line of a `408 Request Timeout`
@@ -319,14 +370,14 @@ thread_local! {
 }
 
 /// `recv(MSG_PEEK)` calls the calling thread has made through
-/// `ConnectionH1::probe_unsolicited_input` so far. Lets a test pin that a
+/// `H1Shell::probe_unsolicited_input` so far. Lets a test pin that a
 /// connection with no input edge recorded is pooled without a system call.
 #[cfg(test)]
 pub(super) fn unsolicited_probes() -> usize {
     UNSOLICITED_PROBES.with(Cell::get)
 }
 
-impl<Front: SocketHandler> std::fmt::Debug for ConnectionH1<Front> {
+impl std::fmt::Debug for ConnectionH1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionH1")
             .field("position", &self.position)
@@ -338,11 +389,43 @@ impl<Front: SocketHandler> std::fmt::Debug for ConnectionH1<Front> {
     }
 }
 
-impl<Front: SocketHandler> ConnectionH1<Front> {
-    /// Smoothed RTT of this connection's socket, sampled at the first access
-    /// log that asks for it and reused for the connection's whole life.
-    fn rtt(&self) -> Option<Duration> {
-        memoized_rtt(&self.rtt, self.socket.socket_ref())
+impl ConnectionH1 {
+    /// A connection with no byte exchanged yet. A frontend one is attached to
+    /// the first stream of its session; a backend one waits for
+    /// [`Self::start_stream`].
+    fn new(
+        session_ulid: Ulid,
+        peer_address: Option<std::net::SocketAddr>,
+        position: Position,
+        timeout_duration: Duration,
+        readiness_interest: Ready,
+        now: Instant,
+    ) -> Self {
+        let is_server = position.is_server();
+        ConnectionH1 {
+            position,
+            readiness: Readiness {
+                interest: readiness_interest,
+                event: Ready::EMPTY,
+            },
+            requests: 0,
+            peer_address,
+            stream: is_server.then_some(0),
+            timeout_duration,
+            timeout_deadline: now.checked_add(timeout_duration),
+            parked_on_buffer_pressure: false,
+            write_failed: false,
+            close_notify_sent: false,
+            session_ulid,
+            reused_from_pool: false,
+            // A frontend is built with the listener's request timeout.
+            request_timeout: if is_server {
+                timeout_duration
+            } else {
+                Duration::ZERO
+            },
+            linger: Linger::Off,
+        }
     }
 
     /// The next instant this connection wants its embedder to call `timeout()`
@@ -397,107 +480,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         self.arm_timeout(now);
     }
 
-    fn defer_close_for_tls_flush(&mut self, reason: &'static str) -> MuxResult {
-        if self.initiate_close_notify() {
-            trace!(
-                "{} H1 writable delaying close after {}: stream={:?}, close_notify_sent={}, wants_write={}, readiness={:?}",
-                log_context!(self),
-                reason,
-                self.stream,
-                self.close_notify_sent,
-                self.socket.socket_wants_write(),
-                self.readiness
-            );
-            MuxResult::Continue
-        } else if let Linger::Pending { deadline } = self.linger {
-            self.start_linger(deadline, reason)
-        } else {
-            MuxResult::CloseSession
-        }
-    }
-
     /// Whether the connection is draining the rest of a request after its
     /// response (see [`Linger`]).
     pub(super) fn is_lingering(&self) -> bool {
         matches!(self.linger, Linger::Draining { .. })
-    }
-
-    /// Shut the write side down after a fully flushed response, then read
-    /// what the client still sends until [`Self::drain_linger`] closes.
-    fn start_linger(&mut self, deadline: Instant, reason: &'static str) -> MuxResult {
-        debug_assert!(
-            self.position.is_server() && !self.socket.socket_wants_write(),
-            "a linger starts on a frontend with nothing left to flush"
-        );
-        // The FIN follows the response; the client reads it all, then EOF.
-        if let Err(e) = super::shutdown_write(self.socket.socket_ref(), false) {
-            debug!(
-                "{} H1 closing without lingering after {}: shutdown failed: {:?}",
-                log_context!(self),
-                reason,
-                e
-            );
-            return MuxResult::CloseSession;
-        }
-        debug!(
-            "{} H1 lingering after {}: draining the rest of the request",
-            log_context!(self),
-            reason
-        );
-        self.linger = Linger::Draining {
-            deadline,
-            remaining: LINGER_MAX_BYTES,
-        };
-        // Fixed, never re-armed: the deadline bounds the whole drain.
-        self.timeout_deadline = Some(deadline);
-        self.readiness.interest = Ready::READABLE | Ready::HUP | Ready::ERROR;
-        self.readiness.event.remove(Ready::WRITABLE);
-        // Edge-triggered epoll will not report bytes already queued.
-        self.readiness.event.insert(Ready::READABLE);
-        MuxResult::Continue
-    }
-
-    /// Read and drop what the client still sends while lingering. Closes on
-    /// the client's EOF, a socket error, the byte budget, or the deadline;
-    /// otherwise waits for the next READABLE.
-    fn drain_linger(&mut self, now: Instant) -> MuxResult {
-        let Linger::Draining {
-            deadline,
-            mut remaining,
-        } = self.linger
-        else {
-            unreachable!("drain_linger runs only while draining");
-        };
-        if now >= deadline {
-            debug!(
-                "{} H1 lingering close: deadline reached",
-                log_context!(self)
-            );
-            return MuxResult::CloseSession;
-        }
-        let position = &self.position;
-        let result = match drain_discard(self.socket.socket_ref(), &mut remaining, |size| {
-            // Bytes the client sent: counted like any frontend read.
-            crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
-        }) {
-            LingerRead::Wait => {
-                self.readiness.event.remove(Ready::READABLE);
-                MuxResult::Continue
-            }
-            LingerRead::Close => {
-                debug!(
-                    "{} H1 lingering close: EOF, error or {} bytes left of the budget",
-                    log_context!(self),
-                    remaining
-                );
-                MuxResult::CloseSession
-            }
-        };
-        self.linger = Linger::Draining {
-            deadline,
-            remaining,
-        };
-        result
     }
 
     /// Drop the trailer block of a Content-Length-framed message before it
@@ -595,61 +581,52 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         );
     }
 
-    pub fn readable<E, L>(&mut self, context: &mut Context<L>, mut endpoint: E) -> MuxResult
+    /// Whether this client has nothing left to send for the request in flight,
+    /// which is whole, or refused: what it sends now starts its next one.
+    fn reads_ahead(&self, stream: &super::Stream) -> bool {
+        self.position.is_server() && (stream.front.is_terminated() || stream.front.is_error())
+    }
+
+    /// Whether this client still owes the head of a request, or the end of one.
+    ///
+    /// That head has one deadline, which none of its bytes moves: a client
+    /// sending one now and then would hold the connection for as long as it
+    /// likes. The deadline of a first head runs since the connection started,
+    /// that of a later one starts with its first byte
+    /// ([`Self::arm_head_timeout`], LIFECYCLE invariant 35).
+    fn awaits_head(&self, stream: &super::Stream) -> bool {
+        self.position.is_server() && !self.reads_ahead(stream) && !stream.front.is_main_phase()
+    }
+
+    /// The first half of a read pass: whether there is a stream to read for,
+    /// and room for it.
+    fn poll_read_target<L>(&mut self, context: &mut Context<L>) -> H1ReadTarget
     where
-        E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
-        trace!(
-            "{} ======= MUX H1 READABLE {:?}",
-            log_context!(self),
-            self.position
-        );
-        if self.is_lingering() {
-            // Before `arm_timeout`: the linger deadline is never pushed out.
-            return self.drain_linger(context.now);
-        }
         let Some(stream_id) = self.stream else {
             error!(
                 "{} readable() called on H1 connection with no active stream",
                 log_context!(self)
             );
-            return MuxResult::Continue;
+            return H1ReadTarget::Done(MuxResult::Continue);
         };
         // A client whose request is whole, or refused, owes nothing more:
         // what it sends then starts its next one, and waits in the buffer. It
         // says nothing of the request in flight. The client may have stopped
         // reading its response and the backend may never answer, so it moves
         // the deadline of neither (LIFECYCLE invariant 34).
-        let front = &context.streams[stream_id].front;
-        let ahead = self.position.is_server() && (front.is_terminated() || front.is_error());
-        // The head of a request has one deadline, which none of its bytes
-        // moves: a client sending one now and then would hold the connection
-        // for as long as it likes. The deadline of a first head runs since
-        // the connection started, that of a later one starts with its first
-        // byte, below (LIFECYCLE invariant 35).
-        let awaits_head = self.position.is_server() && !ahead && !front.is_main_phase();
-        let between_requests = awaits_head
-            && self.requests > 0
-            && front.is_initial()
-            && front.storage.unparsed_data().is_empty();
-        if ahead {
+        let stream = &context.streams[stream_id];
+        if self.reads_ahead(stream) {
             self.readiness.interest.remove(Ready::READABLE);
-        } else if !awaits_head {
+        } else if !self.awaits_head(stream) {
             self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
-        // The answer registry this request captured when it arrived, not the
-        // one a reload may have installed since.
-        let answers_rc = stream.answers.clone();
         if stream.metrics.start.is_none() {
             stream.metrics.mark_request_start();
         }
-        // Read before `split` borrows the stream: the relink guard below
-        // needs it while `parts` is alive.
-        let answered = stream.state == StreamState::Unlinked;
-        let parts = stream.split(&self.position);
-        let kawa = parts.rbuffer;
+        let kawa = stream.split(&self.position).rbuffer;
 
         // The front of the buffer can hold what has already left: an interim
         // head, the previous request of the connection, or the body whose
@@ -673,18 +650,63 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 self.parked_on_buffer_pressure && !self.readiness.event.is_readable(),
                 "parking on buffer pressure must clear the READABLE event"
             );
-            return MuxResult::Continue;
+            return H1ReadTarget::Done(MuxResult::Continue);
         }
 
         self.parked_on_buffer_pressure = false;
-        // Pre: we never ask the socket to read into a full buffer (that path
-        // returned above) — `socket_read` requires a non-empty target slice.
-        let space_before = kawa.storage.available_space();
+        // Post: the caller never reads into a full buffer (that path returned
+        // above): `socket_read` requires a non-empty target slice.
         debug_assert!(
-            space_before > 0,
+            kawa.storage.available_space() > 0,
             "socket_read must target a buffer with free space"
         );
-        let (size, status) = self.socket.socket_read(kawa.storage.space());
+        H1ReadTarget::Fill { stream_id }
+    }
+
+    /// The landing zone an [`H1ReadTarget::Fill`] names.
+    fn read_space<'a, L>(
+        &self,
+        context: &'a mut Context<L>,
+        stream_id: GlobalStreamId,
+    ) -> &'a mut [u8]
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let stream = &mut context.streams[stream_id];
+        stream.split(&self.position).rbuffer.storage.space()
+    }
+
+    /// The second half of a read pass: `size` bytes landed in
+    /// [`Self::read_space`], and the socket answered `status`.
+    fn handle_read<E, L>(
+        &mut self,
+        context: &mut Context<L>,
+        mut endpoint: E,
+        stream_id: GlobalStreamId,
+        size: usize,
+        status: SocketResult,
+    ) -> H1StepTarget
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let stream = &mut context.streams[stream_id];
+        let ahead = self.reads_ahead(stream);
+        // Read before the bytes land in the storage: a byte that comes to a
+        // connection between two requests starts the head of the next one.
+        let between_requests = self.awaits_head(stream)
+            && self.requests > 0
+            && stream.front.is_initial()
+            && stream.front.storage.unparsed_data().is_empty();
+        // The answer registry this request captured when it arrived, not the
+        // one a reload may have installed since.
+        let answers_rc = stream.answers.clone();
+        // Read before `split` borrows the stream: the relink guard below
+        // needs it while `parts` is alive.
+        let answered = stream.state == StreamState::Unlinked;
+        let parts = stream.split(&self.position);
+        let kawa = parts.rbuffer;
+        let space_before = kawa.storage.available_space();
         // A read cannot deliver more bytes than the buffer had room for.
         // `debug_assert!` only — `size` is socket-derived, never trusted to
         // panic, but a violation here is a SocketHandler contract bug.
@@ -782,10 +804,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     peer.arm_writable();
                 }
             }
-            return MuxResult::Continue;
+            return H1StepTarget::Done(MuxResult::Continue);
         }
         if ahead {
-            return MuxResult::Continue;
+            return H1StepTarget::Done(MuxResult::Continue);
         }
 
         let was_main_phase = kawa.is_main_phase();
@@ -810,9 +832,8 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                             "{} client stream in error is not in Linked state",
                             log_context!(self)
                         );
-                        return MuxResult::CloseSession;
+                        return H1StepTarget::Done(MuxResult::CloseSession);
                     };
-                    let global_stream_id = stream_id;
                     // This connection ends its own stream through the
                     // inherent `end_stream`, not through
                     // `Connection::end_stream`, which is the one that records
@@ -826,8 +847,15 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     if let Position::Client(_, backend, BackendStatus::Connected) = &self.position {
                         context.record_backend_delta(backend, BackendChange::StreamsEnded(1));
                     }
-                    self.end_stream(global_stream_id, context);
-                    endpoint.end_stream(token, global_stream_id, context);
+                    let target = self.end_stream(stream_id, context);
+                    // Only a complete response lets the connection back into
+                    // the pool, which is what a probe decides.
+                    debug_assert_eq!(
+                        target,
+                        H1EndStreamTarget::Done,
+                        "a response in error leaves nothing to probe"
+                    );
+                    endpoint.end_stream(token, stream_id, context);
                 }
                 Position::Server if stream.back.consumed => {
                     // The response already started on the wire — a backend
@@ -862,7 +890,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                         stream.back.is_error() && stream.back.out.is_empty(),
                         "a response already started is cut, not replaced"
                     );
-                    return self.defer_close_for_tls_flush("request-error-mid-response");
+                    return H1StepTarget::Close("request-error-mid-response");
                 }
                 Position::Server => {
                     incr!(names::http::FRONTEND_PARSE_ERRORS);
@@ -888,7 +916,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     set_default_answer(stream, &mut self.readiness, 400, &answers);
                 }
             }
-            return MuxResult::Continue;
+            return H1StepTarget::Done(MuxResult::Continue);
         }
         // Capture borrow-sensitive values after parsing but before the 1xx block
         // accesses stream.state (which ends the split borrow from `parts`).
@@ -947,7 +975,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 //
                 // Unconditional, including on a 1xx: every interim response
                 // (100-Continue, 102-199) clears the back buffer in
-                // `ConnectionH1::writable`, so the FINAL response re-enters
+                // `ConnectionH1::handle_write`, so the FINAL response re-enters
                 // this edge and overwrites, which is the response
                 // `SessionMetrics::backend_stop` also anchors on. A 101 has no
                 // successor and correctly keeps its own instant.
@@ -970,7 +998,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             // (`crates/lib/src/protocol/mux/mod.rs`) answers 408 on an `Idle` stream
             // whose head was incomplete and leaves it `Unlinked`; the rest of
             // that head may still arrive, and is drained by the linger after
-            // the answer (`ConnectionH1::start_linger`), never forwarded.
+            // the answer (`H1Shell::start_linger`), never forwarded.
             if !was_main_phase && self.position.is_server() && !answered {
                 if parts.context.method.is_none()
                     || parts.context.authority.is_none()
@@ -1004,7 +1032,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     }
                     let answers = answers_rc.borrow();
                     set_default_answer(stream, &mut self.readiness, 400, &answers);
-                    return MuxResult::Continue;
+                    return H1StepTarget::Done(MuxResult::Continue);
                 }
                 // First-seen request on this (server) connection: the keep-alive
                 // request counter advances by exactly one and the matching
@@ -1068,8 +1096,8 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // read it parses to `Terminated`, which kawa counts as a main phase, so
         // the `Linked` arm above has already fired and this call is redundant
         // (`arm_writable` is idempotent). The early wake writes nothing: the
-        // frontend's `ConnectionH1::writable` holds back a head whose parse has
-        // not completed, which `HttpContext::on_response_headers`
+        // frontend's `ConnectionH1::poll_write_target` holds back a head whose
+        // parse has not completed, which `HttpContext::on_response_headers`
         // (`crates/lib/src/protocol/kawa_h1/editor.rs`) has not judged yet.
         if is_1xx_backend && let StreamState::Linked(token) = stream.state {
             let peer = endpoint.readiness_mut(token);
@@ -1102,50 +1130,30 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             }
         }
 
-        MuxResult::Continue
+        H1StepTarget::Done(MuxResult::Continue)
     }
 
-    pub fn writable<E, L>(&mut self, context: &mut Context<L>, mut endpoint: E) -> MuxResult
+    /// The first half of a write pass: prepare what the stream has to send.
+    fn poll_write_target<L>(&mut self, context: &mut Context<L>) -> H1WriteTarget
     where
-        E: Endpoint,
         L: ListenerHandler + L7ListenerHandler,
     {
-        trace!(
-            "{} ======= MUX H1 WRITABLE {:?}",
-            log_context!(self),
-            self.position
-        );
         if self.is_lingering() {
             // The write side is shut down: nothing is left to write, and the
             // linger deadline is never pushed out.
             self.readiness.interest.remove(Ready::WRITABLE);
             self.readiness.event.remove(Ready::WRITABLE);
-            return MuxResult::Continue;
+            return H1WriteTarget::Done(MuxResult::Continue);
         }
         let Some(stream_id) = self.stream else {
-            if self.socket.socket_wants_write() {
-                let (size, status) = self.socket.socket_write_vectored(&[]);
-                let _ = update_readiness_after_write(size, status, &mut self.readiness);
-                if let Some(result) = self.client_write_failed(status) {
-                    return result;
-                }
-                // Only after `Continue`: see the same check below.
-                if self.socket.socket_wants_write() && status == SocketResult::Continue {
-                    self.readiness.signal_pending_write();
-                }
-            }
-            return MuxResult::Continue;
+            return H1WriteTarget::FlushTls;
         };
-        // One clock read for the whole pass: the two later re-arms below
-        // (100-Continue, keep-alive recycle) run while `context` is mutably
-        // reborrowed for the stream, so they cannot reach `context.now`.
-        let now = context.now;
         // An `Idle` stream has no response to write, nor TLS records of the
         // last one: they are flushed before it turns `Idle`. It awaits a
         // request, whose deadline a write pass has no reason to move
         // (LIFECYCLE invariant 35).
         if context.streams[stream_id].state != StreamState::Idle {
-            self.arm_timeout(now);
+            self.arm_timeout(context.now);
         }
         let stream = &mut context.streams[stream_id];
         let parts = stream.split(&self.position);
@@ -1157,19 +1165,19 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // line and every field parsed so far as blocks `prepare` would
         // serialise, so writing now would hand the client the start of a
         // response that may become a 502, or be cut. Nothing of it is written
-        // until it is complete; the backend's `ConnectionH1::readable` wakes
+        // until it is complete; the backend's `ConnectionH1::handle_read` wakes
         // this side again then. Two paths reach this point with a head half
-        // parsed: the early 1xx wake of `ConnectionH1::readable`, and a
+        // parsed: the early 1xx wake of `ConnectionH1::handle_read`, and a
         // frontend still writable from the interim response it just wrote
         // while the next head is parsed from the backend buffer. The H2
         // frontend has the same gate on `prepare` in
         // `ConnectionH2::write_streams` (`crates/lib/src/protocol/mux/h2.rs`).
         //
-        // The pass returns here rather than reaching `h2_transmit::confirm`:
+        // The pass ends here rather than reaching `h2_transmit::confirm`:
         // `kawa::Kawa::consume` assumes no block is left unprepared, and a
         // buffer shift relocates only the prepared output, so the parsed
         // blocks of the held head would point at moved bytes. A TLS record
-        // still pending is flushed, as the stream-less branch above does.
+        // still pending is flushed, as for a connection without a stream.
         // A kawa still in its `StatusLine` phase holds no block of the head
         // yet (the status line is pushed once parsed), so only a head that
         // has started is held.
@@ -1179,25 +1187,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             && !kawa.is_error()
         {
             debug_assert!(
-                self.io_slices.is_empty() && kawa.out.is_empty(),
+                kawa.out.is_empty(),
                 "an incomplete response head has nothing prepared to write"
             );
-            if self.socket.socket_wants_write() {
-                let (size, status) = self.socket.socket_write_vectored(&[]);
-                let _ = update_readiness_after_write(size, status, &mut self.readiness);
-                if let Some(result) = self.client_write_failed(status) {
-                    return result;
-                }
-                if self.socket.socket_wants_write() {
-                    // Only after `Continue`: see the same check below.
-                    if status == SocketResult::Continue {
-                        self.readiness.signal_pending_write();
-                    }
-                    return MuxResult::Continue;
-                }
-            }
-            self.readiness.interest.remove(Ready::WRITABLE);
-            return MuxResult::Continue;
+            return H1WriteTarget::FlushTls;
         }
         // Apply per-frontend response-side header edits stashed by the
         // routing layer at request time. Only the Server-position pass
@@ -1221,96 +1214,146 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             Self::drop_bodiless_response_framing(kawa);
         }
         kawa.prepare(&mut kawa::h1::BlockConverter);
-        // SAFETY: the descriptors `gather` pushes borrow memory `kawa` owns:
-        // a `Store::Slice` or `Detached` points into `kawa.storage`, while an
-        // `Alloc`, `Static` or `Shared` store points at bytes held by the
-        // block in `kawa.out` itself. So nothing may mutate `kawa`, neither
-        // `storage` nor `out`, while they are live: no `push_out`, no
-        // `storage.fill`, no `consume` and no `clear` between this call and
-        // the `h2_transmit::confirm` below, which clears `self.io_slices`
-        // before its own `Kawa::consume`. In between, the pass only writes
-        // the descriptors to the socket, which reborrows them for the call
-        // and cannot retain them, copies them into the replay capture, which
-        // mutates `retry_buffer` and never `kawa`, and pushes a debug event
-        // onto `context.debug`. Its one `return` in that window is taken only
-        // when the vector is empty, so no descriptor outlives the pass.
-        let queued = unsafe { super::h2_transmit::gather(kawa, &mut self.io_slices) };
         // A response in the Error phase ends here too: the backend truncated
         // it or it was forcefully terminated, so once what was queued before
-        // the failure is flushed the connection closes (see below).
-        let can_finalize_server_close = matches!(self.position, Position::Server)
+        // the failure is flushed the connection closes (`Self::handle_write`).
+        let ended = matches!(self.position, Position::Server)
             && (kawa.is_terminated() || kawa.is_error())
             && kawa.is_completed();
-        if self.io_slices.is_empty()
-            && !self.socket.socket_wants_write()
-            && !can_finalize_server_close
-        {
-            self.readiness.interest.remove(Ready::WRITABLE);
-            return MuxResult::Continue;
+        H1WriteTarget::Transmit { stream_id, ended }
+    }
+
+    /// The buffer an [`H1WriteTarget::Transmit`] names.
+    fn write_buffer<'a, L>(
+        &self,
+        context: &'a mut Context<L>,
+        stream_id: GlobalStreamId,
+    ) -> &'a mut GenericHttpStream
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        context.streams[stream_id].split(&self.position).wbuffer
+    }
+
+    /// Keep a copy of the `size` bytes of `io_slices` a reused backend
+    /// connection accepted, so the request can be replayed on another one.
+    ///
+    /// Called BEFORE `kawa::Kawa::consume` drops them from the front buffer
+    /// and shifts the storage: past that point sozu no longer holds the
+    /// request, so a stale pooled upstream could not be retried without this
+    /// copy. Every proxy that retries a request already written upstream pays
+    /// the same copy — HAProxy ("requires to allocate a buffer and copy the
+    /// whole request into it, so it has memory and performance impacts"),
+    /// pingora (`enable_retry_buffering`, a fixed 64 KiB `FixedBuffer`).
+    ///
+    /// It is charged ONLY to a connection that came out of the keep-alive
+    /// pool: `reused_from_pool` is set by `start_stream` on the
+    /// KeepAlive -> Connected transition and nowhere else, so a freshly
+    /// dialled upstream and every `Position::Server` write cost nothing.
+    /// That is pingora's `RetryType::ReusedOnly` boundary, argued in
+    /// `Stream::can_replay_on_fresh_upstream` (sozu-proxy/sozu#1442).
+    ///
+    /// Overflowing one front buffer truncates the capture to `None` and
+    /// the request stops being replayable, rather than the buffer
+    /// growing: HAProxy, same reason — "Requests not fitting in a single
+    /// buffer will never be retried".
+    ///
+    /// The bytes are appended straight onto the capture, with the budget
+    /// decided first. Staging them through a temporary `Vec` first would cost
+    /// one extra allocation, one extra copy and one free on every write of
+    /// every pooled connection.
+    fn capture_request<L>(
+        &self,
+        context: &mut Context<L>,
+        stream_id: GlobalStreamId,
+        io_slices: &[IoSlice<'_>],
+        size: usize,
+    ) where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        if !self.reused_from_pool {
+            return;
         }
-        let tls_only_flush = self.io_slices.is_empty();
-        // `queued` is the total the gathered slices offer the socket; a
-        // vectored write can never report more consumed than we handed it.
-        let (size, status) = self.socket.socket_write_vectored(&self.io_slices);
-        debug_assert!(
-            size <= queued,
-            "socket_write_vectored reported more bytes written than were queued"
-        );
-        // Capture the bytes the socket accepted BEFORE `kawa::Kawa::consume`
-        // drops them from the front buffer and shifts the storage: past that
-        // point sozu no longer holds the request, so a stale pooled upstream
-        // could not be retried without this copy. Every proxy that retries a
-        // request already written upstream pays the same copy — HAProxy
-        // ("requires to allocate a buffer and copy the whole request into
-        // it, so it has memory and performance impacts"), pingora
-        // (`enable_retry_buffering`, a fixed 64 KiB `FixedBuffer`).
-        //
-        // It is charged ONLY to a connection that came out of the keep-alive
-        // pool: `reused_from_pool` is set by `start_stream` on the
-        // KeepAlive -> Connected transition and nowhere else, so a freshly
-        // dialled upstream and every `Position::Server` write cost nothing.
-        // That is pingora's `RetryType::ReusedOnly` boundary, argued in
-        // `Stream::can_replay_on_fresh_upstream` (sozu-proxy/sozu#1442).
-        //
-        // Overflowing one front buffer truncates the capture to `None` and
-        // the request stops being replayable, rather than the buffer
-        // growing: HAProxy, same reason — "Requests not fitting in a single
-        // buffer will never be retried".
-        //
-        // The bytes are appended straight onto the capture, with the budget
-        // decided first: `size` is already known, `kawa` was moved out of
-        // `parts` above so `parts.retry_buffer` is independently borrowable,
-        // and the slices still alias `kawa.storage` until `consume` below.
-        // Staging them through a temporary `Vec` first would cost one extra
-        // allocation, one extra copy and one free on every write of every
-        // pooled connection.
-        let retry_budget = kawa.storage.capacity();
-        if self.reused_from_pool {
-            match parts.retry_buffer.as_mut() {
-                // The capture has to stay a byte-exact prefix of what the
-                // socket accepted, so a write that would carry it past one
-                // front buffer drops it whole rather than truncating it.
-                Some(buffer) if size <= retry_budget.saturating_sub(buffer.len()) => {
-                    buffer.reserve(size);
-                    let mut remaining = size;
-                    for slice in &self.io_slices {
-                        if remaining == 0 {
-                            break;
-                        }
-                        let take = remaining.min(slice.len());
-                        buffer.extend_from_slice(&slice[..take]);
-                        remaining -= take;
+        let parts = context.streams[stream_id].split(&self.position);
+        let retry_budget = parts.wbuffer.storage.capacity();
+        match parts.retry_buffer.as_mut() {
+            // The capture has to stay a byte-exact prefix of what the
+            // socket accepted, so a write that would carry it past one
+            // front buffer drops it whole rather than truncating it.
+            Some(buffer) if size <= retry_budget.saturating_sub(buffer.len()) => {
+                buffer.reserve(size);
+                let mut remaining = size;
+                for slice in io_slices {
+                    if remaining == 0 {
+                        break;
                     }
-                    debug_assert_eq!(
-                        remaining, 0,
-                        "the replay capture must mirror every byte the socket accepted"
-                    );
+                    let take = remaining.min(slice.len());
+                    buffer.extend_from_slice(&slice[..take]);
+                    remaining -= take;
                 }
-                _ => *parts.retry_buffer = None,
+                debug_assert_eq!(
+                    remaining, 0,
+                    "the replay capture must mirror every byte the socket accepted"
+                );
+            }
+            _ => *parts.retry_buffer = None,
+        }
+    }
+
+    /// Settle an [`H1WriteTarget::FlushTls`]: `flushed` is what the socket
+    /// answered when it was offered no new byte, `None` when the TLS layer
+    /// held nothing, and `tls_wants_write` whether it holds records now.
+    fn handle_tls_flush(
+        &mut self,
+        flushed: Option<(usize, SocketResult)>,
+        tls_wants_write: bool,
+    ) -> MuxResult {
+        if let Some((size, status)) = flushed {
+            let _ = update_readiness_after_write(size, status, &mut self.readiness);
+            if let Some(result) = self.client_write_failed(status) {
+                return result;
+            }
+            // Only after `Continue`: see the same check in
+            // `Self::handle_write`.
+            if tls_wants_write && status == SocketResult::Continue {
+                self.readiness.signal_pending_write();
             }
         }
+        // The response head held back by `Self::poll_write_target` waits for
+        // the backend, whose read wakes this side again.
+        if !tls_wants_write && self.stream.is_some() {
+            self.readiness.interest.remove(Ready::WRITABLE);
+        }
+        MuxResult::Continue
+    }
+
+    /// The second half of a write pass: account for what left, then decide
+    /// what becomes of a stream whose message is whole.
+    fn handle_write<E, L>(
+        &mut self,
+        context: &mut Context<L>,
+        mut endpoint: E,
+        stream_id: GlobalStreamId,
+        written: H1Written,
+    ) -> H1StepTarget
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        let H1Written {
+            size,
+            status,
+            flush_only,
+            tls_wants_write,
+        } = written;
+        // The two re-arms below (100-Continue, keep-alive recycle) run while
+        // `context` is mutably reborrowed for the stream, so they cannot
+        // reach `context.now`.
+        let now = context.now;
+        let stream = &mut context.streams[stream_id];
+        let parts = stream.split(&self.position);
+        let kawa = parts.wbuffer;
         context.debug.push(DebugEvent::StreamEvent(1, size));
-        super::h2_transmit::confirm(kawa, &mut self.io_slices, size);
         crate::protocol::mux::h2::record_metric(self.position.bytes_out_event(size));
         self.position.count_bytes_out(parts.metrics, size);
         if self.position.is_server() {
@@ -1319,9 +1362,9 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         context.stream_bytes_out = context.stream_bytes_out.wrapping_add(size);
         let should_yield = update_readiness_after_write(size, status, &mut self.readiness);
         if let Some(result) = self.client_write_failed(status) {
-            return result;
+            return H1StepTarget::Done(result);
         }
-        if self.socket.socket_wants_write() {
+        if tls_wants_write {
             // Only a write that answered `Continue` queues a synthetic
             // event. A socket that answered `WouldBlock` is full: the kernel
             // raises the next WRITABLE edge once the peer reads. Re-raising
@@ -1347,10 +1390,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     "a write that did not answer Continue must leave WRITABLE to the next edge"
                 );
             }
-            return MuxResult::Continue;
+            return H1StepTarget::Done(MuxResult::Continue);
         }
-        if !tls_only_flush && should_yield {
-            return MuxResult::Continue;
+        if !flush_only && should_yield {
+            return H1StepTarget::Done(MuxResult::Continue);
         }
 
         if matches!(self.position, Position::Server) && kawa.is_error() && kawa.is_completed() {
@@ -1371,7 +1414,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 log_context!(self),
                 stream_id
             );
-            return self.defer_close_for_tls_flush("incomplete-response");
+            return H1StepTarget::Close("incomplete-response");
         }
         if kawa.is_terminated() && kawa.is_completed() {
             match self.position {
@@ -1386,7 +1429,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     if stream.context.closing
                         && !(stream.linked_token().is_some() && holds_interim_head(&stream.back))
                     {
-                        return self.defer_close_for_tls_flush("closing-context");
+                        return H1StepTarget::Close("closing-context");
                     }
                     let kawa = &mut stream.back;
                     match kawa.detached.status_line {
@@ -1417,11 +1460,11 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                     log_context!(self)
                                 );
                                 stream.context.closing = true;
-                                return self.defer_close_for_tls_flush("unsolicited-upgrade");
+                                return H1StepTarget::Close("unsolicited-upgrade");
                             }
                             debug!("{} ============== HANDLE UPGRADE!", log_context!(self));
                             stream.metrics.backend_stop();
-                            let client_rtt = self.rtt();
+                            let client_rtt = endpoint.local_rtt();
                             let server_rtt =
                                 stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
                             for event in stream
@@ -1437,7 +1480,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                             {
                                 crate::protocol::mux::h2::record_metric(event);
                             }
-                            return MuxResult::Upgrade;
+                            return H1StepTarget::Done(MuxResult::Upgrade);
                         }
                         // A 100 whose stream is no longer linked (the backend
                         // closed while the 100 was still queued, and the
@@ -1467,7 +1510,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 backend.interest.insert(Ready::READABLE);
                                 backend.signal_pending_read();
                             }
-                            return MuxResult::Continue;
+                            return H1StepTarget::Done(MuxResult::Continue);
                         }
                         // Every other 1xx (102 Processing, 103 Early Hints and
                         // the unassigned 104-199) is interim too: RFC 9110
@@ -1497,10 +1540,10 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 backend.signal_pending_read();
                                 kawa.clear();
                                 stream.metrics.backend_stop();
-                                return MuxResult::Continue;
+                                return H1StepTarget::Done(MuxResult::Continue);
                             } else {
                                 stream.metrics.backend_stop();
-                                let client_rtt = self.rtt();
+                                let client_rtt = endpoint.local_rtt();
                                 let server_rtt =
                                     stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
                                 for event in stream
@@ -1530,14 +1573,14 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 // time, as the close of a completed response
                                 // does below.
                                 stream.context.closing = true;
-                                return self.defer_close_for_tls_flush("interim");
+                                return H1StepTarget::Close("interim");
                             }
                         }
                         _ => {}
                     }
                     incr!(names::http::E2E_HTTP11);
                     stream.metrics.backend_stop();
-                    let client_rtt = self.rtt();
+                    let client_rtt = endpoint.local_rtt();
                     let server_rtt = stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
                     for event in stream
                         .generate_access_log(
@@ -1771,7 +1814,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 stream_id
                             );
                             incr!(names::http::CLOSE_REQUEST_INCOMPLETE);
-                            return self.defer_close_for_tls_flush("request-incomplete");
+                            return H1StepTarget::Close("request-incomplete");
                         }
                         if !stream.context.keep_alive_backend {
                             debug!(
@@ -1780,93 +1823,24 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                                 stream_id
                             );
                         }
-                        return self.defer_close_for_tls_flush("response-complete");
+                        return H1StepTarget::Close("response-complete");
                     }
                 }
             }
         }
-        MuxResult::Continue
+        H1StepTarget::Done(MuxResult::Continue)
     }
 
-    /// Ask the kernel what a backend connection with no outstanding request
-    /// has received, when an input edge is recorded for it.
-    ///
-    /// Such a connection has stopped reading: `ConnectionH1::readable` drops
-    /// its READABLE interest when the response ends and
-    /// `ConnectionH1::end_stream` drops every interest, so nothing consumes
-    /// the edge `Mux::update_readiness` (`crates/lib/src/protocol/mux/mod.rs`)
-    /// records when the backend writes again. A recorded READABLE is
-    /// therefore the only trace of those bytes, and also what a read that
-    /// filled its buffer with the last bytes of a response leaves behind
-    /// (`plain_socket_read` in `crates/lib/src/socket.rs` answers `Continue` for
-    /// it, and the response ended before a further read could clear it).
-    /// One `recv(MSG_PEEK)` tells the two apart without consuming anything.
-    /// It asks for the twelve bytes of `HTTP/1.x 408` rather than for one, so
-    /// the same call also recognises the notice of a backend timing the
-    /// connection out ([`is_request_timeout_status_line`]).
-    ///
-    /// No edge recorded, no system call: a connection whose response ended
-    /// on a short read, which is nearly all of them, is pooled for free.
-    /// When the socket turns out to be empty the recorded READABLE is
-    /// cleared, so the pooled connection carries no stale edge and the next
-    /// byte the backend sends raises a new one (the sockets are registered
-    /// edge-triggered).
-    ///
-    /// An associated function over the two fields it needs, so
-    /// `ConnectionH1::end_stream` can call it while it holds the connection's
-    /// status mutably.
-    fn probe_unsolicited_input(socket: &Front, readiness: &mut Readiness) -> UnsolicitedInput {
-        if !readiness.event.is_readable() {
-            return UnsolicitedInput::Nothing;
-        }
-        #[cfg(test)]
-        UNSOLICITED_PROBES.with(|probes| probes.set(probes.get() + 1));
-        let mut probe = [0u8; STATUS_CODE_PREFIX_LEN];
-        let found = loop {
-            match socket.socket_ref().peek(&mut probe) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Ok(0) => break UnsolicitedInput::Closed,
-                Ok(peeked) if is_request_timeout_status_line(&probe[..peeked]) => {
-                    break UnsolicitedInput::IdleTimeout;
-                }
-                Ok(_) => break UnsolicitedInput::Bytes,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break UnsolicitedInput::Nothing,
-                Err(_) => break UnsolicitedInput::Closed,
-            }
-        };
-        if found == UnsolicitedInput::Nothing {
-            readiness.event.remove(Ready::READABLE);
-        }
-        // Pair: an empty socket leaves no READABLE recorded, a socket that
-        // holds something keeps it for the caller that closes the connection.
-        debug_assert_eq!(
-            readiness.event.is_readable(),
-            found != UnsolicitedInput::Nothing,
-            "READABLE must stay recorded exactly when the socket holds input or an EOF"
-        );
-        found
-    }
-
-    /// What this connection received while idle in the keep-alive pool.
-    ///
-    /// [`UnsolicitedInput::Nothing`] for any connection that is not an idle
-    /// pooled backend connection: a frontend, a dial in progress, a
-    /// connection being dropped, and a connection carrying a stream, whose
-    /// input is its response.
-    ///
-    /// On [`UnsolicitedInput::Bytes`] the connection is counted and logged
-    /// here, once: the caller closes it in the same pass
-    /// (the dead-backend sweep of `Mux::ready_inner`,
-    /// `crates/lib/src/protocol/mux/mod.rs`). It closes one that answers
-    /// [`UnsolicitedInput::IdleTimeout`] as well, which is not counted. A
-    /// connection whose readiness already carries HUP or ERROR answers
-    /// [`UnsolicitedInput::Closed`] without being examined.
-    pub(super) fn unsolicited_input(&mut self) -> UnsolicitedInput {
+    /// What this connection received while idle in the keep-alive pool, or
+    /// `None` when only its socket can tell: the caller then probes it
+    /// ([`H1Shell::probe_unsolicited_input`]) and hands the answer to
+    /// [`Self::report_unsolicited_input`].
+    fn known_unsolicited_input(&self) -> Option<UnsolicitedInput> {
         if !matches!(
             self.position,
             Position::Client(_, _, BackendStatus::KeepAlive)
         ) {
-            return UnsolicitedInput::Nothing;
+            return Some(UnsolicitedInput::Nothing);
         }
         // Pre: a pooled connection carries no stream and reads nothing.
         debug_assert!(
@@ -1879,9 +1853,13 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         // can no longer answer a request, so it is worth neither a system
         // call nor a warning.
         if self.readiness.event.is_hup() || self.readiness.event.is_error() {
-            return UnsolicitedInput::Closed;
+            return Some(UnsolicitedInput::Closed);
         }
-        let found = Self::probe_unsolicited_input(&self.socket, &mut self.readiness);
+        None
+    }
+
+    /// Count and log what a probe found on an idle pooled connection.
+    fn report_unsolicited_input(&self, found: UnsolicitedInput) {
         match found {
             UnsolicitedInput::Bytes => {
                 count_unsolicited_backend_data(&self.position);
@@ -1898,7 +1876,6 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             }
             UnsolicitedInput::Nothing | UnsolicitedInput::Closed => {}
         }
-        found
     }
 
     /// Whether an input edge is recorded for this idle pooled connection and
@@ -1908,7 +1885,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
     /// and never attaches a request to such a connection: whatever the edge
     /// announces was sent before the request, so it cannot be its response.
     /// The dead-backend sweep of `Mux::ready_inner` examines the edge later
-    /// in the same pass ([`Self::unsolicited_input`]). No system call.
+    /// in the same pass ([`H1Shell::unsolicited_input`]). No system call.
     pub(super) fn has_unexamined_input(&self) -> bool {
         matches!(
             self.position,
@@ -1916,22 +1893,36 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         ) && self.readiness.event.is_readable()
     }
 
-    pub fn force_disconnect(&mut self) -> MuxResult {
-        match &mut self.position {
-            Position::Client(_, _, status) => {
-                *status = BackendStatus::Disconnecting;
-                self.readiness.event = Ready::HUP;
-                debug!(
-                    "{} H1 force_disconnect client: stream={:?}, wants_write={}, readiness={:?}",
-                    log_context!(self),
-                    self.stream,
-                    self.socket.socket_wants_write(),
-                    self.readiness
-                );
+    /// Drop this backend connection: the dead-backend sweep of
+    /// `Mux::ready_inner` closes it on the HUP recorded here.
+    fn drop_backend(&mut self) {
+        debug_assert!(
+            self.position.is_client(),
+            "only a backend connection is dropped behind its session's back"
+        );
+        if let Position::Client(_, _, status) = &mut self.position {
+            *status = BackendStatus::Disconnecting;
+        }
+        self.readiness.event = Ready::HUP;
+        debug!(
+            "{} H1 force_disconnect client: stream={:?}, wants_write=false, readiness={:?}",
+            log_context!(self),
+            self.stream,
+            self.readiness
+        );
+    }
+
+    /// Drop this connection. `tls_wants_write` says whether the TLS layer of
+    /// a frontend still holds records ([`SocketHandler::socket_wants_write`]),
+    /// which are flushed before the session closes.
+    fn force_disconnect(&mut self, tls_wants_write: bool) -> MuxResult {
+        match self.position {
+            Position::Client(..) => {
+                self.drop_backend();
                 MuxResult::Continue
             }
             Position::Server => {
-                if self.socket.socket_wants_write() {
+                if tls_wants_write {
                     debug!(
                         "{} H1 force_disconnect delaying close: stream={:?}, wants_write=true, readiness={:?}",
                         log_context!(self),
@@ -1954,12 +1945,8 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         }
     }
 
-    pub fn has_pending_write(&self) -> bool {
-        !self.write_failed && self.socket.socket_wants_write()
-    }
-
     /// A write to the client failed: the client is gone, or its socket can
-    /// never be flushed. Close at once; `Self::has_pending_write` stops
+    /// never be flushed. Close at once; `H1Shell::has_pending_write` stops
     /// reporting output, so no delayed close waits for a flush that cannot
     /// happen.
     fn client_write_failed(&mut self, status: SocketResult) -> Option<MuxResult> {
@@ -1977,101 +1964,14 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         }
     }
 
-    pub fn initiate_close_notify(&mut self) -> bool {
-        if !self.position.is_server() {
-            return false;
-        }
-        // Past the guard we are always server-side; close_notify is a
-        // frontend-only TLS concern.
-        debug_assert!(
-            self.position.is_server(),
-            "initiate_close_notify past the guard must be server-side"
-        );
-        if !self.close_notify_sent {
-            trace!("{} H1 initiating CLOSE_NOTIFY", log_context!(self));
-            self.socket.socket_close();
-            self.close_notify_sent = true;
-        }
-        // `close_notify` is monotone: once requested it stays sent for the
-        // connection's lifetime (a second send would corrupt the TLS stream).
-        debug_assert!(
-            self.close_notify_sent,
-            "close_notify_sent must be set once initiate_close_notify has run"
-        );
-        if self.socket.socket_wants_write() {
-            self.readiness.arm_writable();
-            // arm_writable pairs interest + event so the deferred TLS flush is
-            // actually scheduled under edge-triggered epoll.
-            debug_assert!(
-                self.readiness.interest.is_writable() && self.readiness.event.is_writable(),
-                "arm_writable must set both WRITABLE interest and event"
-            );
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn close<E, L>(&mut self, context: &mut Context<L>, mut endpoint: E)
-    where
-        E: Endpoint,
-        L: ListenerHandler + L7ListenerHandler,
-    {
-        match self.position {
-            Position::Client(_, _, BackendStatus::KeepAlive)
-            | Position::Client(_, _, BackendStatus::Disconnecting) => {
-                trace!("{} close detached client ConnectionH1", log_context!(self));
-                return;
-            }
-            Position::Client(_, _, BackendStatus::Connecting(_))
-            | Position::Client(_, _, BackendStatus::Connected) => {
-                debug!(
-                    "{} BACKEND CLOSING FOR: {:?} {:?}",
-                    log_context!(self),
-                    self.position,
-                    self.stream
-                );
-            }
-            Position::Server => {
-                let tls_pending_before = self.socket.socket_wants_write();
-                let (tls_pending_after, drain_rounds) =
-                    drain_tls_close_notify(&mut self.socket, &mut self.close_notify_sent);
-                if tls_pending_after {
-                    error!(
-                        "{} H1 TLS buffer NOT fully drained on close: pending_before={}, pending_after={}, drain_rounds={}, stream={:?}, close_notify_sent={}, readiness={:?}",
-                        log_context!(self),
-                        tls_pending_before,
-                        tls_pending_after,
-                        drain_rounds,
-                        self.stream,
-                        self.close_notify_sent,
-                        self.readiness
-                    );
-                }
-                return;
-            }
-        }
-        let Some(stream_id) = self.stream else {
-            trace!(
-                "{} closing detached H1 client with no active stream",
-                log_context!(self)
-            );
-            return;
-        };
-        // reconnection is handled by the server
-        let StreamState::Linked(token) = context.streams[stream_id].state else {
-            trace!(
-                "{} closing detached H1 client in state {:?} on stream {}",
-                log_context!(self),
-                context.streams[stream_id].state,
-                stream_id
-            );
-            return;
-        };
-        endpoint.end_stream(token, stream_id, context)
-    }
-
-    pub fn end_stream<L>(&mut self, stream: GlobalStreamId, context: &mut Context<L>)
+    /// Detach `stream` from this connection. A backend connection whose
+    /// exchange is complete goes back to the keep-alive pool, once its socket
+    /// has been asked for what came after the response.
+    fn end_stream<L>(
+        &mut self,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) -> H1EndStreamTarget
     where
         L: ListenerHandler + L7ListenerHandler,
     {
@@ -2082,7 +1982,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 stream,
                 self.stream
             );
-            return;
+            return H1EndStreamTarget::Done;
         }
         // Reached only on the matched-stream path: the connection's active
         // stream is exactly the one being ended.
@@ -2138,9 +2038,9 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     "detached stream must not remain Linked"
                 );
                 self.readiness.interest.remove(Ready::ALL);
-                self.force_disconnect();
+                self.drop_backend();
             }
-            Position::Client(_, _, status @ BackendStatus::Connected) => {
+            Position::Client(_, _, BackendStatus::Connected) => {
                 self.stream = None;
                 if stream.state != StreamState::Recycle {
                     stream.state = StreamState::Unlinked;
@@ -2180,46 +2080,22 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 //
                 // - the response buffer, when they came in the read that
                 //   brought the end of the response. The keep-alive reset of
-                //   `ConnectionH1::writable` clears that storage, so this is
+                //   `ConnectionH1::handle_write` clears that storage, so this is
                 //   the last moment they can be seen;
                 // - the kernel, when they came later: this connection stopped
                 //   reading when its response ended, so the edge they raised
-                //   is still recorded, and `Self::probe_unsolicited_input`
+                //   is still recorded, and `H1Shell::probe_unsolicited_input`
                 //   asks the kernel what is behind it.
                 let exchange_complete = stream_context.keep_alive_backend
                     && holds_whole_response(&stream.back)
                     && stream.front.is_terminated()
                     && stream.front.is_completed();
-                let surplus_buffered = !stream.back.storage.unparsed_data().is_empty();
-                let unsolicited = if !exchange_complete {
-                    UnsolicitedInput::Nothing
-                } else if surplus_buffered {
-                    UnsolicitedInput::Bytes
+                if !exchange_complete {
+                    self.drop_backend();
+                } else if !stream.back.storage.unparsed_data().is_empty() {
+                    self.end_exchange(stream_id, context, UnsolicitedInput::Bytes);
                 } else {
-                    Self::probe_unsolicited_input(&self.socket, &mut self.readiness)
-                };
-                if exchange_complete && unsolicited == UnsolicitedInput::Nothing {
-                    *status = BackendStatus::KeepAlive;
-                    // Post: a connection enters the pool with nothing read
-                    // and nothing announced past its last response.
-                    debug_assert!(
-                        stream.back.storage.unparsed_data().is_empty(),
-                        "a pooled connection must hold no byte past its response"
-                    );
-                    debug_assert!(
-                        !self.readiness.event.is_readable(),
-                        "a pooled connection must have no unread input announced"
-                    );
-                } else {
-                    if unsolicited == UnsolicitedInput::Bytes {
-                        count_unsolicited_backend_data(&self.position);
-                        warn!(
-                            "{} H1 backend sent bytes past its response: closing the connection instead of pooling it (already buffered: {})",
-                            log_context!(self),
-                            surplus_buffered
-                        );
-                    }
-                    self.force_disconnect();
+                    return H1EndStreamTarget::Probe;
                 }
             }
             Position::Client(_, _, BackendStatus::KeepAlive)
@@ -2308,9 +2184,63 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 },
             },
         }
+        H1EndStreamTarget::Done
     }
 
-    pub fn start_stream<L>(&mut self, stream: GlobalStreamId, context: &mut Context<L>) -> bool
+    /// Pool this backend connection, or drop it, once the exchange it carried
+    /// on `stream_id` is complete ([`Self::end_stream`]). `found` is what the
+    /// backend sent past its response.
+    fn end_exchange<L>(
+        &mut self,
+        stream_id: GlobalStreamId,
+        context: &Context<L>,
+        found: UnsolicitedInput,
+    ) where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        // Pre: only a connection that just carried a stream gets here, never
+        // one that is being dropped already.
+        debug_assert!(
+            self.stream.is_none()
+                && matches!(
+                    self.position,
+                    Position::Client(_, _, BackendStatus::Connected)
+                ),
+            "only a backend connection that just lost its stream is pooled"
+        );
+        let surplus_buffered = !context.streams[stream_id]
+            .back
+            .storage
+            .unparsed_data()
+            .is_empty();
+        if found == UnsolicitedInput::Nothing {
+            if let Position::Client(_, _, status) = &mut self.position {
+                *status = BackendStatus::KeepAlive;
+            }
+            // Post: a connection enters the pool with nothing read
+            // and nothing announced past its last response.
+            debug_assert!(
+                !surplus_buffered,
+                "a pooled connection must hold no byte past its response"
+            );
+            debug_assert!(
+                !self.readiness.event.is_readable(),
+                "a pooled connection must have no unread input announced"
+            );
+            return;
+        }
+        if found == UnsolicitedInput::Bytes {
+            count_unsolicited_backend_data(&self.position);
+            warn!(
+                "{} H1 backend sent bytes past its response: closing the connection instead of pooling it (already buffered: {})",
+                log_context!(self),
+                surplus_buffered
+            );
+        }
+        self.drop_backend();
+    }
+
+    fn start_stream<L>(&mut self, stream: GlobalStreamId, context: &mut Context<L>) -> bool
     where
         L: ListenerHandler + L7ListenerHandler,
     {
@@ -2333,7 +2263,7 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 // This stream is being written onto a socket that has been
                 // idle in the pool, so the peer may already have closed it
                 // without sozu noticing. Record the provenance and arm
-                // request capture so the write path below can keep the bytes
+                // request capture so the write path above can keep the bytes
                 // needed to replay elsewhere (sozu-proxy/sozu#1442).
                 self.reused_from_pool = true;
                 context.streams[stream].arm_upstream_replay();
@@ -2364,6 +2294,528 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             }
         }
         true
+    }
+}
+
+/// A [`ConnectionH1`] and the socket it speaks through: the only socket of
+/// the H1 frontend or backend path. `Connection::H1` holds one.
+pub struct H1Shell<Front: SocketHandler> {
+    /// The socket-free state machine.
+    pub core: ConnectionH1,
+    pub socket: Front,
+    /// The vectored-write scratch of [`Self::transmit`], kept for the
+    /// connection's lifetime so a write pass reuses its capacity instead of
+    /// allocating and growing a fresh vector (sozu-proxy/sozu#1580).
+    ///
+    /// Empty outside one `h2_transmit::gather` / `h2_transmit::confirm`
+    /// bracket: only the capacity survives a pass, never a descriptor.
+    io_slices: Vec<IoSlice<'static>>,
+    /// This connection's one `getsockopt(TCP_INFO)` sample, `None` until its
+    /// first access log asks for it: through `Connection::rtt`, or through
+    /// [`ShellEndpoint`] for a log this connection writes itself. Both go
+    /// through [`memoized_rtt`](super::memoized_rtt); never reset, so a
+    /// keep-alive connection pays one read, not one per request.
+    pub(super) local_rtt: Cell<Option<Option<Duration>>>,
+}
+
+/// Renders the core and nothing else: a socket's own `Debug` is a file
+/// descriptor and two live address lookups, see `H2Shell`'s.
+impl<Front: SocketHandler> std::fmt::Debug for H1Shell<Front> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.core.fmt(f)
+    }
+}
+
+/// The unit tests read and stage the state machine through the connection
+/// they drive.
+#[cfg(test)]
+impl<Front: SocketHandler> std::ops::Deref for H1Shell<Front> {
+    type Target = ConnectionH1;
+
+    fn deref(&self) -> &ConnectionH1 {
+        &self.core
+    }
+}
+
+#[cfg(test)]
+impl<Front: SocketHandler> std::ops::DerefMut for H1Shell<Front> {
+    fn deref_mut(&mut self) -> &mut ConnectionH1 {
+        &mut self.core
+    }
+}
+
+impl<Front: SocketHandler> H1Shell<Front> {
+    /// Wrap a new connection around the socket it speaks through.
+    ///
+    /// The one read of `peer_addr()` on the connection's whole lifetime is
+    /// here: [`ConnectionH1::peer_address`] documents why the answer is
+    /// snapshotted, not re-read. On the dial path the handler already carries
+    /// the cluster-configured backend address, so it answers even while the
+    /// async `connect()` is still in flight and `getpeername(2)` would refuse.
+    pub(super) fn new(
+        session_ulid: Ulid,
+        socket: Front,
+        position: Position,
+        timeout_duration: Duration,
+        readiness_interest: Ready,
+        now: Instant,
+    ) -> Self {
+        H1Shell {
+            core: ConnectionH1::new(
+                session_ulid,
+                socket.peer_addr(),
+                position,
+                timeout_duration,
+                readiness_interest,
+                now,
+            ),
+            socket,
+            io_slices: Vec::new(),
+            local_rtt: Cell::new(None),
+        }
+    }
+
+    /// Drive one read pass: the only `socket_read` of the H1 path sits
+    /// between `ConnectionH1::poll_read_target` and
+    /// `ConnectionH1::handle_read`.
+    pub fn readable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        trace!(
+            "{} ======= MUX H1 READABLE {:?}",
+            log_context!(self.core),
+            self.core.position
+        );
+        if self.core.is_lingering() {
+            // Before `arm_timeout`: the linger deadline is never pushed out.
+            return self.drain_linger(context.now);
+        }
+        match self.core.poll_read_target(context) {
+            H1ReadTarget::Done(result) => result,
+            H1ReadTarget::Fill { stream_id } => {
+                let space = self.core.read_space(context, stream_id);
+                let (size, status) = self.socket.socket_read(space);
+                let step = self
+                    .core
+                    .handle_read(context, endpoint, stream_id, size, status);
+                self.settled(step)
+            }
+        }
+    }
+
+    /// Drive one write pass: at most one write, between
+    /// `ConnectionH1::poll_write_target` and `ConnectionH1::handle_write`.
+    pub fn writable<E, L>(&mut self, context: &mut Context<L>, endpoint: E) -> MuxResult
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        trace!(
+            "{} ======= MUX H1 WRITABLE {:?}",
+            log_context!(self.core),
+            self.core.position
+        );
+        match self.core.poll_write_target(context) {
+            H1WriteTarget::Done(result) => result,
+            H1WriteTarget::FlushTls => {
+                let flushed = self
+                    .socket
+                    .socket_wants_write()
+                    .then(|| self.socket.socket_write_vectored(&[]));
+                let tls_wants_write = self.socket.socket_wants_write();
+                self.core.handle_tls_flush(flushed, tls_wants_write)
+            }
+            H1WriteTarget::Transmit { stream_id, ended } => {
+                self.transmit(context, endpoint, stream_id, ended)
+            }
+        }
+    }
+
+    /// Perform the write of an [`H1WriteTarget::Transmit`].
+    ///
+    /// Private, and in one piece, because it opens and closes the bracket of
+    /// `h2_transmit::gather` and `h2_transmit::confirm`.
+    fn transmit<E, L>(
+        &mut self,
+        context: &mut Context<L>,
+        mut endpoint: E,
+        stream_id: GlobalStreamId,
+        ended: bool,
+    ) -> MuxResult
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        debug_assert!(
+            self.io_slices.is_empty(),
+            "a descriptor outlived the pass that gathered it"
+        );
+        let kawa = self.core.write_buffer(context, stream_id);
+        // SAFETY: the descriptors `gather` pushes borrow memory `kawa` owns:
+        // a `Store::Slice` or `Detached` points into `kawa.storage`, while an
+        // `Alloc`, `Static` or `Shared` store points at bytes held by the
+        // block in `kawa.out` itself. So nothing may mutate `kawa`, neither
+        // `storage` nor `out`, while they are live: no `push_out`, no
+        // `storage.fill`, no `consume` and no `clear` between this call and
+        // the `h2_transmit::confirm` below, which clears `self.io_slices`
+        // before its own `Kawa::consume`. In between, the pass only writes
+        // the descriptors to the socket, which reborrows them for the call
+        // and cannot retain them, and copies them into the replay capture,
+        // which mutates `retry_buffer` and never `kawa`. Its one `return` in
+        // that window is taken only when the vector is empty, so no
+        // descriptor outlives the pass.
+        let queued = unsafe { h2_transmit::gather(kawa, &mut self.io_slices) };
+        let flush_only = self.io_slices.is_empty();
+        if flush_only && !ended && !self.socket.socket_wants_write() {
+            self.core.readiness.interest.remove(Ready::WRITABLE);
+            return MuxResult::Continue;
+        }
+        // `queued` is the total the gathered slices offer the socket; a
+        // vectored write can never report more consumed than we handed it.
+        let (size, status) = self.socket.socket_write_vectored(&self.io_slices);
+        debug_assert!(
+            size <= queued,
+            "socket_write_vectored reported more bytes written than were queued"
+        );
+        self.core
+            .capture_request(context, stream_id, &self.io_slices, size);
+        let kawa = self.core.write_buffer(context, stream_id);
+        h2_transmit::confirm(kawa, &mut self.io_slices, size);
+        let written = H1Written {
+            size,
+            status,
+            flush_only,
+            tls_wants_write: self.socket.socket_wants_write(),
+        };
+        let step = self.core.handle_write(
+            context,
+            ShellEndpoint::new(&mut endpoint, &self.socket, &self.local_rtt),
+            stream_id,
+            written,
+        );
+        self.settled(step)
+    }
+
+    /// End a pass as the core decided.
+    fn settled(&mut self, step: H1StepTarget) -> MuxResult {
+        match step {
+            H1StepTarget::Done(result) => result,
+            H1StepTarget::Close(reason) => self.defer_close_for_tls_flush(reason),
+        }
+    }
+
+    /// Close the client connection, once `close_notify` is flushed on a TLS
+    /// one, and through a linger when [`ConnectionH1::handle_write`] asked for
+    /// one.
+    fn defer_close_for_tls_flush(&mut self, reason: &'static str) -> MuxResult {
+        if self.initiate_close_notify() {
+            trace!(
+                "{} H1 writable delaying close after {}: stream={:?}, close_notify_sent={}, wants_write={}, readiness={:?}",
+                log_context!(self.core),
+                reason,
+                self.core.stream,
+                self.core.close_notify_sent,
+                self.socket.socket_wants_write(),
+                self.core.readiness
+            );
+            MuxResult::Continue
+        } else if let Linger::Pending { deadline } = self.core.linger {
+            self.start_linger(deadline, reason)
+        } else {
+            MuxResult::CloseSession
+        }
+    }
+
+    /// Shut the write side down after a fully flushed response, then read
+    /// what the client still sends until [`Self::drain_linger`] closes.
+    fn start_linger(&mut self, deadline: Instant, reason: &'static str) -> MuxResult {
+        debug_assert!(
+            self.core.position.is_server() && !self.socket.socket_wants_write(),
+            "a linger starts on a frontend with nothing left to flush"
+        );
+        // The FIN follows the response; the client reads it all, then EOF.
+        if let Err(e) = shutdown_write(self.socket.socket_ref(), false) {
+            debug!(
+                "{} H1 closing without lingering after {}: shutdown failed: {:?}",
+                log_context!(self.core),
+                reason,
+                e
+            );
+            return MuxResult::CloseSession;
+        }
+        debug!(
+            "{} H1 lingering after {}: draining the rest of the request",
+            log_context!(self.core),
+            reason
+        );
+        self.core.linger = Linger::Draining {
+            deadline,
+            remaining: LINGER_MAX_BYTES,
+        };
+        // Fixed, never re-armed: the deadline bounds the whole drain.
+        self.core.timeout_deadline = Some(deadline);
+        self.core.readiness.interest = Ready::READABLE | Ready::HUP | Ready::ERROR;
+        self.core.readiness.event.remove(Ready::WRITABLE);
+        // Edge-triggered epoll will not report bytes already queued.
+        self.core.readiness.event.insert(Ready::READABLE);
+        MuxResult::Continue
+    }
+
+    /// Read and drop what the client still sends while lingering. Closes on
+    /// the client's EOF, a socket error, the byte budget, or the deadline;
+    /// otherwise waits for the next READABLE.
+    fn drain_linger(&mut self, now: Instant) -> MuxResult {
+        let Linger::Draining {
+            deadline,
+            mut remaining,
+        } = self.core.linger
+        else {
+            unreachable!("drain_linger runs only while draining");
+        };
+        if now >= deadline {
+            debug!(
+                "{} H1 lingering close: deadline reached",
+                log_context!(self.core)
+            );
+            return MuxResult::CloseSession;
+        }
+        let position = &self.core.position;
+        let result = match drain_discard(self.socket.socket_ref(), &mut remaining, |size| {
+            // Bytes the client sent: counted like any frontend read.
+            crate::protocol::mux::h2::record_metric(position.bytes_in_event(size));
+        }) {
+            LingerRead::Wait => {
+                self.core.readiness.event.remove(Ready::READABLE);
+                MuxResult::Continue
+            }
+            LingerRead::Close => {
+                debug!(
+                    "{} H1 lingering close: EOF, error or {} bytes left of the budget",
+                    log_context!(self.core),
+                    remaining
+                );
+                MuxResult::CloseSession
+            }
+        };
+        self.core.linger = Linger::Draining {
+            deadline,
+            remaining,
+        };
+        result
+    }
+
+    /// Ask the kernel what a backend connection with no outstanding request
+    /// has received, when an input edge is recorded for it.
+    ///
+    /// Such a connection has stopped reading: `ConnectionH1::handle_read` drops
+    /// its READABLE interest when the response ends and
+    /// `ConnectionH1::end_stream` drops every interest, so nothing consumes
+    /// the edge `Mux::update_readiness` (`crates/lib/src/protocol/mux/mod.rs`)
+    /// records when the backend writes again. A recorded READABLE is
+    /// therefore the only trace of those bytes, and also what a read that
+    /// filled its buffer with the last bytes of a response leaves behind
+    /// (`plain_socket_read` in `crates/lib/src/socket.rs` answers `Continue` for
+    /// it, and the response ended before a further read could clear it).
+    /// One `recv(MSG_PEEK)` tells the two apart without consuming anything.
+    /// It asks for the twelve bytes of `HTTP/1.x 408` rather than for one, so
+    /// the same call also recognises the notice of a backend timing the
+    /// connection out ([`is_request_timeout_status_line`]).
+    ///
+    /// No edge recorded, no system call: a connection whose response ended
+    /// on a short read, which is nearly all of them, is pooled for free.
+    /// When the socket turns out to be empty the recorded READABLE is
+    /// cleared, so the pooled connection carries no stale edge and the next
+    /// byte the backend sends raises a new one (the sockets are registered
+    /// edge-triggered).
+    ///
+    /// An associated function over the two fields it needs, so a test can
+    /// probe a socket without a connection around it.
+    fn probe_unsolicited_input(socket: &Front, readiness: &mut Readiness) -> UnsolicitedInput {
+        if !readiness.event.is_readable() {
+            return UnsolicitedInput::Nothing;
+        }
+        #[cfg(test)]
+        UNSOLICITED_PROBES.with(|probes| probes.set(probes.get() + 1));
+        let mut probe = [0u8; STATUS_CODE_PREFIX_LEN];
+        let found = loop {
+            match socket.socket_ref().peek(&mut probe) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(0) => break UnsolicitedInput::Closed,
+                Ok(peeked) if is_request_timeout_status_line(&probe[..peeked]) => {
+                    break UnsolicitedInput::IdleTimeout;
+                }
+                Ok(_) => break UnsolicitedInput::Bytes,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break UnsolicitedInput::Nothing,
+                Err(_) => break UnsolicitedInput::Closed,
+            }
+        };
+        if found == UnsolicitedInput::Nothing {
+            readiness.event.remove(Ready::READABLE);
+        }
+        // Pair: an empty socket leaves no READABLE recorded, a socket that
+        // holds something keeps it for the caller that closes the connection.
+        debug_assert_eq!(
+            readiness.event.is_readable(),
+            found != UnsolicitedInput::Nothing,
+            "READABLE must stay recorded exactly when the socket holds input or an EOF"
+        );
+        found
+    }
+
+    /// What this connection received while idle in the keep-alive pool.
+    ///
+    /// [`UnsolicitedInput::Nothing`] for any connection that is not an idle
+    /// pooled backend connection: a frontend, a dial in progress, a
+    /// connection being dropped, and a connection carrying a stream, whose
+    /// input is its response.
+    ///
+    /// On [`UnsolicitedInput::Bytes`] the connection is counted and logged
+    /// here, once: the caller closes it in the same pass
+    /// (the dead-backend sweep of `Mux::ready_inner`,
+    /// `crates/lib/src/protocol/mux/mod.rs`). It closes one that answers
+    /// [`UnsolicitedInput::IdleTimeout`] as well, which is not counted. A
+    /// connection whose readiness already carries HUP or ERROR answers
+    /// [`UnsolicitedInput::Closed`] without being examined.
+    pub(super) fn unsolicited_input(&mut self) -> UnsolicitedInput {
+        if let Some(known) = self.core.known_unsolicited_input() {
+            return known;
+        }
+        let found = Self::probe_unsolicited_input(&self.socket, &mut self.core.readiness);
+        self.core.report_unsolicited_input(found);
+        found
+    }
+
+    /// Drop this connection (`ConnectionH1::force_disconnect`).
+    pub fn force_disconnect(&mut self) -> MuxResult {
+        let tls_wants_write = self.socket.socket_wants_write();
+        self.core.force_disconnect(tls_wants_write)
+    }
+
+    pub fn has_pending_write(&self) -> bool {
+        !self.core.write_failed && self.socket.socket_wants_write()
+    }
+
+    pub fn initiate_close_notify(&mut self) -> bool {
+        if !self.core.position.is_server() {
+            return false;
+        }
+        // Past the guard we are always server-side; close_notify is a
+        // frontend-only TLS concern.
+        debug_assert!(
+            self.core.position.is_server(),
+            "initiate_close_notify past the guard must be server-side"
+        );
+        if !self.core.close_notify_sent {
+            trace!("{} H1 initiating CLOSE_NOTIFY", log_context!(self.core));
+            self.socket.socket_close();
+            self.core.close_notify_sent = true;
+        }
+        // `close_notify` is monotone: once requested it stays sent for the
+        // connection's lifetime (a second send would corrupt the TLS stream).
+        debug_assert!(
+            self.core.close_notify_sent,
+            "close_notify_sent must be set once initiate_close_notify has run"
+        );
+        if self.socket.socket_wants_write() {
+            self.core.readiness.arm_writable();
+            // arm_writable pairs interest + event so the deferred TLS flush is
+            // actually scheduled under edge-triggered epoll.
+            debug_assert!(
+                self.core.readiness.interest.is_writable()
+                    && self.core.readiness.event.is_writable(),
+                "arm_writable must set both WRITABLE interest and event"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close<E, L>(&mut self, context: &mut Context<L>, mut endpoint: E)
+    where
+        E: Endpoint,
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        match self.core.position {
+            Position::Client(_, _, BackendStatus::KeepAlive)
+            | Position::Client(_, _, BackendStatus::Disconnecting) => {
+                trace!(
+                    "{} close detached client ConnectionH1",
+                    log_context!(self.core)
+                );
+                return;
+            }
+            Position::Client(_, _, BackendStatus::Connecting(_))
+            | Position::Client(_, _, BackendStatus::Connected) => {
+                debug!(
+                    "{} BACKEND CLOSING FOR: {:?} {:?}",
+                    log_context!(self.core),
+                    self.core.position,
+                    self.core.stream
+                );
+            }
+            Position::Server => {
+                let tls_pending_before = self.socket.socket_wants_write();
+                let (tls_pending_after, drain_rounds) =
+                    drain_tls_close_notify(&mut self.socket, &mut self.core.close_notify_sent);
+                if tls_pending_after {
+                    error!(
+                        "{} H1 TLS buffer NOT fully drained on close: pending_before={}, pending_after={}, drain_rounds={}, stream={:?}, close_notify_sent={}, readiness={:?}",
+                        log_context!(self.core),
+                        tls_pending_before,
+                        tls_pending_after,
+                        drain_rounds,
+                        self.core.stream,
+                        self.core.close_notify_sent,
+                        self.core.readiness
+                    );
+                }
+                return;
+            }
+        }
+        let Some(stream_id) = self.core.stream else {
+            trace!(
+                "{} closing detached H1 client with no active stream",
+                log_context!(self.core)
+            );
+            return;
+        };
+        // reconnection is handled by the server
+        let StreamState::Linked(token) = context.streams[stream_id].state else {
+            trace!(
+                "{} closing detached H1 client in state {:?} on stream {}",
+                log_context!(self.core),
+                context.streams[stream_id].state,
+                stream_id
+            );
+            return;
+        };
+        endpoint.end_stream(token, stream_id, context)
+    }
+
+    /// Detach `stream` (`ConnectionH1::end_stream`), and settle whether a
+    /// backend connection goes back to the pool.
+    pub fn end_stream<L>(&mut self, stream: GlobalStreamId, context: &mut Context<L>)
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        match self.core.end_stream(stream, context) {
+            H1EndStreamTarget::Done => {}
+            H1EndStreamTarget::Probe => {
+                let found = Self::probe_unsolicited_input(&self.socket, &mut self.core.readiness);
+                self.core.end_exchange(stream, context, found);
+            }
+        }
+    }
+
+    /// Attach `stream` (`ConnectionH1::start_stream`).
+    pub fn start_stream<L>(&mut self, stream: GlobalStreamId, context: &mut Context<L>) -> bool
+    where
+        L: ListenerHandler + L7ListenerHandler,
+    {
+        self.core.start_stream(stream, context)
     }
 }
 
@@ -2468,7 +2920,7 @@ mod tests {
     }
 
     /// Unwrap the H1 arm of a freshly built connection.
-    fn h1_of<Front: SocketHandler>(connection: Connection<Front>) -> ConnectionH1<Front> {
+    fn h1_of<Front: SocketHandler>(connection: Connection<Front>) -> H1Shell<Front> {
         match connection {
             Connection::H1(connection) => connection,
             Connection::H2(_) => unreachable!("new_h1_* builds an H1 connection"),
@@ -2485,9 +2937,9 @@ mod tests {
     /// A peer reset is one way to reach that state; what this pins is the
     /// rendering once the socket is in it, which is the part the macro owns.
     ///
-    /// To SEE THIS RED: in `log_context!`, put
-    /// `peer = $self.socket.socket_ref().peer_addr().ok(),` back in place of
-    /// `peer = $self.peer_address,`. The slot collapses to `peer=None`.
+    /// To SEE THIS RED: in `H1Shell::new`, hand the core
+    /// `socket.socket_ref().peer_addr().ok()` in place of
+    /// `socket.peer_addr()`. The slot collapses to `peer=None`.
     #[test]
     fn log_context_renders_the_peer_when_the_live_lookup_fails() {
         let stream = unconnected_stream();
@@ -2531,10 +2983,10 @@ mod tests {
     /// This is the `Position::Client` constructor, which `ConnectionH2` has no
     /// counterpart for: `ConnectionH1` serves backend connections too.
     ///
-    /// To SEE THIS RED: in `log_context!`, put
-    /// `peer = $self.socket.socket_ref().peer_addr().ok(),` back in place of
-    /// `peer = $self.peer_address,`. The backend id the operator needs is
-    /// replaced by `peer=None`.
+    /// To SEE THIS RED: in `H1Shell::new`, hand the core
+    /// `socket.socket_ref().peer_addr().ok()` in place of
+    /// `socket.peer_addr()`. The backend id the operator needs is replaced by
+    /// `peer=None`.
     #[test]
     fn log_context_renders_the_backend_peer_while_the_connect_is_in_flight() {
         let stream = unconnected_stream();
@@ -2587,9 +3039,9 @@ mod tests {
     /// `FrontRustls::peer_addr`, whose own PROXY seeding is pinned in
     /// `https.rs` by `front_rustls_peer_snapshot_is_the_session_peer_not_the_accepted_socket`.
     ///
-    /// To SEE THIS RED: in `log_context!`, put
-    /// `peer = $self.socket.socket_ref().peer_addr().ok(),` back in place of
-    /// `peer = $self.peer_address,`. The rendered line then carries the
+    /// To SEE THIS RED: in `H1Shell::new`, hand the core
+    /// `socket.socket_ref().peer_addr().ok()` in place of
+    /// `socket.peer_addr()`. The rendered line then carries the
     /// loopback address the socket is really connected to — the load balancer
     /// — so the first assertion fails on the missing advertised client.
     #[test]
@@ -2639,10 +3091,9 @@ mod tests {
     /// same session would render two different peers depending on whether a
     /// stream happened to be in scope at the callsite.
     ///
-    /// To SEE THIS RED: in `log_context_stream!`, put
-    /// `peer = $self.socket.socket_ref().peer_addr().ok(),` back in place of
-    /// `peer = $self.peer_address,`. The per-stream envelope then carries the
-    /// loopback address while the connection envelope carries the cache.
+    /// To SEE THIS RED: in `log_context_stream!`, put `peer = None::<()>,` in
+    /// place of `peer = $self.peer_address,`. The per-stream envelope then
+    /// drops the address that the connection envelope still carries.
     #[test]
     fn log_context_stream_renders_the_snapshot_not_a_live_lookup() {
         let (_listener, stream, live_peer) = connected_loopback_stream();
@@ -2727,21 +3178,16 @@ mod tests {
     /// The `peer=` slot is read from the socket exactly ONCE per connection —
     /// at construction — however many log lines the connection renders.
     ///
-    /// This is the property that makes `peer_address` worth having, and it is
-    /// the only one that separates the snapshot from simply calling the trait
-    /// method in the macro. It is not about which address appears (the tests
-    /// above own that): for a handler that already caches, reading the cache
-    /// and reading a snapshot taken from that cache agree by construction, so
-    /// substituting `peer = $self.socket.peer_addr(),` leaves every one of
-    /// them green. What the snapshot changed is WHICH object a log line reads,
-    /// and only a call count can observe that.
+    /// This is the property that makes `peer_address` worth having. It is not
+    /// about which address appears (the tests above own that): a handler that
+    /// already caches gives the same answer however often it is asked, and only
+    /// a call count can observe that. A log line cannot ask any more, because
+    /// `ConnectionH1` holds no socket: what is left to count is what
+    /// `H1Shell::new` reads for it.
     ///
-    /// TO SEE THIS RED: in `log_context!`, put
-    /// `peer = $self.socket.peer_addr(),` — the call-the-trait-method shape —
-    /// in place of `peer = $self.peer_address,`. The count then rises by one
-    /// per rendered line and the final assertion fails with
-    /// `the peer address must be read once, at construction, not once per log line:
-    /// left: 4, right: 1`.
+    /// TO SEE THIS RED: in `H1Shell::new`, read `socket.peer_addr()` once more
+    /// than it does: `construction takes exactly one peer_addr() snapshot`
+    /// then fails with `left: 2, right: 1`.
     #[test]
     fn log_context_reads_the_peer_address_once_per_connection() {
         let (_listener, stream, _live_peer) = connected_loopback_stream();
@@ -2864,9 +3310,8 @@ mod tests {
     /// PROXY-protocol frontend's shape. This pins the VALUE rendered rather
     /// than a count — the two addresses differ, so only one of them can appear.
     ///
-    /// To SEE THIS RED: in `impl Debug for ConnectionH1`, put
-    /// `.field("socket", &self.socket.socket_ref())` back in place of
-    /// `.field("peer_address", &self.peer_address)`. The rendered struct then
+    /// To SEE THIS RED: in `impl Debug for H1Shell`, render
+    /// `self.socket.socket_ref()` in place of the core. The rendered struct then
     /// carries the loopback address the socket is really connected to — the
     /// load balancer — so the first assertion fails on the missing advertised
     /// client and the second on the transport address being present.
@@ -2910,7 +3355,7 @@ mod tests {
     // ── `backend_header_time`, the H1 half (sozu-proxy/sozu#426) ─────────
     //
     // DO NOT READ THESE TESTS AS COVERING H2. They drive
-    // `ConnectionH1::readable` only. The H2 twin lives in
+    // `H1Shell::readable` only. The H2 twin lives in
     // `ConnectionH2::handle_headers_frame` (`crates/lib/src/protocol/mux/h2.rs`) and
     // is pinned by its own test there.
 
@@ -2929,7 +3374,7 @@ mod tests {
     struct BackendReadFixture {
         context: Context<crate::protocol::mux::test_support::TestListener>,
         frontend: Connection<mio::net::TcpStream>,
-        client: ConnectionH1<mio::net::TcpStream>,
+        client: H1Shell<mio::net::TcpStream>,
         backend_peer: std::net::TcpStream,
         _frontend_peer: std::net::TcpStream,
         _pool: Rc<RefCell<Pool>>,
@@ -2978,7 +3423,7 @@ mod tests {
         }
     }
 
-    /// Hand `bytes` to the backend peer and drive `ConnectionH1::readable`
+    /// Hand `bytes` to the backend peer and drive `H1Shell::readable`
     /// until `done` holds, bounded.
     ///
     /// The loop is not a retry papering over a flaky assertion: a loopback
@@ -2987,7 +3432,7 @@ mod tests {
     /// keeps a genuine failure a failure instead of a hang.
     fn feed_backend<F>(
         peer: &mut std::net::TcpStream,
-        client: &mut ConnectionH1<mio::net::TcpStream>,
+        client: &mut H1Shell<mio::net::TcpStream>,
         context: &mut Context<crate::protocol::mux::test_support::TestListener>,
         frontend: &mut Connection<mio::net::TcpStream>,
         bytes: &[u8],
@@ -3014,7 +3459,7 @@ mod tests {
     /// Two phases, and the split is what makes this discriminating. After the
     /// headers alone (`Content-Length: 2`, body withheld) the header instant
     /// must already exist while `backend_stop` — the response-end marker every
-    /// one of `ConnectionH1::writable`'s five sites owns — must still be
+    /// one of `ConnectionH1::handle_write`'s five sites owns — must still be
     /// absent. An instant placed at any of those sites cannot satisfy that.
     /// After the body, the instant must be UNCHANGED: the transition fires on
     /// the header -> body edge, not on every read.
@@ -3025,15 +3470,15 @@ mod tests {
     /// would hold however wrong the placement is.
     ///
     /// `backend_stop` is marked by the test rather than driven through
-    /// `ConnectionH1::writable` because that pass calls
+    /// `H1Shell::writable` because that pass calls
     /// `SessionMetrics::reset` immediately after its access log, which wipes
     /// every instant before a test could read one.
     ///
     /// To SEE THIS RED: move `parts.metrics.backend_headers_received();` out
     /// of the `!was_main_phase && self.position.is_client()` branch of
-    /// `ConnectionH1::readable` and put it immediately after the
+    /// `ConnectionH1::handle_read` and put it immediately after the
     /// `stream.metrics.backend_stop();` that precedes `Some("H1::Complete")`
-    /// in `ConnectionH1::writable`. Phase one then reports no header time at
+    /// in `ConnectionH1::handle_write`. Phase one then reports no header time at
     /// all.
     #[test]
     fn the_h1_backend_header_instant_lands_on_the_headers_not_the_response_end() {
@@ -3085,7 +3530,7 @@ mod tests {
              reads must not move it"
         );
 
-        // What the `Some("H1::Complete")` arm of `ConnectionH1::writable` does
+        // What the `Some("H1::Complete")` arm of `ConnectionH1::handle_write` does
         // once the whole response has been forwarded.
         context.streams[0].metrics.backend_stop();
 
@@ -3112,7 +3557,7 @@ mod tests {
 
     /// Stage a linked H1 backend that sent `interim` and closed before the
     /// frontend flushed it: the backend read parses the interim, the backend
-    /// close ends the stream through `ConnectionH1::close`, and the frontend
+    /// close ends the stream through `H1Shell::close`, and the frontend
     /// then runs one `writable` pass. Returns the pass's result, the stream
     /// state and whether the back buffer holds anything but an empty status
     /// line afterwards (a queued answer).
@@ -3168,7 +3613,7 @@ mod tests {
 
     /// A backend that sends `100 Continue` and closes before the frontend
     /// flushed it must not leave the request with no answer. A `100` arm of
-    /// `ConnectionH1::writable` that only clears the response, once the 100
+    /// `ConnectionH1::handle_write` that only clears the response, once the 100
     /// is written, waits for a final response from a stream that is
     /// `Unlinked`: nothing ever answers and the client waits for the frontend
     /// timeout. The 102-199 arm right below it closes the session in the same
@@ -3379,7 +3824,7 @@ mod tests {
 
     /// A backend that announced `Connection: close` and is lost mid-response
     /// without a clean EOF (a socket error such as `ETIMEDOUT` is read as
-    /// `SocketResult::Error`, which `ConnectionH1::readable` does not turn
+    /// `SocketResult::Error`, which `ConnectionH1::handle_read` does not turn
     /// into an end of body) is swept by `Mux::ready_inner`, which ends the
     /// frontend's stream with `end_stream_decision` answering `CloseDelimited`.
     /// The H1 frontend must then end the response, as `ConnectionH2::end_stream`
@@ -3516,7 +3961,7 @@ mod tests {
                  the request line, which is the whole defect"
             );
 
-            // `ConnectionH1::writable` resets the stream metrics right after
+            // `ConnectionH1::handle_write` resets the stream metrics right after
             // it emits the access log, so a cleared start instant is the
             // observable "the line went out".
             for _ in 0..64 {
@@ -3535,7 +3980,7 @@ mod tests {
     /// response, never splice a complete `HTTP/1.1 400` into its body, which
     /// the client would read as part of the first response.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::readable`, delete the
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`, delete the
     /// `Position::Server if stream.back.consumed` arm. The 400 is then
     /// written: `no 400 may follow a response already on the wire`.
     #[test]
@@ -3616,7 +4061,7 @@ mod tests {
     /// attached to the stream slot, and must not go back to the keep-alive pool,
     /// although its response is complete.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::readable`, delete the block of the
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`, delete the block of the
     /// `Position::Server if stream.back.consumed` arm that clears
     /// `keep_alive_backend` and calls `endpoint.end_stream`. The reverse index
     /// then still lists the stream: `the rejected stream must leave the
@@ -3751,7 +4196,7 @@ mod tests {
     /// reverse index and be disconnected, not stay attached to the stream slot
     /// nor go back to the keep-alive pool, although its response is complete.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::readable`, delete the block of the
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`, delete the block of the
     /// `Position::Server` arm (the one that answers 400) that clears the
     /// response and calls `endpoint.end_stream`. The reverse index then still
     /// lists the stream: `the rejected stream must leave the backend reverse
@@ -3884,9 +4329,9 @@ mod tests {
     /// the connection's one sample, taken here because this is its first
     /// line, and no backend one when the request never reached a backend.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::writable`, at the `H1::Complete`
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, at the `H1::Complete`
     /// access log that writes the rejected request's 400, replace the
-    /// `self.rtt()` of `client_rtt` with `None`. The
+    /// `endpoint.local_rtt()` of `client_rtt` with `None`. The
     /// line then carries `-` in that cell and the first assertion fails.
     #[test]
     fn the_h1_access_log_carries_the_frontend_rtt() {
@@ -3920,7 +4365,7 @@ mod tests {
     /// RTTs, the same value on each line.
     ///
     /// Driven through the real `H1::Complete` site of
-    /// `ConnectionH1::writable` and the real `EndpointClient::peer_rtt`, with
+    /// `ConnectionH1::handle_write` and the real `EndpointClient::peer_rtt`, with
     /// the backend recycled by `ConnectionH1::end_stream` and
     /// `ConnectionH1::start_stream` exactly as a `Mux` does between two
     /// requests. The request side is staged rather than parsed: what is under
@@ -4073,7 +4518,7 @@ mod tests {
     /// request with the previous request's tags.
     ///
     /// Driven through the real `H1::Complete` site of
-    /// `ConnectionH1::writable`, which recycles the stream for the next request
+    /// `ConnectionH1::handle_write`, which recycles the stream for the next request
     /// of the connection, twice. Routing is staged: the first request carries
     /// the tags the router would have stashed for its frontend, the second
     /// carries none because the router never ran for it.
@@ -4458,10 +4903,10 @@ mod tests {
     /// the notice is then counted like a stray response.
     ///
     /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-    /// `ConnectionH1::end_stream`, replace the `unsolicited` computation with
-    /// `UnsolicitedInput::Nothing`. The `SurplusInTheSameWrite` row then
-    /// trips the post-condition of that arm: `a pooled connection must hold
-    /// no byte past its response`. To see `StaleReadableOnly` red, make
+    /// `ConnectionH1::end_stream`, drop the branch that finds unparsed bytes
+    /// in the response buffer. The `SurplusInTheSameWrite` row then trips the
+    /// post-condition of `ConnectionH1::end_exchange`: `a pooled connection
+    /// must hold no byte past its response`. To see `StaleReadableOnly` red, make
     /// `probe_unsolicited_input` answer `Bytes` whenever READABLE is
     /// recorded, without the `peek`: `StaleReadableOnly must pool the
     /// backend connection`.
@@ -4539,7 +4984,7 @@ mod tests {
     /// the pool always answers `Nothing`: its input is its response.
     ///
     /// TO SEE THIS RED: drop the `KeepAlive` guard at the top of
-    /// `ConnectionH1::unsolicited_input`. The linked connection of the last
+    /// `ConnectionH1::known_unsolicited_input`. The linked connection of the last
     /// block then reaches the probe and trips its pre-condition: `a pooled
     /// connection must not carry a stream`.
     #[test]
@@ -4698,10 +5143,7 @@ mod tests {
             readiness.event.insert(Ready::READABLE);
 
             assert_eq!(
-                ConnectionH1::<mio::net::TcpStream>::probe_unsolicited_input(
-                    &socket,
-                    &mut readiness
-                ),
+                H1Shell::<mio::net::TcpStream>::probe_unsolicited_input(&socket, &mut readiness),
                 expected,
                 "{after:?}"
             );
@@ -4882,9 +5324,9 @@ mod tests {
     /// (sozu-proxy/sozu#1779): it stops reporting pending output, and leaves
     /// WRITABLE unraised too.
     ///
-    /// TO SEE THIS RED: in either flush of `ConnectionH1::writable`, drop the
-    /// `status == SocketResult::Continue` condition. The `WouldBlock` case
-    /// then re-raises WRITABLE.
+    /// TO SEE THIS RED: in `ConnectionH1::handle_tls_flush` or in
+    /// `ConnectionH1::handle_write`, drop the `status == SocketResult::Continue`
+    /// condition. The `WouldBlock` case then re-raises WRITABLE.
     #[test]
     fn a_tls_flush_that_did_not_continue_leaves_writable_to_the_kernel() {
         for (status, with_stream) in [
@@ -4953,7 +5395,7 @@ mod tests {
     /// connection starts its lingering close (RFC 9112 §9.6) and closes the
     /// session once the client closes.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::writable`, delete the
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, delete the
     /// `stream.context.closing = true;` of the close path. The second pass
     /// then logs a second `H1::Complete` line and resets the stream to
     /// `Idle` instead of closing the session.
@@ -5121,9 +5563,7 @@ mod tests {
 
     /// A frontend connection lingering over a live loopback socket, and the
     /// client end of that socket.
-    fn lingering_frontend(
-        deadline: Instant,
-    ) -> (ConnectionH1<SessionTcpStream>, std::net::TcpStream) {
+    fn lingering_frontend(deadline: Instant) -> (H1Shell<SessionTcpStream>, std::net::TcpStream) {
         let (front_socket, front_peer) = connected_socket();
         let ulid = Ulid::generate();
         let mut server = h1_of(Connection::new_h1_server(
@@ -5145,7 +5585,7 @@ mod tests {
     /// Drive `readable` until it closes the session or reads everything
     /// queued. Returns the last result.
     fn drain_passes<L: ListenerHandler + L7ListenerHandler>(
-        server: &mut ConnectionH1<SessionTcpStream>,
+        server: &mut H1Shell<SessionTcpStream>,
         context: &mut Context<L>,
         router: &mut Router,
     ) -> MuxResult {
@@ -5165,9 +5605,9 @@ mod tests {
     /// rest of the request is read and dropped without pushing the deadline
     /// out, and the drain ends on the client's EOF.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::readable`, move the
-    /// `if self.is_lingering()` early return after `self.arm_timeout(...)`:
-    /// the deadline moves with each read.
+    /// TO SEE THIS RED: in `H1Shell::readable`, drop the `is_lingering` early
+    /// return. The bytes are then read as a request instead of being drained,
+    /// and `every byte sent is drained and counted` fails.
     #[test]
     fn a_lingering_close_half_closes_then_drains_to_the_client_eof() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
@@ -5230,10 +5670,10 @@ mod tests {
     /// The drain is bounded in bytes and in time: past either bound the
     /// session closes although the client is still sending.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::drain_linger`, read `buf.len()`
-    /// bytes instead of `remaining.min(buf.len())` (the budget case reads
-    /// past its budget), or delete the `now >= deadline` check (the deadline
-    /// case keeps draining).
+    /// TO SEE THIS RED: in `shared::drain_discard`, read `buf.len()` bytes
+    /// instead of `remaining.min(buf.len())` (the budget case reads past its
+    /// budget), or delete the `now >= deadline` check of
+    /// `H1Shell::drain_linger` (the deadline case keeps draining).
     #[test]
     fn a_lingering_close_stops_at_its_byte_budget_and_its_deadline() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
@@ -5314,7 +5754,7 @@ mod tests {
         );
         assert!(
             output.contains("H1::Complete"),
-            "the 400 of a parse error is logged by `ConnectionH1::writable` once \
+            "the 400 of a parse error is logged by `ConnectionH1::handle_write` once \
              the answer is written, not at session close, got: {output}"
         );
     }
@@ -5419,7 +5859,7 @@ mod tests {
 
     /// The frontend side: a `Position::Server` pass writing the response.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::writable`, declare
+    /// TO SEE THIS RED: in `H1Shell::transmit`, declare
     /// `let mut io_slices: Vec<IoSlice<'static>> = Vec::new();` above the
     /// `gather` call and hand that local to `gather`, the emptiness checks,
     /// the write, the replay capture and `confirm` in place of
@@ -5494,7 +5934,7 @@ mod tests {
     ///
     /// TO SEE THIS RED: drop the `reserve_exact(1)` before the
     /// `context.pending_links.push_back(stream_id)` that queues a parsed
-    /// request in `ConnectionH1::readable`. The queue then allocates four
+    /// request in `ConnectionH1::handle_read`. The queue then allocates four
     /// slots.
     #[test]
     fn a_parsed_h1_request_queues_its_link_in_a_queue_sized_for_one() {
@@ -5656,7 +6096,7 @@ mod tests {
         );
         assert!(result.is_ok(), "handle_trailer failed: {:?}", result.err());
 
-        let dropped = ConnectionH1::<mio::net::TcpStream>::drop_length_framed_trailers(&mut kawa);
+        let dropped = ConnectionH1::drop_length_framed_trailers(&mut kawa);
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
         let bytes: Vec<u8> = kawa
@@ -5693,7 +6133,7 @@ mod tests {
         }
     }
 
-    /// What `ConnectionH1::writable` writes to an H1 client for a response
+    /// What `H1Shell::writable` writes to an H1 client for a response
     /// from an H2 backend whose header section `head` arrived without
     /// END_STREAM, ended by a trailer HEADERS block of `trailer` fields when
     /// `trailer` is `Some`, or by an empty DATA frame with END_STREAM
@@ -5773,8 +6213,8 @@ mod tests {
         }
         let body_size = kawa.body_size;
 
-        ConnectionH1::<mio::net::TcpStream>::drop_length_framed_trailers(&mut kawa);
-        ConnectionH1::<mio::net::TcpStream>::drop_bodiless_response_framing(&mut kawa);
+        ConnectionH1::drop_length_framed_trailers(&mut kawa);
+        ConnectionH1::drop_bodiless_response_framing(&mut kawa);
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
         let bytes: Vec<u8> = kawa
@@ -5880,7 +6320,7 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(result.is_ok(), "handle_trailer failed: {:?}", result.err());
-        assert!(ConnectionH1::<mio::net::TcpStream>::drop_bodiless_response_framing(&mut kawa));
+        assert!(ConnectionH1::drop_bodiless_response_framing(&mut kawa));
         assert!(
             !kawa
                 .blocks
@@ -5890,7 +6330,7 @@ mod tests {
         );
         kawa.prepare(&mut kawa::h1::BlockConverter);
         assert!(kawa.out.is_empty(), "nothing is written after the head");
-        assert!(!ConnectionH1::<mio::net::TcpStream>::drop_bodiless_response_framing(&mut kawa));
+        assert!(!ConnectionH1::drop_bodiless_response_framing(&mut kawa));
     }
 
     /// What kawa's H1 serializer writes to an H1 client for the header
@@ -6095,7 +6535,7 @@ mod tests {
             context.method = method.clone();
             context.status = status;
             assert_eq!(
-                ConnectionH1::<mio::net::TcpStream>::response_has_no_body(&context),
+                ConnectionH1::response_has_no_body(&context),
                 expected,
                 "{method:?} {status:?}"
             );
@@ -6125,7 +6565,7 @@ mod tests {
             end_header: true,
             end_stream: true,
         }));
-        assert!(!ConnectionH1::<mio::net::TcpStream>::drop_length_framed_trailers(&mut kawa));
+        assert!(!ConnectionH1::drop_length_framed_trailers(&mut kawa));
         assert_eq!(kawa.blocks.len(), 3, "the header section stays whole");
     }
 
@@ -6156,7 +6596,7 @@ mod tests {
             end_header: true,
             end_stream: true,
         }));
-        assert!(!ConnectionH1::<mio::net::TcpStream>::drop_length_framed_trailers(&mut kawa));
+        assert!(!ConnectionH1::drop_length_framed_trailers(&mut kawa));
         assert_eq!(kawa.blocks.len(), 4, "the header section stays whole");
         assert!(
             matches!(
@@ -6197,7 +6637,7 @@ mod tests {
             end_header: true,
             end_stream: true,
         }));
-        assert!(!ConnectionH1::<mio::net::TcpStream>::drop_length_framed_trailers(&mut kawa));
+        assert!(!ConnectionH1::drop_length_framed_trailers(&mut kawa));
         assert_eq!(kawa.blocks.len(), 3, "the header section stays whole");
         assert!(
             matches!(
@@ -6245,7 +6685,7 @@ mod tests {
                 "premise: {:?} is in its body phase",
                 kawa.body_size
             );
-            ConnectionH1::<mio::net::TcpStream>::terminate_close_delimited(kawa, id);
+            ConnectionH1::terminate_close_delimited(kawa, id);
             if truncated {
                 assert!(
                     kawa.is_error(),
@@ -6272,10 +6712,10 @@ mod tests {
     /// makes an H2 frontend send RST_STREAM(INTERNAL_ERROR) and an H1
     /// frontend drop the parsed-but-unwritten tail.
     ///
-    /// Driven through the real `ConnectionH1::readable` (which runs the
+    /// Driven through the real `H1Shell::readable` (which runs the
     /// `on_response_headers` callback that decides `keep_alive_backend`)
     /// over a loopback backend that sends the response and closes, then
-    /// through `ConnectionH1::close`, which is what the dead-backend sweep
+    /// through `H1Shell::close`, which is what the dead-backend sweep
     /// calls on the backend's HUP. The first case is the control: with
     /// `Connection: close` the same path already ends cleanly.
     #[test]
@@ -6367,5 +6807,235 @@ mod tests {
                 back.parsing_phase
             );
         }
+    }
+
+    /// Two H1 cores and nothing else: the backend of a client connection is
+    /// the client connection of the other.
+    #[derive(Debug)]
+    struct PeerCore<'a>(&'a mut ConnectionH1);
+
+    impl Endpoint for PeerCore<'_> {
+        fn readiness(&self, _: mio::Token) -> &Readiness {
+            &self.0.readiness
+        }
+
+        fn readiness_mut(&mut self, _: mio::Token) -> &mut Readiness {
+            &mut self.0.readiness
+        }
+
+        fn peer_rtt(&self, _: mio::Token) -> Option<Duration> {
+            None
+        }
+
+        fn local_rtt(&self) -> Option<Duration> {
+            None
+        }
+
+        fn end_stream<L: ListenerHandler + L7ListenerHandler>(
+            &mut self,
+            _: mio::Token,
+            stream: GlobalStreamId,
+            context: &mut Context<L>,
+        ) {
+            if self.0.end_stream(stream, context) == H1EndStreamTarget::Probe {
+                self.0
+                    .end_exchange(stream, context, UnsolicitedInput::Nothing);
+            }
+        }
+
+        fn start_stream<L: ListenerHandler + L7ListenerHandler>(
+            &mut self,
+            _: mio::Token,
+            stream: GlobalStreamId,
+            context: &mut Context<L>,
+        ) -> bool {
+            self.0.start_stream(stream, context)
+        }
+    }
+
+    /// One read pass of `core` that receives `bytes` and then has nothing more
+    /// to read.
+    fn read_pass<L: ListenerHandler + L7ListenerHandler>(
+        core: &mut ConnectionH1,
+        peer: &mut ConnectionH1,
+        context: &mut Context<L>,
+        bytes: &[u8],
+    ) {
+        let H1ReadTarget::Fill { stream_id } = core.poll_read_target(context) else {
+            panic!("a connection with a stream and room in its buffer must read");
+        };
+        core.read_space(context, stream_id)[..bytes.len()].copy_from_slice(bytes);
+        let step = core.handle_read(
+            context,
+            PeerCore(peer),
+            stream_id,
+            bytes.len(),
+            SocketResult::WouldBlock,
+        );
+        assert!(
+            matches!(step, H1StepTarget::Done(MuxResult::Continue)),
+            "a read of a valid message goes on"
+        );
+    }
+
+    /// One write pass of `core` towards something that takes at most `room`
+    /// bytes. Returns the bytes it took.
+    fn write_pass<L: ListenerHandler + L7ListenerHandler>(
+        core: &mut ConnectionH1,
+        peer: &mut ConnectionH1,
+        context: &mut Context<L>,
+        room: usize,
+    ) -> Vec<u8> {
+        let H1WriteTarget::Transmit { stream_id, .. } = core.poll_write_target(context) else {
+            panic!("a connection whose stream has bytes to send must write");
+        };
+        let kawa = core.write_buffer(context, stream_id);
+        let mut sent: Vec<u8> = kawa
+            .as_io_slice()
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        let queued = sent.len();
+        sent.truncate(room);
+        kawa.consume(sent.len());
+        let written = H1Written {
+            size: sent.len(),
+            status: if sent.len() < queued {
+                SocketResult::WouldBlock
+            } else {
+                SocketResult::Continue
+            },
+            flush_only: false,
+            tls_wants_write: false,
+        };
+        let step = core.handle_write(context, PeerCore(peer), stream_id, written);
+        assert!(
+            matches!(step, H1StepTarget::Done(MuxResult::Continue)),
+            "a write on a connection both sides keep goes on"
+        );
+        sent
+    }
+
+    /// [`ConnectionH1`] needs no socket: driven over byte slices, two of them
+    /// carry a request to a backend and its response back, and both
+    /// connections are ready for the next one.
+    ///
+    /// The request arrives in two reads and the response leaves in two writes,
+    /// so each half of a pass is told once that the other side took less than
+    /// there was.
+    ///
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`, fill the storage with
+    /// 0 bytes in place of `size`. Nothing that was read is then parsed, and
+    /// `the whole request is queued for a backend` fails.
+    #[test]
+    fn two_h1_cores_carry_an_exchange_over_byte_slices() {
+        const FRONTEND: mio::Token = mio::Token(0);
+        const BACKEND: mio::Token = mio::Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, 16384)));
+        let mut context = test_context(&pool);
+        context
+            .create_stream(Ulid::generate(), 1 << 16)
+            .expect("the test pool must hand out stream buffers");
+        let new_core = |position| {
+            ConnectionH1::new(
+                Ulid::generate(),
+                Some(cached_peer()),
+                position,
+                Duration::from_secs(60),
+                Ready::READABLE | Ready::HUP | Ready::ERROR,
+                Instant::now(),
+            )
+        };
+        let mut client_side = new_core(Position::Server);
+        let mut backend_side = new_core(Position::Client(
+            "test-cluster".into(),
+            test_backend_id(cached_peer()),
+            BackendStatus::Connected,
+        ));
+
+        read_pass(
+            &mut client_side,
+            &mut backend_side,
+            &mut context,
+            b"GET /path HTTP/1.1\r\nHost: exam",
+        );
+        assert!(
+            context.pending_links.is_empty(),
+            "half a request goes nowhere"
+        );
+        read_pass(
+            &mut client_side,
+            &mut backend_side,
+            &mut context,
+            b"ple.com\r\n\r\n",
+        );
+        assert_eq!(
+            context.pending_links.pop_front(),
+            Some(0),
+            "the whole request is queued for a backend"
+        );
+
+        // What the router does once it has picked the connection.
+        context.link_stream(0, BACKEND);
+        assert!(
+            PeerCore(&mut backend_side).start_stream(FRONTEND, 0, &mut context),
+            "a connected backend connection takes the stream"
+        );
+        let request = write_pass(
+            &mut backend_side,
+            &mut client_side,
+            &mut context,
+            usize::MAX,
+        );
+        assert!(
+            request.starts_with(b"GET /path HTTP/1.1\r\nHost: example.com\r\n")
+                && request.ends_with(b"\r\n\r\n"),
+            "the backend receives the request: {}",
+            String::from_utf8_lossy(&request)
+        );
+
+        read_pass(
+            &mut backend_side,
+            &mut client_side,
+            &mut context,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        );
+        assert!(
+            client_side.readiness.interest.is_writable()
+                && client_side.readiness.event.is_writable(),
+            "the response wakes the client side: no socket will"
+        );
+        let mut response = write_pass(&mut client_side, &mut backend_side, &mut context, 12);
+        assert_eq!(
+            context.streams[0].state,
+            StreamState::Linked(BACKEND),
+            "a response cut by a full socket keeps its backend"
+        );
+        response.extend(write_pass(
+            &mut client_side,
+            &mut backend_side,
+            &mut context,
+            usize::MAX,
+        ));
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n")
+                && response.ends_with(b"\r\n\r\nhello"),
+            "the client receives the response: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        assert_eq!(
+            context.streams[0].state,
+            StreamState::Idle,
+            "the client connection waits for its next request"
+        );
+        assert!(
+            matches!(
+                backend_side.position,
+                Position::Client(_, _, BackendStatus::KeepAlive)
+            ),
+            "the backend connection goes back to the pool: {backend_side:?}"
+        );
     }
 }

@@ -869,7 +869,7 @@ impl Router {
         // Whether an earlier attempt of THIS request already ran, read before
         // the increment below. `attempts` is zero when a request starts
         // (`Context::create_stream` for a new or recycled slot, the keep-alive
-        // reset in `ConnectionH1::writable`), and a stream only comes back to
+        // reset in `ConnectionH1::handle_write`), and a stream only comes back to
         // `Link` after an attempt that routed it: every routing error ends in
         // a default answer (`Mux::ready_inner`), and a failed `connect(2)`
         // fails after routing.
@@ -8032,7 +8032,7 @@ mod upgrade_request_tests {
     }
 
     /// The head lines of `kawa`, lower-cased, serialised the way
-    /// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) sends them.
+    /// `ConnectionH1::poll_write_target` (`crates/lib/src/protocol/mux/h1.rs`) sends them.
     fn forwarded_lines(kawa: &mut GenericHttpStream) -> Vec<String> {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();
@@ -8319,7 +8319,7 @@ mod request_target_rewrite_tests {
     }
 
     /// The request line and the `Host` line, serialised the way
-    /// `ConnectionH1::writable` serialises them.
+    /// `ConnectionH1::poll_write_target` serialises them.
     fn request_head(kawa: &mut GenericHttpStream) -> String {
         kawa.prepare(&mut kawa::h1::BlockConverter);
         let buffer = kawa.storage.buffer();

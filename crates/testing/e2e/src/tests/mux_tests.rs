@@ -185,7 +185,7 @@ fn raw_read(stream: &mut TcpStream) -> Option<String> {
 /// The EOF is an ordering barrier, not a convenience. A stream's access log —
 /// and with it the `http.active_requests` `-1`, when the stream carries a
 /// charge — is emitted before sozu shuts the frontend socket down, on the
-/// response-completion path (`ConnectionH1::writable`) as well as on the
+/// response-completion path (`ConnectionH1::handle_write`) as well as on the
 /// teardown path (`Mux::close`). A client that has read EOF has therefore
 /// already been passed by every decrement that connection can emit, which is
 /// what lets the gauge callers below sample once instead of racing.
@@ -1516,7 +1516,7 @@ fn raw_connect_with_timeout(addr: SocketAddr, timeout: Duration) -> TcpStream {
 //
 // A connection that sends nothing collects a 408 from `MuxState::timeout`'s
 // `StreamState::Idle` arm, then closes. That stream was never charged — the H1
-// `+1` sits past the header parse, in `ConnectionH1::readable` — so the access
+// `+1` sits past the header parse, in `ConnectionH1::handle_read` — so the access
 // log its 408 emits must not decrement the gauge.
 //
 // The assertion is made against a baseline of one request held in flight and
@@ -1627,7 +1627,7 @@ fn test_idle_timeout_no_underflow() {
 // =========================================================================
 // Test 16: an H1 malformed request emits no `http.active_requests` decrement
 //
-// A request that fails to parse is answered 400 by `ConnectionH1::readable`,
+// A request that fails to parse is answered 400 by `ConnectionH1::handle_read`,
 // from a `return` placed BEFORE the `gauge_add!(ACTIVE_REQUESTS, 1)` a dozen
 // lines below it. The stream is therefore never charged, and the access log
 // its 400 emits must not decrement the gauge.
@@ -1743,7 +1743,7 @@ fn test_malformed_request_no_underflow() {
 // =========================================================================
 // Test 17: an H1 100 Continue does not release the active_requests charge
 //
-// `ConnectionH1::writable` matches `StatusLine::Response { code: 100, .. }`
+// `ConnectionH1::handle_write` matches `StatusLine::Response { code: 100, .. }`
 // and returns WITHOUT generating an access log, precisely so that the final
 // response stays the stream's only completion. The gauge is where that is
 // observable: while the client holds its 100 and the backend has not yet sent
@@ -1760,7 +1760,7 @@ fn test_malformed_request_no_underflow() {
 // alone therefore changes no gauge value any client can observe. Do not read
 // the closing assertion below as covering it.
 //
-// To SEE THIS RED: in `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`),
+// To SEE THIS RED: in `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`),
 // delete the `kawa::StatusLine::Response { code: 100, .. }` match arm so that
 // a 100 falls through to the generic `_ => {}` completion path. The access log
 // then fires on the interim response, the charge is released one response too
@@ -2570,7 +2570,7 @@ fn test_h1_chunked_trailer_forwarded() {
 /// response until `back_timeout`.
 ///
 /// TO SEE THIS RED: make `Kawa::make_room` (`crates/kawa/src/storage/repr.rs`)
-/// do nothing. `Kawa::consume` and `ConnectionH1::readable`
+/// do nothing. `Kawa::consume` and `ConnectionH1::poll_read_target`
 /// (`crates/lib/src/protocol/mux/h1.rs`) both call it, and which one makes the
 /// room depends on what the first read takes.
 fn try_h1_long_trailer_behind_a_short_body_is_forwarded() -> State {
@@ -2650,10 +2650,10 @@ fn test_h1_long_trailer_behind_a_short_body_is_forwarded() {
 // on one path alone would leave the other half of the moved symbol unguarded.
 //
 // **Which half of the H1 path this covers.** H1 increments the gauge at two
-// sites: `ConnectionH1::readable`, for the first request on a connection, and
-// `ConnectionH1::writable`, for a pipelined request whose headers were parsed
+// sites: `ConnectionH1::handle_read`, for the first request on a connection, and
+// `ConnectionH1::handle_write`, for a pipelined request whose headers were parsed
 // while the previous response was still being written. This test sends ONE
-// request and closes, so it exercises the **`readable`** site only. The
+// request and closes, so it exercises the **`handle_read`** site only. The
 // pipelined site is NOT covered here — do not read this test as covering it.
 //
 // Sampling happens **in flight**, with the response withheld at the backend,
@@ -3345,7 +3345,7 @@ fn test_h1_close_delimited_body_is_not_followed_by_a_pipelined_response() {
 /// a 408 at the frontend timeout.
 ///
 /// TO SEE THIS RED, keep the READABLE interest of a pipelined request that is
-/// whole in the keep-alive arm of `ConnectionH1::writable`
+/// whole in the keep-alive arm of `ConnectionH1::handle_write`
 /// (`crates/lib/src/protocol/mux/h1.rs`).
 fn try_h1_large_head_behind_pipelined_requests_is_answered(in_front: usize) -> State {
     let name = "H1-PIPELINED-LARGE-HEAD";

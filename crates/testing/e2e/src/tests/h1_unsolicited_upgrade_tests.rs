@@ -1,6 +1,6 @@
 //! A backend's `101 Switching Protocols` that the request never asked for.
 //!
-//! `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) turns the session
+//! `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) turns the session
 //! into a `Pipe` on the backend's status code alone (`MuxResult::Upgrade`,
 //! then `HttpSession::upgrade_mux` / `HttpsSession::upgrade_mux`). RFC 9110
 //! §7.8 forbids a server to switch to a protocol the client did not list in
@@ -784,7 +784,7 @@ struct SplitObservation {
 /// `request` to backend A, which answers `first_write`, waits until Sōzu
 /// has read exactly those bytes, then does `then`.
 ///
-/// The wait is what makes the probe discriminate. `ConnectionH1::readable`
+/// The wait is what makes the probe discriminate. `ConnectionH1::handle_read`
 /// (`crates/lib/src/protocol/mux/h1.rs`) counts every backend socket read in
 /// `back_bytes_in` as it happens, partial heads included, so reaching
 /// `baseline + first_write.len()` proves Sōzu parsed the head it holds while
@@ -904,9 +904,9 @@ fn assert_clean_502_after(label: &str, observation: &SplitObservation, interim: 
 /// bytes already left could not become a 502. The client read the bare
 /// partial head and then the end of the connection.
 ///
-/// TO SEE THIS RED: drop the incomplete-head hold of `ConnectionH1::writable`
+/// TO SEE THIS RED: drop the incomplete-head hold of `ConnectionH1::poll_write_target`
 /// (`crates/lib/src/protocol/mux/h1.rs`); the early 1xx wake of
-/// `ConnectionH1::readable` then writes the partial head. The three
+/// `ConnectionH1::handle_read` then writes the partial head. The three
 /// split-head tests below turn red with it.
 #[test]
 fn test_a_101_head_split_across_two_backend_writes_never_reaches_the_client() {
@@ -939,7 +939,7 @@ fn test_a_101_head_cut_by_a_backend_close_never_reaches_the_client() {
 }
 
 /// An interim response, then a partial 101 in the same backend write. The
-/// 103 is forwarded and cleared (`ConnectionH1::writable`), the partial 101
+/// 103 is forwarded and cleared (`ConnectionH1::handle_write`), the partial 101
 /// left behind it is parsed from the buffer, and must still wait for its
 /// blank line.
 #[test]

@@ -1,0 +1,24 @@
+# `ConnectionH1` lost its socket, and with it its `Front` type parameter:
+# `H1Shell<Front>` owns the socket and what reads it. The tests that call an
+# associated function name the type that has it now, with the same arguments.
+# Every value the assertions expect is the same.
+
+[[renamed]]
+from = "ConnectionH1::<TcpStream>::probe_unsolicited_input("
+to = "H1Shell::<TcpStream>::probe_unsolicited_input("
+reason = "The probe reads the socket, so it is the shell's."
+
+[[renamed]]
+from = "ConnectionH1::<TcpStream>::drop_length_framed_trailers("
+to = "ConnectionH1::drop_length_framed_trailers("
+reason = "The core is no longer generic over its socket."
+
+[[renamed]]
+from = "ConnectionH1::<TcpStream>::drop_bodiless_response_framing("
+to = "ConnectionH1::drop_bodiless_response_framing("
+reason = "The core is no longer generic over its socket."
+
+[[renamed]]
+from = "ConnectionH1::<TcpStream>::response_has_no_body("
+to = "ConnectionH1::response_has_no_body("
+reason = "The core is no longer generic over its socket."

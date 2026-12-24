@@ -5,7 +5,7 @@
 //! Keeping them here prevents drift between the two write paths.
 //!
 //! That co-location is load-bearing for TLS close_notify ordering.
-//! `ConnectionH1::close` and `ConnectionH2::close` both reach
+//! `H1Shell::close` and `H2Shell::close` both reach
 //! `drain_tls_close_notify`, which emits close_notify once and then keeps
 //! flushing rustls until the socket stops wanting a write, before the
 //! underlying TCP socket is shut down. A per-protocol copy is how one of
@@ -14,13 +14,20 @@
 //! client reports that as a TLS decode error or an unexpected eof. The
 //! drain loop and its round cap are documented on the helper itself.
 
-use std::time::Instant;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use kawa::response::holds_interim_head;
+use mio::Token;
 
-use crate::socket::{SocketHandler, SocketResult};
+use crate::{
+    L7ListenerHandler, ListenerHandler, Readiness,
+    socket::{SocketHandler, SocketResult},
+};
 
-use super::Stream;
+use super::{Context, Endpoint, GlobalStreamId, Stream, memoized_rtt};
 
 /// Most request bytes a lingering close reads and discards before it closes
 /// anyway (RFC 9112 §9.6).
@@ -48,8 +55,7 @@ pub(super) const LINGER_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// one second covers even on an intercontinental path (~300 ms RTT), while
 /// costing a misbehaving peer's slot and buffer at most a tenth of the
 /// default 10 s `request_timeout`.
-pub(super) const ERROR_GOAWAY_LINGER_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(1);
+pub(super) const ERROR_GOAWAY_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Most bytes the lingering close after an error GOAWAY reads and discards
 /// before it closes anyway.
@@ -289,6 +295,76 @@ pub(crate) fn drain_tls_close_notify<S: SocketHandler>(
         }
     }
     (socket.socket_wants_write(), drain_rounds)
+}
+
+/// The [`Endpoint`] a shell (`H1Shell`, `H2Shell`) hands its core: every call
+/// forwards to `inner`, except [`Endpoint::local_rtt`], which the shell
+/// answers from its own socket.
+///
+/// The core asks for the local round-trip time only when it logs a stream
+/// (`ConnectionH1::handle_write`, `ConnectionH2::snapshot_rtts`), so the
+/// `getsockopt(TCP_INFO)` happens then and only then, once per connection:
+/// the first ask samples and stores into `sample`, every later one on the
+/// connection reuses it. Built per core call from disjoint borrows of the
+/// shell's fields, so the core never holds the socket. Issue #1590.
+pub(super) struct ShellEndpoint<'a, E, Front> {
+    inner: &'a mut E,
+    socket: &'a Front,
+    sample: &'a Cell<Option<Option<Duration>>>,
+}
+
+impl<'a, E, Front> ShellEndpoint<'a, E, Front> {
+    pub(super) fn new(
+        inner: &'a mut E,
+        socket: &'a Front,
+        sample: &'a Cell<Option<Option<Duration>>>,
+    ) -> Self {
+        ShellEndpoint {
+            inner,
+            socket,
+            sample,
+        }
+    }
+}
+
+impl<E: Endpoint, Front: SocketHandler> std::fmt::Debug for ShellEndpoint<'_, E, Front> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellEndpoint")
+            .field("inner", &self.inner)
+            .field("sample", &self.sample.get())
+            .finish()
+    }
+}
+
+impl<E: Endpoint, Front: SocketHandler> Endpoint for ShellEndpoint<'_, E, Front> {
+    fn readiness(&self, token: Token) -> &Readiness {
+        self.inner.readiness(token)
+    }
+    fn readiness_mut(&mut self, token: Token) -> &mut Readiness {
+        self.inner.readiness_mut(token)
+    }
+    fn peer_rtt(&self, token: Token) -> Option<Duration> {
+        self.inner.peer_rtt(token)
+    }
+    fn local_rtt(&self) -> Option<Duration> {
+        memoized_rtt(self.sample, self.socket.socket_ref())
+    }
+    fn end_stream<L: ListenerHandler + L7ListenerHandler>(
+        &mut self,
+        token: Token,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) {
+        self.inner.end_stream(token, stream, context)
+    }
+    fn start_stream<L: ListenerHandler + L7ListenerHandler>(
+        &mut self,
+        token: Token,
+        stream: GlobalStreamId,
+        context: &mut Context<L>,
+    ) -> bool {
+        self.inner.start_stream(token, stream, context)
+    }
 }
 
 #[cfg(test)]

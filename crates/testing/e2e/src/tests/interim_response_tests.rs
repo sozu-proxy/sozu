@@ -527,7 +527,7 @@ fn test_a_large_response_sent_with_an_interim_one_is_forwarded() {
 /// `response`: a 103 and the response behind it. Otherwise two requests of
 /// one client, the second sent before the answer to the first.
 ///
-/// TO SEE THIS RED: in `ConnectionH1::readable`
+/// TO SEE THIS RED: in `ConnectionH1::poll_read_target`
 /// (`crates/lib/src/protocol/mux/h1.rs`), shift the buffer in the `is_initial`
 /// phase only: the head has started, nothing makes room for its end, and the
 /// client gets the answer of a timeout.

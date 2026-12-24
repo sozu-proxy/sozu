@@ -369,7 +369,8 @@ The multiplexer that uses the HTTP/2 part is in `sozu-lib`:
 crates/lib/src/protocol/mux/
 ├── mod.rs                   Mux session state (SessionState impl), shared Context,
 │                            ready() loop, backend dial and registration
-├── h1.rs                    ConnectionH1: the one active H1 stream, wired into Context
+├── h1.rs                    ConnectionH1: the one active H1 stream, wired into Context,
+│                            and H1Shell, which owns its socket
 ├── h2.rs                    ConnectionH2: RFC 9113 frame dispatch, settings and
 │                            connection state, edge-trigger discipline
 ├── h2_close.rs              Whether a connection may close or must keep draining

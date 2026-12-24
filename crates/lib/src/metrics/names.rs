@@ -322,7 +322,7 @@ pub mod h2 {
 
     pub const TRAILERS_DROPPED_CONTENT_LENGTH: &str = "h2.trailers_dropped_content_length";
     /// H2 trailer blocks of a response to HEAD, a 204 or a 304 dropped by
-    /// `ConnectionH1::writable` towards an H1 client, which reads such a
+    /// `ConnectionH1::poll_write_target` towards an H1 client, which reads such a
     /// response as ending with its header section (RFC 9112 §6.3).
     pub const TRAILERS_DROPPED_NO_BODY: &str = "h2.trailers_dropped_no_body";
     /// Backend streams reset by `ConnectionH2::handle_data_frame` because a
@@ -478,7 +478,7 @@ pub mod http {
     /// (`HttpContext::on_response_headers`,
     /// `crates/lib/src/protocol/kawa_h1/editor.rs`): answered 502, also counted in
     /// `BACKEND_PARSE_ERRORS`. The defensive branch of the 101 arm of
-    /// `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`), which no
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`), which no
     /// response should reach, counts here too; there the 101 was already
     /// written, so the connection is closed instead of being answered 502.
     pub const BACKEND_UNSOLICITED_UPGRADE: &str = "http.backend.unsolicited_upgrade";

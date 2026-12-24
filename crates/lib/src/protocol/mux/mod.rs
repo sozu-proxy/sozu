@@ -188,7 +188,7 @@ pub use crate::protocol::mux::{
     buffer_source::{BufferSource, PoolBufferSource},
     connection::Connection,
     debug::{DebugEvent, DebugHistory},
-    h1::ConnectionH1,
+    h1::{ConnectionH1, H1Shell},
     h2::CLIENT_PREFACE_SIZE,
     h2::ConnectionH2,
     h2::H2ByteAccounting,
@@ -315,12 +315,12 @@ fn debug_assert_h1_owns_stream<Front: SocketHandler>(
 ) {
     if let Connection::H1(h1) = connection {
         debug_assert_eq!(
-            h1.stream,
+            h1.core.stream,
             Some(stream_id),
             "ConnectionH1::end_stream would skip its unlink: the connection's \
              active stream is {:?}, not the {stream_id} Mux::timeout is ending \
              — the backend index and ConnectionH1::stream have drifted",
-            h1.stream,
+            h1.core.stream,
         );
     }
 }
@@ -953,14 +953,15 @@ pub trait Endpoint: Debug {
     /// Smoothed round-trip time of the connection this endpoint was handed
     /// TO — the local side, where [`Self::peer_rtt`] reports the other one.
     ///
-    /// Asked by `ConnectionH2::snapshot_rtts` for the access log's
-    /// `client_rtt` cell, at the moment a stream is logged and at no other
-    /// time, so a pass that logs nothing costs no `getsockopt(TCP_INFO)`.
-    /// Neither `EndpointClient` nor `EndpointServer` owns the local socket,
-    /// so both answer `None`: the value comes from `h2::ShellEndpoint`, the
-    /// wrapper `H2Shell` puts around them, which samples its own socket once
-    /// per connection through `memoized_rtt`. The core still never reaches
-    /// a socket.
+    /// Asked by `ConnectionH2::snapshot_rtts` and by the access logs of
+    /// `ConnectionH1::handle_write` for the `client_rtt` cell, at the moment
+    /// a stream is logged and at no other time, so a pass that logs nothing
+    /// costs no `getsockopt(TCP_INFO)`. Neither `EndpointClient` nor
+    /// `EndpointServer` owns the local socket, so both answer `None`: the
+    /// value comes from `shared::ShellEndpoint`, the wrapper `H1Shell` and
+    /// `H2Shell` put around them, which samples their own socket once per
+    /// connection through `memoized_rtt`. The cores still never reach a
+    /// socket.
     fn local_rtt(&self) -> Option<Duration>;
     /// If end_stream is called on a client it means the stream has PROPERLY finished,
     /// the server has completed serving the response and informs the endpoint that this stream won't be used anymore.
@@ -1049,7 +1050,7 @@ pub(super) fn tcp_info_reads() -> usize {
 /// here: the frontend in `HttpSession::close` (`crates/lib/src/http.rs`) and
 /// `HttpsSession::close` (`crates/lib/src/https.rs`), the backends in `Mux::close`
 /// and in the dead-backend sweep of `Mux::ready_inner`. A frontend's
-/// lingering close (`ConnectionH1::start_linger`, `h1.rs`, and
+/// lingering close (`H1Shell::start_linger`, `h1.rs`, and
 /// `H2Shell::linger_instead_of_closing`, `h2.rs`) calls it earlier, before
 /// it drains what the client still sends; the session close then repeats
 /// it: a no-op once the FIN is queued, or `ENOTCONN` once the connection is
@@ -1321,7 +1322,7 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// Response bytes this session's frontend has handed to its socket, over
     /// the whole session. Only ever grows (wrapping), unlike the per-stream
     /// `SessionMetrics::bout`, which `SessionMetrics::reset` zeroes when a
-    /// stream ends and its slot is reused. `ConnectionH1::writable` and
+    /// stream ends and its slot is reused. `ConnectionH1::handle_write` and
     /// `H2Shell::write_streams` add every stream byte a server-position
     /// write accepted.
     pub(super) client_bytes_out: usize,
@@ -1333,7 +1334,7 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     pub(super) loop_limit_bytes_out: Option<usize>,
     /// Stream bytes this session has handed to any socket, the client's or
     /// a backend's, over the whole session. Only ever grows (wrapping).
-    /// `ConnectionH1::writable` and `H2Shell::write_streams` add every stream
+    /// `ConnectionH1::handle_write` and `H2Shell::write_streams` add every stream
     /// byte a write accepted, whatever the connection's position; H2 control
     /// frames are not stream bytes and do not count. When the inner loop of
     /// `Mux::ready_inner` reaches `MAX_LOOP_ITERATIONS` and this moved by at
@@ -1420,7 +1421,7 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
     ///
     /// The mux's two production ULID sites call it: `ConnectionH2::create_stream`
     /// (`crates/lib/src/protocol/mux/h2.rs`) for each H2 stream, and the keep-alive
-    /// branch of `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`), which
+    /// branch of `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`), which
     /// hands it to `HttpContext::reset`. It replaces `Ulid::generate()` there.
     /// `generate()` composes two ambient reaches — the wall clock and a
     /// thread-local RNG — inside `rusty_ulid`; this composes the same ULID
@@ -2662,7 +2663,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 break;
             }
         }
-        // `ConnectionH1::writable` arms the frontend timeout on entry, and
+        // `ConnectionH1::poll_write_target` arms the frontend timeout, and
         // `shut_down_sessions()` calls this on every tick: left there, the
         // deadline of a client that stopped reading would move at each of
         // them, never pass, and the worker would never stop. An H2
@@ -2673,7 +2674,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
             && h1.has_pending_write()
             && deadline.is_some()
         {
-            h1.timeout_deadline = deadline;
+            h1.core.timeout_deadline = deadline;
         }
         false
     }
@@ -4120,7 +4121,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                     // a backend — a parked one resumes once its peer drained
                     // buffer space, and forwarding an interim 1xx re-arms the
                     // backend read so the response bytes already buffered
-                    // behind it get parsed (`ConnectionH1::writable`'s interim
+                    // behind it get parsed (`ConnectionH1::handle_write`'s interim
                     // arms, `ConnectionH2::handle_1xx_reset`). The
                     // `all_backends_readiness_are_empty` flag was recorded
                     // before this write, so it is refreshed from every
@@ -4168,7 +4169,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                 // flush, this check closes the session, including after a
                 // flush the entry check delayed the close for and the
                 // writable arm above completed. A lingering frontend is left
-                // to its drain: `ConnectionH1::start_linger` raises READABLE,
+                // to its drain: `H1Shell::start_linger` raises READABLE,
                 // which `Mux::frontend_exchange_in_flight` counts as unread
                 // input until the drain reads the client's EOF, so the
                 // client's last bytes are never left unread to reset the
@@ -4506,7 +4507,7 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 // a `:path` or `:authority` that is not UTF-8,
                                 // and `HttpContext::on_request_headers`
                                 // (`crates/lib/src/protocol/kawa_h1/editor.rs`) leaves
-                                // such a field unset. `ConnectionH1::readable`
+                                // such a field unset. `ConnectionH1::handle_read`
                                 // (`crates/lib/src/protocol/mux/h1.rs`) already
                                 // answers 400 to an HTTP/1.1 request missing
                                 // one of the three. The client sent it, so it
@@ -6855,7 +6856,7 @@ mod tests {
     ///
     /// `front.consumed` is what `end_stream_decision` reads to mean "the
     /// request left the front buffer"; the armed `retry_buffer` is what
-    /// `ConnectionH1::writable` fills, and only ever on a connection whose
+    /// `ConnectionH1::capture_request` fills, and only ever on a connection whose
     /// `reused_from_pool` is set.
     fn stale_pooled_upstream_stream(
         pool: &Rc<RefCell<Pool>>,
@@ -6896,7 +6897,7 @@ mod tests {
         (mux, peer)
     }
 
-    /// Concatenate every byte `ConnectionH1::writable` would hand the socket,
+    /// Concatenate every byte `H1Shell::writable` would hand the socket,
     /// in queue order. Mirrors its own `kawa.out` walk.
     fn queued_request_bytes(front: &GenericHttpStream) -> Vec<u8> {
         let buffer = front.storage.buffer();
@@ -6913,7 +6914,7 @@ mod tests {
 
     /// Stage the partial-write shape of sozu-proxy/sozu#1442 on the front
     /// kawa: a real request, parsed and serialized exactly as
-    /// `ConnectionH1::writable` serializes it, of which the socket accepted
+    /// `ConnectionH1::poll_write_target` serializes it, of which the socket accepted
     /// everything but the last `unwritten_tail` bytes.
     ///
     /// `kawa::Kawa::consume` pushes the partially consumed store back to the
@@ -6963,7 +6964,7 @@ mod tests {
 
     /// The replay must be queued AHEAD of the bytes the kernel refused.
     ///
-    /// `ConnectionH1::writable` handles a partial `socket_write_vectored` by
+    /// `ConnectionH1::handle_write` handles a partial `socket_write_vectored` by
     /// calling `signal_pending_write()` and returning `MuxResult::Continue`,
     /// which leaves the unwritten remainder queued: `kawa::Kawa::consume`
     /// pushes the partially consumed store back to the FRONT of `out`
@@ -7082,7 +7083,7 @@ mod tests {
     ///
     /// To SEE THIS RED: drop the `retry_buffer.is_some()` conjunct from
     /// `Stream::can_replay_on_fresh_upstream` — the provenance check itself.
-    /// NOT `ConnectionH1::writable`'s `reused_from_pool` guard: this test
+    /// NOT `ConnectionH1::capture_request`'s `reused_from_pool` guard: this test
     /// never calls `writable`. It stages the capture through
     /// `stale_pooled_upstream_stream` and clears it with
     /// `Stream::forget_upstream_replay`, so a recipe naming the write path
@@ -7292,7 +7293,7 @@ mod tests {
     /// A silent client — no byte of a request — gets its 408 and an
     /// immediate close: nothing is in flight to drain.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::writable`, set the linger on
+    /// TO SEE THIS RED: in `ConnectionH1::handle_write`, set the linger on
     /// `!request_complete` alone, without `request_started`.
     #[test]
     fn a_408_to_a_silent_client_closes_without_lingering() {
@@ -7370,7 +7371,7 @@ mod tests {
     /// A TLS client half-closes while the answer to its partly received
     /// request is still buffered (a 408 from `Mux::timeout_inner`): the
     /// answer is flushed, then the `close_notify`, and the lingering close
-    /// starts inside the loop (RFC 9112 §9.6, `ConnectionH1::start_linger`).
+    /// starts inside the loop (RFC 9112 §9.6, `H1Shell::start_linger`).
     /// The in-loop HUP check must leave that frontend to its drain: closing it
     /// with the client's last bytes unread resets the connection.
     ///
@@ -7380,7 +7381,7 @@ mod tests {
     ///
     /// TO SEE THIS RED: drop `c.readiness.filter_interest().is_readable() ||`
     /// from `Connection::has_unread_input`, which is what keeps a lingering
-    /// frontend (READABLE raised by `ConnectionH1::start_linger`) from the
+    /// frontend (READABLE raised by `H1Shell::start_linger`) from the
     /// in-loop close: 4 bytes are left unread. Before sozu-proxy/sozu#1779 the
     /// `!self.frontend.is_lingering()` guard of that check did this.
     #[test]
@@ -7488,7 +7489,7 @@ mod tests {
     /// the bytes behind it are drained after it, never forwarded.
     ///
     /// TO SEE THIS RED: drop `&& !answered` from the first-seen-request branch
-    /// of `ConnectionH1::readable`.
+    /// of `ConnectionH1::handle_read`.
     #[test]
     fn an_answered_request_is_never_linked() {
         use std::io::Write;
@@ -7846,7 +7847,7 @@ mod tests {
     /// did.
     ///
     /// Staged on a BACKEND token deliberately. A frontend firing runs
-    /// `ConnectionH1::writable`, whose first act is `arm_timeout`, so the
+    /// `ConnectionH1::poll_write_target`, whose first act is `arm_timeout`, so the
     /// frontend re-arms as a side effect and cannot witness the difference. The
     /// backend `should_close` path re-arms nothing — it is the one place the
     /// elapsed deadline would survive.
@@ -8449,7 +8450,7 @@ mod tests {
 
     /// Move a client connection built `Connecting` to `Connected`, as the
     /// WRITABLE edge of an established dial does in `Mux::ready_inner`.
-    fn mark_connected(h1: &mut ConnectionH1<SessionTcpStream>) {
+    fn mark_connected(h1: &mut H1Shell<SessionTcpStream>) {
         let Position::Client(_, _, status) = &mut h1.position else {
             unreachable!("a backend connection is in client position")
         };
@@ -9236,7 +9237,7 @@ mod tests {
     /// outlived the request: it came with the previous one, or whole before
     /// the `100 Continue` it asked for.
     ///
-    /// TO SEE THIS RED: make `ahead` false in `ConnectionH1::readable`
+    /// TO SEE THIS RED: make `ConnectionH1::reads_ahead` answer `false`
     /// (`crates/lib/src/protocol/mux/h1.rs`), or read an H1 frontend in
     /// `Mux::drive_frontend_shutdown_io` only when its interest asks for it.
     #[test]
@@ -9310,8 +9311,8 @@ mod tests {
     /// client sending one now and then kept its connection, its buffers and
     /// its slot under `max_connections` for as long as it liked.
     ///
-    /// TO SEE THIS RED: make `awaits_head` false in `ConnectionH1::readable`
-    /// (`crates/lib/src/protocol/mux/h1.rs`).
+    /// TO SEE THIS RED: make `ConnectionH1::awaits_head`
+    /// (`crates/lib/src/protocol/mux/h1.rs`) answer false.
     #[test]
     fn the_bytes_of_a_first_request_head_do_not_move_its_deadline() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, 16384)));
@@ -9337,7 +9338,7 @@ mod tests {
     /// The first byte of the next request gives its head `request_timeout`,
     /// and the others move nothing.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::readable`
+    /// TO SEE THIS RED: in `ConnectionH1::handle_read`
     /// (`crates/lib/src/protocol/mux/h1.rs`), drop `size > 0` beside
     /// `between_requests`, or one of the two conditions of `between_requests`
     /// that read `front`.
@@ -9386,10 +9387,10 @@ mod tests {
     /// behind the request just answered. The bytes of the latter can still be
     /// in the buffer, and start nothing.
     ///
-    /// TO SEE THIS RED: in `ConnectionH1::writable`
-    /// (`crates/lib/src/protocol/mux/h1.rs`), arm the timeout on entry for an
-    /// `Idle` stream too, or change one of the conditions that lead to
-    /// `ConnectionH1::arm_head_timeout`.
+    /// TO SEE THIS RED: in `ConnectionH1::poll_write_target`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), arm the timeout for an `Idle`
+    /// stream too, or, in `ConnectionH1::handle_write`, change one of the
+    /// conditions that lead to `ConnectionH1::arm_head_timeout`.
     #[test]
     fn a_response_that_ends_gives_the_next_request_its_deadline() {
         const ANSWERED: &[u8] = b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n";
@@ -10597,10 +10598,9 @@ mod tests {
     /// a backend whose response was read whole owes nothing, and its timeout
     /// still pools the connection for the session's next request.
     ///
-    /// TO SEE THIS RED: in the `BackendStatus::Connected` arm of
-    /// `ConnectionH1::end_stream` (`crates/lib/src/protocol/mux/h1.rs`), call
-    /// `force_disconnect` in place of the `BackendStatus::KeepAlive`
-    /// assignment.
+    /// TO SEE THIS RED: in `ConnectionH1::end_exchange`
+    /// (`crates/lib/src/protocol/mux/h1.rs`), call `drop_backend` in place of
+    /// the `BackendStatus::KeepAlive` assignment.
     #[test]
     fn a_backend_timeout_after_a_whole_response_keeps_the_backend_pooled() {
         let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, 16384)));
@@ -11473,7 +11473,7 @@ mod tests {
     /// HUP already in the same event) triggers. That second read is the one
     /// that meets the EOF and must record HUP.
     ///
-    /// TO SEE THIS RED: delete the HUP insertion from `ConnectionH1::readable`
+    /// TO SEE THIS RED: delete the HUP insertion from `ConnectionH1::handle_read`
     /// (`h1.rs`). The backend assertion fails with `a backend read that met the
     /// EOF must record HUP`.
     #[test]
@@ -12105,7 +12105,7 @@ mod tests {
     /// response on an H1 frontend that closes after it — the client sent
     /// `Connection: close` — leaves the backend's `active_requests` where it
     /// found it once the session is closed. The keep-alive arm of
-    /// `ConnectionH1::writable` ends the backend stream through
+    /// `ConnectionH1::handle_write` ends the backend stream through
     /// `Endpoint::end_stream`, which records `StreamsEnded(1)`; the close arm
     /// does not, after `remove_backend_stream` took the stream out of the
     /// reverse index that `Mux::close_backend_connections` and the dead-backend
@@ -12152,7 +12152,7 @@ mod tests {
     }
 
     /// Invariant 14, on the path of a backend response that does not parse:
-    /// `ConnectionH1::readable` ends the stream of the backend connection
+    /// `ConnectionH1::handle_read` ends the stream of the backend connection
     /// through the inherent `ConnectionH1::end_stream`, not through
     /// `Connection::end_stream`, which is the only one that records
     /// `StreamsEnded(1)`. The inherent method takes the stream out of the
@@ -12266,7 +12266,7 @@ mod tests {
     }
 
     /// Same strict balance as above for a backend response that does not
-    /// parse: `ConnectionH1::readable` releases the stream, and neither the
+    /// parse: `ConnectionH1::handle_read` releases the stream, and neither the
     /// dead-backend sweep nor the session close may release it again.
     #[test]
     fn a_backend_response_that_does_not_parse_pays_the_stream_charge_once() {

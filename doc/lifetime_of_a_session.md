@@ -135,7 +135,7 @@ writers.
 
 The converse also holds: a write that answered `WouldBlock` is waiting for the
 kernel's next writable edge, and a synthetic one would only repeat it.
-`ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) therefore signals a
+`ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) therefore signals a
 pending write while rustls still holds records only when its write answered
 `SocketResult::Continue`; signalling after a blocked one ran `Mux::ready_inner`
 to `MAX_LOOP_ITERATIONS` whenever a TLS client stopped reading a large response
@@ -562,9 +562,9 @@ sub-state machines is in
 ## 6. HTTP/1.1 request lifecycle
 
 H1 runs on the mux: `HttpStateMachine` and `HttpsStateMachine` carry a `Mux`
-variant, whose frontend is a `ConnectionH1` (`crates/lib/src/protocol/mux/h1.rs`)
-driving a [kawa](../crates/kawa/README.md) parser over a pooled
-buffer. The per-request state is an `HttpContext`
+variant, whose frontend is a `ConnectionH1`, wrapped in an `H1Shell` that owns
+the socket (`crates/lib/src/protocol/mux/h1.rs`), driving a
+[kawa](../crates/kawa/README.md) parser over a pooled buffer. The per-request state is an `HttpContext`
 (`crates/lib/src/protocol/kawa_h1/editor.rs`) inside a `Stream`
 (`crates/lib/src/protocol/mux/stream.rs`). The standalone `kawa_h1::Http` session that
 used to own this path was removed on 2026-09-20 (sozu#1346).
@@ -572,7 +572,7 @@ used to own this path was removed on 2026-09-20 (sozu#1346).
 ### 6.1 Read and parse
 
 `Mux::ready` (`crates/lib/src/protocol/mux/mod.rs`) hands a frontend READABLE edge to
-`ConnectionH1::readable`, which reads into the stream's front buffer with one
+`H1Shell::readable`, which reads into the stream's front buffer with one
 `recv(2)` (a short read ends the read, §2.2) and runs `kawa::h1::parse` with
 the `HttpContext` callbacks. kawa (0.7.2 and later) refuses a `Content-Length`
 that is not `1*DIGIT` and ends a request that declares no body after its
@@ -628,7 +628,7 @@ reused, unless its backend was removed from the cluster since, with no system ca
 reused connection already closed by the backend is replayed on a fresh one,
 from a copy of the bytes it sent (`ReplayOnFreshBackend`, `mux/LIFECYCLE.md`
 §8.5). Keeping that copy costs one allocation per request on a reused
-connection (the replay capture of `ConnectionH1::writable`).
+connection (the replay capture of `ConnectionH1::capture_request`).
 
 A connection whose backend sent bytes no request asked for is not reused: past
 the end of a response it is closed instead of pooled, and while idle it is
@@ -676,7 +676,7 @@ reaches the session through the timer alone, so `Server::timeout` runs the
 
 ### 6.4 Forward the request, read the response
 
-`ConnectionH1::writable` on the backend position gathers the request's kawa
+`H1Shell::writable` on the backend position gathers the request's kawa
 blocks into one `writev(2)` through `h2_transmit::gather` and `confirm`, over a
 descriptor vector the connection keeps for its lifetime (`io_slices`,
 [#1582](https://github.com/sozu-proxy/sozu/pull/1582)). The response is read the
@@ -708,7 +708,7 @@ request, and repeated on every later line of the connection (`memoized_rtt`,
 
 ### 6.6 Keep-alive or close
 
-`ConnectionH1::writable` keeps the client connection only while both
+`ConnectionH1::handle_write` keeps the client connection only while both
 `keep_alive_frontend` and `keep_alive_backend` hold, so a backend's
 `Connection: close` also closes the client connection once the response is
 flushed ([#1648](https://github.com/sozu-proxy/sozu/pull/1648)). On keep-alive,
@@ -887,7 +887,7 @@ for mio's `is_write_closed` (`EPOLLHUP` or `EPOLLERR`), which a half-close
 (`EPOLLRDHUP` alone) never raises. ERROR alone is not enough, because a reset
 whose error a `read` or `write` consumed first is reported as `EPOLLHUP`
 without `EPOLLERR`. A write to the client that fails closes the session as
-well, on H1 (`ConnectionH1::writable`) and on H2 (`H2Shell::writable`), and
+well, on H1 (`ConnectionH1::client_write_failed`) and on H2 (`H2Shell::writable`), and
 the connection then reports nothing left to flush, so the delayed close does
 not wait for a flush that cannot happen
 ([#1779](https://github.com/sozu-proxy/sozu/issues/1779),
@@ -1115,7 +1115,7 @@ socket shutdown on the same condition (`conn_sock_shutw`,
 `include/haproxy/connection.h`). The TLS `close_notify` is kept: RFC 8446 §6.1
 requires it before the write side closes, whether or not the peer sent its own.
 
-An H1 backend read that meets the EOF records HUP (`ConnectionH1::readable`,
+An H1 backend read that meets the EOF records HUP (`ConnectionH1::handle_read`,
 [#1603](https://github.com/sozu-proxy/sozu/issues/1603)), so the dead-backend
 check closes the backend without waiting for the `EPOLLRDHUP` edge. Since
 [#1606](https://github.com/sozu-proxy/sozu/issues/1606) a short read stops the
@@ -1203,13 +1203,13 @@ but a draining TCP or WebSocket one (below), that is its `shutting_down` answer.
   ([#1645](https://github.com/sozu-proxy/sozu/pull/1645)).
 - **H1.** There is no GOAWAY: a session whose stream is still linked to a
   backend is kept until its response is done, and an idle keep-alive
-  connection, whose stream the keep-alive branch of `ConnectionH1::writable`
+  connection, whose stream the keep-alive branch of `ConnectionH1::handle_write`
   returned to `StreamState::Idle`, closes on the next call
   (`Mux::shutting_down_inner` waits only for `Linked` and non-quiesced
   `Unlinked` streams). The linked stream is marked `closing`, so its response
   announces `Connection: close` only while the backend response headers are
   not parsed yet (`HttpContext::on_response_headers`; once parsed they are
-  forwarded as received), and `ConnectionH1::writable` closes the
+  forwarded as received), and `ConnectionH1::handle_write` closes the
   frontend once that response is sent. A client that stops reading it does not
   hold the worker: `front_timeout` closes the session, and
   `Mux::drive_frontend_shutdown_io`, which offers the client its response again

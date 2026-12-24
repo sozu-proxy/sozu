@@ -863,8 +863,8 @@ impl SessionManager {
     ///   `HttpContext::keep_alive_frontend`. On H1 that one bit is what
     ///   closes the connection; H2 does not read it.
     /// - H1: once the answer flushes, the response-complete branch of
-    ///   `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) takes
-    ///   `ConnectionH1::defer_close_for_tls_flush` instead of the
+    ///   `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) takes
+    ///   `H1Shell::defer_close_for_tls_flush` instead of the
     ///   keep-alive reset, so the session closes after that one flush.
     /// - H2: the answer ends its own stream only (RFC 9113 §8.2.2:
     ///   `Connection` is not an H2 field, sozu-proxy/sozu#1740). The

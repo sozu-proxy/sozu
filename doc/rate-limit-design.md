@@ -189,7 +189,7 @@ frontend connection**, so the slot comes back with it:
   `crates/lib/src/protocol/kawa_h1/answers.rs` carries `Connection: close`,
   which clears `HttpContext::keep_alive_frontend`.
 - **HTTP/1.1** — once the answer flushes, the response-complete branch
-  of `ConnectionH1::writable` (`crates/lib/src/protocol/mux/h1.rs`) closes the
+  of `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`) closes the
   session instead of taking the keep-alive reset. One flush.
 - **HTTP/2** — the answer ends its own stream only: `Connection` is an
   HTTP/1.1 option (RFC 9113 §8.2.2), so the connection stays open and

@@ -429,7 +429,7 @@ pub(super) const SILENT_CLOSE_MESSAGE: &str = "silent_close";
 /// [`forcefully_terminate_answer`]: an H2 frontend turns that into a
 /// RST_STREAM(CANCEL) on this stream only, and an H1 frontend closes the
 /// connection without writing (the incomplete-response branch of
-/// `ConnectionH1::writable`, `crates/lib/src/protocol/mux/h1.rs`).
+/// `ConnectionH1::handle_write`, `crates/lib/src/protocol/mux/h1.rs`).
 ///
 /// The access log is emitted here, not left to the path that later retires
 /// the stream, because each of those paths (`Mux::close` in
