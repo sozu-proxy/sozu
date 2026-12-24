@@ -41,7 +41,7 @@ use sozu_command_lib::{
     },
     proto::display::{format_request_type, forwarded_headers_label},
     sd_notify,
-    state::{ConfigState, rollback_request},
+    state::ConfigState,
 };
 use sozu_lib::{
     ListenerError,
@@ -52,7 +52,7 @@ use sozu_lib::{
 };
 
 use crate::command::{
-    rollback::{RollbackTicket, Unwind},
+    rollback::{PerEntryGatherer, RollbackTicket, compute_rollback, should_rollback_fanout},
     server::{
         MessageClient, PendingStop, REAP_POLL_INTERVAL, Server, ServerState, StopOutcome, WorkerId,
     },
@@ -61,7 +61,7 @@ use crate::command::{
     },
     tasks::{
         DefaultGatherer, ElapsedSnapshot, Gatherer, GatheringTask, TaskRestoreTiming, TaskSnapshot,
-        TaskSnapshotError, TaskSnapshotTiming, Timeout, parse_scatter_request_id,
+        TaskSnapshotError, TaskSnapshotTiming, Timeout,
     },
     upgrade::upgrade_worker,
 };
@@ -2586,7 +2586,7 @@ impl GatheringTask for LoadStaticConfigTask {
         // The reload path had the same hole as the replay path — an entry the
         // whole fleet rejected stayed in the main-process state and was
         // re-persisted by the next `SaveState`.
-        let reverted = self.gatherer.revert_unacknowledged(server, timed_out);
+        let reverted = revert_unacknowledged(server, &self.gatherer, timed_out);
         // Snapshot the failure tally before the loop consumes `responses`; the
         // failure-message list built below must contain exactly one entry per
         // counted error. Read only inside the post-loop assert (ungated, E0425).
@@ -4387,147 +4387,47 @@ fn unix_now() -> i64 {
         })
 }
 
-/// The shared inverse from [`rollback_request`], used by the main-process
-/// fan-out rollback safety-net (sozu#1301/sozu#1314).
-///
-/// When the main process commits a request to its `ConfigState` and fans it
-/// out, but **no** worker acknowledges it, [`WorkerTask::on_finish`] applies
-/// this inverse to revert the main process's own state — so its authoritative
-/// `ConfigState` (the source of truth replayed into restarted or upgraded
-/// workers) never permanently holds an `Add` no worker confirmed.
-/// [`should_rollback_fanout`] owns the exact triggers and the one residual
-/// divergence they accept.
-///
-/// Only requests whose inverse is unambiguous WITHOUT capturing the prior value
-/// are covered: the non-upsert `Add` verbs — every listener type (inverse
-/// `RemoveListener`) and HTTP/HTTPS/TCP/UDP frontends (inverse is the same
-/// payload under the `Remove` variant). Upsert verbs (`AddCluster`, `AddBackend`, which
-/// replace a prior value in place) and certificates would need the prior value
-/// captured to revert correctly, so they are deliberately NOT covered and keep
-/// today's best-effort behavior; every other request returns `None`.
-///
-/// `ReplaceCertificate` (sozu-proxy/sozu#1404) is one of those certificate
-/// verbs, named explicitly here because it is easy to mistake for an `Add`:
-/// its only identity for the certificate it displaces is `old_fingerprint`, a
-/// one-way SHA-256 hash, never the displaced certificate's PEM/key bytes. An
-/// inverse would have to reconstruct "put the old certificate back", which is
-/// not computable from the hash — unlike `RemoveListener`/`Remove*Frontend`,
-/// whose covered `Add` requests already carry everything the inverse needs.
-/// Recovering that content would mean capturing it out-of-band, before
-/// `worker_request` calls `state.dispatch`, and changing this function's
-/// request-only signature to accept that snapshot — a materially bigger
-/// change than this function's other entries, and out of scope here.
-///
-/// `ConfigState::replace_certificate` (`crates/command/src/state.rs`) was fixed
-/// alongside this comment to add the new certificate before removing the
-/// old one, so a rejected dispatch (e.g. malformed PEM) is now a true no-op
-/// on `ConfigState`. That no-op property is NOT the one [`worker_request`]'s
-/// `state_hash_before` check already asserted: `ConfigState::hash_state`
-/// folds only `self.clusters`, `self.backends`, `self.tcp_fronts`,
-/// `self.http_fronts` and `self.https_fronts` — never `self.certificates` —
-/// so that check could not see a certificate-map corruption before this fix
-/// and still cannot see one after it. Nothing in either debug or release
-/// builds covered `self.certificates` before this changeset; that is
-/// precisely why #1404 could ship and sit there undetected.
-/// `ConfigState::check_invariants` (the OTHER debug-only postcondition,
-/// run inside `dispatch` itself) gained the missing coverage in the same
-/// changeset instead: every `self.certificates[address]` bucket must be
-/// non-empty, which in turn required fixing two further dangling-empty-
-/// bucket paths this coverage surfaced — `remove_certificate` (did not
-/// evict the address key when its last certificate was removed) and
-/// `add_certificate` (could leave a bucket behind for a previously-absent
-/// address on a rejected add). See `crates/command/src/state.rs`'s
-/// `check_invariants` and its certificate regression tests.
-/// This closes the internal partial-failure hazard #1404 was filed for. It
-/// does NOT touch the separate hazard this function guards against — a
-/// successful dispatch that zero workers ever acknowledge — which
-/// `ReplaceCertificate` still carries, same as `AddCertificate`/
-/// `RemoveCertificate` above.
-fn compute_rollback(request: &RequestType) -> Option<Request> {
-    rollback_request(request)
-}
-
-/// sozu#1301 / sozu#1314: does the fan-out outcome justify reverting the
-/// main-process `ConfigState` with the precomputed inverse of [`compute_rollback`]?
-///
-/// Two triggers, both requiring ZERO `Ok` answers — an entry a single worker
-/// acknowledged might be good, and is NEVER rolled back:
-///
-/// - unanimous rejection (`!timed_out`): every worker the request was scattered
-///   to answered `Failure`. The original sozu#1301 trigger, unchanged.
-/// - timeout with zero acknowledgements (`timed_out`): not one of the answers
-///   received before the deadline was an `Ok`, and there may have been no
-///   answer at all. A worker that PANICS produces no synthetic `Failure` and
-///   no `expected_responses` decrement, so
-///   `has_finished` (`ok + errors >= expected`) never fires and the task only
-///   ends through the event loop's timeout path; `errors > 0` alone therefore
-///   cannot express "the fleet refused this". Skipping the revert here left the
-///   main process permanently holding — and `SaveState` re-persisting — an entry
-///   no worker ever acknowledged, which is exactly how one unpatched worker
-///   panicking during a rolling upgrade commits a malformed frontend for good
-///   (sozu#1314). The client is already told `Failure` on this same path, so
-///   reverting keeps the authoritative state consistent with the reported
-///   outcome. That holds order by order only when the reverts of orders on
-///   one object run newest first: [`settle_rollback`] holds an older revert
-///   back until every newer order on its object has ended.
-///
-/// `expected == 0` (a local-only fan-out) is never a verdict about anything and
-/// never reverts; it is unreachable through the timeout path anyway, since
-/// `has_finished` is already true at `0 >= 0`.
-///
-/// ACCEPTED RESIDUAL: a slow-but-healthy worker that applies the request and
-/// answers `Ok` AFTER the deadline is invisible — the task is off the in-flight
-/// queue and its late answer is dropped. The main process reverts while that
-/// worker keeps the frontend until its next restart or state replay: a bounded
-/// divergence that self-heals on replay and matches the `Failure` the client
-/// already received. The alternative — today's behavior — permanently commits an
-/// entry no worker confirmed, which is strictly worse for this incident class.
-fn should_rollback_fanout(timed_out: bool, expected: usize, ok: usize, errors: usize) -> bool {
-    expected > 0 && ok == 0 && (errors > 0 || timed_out)
-}
-
-/// Give back the claim an ended order holds on [`Server::rollbacks`], with the
-/// verdict of [`should_rollback_fanout`] as `revert`, and return the inverses
-/// that may be dispatched to the main process state now, newest first.
-///
-/// An order revert is only the exact undo of that order while no newer order on
-/// the same object has changed the state since: the ledger holds the revert of
-/// an older order back until every newer order on its object has ended, and
-/// then releases the whole stack from the newest end. Two unacknowledged
-/// orders on one frontend, an add and the removal after it, used to be
-/// reverted in the order their deadlines expired: the add's removal found
-/// nothing to remove, and the removal's inverse then put back a frontend
-/// neither client was told exists.
-///
-/// An order with no claim (no inverse, or restored by a main process upgrade)
-/// reverts on its own, as it did before the ledger.
-fn settle_rollback(
+/// Revert every entry of `gatherer` NO worker acknowledged, now that its task
+/// is over, and return how many of THIS task's entries were reverted from the
+/// main-process `ConfigState` by this call. An entry whose revert waits behind
+/// a newer order on its object is reverted when that order ends, and is not
+/// counted: the revert this call releases on behalf of an older order is
+/// logged but belongs to that order's count, which is already closed.
+fn revert_unacknowledged(
     server: &mut Server,
-    ticket: Option<RollbackTicket>,
-    inverse: Option<&Request>,
-    revert: bool,
-) -> Vec<Unwind> {
-    match ticket {
-        Some(ticket) => server.rollbacks.settle(ticket, revert),
-        None => inverse
-            .filter(|_| revert)
-            .map(|inverse| {
-                vec![Unwind {
-                    inverse: inverse.clone(),
-                    deferred: false,
-                }]
-            })
-            .unwrap_or_default(),
+    gatherer: &PerEntryGatherer,
+    timed_out: bool,
+) -> usize {
+    let mut reverted = 0usize;
+    for (entry, unwound) in gatherer.settle(&mut server.rollbacks, timed_out) {
+        // Counts only, never request content: a `RequestHttpFrontend`
+        // rendering carries the operator-supplied hostname.
+        match server.state.dispatch(&unwound.inverse) {
+            Ok(()) => {
+                reverted += usize::from(!unwound.deferred);
+                align_protected_journal(server, &unwound.inverse);
+            }
+            Err(revert_error) => error!(
+                "sozu#1313 rollback: could not revert an unacknowledged replay entry \
+                 (ok=0, errors={}, expected={}, timed_out={}){}: {}",
+                entry.errors,
+                entry.expected,
+                timed_out,
+                unwound.note(),
+                revert_error
+            ),
+        }
     }
-}
-
-/// What a log line says about an inverse that waited for a newer order.
-fn deferral_note(unwound: &Unwind) -> &'static str {
-    if unwound.deferred {
-        " [released behind a newer order on the same object]"
-    } else {
-        ""
+    if reverted > 0 {
+        warn!(
+            "sozu#1313 rollback: reverted {} replay entries no worker acknowledged \
+             (of {} scattered, timed_out={})",
+            reverted,
+            gatherer.entries.len(),
+            timed_out
+        );
     }
+    reverted
 }
 
 /// Extra deadline granted per scattered entry by [`bulk_replay_timeout`].
@@ -4571,181 +4471,6 @@ fn bulk_replay_timeout(worker_timeout_secs: u32, entries: usize) -> Timeout {
         "a bulk replay deadline must stay within [worker_timeout, cap]"
     );
     Timeout::Custom(timeout)
-}
-
-/// sozu#1313: response accounting for the two BULK apply paths.
-///
-/// [`load_state`] and [`load_static_config`] scatter hundreds of INDEPENDENT
-/// entries onto a SINGLE task, so the fleet-wide `ok`/`errors` tally of a
-/// [`DefaultGatherer`] says nothing about any particular entry: one entry every
-/// worker rejected is invisible behind a hundred entries they accepted. The
-/// main process therefore kept — and `SaveState` re-persisted — entries no
-/// worker ever acknowledged, and the poisoned file re-injected them on the next
-/// replay.
-///
-/// This gatherer keeps the `DefaultGatherer` behaviour verbatim (it owns one)
-/// and adds a per-entry breakdown keyed by the scatter `request_id`, plus the
-/// inverse request from [`compute_rollback`] captured while the request is
-/// still in hand. [`Self::revert_unacknowledged`] then applies the very
-/// predicate the live fan-out uses, [`should_rollback_fanout`], to each entry
-/// on its own.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct PerEntryGatherer {
-    /// fleet-wide tally, `has_finished` and the response log
-    inner: DefaultGatherer,
-    /// per scatter `request_id` breakdown
-    entries: BTreeMap<usize, ScatteredEntry>,
-}
-
-/// What one entry of a bulk apply path scattered, and what came back for it.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct ScatteredEntry {
-    expected: usize,
-    ok: usize,
-    errors: usize,
-    /// inverse of the scattered request; `None` when it has no unambiguous one
-    /// (see [`compute_rollback`])
-    rollback: Option<Request>,
-    /// the claim of this entry on [`Server::rollbacks`], when the main process
-    /// that scattered it holds one. Never part of a snapshot, so an entry
-    /// restored by a main process upgrade reverts on its own.
-    #[serde(skip)]
-    ticket: Option<RollbackTicket>,
-}
-
-impl PerEntryGatherer {
-    /// Revert every entry NO worker acknowledged, and return how many of THIS
-    /// task's entries were reverted from the main-process `ConfigState` by this
-    /// call. An entry whose revert waits behind a newer order on its object is
-    /// reverted when that order ends, and is not counted: the revert this call
-    /// releases on behalf of an older order is logged but belongs to that
-    /// order's count, which is already closed.
-    ///
-    /// Same safety bound as the live fan-out: an entry at least one worker
-    /// applied is never reverted, and an entry whose verb has no unambiguous
-    /// inverse keeps today's best-effort behaviour.
-    fn revert_unacknowledged(&self, server: &mut Server, timed_out: bool) -> usize {
-        let mut reverted = 0usize;
-        for entry in self.entries.values() {
-            let revert = should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors);
-            // Every entry settles its claim, reverted or kept: a newer order on
-            // the same object may be waiting for it, and this entry's own
-            // revert may have to wait for one.
-            for unwound in settle_rollback(server, entry.ticket, entry.rollback.as_ref(), revert) {
-                let rollback = &unwound.inverse;
-                let note = deferral_note(&unwound);
-                // Counts only, never request content: a `RequestHttpFrontend`
-                // rendering carries the operator-supplied hostname.
-                match server.state.dispatch(rollback) {
-                    Ok(()) => {
-                        reverted += usize::from(!unwound.deferred);
-                        align_protected_journal(server, rollback);
-                    }
-                    Err(revert_error) => error!(
-                        "sozu#1313 rollback: could not revert an unacknowledged replay entry \
-                         (ok=0, errors={}, expected={}, timed_out={}){}: {}",
-                        entry.errors, entry.expected, timed_out, note, revert_error
-                    ),
-                }
-            }
-        }
-        if reverted > 0 {
-            warn!(
-                "sozu#1313 rollback: reverted {} replay entries no worker acknowledged \
-                 (of {} scattered, timed_out={})",
-                reverted,
-                self.entries.len(),
-                timed_out
-            );
-        }
-        reverted
-    }
-}
-
-impl Gatherer for PerEntryGatherer {
-    fn inc_expected_responses(&mut self, count: usize) {
-        self.inner.inc_expected_responses(count);
-    }
-
-    fn adopt_rollback_ticket(&mut self, request_id: usize, ticket: RollbackTicket) -> bool {
-        let entry = self.entries.entry(request_id).or_default();
-        // One claim per entry: an entry scattered again keeps the first.
-        if entry.ticket.is_some() {
-            return false;
-        }
-        entry.ticket = Some(ticket);
-        true
-    }
-
-    fn take_rollback_tickets(&mut self) -> Vec<RollbackTicket> {
-        self.entries
-            .values_mut()
-            .filter_map(|entry| entry.ticket.take())
-            .collect()
-    }
-
-    fn has_finished(&self) -> bool {
-        self.inner.has_finished()
-    }
-
-    fn on_scatter(&mut self, request_id: usize, worker_count: usize, request: &Request) {
-        let entry = self.entries.entry(request_id).or_default();
-        let expected_before = entry.expected;
-        entry.expected += worker_count;
-        // The bulk paths allocate a fresh `request_id` per entry, so the first
-        // scatter is the one that carries the request. Keeping the first
-        // inverse also keeps this idempotent if an entry is ever re-scattered.
-        if entry.rollback.is_none() {
-            entry.rollback = request.request_type.as_ref().and_then(compute_rollback);
-        }
-        // INVARIANT: the per-entry budget advances by exactly `worker_count`,
-        // in lockstep with the fleet-wide one. A drift either way would make
-        // `should_rollback_fanout` read a fan-out that never happened.
-        debug_assert_eq!(
-            self.entries[&request_id].expected,
-            expected_before + worker_count,
-            "on_scatter must grow the per-entry budget by exactly worker_count"
-        );
-        self.inner.inc_expected_responses(worker_count);
-    }
-
-    fn on_message(
-        &mut self,
-        server: &mut Server,
-        client: &mut OptionalClient,
-        worker_id: WorkerId,
-        message: WorkerResponse,
-    ) {
-        // Attribute BEFORE handing the message to the inner gatherer, which
-        // consumes it. The id is the one `scatter_on` built, so its last
-        // segment is the entry index.
-        match parse_scatter_request_id(&message.id) {
-            Some((_, _, request_index)) => {
-                let entry = self.entries.entry(request_index).or_default();
-                match ResponseStatus::try_from(message.status) {
-                    Ok(ResponseStatus::Ok) => entry.ok += 1,
-                    Ok(ResponseStatus::Failure) => {
-                        entry.errors += 1;
-                        // One line per rejection, before the tally decides
-                        // the rollback: the worker message is already
-                        // redacted on its side, so it is safe to relay.
-                        warn!(
-                            "worker {} rejected replay entry {}: {}",
-                            worker_id, request_index, message.message
-                        );
-                    }
-                    // Processing is not terminal, an undecodable status is
-                    // reported by the inner gatherer.
-                    Ok(ResponseStatus::Processing) | Err(_) => {}
-                }
-            }
-            // Never reached for a response to a scattered request; an
-            // unattributable answer still counts fleet-wide below, it just
-            // cannot protect its entry from the rollback.
-            None => warn!("could not attribute a worker response to a replay entry"),
-        }
-        self.inner.on_message(server, client, worker_id, message);
-    }
 }
 
 pub fn worker_request(
@@ -5293,9 +5018,12 @@ impl GatheringTask for WorkerTask {
         // the same object may still be in flight, and then this revert waits
         // for it and runs after its own, newest first.
         let revert = should_rollback_fanout(timed_out, expected, ok, errors);
-        for unwound in settle_rollback(server, self.rollback_ticket, self.rollback.as_ref(), revert)
+        for unwound in
+            server
+                .rollbacks
+                .settle_order(self.rollback_ticket, self.rollback.as_ref(), revert)
         {
-            let note = deferral_note(&unwound);
+            let note = unwound.note();
             match server.state.dispatch(&unwound.inverse) {
                 // Counts only, never request content: a `RequestHttpFrontend`
                 // rendering carries the operator-supplied hostname.
@@ -6309,7 +6037,7 @@ impl GatheringTask for LoadStateTask {
         // main process does not keep — and `SaveState` does not re-persist — an
         // entry the whole fleet refused. Runs before `update_counts` so the
         // frontend/backend gauges reflect the reverted state.
-        let reverted = gatherer.revert_unacknowledged(server, timed_out);
+        let reverted = revert_unacknowledged(server, &gatherer, timed_out);
         server.update_counts();
         // A timeout is a failure, never a success: entries were left
         // unacknowledged, and the reverts above already assume as much.
@@ -7451,95 +7179,6 @@ mod mutating_verb_policy_tests {
             "SetMetricDetail is an observability knob, not a state transition; \
              keeping it out of is_mutating_verb prevents RELOADING flap on lease renewal"
         );
-    }
-}
-
-#[cfg(test)]
-mod rollback_predicate_tests {
-    //! sozu#1314: the sozu#1301 rollback safety-net must also fire when the
-    //! scatter TIMES OUT with zero worker acknowledgements — a worker that
-    //! panics answers nothing at all, so `errors` alone never proves the
-    //! fleet refused the change.
-    //!
-    //! `WorkerTask::on_finish` needs a real `&mut Server` and the timeout
-    //! itself lives in the event loop, so the guarantee is composed of two
-    //! locked properties: `handle_finishing_task_forwards_timed_out_flag`
-    //! (crates/bin/src/command/server.rs) pins the propagation of `timed_out` down
-    //! to `on_finish`, and the exhaustive cases below pin the decision the
-    //! flag feeds. Same pattern as sozu#1301, where only `compute_rollback`
-    //! is unit-tested.
-    //!
-    //! To SEE THESE RED (regression proof): restore the pre-fix body of
-    //! [`super::should_rollback_fanout`],
-    //! `!timed_out && expected > 0 && ok == 0 && errors > 0` — the two
-    //! rolls-back-on-timeout expectations below then fail.
-    use super::should_rollback_fanout;
-
-    #[test]
-    fn unanimous_rejection_still_rolls_back() {
-        // sozu#1301, unchanged: every scattered worker answered Failure.
-        assert!(
-            should_rollback_fanout(false, 3, 0, 3),
-            "a unanimous rejection must still revert the main-process commit"
-        );
-    }
-
-    #[test]
-    fn timeout_with_no_answer_at_all_rolls_back() {
-        // The incident shape: a single worker panics on the malformed
-        // hostname, produces no synthetic Failure and no expected_responses
-        // decrement, and the task ends through the timeout path.
-        assert!(
-            should_rollback_fanout(true, 1, 0, 0),
-            "a scatter that timed out with zero answers must revert the commit"
-        );
-    }
-
-    #[test]
-    fn timeout_with_only_failures_rolls_back() {
-        // The rolling-upgrade shape of sozu#1314: the patched workers answer
-        // Failure, the unpatched one panics and stays silent until timeout.
-        assert!(
-            should_rollback_fanout(true, 3, 0, 2),
-            "a timeout whose received answers are all failures must revert the commit"
-        );
-    }
-
-    #[test]
-    fn any_acknowledgement_prevents_a_rollback() {
-        // `ok == 0` is the safety bound: an entry at least one worker applied
-        // is never reverted, timeout or not — reverting it would diverge the
-        // main process from the workers that accepted it.
-        for (timed_out, expected, ok, errors) in
-            [(false, 3, 1, 2), (true, 3, 1, 0), (true, 3, 1, 2)]
-        {
-            assert!(
-                !should_rollback_fanout(timed_out, expected, ok, errors),
-                "an entry acknowledged by a worker must never be rolled back \
-                 (timed_out={timed_out}, expected={expected}, ok={ok}, errors={errors})"
-            );
-        }
-    }
-
-    #[test]
-    fn a_clean_fanout_never_rolls_back() {
-        assert!(
-            !should_rollback_fanout(false, 3, 0, 0),
-            "a fan-out that neither failed nor timed out must not be reverted"
-        );
-    }
-
-    #[test]
-    fn a_local_only_fanout_never_rolls_back() {
-        // expected == 0 means nothing was scattered; there is no fleet verdict
-        // to act on. Unreachable through the timeout path anyway (has_finished
-        // is true at 0 >= 0), but the predicate stays safe on its own.
-        for timed_out in [false, true] {
-            assert!(
-                !should_rollback_fanout(timed_out, 0, 0, 0),
-                "a local-only fan-out must not be reverted (timed_out={timed_out})"
-            );
-        }
     }
 }
 

@@ -440,7 +440,7 @@ instance, and at each start when the file was its `saved_state`.
 
 `load_state` and `load_static_config` are the two BULK apply paths: they
 scatter hundreds of independent entries onto ONE `GatheringTask`. Both
-gather through `PerEntryGatherer` (`requests.rs`), which keeps the
+gather through `PerEntryGatherer` (`rollback.rs`), which keeps the
 fleet-wide `DefaultGatherer` tally AND a per-entry breakdown keyed by the
 scatter `request_id` embedded in every per-worker request id
 (`{worker_id}-{task_id}-{request_id}`, parsed by
@@ -496,7 +496,7 @@ the inverse that undoes it sharing one key. Every order registers with
 `RollbackLedger::owe` when the state accepts it (`worker_request`,
 `apply_saved_entry`, `load_static_config`) and settles with
 `RollbackLedger::settle` when its fan-out ends, reverted or kept
-(`WorkerTask::on_finish`, `PerEntryGatherer::revert_unacknowledged`). `settle`
+(`WorkerTask::on_finish`, `PerEntryGatherer::settle`). `settle`
 walks the stack from the newest order: a revert waits while a newer order on
 its object is still in flight, then runs newest first behind it; an order that
 a worker acknowledged supersedes every older revert on its object, which is

@@ -15457,8 +15457,9 @@ mod tests {
     /// other frontend in the bucket alone. This is the mirror
     /// `remove_tcp_frontend` has always had for its own (address, sni, alpn)
     /// key, and it is what makes `RemoveUdpFrontend` a true inverse of
-    /// `AddUdpFrontend` for `compute_rollback` (`crates/bin/src/command/requests.rs`,
-    /// `a_udp_frontend_add_inverts_to_its_exact_removal`).
+    /// `AddUdpFrontend` for `compute_rollback` (`crates/bin/src/command/rollback.rs`,
+    /// pinned by `a_udp_frontend_add_inverts_to_its_exact_removal` in
+    /// `crates/bin/src/command/requests.rs`).
     ///
     /// The tags are part of the key in BOTH directions, so a remove carrying
     /// no tags does not clear a tagged frontend — the observable semantics

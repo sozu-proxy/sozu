@@ -637,6 +637,22 @@ impl TaskTable {
         }
     }
 
+    /// Hand the claim `ticket` to the gatherer of the queued task `task_id`, for
+    /// the entry `request_id` it just scattered. Returns whether it owns the
+    /// claim now.
+    pub(super) fn adopt_rollback_ticket(
+        &mut self,
+        task_id: TaskId,
+        request_id: usize,
+        ticket: RollbackTicket,
+    ) -> bool {
+        self.queued_tasks.get_mut(&task_id).is_some_and(|task| {
+            task.job
+                .get_gatherer()
+                .adopt_rollback_ticket(request_id, ticket)
+        })
+    }
+
     /// Drop a queued task without ending it, together with its routes. Also
     /// retire the routes of an active task its caller has already removed.
     /// Returns the rollback claims the task gives up.

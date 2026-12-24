@@ -653,6 +653,8 @@ impl CommandHub {
             }
         }
         self.server.task_table.end_sweep(waiting);
+        #[cfg(debug_assertions)]
+        self.server.rollbacks.check_invariants();
         self.finish_stop();
         // The one place the tasks that stay alive are all in sight, the ones
         // that just chained included: a worker is upgrading exactly while one
@@ -2918,16 +2920,10 @@ impl Server {
         request_id: usize,
         ticket: RollbackTicket,
     ) {
-        let adopted = self
+        if !self
             .task_table
-            .queued_tasks
-            .get_mut(&task_id)
-            .is_some_and(|task| {
-                task.job
-                    .get_gatherer()
-                    .adopt_rollback_ticket(request_id, ticket)
-            });
-        if !adopted {
+            .adopt_rollback_ticket(task_id, request_id, ticket)
+        {
             self.rollbacks.settle(ticket, false);
         }
     }
@@ -7584,8 +7580,8 @@ pub(super) mod tests {
     /// This is the propagation half of the sozu#1314 guarantee: a panicking
     /// worker emits no response and no `expected_responses` decrement, so the
     /// timeout path is the only way its rejection ever reaches
-    /// `should_rollback_fanout` (crates/bin/src/command/requests.rs), whose decision
-    /// table is pinned by `rollback_predicate_tests`.
+    /// `should_rollback_fanout` (crates/bin/src/command/rollback.rs), whose decision
+    /// table is pinned by `rollback::predicate_tests`.
     #[test]
     fn handle_finishing_task_forwards_timed_out_flag() {
         use std::cell::Cell;
@@ -11496,7 +11492,7 @@ pub(super) mod tests {
     ///
     /// TO SEE THIS RED: in `WorkerTask::on_finish`
     /// (`crates/bin/src/command/requests.rs`) pass `None` instead of
-    /// `self.rollback_ticket` to `settle_rollback`, so that every task
+    /// `self.rollback_ticket` to `RollbackLedger::settle_order`, so that every task
     /// dispatches its own inverse as soon as it ends unacknowledged, as before
     /// the ledger: the final assertion finds
     /// `0.0.0.0:8080;stacked.example.com;P/` in `ConfigState::http_fronts`.
