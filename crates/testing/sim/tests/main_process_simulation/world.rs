@@ -30,7 +30,7 @@ use crate::{
         Event, Host, LAUNCH_PACE, LONGEST_PAUSE, LOOK_PACE, Machine, Sleep, Stage, TICK,
         is_inheritable,
     },
-    objects::{active_listeners, assert_same, clusters, hashes, label, object, whole},
+    objects::{active_listeners, assert_same, clusters, hashes, label, object, rules, whole},
     worker::{Exit, read_all},
 };
 
@@ -764,6 +764,11 @@ impl World {
         }
         let expected = &self.history.state;
         assert_same("the saved state", expected, &saved, &BTreeSet::new());
+        assert_eq!(
+            rules(&saved),
+            rules(expected),
+            "the order of the saved rules"
+        );
     }
 
     /// The main process stays although it was told to stop, if a worker has not ended
@@ -1146,6 +1151,7 @@ impl World {
         if std::mem::take(&mut self.has_moved) {
             let (expected, actual) = (&self.history.state, &self.hub.state);
             assert_same("the main process", expected, actual, &BTreeSet::new());
+            assert_eq!(rules(actual), rules(expected), "the order of the rules");
         }
         assert_ne!(self.hub.run_state, ServerState::Stopping, "it stops");
         for (id, client) in &self.clients {

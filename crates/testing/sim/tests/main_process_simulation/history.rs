@@ -15,9 +15,9 @@ use sozu_command_lib::{
 };
 
 use crate::{
-    EXPIRED, HELD_BACK, MIXED, REFUSED_BY_ALL, SUPERSEDED,
+    BACK_IN_PLACE, EXPIRED, HELD_BACK, MIXED, REFUSED_BY_ALL, SUPERSEDED,
     machine::{Event, Machine},
-    objects::{Undo, are_alike, label, object, subject, touched},
+    objects::{Undo, are_alike, label, object, rules, subject, touched},
 };
 
 /// The task that waits for the workers to stop, then for the end of their processes.
@@ -358,7 +358,14 @@ impl History {
             }
         }
         if undone(&self.entries) > undone_before {
+            let before = rules(&self.state);
             self.replay();
+            let after = rules(&self.state);
+            let mut from_the_first_back = after.iter().skip_while(|rule| before.contains(rule));
+            sometimes!(
+                from_the_first_back.any(|rule| before.contains(rule)),
+                BACK_IN_PLACE
+            );
         }
         has_moved
     }

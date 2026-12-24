@@ -11,7 +11,8 @@
 //!    worker did it, and said so before the main process gave up, and only then. The
 //!    counts and the contents that come with it are those of the workers.
 //! 3. A change that no worker accepted is undone, the newest one of an object first,
-//!    and also on the workers that started with it. One that a worker accepted stays.
+//!    and also on the workers that started with it. One that a worker accepted stays. A
+//!    frontend that comes back takes its place among the rules again.
 //! 4. A worker gets the orders in the order in which they were accepted. The main
 //!    process waits for the answers that are due, and for no other one.
 //! 5. It sleeps when it has nothing left to do, and wakes up for its next deadline at
@@ -91,6 +92,7 @@ const MIXED: &str = "one worker accepts a change that another refuses";
 const EXPIRED: &str = "an order ends at its deadline";
 const HELD_BACK: &str = "a change is undone only after a newer one on the same object";
 const SUPERSEDED: &str = "a change stays because a newer one on the same object was accepted";
+const BACK_IN_PLACE: &str = "a frontend comes back ahead of another one";
 const UNDONE_LATE: &str = "a worker got from the main process a change that nobody accepts";
 const NEVER_ANSWERED: &str = "the main process waits for a worker until this one leaves";
 const UPGRADED: &str = "a worker is replaced on order";
@@ -244,6 +246,7 @@ impl Model for World {
             EXPIRED,
             HELD_BACK,
             SUPERSEDED,
+            BACK_IN_PLACE,
             UNDONE_LATE,
             NEVER_ANSWERED,
             UPGRADED,
