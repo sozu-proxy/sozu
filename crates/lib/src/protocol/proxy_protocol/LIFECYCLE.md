@@ -94,6 +94,13 @@ context macros (`log_context!` in each module: `expect.rs`,
 `relay.rs`, `send.rs`) so a session is grep-correlatable across the
 PROXY phase and the downstream protocol.
 
+None of them needs a socket. Each takes its connections as any `Transport`
+(`crates/lib/src/transport.rs`), which is what an accepted `TcpStream` is and what a
+connection held in memory can be, so a test or a simulator decides where a
+header is cut (`a_header_read_in_memory_leaves_the_payload_unread`,
+`a_header_relayed_in_memory_leaves_the_payload_for_the_pipe`,
+`a_connection_held_in_memory_is_announced_in_small_writes`).
+
 A fourth piece sits in front of them and is not a `SessionState`:
 `ProxySourceGate` (`crates/lib/src/protocol/proxy_protocol/source.rs`), the
 accept-time filter of a listener that names its
@@ -107,7 +114,7 @@ for it. See §4, rule 7.
 
 ### 2.1 `ExpectProxyProtocol`
 
-- Type: `ExpectProxyProtocol<Front: SocketHandler>` (`expect.rs`).
+- Type: `ExpectProxyProtocol<Front: Transport>` (`expect.rs`).
 - Buffer: `frontend_buffer: [u8; 232]` — Sōzu's accepted v2-header capacity
   (enough for the Unix-socket family, which carries 2 × 108 bytes of address
   plus header overhead). It is hard-bounded to defend against a malicious peer
@@ -169,7 +176,7 @@ for it. See §4, rule 7.
 
 ### 2.2 `RelayProxyProtocol`
 
-- Type: `RelayProxyProtocol<Front: SocketHandler>` (`relay.rs`).
+- Type: `RelayProxyProtocol<S: Transport>` (`relay.rs`), `S` on both sides.
 - Used when Sōzu sits between two PROXY-aware peers: read the inbound
   header, then write those exact bytes (and only those bytes) to the
   backend before any user-payload byte.
@@ -193,7 +200,7 @@ for it. See §4, rule 7.
   (`crates/lib/src/tcp.rs`).
 - Entry points: `RelayProxyProtocol::readable` (`relay.rs`) feeds the parser; on a complete
   parse it flips `frontend_readiness.interest` to drop READABLE and arms
-  the backend WRITABLE bit (`relay.rs:163-164`). It then records
+  the backend WRITABLE bit. It then records
   `header_size` and consumes **nothing**: those buffered bytes are the only
   copy of the header, since this state never re-serializes `addresses`.
   `RelayProxyProtocol::back_writable` (`relay.rs`) drains exactly the first `header_size`
@@ -231,7 +238,7 @@ for it. See §4, rule 7.
     dispatch loop, so the worker burns 100% CPU with its event loop
     starved.
   - A zero-length **read** in `readable` drops the frontend READABLE event,
-    as `expect.rs:182` does. `tcp_socket_read` returns
+    as `ExpectProxyProtocol::readable` does. `tcp_socket_read` returns
     `(0, SocketResult::Continue)` for an empty slice, which is what
     `space()` yields once the buffer is full, so without the guard a client
     that declares a large `len` and stalls has `ready_inner` re-enter until
@@ -288,13 +295,13 @@ for it. See §4, rule 7.
 
 ### 2.3 `SendProxyProtocol`
 
-- Type: `SendProxyProtocol<Front: SocketHandler>` (`send.rs`).
+- Type: `SendProxyProtocol<S: Transport>` (`send.rs`), `S` on both sides.
 - Used when the front-end accepted a non-PROXY connection but the
   downstream backend expects PROXY-v2. Sōzu synthesises a header from the
-  TCP peer pair captured on the frontend socket
-  (`peer_addr` / `local_addr` at `send.rs:118-120`).
+  TCP peer pair that the frontend connection answers
+  (`Transport::peer_addr` / `Transport::local_addr`).
 - Entry point: `SendProxyProtocol::back_writable` (`send.rs`). On first call it builds the
-  header lazily (`send.rs:117-140`). The drain loop (`send.rs:145-192`)
+  header lazily. Its drain loop
   writes until the cursor reaches `header.len()` and returns
   `SessionResult::Upgrade`; partial writes set `WouldBlock` and yield to
   the event loop.
@@ -371,20 +378,20 @@ The PROXY-protocol surface is the very first byte path on a new connection,
 which makes it an attractive target. These rules are load-bearing.
 
 1. **Bounded buffers, no growth.** `ExpectProxyProtocol::frontend_buffer`
-   is a stack-sized `[u8; 232]` (`expect.rs:35/90`) — Sōzu's accepted v2-header
+   is a stack-sized `[u8; MAX_HEADER_LEN]`, 232 bytes — Sōzu's accepted v2-header
    capacity. There is no growable backing — a peer that floods bytes
-   without a valid header fails the v2 signature parse
-   (`expect.rs:283-292`) and is closed, and a prelude declaring more than
-   232 bytes trips the oversized-header branch (`expect.rs:247-257`) before
-   any further read.
+   without a valid header fails the v2 signature parse of
+   `ExpectProxyProtocol::readable` and is closed, and a prelude declaring more
+   than 232 bytes trips its oversized-header branch before any further read.
 2. **TCP healthchecks bypass the protocol.** Upstream LBs probe backends
-   with bare TCP (SYN/ACK/FIN) and never send `send-proxy`. The fast-close
-   branch in `expect.rs:200-212` handles that gracefully — without it,
+   with bare TCP (SYN/ACK/FIN) and never send `send-proxy`. The branch of
+   `ExpectProxyProtocol::readable` that closes on an end of stream before any
+   byte handles that gracefully — without it,
    every healthcheck would idle for the full `request_timeout`. Do not
    "fix" that branch without measuring against an HAProxy mesh.
 3. **`MAX_LOOP_ITERATIONS` ceiling.** All three modules import
    `MAX_LOOP_ITERATIONS` from `sozu_command::config`
-   (e.g. `expect.rs:15`); any drain or read loop must respect it so a
+   (`crates/command/src/config.rs`); any drain or read loop must respect it so a
    misbehaving peer cannot starve the single-threaded event loop.
 4. **Error counters on every reject.** In the three PROXY states of §2,
    every `Close` path that rejects a header (a parse error, an oversized
@@ -402,7 +409,8 @@ which makes it an attractive target. These rules are load-bearing.
    security-sensitive areas list, the proxy-protocol path must convert
    parse errors / partial reads / oversized headers into
    `SessionResult::Close` plus a metric and a contextual log line. New
-   error paths follow the existing pattern (see `expect.rs:283-292`).
+   error paths follow the existing pattern (see the parse-error arm of
+   `ExpectProxyProtocol::readable`).
 6. **`HeaderV1` is dead weight.** Per the `header.rs:47` comment the v1
    variant is never produced or consumed; tests are commented out
    (`header.rs:110-141`). Removing it is a documented follow-up — until

@@ -1,0 +1,745 @@
+//! The connection under a protocol state machine, without the runtime around it.
+//!
+//! [`SocketHandler`] hands out the `TcpStream` that the event loop registers. A
+//! state machine that asks for one can only run on a socket of the kernel.
+//! [`Transport`] is what such a state machine needs: the bytes, how a read or a
+//! write ended, and a few questions about the connection. Every
+//! [`SocketHandler`] is one, so production code changes nothing but the bound it
+//! writes. A connection held in memory can be one too, and then it decides when a
+//! read is short, when a write is refused and when the peer goes away.
+//!
+//! The two traits share their method names, so that code can move from one to the
+//! other as it is. They live in two modules because a concrete socket has both:
+//! a file that imports only one never has to say which it means.
+
+use std::{
+    io::{self, ErrorKind, IoSlice, Read, Write},
+    net::{Shutdown, SocketAddr},
+    time::Duration,
+};
+
+use socket2::SockRef;
+
+use crate::socket::{
+    SocketHandler, SocketResult, TransportProtocol, plain_socket_read, plain_socket_write,
+    plain_socket_write_vectored, stats::socket_rtt,
+};
+
+/// One connection, as a protocol state machine sees it.
+///
+/// # Events
+///
+/// No call waits. What a call cannot do now, an event announces later, and each
+/// event comes **once**, when the connection changes (epoll's edge trigger). An
+/// implementation and the state machine above it share this rule:
+///
+/// - [`SocketResult::WouldBlock`] uses up what was announced. What arrives after
+///   the call (bytes, room, the end of the stream) comes with a new event.
+/// - [`SocketResult::Continue`] does not. No event will repeat what is still
+///   there, and the state machine has to remember that it can go on.
+/// - What an event already announced is not announced again, even when a call
+///   stopped before it. The last bytes and the end of the stream often come in
+///   one event, readable and hang-up together. The read that takes the bytes is
+///   short and answers `WouldBlock`, and only a further read sees `Closed`: the
+///   state machine makes it because it remembers the hang-up.
+///
+/// # TLS
+///
+/// `socket_*` moves the bytes of the application. [`Self::raw_read`],
+/// [`Self::raw_write`] and [`Self::peek`] move those of the socket, which are
+/// records once TLS has begun.
+///
+/// # Example
+///
+/// What is written to this connection comes back. It is no [`SocketHandler`], and
+/// it names no socket.
+///
+/// ```
+/// use std::{
+///     io::{self, ErrorKind, IoSlice, Read, Write},
+///     net::{Shutdown, SocketAddr},
+/// };
+///
+/// use sozu_lib::{
+///     socket::{SocketResult, TransportProtocol},
+///     transport::{self, Transport},
+/// };
+///
+/// /// What was written, and not read yet.
+/// #[derive(Default)]
+/// struct Echo(Vec<u8>);
+///
+/// impl Read for Echo {
+///     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+///         let size = self.peek(buf)?;
+///         self.0.drain(..size);
+///         Ok(size)
+///     }
+/// }
+///
+/// impl Transport for Echo {
+///     fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
+///         transport::read_stream(self, buf)
+///     }
+///     fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+///         transport::write_stream(&mut self.0, buf)
+///     }
+///     fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
+///         transport::write_stream_vectored(&mut self.0, bufs)
+///     }
+///     fn protocol(&self) -> TransportProtocol {
+///         TransportProtocol::Tcp
+///     }
+///     fn peer_addr(&self) -> Option<SocketAddr> {
+///         None
+///     }
+///     fn local_addr(&self) -> Option<SocketAddr> {
+///         None
+///     }
+///     fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+///         self.read(buf)
+///     }
+///     fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+///         self.0.write(buf)
+///     }
+///     fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+///         if self.0.is_empty() {
+///             return Err(ErrorKind::WouldBlock.into());
+///         }
+///         self.0.as_slice().read(buf)
+///     }
+///     fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
+///         Ok(())
+///     }
+///     fn connect_outcome(&self) -> io::Result<bool> {
+///         Ok(true)
+///     }
+///     fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+///         Ok(())
+///     }
+/// }
+///
+/// let mut echo = Echo::default();
+/// assert_eq!(echo.socket_write(b"hello"), (5, SocketResult::Continue));
+/// let mut buf = [0; 8];
+/// assert_eq!(echo.socket_read(&mut buf), (5, SocketResult::WouldBlock));
+/// assert_eq!(&buf[..5], b"hello");
+/// ```
+pub trait Transport {
+    /// Read what has arrived into `buf`. The answer says how many bytes, and how
+    /// the read ended:
+    ///
+    /// - `Continue`: `buf` is full, and more bytes may be there already;
+    /// - `WouldBlock`: nothing is left to read, after some bytes or none;
+    /// - `Closed`: the peer ended its stream or reset the connection. Bytes that
+    ///   come with it are the last ones, and no later read brings any;
+    /// - `Error`: the connection failed, and the session has to end.
+    ///
+    /// An empty `buf` answers `(0, Continue)`, which says nothing about the peer.
+    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult);
+
+    /// Hand `buf` over to be sent. The answer says how many bytes were taken,
+    /// always the first ones, and why no more:
+    ///
+    /// - `Continue`: all of them were taken;
+    /// - `WouldBlock`: there is no room for more now. The caller keeps what was
+    ///   not taken. Under TLS everything may have been taken, see
+    ///   [`Self::socket_wants_write`];
+    /// - `Closed`: the peer is gone, and nothing more can reach it;
+    /// - `Error`: the connection failed, and the session has to end.
+    ///
+    /// Bytes that were taken are never to be written again. An empty `buf` sends
+    /// what [`Self::socket_wants_write`] tells is still held.
+    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult);
+
+    /// [`Self::socket_write`] for several slices at once, in the order they are
+    /// given. Unlike there, `Continue` may come before all the bytes were taken:
+    /// the caller writes the rest, and stops at `WouldBlock`.
+    fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult);
+
+    /// Whether bytes that were taken are still held on this side, not handed to
+    /// the kernel: the records of a TLS connection. They are not on their way to
+    /// the peer, and only another write sends them, an empty one included.
+    fn socket_wants_write(&self) -> bool {
+        false
+    }
+
+    /// Queue the end of the outgoing stream behind the bytes already taken: the
+    /// `close_notify` of TLS. The connection itself stays open. To be called once.
+    fn socket_close(&mut self) {}
+
+    /// [`Self::socket_write`], then [`Self::socket_close`] when all of `buf` was
+    /// taken. A caller that is told less writes the rest first, so the end never
+    /// overtakes the last bytes.
+    fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        let (size, status) = self.socket_write(buf);
+        if size == buf.len() {
+            self.socket_close();
+        }
+        (size, status)
+    }
+
+    /// The protocol the bytes travel in: plain TCP, or a version of TLS.
+    fn protocol(&self) -> TransportProtocol;
+
+    /// The address of the peer, as the session knows it: the one recorded when
+    /// the session began if there is one, which a reset does not take away and a
+    /// PROXY protocol header can set, or else the one of the connection. `None`
+    /// when neither is known.
+    fn peer_addr(&self) -> Option<SocketAddr>;
+
+    /// The address of this side of the connection, the one the peer reached.
+    fn local_addr(&self) -> Option<SocketAddr>;
+
+    /// One read of the socket, below any TLS. `Ok(0)` is the end of the stream,
+    /// and `ErrorKind::WouldBlock` that nothing is there now. For a session that
+    /// is closing, and drops what the peer still sends.
+    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// One write to the socket, below any TLS. It may take less than `buf`, and
+    /// `ErrorKind::WouldBlock` says that there is no room now. For a PROXY
+    /// protocol header, which goes before everything else.
+    fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize>;
+
+    /// [`Self::raw_read`], but the bytes stay there for the next read.
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// Close one side of the connection, or both. With `Shutdown::Write` the peer
+    /// still receives everything the socket took, and then the end of the stream.
+    fn shutdown(&self, how: Shutdown) -> io::Result<()>;
+
+    /// How the connect that started this connection ended: `Ok(true)` when the
+    /// peer accepted, `Err` with the reason when it failed, and `Ok(false)` while
+    /// it is in progress. To be asked on an event, which may come before the end.
+    /// The reason is given once: a second call has none left and answers
+    /// `Ok(false)`.
+    fn connect_outcome(&self) -> io::Result<bool>;
+
+    /// Send small writes at once instead of grouping them (`TCP_NODELAY`).
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()>;
+
+    /// The round-trip time that was measured on the connection, `None` when
+    /// nothing measures it. For the access log.
+    fn rtt(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The descriptor that `splice(2)` can move bytes from and to. A pipe whose
+    /// frontend has none moves them through its buffers. Its backend must have one
+    /// when its frontend does.
+    #[cfg(all(target_os = "linux", feature = "splice"))]
+    fn descriptor(&self) -> Option<&dyn std::os::fd::AsRawFd> {
+        None
+    }
+}
+
+impl<S: SocketHandler> Transport for S {
+    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
+        SocketHandler::socket_read(self, buf)
+    }
+
+    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        SocketHandler::socket_write(self, buf)
+    }
+
+    fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
+        SocketHandler::socket_write_vectored(self, bufs)
+    }
+
+    fn socket_wants_write(&self) -> bool {
+        SocketHandler::socket_wants_write(self)
+    }
+
+    fn socket_close(&mut self) {
+        SocketHandler::socket_close(self)
+    }
+
+    fn socket_write_then_close(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        SocketHandler::socket_write_then_close(self, buf)
+    }
+
+    fn protocol(&self) -> TransportProtocol {
+        SocketHandler::protocol(self)
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        SocketHandler::peer_addr(self)
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.socket_ref().local_addr().ok()
+    }
+
+    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket_mut().read(buf)
+    }
+
+    fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket_mut().write(buf)
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket_ref().peek(buf)
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        self.socket_ref().shutdown(how)
+    }
+
+    fn connect_outcome(&self) -> io::Result<bool> {
+        // The kernel leaves the reason of a failed connect in `SO_ERROR`. An empty
+        // one proves nothing alone: the connect may still be in progress, and only
+        // then the socket has no peer.
+        if let Some(error) = self.socket_ref().take_error()? {
+            return Err(error);
+        }
+        // `socket2` rather than `TcpStream::peer_addr`, which refuses the AF_UNIX
+        // address of a backend reached through its `unix_path`
+        // (`connect_backend`, `crates/lib/src/backends.rs`).
+        match SockRef::from(self.socket_ref()).peer_addr() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotConnected => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        self.socket_ref().set_nodelay(nodelay)
+    }
+
+    fn rtt(&self) -> Option<Duration> {
+        socket_rtt(self.socket_ref())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "splice"))]
+    fn descriptor(&self) -> Option<&dyn std::os::fd::AsRawFd> {
+        Some(self.socket_ref())
+    }
+}
+
+/// [`Transport::socket_read`] for a plain connection whose bytes come from
+/// `stream`, which reads like a non-blocking socket. It is the same single read,
+/// and the same reading of its errors, as for a `TcpStream`, less the log line:
+/// `stream` has no address to name in it.
+pub fn read_stream<R: Read>(stream: &mut R, buf: &mut [u8]) -> (usize, SocketResult) {
+    let (size, result, _) = plain_socket_read(stream, buf);
+    (size, result)
+}
+
+/// [`Transport::socket_write`], as [`read_stream`] is [`Transport::socket_read`].
+pub fn write_stream<W: Write>(stream: &mut W, buf: &[u8]) -> (usize, SocketResult) {
+    let (size, result, _) = plain_socket_write(stream, buf);
+    (size, result)
+}
+
+/// [`Transport::socket_write_vectored`], as [`read_stream`] is
+/// [`Transport::socket_read`].
+pub fn write_stream_vectored<W: Write>(stream: &mut W, bufs: &[IoSlice]) -> (usize, SocketResult) {
+    let (size, result, _) = plain_socket_write_vectored(stream, bufs);
+    (size, result)
+}
+
+/// A connection held in memory, for the tests of the state machines above it. The
+/// test plays the network and the peer: it puts there what arrives, says how much
+/// room there is, and raises the events.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct MemoryTransport {
+    /// What arrived, and is not read yet.
+    pub(crate) arrived: Vec<u8>,
+    /// Whether the peer ended its stream, behind what arrived.
+    pub(crate) ended: bool,
+    /// How many more bytes a write can take.
+    pub(crate) room: usize,
+    /// What was written to the peer.
+    pub(crate) sent: Vec<u8>,
+    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) local: Option<SocketAddr>,
+}
+
+#[cfg(test)]
+impl Read for MemoryTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let size = self.peek(buf)?;
+        self.arrived.drain(..size);
+        Ok(size)
+    }
+}
+
+#[cfg(test)]
+impl Write for MemoryTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.room == 0 && !buf.is_empty() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let size = buf.len().min(self.room);
+        self.sent.extend_from_slice(&buf[..size]);
+        self.room -= size;
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Transport for MemoryTransport {
+    fn socket_read(&mut self, buf: &mut [u8]) -> (usize, SocketResult) {
+        read_stream(self, buf)
+    }
+
+    fn socket_write(&mut self, buf: &[u8]) -> (usize, SocketResult) {
+        write_stream(self, buf)
+    }
+
+    fn socket_write_vectored(&mut self, bufs: &[IoSlice]) -> (usize, SocketResult) {
+        write_stream_vectored(self, bufs)
+    }
+
+    fn protocol(&self) -> TransportProtocol {
+        TransportProtocol::Tcp
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.local
+    }
+
+    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
+    }
+
+    fn raw_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write(buf)
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.arrived.is_empty() && !self.ended {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.arrived.as_slice().read(buf)
+    }
+
+    fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn connect_outcome(&self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What every [`SocketHandler`] answers through [`Transport`], on real sockets.
+/// The tests see a socket through the trait alone (`impl Transport`), as a state
+/// machine does: on a `TcpStream` itself, its own `peek` or `shutdown` would
+/// answer instead.
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream},
+        os::fd::AsRawFd,
+        time::Instant,
+    };
+
+    use mio::net::TcpStream;
+    use rusty_ulid::Ulid;
+
+    use super::{
+        Duration, ErrorKind, IoSlice, Read, Shutdown, SocketAddr, SocketResult, Transport,
+        TransportProtocol, Write, io,
+    };
+    use crate::{
+        backends::connect_backend,
+        socket::{FrontRustls, RecvMemory, rustls_read_tests::handshaken_pair},
+    };
+
+    fn seen_as_a_transport(socket: impl crate::socket::SocketHandler) -> impl Transport {
+        socket
+    }
+
+    fn loopback_listener() -> (StdTcpListener, SocketAddr) {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+        let address = listener.local_addr().expect("the listener has an address");
+        (listener, address)
+    }
+
+    /// An accepted connection, and the peer at its other end. A read of the peer
+    /// that waits 5 s fails, so bytes that never come fail the test.
+    fn accepted_pair() -> (TcpStream, StdTcpStream) {
+        let (listener, address) = loopback_listener();
+        let peer = StdTcpStream::connect(address).expect("connect the peer");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let (accepted, _) = listener.accept().expect("accept the peer");
+        accepted
+            .set_nonblocking(true)
+            .expect("mio wants a socket that does not block");
+        (TcpStream::from_std(accepted), peer)
+    }
+
+    /// Repeat `attempt` while `pending` holds for its answer, 5 s at most: what
+    /// one side of the loopback does takes a moment to reach the other.
+    fn settled<T>(mut attempt: impl FnMut() -> T, pending: impl Fn(&T) -> bool) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = attempt();
+            if !pending(&answer) || Instant::now() >= deadline {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn would_block(answer: &io::Result<usize>) -> bool {
+        matches!(answer, Err(error) if error.kind() == ErrorKind::WouldBlock)
+    }
+
+    fn in_progress(outcome: &io::Result<bool>) -> bool {
+        matches!(outcome, Ok(false))
+    }
+
+    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, make `peek`
+    /// answer `Ok(0)`, or `raw_write` answer `Ok(buf.len())` without writing.
+    #[test]
+    fn raw_calls_move_the_bytes_of_the_socket() {
+        let (stream, mut peer) = accepted_pair();
+        let mut socket = seen_as_a_transport(stream);
+        let mut buf = [0; 8];
+        assert!(would_block(&socket.raw_read(&mut buf)), "nothing arrived");
+        assert!(would_block(&socket.peek(&mut buf)), "nothing arrived");
+
+        peer.write_all(b"hello").expect("the peer writes");
+        let peeked = settled(|| socket.peek(&mut buf), would_block);
+        assert_eq!((peeked.expect("a peek"), &buf[..5]), (5, &b"hello"[..]));
+        buf.fill(0);
+        let read = socket.raw_read(&mut buf);
+        assert_eq!(
+            (read.expect("a read"), &buf[..5]),
+            (5, &b"hello"[..]),
+            "a peek leaves the bytes for the next read"
+        );
+
+        assert_eq!(socket.raw_write(b"world").expect("a write"), 5);
+        let mut received = [0; 5];
+        peer.read_exact(&mut received).expect("the peer reads");
+        assert_eq!(&received, b"world");
+
+        drop(peer);
+        let end = settled(|| socket.raw_read(&mut buf), would_block);
+        assert_eq!(end.expect("the end of the stream is no error"), 0);
+    }
+
+    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, make
+    /// `shutdown` answer `Ok(())` without closing anything.
+    #[test]
+    fn closing_the_write_side_ends_the_stream_behind_the_last_bytes() {
+        let (stream, mut peer) = accepted_pair();
+        let mut socket = seen_as_a_transport(stream);
+
+        assert_eq!(socket.socket_write(b"last"), (4, SocketResult::Continue));
+        socket.shutdown(Shutdown::Write).expect("a half close");
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received)
+            .expect("the stream must end behind the last bytes");
+        assert_eq!(received, b"last");
+
+        peer.write_all(b"still open").expect("the peer writes");
+        let mut buf = [0; 16];
+        let read = settled(|| socket.raw_read(&mut buf), would_block);
+        assert_eq!(read.expect("the read side stays open"), 10);
+    }
+
+    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, use
+    /// `TcpStream::peer_addr` in `connect_outcome`, which refuses the address of a
+    /// Unix socket.
+    #[test]
+    fn a_connect_is_established_over_tcp_and_over_a_unix_socket() {
+        let (_listener, address) = loopback_listener();
+        let path = std::env::temp_dir().join(format!("sozu-transport-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _unix_listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("bind a Unix listener");
+        for unix_path in [None, path.to_str()] {
+            let stream = connect_backend(address, unix_path).expect("start the connect");
+            let socket = seen_as_a_transport(stream);
+            let outcome = settled(|| socket.connect_outcome(), in_progress);
+            assert!(matches!(outcome, Ok(true)), "{unix_path:?}: {outcome:?}");
+        }
+        std::fs::remove_file(&path).expect("remove the Unix listener");
+    }
+
+    #[test]
+    fn a_connect_nobody_answers_is_in_progress() {
+        // A full accept queue drops the SYN, so the connect stays in progress.
+        let (listener, address) = loopback_listener();
+        // SAFETY: shrinks the backlog of a socket this test owns.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let mut queued = Vec::new();
+        while let Ok(stream) = StdTcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+            queued.push(stream);
+            assert!(queued.len() < 16, "the accept queue never filled");
+        }
+        let stream = TcpStream::connect(address).expect("start the connect");
+        let outcome = seen_as_a_transport(stream).connect_outcome();
+        assert!(in_progress(&outcome), "{outcome:?}");
+    }
+
+    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, drop the read
+    /// of `SO_ERROR` from `connect_outcome`: the failure then reads as a connect
+    /// in progress, which no later event ends.
+    #[test]
+    fn a_refused_connect_tells_its_reason_once() {
+        // The listener is gone when this returns, so its port refuses.
+        let (_, address) = loopback_listener();
+        // A loopback refusal may also be reported by `connect(2)` itself, and
+        // then there is no socket to ask.
+        let Ok(stream) = TcpStream::connect(address) else {
+            return;
+        };
+        let socket = seen_as_a_transport(stream);
+        let outcome = settled(|| socket.connect_outcome(), in_progress);
+        assert_eq!(
+            outcome.map_err(|error| error.kind()),
+            Err(ErrorKind::ConnectionRefused)
+        );
+        let again = socket.connect_outcome();
+        assert!(in_progress(&again), "asking takes the reason: {again:?}");
+    }
+
+    #[test]
+    fn a_socket_tells_its_addresses_its_delay_and_its_round_trip() {
+        let (stream, peer) = accepted_pair();
+        assert_eq!(
+            (
+                Transport::local_addr(&stream),
+                Transport::peer_addr(&stream)
+            ),
+            (peer.peer_addr().ok(), peer.local_addr().ok()),
+            "each side is the peer of the other"
+        );
+        assert_eq!(Transport::protocol(&stream), TransportProtocol::Tcp);
+        for nodelay in [true, false] {
+            Transport::set_nodelay(&stream, nodelay).expect("set TCP_NODELAY");
+            assert_eq!(stream.nodelay().expect("read TCP_NODELAY"), nodelay);
+        }
+        if cfg!(target_os = "linux") {
+            assert!(
+                Transport::rtt(&stream).is_some(),
+                "Linux measures the handshake"
+            );
+        }
+    }
+
+    /// A settled TLS connection whose peer is recorded as `peer`, the TLS client,
+    /// and the socket that the client writes to and reads from.
+    fn tls_front(peer: SocketAddr) -> (FrontRustls, rustls::ClientConnection, StdTcpStream) {
+        let (stream, client_socket) = accepted_pair();
+        let (session, client) = handshaken_pair();
+        let front = FrontRustls {
+            stream,
+            session,
+            peer_disconnected: false,
+            peer_reset: false,
+            tls_fatal: false,
+            session_ulid: Ulid::generate(),
+            configured_peer: Some(peer),
+            recv_memory: RecvMemory::default(),
+            bytes_sent: 0,
+        };
+        (front, client, client_socket)
+    }
+
+    /// The first byte of a TLS record that carries application data.
+    const APPLICATION_DATA: u8 = 0x17;
+
+    /// `socket_*` moves the plaintext of a TLS connection, and the raw calls move
+    /// its records.
+    #[test]
+    fn raw_calls_see_the_records_of_a_tls_connection() {
+        let recorded: SocketAddr = "192.0.2.1:4321".parse().expect("an address");
+        let (front, mut client, mut client_socket) = tls_front(recorded);
+        let mut front = seen_as_a_transport(front);
+        assert_eq!(front.protocol(), TransportProtocol::Tls1_3);
+        assert_eq!(front.peer_addr(), Some(recorded), "not the loopback one");
+
+        let mut seal = |plaintext: &[u8]| {
+            client
+                .writer()
+                .write_all(plaintext)
+                .expect("the client takes the plaintext");
+            client
+                .write_tls(&mut client_socket)
+                .expect("the client sends its record")
+        };
+        let mut buf = [0; 128];
+        let size = seal(b"plaintext");
+        let peeked = settled(|| front.peek(&mut buf), would_block).expect("a peek");
+        assert_eq!((peeked, buf[0]), (size, APPLICATION_DATA));
+        assert_eq!(front.socket_read(&mut buf), (9, SocketResult::WouldBlock));
+        assert_eq!(&buf[..9], b"plaintext");
+
+        let size = seal(b"dropped");
+        let read = settled(|| front.raw_read(&mut buf), would_block).expect("a read");
+        assert_eq!((read, buf[0]), (size, APPLICATION_DATA));
+
+        assert_eq!(front.raw_write(b"below TLS").expect("a write"), 9);
+        let mut received = [0; 9];
+        client_socket
+            .read_exact(&mut received)
+            .expect("the client's socket reads");
+        assert_eq!(&received, b"below TLS");
+    }
+
+    /// The end of a TLS stream goes through the trait: `socket_close` queues the
+    /// `close_notify`, `socket_wants_write` tells that it is held, an empty write
+    /// sends it, and `socket_write_then_close` sends it with the last bytes.
+    ///
+    /// To SEE THIS RED: in the implementation for `S: SocketHandler`, leave out
+    /// any of these three methods. The default body of `Transport` answers then,
+    /// which is the one of a plain connection.
+    #[test]
+    fn the_end_of_a_tls_stream_is_queued_told_and_sent() {
+        let address: SocketAddr = "192.0.2.1:4321".parse().expect("an address");
+        for (last, together) in [(&b""[..], false), (b"last bytes", true)] {
+            let (mut front, mut client, mut client_socket) = tls_front(address);
+            assert!(!Transport::socket_wants_write(&front));
+            if together {
+                assert_eq!(
+                    Transport::socket_write_then_close(&mut front, last),
+                    (last.len(), SocketResult::Continue)
+                );
+            } else {
+                Transport::socket_close(&mut front);
+                assert!(Transport::socket_wants_write(&front), "still held");
+                Transport::socket_write_vectored(&mut front, &[IoSlice::new(last)]);
+            }
+            assert!(!Transport::socket_wants_write(&front), "all sent");
+
+            let mut received = Vec::new();
+            loop {
+                client
+                    .read_tls(&mut client_socket)
+                    .expect("the end of the stream must reach the client");
+                let state = client.process_new_packets().expect("valid records");
+                let mut plaintext = vec![0; state.plaintext_bytes_to_read()];
+                client
+                    .reader()
+                    .read_exact(&mut plaintext)
+                    .expect("the plaintext rustls announced");
+                received.extend(plaintext);
+                if state.peer_has_closed() {
+                    break;
+                }
+            }
+            assert_eq!(received, last);
+        }
+    }
+}

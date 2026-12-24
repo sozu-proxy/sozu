@@ -743,6 +743,16 @@ and every assertion stayed exactly as written** — only the driver was rewritte
 That is the "swap the driver, keep the scenarios" promise each sub-machine
 extraction makes, and this is the first time it has been collected in full.
 
+**`Pipe`, the three PROXY protocol states and the ClientHello preread**
+(`crates/lib/src/protocol/pipe.rs`, `crates/lib/src/protocol/proxy_protocol/`,
+`crates/lib/src/protocol/tcp_preread/shell.rs`) keep the connection inside them, so they
+ask for less of it instead: any `Transport` (`crates/lib/src/transport.rs`) will do.
+Every `SocketHandler` is one, which costs production code nothing, and so is a
+connection held in memory, whose reads, room and events the harness decides. The
+trait's documentation is the contract such a connection has to keep, the
+edge-triggered events first. Their `splice(2)` twins are the exception: they move
+bytes between descriptors, so only real sockets test them.
+
 **Backend selection and backoff** take their time and randomness from the
 caller too (#1684), so a simulator that reaches them drives them from its own
 clock and seed. Every selection entry point takes `now`:

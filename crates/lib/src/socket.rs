@@ -283,7 +283,7 @@ fn log_socket_module_prefix(
 ///
 /// The returned error, when there is one, is a transport failure the caller
 /// logs with its socket context; the result is then [`SocketResult::Error`].
-fn plain_socket_read<R: Read>(
+pub(crate) fn plain_socket_read<R: Read>(
     stream: &mut R,
     buf: &mut [u8],
 ) -> (usize, SocketResult, Option<std::io::Error>) {
@@ -385,7 +385,7 @@ fn tcp_socket_read(
 /// [`tcp_socket_read`] does for [`plain_socket_read`]. Its counters are
 /// already bumped.
 #[derive(Debug)]
-enum PlainWriteFault {
+pub(crate) enum PlainWriteFault {
     /// The write loop ran [`MAX_LOOP_ITERATIONS`] times without settling.
     LoopLimit,
     /// The socket failed with something other than `WouldBlock`, a reset, a
@@ -423,7 +423,7 @@ fn plain_write_error(e: std::io::Error) -> (SocketResult, Option<PlainWriteFault
 /// so it must neither end the write as `WouldBlock`, which no edge would
 /// follow, nor as `Error`, which closes the session. The retry counts against
 /// [`MAX_LOOP_ITERATIONS`] like every other pass of the loop.
-fn plain_socket_write<W: Write>(
+pub(crate) fn plain_socket_write<W: Write>(
     stream: &mut W,
     buf: &[u8],
 ) -> (usize, SocketResult, Option<PlainWriteFault>) {
@@ -468,7 +468,7 @@ fn plain_socket_write<W: Write>(
 /// Body of [`tcp_socket_write_vectored`], generic over the transport so tests
 /// can script what each write answers. One `writev(2)`, retried at once when
 /// the kernel interrupts it (`EINTR`), as [`plain_socket_write`] retries.
-fn plain_socket_write_vectored<W: Write>(
+pub(crate) fn plain_socket_write_vectored<W: Write>(
     stream: &mut W,
     bufs: &[std::io::IoSlice],
 ) -> (usize, SocketResult, Option<PlainWriteFault>) {
@@ -3156,7 +3156,7 @@ pub(crate) mod rustls_read_tests {
     }
 
     /// A settled TLS 1.3 server session and the client that feeds it.
-    fn handshaken_pair() -> (ServerConnection, rustls::ClientConnection) {
+    pub(crate) fn handshaken_pair() -> (ServerConnection, rustls::ClientConnection) {
         let (mut server, mut client) = fresh_pair(Vec::new());
         for _ in 0..16 {
             if !client.is_handshaking() && !server.is_handshaking() && !client.wants_write() {

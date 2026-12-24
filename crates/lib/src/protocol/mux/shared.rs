@@ -1,7 +1,7 @@
 //! Helpers shared between the H1 and H2 multiplexers.
 //!
 //! Both protocol state machines have converged on a handful of small
-//! routines that operate on SocketHandler and StreamState in the same way.
+//! routines that operate on `Transport` and `StreamState` in the same way.
 //! Keeping them here prevents drift between the two write paths.
 //!
 //! That co-location is load-bearing for TLS close_notify ordering.
@@ -25,6 +25,7 @@ use mio::Token;
 use crate::{
     L7ListenerHandler, ListenerHandler, Readiness,
     socket::{SocketHandler, SocketResult},
+    transport::Transport,
 };
 
 use super::{Context, Endpoint, GlobalStreamId, Stream, memoized_rtt};
@@ -276,7 +277,7 @@ pub(super) fn h2_end_stream_decision(stream: &Stream) -> EndStreamAction {
 ///
 /// Returns `(tls_still_pending, drain_rounds)` so the caller can log or
 /// react to an incomplete drain.
-pub(crate) fn drain_tls_close_notify<S: SocketHandler>(
+pub(crate) fn drain_tls_close_notify<S: Transport>(
     socket: &mut S,
     close_notify_sent: &mut bool,
 ) -> (bool, u32) {

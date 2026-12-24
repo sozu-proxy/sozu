@@ -37,6 +37,7 @@ use crate::{
     pool::Checkout,
     socket::{SocketHandler, SocketResult},
     sozu_command::{ready::Ready, state::ClusterId},
+    transport::Transport,
 };
 
 /// Per-session prefix for log lines emitted with a [`SniPreread`] in scope.
@@ -84,12 +85,15 @@ pub struct RoutedOutcome {
 /// [`Checkout`] while [`SniPrereadCore`] decides a route. See the module doc
 /// for the full lifecycle and the exit-accounting contract for
 /// `tcp.sni_preread.active`.
-pub struct SniPreread<Front: SocketHandler> {
-    pub frontend: Front,
+///
+/// `S` is the connection of a TCP session, the same on both sides. See
+/// [`Transport`].
+pub struct SniPreread<S: Transport> {
+    pub frontend: S,
     pub frontend_token: Token,
     pub frontend_readiness: Readiness,
     pub backend_readiness: Readiness,
-    pub backend: Option<TcpStream>,
+    pub backend: Option<S>,
     pub backend_token: Option<Token>,
     pub request_id: Ulid,
     /// The session's own frontend accumulator, growing from wire offset 0.
@@ -106,12 +110,18 @@ pub struct SniPreread<Front: SocketHandler> {
     started_at: Instant,
 }
 
-impl<Front: SocketHandler> SniPreread<Front> {
+impl<S: SocketHandler> SniPreread<S> {
+    pub fn front_socket(&self) -> &TcpStream {
+        self.frontend.socket_ref()
+    }
+}
+
+impl<S: Transport> SniPreread<S> {
     /// Instantiate a new SniPreread SessionState with:
     /// - frontend_interest: READABLE | HUP | ERROR
     /// - backend_interest: HUP | ERROR (WRITABLE armed once routed)
     pub fn new(
-        frontend: Front,
+        frontend: S,
         frontend_token: Token,
         request_id: Ulid,
         frontend_buffer: Checkout,
@@ -162,15 +172,11 @@ impl<Front: SocketHandler> SniPreread<Front> {
         self.frontend_buffer.available_data() > 0
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn back_socket_mut(&mut self) -> Option<&mut TcpStream> {
+    pub fn back_socket_mut(&mut self) -> Option<&mut S> {
         self.backend.as_mut()
     }
 
-    pub fn set_back_socket(&mut self, socket: TcpStream) {
+    pub fn set_back_socket(&mut self, socket: S) {
         self.backend = Some(socket);
     }
 
@@ -578,6 +584,42 @@ mod tests {
         assert!(!cfg.inbound_proxy);
         assert_eq!(cfg.max_bytes, 16 * 1024);
         assert!(cfg.accept_wildcard);
+    }
+
+    /// No socket is needed to route on a ClientHello: cut every three bytes, it is
+    /// routed when its last byte arrives and not before, and all of it stays in
+    /// the buffer for the backend.
+    #[test]
+    fn a_client_hello_read_in_memory_is_routed_once_complete() {
+        use crate::{pool::Pool, protocol::tcp_preread::parser, transport::MemoryTransport};
+
+        let mut routes = TrieNode::root();
+        routes.domain_insert(
+            b"example.com".to_vec(),
+            vec![(AlpnMatcher::Any, "cluster-a".into())],
+        );
+        let mut pool = Pool::with_capacity(1, 1, 16 * 1024);
+        let mut preread = SniPreread::new(
+            MemoryTransport::default(),
+            Token(0),
+            Ulid::generate(),
+            pool.checkout().expect("frontend buffer"),
+            16 * 1024,
+        );
+        let mut metrics = SessionMetrics::new(Some(Duration::ZERO));
+
+        let hello = parser::build_client_hello_wire(&[parser::encode_sni_extension("example.com")]);
+        for arrived in hello.chunks(3) {
+            assert!(!preread.is_routed(), "routed before the last byte");
+            preread.frontend.arrived.extend(arrived);
+            preread.frontend_readiness.event.insert(Ready::READABLE);
+            assert_eq!(
+                preread.readable(&mut metrics, &cfg(&routes)),
+                SessionResult::Continue
+            );
+        }
+        assert!(preread.is_routed());
+        assert_eq!(preread.frontend_buffer.data(), hello);
     }
 
     /// Regression guard for the SNI-preread read cap (sozu-proxy/sozu#1279):

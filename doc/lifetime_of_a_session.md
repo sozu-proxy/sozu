@@ -1013,7 +1013,7 @@ the frontend `ERROR` and the loop limit included, writes the access log line and
 the end-of-session metrics once. On `wss://`, `FrontRustls::socket_write`
 reports plaintext written as soon as rustls has absorbed it, and what the kernel
 refused (at most 64 KiB) stays inside rustls: `Pipe::check_connections` counts
-`SocketHandler::socket_wants_write` as response in flight, `Pipe::writable`
+`Transport::socket_wants_write` as response in flight, `Pipe::writable`
 flushes rustls on a WRITABLE edge that finds `backend_buffer` empty
 (`Pipe::flush_frontend_records`, then the same `check_connections` gate as any
 other drain), and `Pipe::backend_hup` keeps the session for the next WRITABLE

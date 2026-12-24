@@ -1,15 +1,11 @@
 //! PROXY-v2 send state.
 //!
 //! Synthesises a PROXY-v2 header (`HeaderV2`) describing the original
-//! client and emits it on a freshly opened backend `TcpStream` before the
+//! client and emits it on a freshly opened backend connection before the
 //! TCP/TLS payload begins. Used when the front-end accepted a non-PROXY
 //! connection but the configured backend expects PROXY-v2 metadata.
 
-use std::{
-    cell::RefCell,
-    io::{ErrorKind, Write},
-    rc::Rc,
-};
+use std::{cell::RefCell, io::ErrorKind, rc::Rc};
 
 use mio::{Token, net::TcpStream};
 use rusty_ulid::Ulid;
@@ -26,6 +22,7 @@ use crate::{
     socket::SocketHandler,
     sozu_command::ready::Ready,
     tcp::TcpListener,
+    transport::Transport,
 };
 
 /// Module-level prefix used on every log line emitted from this module when
@@ -62,30 +59,37 @@ macro_rules! log_context {
     }};
 }
 
-pub struct SendProxyProtocol<Front: SocketHandler> {
+/// `S` is the connection of a TCP session, the same on both sides. See
+/// [`Transport`].
+pub struct SendProxyProtocol<S: Transport> {
     cursor_header: usize,
     pub backend_readiness: Readiness,
     pub backend_token: Option<Token>,
-    pub backend: Option<TcpStream>,
+    pub backend: Option<S>,
     pub frontend_readiness: Readiness,
     pub frontend_token: Token,
-    pub frontend: Front,
+    pub frontend: S,
     pub header: Option<Vec<u8>>,
     pub request_id: Ulid,
 }
 
-impl<Front: SocketHandler> SendProxyProtocol<Front> {
+impl<S: SocketHandler> SendProxyProtocol<S> {
+    pub fn front_socket(&self) -> &TcpStream {
+        self.frontend.socket_ref()
+    }
+
+    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
+        self.frontend.socket_mut()
+    }
+}
+
+impl<S: Transport> SendProxyProtocol<S> {
     /// Instantiate a new SendProxyProtocol SessionState with:
     /// - frontend_interest: HUP | ERROR
     /// - frontend_event: EMPTY
     /// - backend_interest: HUP | ERROR
     /// - backend_event: EMPTY
-    pub fn new(
-        frontend: Front,
-        frontend_token: Token,
-        request_id: Ulid,
-        backend: Option<TcpStream>,
-    ) -> Self {
+    pub fn new(frontend: S, frontend_token: Token, request_id: Ulid, backend: Option<S>) -> Self {
         SendProxyProtocol {
             header: None,
             frontend,
@@ -115,9 +119,9 @@ impl<Front: SocketHandler> SendProxyProtocol<Front> {
 
         // Generate the proxy protocol header if not already exist.
         if self.header.is_none()
-            && let Ok(local_addr) = self.front_socket().local_addr()
+            && let Some(local_addr) = self.frontend.local_addr()
         {
-            let Ok(frontend_addr) = self.front_socket().peer_addr() else {
+            let Some(frontend_addr) = self.frontend.peer_addr() else {
                 return SessionResult::Close;
             };
             let v2 = HeaderV2::new(Command::Proxy, frontend_addr, local_addr);
@@ -150,11 +154,11 @@ impl<Front: SocketHandler> SendProxyProtocol<Front> {
                     "send cursor must stay within the serialized header"
                 );
                 let remaining = header.len() - self.cursor_header;
-                match socket.write(&header[self.cursor_header..]) {
+                match socket.raw_write(&header[self.cursor_header..]) {
                     Ok(sz) => {
                         debug_assert!(
                             sz <= remaining,
-                            "socket.write cannot send more than the unsent header tail"
+                            "raw_write cannot send more than the unsent header tail"
                         );
                         let cursor_before = self.cursor_header;
                         self.cursor_header += sz;
@@ -199,23 +203,15 @@ impl<Front: SocketHandler> SendProxyProtocol<Front> {
         SessionResult::Close
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
-    }
-
-    pub fn back_socket(&self) -> Option<&TcpStream> {
+    pub fn back_socket(&self) -> Option<&S> {
         self.backend.as_ref()
     }
 
-    pub fn back_socket_mut(&mut self) -> Option<&mut TcpStream> {
+    pub fn back_socket_mut(&mut self) -> Option<&mut S> {
         self.backend.as_mut()
     }
 
-    pub fn set_back_socket(&mut self, socket: TcpStream) {
+    pub fn set_back_socket(&mut self, socket: S) {
         self.backend = Some(socket);
     }
 
@@ -238,9 +234,9 @@ impl<Front: SocketHandler> SendProxyProtocol<Front> {
         front_buf: Checkout,
         back_buf: Checkout,
         listener: Rc<RefCell<TcpListener>>,
-    ) -> Pipe<Front, TcpListener> {
+    ) -> Pipe<S, TcpListener, S> {
         let backend_socket = self.backend.take().unwrap();
-        let addr = self.front_socket().peer_addr().ok();
+        let addr = self.frontend.peer_addr();
 
         let mut pipe = Pipe::new(
             back_buf,
@@ -289,9 +285,47 @@ mod send_test {
     use rusty_ulid::Ulid;
 
     use super::{
-        super::parser::parse_v2_header, BackendConnectionStatus, ErrorKind, SendProxyProtocol,
-        SessionMetrics, SessionResult, Token,
+        super::parser::parse_v2_header, BackendConnectionStatus, Command, ErrorKind, HeaderV2,
+        SendProxyProtocol, SessionMetrics, SessionResult, Token,
     };
+    use crate::transport::MemoryTransport;
+
+    /// No socket is needed to announce a client: the addresses come from the
+    /// connection, and the header goes out once, whole, however little room each
+    /// write finds.
+    #[test]
+    fn a_connection_held_in_memory_is_announced_in_small_writes() {
+        setup_test_logger!();
+        let client: SocketAddr = "192.0.2.1:4321".parse().expect("an address");
+        let listener: SocketAddr = "198.51.100.7:443".parse().expect("an address");
+        let mut send_pp = SendProxyProtocol::new(
+            MemoryTransport {
+                peer: Some(client),
+                local: Some(listener),
+                ..Default::default()
+            },
+            Token(0),
+            Ulid::generate(),
+            Some(MemoryTransport::default()),
+        );
+        send_pp.set_back_connected(BackendConnectionStatus::Connected);
+
+        let header = HeaderV2::new(Command::Proxy, client, listener).into_bytes();
+        let mut metrics = SessionMetrics::new(None);
+        let mut writes = 0;
+        loop {
+            send_pp.back_socket_mut().expect("a backend").room = 3;
+            let result = send_pp.back_writable(&mut metrics);
+            writes += 1;
+            if result == SessionResult::Upgrade {
+                break;
+            }
+            assert_eq!(result, SessionResult::Continue);
+            assert!(writes <= header.len(), "the header never ends");
+        }
+        assert_eq!(writes, header.len().div_ceil(3));
+        assert_eq!(send_pp.back_socket().expect("a backend").sent, header);
+    }
 
     #[test]
     fn it_should_send_a_proxy_protocol_header_to_the_upstream_backend() {
