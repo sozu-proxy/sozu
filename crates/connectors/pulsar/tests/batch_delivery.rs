@@ -41,7 +41,11 @@ use sozu_pulsar_connector::svc::{
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::Mutex as AsyncMutex,
     time::{sleep, timeout},
 };
 
@@ -58,6 +62,35 @@ struct Topic {
     acknowledged: BTreeSet<u64>,
     /// How many messages the broker sent, over every connection
     sent: usize,
+    /// The last consumer that subscribed, and the connection it reads
+    consumer: Option<(u64, Arc<AsyncMutex<OwnedWriteHalf>>)>,
+}
+
+impl Topic {
+    fn send(&mut self, entry_id: u64, consumer_id: u64, out: &mut BytesMut) {
+        self.sent += 1;
+        let command = BaseCommand {
+            r#type: Type::Message as i32,
+            message: Some(pb::CommandMessage {
+                consumer_id,
+                message_id: pb::MessageIdData {
+                    ledger_id: 1,
+                    entry_id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let metadata = pb::MessageMetadata {
+            producer_name: String::from("producer"),
+            sequence_id: entry_id,
+            publish_time: 1,
+            ..Default::default()
+        };
+        let payload = &self.messages[entry_id as usize];
+        encode_payload(out, &command, &metadata, payload).expect("to encode a message");
+    }
 }
 
 #[derive(Clone)]
@@ -100,17 +133,38 @@ impl Broker {
         topic.acknowledged.iter().copied().collect()
     }
 
+    /// Add a message to the topic, and send it to the consumer.
+    async fn publish(&self, message: Vec<u8>) {
+        let mut out = BytesMut::new();
+        let connection = {
+            let mut topic = self.topic.lock().expect("the topic");
+            let (consumer_id, connection) = topic.consumer.to_owned().expect("a consumer");
+            topic.messages.push(message);
+            let entry_id = topic.messages.len() as u64 - 1;
+            topic.send(entry_id, consumer_id, &mut out);
+            connection
+        };
+        let mut connection = connection.lock().await;
+        connection.write_all(&out).await.expect("to send a message");
+    }
+
     /// Answer the commands of one connection until the client closes it.
-    async fn serve(&self, mut stream: TcpStream) {
-        while let Some(command) = read_command(&mut stream).await {
-            let answer = self.answer(command);
-            if stream.write_all(&answer).await.is_err() {
+    async fn serve(&self, stream: TcpStream) {
+        let (mut reader, writer) = stream.into_split();
+        let writer = Arc::new(AsyncMutex::new(writer));
+        while let Some(command) = read_command(&mut reader).await {
+            let answer = self.answer(command, &writer);
+            if writer.lock().await.write_all(&answer).await.is_err() {
                 return;
             }
         }
     }
 
-    fn answer(&self, command: BaseCommand) -> BytesMut {
+    fn answer(
+        &self,
+        command: BaseCommand,
+        connection: &Arc<AsyncMutex<OwnedWriteHalf>>,
+    ) -> BytesMut {
         let mut out = BytesMut::new();
         let mut reply = |kind: Type, fill: &dyn Fn(&mut BaseCommand)| {
             let mut reply = BaseCommand {
@@ -158,7 +212,7 @@ impl Broker {
                     ..Default::default()
                 });
             });
-            self.deliver(request.consumer_id, &mut out);
+            self.deliver(request.consumer_id, connection, &mut out);
         } else if let Some(ack) = command.ack {
             self.acknowledge(&ack);
             reply(Type::AckResponse, &|reply| {
@@ -187,33 +241,18 @@ impl Broker {
     /// Send every message that is not acknowledged, which is what a broker does
     /// for a new consumer. The tests hold fewer of them than the permits a
     /// consumer grants at first, so they are sent without waiting for these.
-    fn deliver(&self, consumer_id: u64, out: &mut BytesMut) {
+    fn deliver(
+        &self,
+        consumer_id: u64,
+        connection: &Arc<AsyncMutex<OwnedWriteHalf>>,
+        out: &mut BytesMut,
+    ) {
         let mut topic = self.topic.lock().expect("the topic");
-        for (entry_id, payload) in (0u64..).zip(topic.messages.to_owned()) {
-            if topic.acknowledged.contains(&entry_id) {
-                continue;
+        topic.consumer = Some((consumer_id, connection.to_owned()));
+        for entry_id in 0..topic.messages.len() as u64 {
+            if !topic.acknowledged.contains(&entry_id) {
+                topic.send(entry_id, consumer_id, out);
             }
-            topic.sent += 1;
-            let command = BaseCommand {
-                r#type: Type::Message as i32,
-                message: Some(pb::CommandMessage {
-                    consumer_id,
-                    message_id: pb::MessageIdData {
-                        ledger_id: 1,
-                        entry_id,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let metadata = pb::MessageMetadata {
-                producer_name: String::from("producer"),
-                sequence_id: entry_id,
-                publish_time: 1,
-                ..Default::default()
-            };
-            encode_payload(out, &command, &metadata, &payload).expect("to encode a message");
         }
     }
 
@@ -230,7 +269,7 @@ impl Broker {
 }
 
 /// Read one Pulsar command, or nothing once the client is gone.
-async fn read_command(stream: &mut TcpStream) -> Option<BaseCommand> {
+async fn read_command(stream: &mut OwnedReadHalf) -> Option<BaseCommand> {
     let _total_size = stream.read_u32().await.ok()?;
     let command_size = stream.read_u32().await.ok()?;
     let mut command = vec![0u8; command_size as usize];
@@ -547,4 +586,30 @@ async fn a_request_larger_than_sozu_reads_is_left_out() {
     // The lengths alone, or a failure would print the whole request.
     let lengths: Vec<_> = sozu.batches().concat().iter().map(String::len).collect();
     assert_eq!(lengths, [1, 1]);
+}
+
+/// Once its first deadline had passed, the connector sent the requests one by
+/// one as they came, and kept a processor busy, until the next deadline.
+#[tokio::test]
+async fn requests_wait_for_each_deadline() {
+    let broker = Broker::start(vec![add_cluster("a")]).await;
+    let sozu = FakeSozu::start(&[]);
+
+    let publish = async {
+        while broker.acknowledged().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        for cluster_id in ["b", "c"] {
+            broker.publish(add_cluster(cluster_id)).await;
+            sleep(Duration::from_millis(100)).await;
+        }
+        // Until the test ends with the connector.
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        () = run_until(&broker, &sozu, 100, 2, || broker.acknowledged().len() == 3) => {}
+        () = publish => {}
+    }
+
+    assert_eq!(sozu.batches(), [vec!["a"], vec!["b", "c"]]);
 }

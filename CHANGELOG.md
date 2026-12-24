@@ -44,6 +44,12 @@
 
 - `sozu-pulsar-connector` acknowledges the messages of a batch once Sōzu has loaded it, and no longer when it receives them. The broker forgets a message once it is acknowledged, so every message waiting in the current batch was lost when the connector stopped, or when Sōzu restarted or could not be reached: up to `max-requests` messages, or what came in during `max-wait-time`. They are now consumed again, in order, when the connector starts. A batch that workers refused in part is acknowledged, since Sōzu has applied the rest of it and would refuse the same requests again; the connector still stops with the error, as before. A request larger than what Sōzu reads in a state file (`max_command_buffer_size`, 200 kB at least) is logged and left out of the batch, where it would block every message after it. The connector also no longer sends empty batches. No release of Sōzu contains the connector yet; the standalone `sozu-pulsar-connector` 0.3.0 has the defect.
 
+<!-- changelog-slot:pulsar-connector-deadline -->
+
+### Fixed
+
+- `sozu-pulsar-connector` keeps to `max-wait-time`. Once the time had passed, the connector did not set its next deadline until as long again had gone by: it kept a processor busy in the meantime, and sent the requests to Sōzu one by one instead of in batches. The deadline now moves each time a batch leaves. **Check the unit of your value**: `max-wait-time` is in seconds, as it always was, and `example.config.toml` said milliseconds. Its `15_000` holds a batch for 4 hours and 10 minutes, unless `max-requests` or `max-size` sends it earlier; the example is now `15`. No release of Sōzu contains the connector yet; the standalone `sozu-pulsar-connector` 0.3.0 has the defect.
+
 <!-- changelog-slot:timer-wheel-past-date -->
 
 ### Security

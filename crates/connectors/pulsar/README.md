@@ -30,7 +30,8 @@ They are several configurable caps that trigger the sending of a batch:
 
 - a maximum number of requests per file
 - a maximum file size (should be under Sōzu's buffer size)
-- an maximum time to wait for new incoming requests before sending a batch
+- a maximum time to wait for new incoming requests before sending a batch,
+  in seconds
 
 ### Acknowledging messages
 

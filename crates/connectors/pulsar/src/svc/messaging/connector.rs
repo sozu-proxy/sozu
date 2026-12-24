@@ -166,7 +166,7 @@ pub struct PulsarConnector {
     /// Last message handled, that is written to a batch or left out of it on
     /// purpose, while the broker still has to be told
     unacknowledged: Option<MessageId>,
-    /// Next tick to respect interval of time between to load state.
+    /// When to send the current batch at the latest
     instant: Instant,
     /// the temporary directory in which the batch file will be created
     temp_dir: TempDir,
@@ -445,6 +445,9 @@ impl PulsarConnector {
     /// therefore consumed again when the connector starts.
     #[tracing::instrument(skip_all)]
     async fn settle_batch(&mut self) -> Result<(), ConnectorError> {
+        // A deadline that stays in the past would tick at every turn of the loop.
+        self.instant = Instant::now() + Duration::from_secs(self.config.sozu.batch.max_wait_time);
+
         if self.requests_sent == self.last_sent_idx {
             self.acknowledge().await;
             return Ok(());
@@ -538,13 +541,6 @@ impl PulsarConnector {
     #[tracing::instrument(skip_all)]
     pub async fn connect(&mut self) -> Result<(), ConnectorError> {
         loop {
-            // -----------------------------------------------------------------
-            // Create a timeout with the instant
-            if self.instant.elapsed() > Duration::from_secs(self.config.sozu.batch.max_wait_time) {
-                self.instant =
-                    Instant::now() + Duration::from_secs(self.config.sozu.batch.max_wait_time);
-            }
-
             // -----------------------------------------------------------------
             // try receiving pulsar messages
             self.batching_state = tokio::select! {
