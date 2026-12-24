@@ -1443,12 +1443,14 @@ impl Proxy {
             push_data(kawa, data.payload.clone(), length);
         }
         if stream.answers_head || size == 0 {
-            // Nothing of it is kept, and an empty buffer has all its room.
-            let room = match kawa.storage.is_empty() {
+            // Nothing of it is kept. An empty buffer has all its room, and one
+            // that was full may give back that of what left before, too.
+            let least = match kawa.storage.is_empty() {
                 true => kawa.storage.capacity(),
                 false => room + length,
             };
-            assert_eq!(kawa.storage.available_space(), room, "its room");
+            let room = kawa.storage.available_space();
+            assert!(room >= least, "its room: {room}, and not {least}");
         }
         if data.end_stream {
             end_body(kawa);
