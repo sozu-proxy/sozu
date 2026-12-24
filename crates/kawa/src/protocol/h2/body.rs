@@ -72,7 +72,8 @@ pub fn push_data<T: AsBuffer>(kawa: &mut Kawa<T>, mut content: Slice, wire_len: 
 /// for the padding of a frame without content. The payload leaves the storage at
 /// once: no block refers to it, so nothing would free the room it takes, and a
 /// payload larger than the buffer would block the reads of the connection before
-/// its END_STREAM.
+/// its END_STREAM. What came before it may have left while it was read, and then
+/// the whole buffer is free again.
 pub fn discard_data<T: AsBuffer>(kawa: &mut Kawa<T>, wire_len: usize) {
     debug_assert_eq!(
         kawa.storage.end,
@@ -80,6 +81,7 @@ pub fn discard_data<T: AsBuffer>(kawa: &mut Kawa<T>, wire_len: usize) {
         "a DATA payload being read is the tail of the stream buffer"
     );
     kawa.storage.end = kawa.storage.head;
+    kawa.make_room();
 }
 
 /// End `kawa` with its body, as the END_STREAM flag of a DATA frame does. No
@@ -238,6 +240,29 @@ mod tests {
                 assert_eq!(kawa.storage.available_space(), room, "{padding:?}");
             }
             assert!(kawa.is_completed(), "{:?}", kawa.blocks);
+        }
+    }
+
+    /// What came before a payload may leave while it is read. Once that payload
+    /// is dropped the buffer is empty, and has all its room.
+    ///
+    /// TO SEE THIS RED: leave `Kawa::make_room` out of `discard_data`.
+    #[test]
+    fn a_payload_dropped_behind_what_has_left_frees_the_whole_buffer() {
+        for dropped in [&b""[..], b"dropped"] {
+            let mut kawa = make_kawa(BodySize::Length(4));
+            let (slice, wire_len) = read_data(&mut kawa, b"sent", None);
+            push_data(&mut kawa, slice, wire_len);
+            let (slice, wire_len) = read_data(&mut kawa, dropped, Some(9));
+            assert_eq!(h1_bytes(&mut kawa), b"sent");
+            kawa.consume(4);
+            assert!(kawa.is_completed() && kawa.storage.start > 0);
+            if dropped.is_empty() {
+                push_data(&mut kawa, slice, wire_len);
+            } else {
+                discard_data(&mut kawa, wire_len);
+            }
+            assert_eq!(kawa.storage.available_space(), kawa.storage.capacity());
         }
     }
 
