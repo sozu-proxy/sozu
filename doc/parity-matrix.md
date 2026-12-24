@@ -28,7 +28,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
 | [Request routing](#request-routing) | 17 | 214 | 51 |  | 4 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
-| [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
+| [Health of the backends](#health-of-the-backends) | 10 | 72 | 24 |  | 5 |
 | [TLS](#tls) | 12 | 161 | 56 |  | 2 |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1297 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1302 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -343,6 +343,11 @@ Active probes and passive detection, for HTTP/1.1, prior-knowledge HTTP/2, TCP a
 | Setting, changing or removing a check never leaves a stale verdict<br><sub>`sozu_lib::server::remove_health_check_tests::*`</sub><br><sub>`sozu_lib::backends::backends_test::*health_check*`</sub><br><sub>`sozu_lib::backends::passive_detection_tests::removing_the_health_check_*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::test_remove_health_check_*`</sub> | 13 | 1 |  |  |
 | Real traffic takes a failing backend out, at layer 4 or 7, and a check brings it back<br><sub>`sozu_lib::backends::passive_detection_tests::*`</sub><br><sub>`sozu_e2e::tests::passive_detection_tests::*`</sub> | 11 | 3 |  |  |
 | UDP backends are probed out of band, even when no descriptor is free<br><sub>`sozu_lib::udp::health::tests::*`</sub><br><sub>`udp_health_descriptor_exhaustion::*`</sub><br><sub>`sozu_e2e::tests::health_check_mode_tests::*udp*`</sub> | 9 | 1 |  |  |
+| However a backend accepts, answers or leaves, a probe ends by its deadline and gives its connection back<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
+| Two cycles are an interval apart, and a prober never has two probes in flight to one backend<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
+| A new check applies from the next cycle on, and the probes in flight end under the thresholds they left with<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
+| The events, the counters and the gauges of health checks agree with the health of the backends<br><sub>**Gap:** No test of the initial state. `health_check_walk::*` proves it since.</sub> |  |  |  |  |
+| A worker that stops probes until its last session ends, and does not wait for a probe in flight<br><sub>**Gap:** No test of the initial state. `health_check_mode_tests::a_stopping_worker_*` proves it since.</sub> |  |  |  |  |
 
 ## TLS
 
