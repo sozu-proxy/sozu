@@ -271,6 +271,26 @@ mod tests {
         salted_entry(username, &SALT, &digest(password))
     }
 
+    /// Credentials are read from the head alone. `Authorization` is among the
+    /// trailer fields `HttpContext::filter_request_trailers`
+    /// (`crates/lib/src/protocol/kawa_h1/editor.rs`) elides, which the parser
+    /// callbacks of this test leave in place: the lookup does not rely on it.
+    #[test]
+    fn a_trailer_field_is_no_credential() {
+        let mut pool = crate::pool::Pool::with_capacity(1, 1, 4096);
+        let mut kawa = GenericHttpStream::new(
+            kawa::Kind::Request,
+            kawa::Buffer::new(pool.checkout().expect("the pool must hand out a buffer")),
+        );
+        let request = b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+            1\r\na\r\n0\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n";
+        kawa.storage.space()[..request.len()].copy_from_slice(request);
+        kawa.storage.fill(request.len());
+        kawa::h1::parse(&mut kawa, &mut kawa::h1::NoCallbacks);
+        assert!(kawa.is_terminated(), "premise: the trailers are there too");
+        assert_eq!(extract_authorization_header(&kawa), None);
+    }
+
     #[test]
     fn decode_round_trips_admin_secret() {
         // base64("admin:secret") = "YWRtaW46c2VjcmV0"

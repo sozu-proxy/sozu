@@ -2108,7 +2108,7 @@ socket peer. An IPv4 client reported by a dual-stack listener as
 
 | key | default | description |
 |---|---|---|
-| `affinity_header` | unset | Key HTTP/HTTPS clients on the value of this request header, its name matched case-insensitively, first occurrence. A request without it, or with it empty, is keyed on its source IP. |
+| `affinity_header` | unset | Key HTTP/HTTPS clients on the value of this request header, its name matched case-insensitively, first occurrence. A request without it, or with it empty, is keyed on its source IP. A trailer field of that name does not count. |
 | `affinity_cookie` | unset | Same, on the value of this request cookie, its name matched exactly (RFC 6265). |
 
 At most one of the two may be set, and the name must be an RFC 9110 token.
@@ -4790,6 +4790,10 @@ The rules:
   removes over HTTP/1.1 and HTTP/2 alike: `X-Canary:  always ` holds
   `exact X-Canary=always` on both protocols. Whitespace inside the value is
   kept, and a value is not split on commas.
+- **A trailer field is not a header.** A field sent behind the body satisfies
+  no predicate, over HTTP/1.1 and HTTP/2 alike. A proxy in front of Sōzu that
+  filters the headers of its clients thus decides alone which predicates their
+  requests satisfy, whatever it does with their trailers.
 - **A `regex` value is anchored at both ends**: `eu-.*` matches `eu-west` and
   not `us-eu-west`. It follows the same grammar as a `REGEX` path, so a value
   that does not compile, or only compiles once wrapped, is refused when the

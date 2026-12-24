@@ -83,7 +83,7 @@ fn wait_tcp_reachable(addr: SocketAddr, timeout: Duration) -> bool {
 }
 
 /// Build a raw TLS connection advertising ONLY `http/1.1` in ALPN (no `h2`).
-fn raw_h1_tls_connection(
+pub(super) fn raw_h1_tls_connection(
     addr: SocketAddr,
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     let config = crate::crypto::client_config_builder()

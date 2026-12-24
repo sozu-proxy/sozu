@@ -148,27 +148,46 @@ impl<T: AsBuffer> Kawa<T> {
     }
 
     /// The header lines still in blocks, in order, as name and value. Elided lines are left out,
-    /// since no converter writes them, and the fields of a trailer section are included.
+    /// since no converter writes them, and the fields of a trailer section are included: header,
+    /// which looks one line up by its name, leaves them out.
     ///
     /// The H1 parser keeps the authority and the crumbs of a request apart from its header lines
     /// (see DetachedBlocks): the `Host` and `Cookie` of a header section are not found here. In a
     /// trailer section they are fields like any other, and they are.
     pub fn header_lines(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.lines_among(self.blocks.iter())
+    }
+
+    /// The value of the first line of the header section named `name`, in any case, among
+    /// header_lines.
+    ///
+    /// The fields of a trailer section never answer, since they are not headers (RFC 9110 §6.5.1).
+    /// A decision taken on one would change with the way the bytes of the message were split, and
+    /// with what a proxy in front left in the trailers when it filtered the headers. Ask before the
+    /// header section is converted: nothing in blocks tells the trailers from it afterwards.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        let head = self
+            .blocks
+            .iter()
+            .take_while(|block| !matches!(block, Block::Flags(flags) if flags.end_header));
+        self.lines_among(head)
+            .find(|(key, _)| compare_no_case(key, name))
+            .map(|(_, value)| value)
+    }
+
+    /// The header lines among `blocks`, taken from this message, without the elided ones.
+    fn lines_among<'a>(
+        &'a self,
+        blocks: impl Iterator<Item = &'a Block>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         let buffer = self.storage.buffer();
-        self.blocks.iter().filter_map(move |block| match block {
+        blocks.filter_map(move |block| match block {
             Block::Header(header) if !header.is_elided() => Some((
                 header.key.data(buffer),
                 header.val.data_opt(buffer).unwrap_or_default(),
             )),
             _ => None,
         })
-    }
-
-    /// The value of the first header line named `name`, in any case, among header_lines.
-    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        self.header_lines()
-            .find(|(key, _)| compare_no_case(key, name))
-            .map(|(_, value)| value)
     }
 
     /// Return a vector of IoSlices collecting every bytes from the out vector up to its end or a

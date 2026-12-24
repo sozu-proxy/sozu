@@ -1931,7 +1931,8 @@ pub(crate) fn cluster_reads_affinity_key(cluster: &Cluster) -> bool {
 /// carry that header or cookie, or carries it empty, of the client's source
 /// IP — `session_address`, the PROXY-protocol source when the listener
 /// expects one. With no source address either, there is no key, and the
-/// policies fall back to round-robin as they always did.
+/// policies fall back to round-robin as they always did. A trailer field is
+/// not a header, and keys nothing.
 ///
 /// A cookie named like the listener's sticky-session cookie is read from the
 /// value `HttpContext::on_request_headers` captured, since that cookie is
@@ -2009,7 +2010,9 @@ pub(super) fn affinity_key(
 /// copy, no allocation — and nothing at all for a lookup that meets no
 /// predicate, which never calls it. Pseudo-headers and cookies are not
 /// header blocks, which is why `validate_header_predicate`
-/// (`crates/command/src/config.rs`) refuses `Host` and `Cookie`.
+/// (`crates/command/src/config.rs`) refuses `Host` and `Cookie`. A trailer
+/// field is one, but it is not a header: it satisfies no predicate, even when
+/// it is already queued behind the body.
 struct FrontRequestHeaders<'a>(&'a GenericHttpStream);
 
 impl RequestHeaders for FrontRequestHeaders<'_> {
@@ -7881,6 +7884,32 @@ mod affinity_key_tests {
         );
     }
 
+    /// A trailer field keys nothing, even when the whole request is in the
+    /// buffer: the client would otherwise move between two backends with the
+    /// way its bytes are split (RFC 9110 §6.5.1).
+    ///
+    /// TO SEE THIS RED: have `Kawa::header`
+    /// (`crates/kawa/src/storage/repr.rs`) look at every block.
+    #[test]
+    fn a_trailer_field_does_not_key_the_request() {
+        let mut pool = Pool::with_capacity(1, 1, 4096);
+        let front = parsed(
+            &mut pool,
+            b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+            1\r\na\r\n0\r\nX-Tenant: acme\r\n\r\n",
+        );
+        assert!(front.is_terminated(), "premise: the trailers are there too");
+        assert_eq!(
+            affinity_key(
+                &cluster(LoadBalancingAlgorithms::Hrw, Some("X-Tenant"), None),
+                &front,
+                Some(CLIENT),
+                NO_STICKY
+            ),
+            Some(affinity_key_from_ip(CLIENT.ip()))
+        );
+    }
+
     /// The configured cookie keys the request, its name matched exactly
     /// (RFC 6265 cookie names are case-sensitive).
     #[test]
@@ -8145,6 +8174,35 @@ mod upgrade_request_tests {
         );
         assert_eq!(seen_by_router, (false, Some(b"acme".to_vec())));
         assert_eq!(seen_by_router, seen_by_backend, "got {lines:?}");
+    }
+
+    /// A header predicate reads the head alone: a trailer field satisfies
+    /// none, whether it is still to come or already queued behind the body. A
+    /// proxy in front of Sōzu that removes `X-Canary` from its clients'
+    /// headers may forward it in their trailers (RFC 9110 §6.5.1).
+    ///
+    /// TO SEE THIS RED: have `Kawa::header`
+    /// (`crates/kawa/src/storage/repr.rs`) look at every block; the request
+    /// that came in one read then carries `X-Canary`.
+    #[test]
+    fn a_header_predicate_does_not_read_the_trailers() {
+        const HEAD: &str = "POST / HTTP/1.1\r\nHost: example.com\r\n\
+            Transfer-Encoding: chunked\r\nX-Tenant: acme\r\n\r\n1\r\na\r\n";
+        const TRAILERS: &str = "0\r\nX-Canary: 1\r\nX-Tenant: globex\r\n\r\n";
+        for (label, request) in [
+            ("before the trailers", HEAD.to_owned()),
+            ("with the trailers", format!("{HEAD}{TRAILERS}")),
+        ] {
+            let mut pool = Pool::with_capacity(1, 1, 4096);
+            let (kawa, _context) = parsed(&mut pool, request.as_bytes());
+            let routed = FrontRequestHeaders(&kawa);
+            assert_eq!(routed.header(b"X-Canary"), None, "{label}");
+            assert_eq!(
+                routed.header(b"X-Tenant"),
+                Some(b"acme".as_slice()),
+                "{label}"
+            );
+        }
     }
 
     /// The upgrade fact a backend 101 is judged against describes the

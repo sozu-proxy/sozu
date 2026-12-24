@@ -16,6 +16,7 @@
 //! ## Test list
 //! 1. [`test_header_predicate_canary_routes_h1_and_h2`]
 //! 2. [`test_header_predicate_silent_close_h1_and_h2`]
+//! 3. [`test_a_trailer_field_satisfies_no_header_predicate`]
 
 use std::{
     io::{ErrorKind, Read, Write},
@@ -44,10 +45,11 @@ use crate::{
     tests::{
         State,
         h2_utils::{
-            H2_FRAME_HEADERS, H2Frame, collect_response_frames, contains_goaway,
+            H2_FRAME_DATA, H2_FRAME_HEADERS, H2Frame, collect_response_frames, contains_goaway,
             contains_rst_stream_with_error, h2_handshake, log_frames, raw_h2_connection,
-            setup_h2_test, stream_status_matches,
+            read_all_available, setup_h2_test, stream_status_matches,
         },
+        listener_update_tests::raw_h1_tls_connection,
         provide_port, repeat_until_error_or,
         tests::create_local_address,
     },
@@ -56,6 +58,8 @@ use crate::{
 const STABLE: &str = "stable";
 const CANARY: &str = "canary";
 const CANARY_HEADER: &str = "X-Canary";
+/// [`CANARY_HEADER`] as an HTTP/2 field name.
+const CANARY_NAME_H2: &str = "x-canary";
 const CANARY_VALUE: &str = "always";
 
 fn canary_frontend(front_address: SocketAddress) -> RequestHttpFrontend {
@@ -393,6 +397,166 @@ fn test_header_predicate_silent_close_h1_and_h2() {
             2,
             "router: a SILENT_CLOSE header-predicate frontend closes the matching H1 connection and resets the matching H2 stream only",
             try_header_predicate_silent_close_h1_and_h2,
+        ),
+        State::Success,
+    );
+}
+
+/// Where [`TRAILER_REQUESTS`] carry the field the canary's predicate reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanaryField {
+    Header,
+    /// Behind the body, sent in the same write as the head.
+    Trailer,
+    /// Behind the body, sent once the head has had time to be routed.
+    LateTrailer,
+}
+
+/// Every place of the field, and the cluster that must answer.
+const TRAILER_REQUESTS: [(CanaryField, &str); 3] = [
+    (CanaryField::Header, CANARY),
+    (CanaryField::Trailer, STABLE),
+    (CanaryField::LateTrailer, STABLE),
+];
+
+/// How long a late trailer section waits behind the head it belongs to.
+const LATE_TRAILER_MS: u64 = 100;
+
+/// Send `head`, then `trailers` in the same write unless they are `late`.
+fn send_in_two(client: &mut impl Write, head: &[u8], trailers: &[u8], late: bool) {
+    if late {
+        client.write_all(head).expect("send the head");
+        client.flush().expect("flush the head");
+        std::thread::sleep(Duration::from_millis(LATE_TRAILER_MS));
+        client.write_all(trailers).expect("send the trailers");
+    } else {
+        let request = [head, trailers].concat();
+        client.write_all(&request).expect("send the request");
+    }
+    client.flush().expect("flush the request");
+}
+
+/// What a chunked HTTP/1.1 `POST` is answered, over TLS.
+fn h1_post_answer(front_address: std::net::SocketAddr, field: CanaryField) -> String {
+    let line = format!("{CANARY_HEADER}: {CANARY_VALUE}\r\n");
+    let (header, trailer) = match field {
+        CanaryField::Header => (line.as_str(), ""),
+        CanaryField::Trailer | CanaryField::LateTrailer => ("", line.as_str()),
+    };
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Transfer-Encoding: chunked\r\n{header}\r\n3\r\nabc\r\n"
+    );
+    let mut client = raw_h1_tls_connection(front_address);
+    send_in_two(
+        &mut client,
+        head.as_bytes(),
+        format!("0\r\n{trailer}\r\n").as_bytes(),
+        field == CanaryField::LateTrailer,
+    );
+    let answer = read_all_available(&mut client, Duration::from_secs(2));
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// What the HTTP/2 `POST` on `stream_id` is answered.
+fn h2_post_answer(client: &mut (impl Read + Write), stream_id: u32, field: CanaryField) -> String {
+    // The header list of `h2_get_headers`, with `:method: POST` for its
+    // first field.
+    let mut header_list =
+        h2_get_headers((field == CanaryField::Header).then_some((CANARY_NAME_H2, CANARY_VALUE)));
+    header_list[0] = 0x83;
+    let mut trailer_list = vec![0x00, CANARY_NAME_H2.len() as u8];
+    trailer_list.extend_from_slice(CANARY_NAME_H2.as_bytes());
+    trailer_list.push(CANARY_VALUE.len() as u8);
+    trailer_list.extend_from_slice(CANARY_VALUE.as_bytes());
+
+    let mut head = H2Frame::headers(stream_id, header_list, true, false).encode();
+    let (body_ends, trailers) = match field {
+        CanaryField::Header => (true, Vec::new()),
+        CanaryField::Trailer | CanaryField::LateTrailer => (
+            false,
+            H2Frame::headers(stream_id, trailer_list, true, true).encode(),
+        ),
+    };
+    head.extend(H2Frame::data(stream_id, b"abc".to_vec(), body_ends).encode());
+    send_in_two(client, &head, &trailers, field == CanaryField::LateTrailer);
+    let frames = collect_response_frames(client, 100, 4, 250);
+    log_frames(&format!("H2 POST, canary field: {field:?}"), &frames);
+    frames
+        .iter()
+        .filter(|(kind, _, stream, _)| *kind == H2_FRAME_DATA && *stream == stream_id)
+        .map(|(_, _, _, payload)| String::from_utf8_lossy(payload))
+        .collect()
+}
+
+/// To SEE THIS RED: in `Kawa::header` (`crates/kawa/src/storage/repr.rs`),
+/// look at every block instead of those of the head; the requests whose
+/// trailers come with their head then reach the canary, on both protocols.
+fn try_a_trailer_field_satisfies_no_header_predicate() -> State {
+    let (mut worker, mut backends, front_port) = setup_h2_test("TRAILER-ROUTING", 0);
+    let front_address: std::net::SocketAddr = format!("127.0.0.1:{front_port}")
+        .parse()
+        .expect("front address must parse");
+    // `setup_h2_test` routes `localhost` to `cluster_0`, which plays the
+    // stable cluster here.
+    for (cluster, answer) in [("cluster_0", STABLE), (CANARY, CANARY)] {
+        let address = create_local_address();
+        worker.send_proxy_request_type(RequestType::AddCluster(Worker::default_cluster(cluster)));
+        worker.send_proxy_request_type(RequestType::AddBackend(Worker::default_backend(
+            cluster,
+            format!("{cluster}-0"),
+            address,
+            None,
+        )));
+        backends.push(AsyncBackend::spawn_detached_backend(
+            format!("BACKEND_{answer}"),
+            address,
+            SimpleAggregator::default(),
+            AsyncBackend::http_handler(answer),
+        ));
+    }
+    worker.send_proxy_request_type(RequestType::AddHttpsFrontend(canary_frontend(
+        SocketAddress::new_v4(127, 0, 0, 1, front_port),
+    )));
+    worker.read_to_last();
+
+    let mut ok = true;
+    let mut h2 = raw_h2_connection(front_address);
+    h2_handshake(&mut h2);
+    for (stream_id, (field, expected)) in (1..).step_by(2).zip(TRAILER_REQUESTS) {
+        for (protocol, answer) in [
+            ("h1", h1_post_answer(front_address, field)),
+            ("h2", h2_post_answer(&mut h2, stream_id, field)),
+        ] {
+            if !answer.ends_with(expected) {
+                println!(
+                    "TRAILER-ROUTING {protocol} {field:?}: expected {expected}, got {answer:?}"
+                );
+                ok = false;
+            }
+        }
+    }
+    drop(h2);
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    for mut backend in backends {
+        backend.stop_and_get_aggregator();
+    }
+    if ok && stopped {
+        State::Success
+    } else {
+        State::Fail
+    }
+}
+
+#[test]
+fn test_a_trailer_field_satisfies_no_header_predicate() {
+    assert_eq!(
+        repeat_until_error_or(
+            1,
+            "router: a trailer field chooses no frontend, whether it arrives with the head or after it",
+            try_a_trailer_field_satisfies_no_header_predicate,
         ),
         State::Success,
     );

@@ -1129,8 +1129,9 @@ fn consume_shared_store_with_index() {
     consume_owned_store_with_index(|data| Store::Shared(std::rc::Rc::from(data), 0));
 }
 
-/// Header lines are read in order, elided ones left out, trailers included,
-/// and a name is found in any case, the first of its lines answering.
+/// Header lines are read in order, elided ones left out, trailers included. A
+/// name is found in any case, the first of its lines in the head answering: a
+/// trailer is no header.
 #[test]
 fn header_lines_are_the_ones_a_converter_writes() {
     const REQUEST: &[u8] = b"\
@@ -1169,6 +1170,7 @@ Transfer-Encoding: chunked\r\n\r\n\
     assert_eq!(req.header(b"x-empty"), Some(&b""[..]));
     assert_eq!(req.header(b"host"), None, "it is in the status line");
     assert_eq!(req.header(b"cookie"), None, "it is in the jar");
+    assert_eq!(req.header(b"x-trailer"), None, "it is behind the body");
 
     // A line whose value has no bytes at all is still a line.
     for block in &mut req.blocks {
