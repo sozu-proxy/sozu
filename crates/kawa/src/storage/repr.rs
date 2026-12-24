@@ -149,9 +149,29 @@ impl<T: AsBuffer> Kawa<T> {
         self.storage.consume(can_consume);
 
         if self.storage.should_shift() {
-            let amount = self.storage.shift() as u32;
-            self.push_left(amount);
+            self.shift();
+        } else {
+            self.make_room();
         }
+    }
+
+    /// Make room in a full Buffer, unless the next write is about to. `consume` does it, and a
+    /// caller should before it reads: its read may have filled the Buffer since.
+    ///
+    /// Past half of the Buffer, `consume` shifts it anyway. Short of that it counts on the next
+    /// write to release more, and there is none when nothing waits in out: the Buffer then
+    /// holds a head that is not whole, or blocks whose converter waits for what follows them,
+    /// as an HTTP/2 converter does for the last of the trailers. Without room for it, what
+    /// they wait for never comes.
+    pub fn make_room(&mut self) {
+        if self.out.is_empty() && self.storage.is_full() {
+            self.shift();
+        }
+    }
+
+    fn shift(&mut self) {
+        let amount = self.storage.shift() as u32;
+        self.push_left(amount);
     }
 
     /// Returns how much leading bytes from the Buffer are useless, meaning not referenced by
@@ -164,47 +184,22 @@ impl<T: AsBuffer> Kawa<T> {
         // request line may come from a Host header that follows other headers. The leftmost
         // reference is therefore the lowest offset over every Store left in out, not the
         // offset of the first one.
-        let mut has_slice = false;
-        let mut leftmost = usize::MAX;
-        for block in &self.out {
-            match block {
-                OutBlock::Store(Store::Slice(slice)) => {
-                    has_slice = true;
-                    leftmost = leftmost.min(slice.start as usize);
-                }
-                // A Detached slice reads from the Buffer too. It can lower the result,
-                // never raise it.
-                OutBlock::Store(Store::Detached(slice)) => {
-                    leftmost = leftmost.min(slice.start as usize);
-                }
-                _ => {}
-            }
-        }
+        let out = self.out.iter().filter_map(|block| match block {
+            OutBlock::Store(store) => store.buffer_offset(),
+            OutBlock::Delimiter => None,
+        });
         // So do the Stores that are not in out yet: the blocks a converter left, the crumbs of
         // the cookie jar and the fields of the status line. They are newer than out and usually
         // sit further in the Buffer, but nothing guarantees it, and `push_left` rebases them
         // with the rest: none of them may be left below the amount the Buffer is shifted by.
-        // Like a Detached slice, they can lower the result, never raise it.
         let queued = self
             .blocks
             .iter()
             .filter_map(Block::leftmost_ref)
             .chain(self.detached.jar.iter().filter_map(Pair::leftmost_ref))
-            .chain(self.detached.status_line.leftmost_ref())
-            .min();
-        if let Some(queued) = queued {
-            leftmost = leftmost.min(queued);
-        }
-        if has_slice {
-            return leftmost;
-        }
-        let unreferenced = if self.blocks.is_empty() {
-            // conservative estimate
-            self.storage.head
-        } else {
-            self.storage.start
-        };
-        unreferenced.min(leftmost)
+            .chain(self.detached.status_line.leftmost_ref());
+        // Nothing references what is not parsed yet, and it is not useless.
+        out.chain(queued).fold(self.storage.head, usize::min)
     }
 
     pub fn push_block(&mut self, block: Block) {

@@ -392,3 +392,9 @@ out: [
 line until a converter takes them. `Kawa::leftmost_ref` counts them, so the `Buffer` is never
 released under them, and `Kawa::push_left` realigns them with the rest. `Kawa::consume` can
 therefore be called while `blocks` is not empty.
+
+A `Buffer` is shifted once more than half of it is unused, or all of it: until then, the next writes
+free more. A full `Buffer` with nothing left in `out` has no write to wait for. It holds a message
+head that is not whole, or blocks whose converter waits for the ones that follow, and these cannot be
+read without room. `Kawa::consume` then shifts it at once, by calling `Kawa::make_room`. Call that
+method before you read as well: your last read may have filled the `Buffer` after the last write.

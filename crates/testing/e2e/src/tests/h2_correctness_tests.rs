@@ -35,12 +35,13 @@ use std::{
 };
 
 use sozu_command_lib::{
-    config::ListenerBuilder,
+    config::{DEFAULT_BUFFER_SIZE, ListenerBuilder},
     proto::command::{
         ActivateListener, AddCertificate, CertificateAndKey, ListenerType, RequestHttpFrontend,
         SocketAddress, request::RequestType,
     },
 };
+use sozu_lib::protocol::mux::hpack::Decoder;
 
 use crate::{
     mock::{
@@ -48,7 +49,13 @@ use crate::{
         raw_h2_stall_backend::RawH2StallBackend, sync_backend::Backend as SyncBackend,
     },
     sozu::worker::Worker,
-    tests::{State, h2_utils::*, provide_port, repeat_until_error_or, tests::create_local_address},
+    tests::{
+        State,
+        h2_hpack_tests::{decode_responses, read_until_done},
+        h2_utils::*,
+        provide_port, repeat_until_error_or,
+        tests::create_local_address,
+    },
 };
 
 // ============================================================================
@@ -4661,6 +4668,123 @@ fn test_h2_http10_close_delimited_body_ends_stream_at_backend_close() {
                 "HTTP/1.0 200 OK\r\n\r\nabcd",
                 4,
             ),
+        ),
+        State::Success
+    );
+}
+
+/// Chunked responses of a keep-alive H1 backend whose trailers do not end in
+/// sozu's buffer, on successive streams of one H2 connection. Each reaches
+/// the client whole, trailers included.
+///
+/// Trailers go to an H2 client in one header block, which waits for their
+/// end. With a trailer line waiting, sozu used to keep the body in its buffer
+/// even once it had left, so the end of the trailers found no room and was
+/// not read. The stream ended at `back_timeout`, with RST_STREAM.
+///
+/// TO SEE THIS RED: in `Kawa::leftmost_ref`
+/// (`crates/kawa/src/storage/repr.rs`), return `storage.start` when `out` is
+/// empty and `blocks` is not. For the long trailers alone, make
+/// `Kawa::make_room` do nothing.
+fn try_h2_trailers_cut_by_the_end_of_the_buffer_arrive() -> State {
+    let name = "H2-TRAILERS-CUT";
+    let (worker, front_port, back_address) = setup_single_h1_backend_listener(name, None);
+    let mut backend = SyncBackend::new(format!("{name}-BACKEND"), back_address, "");
+    backend.connect();
+    let front_addr: SocketAddr = format!("127.0.0.1:{front_port}").parse().unwrap();
+    let mut tls = raw_h2_connection(front_addr);
+    h2_handshake_with_initial_window(&mut tls, 1_000_000);
+    // `read_until_done` ends with a read that finds nothing.
+    tls.sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let framing = head.len() + "0000\r\n\r\n0\r\n".len();
+    let first_line = "x-first: 1\r\n";
+    let mut decoder = Decoder::new();
+    let mut success = true;
+    // The length of the second trailer, and the bytes of the trailers that end
+    // the buffer.
+    let cases = [
+        (20, first_line.len()),
+        (20, first_line.len() + 15),
+        (
+            20,
+            first_line.len() + "x-second: ".len() + 20 + "\r\n\r".len(),
+        ),
+        // More than half of the buffer, so less than half for the body.
+        (12_000, 9_000),
+    ];
+    for (index, (length, cut)) in cases.into_iter().enumerate() {
+        let sid = 2 * index as u32 + 1;
+        let second = "2".repeat(length);
+        let size = DEFAULT_BUFFER_SIZE as usize - framing - cut;
+        let response = format!(
+            "{head}{size:04x}\r\n{}\r\n0\r\n{first_line}x-second: {second}\r\n\r\n",
+            "d".repeat(size)
+        );
+
+        let headers = H2Frame::headers(sid, build_get_headers_no_priority(), true, true);
+        tls.write_all(&headers.encode()).unwrap();
+        tls.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while index == 0 && !backend.accept(0) && Instant::now() < deadline {}
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") && Instant::now() < deadline {
+            request += &backend.receive(0).unwrap_or_default();
+        }
+        backend.set_response(response.as_str());
+        let sent = backend.send(0);
+
+        let frames = read_until_done(&mut tls, &[sid], Duration::from_secs(5));
+        let body: usize = frames
+            .iter()
+            .filter(|(kind, _, stream, _)| *kind == H2_FRAME_DATA && *stream == sid)
+            .map(|(.., payload)| payload.len())
+            .sum();
+        let blocks = decode_responses(&mut decoder, &frames).unwrap_or_default();
+        let trailers = blocks.last().map(|(_, fields)| fields.as_slice());
+        let expected = [
+            (b"x-first".to_vec(), b"1".to_vec()),
+            (b"x-second".to_vec(), second.into_bytes()),
+        ];
+        if sent != Some(response.len())
+            || body != size
+            || blocks.len() != 2
+            || trailers != Some(&expected)
+        {
+            println!(
+                "{name}: length={length} cut={cut} sent={sent:?} body={body}/{size} blocks={}",
+                blocks.len()
+            );
+            success = false;
+            break;
+        }
+    }
+
+    let infra_ok = teardown(
+        tls,
+        front_port,
+        worker,
+        Vec::<AsyncBackend<SimpleAggregator>>::new(),
+    );
+    drop(backend);
+    if success && infra_ok {
+        State::Success
+    } else {
+        println!("FAIL {name}: success={success} infra_ok={infra_ok}");
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h2_trailers_cut_by_the_end_of_the_buffer_arrive() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H2: trailers that end past sozu's buffer reach the client",
+            try_h2_trailers_cut_by_the_end_of_the_buffer_arrive
         ),
         State::Success
     );

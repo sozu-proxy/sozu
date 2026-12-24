@@ -2575,10 +2575,14 @@ being closed when it hangs up (`Connection::has_buffer_pressure`) and from
 being timed out: the client is what the stream waits for. An interim head that
 is itself cut short keeps nothing, since only the backend can finish it. Those
 bytes may fill the buffer. Once the interim head has left, nothing else moves
-them, and no room is left to read what follows: `ConnectionH1::readable` shifts
-them to the start of the buffer before it reads, with the blocks of a head that
-has started. The head of a request pipelined behind another is in the same
-place, and gets the same room.
+them, and no room is left to read what follows: `ConnectionH1::readable` calls
+`Kawa::make_room`, which shifts them to the start of the buffer before it
+reads, with the blocks of a head that has started. The head of a request
+pipelined behind another is in the same place, and gets the same room. So do
+trailers that fill the buffer behind a body that has left: an H2 peer gets them
+in one header block, so none leaves before their end is read. `Kawa::consume`
+calls `make_room` too, because `Connection::try_resume_reading`
+(`connection.rs`) resumes a parked read only if the write left room.
 
 Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_response_goes_behind_an_encoded_interim_head_and_replaces_any_other`,
@@ -2587,6 +2591,13 @@ Pinned by `an_interim_head_is_not_a_whole_response`,
 `a_frontend_timeout_does_not_take_an_interim_head_for_the_response` (`mod.rs`),
 `a_response_that_fails_on_a_parked_stream_is_reset` (`h2.rs`),
 `no_answer_is_written_inside_an_interim_head` (`stream.rs`),
+`trailers_cut_by_the_end_of_the_buffer_get_room` and
+`trailers_that_fill_the_buffer_after_the_last_write_get_room`
+(`crates/kawa/tests/shift_with_queued_blocks.rs`),
+`test_h2_trailers_cut_by_the_end_of_the_buffer_arrive`
+(`crates/testing/e2e/src/tests/h2_correctness_tests.rs`),
+`test_h1_long_trailer_behind_a_short_body_is_forwarded`
+(`crates/testing/e2e/src/tests/mux_tests.rs`),
 `test_h2_backend_data_before_the_final_head_is_a_502`
 (`crates/testing/e2e/src/tests/h2_security_header_injection.rs`) and
 `crates/testing/e2e/src/tests/interim_response_tests.rs`.

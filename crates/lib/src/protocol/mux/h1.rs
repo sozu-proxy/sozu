@@ -764,15 +764,12 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         let parts = stream.split(&self.position);
         let kawa = parts.rbuffer;
 
-        // The front of the buffer can hold what has already left, an interim
-        // head or the previous request of the connection, and the rest a head
-        // that is not whole yet. Nothing of such a head is written, so no
-        // write reclaims that room: do it here, or the read parks below for
-        // good and the head is never parsed.
-        if kawa.storage.available_space() == 0 && !kawa.is_main_phase() {
-            let reclaimed = kawa.storage.shift();
-            kawa.push_left(reclaimed as u32);
-        }
+        // The front of the buffer can hold what has already left: an interim
+        // head, the previous request of the connection, or the body whose
+        // trailers follow. If the rest is a head or trailers that are not
+        // whole yet, no write reclaims that room: do it here, or the read
+        // parks below for good and their end is never parsed.
+        kawa.make_room();
 
         // If the buffer has no space, don't attempt a read — socket_read with
         // an empty buffer returns (0, Continue) which is indistinguishable from

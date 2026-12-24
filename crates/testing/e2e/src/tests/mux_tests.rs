@@ -2562,6 +2562,83 @@ fn test_h1_chunked_trailer_forwarded() {
     );
 }
 
+/// A trailer line that takes more than half of sozu's buffer, behind a body
+/// that takes less. The line fills the buffer after the body has left, and
+/// sozu reads its end only if it moves the line to the start of the buffer.
+///
+/// It used to do so for a head only, and the client waited for the end of the
+/// response until `back_timeout`.
+///
+/// TO SEE THIS RED: make `Kawa::make_room` (`crates/kawa/src/storage/repr.rs`)
+/// do nothing. `Kawa::consume` and `ConnectionH1::readable`
+/// (`crates/lib/src/protocol/mux/h1.rs`) both call it, and which one makes the
+/// room depends on what the first read takes.
+fn try_h1_long_trailer_behind_a_short_body_is_forwarded() -> State {
+    let name = "H1-LONG-TRAILER";
+    let front_address = create_local_address();
+    let (config, listeners, state) = Worker::empty_config();
+    let buffer_size = config.buffer_size as usize;
+    let (mut worker, mut backends) =
+        setup_sync_test(name, config, listeners, state, front_address, 1, false);
+    let mut backend = backends.pop().unwrap();
+    backend.connect();
+    let content = format!(
+        "{:x}\r\n{}\r\n0\r\nX-Long: {}\r\n\r\n",
+        buffer_size * 2 / 5,
+        "d".repeat(buffer_size * 2 / 5),
+        "t".repeat(buffer_size * 3 / 4)
+    );
+    let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{content}");
+    backend.set_response(response.as_str());
+
+    let mut stream = raw_connect(front_address);
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write the request");
+    let accepted = backend.accept(0);
+    backend.receive(0);
+    let sent = backend.send(0);
+    let mut received = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received.ends_with(&content) && Instant::now() < deadline {
+        let mut buffer = [0u8; BUFFER_SIZE];
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => received += &String::from_utf8_lossy(&buffer[..n]),
+            Err(_) => {}
+        }
+    }
+
+    worker.soft_stop();
+    let stopped = worker.wait_for_server_stop();
+    if accepted
+        && sent == Some(response.len())
+        && received.ends_with(&format!("\r\n\r\n{content}"))
+        && stopped
+    {
+        State::Success
+    } else {
+        println!(
+            "{name}: accepted={accepted} sent={sent:?}/{} received={} stopped={stopped}",
+            response.len(),
+            received.len()
+        );
+        State::Fail
+    }
+}
+
+#[test]
+fn test_h1_long_trailer_behind_a_short_body_is_forwarded() {
+    assert_eq!(
+        repeat_until_error_or(
+            3,
+            "H1: a trailer line longer than half of the buffer is forwarded",
+            try_h1_long_trailer_behind_a_short_body_is_forwarded,
+        ),
+        State::Success,
+    );
+}
+
 // =========================================================================
 // `http.active_requests` balances over one complete H1 request
 //

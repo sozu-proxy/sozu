@@ -95,7 +95,7 @@ fn send_block(tls: &mut Tls, stream_id: u32, block: &[u8], fragment: usize) -> b
 
 /// Reads frames until every stream of `streams` has ended, a GOAWAY arrived,
 /// or `deadline` elapsed.
-fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Frame> {
+pub(super) fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Frame> {
     let start = Instant::now();
     let mut carry = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
@@ -122,7 +122,7 @@ fn read_until_done(tls: &mut Tls, streams: &[u32], deadline: Duration) -> Vec<Fr
 /// Decodes every response field block in wire order with one decoder, as a
 /// client would, joining CONTINUATION fragments first. Returns each stream's
 /// fields in arrival order.
-fn decode_responses(
+pub(super) fn decode_responses(
     decoder: &mut Decoder,
     frames: &[Frame],
 ) -> Result<Vec<(u32, Vec<Field>)>, DecoderError> {
