@@ -97,6 +97,12 @@
 
 - An order ends as soon as no worker is left to answer it. A worker that fails while it starts is stopped by the main process, which could then miss the end of its command channel: the orders of other clients that this worker had not answered waited for `worker_timeout`. And `sozu upgrade --worker` could wait without end, when the old worker crashed while its replacement started and no listener was active.
 
+<!-- changelog-slot:undo-of-unanswered-orders -->
+
+### Fixed
+
+- The main process keeps in its configuration what its workers have when an order got no answer in time. It undoes such an order for itself, and two cases went wrong when another order followed at once. A new listener was forgotten although a worker had accepted a change of this listener since. And a frontend whose removal got no answer came back after its cluster was removed. `sozu state save` then wrote a configuration that no worker had, and a worker started later received it.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed

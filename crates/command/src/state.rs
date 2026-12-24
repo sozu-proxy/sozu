@@ -161,15 +161,19 @@ pub fn rollback_key(inverse: &Request) -> Option<String> {
         }
         RequestType::RemoveListener(remove) => {
             let proxy = ListenerType::try_from(remove.proxy).ok()?;
-            format!("listener:{proxy:?}:{}", remove.listener_key())
+            listener_rollback_key(proxy, &remove.listener_key())
         }
         RequestType::DeactivateListener(deactivate) => {
             let proxy = ListenerType::try_from(deactivate.proxy).ok()?;
-            format!("listener:{proxy:?}:{}", deactivate.listener_key())
+            listener_rollback_key(proxy, &deactivate.listener_key())
         }
         _ => return None,
     };
     Some(key)
+}
+
+fn listener_rollback_key(proxy: ListenerType, key: &ListenerKey) -> String {
+    format!("listener:{proxy:?}:{key}")
 }
 
 /// Why a UDP cluster and a backend with a `unix_path` never meet in the state.
@@ -819,6 +823,69 @@ impl ConfigState {
             .into_iter()
             .flat_map(|address| self.certificate_add_requests_for_address(address))
             .collect()
+    }
+
+    /// The listener that `request` changes, under the name that [`rollback_key`]
+    /// gives to the inverse of its addition, once this state has accepted it. `None`
+    /// for an order on another kind of object.
+    ///
+    /// Such an order can have no inverse: the activation of a listener that listens
+    /// already, a patch, a removal. Once a worker has applied it, the listener is
+    /// there, or is gone, whatever became of the older orders.
+    pub fn changed_listener(&self, request: &RequestType) -> Option<String> {
+        let (proxy, key) = match request {
+            RequestType::ActivateListener(activate) => (
+                ListenerType::try_from(activate.proxy).ok()?,
+                activate.listener_key(),
+            ),
+            RequestType::DeactivateListener(deactivate) => (
+                ListenerType::try_from(deactivate.proxy).ok()?,
+                deactivate.listener_key(),
+            ),
+            RequestType::RemoveListener(remove) => (
+                ListenerType::try_from(remove.proxy).ok()?,
+                remove.listener_key(),
+            ),
+            RequestType::UpdateHttpListener(patch) => (
+                ListenerType::Http,
+                listener_key_for_update(
+                    &self.http_listeners,
+                    patch.address.into(),
+                    ObjectKind::HttpListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateHttpsListener(patch)
+            | RequestType::UpdateHttpsListenerWithClientAuth(patch) => (
+                ListenerType::Https,
+                listener_key_for_update(
+                    &self.https_listeners,
+                    patch.address.into(),
+                    ObjectKind::HttpsListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateTcpListener(patch) => (
+                ListenerType::Tcp,
+                listener_key_for_update(
+                    &self.tcp_listeners,
+                    patch.address.into(),
+                    ObjectKind::TcpListener,
+                )
+                .ok()?,
+            ),
+            RequestType::UpdateUdpListener(patch) => (
+                ListenerType::Udp,
+                listener_key_for_update(
+                    &self.udp_listeners,
+                    patch.address.into(),
+                    ObjectKind::UdpListener,
+                )
+                .ok()?,
+            ),
+            _ => return None,
+        };
+        Some(listener_rollback_key(proxy, &key))
     }
 
     /// Capture the compensating request that restores this exact state if
@@ -16604,6 +16671,108 @@ mod tests {
         // Anything else is not an inverse the main process stacks.
         assert_eq!(key(RequestType::Logging("info".to_owned())), None);
         assert_eq!(rollback_key(&Request::default()), None);
+    }
+
+    /// Every order that changes a listener names it as the inverse of its add does,
+    /// so that the undo of the add waits for them. A patch gives an address without
+    /// the interface: the state knows which listener it is.
+    ///
+    /// TO SEE THIS RED: delete one arm of [`ConfigState::changed_listener`], or
+    /// build the key of a patch from its address alone.
+    #[test]
+    fn the_orders_on_a_listener_name_it_as_the_undo_of_its_add_does() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let interface = Some("wg0".to_owned());
+        let https_patch = || UpdateHttpsListenerConfig {
+            address,
+            ..Default::default()
+        };
+        let listeners = [
+            (
+                ListenerType::Http,
+                RequestType::AddHttpListener(HttpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+            (
+                ListenerType::Https,
+                RequestType::AddHttpsListener(HttpsListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![
+                    RequestType::UpdateHttpsListener(https_patch()),
+                    RequestType::UpdateHttpsListenerWithClientAuth(https_patch()),
+                ],
+            ),
+            (
+                ListenerType::Tcp,
+                RequestType::AddTcpListener(TcpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateTcpListener(UpdateTcpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+            (
+                ListenerType::Udp,
+                RequestType::AddUdpListener(UdpListenerConfig {
+                    address,
+                    interface: interface.to_owned(),
+                    ..Default::default()
+                }),
+                vec![RequestType::UpdateUdpListener(UpdateUdpListenerConfig {
+                    address,
+                    ..Default::default()
+                })],
+            ),
+        ];
+
+        let mut state = ConfigState::default();
+        let mut undone = HashSet::new();
+        for (proxy, add, patches) in listeners {
+            let proxy = proxy.into();
+            state.dispatch(&add.to_owned().into()).expect("a listener");
+            let undo = rollback_request(&add).and_then(|inverse| rollback_key(&inverse));
+            assert!(undo.is_some(), "{add:?}");
+
+            let mut orders = patches;
+            orders.push(RequestType::ActivateListener(ActivateListener {
+                address,
+                proxy,
+                from_scm: false,
+                interface: interface.to_owned(),
+            }));
+            orders.push(RequestType::DeactivateListener(DeactivateListener {
+                address,
+                proxy,
+                to_scm: false,
+                interface: interface.to_owned(),
+            }));
+            orders.push(RequestType::RemoveListener(RemoveListener {
+                address,
+                proxy,
+                interface: interface.to_owned(),
+            }));
+            for order in orders {
+                assert_eq!(state.changed_listener(&order), undo, "{order:?}");
+            }
+            assert_eq!(state.changed_listener(&add), None, "an add has an inverse");
+            undone.insert(undo);
+        }
+        assert_eq!(undone.len(), 4, "one listener per type");
+        let other = RequestType::RemoveCluster("cluster_1".to_owned());
+        assert_eq!(state.changed_listener(&other), None);
     }
 
     /// A frontend removal takes the position of the frontend the state holds

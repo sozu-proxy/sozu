@@ -2915,6 +2915,24 @@ impl Server {
         }
     }
 
+    /// Register on [`Self::rollbacks`] an order the state has just accepted, with
+    /// its inverse if it has one.
+    pub(crate) fn claim_rollback(
+        &mut self,
+        request: &Request,
+        inverse: Option<Request>,
+    ) -> Option<RollbackTicket> {
+        if let Some(inverse) = inverse {
+            return self.rollbacks.owe(inverse);
+        }
+        let request = request.request_type.as_ref()?;
+        if let RequestType::RemoveCluster(cluster_id) = request {
+            self.rollbacks.cluster_removed(cluster_id);
+        }
+        let listener = self.state.changed_listener(request)?;
+        Some(self.rollbacks.watch(listener))
+    }
+
     /// Hand the claim `ticket` of [`Self::rollbacks`] to the gatherer of the
     /// queued task `task_id`, for the entry `request_id` it just scattered. A
     /// claim nobody owns is released at once, as kept.
@@ -11785,7 +11803,7 @@ pub(super) mod tests {
     /// not run ahead of the newer order either.
     ///
     /// TO SEE THIS RED: in `scatter_accepted_entry` (`crates/bin/src/command/requests.rs`)
-    /// skip the `server.rollbacks.owe` call (`let ticket = None;`): the replay
+    /// skip the `Server::claim_rollback` call (`let ticket = None;`): the replay
     /// entry reverts on its own when its deadline expires, finds the frontend
     /// already removed, and the removal's inverse puts the frontend back.
     #[test]

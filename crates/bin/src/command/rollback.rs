@@ -39,6 +39,14 @@
 //! - an object that has no other order in flight is undone at once, as it
 //!   always was.
 //!
+//! An order can have no inverse and change an object that another order may have
+//! added: a listener patch, the removal of a listener, the activation of one that
+//! listens already. It registers all the same ([`RollbackLedger::watch`]), or the
+//! workers that accepted it would keep a listener that the main process forgets.
+//! The removal of a cluster takes its frontends along, so the orders that would
+//! put one of them back have nothing left to undo
+//! ([`RollbackLedger::cluster_removed`]).
+//!
 //! Every order that registers here MUST settle, whether it is reverted or
 //! kept, or it holds back the reverts of every older order on its object for
 //! the life of the process. A task that is dropped without finishing releases
@@ -186,7 +194,9 @@ enum Verdict {
 #[derive(Debug)]
 struct Owed {
     ticket: RollbackTicket,
-    inverse: Request,
+    /// `None` when nothing undoes the order. It is there for the older ones on its
+    /// object, which wait for its verdict.
+    inverse: Option<Request>,
     verdict: Verdict,
 }
 
@@ -229,6 +239,17 @@ impl RollbackLedger {
     /// the ledger stacks; such an order reverts on its own.
     pub(crate) fn owe(&mut self, inverse: Request) -> Option<RollbackTicket> {
         let key = rollback_key(&inverse)?;
+        Some(self.stack(key, Some(inverse)))
+    }
+
+    /// Register an order that the main process state has just accepted and that
+    /// nothing undoes, on the listener that it changes, `key`. The older orders on
+    /// this listener wait for its verdict, and stand if a worker acknowledges it.
+    pub(crate) fn watch(&mut self, key: String) -> RollbackTicket {
+        self.stack(key, None)
+    }
+
+    fn stack(&mut self, key: String, inverse: Option<Request>) -> RollbackTicket {
         let ticket = RollbackTicket(self.next_ticket);
         self.next_ticket += 1;
         self.keys.insert(ticket, key.clone());
@@ -242,7 +263,16 @@ impl RollbackLedger {
             self.stacks.values().map(Vec::len).sum::<usize>(),
             "every live ticket sits in exactly one stack"
         );
-        Some(ticket)
+        ticket
+    }
+
+    /// The cluster `cluster_id` was removed, which nothing undoes: its frontends
+    /// went with it, and the undo of an older removal must not bring one back.
+    pub(crate) fn cluster_removed(&mut self, cluster_id: &str) {
+        for owed in self.stacks.values_mut().flatten() {
+            owed.inverse
+                .take_if(|inverse| adds_a_frontend_to(inverse, cluster_id));
+        }
     }
 
     /// Settle the claim an ended order holds, with the verdict of
@@ -313,10 +343,10 @@ impl RollbackLedger {
                 Verdict::Revert if blocked => {}
                 Verdict::Revert => {
                     resolved[index] = true;
-                    unwind.push(Unwind {
-                        inverse: owed.inverse.clone(),
+                    unwind.extend(owed.inverse.clone().map(|inverse| Unwind {
+                        inverse,
                         deferred: owed.ticket != ticket,
-                    });
+                    }));
                 }
             }
         }
@@ -408,6 +438,26 @@ impl RollbackLedger {
     }
 }
 
+/// Whether `request` adds a frontend that routes to the cluster `cluster_id`.
+fn adds_a_frontend_to(request: &Request, cluster_id: &str) -> bool {
+    let cluster = match &request.request_type {
+        Some(
+            RequestType::AddHttpFrontend(front)
+            | RequestType::AddHttpFrontendWithSilentClose(front)
+            | RequestType::AddHttpFrontendWithAnswer(front)
+            | RequestType::AddHttpFrontendWithHeaderPredicates(front)
+            | RequestType::AddHttpsFrontend(front)
+            | RequestType::AddHttpsFrontendWithSilentClose(front)
+            | RequestType::AddHttpsFrontendWithAnswer(front)
+            | RequestType::AddHttpsFrontendWithHeaderPredicates(front),
+        ) => front.cluster_id.as_deref(),
+        Some(RequestType::AddTcpFrontend(front)) => Some(front.cluster_id.as_str()),
+        Some(RequestType::AddUdpFrontend(front)) => Some(front.cluster_id.as_str()),
+        _ => None,
+    };
+    cluster == Some(cluster_id)
+}
+
 /// sozu#1313: response accounting for the two BULK apply paths.
 ///
 /// `load_state` and `load_static_config` scatter hundreds of INDEPENDENT
@@ -451,7 +501,8 @@ impl PerEntryGatherer {
     /// Settle every entry of a task that is over, reverted or kept, and return
     /// the inverses that may be dispatched now, in order, each with the entry
     /// whose end released it. An entry whose revert waits behind a newer order
-    /// on its object is reverted when that order ends.
+    /// on its object is reverted when that order ends. The newest entry goes
+    /// first, so that none of them waits for a later one of the same task.
     ///
     /// Same safety bound as the live fan-out: an entry at least one worker
     /// applied is never reverted, and an entry whose verb has no unambiguous
@@ -462,7 +513,7 @@ impl PerEntryGatherer {
         timed_out: bool,
     ) -> Vec<(&ScatteredEntry, Unwind)> {
         let mut unwind = Vec::new();
-        for entry in self.entries.values() {
+        for entry in self.entries.values().rev() {
             let revert = should_rollback_fanout(timed_out, entry.expected, entry.ok, entry.errors);
             // Every entry settles its claim, reverted or kept: a newer order on
             // the same object may be waiting for it, and this entry's own
@@ -997,8 +1048,10 @@ mod order_tests {
         channel::Channel,
         config::Config,
         proto::command::{
-            Cluster, Response, ResponseStatus, RunState, WorkerRequest, WorkerResponse,
-            request::RequestType,
+            ActivateListener, Cluster, HeaderMatchKind, HeaderPredicate, HttpListenerConfig,
+            ListenerType, RedirectPolicy, RequestHttpFrontend, RequestTcpFrontend,
+            RequestUdpFrontend, Response, ResponseStatus, RunState, SocketAddress,
+            UpdateHttpListenerConfig, WorkerRequest, WorkerResponse, request::RequestType,
         },
         ready::Ready,
         state::ConfigState,
@@ -1123,20 +1176,23 @@ mod order_tests {
             assert!(load_static_config(server, Some(client), Some(path)));
         }
 
-        /// The worker launched in position `worker` gives `status` to every order
-        /// it received since the last call.
-        fn answer(&mut self, worker: usize, status: ResponseStatus) {
+        /// The orders that the worker launched in position `worker` received since
+        /// the last call.
+        fn received(&mut self, worker: usize) -> Vec<WorkerRequest> {
             for session in self.hub.workers.values_mut() {
                 session.update_readiness(Ready::WRITABLE);
                 session.ready();
             }
-            let orders: Vec<WorkerRequest> = {
-                let (channel, _) = &mut self.system.launched.borrow_mut()[worker];
-                channel.handle_events(Ready::READABLE);
-                extract_messages(channel)
-            };
+            let (channel, _) = &mut self.system.launched.borrow_mut()[worker];
+            channel.handle_events(Ready::READABLE);
+            extract_messages(channel)
+        }
+
+        /// The worker launched in position `worker` gives `status` to every order
+        /// it received since the last call.
+        fn answer(&mut self, worker: usize, status: ResponseStatus) {
             let id = u32::try_from(worker).expect("workers are numbered from zero");
-            for order in orders {
+            for order in self.received(worker) {
                 let answer = WorkerResponse {
                     id: order.id,
                     status: status.into(),
@@ -1382,6 +1438,149 @@ mod order_tests {
         assert!(main.hub.state.http_listeners.is_empty());
         assert_eq!(main.hub.state.clusters.len(), 1);
         assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+    }
+
+    /// The activation of a listener has no inverse when it changes nothing, and a
+    /// patch never has one. A worker that accepts such an order has the listener, so
+    /// the main process keeps it too, although nobody answered the order that added
+    /// it. If the later order fails as well, the listener goes once both are over.
+    ///
+    /// TO SEE THIS RED: return `None` for an order without an inverse in
+    /// `Server::claim_rollback` (`crates/bin/src/command/server.rs`). The main
+    /// process then forgets, ten seconds after the first order, a listener that its
+    /// workers have: the next one starts without it.
+    #[test]
+    fn a_listener_stands_once_a_worker_accepted_a_later_order_on_it() {
+        let address = SocketAddress::new_v4(127, 0, 0, 1, 8080);
+        let listener = RequestType::AddHttpListener(HttpListenerConfig {
+            address,
+            ..HttpListenerConfig::default()
+        });
+        let patch = RequestType::UpdateHttpListener(UpdateHttpListenerConfig {
+            address,
+            sticky_name: Some("another".to_owned()),
+            ..UpdateHttpListenerConfig::default()
+        });
+        for replayed in [false, true] {
+            for (accepted, kept) in [(true, 1), (false, 0)] {
+                let mut main = Supervised::with_workers(1);
+                main.order(listener.to_owned());
+                assert_eq!(main.received(0).len(), 1, "it is never answered");
+                main.wait(TIMEOUT / 2);
+                if replayed {
+                    let activation = ActivateListener {
+                        address,
+                        proxy: ListenerType::Http.into(),
+                        from_scm: false,
+                        interface: None,
+                    };
+                    main.replay(&[
+                        listener.to_owned(),
+                        RequestType::ActivateListener(activation),
+                    ]);
+                } else {
+                    main.order(patch.to_owned());
+                }
+
+                main.wait(TIMEOUT / 2 + TICK);
+                assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+                assert_eq!(
+                    main.hub.state.http_listeners.len(),
+                    1,
+                    "the later order is in flight"
+                );
+                if accepted {
+                    main.answer(0, ResponseStatus::Ok);
+                } else {
+                    main.wait(TIMEOUT);
+                }
+                assert_eq!(main.hub.state.http_listeners.len(), kept);
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
+    }
+
+    /// A frontend is removed, then its cluster, before any worker has answered. The
+    /// removal of the frontend fails, and its undo would put back a frontend whose
+    /// cluster is gone. The removal of another cluster changes nothing for it.
+    ///
+    /// TO SEE THIS RED: delete the call of [`RollbackLedger::cluster_removed`] in
+    /// `Server::claim_rollback` (`crates/bin/src/command/server.rs`), or one arm of
+    /// [`adds_a_frontend_to`].
+    #[test]
+    fn a_failed_removal_does_not_bring_back_the_frontend_of_a_removed_cluster() {
+        let answer = RequestHttpFrontend {
+            redirect: Some(RedirectPolicy::Answer.into()),
+            answer_status: Some(404),
+            ..frontend("a.example.com")
+        };
+        let silent = RequestHttpFrontend {
+            redirect: Some(RedirectPolicy::SilentClose.into()),
+            ..frontend("a.example.com")
+        };
+        let predicate = RequestHttpFrontend {
+            header_predicates: vec![HeaderPredicate {
+                name: "x-tenant".to_owned(),
+                kind: HeaderMatchKind::Present.into(),
+                value: None,
+            }],
+            ..frontend("a.example.com")
+        };
+        let tcp = RequestTcpFrontend {
+            cluster_id: "cluster_1".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1026),
+            ..RequestTcpFrontend::default()
+        };
+        let udp = RequestUdpFrontend {
+            cluster_id: "cluster_1".to_owned(),
+            address: SocketAddress::new_v4(127, 0, 0, 1, 1027),
+            ..RequestUdpFrontend::default()
+        };
+        let mut frontends = vec![
+            (
+                RequestType::AddTcpFrontend(tcp.to_owned()),
+                RequestType::RemoveTcpFrontend(tcp),
+            ),
+            (
+                RequestType::AddUdpFrontend(udp.to_owned()),
+                RequestType::RemoveUdpFrontend(udp),
+            ),
+        ];
+        for front in [frontend("a.example.com"), answer, silent, predicate] {
+            frontends.push((
+                RequestType::add_http_frontend(front.to_owned()),
+                RequestType::remove_http_frontend(front.to_owned()),
+            ));
+            frontends.push((
+                RequestType::add_https_frontend(front.to_owned()),
+                RequestType::remove_https_frontend(front),
+            ));
+        }
+        for (add, remove) in frontends {
+            for (removed_cluster, left) in [("cluster_1", 0), ("cluster_2", 1)] {
+                let mut main = Supervised::with_workers(1);
+                for cluster_id in ["cluster_1", "cluster_2"] {
+                    main.order(RequestType::AddCluster(Cluster {
+                        cluster_id: cluster_id.to_owned(),
+                        ..Cluster::default()
+                    }));
+                }
+                main.order(add.to_owned());
+                main.answer(0, ResponseStatus::Ok);
+                assert_eq!(main.frontends(), 1, "{add:?}");
+
+                main.order(remove.to_owned());
+                assert_eq!(main.received(0).len(), 1, "it is never answered");
+                main.order(RequestType::RemoveCluster(removed_cluster.to_owned()));
+                main.answer(0, ResponseStatus::Ok);
+                assert_eq!(main.frontends(), 0);
+
+                main.wait(TIMEOUT + TICK);
+                assert_eq!(main.last_answer().status, ResponseStatus::Failure as i32);
+                assert_eq!(main.frontends(), left, "{add:?} and {removed_cluster}");
+                assert_eq!(main.hub.rollbacks.live_tickets(), 0);
+            }
+        }
     }
 
     /// The object of an unacknowledged order may be gone when the order is

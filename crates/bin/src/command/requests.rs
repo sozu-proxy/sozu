@@ -4873,9 +4873,7 @@ pub fn worker_request(
 
     // The state accepted the order: from here its revert is owed in the order
     // the orders were applied, and not in the order their deadlines expire.
-    let rollback_ticket = rollback
-        .as_ref()
-        .and_then(|inverse| server.rollbacks.owe(inverse.clone()));
+    let rollback_ticket = server.claim_rollback(&request, rollback.clone());
     server.scatter(
         request,
         Box::new(WorkerTask {
@@ -5982,11 +5980,8 @@ fn scatter_accepted_entry(
     task_id: usize,
     request_id: usize,
 ) {
-    let ticket = request
-        .request_type
-        .as_ref()
-        .and_then(compute_rollback)
-        .and_then(|inverse| server.rollbacks.owe(inverse));
+    let inverse = request.request_type.as_ref().and_then(compute_rollback);
+    let ticket = server.claim_rollback(&request, inverse);
     server.scatter_on(request, task_id, request_id, None);
     if let Some(ticket) = ticket {
         server.adopt_rollback_ticket(task_id, request_id, ticket);

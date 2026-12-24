@@ -500,14 +500,20 @@ frontend by its canonical `(address, sni, alpn)`, a UDP frontend by its address,
 a listener and its activation flag by type and `address%interface` — each
 spelled the way `ConfigState::dispatch` identifies the object, an order and
 the inverse that undoes it sharing one key. Every order registers with
-`RollbackLedger::owe` when the state accepts it (`worker_request`,
-`apply_saved_entry`, `load_static_config`) and settles with
+`Server::claim_rollback` (`server.rs`) when the state accepts it (`worker_request`,
+`scatter_accepted_entry`) and settles with
 `RollbackLedger::settle` when its fan-out ends, reverted or kept
 (`WorkerTask::on_finish`, `PerEntryGatherer::settle`). `settle`
 walks the stack from the newest order: a revert waits while a newer order on
 its object is still in flight, then runs newest first behind it; an order that
 a worker acknowledged supersedes every older revert on its object, which is
-dropped; orders on different objects never wait for each other. A replay that
+dropped; orders on different objects never wait for each other. An order that
+nothing undoes registers too when it changes a listener
+(`ConfigState::changed_listener`, `crates/command/src/state.rs`): a patch, a removal,
+the activation of a listener that listens already. A worker that accepts one of
+them holds that listener, or no longer does, whatever became of its add. The
+removal of a cluster takes its frontends along, so `RollbackLedger::cluster_removed`
+drops the inverses that would put one of them back. A replay that
 `load_state` cancels gives its claims back with `Server::cancel_task`. The
 ledger is not part of an upgrade snapshot: a task restored by a main upgrade
 holds no claim and reverts on its own when it ends, exactly as before, so an
