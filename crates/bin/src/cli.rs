@@ -1663,7 +1663,10 @@ pub enum HttpListenerCmd {
         answer_404: Option<PathBuf>,
         #[clap(long, help = "path to file for the 408 answer body")]
         answer_408: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 413 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 413 answer body (request head larger than buffer_size)"
+        )]
         answer_413: Option<PathBuf>,
         #[clap(long, help = "path to file for the 421 answer body")]
         answer_421: Option<PathBuf>,
@@ -1678,7 +1681,10 @@ pub enum HttpListenerCmd {
         answer_503: Option<PathBuf>,
         #[clap(long, help = "path to file for the 504 answer body")]
         answer_504: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 507 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 507 answer body (response head larger than buffer_size)"
+        )]
         answer_507: Option<PathBuf>,
     },
 }
@@ -2018,7 +2024,10 @@ pub enum HttpsListenerCmd {
         answer_404: Option<PathBuf>,
         #[clap(long, help = "path to file for the 408 answer body")]
         answer_408: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 413 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 413 answer body (request head larger than buffer_size)"
+        )]
         answer_413: Option<PathBuf>,
         #[clap(long, help = "path to file for the 421 answer body")]
         answer_421: Option<PathBuf>,
@@ -2033,7 +2042,10 @@ pub enum HttpsListenerCmd {
         answer_503: Option<PathBuf>,
         #[clap(long, help = "path to file for the 504 answer body")]
         answer_504: Option<PathBuf>,
-        #[clap(long, help = "path to file for the 507 answer body")]
+        #[clap(
+            long,
+            help = "path to file for the 507 answer body (response head larger than buffer_size)"
+        )]
         answer_507: Option<PathBuf>,
 
         // ── HSTS (RFC 6797) listener-default knobs ──

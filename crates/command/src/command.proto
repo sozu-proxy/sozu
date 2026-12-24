@@ -1230,7 +1230,7 @@ message CustomHttpAnswers {
     optional string answer_404 = 4;
     // RequestTimeout
     optional string answer_408 = 5;
-    // PayloadTooLarge
+    // PayloadTooLarge: the head of the request does not fit in buffer_size
     optional string answer_413 = 6;
     // MisdirectedRequest (RFC 9110 §15.5.20, TLS SNI ↔ :authority mismatch)
     optional string answer_421 = 11;
@@ -1240,7 +1240,7 @@ message CustomHttpAnswers {
     optional string answer_503 = 8;
     // GatewayTimeout
     optional string answer_504 = 9;
-    // InsufficientStorage
+    // InsufficientStorage: the head of the response does not fit in buffer_size
     optional string answer_507 = 10;
     // TooManyRequests (per-(cluster, source-IP) connection limit hit)
     optional string answer_429 = 12;

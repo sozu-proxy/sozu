@@ -651,7 +651,8 @@ The head has `request_timeout` to come whole, however its bytes are spaced:
 from the start of the connection (the end of the handshake over TLS) for the
 first request, from its own first byte for a later one. Past that deadline Sōzu
 answers a 408 and closes. The body has no such deadline: `front_timeout` bounds
-the silence between two of its bytes (`mux/LIFECYCLE.md` §7.1).
+the silence between two of its bytes (`mux/LIFECYCLE.md` §7.1). A head that
+fills the buffer (`buffer_size`) before its end is answered a 413 at once.
 
 ### 6.2 Route and gate
 

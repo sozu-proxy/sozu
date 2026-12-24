@@ -84,6 +84,7 @@ mod listener_reactivation_tests;
 mod listener_update_tests;
 mod metrics_lifecycle_tests;
 mod mux_tests;
+mod oversized_head_tests;
 mod passive_detection_tests;
 mod path_canonicalization_tests;
 mod protocol_pair_matrix;

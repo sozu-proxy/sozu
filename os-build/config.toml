@@ -203,7 +203,8 @@ address = "0.0.0.0:80"
 # answer_404 = "/absolute/path/to/custom_404.http"
 # a 408 response is sent when a frontend has a Deny rule (unusual)
 # answer_408 = "/absolute/path/to/custom_408.http"
-# a 413 response is sent when a request was too large
+# a 413 response is sent when the head of an HTTP/1.1 request (its first line and
+# its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
@@ -214,7 +215,8 @@ address = "0.0.0.0:80"
 # frontend timed out while waiting on a backend (a connect timeout fails over
 # to another backend and ends in 503 once attempts are spent)
 # answer_504 = "/absolute/path/to/custom_504.http"
-# a 507 response occurs when the response sent by a backend is too big
+# a 507 response is sent when the head of the response of an HTTP/1.1 backend
+# does not fit in `buffer_size`
 # answer_507 = "/absolute/path/to/custom_507.http"
 
 # defines the sticky session cookie's name, if `sticky_session` is activated for
@@ -244,7 +246,8 @@ address = "0.0.0.0:443"
 # answer_404 = "/absolute/path/to/custom_404.http"
 # a 408 response is sent when a frontend has a Deny rule (unusual)
 # answer_408 = "/absolute/path/to/custom_408.http"
-# a 413 response is sent when a request was too large
+# a 413 response is sent when the head of an HTTP/1.1 request (its first line and
+# its headers) does not fit in `buffer_size`
 # answer_413 = "/absolute/path/to/custom_413.http"
 # a 502 response means the response sent by a backend could not be parsed by Sōzu
 # answer_502 = "/absolute/path/to/custom_502.http"
@@ -255,7 +258,8 @@ address = "0.0.0.0:443"
 # frontend timed out while waiting on a backend (a connect timeout fails over
 # to another backend and ends in 503 once attempts are spent)
 # answer_504 = "/absolute/path/to/custom_504.http"
-# a 507 response occurs when the response sent by a backend is too big
+# a 507 response is sent when the head of the response of an HTTP/1.1 backend
+# does not fit in `buffer_size`
 # answer_507 = "/absolute/path/to/custom_507.http"
 
 # defines the sticky session cookie's name, if `sticky_session` is activated for

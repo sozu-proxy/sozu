@@ -14251,6 +14251,277 @@ mod tests {
         );
     }
 
+    /// A request whose head does not fit in the buffer is answered as soon as
+    /// the buffer is full, on a new connection as on one that has served a
+    /// request. Its end could never be read, so it waited for its timeout and
+    /// a 408. One that fits to the last byte is a request like another.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): no
+    /// answer comes. Or compare the space left with 1 instead of 0 in
+    /// `refuse_head_over_buffer`: the head that fits is refused.
+    #[test]
+    fn a_request_head_larger_than_the_buffer_is_answered_413_at_once() {
+        const BUFFER: usize = 2048;
+        const START: &str = "GET / HTTP/1.1\r\nHost: example.com\r\nX-Fill: ";
+
+        for (served, size) in [
+            (false, BUFFER),
+            (true, BUFFER),
+            (false, BUFFER + 1),
+            (true, BUFFER + 1),
+            (false, 4 * BUFFER),
+        ] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(2, 4, BUFFER)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, STAGED_FRONT_TIMEOUT);
+            if served {
+                mark_served_once(&mut mux);
+            }
+            let fill = "f".repeat(size - START.len() - 4);
+            let head = format!("{START}{fill}\r\n\r\n");
+            if size == BUFFER {
+                // Its last byte comes alone: until then one byte of room is
+                // left, which is enough.
+                let (start, end) = head.split_at(size - 1);
+                deliver(&mut mux, Token(0), &mut client, start.as_bytes());
+                for _ in 0..200 {
+                    serve(&mut mux);
+                    if mux.context.streams[0].front.storage.data().len() == start.len() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // The helper reads an HTTP/1.1 connection as well.
+                read_h2_requests(&mut mux, &mut client, end.as_bytes(), 1);
+                assert!(!mux.context.streams[0].front.is_error(), "{served}");
+                continue;
+            }
+
+            deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+            let mut received = Vec::new();
+            for _ in 0..200 {
+                let result = mux.ready(
+                    Rc::new(RefCell::new(NoDialSession)),
+                    Rc::new(RefCell::new(RemoveOnlyProxy)),
+                    &mut SessionMetrics::new(None),
+                );
+                drain_into(&mut client, &mut received);
+                if result != SessionResult::Continue || !received.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answer = String::from_utf8_lossy(&received);
+            assert!(
+                answer.starts_with("HTTP/1.1 413 "),
+                "{served} {size}: {answer:?}"
+            );
+            assert!(
+                answer.contains(
+                    "Request needed more than 2048 bytes to fit. Parser stopped at phase: Headers."
+                ),
+                "{served} {size}: {answer:?}"
+            );
+            assert!(
+                mux.context.pending_links.is_empty() && mux.router.backends.is_empty(),
+                "{served} {size}: the request went no further"
+            );
+        }
+    }
+
+    /// A response whose head does not fit in the buffer ends its request as
+    /// soon as the buffer is full, with a 507, which follows the interim
+    /// response that the client may have. The connection of the backend, which
+    /// holds the rest of that head, is closed, and the request is taken off
+    /// its count.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`), and
+    /// neither ends; or the arm of `end_stream_decision`
+    /// (`crates/lib/src/protocol/mux/shared.rs`) that answers 507.
+    #[test]
+    fn a_response_head_larger_than_the_buffer_ends_its_request_at_once() {
+        const BUFFER: usize = 2048;
+        const BACKEND: Token = Token(1);
+        const EARLY_HINTS: &str = "HTTP/1.1 103 Early Hints\r\n\r\n";
+        const START: &str = "HTTP/1.1 200 OK\r\nX-Fill: ";
+
+        for interim in ["", EARLY_HINTS] {
+            let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+            let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+            let (connection, mut backend_peer) =
+                test_backend_connection(&mut mux, Duration::from_secs(30));
+            let backend = register_charged_backend_stream(&mut mux, BACKEND, connection);
+            // A request received whole and written to the backend.
+            mux.context.streams[0].front.parsing_phase = kawa::ParsingPhase::Terminated;
+            mux.context.streams[0].front.consumed = true;
+            mux.context.streams[0].metrics.mark_request_start();
+            mux.frontend.readiness_mut().event = Ready::EMPTY;
+
+            let session: Rc<RefCell<dyn ProxySession>> = Rc::new(RefCell::new(NoDialSession));
+            let proxy: Rc<RefCell<dyn L7Proxy>> = Rc::new(RefCell::new(RemoveOnlyProxy));
+            let mut metrics = SessionMetrics::new(None);
+            let mut received = Vec::new();
+            if !interim.is_empty() {
+                deliver_to_backend(&mut mux, BACKEND, &mut backend_peer, interim.as_bytes());
+                for _ in 0..200 {
+                    mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+                    ready_pass(&mut mux);
+                    drain_into(&mut client, &mut received);
+                    if received.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(received.starts_with(b"HTTP/1.1 103 "), "premise");
+            }
+            let behind = received.len();
+            // The buffer does not keep `HTTP/1.1 `, so it takes a little more.
+            let head = format!("{START}{}", "f".repeat(BUFFER));
+            deliver_to_backend(&mut mux, BACKEND, &mut backend_peer, head.as_bytes());
+            let mut closed = false;
+            for _ in 0..200 {
+                mux.frontend.readiness_mut().event.insert(Ready::WRITABLE);
+                closed =
+                    mux.ready(session.clone(), proxy.clone(), &mut metrics) == SessionResult::Close;
+                drain_into(&mut client, &mut received);
+                if closed {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(closed, "the built-in page closes the client connection");
+
+            let answer = String::from_utf8_lossy(&received[behind..]);
+            assert!(
+                answer.starts_with("HTTP/1.1 507 "),
+                "{interim:?}: {answer:?}"
+            );
+            assert!(
+                answer.contains(
+                    "Response needed more than 2048 bytes to fit. Parser stopped at phase: Headers."
+                ),
+                "{interim:?}: {answer:?}"
+            );
+            assert!(
+                match mux.router.backends.get(&BACKEND) {
+                    None => true,
+                    Some(Connection::H1(h1)) => matches!(
+                        h1.position,
+                        Position::Client(_, _, BackendStatus::Disconnecting)
+                    ),
+                    Some(Connection::H2(_)) => false,
+                },
+                "a connection that holds the rest of a head takes no other request"
+            );
+            mux.close(proxy, &mut metrics);
+            assert_eq!(backend.borrow().active_requests, 0);
+        }
+    }
+
+    /// The start of the next head can fill the buffer while a request is served,
+    /// when the READABLE interest outlived that request: it came whole before the
+    /// `100 Continue` it asked for. Nothing more is read then, and the head is
+    /// refused once the response before it has left.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_write` (`crates/lib/src/protocol/mux/h1.rs`): no
+    /// answer comes.
+    #[test]
+    fn a_head_that_filled_the_buffer_behind_a_request_is_answered_413() {
+        const BUFFER: usize = 2048;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 8, BUFFER)));
+        let (mut mux, mut client) = h1_mux_with_idle_stream(&pool, Duration::from_secs(60));
+        let Connection::H1(h1) = &mut mux.frontend else {
+            unreachable!("the helper builds an H1 frontend")
+        };
+        h1.stream = Some(0);
+        let first = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let slot = read_h2_requests(&mut mux, &mut client, first, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/");
+
+        let head = format!("GET / HTTP/1.1\r\nX: {}", "f".repeat(2 * BUFFER));
+        deliver(&mut mux, Token(0), &mut client, head.as_bytes());
+        for _ in 0..200 {
+            mux.frontend
+                .readiness_mut()
+                .interest
+                .insert(Ready::READABLE);
+            mux.update_readiness(Token(0), Ready::READABLE);
+            serve(&mut mux);
+            if mux.context.streams[slot].front.storage.data().len() == BUFFER {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mux.context.streams[slot].front.storage.data().len(),
+            BUFFER,
+            "premise: the next head fills the buffer"
+        );
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        deliver(&mut mux, BACKEND, &mut back_peer, response);
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            serve(&mut mux);
+            drain_into(&mut client, &mut received);
+            if received.len() > response.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.contains("\r\n\r\nokHTTP/1.1 413 "), "{received:?}");
+    }
+
+    /// An HTTP/2 client gets the 507 of a response head that does not fit in the
+    /// buffer of its HTTP/1.1 backend, on that stream alone.
+    ///
+    /// TO SEE THIS RED: drop the call of `refuse_head_over_buffer` in
+    /// `ConnectionH1::handle_read` (`crates/lib/src/protocol/mux/h1.rs`): the
+    /// stream does not end.
+    #[test]
+    fn an_h2_client_gets_the_507_of_a_response_head_larger_than_the_buffer() {
+        const BUFFER: usize = 16384;
+        const BACKEND: Token = Token(1);
+
+        let pool = Rc::new(RefCell::new(Pool::with_capacity(4, 16, BUFFER)));
+        let (mut mux, mut client) = h2_mux_past_preface(&pool);
+        let mut encoder = crate::protocol::mux::hpack::Encoder::new();
+        let request = h2_get_frame(&mut encoder, 1, b"/large");
+        let slot = read_h2_requests(&mut mux, &mut client, &request, 1)[0];
+        let mut back_peer = link_to_new_h1_backend(&mut mux, slot, BACKEND);
+        backend_reads_request(&mut mux, &mut back_peer, "/large");
+
+        let head = format!("HTTP/1.1 200 OK\r\nX: {}", "f".repeat(BUFFER));
+        deliver(&mut mux, BACKEND, &mut back_peer, head.as_bytes());
+        let mut received = Vec::new();
+        for _ in 0..2000 {
+            mux.update_readiness(BACKEND, Ready::READABLE);
+            // The session goes on: a pass that closes it fails here.
+            ready_pass(&mut mux);
+            drain_into(&mut client, &mut received);
+            if h2_stream_ended(&received, 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let page = h2_stream_data(&received, 1);
+        let page = String::from_utf8_lossy(&page);
+        assert!(
+            page.contains("Response needed more than 16384 bytes to fit."),
+            "{page:?}"
+        );
+        assert!(
+            mux.router.backends.is_empty(),
+            "a connection that holds the rest of a head takes no other request"
+        );
+    }
+
     /// Invariant 14, on the path of a backend response that does not parse:
     /// `ConnectionH1::handle_read` ends the stream of the backend connection
     /// through the inherent `ConnectionH1::end_stream`, not through

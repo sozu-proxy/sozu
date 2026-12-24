@@ -176,7 +176,7 @@ The `sozu.http.errors` counter is the sum of failed requests. It contains the fo
 * `sozu.http.frontend_parse_errors`: sozu received some invalid traffic
 * `sozu.http.400.errors`: cannot parse hostname
 * `sozu.http.404.errors`: unknown hostname and/or path
-* `sozu.http.413.errors`: request too large
+* `sozu.http.413.errors`: the head of the request does not fit in `buffer_size`
 * `sozu.http.503.errors`: could not connect to backend server, or no backend server available for the corresponding cluster
 
 Going further, backend connections issues are tracked by the following metrics:

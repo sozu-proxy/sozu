@@ -190,12 +190,12 @@ fn states_its_length(rendered: &DefaultAnswerStream) -> bool {
 /// Build a `DefaultAnswer` variant for the given status code.
 ///
 /// `front` and `back` are the request and the response that the answer ends or
-/// replaces: a 400 says where the parser stopped on the first, a 502 where it
-/// stopped on the second ([`ParseDetail`]). `elapsed` is the timeout behind a
-/// 408 or a 504. The 301 redirect and 401 unauthorized variants take the
-/// caller-supplied context (the `Location` URL and the `WWW-Authenticate`
-/// realm respectively) so the routing layer can drive both `https_redirect`
-/// and the explicit `RedirectPolicy::PERMANENT` /
+/// replaces: a 400 and a 413 say where the parser stopped on the first, a 502
+/// and a 507 where it stopped on the second ([`ParseDetail`]). `elapsed` is the
+/// timeout behind a 408 or a 504. The 301 redirect and 401 unauthorized
+/// variants take the caller-supplied context (the `Location` URL and the
+/// `WWW-Authenticate` realm respectively) so the routing layer can drive both
+/// `https_redirect` and the explicit `RedirectPolicy::PERMANENT` /
 /// `RedirectPolicy::UNAUTHORIZED` policies through the same chokepoint.
 fn default_answer_for_code(
     code: u16,
@@ -244,6 +244,11 @@ fn default_answer_for_code(
         408 => DefaultAnswer::Answer408 {
             duration: duration(),
         },
+        413 => DefaultAnswer::Answer413 {
+            message: "The request line and the headers must be shorter.".to_owned(),
+            phase: ParseDetail::of(front, "").phase,
+            capacity: front.storage.capacity(),
+        },
         421 => DefaultAnswer::Answer421 {},
         429 => DefaultAnswer::Answer429 { retry_after },
         500 => DefaultAnswer::Answer500 {},
@@ -268,6 +273,11 @@ fn default_answer_for_code(
         },
         504 => DefaultAnswer::Answer504 {
             duration: duration(),
+        },
+        507 => DefaultAnswer::Answer507 {
+            message: "The status line and the headers must be shorter.".to_owned(),
+            phase: ParseDetail::of(back, "").phase,
+            capacity: back.storage.capacity(),
         },
         _ => DefaultAnswer::Answer503 {
             message: format!("Unexpected error code: {code}"),

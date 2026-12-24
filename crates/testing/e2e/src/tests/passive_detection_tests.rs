@@ -100,7 +100,7 @@ fn send_and_expect_ok(worker: &mut Worker, request: RequestType) {
 /// `cluster_0`. At the default `Cluster` metric detail a metric published
 /// with a `(cluster, backend)` label pair lands in its cluster's row. An
 /// absent counter reads as 0.
-fn cluster_counts(worker: &mut Worker, names: &[&str]) -> Vec<i64> {
+pub(super) fn cluster_counts(worker: &mut Worker, names: &[&str]) -> Vec<i64> {
     worker.send_proxy_request_type(RequestType::QueryMetrics(QueryMetricsOptions {
         list: false,
         cluster_ids: vec!["cluster_0".to_owned()],

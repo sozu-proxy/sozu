@@ -403,7 +403,7 @@ from `Mux::ready`. Termination may be triggered by:
   the response is complete
   ([#1779](https://github.com/sozu-proxy/sozu/issues/1779)). A request left
   incomplete at the client's EOF holds nothing, but the page that answers it
-  already, a 400 or a 408, goes out whole. Pinned by
+  already, a 400, a 408 or a 413, goes out whole. Pinned by
   `a_page_leaves_whole_whatever_its_client_does_meanwhile` (`mod.rs`), which also
   has the client go on with bytes that no request can hold
   (`ConnectionH1::handle_read`). Nor does a response whose next
@@ -3072,6 +3072,28 @@ comes next goes to no backend before it is whole. Pinned by
 (`crates/testing/e2e/src/tests/frontend_answer_tests.rs`) and
 `test_h1_large_head_behind_pipelined_requests_is_answered`
 (`crates/testing/e2e/src/tests/mux_tests.rs`).
+
+**A head that does not fit in the buffer is refused when the buffer is full.**
+kawa parses a head in one piece, and nothing of it is forwarded before its end:
+no write makes room for the rest of it. The connection used to park for good
+(`ConnectionH1::parked_on_buffer_pressure`), until a timer answered a 408 for a
+request and a 504 for a response. `refuse_head_over_buffer` (`shared.rs`) puts
+the message in error, and the rest is what follows any message that does not
+parse. `ConnectionH1::handle_read` calls it once it has parsed what it read, and
+`ConnectionH1::handle_write` once it has parsed the request that was read behind
+the one it answered.
+A request gets a 413 instead of a 400, is never linked, and its connection
+lingers and closes whatever the page says: what the client sends next is the
+rest of that head, not a request. A response ends its backend stream, whose
+connection is closed and never pooled, and `end_stream_decision` answers 507
+where it answers 502 for the others. A read that fills the buffer behind
+something that has left is not concerned: `kawa::Kawa::make_room` takes that
+room back first. Trailers are not either, and still park. Pinned by
+`a_request_head_larger_than_the_buffer_is_answered_413_at_once`,
+`a_head_that_filled_the_buffer_behind_a_request_is_answered_413`,
+`a_response_head_larger_than_the_buffer_ends_its_request_at_once`,
+`an_h2_client_gets_the_507_of_a_response_head_larger_than_the_buffer`
+(`mod.rs`) and `oversized_head_tests.rs` (`crates/testing/e2e/src/tests/`).
 
 **An H2 trailer block on a `Content-Length`-framed message is dropped towards
 an H1 peer only.** HTTP/1.1 carries a trailer section only with chunked coding
