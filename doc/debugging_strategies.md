@@ -37,9 +37,15 @@ record is one `log_access` call, but not one syscall:
 | target     | writes per record | why |
 | ---------- | ----------------- | --- |
 | `file://`  | **fewer than one** | wrapped in a `MultiLineWriter`, which fills a 4096-byte buffer and flushes only whole lines, so one `write(2)` carries every record that fits. Measured at 0.10 writes per record with ~360-byte records. |
-| `stdout`   | one                | `std::io::Stdout` is a `LineWriter`. A record longer than its 1024-byte capacity is split across several writes. |
-| `unix://`, `udp://` | one        | the record is rendered into a reused buffer and sent as a single datagram, which is also what keeps a datagram framed. |
+| `stdout`   | one                | the record is rendered into a reused buffer and written at once, however long it is. |
+| `unix://`, `udp://` | one        | same reused buffer, sent as a single datagram, which is also what keeps a datagram framed. |
 | `tcp://`   | one                | same reused buffer, written with `write_all` because a stream may accept fewer bytes than offered. |
+
+Every process of a Sōzu writes to the same file or the same standard output, and a client chooses how
+long some values of a line are. A write to either one therefore never ends in the middle of a line:
+the line of another worker would come there, and the rest of the first one would read as a line of
+its own. On a pipe, the kernel keeps this promise up to 4096 bytes (`PIPE_BUF`): it can cut a longer
+line when the pipe is full.
 
 `file://` trades durability for those syscalls: a record sits in the buffer until a later record
 fills it. A worker drains that buffer on its way out, before it closes its channel to the main

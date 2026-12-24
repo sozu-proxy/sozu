@@ -296,10 +296,12 @@ fn log_arguments(
     buffer: &mut LoggerBuffer,
 ) -> Result<(), IoError> {
     match backend {
-        // `Stdout` is a `LineWriter`, `File` a `MultiLineWriter`: both already
-        // collapse a record's fragments, so they take `args` directly.
+        // The processes of one Sōzu share their standard output, so a line goes
+        // there in one `write(2)`: between two, a line of another process may
+        // come. `Stdout` is a `LineWriter` of 1024 bytes. Given the fragments,
+        // it sent a longer line in pieces; given the line, it writes it at once.
         LoggerBackend::Stdout(stdout) => {
-            let _ = stdout.write_fmt(args);
+            let _ = buffer.fmt(args, |bytes| stdout.write_all(bytes).map(|()| bytes.len()));
             Ok(())
         }
         // `Tcp` is the one backend with NO buffering of its own, so
@@ -315,6 +317,8 @@ fn log_arguments(
         LoggerBackend::Tcp(socket) => {
             buffer.fmt(args, |bytes| socket.write_all(bytes).map(|()| bytes.len()))
         }
+        // `File` is a `MultiLineWriter`: it gathers the fragments itself, and
+        // the lines with them.
         LoggerBackend::File(file) => file.write_fmt(args),
         // Datagram sinks must hand the kernel one contiguous record: there is no
         // incremental `write_str` that yields a single datagram. This is why the

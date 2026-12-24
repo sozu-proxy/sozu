@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+<!-- changelog-slot:log-line-in-pieces -->
+
+### Security
+
+- A client could choose how a line of the logs begins. Sōzu sent a line to its target in pieces, and a value that a client sends, such as a path or a `Host`, is a piece of its own. In a log file (`file://`), a piece of 4096 bytes or more was written before the beginning of its line. On the standard output, the default target, a line longer than 1024 bytes left in several writes, and the line of another worker could come between two of them. On 2.3.8, the `Host` of an HTTP/1.1 request may hold spaces, so a client with no account could write a whole access-log line, with the address, the method, the path and the status of its choice, although Sōzu answered its request with a 400: each time in a file, and now and then on the standard output of a Sōzu with two workers or more. Every release from 0.13.0 to 2.3.8 sends its lines this way. The `tcp://`, `udp://` and `unix://` targets are not concerned, and avoid the issue on an affected release. Each line now leaves in one write, however long it is. Only a pipe that is full can still cut one of more than 4096 bytes, which is a rule of the kernel.
+
+### Fixed
+
+- A long line in a log file no longer delays those that follow it. The writer keeps 4096 bytes before it writes, but a longer line raised that number for good, so the next lines reached the file later.
+
 <!-- changelog-slot:timer-wheel-past-date -->
 
 ### Security

@@ -55,6 +55,8 @@ logs-debug = []
 logs-trace = []
 
 [dev-dependencies]
+# `tests/logger_stdout.rs` puts a socket in place of its standard output.
+nix = { workspace = true, features = ["fs"] }
 # `sd_notify` unit tests spawn an ephemeral `UnixDatagram` and run
 # under `#[serial_test::serial(notify_socket)]` because they mutate
 # the process-shared `NOTIFY_SOCKET` env var.

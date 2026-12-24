@@ -502,11 +502,11 @@ via `Pipe::set_tls_metadata` called from `https.rs::upgrade_mux`.
 ### The cost of one access-log line
 
 An ASCII access-log line costs **no heap allocation in steady state**, on
-every target. Every `RequestRecord` field is a borrow, `file://` and `stdout`
-format straight into their own line buffer, and the socket targets format into
-the one `LoggerBuffer` the logger reuses for every record. What is left to keep
-free is the rendering of the fields themselves, and each one that used to
-build a `String` now writes into the formatter
+every target. Every `RequestRecord` field is a borrow, `file://` formats
+straight into its own line buffer, and the other targets format into the one
+`LoggerBuffer` the logger reuses for every record. What is left to keep free is
+the rendering of the fields themselves, and each one that used to build a
+`String` now writes into the formatter
 (`crates/command/src/logging/display.rs`):
 
 | Field | Rendered by | Replaced |

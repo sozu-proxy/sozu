@@ -156,7 +156,9 @@ fills, measured at 0.10 `write(2)` per request — ten times better than one per
 line; routing it through the per-record buffer would have been a tenfold
 regression. `unix://` costs one call per record, which a datagram sink needs
 for framing, and `stdout` one per record too, more for a long line (a
-2 764-byte line left in three writes).
+2 764-byte line left in three writes). `stdout` goes through the per-record
+buffer since: the workers share it, so a line in three writes could have the
+line of another worker in its middle.
 
 **No allocation per line
 ([#1592](https://github.com/sozu-proxy/sozu/pull/1592)).** Rendering one ASCII
