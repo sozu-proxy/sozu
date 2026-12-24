@@ -5,9 +5,8 @@
 //! TTY-ASCII). The `--skin <name>` flag (with `SOZU_TOP_SKIN` env override,
 //! k9s parity) resolves to a TOML file under `$XDG_CONFIG_HOME/sozu/skins/
 //! <name>.toml`, falling back to `/etc/sozu/skins/` for system-wide skins.
-//! Auto-detection of terminal capabilities (`COLORTERM=truecolor`, `tput
-//! colors`, `LANG`, `TERM=linux/dumb`) lands separately in the glyph
-//! cascade follow-up.
+//! Without `--glyphs`, `TERM` and the locale choose the glyph mode
+//! ([`GlyphMode::resolve`]).
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -29,7 +28,8 @@ pub struct Skin {
     pub primary: Color,
     /// Secondary foreground for status text, function-key labels.
     pub secondary: Color,
-    /// Accent colour for sortable column headers + selected row.
+    /// Accent colour for the active sort column, the borders of the popups and
+    /// the prompt of the palette.
     pub accent: Color,
     /// Cool tint for "all is well" sparkline tails (low values).
     pub cool: Color,
@@ -369,16 +369,14 @@ const OKABE_ITO_PLUS: &[Color] = &[
 ];
 
 /// Resolved glyph mode for sparklines and bar fills. `TopGlyphs` from clap
-/// is the user override; `GlyphMode::resolve` collapses `None` to a default
-/// (`Block`) until the auto-detect cascade lands in week 3.
+/// is the user override; without it, [`GlyphMode::resolve`] reads the terminal.
 #[derive(Debug, Clone, Copy)]
 pub enum GlyphMode {
     /// Highest-density Unicode Braille mosaics; lifts each bar with sub-cell
-    /// resolution. Default once auto-detect lands and the terminal reports
-    /// Unicode-capable locale + an adequate font.
+    /// resolution. The choice of [`GlyphMode::resolve`] with a UTF-8 locale.
     Braille,
     /// Plain Unicode block elements (`▁▂▃▄▅▆▇█`). Broadest Unicode terminal
-    /// compatibility; the safe v1 default.
+    /// compatibility; the choice without a UTF-8 locale.
     Block,
     /// 7-bit ASCII fallback for `linux`/`dumb` TERMs and serial consoles.
     Tty,
@@ -393,7 +391,7 @@ impl GlyphMode {
     ///   on font-stacks that anti-alias the block ramp into a single
     ///   solid bar.
     /// - `Tty` falls back to 7-bit ASCII so a `linux`/`dumb` console
-    ///   renders the sparkline as `. , - = + #` instead of `?` boxes.
+    ///   renders the sparkline as `. - = + #` instead of `?` boxes.
     pub fn sparkline_set(self) -> ratatui::symbols::bar::Set<'static> {
         use ratatui::symbols::bar::{NINE_LEVELS, Set};
         match self {

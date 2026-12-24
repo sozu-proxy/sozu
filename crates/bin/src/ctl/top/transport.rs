@@ -183,8 +183,8 @@ const SNAPSHOT_CAP: usize = 1;
 /// 2. call the per-thread `poll` closure
 /// 3. on `Ok(v)`: `try_send(v)` — `Full` is dropped (publish-or-skip),
 ///    `Disconnected` exits the thread cleanly when the UI drops `rx`
-/// 4. on `Err(_)`: `eprintln!` and keep going (a transient socket error
-///    never kills the thread; the next tick reconnects via the shared
+/// 4. on `Err(_)`: publish it to `status` and keep going (a transient socket
+///    error never kills the thread; the next tick reconnects via the shared
 ///    `Channel` retry path inside `poll`)
 /// 5. wait out the remainder of `interval` on `wake`; `run_top` dropping the
 ///    wake sender ends the wait and the thread at once, instead of after up to
@@ -558,7 +558,7 @@ fn content_type_name(ct: Option<&ContentType>) -> &'static str {
 /// when `events_socket` is configured — a second on the dedicated socket.
 ///
 /// **Both** sources are read, because they do not overlap in coverage. The bus
-/// carries all 43 `EventKind`s, the whole control-plane trail included, which
+/// carries every `EventKind`, the whole control-plane trail included, which
 /// the EVENTS pane shows. The socket carries only the six backend-health kinds,
 /// but carries them enriched with the cluster's tags and the reporting worker.
 /// Reading only the socket would silently empty most of the pane.

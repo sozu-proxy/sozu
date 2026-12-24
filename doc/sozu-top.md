@@ -49,7 +49,7 @@ Numbered tabs at the top of the screen; key digits map directly.
 | `1` | OVERVIEW | Four sparklines (REQUESTS/SEC, p99 LATENCY, SERVICE TIME p99, SATURATION) with big numerals + trend glyphs (`▲ ▼ ●`). Each sparkline covers the last 60 samples whatever the terminal width (60 s at the default `--refresh-ms` of 1000), oldest sample on the left and newest on the right edge: a fresh session fills it from the right, a full ring spans the whole cell, and a cell narrower than 60 columns keeps the peak of the samples that share a column. |
 | `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). Default sort: error-rate desc. |
 | `3` | BACKENDS | Sortable per-backend table (cluster, backend, bw down/up, connections, p50, p99, requests). Default sort: bandwidth desc. |
-| `4` | LISTENERS | HTTP / HTTPS / TCP listener inventory; refreshed every 5 s. |
+| `4` | LISTENERS | HTTP / HTTPS / TCP / UDP listener inventory; refreshed every 5 s. |
 | `5` | CERTS | The certificates of each HTTPS listener: address, name and end of the fingerprint, one row per name; refreshed every 30 s. The address is `-` when the main process is of a version that does not give it. |
 | `6` | H2 | Active streams, ALPN H2 share, flow-control gauges, frame counters, and CVE flood-mitigation counters: every `h2.flood.violation.*` key the H2 flood detector emits (see [HTTP/2 flood mitigations](configure.md#http2-flood-mitigations)), plus `h2.flood.stream_refused`. |
 | `7` | EVENTS | Colour-coded tail of `SubscribeEvents`. BACKEND_DOWN / NO_AVAILABLE_BACKENDS / WORKER_KILLED in hot, BACKEND_UP / CLUSTER_RECOVERED in cool, METRIC_DETAIL_CHANGED in accent. |
@@ -135,7 +135,7 @@ or a pulse tint keeps that tint.
 ```toml
 primary   = "#e8e8f0"   # headings, focused tab, big-text numerals
 secondary = "#b4b8c0"   # status text, function-key labels
-accent    = "#56c0f0"   # active sort column, selected row
+accent    = "#56c0f0"   # active sort column, popups, palette prompt
 cool      = "#39ad98"   # "all is well" sparkline tails
 warm      = "#f5bf4f"   # mid-high sparkline tails
 hot       = "#e8545a"   # alert peaks + row-critical
@@ -156,11 +156,12 @@ the status bar and falls back to the built-in palette.
 Three sparkline / bar ramp modes resolve via this cascade unless
 `--glyphs braille|block|tty` is passed explicitly:
 
-1. `TERM` reports `dumb`, `linux`, `xterm-old`, or `*-mono*` →
-   7-bit ASCII (`. : - = + * # @`).
+1. `TERM` is not set, or reports `dumb`, `linux`, `xterm-old`, or `*-mono*` →
+   7-bit ASCII (`. , - = + * o #` for the trends of the H2 pane, a part of
+   them for the sparklines).
 2. `LC_ALL` / `LC_CTYPE` / `LANG` ends in `UTF-8`/`UTF8` AND is not
    `C` / `POSIX` / `C.UTF-8` → Braille mosaics
-   (`⠀ ⡀ ⣀ ⣄ ⣤ ⣦ ⣶ ⣷ ⣿`).
+   (`⡀ ⡄ ⡆ ⡇ ⣇ ⣧ ⣷ ⣿`).
 3. Otherwise: Unicode block elements (`▁ ▂ ▃ ▄ ▅ ▆ ▇ █`). Broadest
    Unicode-terminal compatibility without nerd-font dependency.
 
@@ -194,7 +195,7 @@ even after a hard crash.
   none within 5 seconds and one `--refresh-ms`, they say why on the standard
   error and exit with a status other than 0.
 - The `insta` snapshot tests under `crates/bin/src/ctl/top/snapshots/`
-  exercise every pane at 80x24 and 120x40; run with `cargo test
+  draw the panes at 80x24 or 120x40; run with `cargo test
   -p sozu --features tui snapshot_tests`. Accept changes with
   `cargo insta review`.
 
@@ -211,22 +212,18 @@ even after a hard crash.
   series at the StatsD / Prometheus sink. If you see operator-side
   metric pipelines saturate, override with `--detail cluster` and
   lease at the lower tier.
-- The render loop pauses redraws when state is unchanged AND no
-  pulse is active; on a quiet system `sozu top` consumes ~2-3 % of
-  one core on a Linux 6.x kernel + alacritty.
-- Transport layout: four synchronous threads (snapshots, listeners,
-  certs, events) open six unix-socket connections to the master per
-  invocation. The four polling threads keep one connection each; the
-  cardinality renewer holds a fifth for its half-TTL apply renewals
-  and a sixth parked for the final clear-on-exit. Sized for a single
-  operator on one terminal; spawning many concurrent `sozu top`
-  invocations from a wrapper script saturates the master's accept
-  backlog (`listen(2)` default = 128).
-- Privacy: whatever you type in `--reason` lands in the audit log
-  (text + JSON sinks) AND fans out via `SubscribeEvents` to any
-  same-UID subscriber. Avoid embedding PII, customer IDs, or ticket
-  references that should not leave the host's audit boundary.
-  `client_id` and `reason` are length-capped server-side (64 / 256
+- The render loop looks at its input 30 times a second, and draws only when
+  something on the screen changed.
+- Transport layout: `sozu top` opens five connections to the command socket,
+  one for each of its four transport threads and one for the cardinality
+  lease, and a sixth to the events socket when `events_socket` is
+  configured. Sized for a single operator on one terminal: each one also
+  polls the metrics of every worker once per `--refresh-ms`.
+- Privacy: `sozu top` writes `sozu top` as the reason of its lease in the
+  audit log (text + JSON sinks). Another client that sends
+  `SetMetricDetail` chooses its own text. Avoid embedding PII, customer
+  IDs, or ticket references that should not leave the host's audit
+  boundary. `client_id` and `reason` are length-capped server-side (64 / 256
   bytes) and stripped of `,`/`=`/control bytes before being rendered
   into the audit columns, so the values cannot smuggle adjacent KV
   columns into a SIEM that ingests on `, ` / `=`.

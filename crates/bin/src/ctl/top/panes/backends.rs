@@ -1,9 +1,7 @@
 //! BACKENDS pane — flat sortable table across every cluster's backends.
 //!
-//! Week-3 scope is a flat list; in-table cluster-scope filter (drill-down
-//! from the CLUSTERS row) is week 4. The flat view already answers the
-//! "which backend is on fire" question at a glance because the default
-//! sort is bandwidth descending — the busiest backend lands at the top.
+//! The default sort is bandwidth descending, so the busiest backend is at the
+//! top. There is no filter by cluster.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};

@@ -2706,9 +2706,9 @@ enum MetricDetail {
 // =====
 // Every operator-initiated effective-level transition emits an
 // `EventKind::METRIC_DETAIL_CHANGED` event on `SubscribeEvents` with the
-// previous and new effective levels and the requesting `client_id` plus
-// optional `reason` text. Renewal-no-op (same effective level) is NOT
-// emitted.
+// previous and new effective levels and the requesting `client_id`. The
+// `reason` text goes to the audit log only. Renewal-no-op (same effective
+// level) is NOT emitted.
 //
 // Emitter scope: operator-initiated transitions emit
 // `METRIC_DETAIL_CHANGED` via the master-side audit log. Worker-local
@@ -2743,7 +2743,7 @@ message SetMetricDetail {
     // `detail` and `ttl_seconds` are ignored when `clear` is true.
     optional bool clear = 4;
     // Optional human-readable provenance for the audit log
-    // (e.g. `"sozu top --detail backend"`, `"prometheus-scraper:sozu-1"`).
+    // (e.g. `"sozu top"`, `"prometheus-scraper:sozu-1"`).
     optional string reason = 5;
     // Master-populated peer binding. These fields are NOT set by clients —
     // the master fills them in `crates/bin/src/command/requests.rs::worker_request`

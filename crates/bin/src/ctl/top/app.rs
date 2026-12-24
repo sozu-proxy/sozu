@@ -10,9 +10,9 @@
 //! - [`SparkRing`] — fixed-capacity VecDeque for sparkline samples (60 by
 //!   default, one per second of history at the default `--refresh-ms = 1000`).
 //! - [`RateCalculator`] — turns Sōzu's cumulative `Count` metrics into
-//!   per-second deltas. Detects the hourly `LocalDrain::clear` (which drops
-//!   `Count`/`Time` while preserving Gauges) by looking for monotonic-decrease
-//!   between samples and emits `0` for that tick instead of a negative spike.
+//!   per-second deltas. A total goes backwards after `sozu metrics clear`, or
+//!   when a worker is replaced and its counts leave the sum: the rate is `0`
+//!   for that tick instead of a negative spike.
 //! - [`ThresholdTable`] — colour-coding rules: any time a value crosses a
 //!   threshold (5xx ratio > 1 %, slab.usage_percent > 80, h2 flood counters
 //!   non-zero) the relevant pane flips to a warning/critical hue.
@@ -190,13 +190,11 @@ impl SparkRing {
 }
 
 /// Derives per-second rates from Sōzu's cumulative `Count` metrics. Stores
-/// the previous (value, instant) per metric key. `record` returns the rate
-/// or `None` when:
-///
-/// - this is the first observation (no baseline yet),
-/// - or the new value is less than the stored one (the hourly
-///   `LocalDrain::clear` reset the counter — emit `0` rather than a
-///   negative spike).
+/// the previous (value, instant) per metric key. `record` returns the rate, or
+/// `None` for the first observation, which has no baseline. A value below the
+/// stored one gives a rate of `0`, not a negative one: the counter went
+/// backwards after `sozu metrics clear`, or because a worker was replaced and
+/// its counts left the sum.
 #[derive(Debug, Default)]
 pub struct RateCalculator {
     history: HashMap<String, (i64, Instant)>,
@@ -213,7 +211,7 @@ impl RateCalculator {
                     Some(0.0)
                 }
             }
-            Some(_) => Some(0.0), // hourly reset: emit 0, not a negative
+            Some(_) => Some(0.0), // the counter went backwards
             None => None,         // first observation: caller can show "—"
         };
         self.history.insert(key.to_owned(), (value, sampled_at));
@@ -410,9 +408,8 @@ pub enum PulseKind {
 
 /// Threshold table used by the colour-coding rules. Each field is the
 /// boundary above which the relevant pane flips its row/cell into a
-/// warning/critical hue. Defaults are documented in `doc/sozu-top.md`
-/// (week 4); for now we ship sane fixed values and revisit once operators
-/// see the TUI in anger.
+/// warning/critical hue. `doc/sozu-top.md` documents the values, which are
+/// fixed.
 #[derive(Debug, Clone)]
 pub struct ThresholdTable {
     /// % of requests that returned 5xx in the most recent tick. Rows above
@@ -1107,8 +1104,7 @@ impl App {
 
         // Saturation: prefer `slab.usage_percent`; fall back to
         // `client.connections` / `client.connections_max` ratio when the
-        // gauge isn't surfaced. Both are gauges so they survive the hourly
-        // counter clear unchanged.
+        // gauge isn't surfaced.
         let saturation = gauge_value(m.proxying.get(names::slab::USAGE_PERCENT))
             .or_else(|| gauge_value(m.proxying.get(names::buffer::USAGE_PERCENT)))
             .map(|v| v.min(100))
@@ -1337,7 +1333,7 @@ fn cluster_row(id: &str, cm: &ClusterMetrics, rps: u64) -> ClusterRow {
     //    authoritative per-cluster aggregates published by
     //    `BackendMap::record_cluster_availability` whenever a
     //    backend registers, transitions, or first serves a
-    //    request. Survives the hourly counter clear.
+    //    request.
     // 2. Per-backend `backend.available` gauge summed across
     //    `cm.backends[].metrics`. Populated under backend-
     //    detail filing whenever a backend up/down event
@@ -1402,9 +1398,8 @@ pub struct BackendRow {
     pub backend_id: String,
     /// Per-second bytes received from the backend (`BYTES_IN`). The
     /// renderer scales `× 8` to bits/sec and formats with a Kbps /
-    /// Mbps / Gbps suffix. `0.0` on the first observation and after
-    /// the hourly counter clear (the RateCalculator emits `Some(0.0)`
-    /// on monotonic decrease rather than a negative spike).
+    /// Mbps / Gbps suffix. `0.0` on the first observation, and when the
+    /// counter went backwards (see [`RateCalculator`]).
     pub bw_in_bps: f64,
     /// Per-second bytes sent to the backend (`BYTES_OUT`).
     pub bw_out_bps: f64,
@@ -1660,8 +1655,9 @@ mod tests {
 
     #[test]
     fn rate_calculator_emits_zero_on_hourly_reset() {
-        // Sōzu's `LocalDrain::clear` drops `Count`/`Time` every hour; a
-        // counter going backwards must not produce a negative rate.
+        // `sozu metrics clear` empties the counters, and the counts of a
+        // worker that is replaced leave the sum: a counter going backwards
+        // must not produce a negative rate.
         let mut rc = RateCalculator::default();
         let t0 = Instant::now();
         let _ = rc.record("k", 500, t0);

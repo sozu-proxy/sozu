@@ -3,8 +3,8 @@
 //! The TUI surfaces metrics already collected by Sōzu (`QueryMetrics` over
 //! the existing unix command socket) plus an `Event` stream subscription,
 //! in a btop/htop-style layout — sparklines, sortable tables, function-key
-//! bar, vim navigation, k9s-style colon palette, three glyph modes
-//! (Braille / Block / TTY-ASCII).
+//! bar, k9s-style colon palette, three glyph modes (Braille / Block /
+//! TTY-ASCII).
 //!
 //! # Architecture
 //!

@@ -787,7 +787,7 @@ Every privileged mutation on the unix command socket (`AddCluster`,
 surfaces:
 
 1. An `Event` of the matching `EventKind` is published on the
-   `SubscribeEvents` bus. The 14 mutation variants are enumerated in
+   `SubscribeEvents` bus. The variants are enumerated in
    `crates/command/src/command.proto::EventKind`. Some verbs have no
    `EventKind` and skip this surface: `backend_added`, `backend_removed`,
    `health_check_set`, `health_check_removed`, `protected_health_check_set`,
