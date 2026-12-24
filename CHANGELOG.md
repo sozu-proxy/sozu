@@ -459,6 +459,12 @@
 
 - `poule::Pool::try_grow_to`, which is `grow_to` with an error instead of the panic.
 
+<!-- changelog-slot:sozu-top-and-cli -->
+
+### Fixed
+
+- `sozu top` waits between two snapshots. When nothing had changed on the screen, its loop looked for something to draw without a pause, so on a quiet proxy it kept a processor core busy until the next snapshot.
+
 <!-- changelog-slot:crates-directory -->
 
 ### Changed

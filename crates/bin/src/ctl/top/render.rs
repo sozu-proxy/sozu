@@ -42,6 +42,37 @@ use super::transport::{CertsSnapshot, ListenersSnapshot, Snapshot, TopEvent};
 /// terminals; 33 ms is the documented btop-style upper bound.
 const RENDER_INTERVAL: Duration = Duration::from_millis(33);
 
+/// Tells the render loop when the next frame is due, one per
+/// [`RENDER_INTERVAL`] at most.
+struct FrameClock {
+    next_frame: Instant,
+}
+
+impl FrameClock {
+    /// The first frame is due at once.
+    fn new(now: Instant) -> Self {
+        Self { next_frame: now }
+    }
+
+    /// How long the loop may wait for input before a frame is due.
+    fn wait(&self, now: Instant) -> Duration {
+        self.next_frame.saturating_duration_since(now)
+    }
+
+    /// Whether a frame is due, which sets the date of the next one even when
+    /// the caller then has nothing to draw. A date that only moved with a
+    /// drawn frame would stay in the past on a quiet system, and the loop
+    /// would turn without waiting until the next snapshot.
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.next_frame {
+            return false;
+        }
+        self.next_frame = now + RENDER_INTERVAL;
+        debug_assert!(!self.wait(now).is_zero(), "the loop waits after a frame");
+        true
+    }
+}
+
 /// Fixed frame size for `--snapshot` runs, which render to stdout without
 /// terminal control: stdout may be a pipe or a file, so there is no terminal
 /// to ask for its size. 80x24 matches the smaller of the two sizes the
@@ -176,7 +207,7 @@ pub fn run(
     // sequence or silently ignores it.
     let sync_output = std::env::var("SOZU_TOP_SYNC").ok().as_deref() != Some("0");
 
-    let mut last_render = Instant::now() - RENDER_INTERVAL;
+    let mut frame_clock = FrameClock::new(Instant::now());
     let mut frames_drawn: u32 = 0;
     let snapshot_frames_target = cfg.snapshot_frames;
 
@@ -209,14 +240,9 @@ pub fn run(
             app.mark_dirty();
         }
 
-        // Poll for input or sleep until the next render tick. The timeout
-        // is whichever is sooner: the next render or 50 ms (so we drain
-        // channels at least 20 times per second when the user is idle).
-        let now = Instant::now();
-        let next_render = last_render + RENDER_INTERVAL;
-        let timeout = next_render
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(50));
+        // Poll for input or sleep until the next frame is due, which also
+        // drains the channels about 30 times per second.
+        let timeout = frame_clock.wait(Instant::now());
 
         if snapshot_mode {
             // crossterm's event reader opens the controlling terminal, so a
@@ -240,10 +266,10 @@ pub fn run(
             }
         }
 
-        // Frame cap: only redraw if RENDER_INTERVAL has elapsed since the
-        // last paint. Synchronized output wraps the draw to give tmux a
-        // single atomic frame.
-        if last_render.elapsed() >= RENDER_INTERVAL {
+        // Frame cap: look at most once per RENDER_INTERVAL whether there is
+        // something to draw. Synchronized output wraps the draw to give tmux
+        // a single atomic frame.
+        if frame_clock.due(Instant::now()) {
             // Age each active pulse before the dirty check so a pulse that
             // just decremented contributes to "is the frame dirty?". Calling
             // tick_pulses unconditionally also keeps animations fading
@@ -266,7 +292,6 @@ pub fn run(
             if sync_output {
                 execute!(io::stdout(), EndSynchronizedUpdate)?;
             }
-            last_render = Instant::now();
             frames_drawn += 1;
 
             if cfg.tick_once && frames_drawn >= 1 {
@@ -831,6 +856,31 @@ mod tests {
         let mut app = App::new();
         let _ = app.take_dirty();
         app
+    }
+
+    /// TO SEE THIS RED: move `next_frame` in `FrameClock::due` only when the
+    /// caller draws.
+    #[test]
+    fn a_frame_with_nothing_to_draw_still_makes_the_loop_wait() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(start);
+        assert_eq!(clock.wait(start), Duration::ZERO, "the first is due");
+        assert!(clock.due(start));
+
+        // Nothing has been drawn since, and the loop is told to sleep.
+        assert_eq!(clock.wait(start), RENDER_INTERVAL);
+        let halfway = start + RENDER_INTERVAL / 2;
+        assert!(!clock.due(halfway));
+        assert_eq!(clock.wait(halfway), RENDER_INTERVAL - RENDER_INTERVAL / 2);
+
+        // A quiet second takes some thirty passes.
+        let (mut now, mut passes) = (start, 0);
+        while now < start + Duration::from_secs(1) {
+            now += clock.wait(now);
+            assert!(clock.due(now), "the wait ends when a frame is due");
+            passes += 1;
+        }
+        assert!((29..=32).contains(&passes), "{passes} passes");
     }
 
     #[test]

@@ -17,7 +17,9 @@
 #![cfg(feature = "tui")]
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// Path to the freshly-compiled `sozu` binary. Cargo populates this env
@@ -25,6 +27,90 @@ use std::time::{Duration, Instant};
 /// test exercises is always the one the rest of the suite just built.
 fn sozu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_sozu")
+}
+
+/// A main process with one worker, a command socket and no traffic, killed
+/// when the test ends.
+struct RunningMain {
+    process: Child,
+    config_path: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl RunningMain {
+    fn start() -> Self {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket_path = directory.path().join("sozu.sock");
+        let config_path = directory.path().join("config.toml");
+        let config = format!(
+            r#"
+command_socket = "{socket}"
+command_buffer_size = 16384
+max_command_buffer_size = 163840
+worker_count = 1
+worker_automatic_restart = false
+log_level = "warn"
+log_target = "stderr"
+max_connections = 100
+buffer_size = 16393
+"#,
+            socket = socket_path.display(),
+        );
+        std::fs::write(&config_path, config).expect("write config");
+
+        let process = Command::new(sozu_bin())
+            .args(["start", "-c", config_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn sozu start");
+        let main = Self {
+            process,
+            config_path,
+            _directory: directory,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket_path.exists() {
+            assert!(Instant::now() < deadline, "no command socket after 10 s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        main
+    }
+
+    /// `sozu top` against this main process, its standard output captured.
+    fn top(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(sozu_bin());
+        command
+            .args(["-c", self.config_path.to_str().unwrap(), "top"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+}
+
+impl Drop for RunningMain {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Wait for `child`, and return how it ended with the processor time it took.
+fn wait_with_cpu_time(child: Child) -> (ExitStatus, Duration) {
+    let pid = libc::pid_t::try_from(child.id()).expect("a process id");
+    let mut status = 0;
+    // SAFETY: `rusage` holds only integers, for which zero is a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `pid` is a child nobody has waited for yet, and both pointers are
+    // to values that live until the call returns.
+    let waited = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
+    assert_eq!(waited, pid, "{}", std::io::Error::last_os_error());
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    (
+        ExitStatus::from_raw(status),
+        time(usage.ru_utime) + time(usage.ru_stime),
+    )
 }
 
 /// `sozu top --help` must parse cleanly and print every flag added by
@@ -212,5 +298,36 @@ buffer_size = 16393
         shutdown < Duration::from_secs(2),
         "sozu top took {shutdown:.2?} to exit after its last frame: shutdown must \
          wake the polling collectors instead of waiting out their interval",
+    );
+}
+
+/// On a proxy without traffic, `sozu top` waits for the next snapshot rather
+/// than turn around it: three frames are two seconds of real time and little
+/// processor time. A loop that does not wait spends most of these two seconds.
+///
+/// TO SEE THIS RED: move `next_frame` in `FrameClock::due`
+/// (`crates/bin/src/ctl/top/render.rs`) only when a frame is drawn.
+#[test]
+#[ignore = "process-level: spawns a real main process and a worker; run from the dedicated CI step or with --ignored (see module docs)"]
+fn sozu_top_sleeps_between_two_snapshots() {
+    let main = RunningMain::start();
+    let started = Instant::now();
+    let mut top = main
+        .top(&["--snapshot", "3"])
+        .spawn()
+        .expect("spawn sozu top --snapshot 3");
+    let mut frames = Vec::new();
+    let mut stdout = top.stdout.take().expect("piped stdout");
+    stdout.read_to_end(&mut frames).expect("read the frames");
+    let elapsed = started.elapsed();
+    let (status, cpu) = wait_with_cpu_time(top);
+
+    assert!(status.success(), "sozu top --snapshot 3 failed: {status}");
+    assert!(!frames.is_empty(), "sozu top --snapshot 3 wrote no frame");
+    eprintln!("sozu top took {cpu:.2?} of processor time in {elapsed:.2?}");
+    assert!(
+        cpu < elapsed / 4,
+        "sozu top took {cpu:.2?} of processor time in {elapsed:.2?}: the render \
+         loop must wait when it has nothing to draw",
     );
 }
