@@ -231,6 +231,14 @@ impl<T: AsBuffer> Kawa<T> {
         }
         assert!(amount == 0);
 
+        self.release();
+        self.make_room();
+        #[cfg(debug_assertions)]
+        self.check_invariants();
+    }
+
+    /// Release the front of the Buffer, up to the first byte that is still of use.
+    fn release(&mut self) {
         // `leftmost_ref` is the lowest offset any queued Store still points at, so the
         // Buffer can be released up to there and no further. A queued Store below
         // `storage.start` would be a broken invariant: saturate instead of wrapping, which
@@ -242,10 +250,6 @@ impl<T: AsBuffer> Kawa<T> {
         );
         let can_consume = leftmost.saturating_sub(self.storage.start);
         self.storage.consume(can_consume);
-
-        self.make_room();
-        #[cfg(debug_assertions)]
-        self.check_invariants();
     }
 
     /// Make room in a full Buffer, unless the next write is about to. `consume` does it, and a
@@ -256,9 +260,13 @@ impl<T: AsBuffer> Kawa<T> {
     /// counts on the next write to release more, and there is none when nothing waits in out:
     /// the Buffer then holds a head that is not whole, or blocks whose converter waits for what
     /// follows them, as an HTTP/2 converter does for the last of the trailers. Without room for
-    /// it, what they wait for never comes.
+    /// it, what they wait for never comes. What was parsed since the last write may stand in front
+    /// of them and be of no more use, as the size of the last chunk: it goes too.
     pub fn make_room(&mut self) {
         let is_stuck = self.out.is_empty() && self.storage.is_full();
+        if is_stuck {
+            self.release();
+        }
         if is_stuck || self.storage.should_shift() {
             self.shift();
         }

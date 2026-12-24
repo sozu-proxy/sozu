@@ -134,6 +134,7 @@ const EDITS_WAIT: &str = "edits wait behind an interim head";
 const TRAILERS_THERE: &str = "a head is edited in front of its trailers";
 const NO_ROOM: &str = "a head is larger than the room there is";
 const WAITS_FOR_ROOM: &str = "a DATA frame waits for room";
+const LAST_CHUNK_IN_FRONT: &str = "the last chunk takes the room of trailers";
 const DAMAGED: &str = "a field block does not read";
 const LEFT: &str = "the field block of a message given up is read";
 const REFUSALS: [(Why, &str); 15] = [
@@ -195,7 +196,7 @@ enum Event {
         kind: Kind,
         source: &'static str,
         sink: &'static str,
-        capacity: usize,
+        capacities: Vec<usize>,
     },
     /// What an HTTP/1.1 connection will carry.
     Sends(u32, Text),
@@ -1156,23 +1157,28 @@ impl Proxy {
             .pick(&[Kind::Request, Kind::Response])
             .expect("not empty");
         let (from_http2, to_http2) = (rng.chance(1, 2), rng.chance(1, 2));
-        let mut capacity = 60 + rng.index(700).unwrap_or_default();
+        let capacity = 60 + rng.index(700).unwrap_or_default();
         let count = 1 + rng.index(4).unwrap_or_default();
         let draft = |_| Draft::draw(kind, capacity, rng);
         let drafts: Vec<_> = (0..count).map(draft).collect();
 
         let rng = cx.rng();
         let mut wires = vec![Vec::new(); count];
+        let mut capacities = vec![capacity; count];
         let mut frames = Vec::new();
         let source = if from_http2 {
             frames = draft::to_frames(&drafts, capacity, rng);
             Source::Http2(Box::new(Inbound::new(kind, &drafts, &frames, rng)))
         } else {
-            for (wire, draft) in wires.iter_mut().zip(&drafts) {
+            let is_tight = rng.chance(1, 2);
+            for (at, draft) in drafts.iter().enumerate() {
                 let largest;
-                (*wire, largest) = draft.to_http1(rng);
+                (wires[at], largest) = draft.to_http1(rng);
                 // `tests/kawa_h1_walk.rs` has some that are larger than that.
-                capacity = capacity.max(largest);
+                capacities[at] = match is_tight {
+                    true => largest,
+                    false => largest.max(capacity),
+                };
             }
             Source::Http1
         };
@@ -1188,7 +1194,7 @@ impl Proxy {
             kind,
             source: name(from_http2),
             sink: name(to_http2),
-            capacity,
+            capacities: capacities.clone(),
         });
         if from_http2 {
             cx.record(Event::Frames(frames));
@@ -1198,7 +1204,7 @@ impl Proxy {
             if !from_http2 {
                 cx.record(Event::Sends(stream_id(at), (&wire).into()));
             }
-            let mut stream = Stream::new(draft, at, empty(kind, capacity), wire, window);
+            let mut stream = Stream::new(draft, at, empty(kind, capacities[at]), wire, window);
             stream.edits = draw_edits(kind, cx.rng());
             let edits = stream.edits.iter();
             let edits = edits.map(|edit| (edit.mode, (&edit.key).into(), (&edit.val).into()));
@@ -1251,7 +1257,19 @@ impl Proxy {
         if left == 0 {
             self.close_http1(at, cx);
         } else if !kawa.is_terminated() {
+            let is_stuck = kawa.out.is_empty() && kawa.storage.is_full();
+            let in_trailers = kawa.parsing_phase == ParsingPhase::Trailers;
+            let (start, first_of_use) = (kawa.storage.start, kawa.leftmost_ref());
+            sometimes!(
+                is_stuck && in_trailers && start == 0 && first_of_use > 0,
+                LAST_CHUNK_IN_FRONT
+            );
             kawa.make_room();
+            let room = kawa.storage.available_space();
+            assert!(
+                !is_stuck || room == first_of_use,
+                "no write makes more room"
+            );
             let size = limit.min(left).min(kawa.storage.available_space());
             fill(kawa, &stream.wire[stream.read..stream.read + size]);
             stream.read += size;
@@ -2198,6 +2216,7 @@ impl Model for Proxy {
                 TRAILERS_THERE,
                 NO_ROOM,
                 WAITS_FOR_ROOM,
+                LAST_CHUNK_IN_FRONT,
                 DAMAGED,
                 LEFT,
             ];

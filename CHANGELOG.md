@@ -1137,7 +1137,7 @@
 
 ### Fixed
 
-- A chunked HTTP/1.1 message no longer stops at the end of its body when its trailers reach the end of the connection's buffer (`buffer_size`, 16 393 bytes by default) before their own. Toward HTTP/2, trailers leave in one header block, so Sōzu waits for the last of them, but it kept the body that had left in the buffer and had no room to read on. An HTTP/2 client got the whole body, then `RST_STREAM` after `back_timeout`; an HTTP/1.1 request with trailers to an HTTP/2 backend was answered `504`. Between two HTTP/1.1 peers, it took a trailer line longer than half of the buffer. Covered by `test_h2_trailers_cut_by_the_end_of_the_buffer_arrive` and `test_h1_long_trailer_behind_a_short_body_is_forwarded`.
+- A chunked HTTP/1.1 message no longer stops at the end of its body when its trailers reach the end of the connection's buffer (`buffer_size`, 16 393 bytes by default) before their own. Toward HTTP/2, trailers leave in one header block, so Sōzu waits for the last of them, but it kept the body that had left in the buffer and had no room to read on. An HTTP/2 client got the whole body, then `RST_STREAM` after `back_timeout`; an HTTP/1.1 request with trailers to an HTTP/2 backend was answered `504`. Between two HTTP/1.1 peers, it took a trailer line longer than half of the buffer. The trailers may now take the whole buffer: the body in front of them leaves it, and so does the size of the last chunk. Covered by `test_h2_trailers_cut_by_the_end_of_the_buffer_arrive`, `test_h1_long_trailer_behind_a_short_body_is_forwarded` and `trailers_get_the_room_of_the_last_chunk`.
 
 <!-- changelog-slot:h1-room-for-the-next-request -->
 

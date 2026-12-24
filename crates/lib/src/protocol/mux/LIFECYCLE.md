@@ -2724,7 +2724,9 @@ them, and no room is left to read what follows: `ConnectionH1::poll_read_target`
 reads, with the blocks of a head that has started. The head of a request
 pipelined behind another is in the same place, and gets the same room. So do
 trailers that fill the buffer behind a body that has left: an H2 peer gets them
-in one header block, so none leaves before their end is read. `Kawa::consume`
+in one header block, so none leaves before their end is read. The size of the
+last chunk may stand in front of them, and nothing written to that peer frees
+it: `make_room` does. `Kawa::consume`
 calls `make_room` too, because `Connection::try_resume_reading`
 (`connection.rs`) resumes a parked read only if the write left room.
 
