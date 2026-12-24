@@ -1660,6 +1660,12 @@ message CertificatesByAddress {
 message CertificatesWithFingerprints {
     // a map of fingerprint -> certificate_and_key
     map<string, CertificateAndKey> certs = 1;
+    // The names of the certificates of `certs`, by address of the HTTPS
+    // listeners that hold them: one summary per name, in the order of the
+    // addresses, then of the names. The main process fills it. It is empty in
+    // the answer of a worker, and in the one of a main process that does not
+    // know this field.
+    repeated CertificatesByAddress by_address = 2;
 }
 
 enum TlsVersion {

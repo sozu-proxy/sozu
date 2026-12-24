@@ -852,6 +852,7 @@ impl std::fmt::Debug for command::CertificatesWithFingerprints {
             .field("fingerprint_len", &fingerprint_len)
             .field("names_count", &names_count)
             .field("names_len", &names_len)
+            .field("listeners_count", &self.by_address.len())
             .finish()
     }
 }
@@ -1774,6 +1775,7 @@ mod tests {
                     names: vec![long_value(NAME_SECRET)],
                 },
             )]),
+            by_address: vec![by_address.clone()],
         };
         let main_content = ResponseContent::from(ContentType::CertificatesWithFingerprints(
             main_certificates.clone(),

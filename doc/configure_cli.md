@@ -341,6 +341,10 @@ sozu --config /etc/sozu/config.toml certificate list --domain foo.example.com
 sozu --config /etc/sozu/config.toml certificate list --domain foo.example.com --workers
 ```
 
+With `--json`, the answer of the main process also has `by_address`: the names
+and the fingerprints of the same certificates, under the address of each HTTPS
+listener that holds them.
+
 `--domain` answers **"which certificate would Sōzu present for this host?"**,
 not "which certificates carry this exact SAN?". The host is resolved through
 the same SNI trie the TLS resolver uses, so a `*.example.com` certificate

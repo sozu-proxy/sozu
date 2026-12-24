@@ -45,6 +45,7 @@
 //! running — a single transient socket error never crashes the UI.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,9 +56,10 @@ use sozu_command_lib::{
     channel::ChannelError,
     config::Config,
     proto::command::{
-        AggregatedMetrics, Event, EventKind, ListListeners, ListOfCertificatesByAddress,
-        ListenersList, QueryCertificatesFilters, QueryMetricsOptions, Request, Response,
-        ResponseStatus, SubscribeEvents, request::RequestType, response_content::ContentType,
+        AggregatedMetrics, CertificatesByAddress, CertificatesWithFingerprints, Event, EventKind,
+        ListListeners, ListenersList, QueryCertificatesFilters, QueryMetricsOptions, Request,
+        Response, ResponseStatus, SubscribeEvents, request::RequestType,
+        response_content::ContentType,
     },
 };
 
@@ -127,7 +129,19 @@ pub struct ListenersSnapshot {
 /// pane renders the absolute set without per-tick rates.
 #[derive(Debug, Clone)]
 pub struct CertsSnapshot {
-    pub list: ListOfCertificatesByAddress,
+    /// In the order of the addresses, then of the names.
+    pub rows: Vec<CertRow>,
+}
+
+/// One name of one certificate on one HTTPS listener. The order of the fields
+/// is the one of the rows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CertRow {
+    /// `None` when the main process is of a version that does not say which
+    /// listeners hold a certificate.
+    pub address: Option<SocketAddr>,
+    pub domain: String,
+    pub fingerprint: String,
 }
 
 /// Capacity of the events channel. 64 is generous for the operator-pace
@@ -388,9 +402,15 @@ pub fn spawn_certs(
     let handle = std::thread::Builder::new()
         .name("sozu-top-certs".into())
         .spawn(move || {
-            poll_loop("certs", CERTS_INTERVAL, tx, status, wake, channel, |ch| {
-                poll_certs(ch).map(|list| CertsSnapshot { list })
-            })
+            poll_loop(
+                "certs",
+                CERTS_INTERVAL,
+                tx,
+                status,
+                wake,
+                channel,
+                poll_certs,
+            )
         })
         .map_err(|source| CtlError::SpawnFailed {
             label: "sozu-top-certs",
@@ -401,7 +421,7 @@ pub fn spawn_certs(
 
 fn poll_certs(
     channel: &mut sozu_command_lib::channel::Channel<Request, Response>,
-) -> Result<ListOfCertificatesByAddress, String> {
+) -> Result<CertsSnapshot, String> {
     let req = Request {
         request_type: Some(RequestType::QueryCertificatesFromTheState(
             QueryCertificatesFilters {
@@ -427,19 +447,11 @@ fn poll_certs(
             }
             ResponseStatus::Ok => match resp.content {
                 Some(content) => match content.content_type {
-                    Some(ContentType::CertificatesByAddress(l)) => return Ok(l),
+                    Some(ContentType::CertificatesByAddress(list)) => {
+                        return Ok(certs_from_addresses(list.certificates));
+                    }
+                    // What `query_certificates_from_main` answers.
                     Some(ContentType::CertificatesWithFingerprints(map)) => {
-                        // `query_certificates_from_main` answers with the
-                        // fingerprint-keyed map (the same shape `sozu
-                        // certificate query` consumes). The CERTS pane
-                        // wants per-address rows; synthesise them here,
-                        // dropping the PEM + private-key fields
-                        // immediately because the TUI only needs the
-                        // (domain, fingerprint) pair. NEVER let the key
-                        // material flow further than this conversion —
-                        // an `eprintln!` / log line downstream would
-                        // otherwise leak the operator's private key to
-                        // the renderer's alt-screen or scrollback.
                         return Ok(certs_from_fingerprint_map(map));
                     }
                     other => {
@@ -455,53 +467,50 @@ fn poll_certs(
     }
 }
 
-/// Convert the fingerprint-keyed `CertificatesWithFingerprints` payload
-/// (which carries cert PEM + private key) into the by-address
-/// `ListOfCertificatesByAddress` shape the CERTS pane consumes (which
-/// carries only the `(domain, fingerprint)` pair). Drops the key + cert
-/// PEM fields IMMEDIATELY so private-key material never reaches the
-/// renderer, the error log, the alt-screen scrollback, or any
-/// downstream `eprintln!`. The address is synthesised because the
-/// fingerprint-keyed response doesn't carry one; `0.0.0.0:0` renders
-/// as `0.0.0.0:0` in the table and signals "no per-address grouping
-/// available". A follow-up could plumb the actual listener address
-/// from the state, but the inventory shape is correct.
-fn certs_from_fingerprint_map(
-    payload: sozu_command_lib::proto::command::CertificatesWithFingerprints,
-) -> ListOfCertificatesByAddress {
-    use sozu_command_lib::proto::command::{
-        CertificateSummary, CertificatesByAddress, SocketAddress,
-    };
-    let mut summaries: Vec<CertificateSummary> = Vec::with_capacity(payload.certs.len());
+/// The rows of the CERTS pane from the answer of the main process.
+///
+/// `payload` carries the certificates in PEM and their private keys. They are
+/// dropped here, with `payload.certs`, so that no later code can draw or log
+/// them: only the name, the fingerprint and the address go further.
+fn certs_from_fingerprint_map(payload: CertificatesWithFingerprints) -> CertsSnapshot {
+    if !payload.by_address.is_empty() {
+        return certs_from_addresses(payload.by_address);
+    }
+    // An older main process says nothing of the listeners.
+    let mut rows = Vec::with_capacity(payload.certs.len());
     for (fingerprint, cert) in payload.certs {
-        // The cert's first SNI is the operator-facing identifier. If
-        // `names` is empty (legacy certs without an SNI override)
-        // fall back to a `<unknown>` placeholder so the row still
-        // shows up rather than disappearing silently.
-        let domain = cert
-            .names
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "<unknown>".to_owned());
-        summaries.push(CertificateSummary {
-            fingerprint,
+        let mut names = cert.names;
+        if names.is_empty() {
+            names.push("<unknown>".to_owned());
+        }
+        rows.extend(names.into_iter().map(|domain| CertRow {
+            address: None,
             domain,
-        });
-        // `cert.certificate`, `cert.certificate_chain`, `cert.key`
-        // drop here as `cert` goes out of scope — never copied
-        // forward, never logged.
+            fingerprint: fingerprint.to_owned(),
+        }));
     }
-    ListOfCertificatesByAddress {
-        certificates: vec![CertificatesByAddress {
-            address: SocketAddress {
-                ip: sozu_command_lib::proto::command::IpAddress {
-                    inner: Some(sozu_command_lib::proto::command::ip_address::Inner::V4(0)),
-                },
-                port: 0,
-            },
-            certificate_summaries: summaries,
-        }],
+    rows.sort();
+    CertsSnapshot { rows }
+}
+
+/// One row per name of each certificate of each listener.
+fn certs_from_addresses(listeners: Vec<CertificatesByAddress>) -> CertsSnapshot {
+    let mut rows = Vec::new();
+    for listener in listeners {
+        let address = SocketAddr::from(listener.address);
+        rows.extend(
+            listener
+                .certificate_summaries
+                .into_iter()
+                .map(|summary| CertRow {
+                    address: Some(address),
+                    domain: summary.domain,
+                    fingerprint: summary.fingerprint,
+                }),
+        );
     }
+    rows.sort();
+    CertsSnapshot { rows }
 }
 
 /// Stable short name for a `ContentType` variant, used in error
@@ -875,6 +884,86 @@ mod poll_loop_tests {
             },
         );
         assert_eq!(polls, 3);
+    }
+}
+
+#[cfg(test)]
+mod certs_tests {
+    use super::*;
+    use sozu_command_lib::proto::command::{CertificateAndKey, CertificateSummary};
+
+    fn certificate(names: &[&str]) -> CertificateAndKey {
+        CertificateAndKey {
+            certificate: "PEM-SENTINEL".to_owned(),
+            certificate_chain: vec!["PEM-SENTINEL".to_owned()],
+            key: "KEY-SENTINEL".to_owned(),
+            versions: Vec::new(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn row(address: Option<&str>, domain: &str, fingerprint: &str) -> CertRow {
+        CertRow {
+            address: address.map(|address| address.parse().expect("an address")),
+            domain: domain.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+        }
+    }
+
+    #[test]
+    fn each_name_of_a_certificate_has_its_row_on_each_listener() {
+        let summary = |domain: &str| CertificateSummary {
+            domain: domain.to_owned(),
+            fingerprint: "aa".to_owned(),
+        };
+        let listener = |address: &str| CertificatesByAddress {
+            address: address.parse::<SocketAddr>().expect("an address").into(),
+            certificate_summaries: vec![summary("example.com"), summary("www.example.com")],
+        };
+        let snapshot = certs_from_fingerprint_map(CertificatesWithFingerprints {
+            certs: [(
+                "aa".to_owned(),
+                certificate(&["www.example.com", "example.com"]),
+            )]
+            .into(),
+            by_address: vec![listener("127.0.0.1:8443"), listener("[::1]:8443")],
+        });
+
+        assert_eq!(
+            snapshot.rows,
+            [
+                row(Some("127.0.0.1:8443"), "example.com", "aa"),
+                row(Some("127.0.0.1:8443"), "www.example.com", "aa"),
+                row(Some("[::1]:8443"), "example.com", "aa"),
+                row(Some("[::1]:8443"), "www.example.com", "aa"),
+            ]
+        );
+        assert!(!format!("{snapshot:?}").contains("SENTINEL"));
+    }
+
+    #[test]
+    fn an_older_main_process_gives_every_name_and_no_address() {
+        let snapshot = certs_from_fingerprint_map(CertificatesWithFingerprints {
+            certs: [
+                (
+                    "aa".to_owned(),
+                    certificate(&["www.example.com", "example.com"]),
+                ),
+                ("bb".to_owned(), certificate(&[])),
+            ]
+            .into(),
+            by_address: Vec::new(),
+        });
+
+        assert_eq!(
+            snapshot.rows,
+            [
+                row(None, "<unknown>", "bb"),
+                row(None, "example.com", "aa"),
+                row(None, "www.example.com", "aa"),
+            ]
+        );
+        assert!(!format!("{snapshot:?}").contains("SENTINEL"));
     }
 }
 

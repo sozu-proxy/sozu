@@ -7,7 +7,7 @@
 //! mutating verb. Long-form lifecycle: `crates/bin/src/command/LIFECYCLE.md`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     fs::{File, Permissions},
     io::{Error as IoError, ErrorKind, Read},
@@ -30,10 +30,10 @@ use sozu_command_lib::{
     logging,
     parser::parse_several_requests,
     proto::command::{
-        AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey,
-        CertificatesWithFingerprints, CloseSessions, ClusterHashes, ClusterInformations,
-        CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters, HardStop,
-        MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
+        AddCertificate, AggregatedMetrics, AvailableMetrics, CertificateAndKey, CertificateSummary,
+        CertificatesByAddress, CertificatesWithFingerprints, CloseSessions, ClusterHashes,
+        ClusterInformations, CustomHttpAnswers, Event, EventKind, FilteredMetrics, FrontendFilters,
+        HardStop, MetricDetail, MetricDetailStatus, MetricsConfiguration, QueryCertificatesFilters,
         QueryHealthChecks, QueryMetricsOptions, Request, ResponseContent, ResponseStatus, RunState,
         SetMetricDetail, SoftStop, Status, UpdateHttpListenerConfig, UpdateHttpsListenerConfig,
         UpdateTcpListenerConfig, UpdateUdpListenerConfig, WorkerInfo, WorkerInfos, WorkerRequest,
@@ -1042,11 +1042,71 @@ pub fn query_certificates_from_main(
         Some(domain) => certificates_serving_domain(&server.state, &domain),
         None => server.state.get_certificates(filters),
     };
+    let by_address = certificates_by_address(&server.state, &certs);
 
     client.finish_ok_with_content(
-        ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints { certs }).into(),
+        ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints {
+            certs,
+            by_address,
+        })
+        .into(),
         "Successfully queried certificates from the state of main process",
     );
+}
+
+/// The names of the certificates of `certs`, by address of the HTTPS listeners
+/// that hold them. `certs` has one entry per certificate, and says neither
+/// where it is loaded nor that two listeners share it.
+fn certificates_by_address(
+    state: &ConfigState,
+    certs: &BTreeMap<String, CertificateAndKey>,
+) -> Vec<CertificatesByAddress> {
+    let mut listeners: Vec<_> = state.certificates.iter().collect();
+    listeners.sort_by_key(|(address, _)| **address);
+
+    let by_address: Vec<CertificatesByAddress> = listeners
+        .into_iter()
+        .filter_map(|(address, certificates)| {
+            let mut certificate_summaries = Vec::new();
+            for (fingerprint, certificate) in certificates {
+                let fingerprint = fingerprint.to_string();
+                if !certs.contains_key(&fingerprint) {
+                    continue;
+                }
+                if certificate.names.is_empty() {
+                    certificate_summaries.push(CertificateSummary {
+                        domain: "<unknown>".to_owned(),
+                        fingerprint,
+                    });
+                    continue;
+                }
+                for name in &certificate.names {
+                    certificate_summaries.push(CertificateSummary {
+                        domain: name.to_owned(),
+                        fingerprint: fingerprint.to_owned(),
+                    });
+                }
+            }
+            certificate_summaries.sort_by(|left, right| {
+                (&left.domain, &left.fingerprint).cmp(&(&right.domain, &right.fingerprint))
+            });
+            (!certificate_summaries.is_empty()).then(|| CertificatesByAddress {
+                address: (*address).into(),
+                certificate_summaries,
+            })
+        })
+        .collect();
+    debug_assert_eq!(
+        by_address
+            .iter()
+            .flat_map(|listener| &listener.certificate_summaries)
+            .map(|summary| summary.fingerprint.as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        certs.len(),
+        "every certificate of the answer is on one listener at least"
+    );
+    by_address
 }
 
 /// Which certificate would Sōzu present for `domain`, on each HTTPS listener
@@ -10489,15 +10549,21 @@ mod certificate_domain_filter_tests {
     //! pinned in `crates/lib/src/https.rs`
     //! (`query_certificate_for_domain_answers_any_spelling_of_the_name`).
 
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        net::SocketAddr,
+    };
 
     use sozu_command_lib::{
         certificate::Fingerprint,
-        proto::command::{AddCertificate, CertificateAndKey, SocketAddress, request::RequestType},
+        proto::command::{
+            AddCertificate, CertificateAndKey, QueryCertificatesFilters, SocketAddress,
+            request::RequestType,
+        },
         state::ConfigState,
     };
 
-    use super::{MAX_HOSTNAME_LENGTH, certificates_serving_domain};
+    use super::{MAX_HOSTNAME_LENGTH, certificates_by_address, certificates_serving_domain};
 
     /// One certificate in a fixture: its one-byte fingerprint and its names.
     type TestCertificate<'a> = (u8, &'a [&'a str]);
@@ -10594,6 +10660,56 @@ mod certificate_domain_filter_tests {
             fingerprints_for(&state, "other.st").is_empty(),
             "resolving through the trie must not make an unrelated host match"
         );
+    }
+
+    /// What `sozu top` shows on its CERTS pane: `certs` alone gives one entry
+    /// for a certificate loaded on two listeners, and no address.
+    #[test]
+    fn the_answer_gives_each_name_on_each_listener() {
+        let state = state_with(&[
+            (
+                "127.0.0.1:9443",
+                &[(0xaa, &["www.example.com", "example.com"])],
+            ),
+            (
+                "127.0.0.1:8443",
+                &[
+                    (0xaa, &["www.example.com", "example.com"]),
+                    (0xbb, &["*.example.org"]),
+                    (0xcc, &[]),
+                ],
+            ),
+        ]);
+        let rows = |certs: &BTreeMap<String, CertificateAndKey>| -> Vec<String> {
+            certificates_by_address(&state, certs)
+                .into_iter()
+                .flat_map(|listener| {
+                    let address = SocketAddr::from(listener.address);
+                    listener
+                        .certificate_summaries
+                        .into_iter()
+                        .map(move |row| format!("{address} {} {}", row.domain, row.fingerprint))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            rows(&state.get_certificates(QueryCertificatesFilters::default())),
+            [
+                "127.0.0.1:8443 *.example.org bb",
+                "127.0.0.1:8443 <unknown> cc",
+                "127.0.0.1:8443 example.com aa",
+                "127.0.0.1:8443 www.example.com aa",
+                "127.0.0.1:9443 example.com aa",
+                "127.0.0.1:9443 www.example.com aa",
+            ]
+        );
+        // The filters of the query hold for this part of the answer too.
+        assert_eq!(
+            rows(&certificates_serving_domain(&state, "sub.example.org")),
+            ["127.0.0.1:8443 *.example.org bb"]
+        );
+        assert!(rows(&certificates_serving_domain(&state, "example.net")).is_empty());
     }
 
     #[test]

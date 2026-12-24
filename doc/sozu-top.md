@@ -50,7 +50,7 @@ Numbered tabs at the top of the screen; key digits map directly.
 | `2` | CLUSTERS | Sortable per-cluster table (cluster_id, rps, err%, p50, p99, backends_available/total). Default sort: error-rate desc. |
 | `3` | BACKENDS | Sortable per-backend table (cluster, backend, bw down/up, connections, p50, p99, requests). Default sort: bandwidth desc. |
 | `4` | LISTENERS | HTTP / HTTPS / TCP listener inventory; refreshed every 5 s. |
-| `5` | CERTS | Certificate inventory by listener address + fingerprint + names; refreshed every 30 s. |
+| `5` | CERTS | The certificates of each HTTPS listener: address, name and end of the fingerprint, one row per name; refreshed every 30 s. The address is `-` when the main process is of a version that does not give it. |
 | `6` | H2 | Active streams, ALPN H2 share, flow-control gauges, frame counters, and CVE flood-mitigation counters: every `h2.flood.violation.*` key the H2 flood detector emits (see [HTTP/2 flood mitigations](configure.md#http2-flood-mitigations)), plus `h2.flood.stream_refused`. |
 | `7` | EVENTS | Colour-coded tail of `SubscribeEvents`. BACKEND_DOWN / NO_AVAILABLE_BACKENDS / WORKER_KILLED in hot, BACKEND_UP / CLUSTER_RECOVERED in cool, METRIC_DETAIL_CHANGED in accent. |
 

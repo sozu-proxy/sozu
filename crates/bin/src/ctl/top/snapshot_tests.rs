@@ -32,7 +32,7 @@ use super::app::{ActiveTab, App, SPARKLINE_DEPTH};
 use super::panes;
 use super::render;
 use super::theme::Skin;
-use super::transport::{ListenersSnapshot, Snapshot};
+use super::transport::{CertRow, CertsSnapshot, ListenersSnapshot, Snapshot};
 
 /// Render `draw` into a `TestBackend` of the given size and return the
 /// character grid as a `\n`-delimited string. Style and colour are
@@ -438,6 +438,53 @@ fn snapshot_clusters_empty_120x40() {
         panes::clusters::render(f, area, app, skin)
     });
     insta::assert_snapshot!(out);
+}
+
+// ── CERTS pane ────────────────────────────────────────────────────────
+
+fn certs_app(rows: &[(Option<&str>, &str, &str)]) -> App {
+    let mut app = App::new();
+    app.ingest_certs(CertsSnapshot {
+        rows: rows
+            .iter()
+            .map(|(address, domain, fingerprint)| CertRow {
+                address: address.map(|address| address.parse().expect("an address")),
+                domain: (*domain).to_owned(),
+                fingerprint: fingerprint.repeat(32),
+            })
+            .collect(),
+    });
+    app
+}
+
+#[test]
+fn snapshot_certs_80x24() {
+    let app = certs_app(&[
+        (Some("0.0.0.0:8443"), "example.com", "a1"),
+        (Some("0.0.0.0:8443"), "www.example.com", "a1"),
+        (Some("[::1]:8443"), "*.example.org", "b2"),
+        (Some("[::1]:8443"), "example.com", "a1"),
+        (Some("[::1]:8443"), "www.example.com", "a1"),
+    ]);
+    let out = render_to_string(80, 24, &app, |f, area, app, skin| {
+        panes::certs::render(f, area, app, skin)
+    });
+    insta::assert_snapshot!(out);
+}
+
+/// A main process of an older version does not say which listeners hold a
+/// certificate. No address is better than one that looks real.
+#[test]
+fn a_certificate_without_an_address_shows_none() {
+    let app = certs_app(&[(None, "example.com", "a1")]);
+    let out = render_to_string(80, 24, &app, |f, area, app, skin| {
+        panes::certs::render(f, area, app, skin)
+    });
+    let row = out
+        .lines()
+        .find(|line| line.contains("example.com"))
+        .expect("the row of the certificate");
+    assert!(row.starts_with("│- "), "{row}");
 }
 
 // ── BACKENDS pane ─────────────────────────────────────────────────────

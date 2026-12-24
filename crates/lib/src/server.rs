@@ -2116,6 +2116,7 @@ impl Server {
                         message.id.clone(),
                         ContentType::CertificatesWithFingerprints(CertificatesWithFingerprints {
                             certs,
+                            by_address: Vec::new(),
                         })
                         .into(),
                     )
