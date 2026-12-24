@@ -32,6 +32,12 @@
 
 - `sozu-pki-connector` sends every certificate again after a restart of Sōzu. It only sent what had changed on disk since its last check, so a Sōzu that restarted without a saved state served its default certificate for every name until the connector was restarted too. A certificate renewed in the meantime was not loaded either: Sōzu refuses to replace a certificate that it does not hold, and the connector asked for the same replacement at each check. The connector now keeps an idle connection to the command socket, which ends with the Sōzu that accepted it, and starts over at the next check, `interval` milliseconds later at most. It also removes the certificates that left the disk while Sōzu was down, from a Sōzu that loaded them back from its `saved_state`. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
 
+<!-- changelog-slot:pki-connector-shared-certificate -->
+
+### Fixed
+
+- `sozu-pki-connector` keeps a certificate loaded as long as one directory of the pki holds it. Sōzu knows a certificate by its fingerprint, and the connector by its directory: renaming a directory loaded its certificate, already there, then removed it, and deleting or renewing one of two copies removed the other. The names of that certificate were served the default one until the connector was restarted or the certificate renewed. No release of Sōzu contains the connector yet; the standalone `sozu-pki-connector` 0.3.0 has the defect.
+
 <!-- changelog-slot:pulsar-connector-acknowledgement -->
 
 ### Fixed

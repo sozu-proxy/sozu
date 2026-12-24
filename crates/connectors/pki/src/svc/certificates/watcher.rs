@@ -706,4 +706,53 @@ mod tests {
             ]
         );
     }
+
+    /// Sōzu knows a certificate by its fingerprint, and the connector by its
+    /// directory.
+    #[tokio::test]
+    async fn a_certificate_whose_directory_is_renamed_stays_loaded() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+
+        bench.write("renamed", FIRST);
+        bench.delete("first");
+
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(FIRST)]));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_another_directory_holds_stays_loaded() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+        bench.write("copy", FIRST);
+        bench.write("other", FIRST);
+        bench.lookup().await;
+
+        bench.delete("copy");
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(FIRST)]));
+
+        bench.write("other", RENEWED);
+        bench.lookup().await;
+        assert_eq!(
+            bench.held(),
+            HashSet::from([fingerprint(FIRST), fingerprint(RENEWED)])
+        );
+
+        bench.delete("first");
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+    }
+
+    /// Sōzu refuses to replace a certificate on a listener that holds none.
+    #[tokio::test]
+    async fn a_certificate_is_replaced_before_its_copy_is_removed() {
+        let mut bench = Bench::start(&[("first", FIRST)]).await;
+        bench.write("copy", FIRST);
+        bench.lookup().await;
+
+        bench.write("first", RENEWED);
+        bench.delete("copy");
+        bench.lookup().await;
+        assert_eq!(bench.held(), HashSet::from([fingerprint(RENEWED)]));
+    }
 }
