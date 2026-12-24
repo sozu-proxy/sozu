@@ -26,10 +26,10 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [`sozu-client`](#sozu-client) | 11 | 16 |  |  | 6 |
 | [Connectors](#connectors) | 8 | 45 |  |  | 1 |
 | [Buffer pool](#buffer-pool) | 13 | 52 |  |  | 6 |
-| [Request routing](#request-routing) | 16 | 214 | 51 |  | 3 |
+| [Request routing](#request-routing) | 17 | 214 | 51 |  | 4 |
 | [Backend selection](#backend-selection) | 13 | 216 | 42 | 2 |  |
 | [Health of the backends](#health-of-the-backends) | 5 | 72 | 24 |  |  |
-| [TLS](#tls) | 11 | 161 | 56 |  | 1 |
+| [TLS](#tls) | 12 | 161 | 56 |  | 2 |
 | [TCP](#tcp) | 8 | 179 | 37 | 6 |  |
 | [PROXY protocol](#proxy-protocol) | 6 | 43 | 8 |  | 1 |
 | [UDP](#udp) | 8 | 78 | 18 | 7 |  |
@@ -75,7 +75,7 @@ patterns below a behaviour name its tests as `<test binary>::<path>`.
 | [HTTP, logs and metrics](#http-logs-and-metrics) | 53 | 45 | 75 |  | 15 |
 | [Real services](#real-services) | 3 |  | 10 |  |  |
 | [Examples and test tools](#examples-and-test-tools) | 4 | 5 | 18 | 12 |  |
-| **Distinct tests** | 1295 | 3458 | 955 | 45 | |
+| **Distinct tests** | 1297 | 3458 | 955 | 45 | |
 
 ## Configuration file
 
@@ -306,6 +306,7 @@ From a host, a path, a method and headers to a cluster, an answer or a refusal.
 | Rewrites reuse the captured host and path, and never build an invalid target<br><sub>`sozu_lib::router::tests::*capture*`</sub><br><sub>`sozu_lib::router::tests::*rewrit*`</sub><br><sub>`sozu_e2e::tests::rewrite_*`</sub><br><sub>`sozu_e2e::tests::redirect_rewrite_auth_tests::*rewrite*`</sub> | 14 | 14 |  |  |
 | On the tree, a rewrite can name the label that `*` takes, for `*` alone and for `*` beside a regex<br><sub>**Gap:** The initial state refused such a template. `a_star_label_is_a_host_capture_on_the_trie_only` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | Adding or removing a rule touches that rule only, and a refused rule is never stored<br><sub>`sozu_lib::router::tests::add_*`</sub><br><sub>`sozu_lib::router::tests::*remov*`</sub><br><sub>`sozu_lib::router::tests::frontends_that_differ_*`</sub><br><sub>`sozu_lib::router::tests::domain_rule_rejects_*`</sub><br><sub>`sozu_e2e::tests::frontend_removal_tests::*`</sub><br><sub>`sozu_e2e::tests::remove_cluster_tests::*`</sub> | 14 | 9 |  |  |
+| After any series of orders, a request gets the answer that the rules left in place give<br><sub>**Gap:** Each test of the initial state plays a few orders. The simulation `router_walk` plays random series of them since, with refusals, restarts and upgrades.</sub> |  |  |  |  |
 | The tree refuses a malformed host name whatever it holds<br><sub>**Gap:** The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it.</sub> |  |  |  |  |
 | A tree lookup allocates nothing but its result<br><sub>`sozu_lib::router::tests::a_tree_lookup_allocates_nothing_*`</sub><br><sub>`sozu_lib::router::canonical_path::tests::a_lookup_allocates_*`</sub> | 2 |  |  |  |
 | HSTS follows the frontend, else the listener, and a patch reaches the routes that inherit it<br><sub>`sozu_lib::router::tests::*hsts*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::*hsts*`</sub><br><sub>`sozu_e2e::tests::hsts_tests::*`</sub> | 20 | 8 |  |  |
@@ -351,6 +352,7 @@ Certificates, handshake, client authentication, key exchange, and the end of a T
 |---|--:|--:|--:|--:|
 | A handshake gets the certificate of its name, else a default that tells nothing<br><sub>`sozu_lib::tls::tests::*`</sub><br><sub>`sozu_lib::https::tests::wildcard_*`</sub><br><sub>`sozu_lib::https::tests::*certificate*`</sub><br><sub>`sozu_lib::https::tests::*resolver*`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_tls_sni_routing`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_tls_invalid_hostname`</sub><br><sub>`sozu_e2e::tests::tests::test_tls_*`</sub><br><sub>`sozu_e2e::tests::tests::test_wildcard`</sub> | 32 | 16 |  |  |
 | Adding, replacing or removing a certificate takes effect without a gap<br><sub>`sozu_lib::tls::tests::replace_*`</sub><br><sub>`sozu_lib::tls::tests::lifecycle`</sub><br><sub>`sozu_lib::tls::tests::removal_*`</sub><br><sub>`sozu_lib::tls::tests::add_*`</sub> | 6 |  |  |  |
+| After any series of orders, what a client receives depends on the certificates left in place only<br><sub>**Gap:** Each test of the initial state plays a few orders. The simulation `certificate_walk` plays random series of them since, with refusals, restarts and upgrades.</sub> |  |  |  |  |
 | `tls.cert.min_expires_at_seconds` warns about the first certificate to expire, on any listener<br><sub>**Gap:** With several listeners, the initial state gave the one that changed last. `the_expiration_gauge_covers_the_certificates_of_every_listener` came with the fix.</sub> |  |  |  |  |
 | A client certificate is required, optional or ignored, and a revoked one is refused<br><sub>`sozu_lib::https::listener_sibling_tests::client_*`</sub><br><sub>`sozu_lib::https::listener_sibling_tests::a_client_auth_policy_*`</sub><br><sub>`sozu_e2e::tests::tls_tests::test_mtls_*`</sub> | 17 | 7 |  |  |
 | The key exchange groups follow the listener and the provider, post-quantum included<br><sub>`sozu_lib::crypto::tests::*`</sub><br><sub>`sozu_lib::https::tests::*key_exchange*`</sub><br><sub>`sozu_lib::https::tests::*ml_kem*`</sub><br><sub>`sozu_lib::https::tests::*mlkem*`</sub><br><sub>`sozu_lib::https::tests::*fips*`</sub><br><sub>`sozu_lib::https::tests::the_skip_warning_*`</sub><br><sub>`sozu_e2e::tests::tls_tests::kx_group_negotiation::*`</sub><br><sub>`sozu_e2e::crypto::tests::*`</sub> | 51 | 6 |  |  |
