@@ -691,8 +691,10 @@ impl Server {
     ) -> ClientRequestOutcome {
         let request_type = match request.request_type {
             Some(req) => req,
+            // What an order that this version does not know decodes to, too.
             None => {
                 error!("empty request sent by client {:?}", client);
+                client.finish_failure("The request holds no order that this version of Sōzu knows");
                 return ClientRequestOutcome::Continue;
             }
         };
@@ -921,8 +923,12 @@ impl Server {
                 super::protected::refuse_internal_verb(client);
             }
 
-            RequestType::LaunchWorker(_) => {} // not yet implemented, nor used, anywhere
-            RequestType::ReturnListenSockets(_) => {} // This is only implemented by workers,
+            RequestType::LaunchWorker(_) => {
+                client.finish_failure("LaunchWorker is not implemented");
+            }
+            RequestType::ReturnListenSockets(_) => {
+                client.finish_failure("ReturnListenSockets is an internal worker upgrade request");
+            }
             RequestType::ListenerHandoff(_) => {
                 client.finish_failure("ListenerHandoff is an internal worker upgrade request");
             }
@@ -10222,6 +10228,46 @@ mod status_tests {
             "a draining worker must stay Stopping and an exited one Stopped; \
              only the probed running workers resolve to Running or NotAnswering"
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_verb_tests {
+    use sozu_command_lib::proto::command::{
+        ListenerHandoff, Request, ResponseStatus, ReturnListenSockets, request::RequestType,
+    };
+
+    use super::load_state_rollback_tests::{create_test_hub, queued_responses, test_client};
+
+    /// A client that gets no answer waits until it gives up. An order that no
+    /// client may give is therefore refused, and so is one that a later version of
+    /// Sōzu brings, which decodes to an empty request here.
+    ///
+    /// TO SEE THIS RED: drop one `finish_failure` from
+    /// `Server::handle_client_request`.
+    #[test]
+    fn an_order_that_no_client_may_give_is_refused() {
+        for request_type in [
+            None,
+            Some(RequestType::LaunchWorker("one more".to_owned())),
+            Some(RequestType::ReturnListenSockets(ReturnListenSockets {})),
+            Some(RequestType::ListenerHandoff(ListenerHandoff::default())),
+        ] {
+            let (mut hub, _dir) = create_test_hub();
+            let (mut client, _peer) = test_client();
+            let request = Request { request_type };
+            hub.server
+                .handle_client_request(&mut client, request.clone());
+
+            let answers = queued_responses(&client);
+            assert_eq!(answers.len(), 1, "{request:?}");
+            assert_eq!(
+                answers[0].status,
+                ResponseStatus::Failure as i32,
+                "{request:?}"
+            );
+            assert_eq!(hub.live_task_count(), 0, "{request:?}");
+        }
     }
 }
 

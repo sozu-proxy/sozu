@@ -115,6 +115,12 @@
 
 - `sozu upgrade` no longer forgets in which order to undo the orders that no worker has answered. When two of them were about the same frontend or listener, its addition then its removal for example, the new main process undid each one by itself, the older one first: a frontend that no worker had could come back in its configuration, and one that all of them had could go missing. This happens only when workers leave two orders on the same object unanswered while Sōzu is being upgraded.
 
+<!-- changelog-slot:request-without-an-answer -->
+
+### Fixed
+
+- The main process answers every request on its command socket. One that it does not know, because a later version of Sōzu brings it, got no answer: its client waited until it gave up. The same went for the two requests that only Sōzu itself may send, `LaunchWorker` and `ReturnListenSockets`. They are now refused at once, with a message that says why.
+
 <!-- changelog-slot:last-worker-responses -->
 
 ### Fixed
