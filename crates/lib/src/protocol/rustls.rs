@@ -14,7 +14,6 @@ use std::{
     time::Instant,
 };
 
-use mio::{Token, net::TcpStream};
 use rustls::{Error as RustlsError, ServerConnection};
 use rusty_ulid::Ulid;
 use sozu_command::{
@@ -24,8 +23,9 @@ use sozu_command::{
 
 use crate::metrics::names;
 use crate::{
-    Readiness, Ready, SessionMetrics, SessionResult, StateResult, clock, protocol::SessionState,
-    socket::ShortReadProbe, timer::TimeoutContainer,
+    Readiness, Ready, SessionMetrics, SessionResult, StateResult, Token, clock,
+    protocol::SessionState, socket::ShortReadProbe, timer::TimeoutContainer,
+    transport::HttpsStream,
 };
 
 /// This macro is defined uniquely in this module to help the tracking of tls
@@ -205,14 +205,15 @@ pub enum TlsState {
     Error,
 }
 
-pub struct TlsHandshake {
+/// The handshake of a client, on the connection `S` that carries its records.
+pub struct TlsHandshake<S> {
     pub container_frontend_timeout: TimeoutContainer,
     pub frontend_readiness: Readiness,
     frontend_token: Token,
     pub peer_address: Option<SocketAddr>,
     pub request_id: Ulid,
     pub session: ServerConnection,
-    pub stream: TcpStream,
+    pub stream: S,
     /// Wall-clock anchor for the `tls.handshake_ms` histogram. Captured the
     /// first time the handshake state actually does I/O (not at construction,
     /// because the session may sit in the accept queue or in expect-proxy for
@@ -220,7 +221,7 @@ pub struct TlsHandshake {
     handshake_started_at: Option<Instant>,
 }
 
-impl TlsHandshake {
+impl<S: Read + Write> TlsHandshake<S> {
     /// Instantiate a new TlsHandshake SessionState with:
     ///
     /// - frontend_interest: READABLE | HUP | ERROR
@@ -230,11 +231,11 @@ impl TlsHandshake {
     pub fn new(
         container_frontend_timeout: TimeoutContainer,
         session: ServerConnection,
-        stream: TcpStream,
+        stream: S,
         frontend_token: Token,
         request_id: Ulid,
         peer_address: Option<SocketAddr>,
-    ) -> TlsHandshake {
+    ) -> TlsHandshake<S> {
         TlsHandshake {
             container_frontend_timeout,
             frontend_readiness: Readiness {
@@ -508,10 +509,6 @@ impl TlsHandshake {
         }
     }
 
-    pub fn front_socket(&self) -> &TcpStream {
-        &self.stream
-    }
-
     /// Tiered logging for TLS handshake errors surfaced by `process_new_packets`.
     ///
     /// - `AlertReceived(_)`: remote peer rejected our cert/config (e.g. old
@@ -598,7 +595,7 @@ thread_local! {
     static HANDSHAKE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl TlsHandshake {
+impl<S: HttpsStream> TlsHandshake<S> {
     /// One readiness event's worth of handshake work; `SessionState::ready`
     /// is this with arguments the handshake does not use.
     fn drive(&mut self) -> SessionResult {
@@ -670,11 +667,11 @@ impl TlsHandshake {
     }
 }
 
-impl SessionState for TlsHandshake {
+impl<S: HttpsStream> SessionState<S::Named> for TlsHandshake<S> {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
-        _proxy: Rc<RefCell<dyn crate::L7Proxy>>,
+        _proxy: Rc<RefCell<dyn crate::L7Proxy<S::Named>>>,
         _metrics: &mut SessionMetrics,
     ) -> SessionResult {
         self.drive()
@@ -1144,7 +1141,7 @@ mod tests {
     }
 
     /// Drive a handshake the way `TlsHandshake::ready` does, for one event.
-    fn drive(handshake: &mut TlsHandshake) -> SessionResult {
+    fn drive(handshake: &mut TlsHandshake<TcpStream>) -> SessionResult {
         for _ in 0..16 {
             let interest = handshake.frontend_readiness.filter_interest();
             if interest.is_empty() {

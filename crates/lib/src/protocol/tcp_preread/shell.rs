@@ -27,15 +27,14 @@
 
 use std::{net::SocketAddr, time::Instant};
 
-use mio::{Token, net::TcpStream};
 use rusty_ulid::Ulid;
 
 use super::{AlpnMatcher, Input, Output, PrereadConfig, SniPrereadCore};
 use crate::{
-    Readiness, SessionMetrics, SessionResult, clock,
+    Readiness, SessionMetrics, SessionResult, Token, clock,
     metrics::names,
     pool::Checkout,
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
     sozu_command::{ready::Ready, state::ClusterId},
     transport::Transport,
 };
@@ -108,12 +107,6 @@ pub struct SniPreread<S: Transport> {
     core: SniPrereadCore,
     outcome: Option<RoutedOutcome>,
     started_at: Instant,
-}
-
-impl<S: SocketHandler> SniPreread<S> {
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
 }
 
 impl<S: Transport> SniPreread<S> {

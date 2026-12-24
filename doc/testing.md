@@ -809,6 +809,15 @@ take the `Network` that does it as a parameter, and both connections of a sessio
 streams of that network. `TcpProxy::open_session` starts a session on a connection that
 the harness made. What listens and accepts stays with the kernel's sockets.
 
+**`HttpSession` and `HttpsSession`** (`crates/lib/src/http.rs`,
+`crates/lib/src/https.rs`), with their proxies, do the same from
+`HttpProxy::open_session` and `HttpsProxy::open_session` on: the PROXY protocol header,
+the preface of HTTP/2 or the TLS handshake, the multiplexer, then the tunnel of an
+upgrade. The network's streams answer two more questions, `HttpStream` and
+`HttpsStream` (`crates/lib/src/transport.rs`): what the multiplexer makes of a
+connection, which a worker names after its session for the log, and what carries the
+TLS of a client over one.
+
 **Backend selection and backoff** take their time and randomness from the
 caller too (#1684), so a simulator that reaches them drives them from its own
 clock and seed. Every selection entry point takes `now`:

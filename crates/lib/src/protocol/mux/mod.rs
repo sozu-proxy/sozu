@@ -176,7 +176,7 @@ use crate::{
     pool::{Checkout, Pool},
     protocol::{SessionState, http::editor::HttpContext},
     retry::RetryPolicy,
-    socket::{FrontRustls, SessionTcpStream, SocketHandler, SocketResult},
+    socket::{SessionTcpStream, SocketHandler, SocketResult},
     timer::TimeoutContainer,
     transport,
 };
@@ -333,8 +333,10 @@ fn debug_assert_h1_owns_stream<Front: transport::Transport>(
 type GenericHttpStream = kawa::Kawa<Checkout>;
 type StreamId = u32;
 type GlobalStreamId = usize;
-pub type MuxClear = Mux<SessionTcpStream, HttpListener>;
-pub type MuxTls = Mux<FrontRustls, HttpsListener>;
+pub type MuxClear<S = TcpStream> =
+    Mux<<S as transport::HttpStream>::Named, HttpListener, <S as transport::HttpStream>::Named>;
+pub type MuxTls<S = TcpStream> =
+    Mux<<S as transport::HttpsStream>::Secured, HttpsListener, <S as transport::HttpStream>::Named>;
 
 /// An opaque, session-scoped name for one entry of the worker's backend
 /// registry.

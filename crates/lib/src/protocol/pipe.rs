@@ -693,8 +693,22 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
             log_context!(self),
             message
         );
-        self.print_state(self.protocol_string());
+        self.dump_state(self.protocol_string());
         self.log_request(metrics, true, Some(message));
+    }
+
+    /// [`SessionState::print_state`], which a pipe between two connections of any kind
+    /// needs too.
+    fn dump_state(&self, context: &str) {
+        error!(
+            "{} {} Session(Pipe) frontend: token: {:?}, readiness: {:?}, backend: token: {:?}, readiness: {:?}",
+            log_context!(self),
+            context,
+            self.frontend_token,
+            self.frontend_readiness,
+            self.backend_token,
+            self.backend_readiness
+        );
     }
 
     /// Access-log wrapper for benign idle-timeout tear-downs.
@@ -2040,13 +2054,13 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     }
 }
 
-impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport> SessionState
-    for Pipe<Front, L, Back>
+impl<Front: transport::Transport, L: ListenerHandler, Back: transport::HttpStream>
+    SessionState<Back::Named> for Pipe<Front, L, Back>
 {
     fn ready(
         &mut self,
         _session: Rc<RefCell<dyn crate::ProxySession>>,
-        _proxy: Rc<RefCell<dyn crate::L7Proxy>>,
+        _proxy: Rc<RefCell<dyn crate::L7Proxy<Back::Named>>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
         let mut counter = 0;
@@ -2197,7 +2211,11 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
         self.container_backend_timeout.as_mut().map(|t| t.cancel());
     }
 
-    fn close(&mut self, proxy: Rc<RefCell<dyn L7Proxy>>, _metrics: &mut SessionMetrics) {
+    fn close(
+        &mut self,
+        proxy: Rc<RefCell<dyn L7Proxy<Back::Named>>>,
+        _metrics: &mut SessionMetrics,
+    ) {
         // Only a WebSocket pipe holds a `Backend` (`Pipe::from_mux`); the TCP proxy
         // passes `None` and releases its own connection. The upgrade moved the
         // backend connection out of the mux's `router.backends`, where `Mux::close`
@@ -2247,15 +2265,7 @@ impl<Front: transport::Transport, L: ListenerHandler, Back: transport::Transport
     }
 
     fn print_state(&self, context: &str) {
-        error!(
-            "{} {} Session(Pipe) frontend: token: {:?}, readiness: {:?}, backend: token: {:?}, readiness: {:?}",
-            log_context!(self),
-            context,
-            self.frontend_token,
-            self.frontend_readiness,
-            self.backend_token,
-            self.backend_readiness
-        );
+        self.dump_state(context);
     }
 
     /// A WebSocket pipe is targeted by the backend it was upgraded on.
@@ -4126,7 +4136,7 @@ mod tests {
 
     struct UnusedProxy;
 
-    impl crate::L7Proxy for UnusedProxy {
+    impl<S> crate::L7Proxy<S> for UnusedProxy {
         fn kind(&self) -> sozu_command::proto::command::ListenerType {
             unreachable!("Pipe::ready never asks the proxy")
         }
@@ -4135,12 +4145,12 @@ mod tests {
             _session: Ulid,
             _address: SocketAddr,
             _unix_path: Option<&str>,
-        ) -> Result<crate::socket::SessionTcpStream, std::io::Error> {
+        ) -> Result<S, std::io::Error> {
             unreachable!("Pipe::ready never asks the proxy")
         }
         fn register_socket(
             &self,
-            _socket: &mut crate::socket::SessionTcpStream,
+            _socket: &mut S,
             _token: Token,
             _interest: mio::Interest,
         ) -> Result<(), std::io::Error> {
@@ -4162,12 +4172,12 @@ mod tests {
         }
     }
 
-    type UnusedHandles = (
+    type UnusedHandles<S> = (
         Rc<RefCell<dyn crate::ProxySession>>,
-        Rc<RefCell<dyn crate::L7Proxy>>,
+        Rc<RefCell<dyn crate::L7Proxy<S>>>,
     );
 
-    fn unused_handles() -> UnusedHandles {
+    fn unused_handles<S: 'static>() -> UnusedHandles<S> {
         (
             Rc::new(RefCell::new(UnusedSession)),
             Rc::new(RefCell::new(UnusedProxy)),

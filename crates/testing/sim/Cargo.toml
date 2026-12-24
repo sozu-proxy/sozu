@@ -26,6 +26,9 @@ moonpool-walk = { workspace = true }
 # The client of `src/tls.rs`, with the session that it gives to the proxy, and the
 # `ClientHello`s with which `tests/certificate_walk.rs` asks for a certificate.
 rustls = { workspace = true }
+# The session that `src/net.rs` is told to name a connection after, and the ids of the
+# requests that some harnesses collect.
+rusty_ulid = { workspace = true }
 # Read `seeds/known-failing.toml`.
 serde = { workspace = true, features = ["derive"] }
 # The table of the sessions of a worker, which `src/event_loop.rs` and
@@ -53,13 +56,12 @@ socket2 = { workspace = true }
 bb8 = { workspace = true }
 sozu-client = { workspace = true, features = ["unpooled"] }
 tokio = { workspace = true, features = ["net", "rt", "sync", "test-util", "time"] }
-# The two sources a request ULID is built from. `tests/h2_simulation.rs`
-# supplies both so the ids the core mints are a pure function of the campaign
-# seed: `StdRng::seed_from_u64` replaces the OS-seeded `Context::request_id_rng`,
-# and `Ulid` types the collected ids. Neither is a new crate in the graph —
-# `sozu-lib` already depends on both, and this crate is `publish = false`.
+# A request ULID is built from the clock and from a random source.
+# `tests/h2_simulation.rs` supplies both so the ids the core mints are a pure
+# function of the campaign seed: `StdRng::seed_from_u64` replaces the OS-seeded
+# `Context::request_id_rng`. It is no new crate in the graph — `sozu-lib` already
+# depends on it, and this crate is `publish = false`.
 rand = { workspace = true }
-rusty_ulid = { workspace = true }
 # The sessions of the main process, for `tests/command_channel_walk.rs`. Neither
 # jemalloc nor a second rustls provider: the harnesses share one build.
 sozu = { workspace = true, features = ["crypto-aws-lc-rs"] }

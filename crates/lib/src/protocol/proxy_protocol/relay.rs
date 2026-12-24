@@ -7,14 +7,13 @@
 
 use std::{cell::RefCell, io::ErrorKind, rc::Rc};
 
-use mio::{Token, net::TcpStream};
 use nom::{Err, Offset};
 use rusty_ulid::Ulid;
 use sozu_command::logging::ansi_palette;
 
 use crate::metrics::names;
 use crate::{
-    Protocol, Readiness, SessionMetrics, SessionResult,
+    Protocol, Readiness, SessionMetrics, SessionResult, Token,
     pool::Checkout,
     protocol::{
         pipe::{Pipe, WebSocketContext},
@@ -23,7 +22,7 @@ use crate::{
             parser::{declared_len, parse_v2_header},
         },
     },
-    socket::{SocketHandler, SocketResult},
+    socket::SocketResult,
     sozu_command::ready::Ready,
     tcp::TcpListener,
     transport::Transport,
@@ -85,16 +84,6 @@ pub struct RelayProxyProtocol<S: Transport> {
     /// pipe phase uses `ProxyAddr::source()` here to attribute the real client
     /// instead of the upstream PROXY-emitter's `peer_addr`.
     pub addresses: Option<ProxyAddr>,
-}
-
-impl<S: SocketHandler> RelayProxyProtocol<S> {
-    pub fn front_socket(&self) -> &TcpStream {
-        self.frontend.socket_ref()
-    }
-
-    pub fn front_socket_mut(&mut self) -> &mut TcpStream {
-        self.frontend.socket_mut()
-    }
 }
 
 impl<S: Transport> RelayProxyProtocol<S> {
@@ -505,7 +494,7 @@ mod relay_test {
         time::{Duration, Instant},
     };
 
-    use mio::net::TcpListener;
+    use mio::net::{TcpListener, TcpStream};
     use rusty_ulid::Ulid;
     use socket2::SockRef;
 

@@ -24959,7 +24959,7 @@ pub(super) mod tests {
     /// through `socket_write`. The GOAWAY then leaves alone and `close` sends the
     /// alert in a second write: this test fails on `the final GOAWAY and
     /// close_notify must share one TLS write`, with 2 writes. For the order:
-    /// in `FrontRustls::socket_write_then_close`, call `send_close_notify`
+    /// in `FrontRustls::write_plaintext_then_close`, call `send_close_notify`
     /// before `writer().write`; it fails on the records, `[24, 39]`.
     #[test]
     fn the_final_goaway_and_close_notify_leave_in_one_tls_write() {
