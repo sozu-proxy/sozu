@@ -340,6 +340,7 @@ pub mod util;
 #[macro_use]
 pub mod metrics;
 
+pub mod admission;
 pub mod backends;
 pub mod clock;
 pub mod crypto;
@@ -348,6 +349,8 @@ pub mod health_check;
 pub mod http;
 pub mod load_balancing;
 pub mod pool;
+mod probe_schedule;
+mod probe_tokens;
 pub mod protected_health_check;
 pub mod protocol;
 pub mod retry;
@@ -526,8 +529,8 @@ pub trait ProxySession {
     /// and always for a session whose client may stay silent by design, such
     /// as a plain TCP pipe to a server-speaks-first backend, or a listener.
     ///
-    /// `Server::create_sessions` (`crates/lib/src/server.rs`) evicts these sessions,
-    /// oldest first, before any other when it must make room for a new
+    /// `SessionManager::sessions_to_evict` (`crates/lib/src/admission/sessions.rs`)
+    /// takes these sessions, oldest first, before any other to make room for a new
     /// connection: they hold a connection slot, and a plain HTTP or TCP one
     /// two pool buffers, without having asked for anything
     /// (sozu-proxy/sozu#1960).
@@ -537,10 +540,10 @@ pub trait ProxySession {
     /// The buffers of the worker's pool that closing this session gives back,
     /// `0` for a listener or a channel.
     ///
-    /// `Server::sessions_to_evict` (`crates/lib/src/server.rs`) asks it when the
-    /// pool cannot back one more session, to close only sessions that hold
-    /// some of it. A session in its TLS handshake holds none, and closing it
-    /// makes no room there.
+    /// `SessionManager::sessions_to_evict` (`crates/lib/src/admission/sessions.rs`)
+    /// asks it when the pool cannot back one more session, to close only sessions
+    /// that hold some of it. A session in its TLS handshake holds none, and closing
+    /// it makes no room there.
     fn pool_buffers(&self) -> usize {
         0
     }
@@ -553,9 +556,9 @@ pub trait ProxySession {
     /// Those behind it take what the pool has left, and are refused with
     /// `REFUSED_STREAM` when that is nothing.
     ///
-    /// `Server::may_lack_buffers` (`crates/lib/src/server.rs`) compares it with
-    /// what the pool has left before it runs the session, and the worker closes
-    /// silent sessions for the difference.
+    /// `Admission::may_lack_buffers` (`crates/lib/src/admission/mod.rs`) compares it
+    /// with what the pool has left before the worker runs the session, and silent
+    /// sessions are closed for the difference.
     fn buffers_to_serve(&self, _http2_backends: bool) -> usize {
         0
     }
@@ -1199,8 +1202,8 @@ pub enum AcceptError {
     /// a live listening socket, with anything but `WouldBlock` (descriptor
     /// exhaustion, a connection aborted before it was accepted). The
     /// connections the kernel already completed are still in the backlog, so
-    /// `Server::accept` (`crates/lib/src/server.rs`) keeps the listener armed for a
-    /// retry.
+    /// `Admission::accept_failed` (`crates/lib/src/admission/mod.rs`) keeps the
+    /// listener armed for a retry.
     IoError,
     /// There is no socket to accept on: the token names no listener, or the
     /// listener holds no socket any more (deactivated, stopped, or handed back

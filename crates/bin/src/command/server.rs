@@ -704,6 +704,23 @@ impl CommandHub {
         }
         if stop_main {
             self.server.run_state = ServerState::Stopping;
+            self.answer_orders_in_flight();
+        }
+    }
+
+    /// The main process ends before some orders do, and no longer reads what the
+    /// workers say of them: tell the clients that wait for one.
+    fn answer_orders_in_flight(&mut self) {
+        for task in self.server.task_table.live() {
+            let waiting = task.job.client_token();
+            if let Some(client) = waiting.and_then(|token| self.clients.get_mut(&token)) {
+                let response = Response {
+                    status: ResponseStatus::Failure.into(),
+                    message: "The main process stops before every worker answered".to_owned(),
+                    content: None,
+                };
+                client.queue_response(response, 1);
+            }
         }
     }
 

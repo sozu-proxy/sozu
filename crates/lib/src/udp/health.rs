@@ -56,6 +56,8 @@ use sozu_command::{
 
 use crate::backends::{Backend, BackendMap, publish_availability};
 use crate::metrics::names;
+use crate::probe_schedule::ProbeSchedule;
+use crate::probe_tokens::ProbeTokens;
 use crate::transport::{Network, Transport};
 use crate::{Interest, Token};
 
@@ -223,8 +225,10 @@ pub struct UdpHealthChecker<N: UdpProbeNetwork> {
     /// block with a health config.
     settings: HashMap<ClusterId, UdpHealthSettings>,
     in_flight: Vec<InFlightProbe<N>>,
-    last_check: HashMap<ClusterId, Instant>,
-    next_token_id: usize,
+    /// The clusters of `settings`.
+    schedule: ProbeSchedule,
+    /// The tokens of `in_flight`.
+    tokens: ProbeTokens,
     ready_tokens: HashSet<Token>,
 }
 
@@ -233,8 +237,8 @@ impl<N: UdpProbeNetwork> Default for UdpHealthChecker<N> {
         UdpHealthChecker {
             settings: HashMap::new(),
             in_flight: Vec::new(),
-            last_check: HashMap::new(),
-            next_token_id: 0,
+            schedule: ProbeSchedule::default(),
+            tokens: ProbeTokens::new(UDP_HEALTH_TOKEN_BASE, UDP_HEALTH_TOKEN_CAPACITY),
             ready_tokens: HashSet::new(),
         }
     }
@@ -252,6 +256,10 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
     /// the deregister (as the old code did) leaked the probe fd's registration
     /// until the socket was eventually closed, and could leave a stale token
     /// mapping in the poller.
+    ///
+    /// Tell the `BackendMap` that [`Self::poll`] is given too
+    /// (`BackendMap::set_udp_health_prober`, `crates/lib/src/backends.rs`): this is how
+    /// the prober hears of a backend that joins the cluster.
     pub fn set_cluster(
         &mut self,
         cluster_id: &str,
@@ -260,11 +268,14 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
     ) {
         match settings {
             Some(s) => {
-                self.settings.insert(cluster_id.into(), s);
+                let cluster_id = ClusterId::from(cluster_id);
+                self.schedule
+                    .set_interval(cluster_id.to_owned(), s.interval);
+                self.settings.insert(cluster_id, s);
             }
             None => {
                 self.settings.remove(cluster_id);
-                self.last_check.remove(cluster_id);
+                self.schedule.forget(cluster_id);
                 // Partition in place: deregister the probes belonging to the
                 // removed cluster, keep the rest. `retain` cannot deregister
                 // (the predicate gets `&`, deregister needs `&mut`), so drain +
@@ -273,6 +284,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 for mut probe in self.in_flight.drain(..) {
                     if *probe.cluster_id == *cluster_id {
                         probe.socket.deregister(network);
+                        self.tokens.give_back(probe.token);
                     } else {
                         kept.push(probe);
                     }
@@ -298,39 +310,24 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         self.ready_tokens.insert(token);
     }
 
-    /// Pick the next free probe token offset, skipping in-flight slots.
+    /// Lend a token to a new probe, or refuse the probe when all are in flight.
     fn allocate_token(&mut self) -> Option<Token> {
-        let in_flight: HashSet<usize> = self
-            .in_flight
-            .iter()
-            .map(|p| p.token.0 - UDP_HEALTH_TOKEN_BASE)
-            .collect();
-        for _ in 0..UDP_HEALTH_TOKEN_CAPACITY {
-            let offset = self.next_token_id % UDP_HEALTH_TOKEN_CAPACITY;
-            self.next_token_id = self.next_token_id.wrapping_add(1);
-            if !in_flight.contains(&offset) {
-                let token = Token(UDP_HEALTH_TOKEN_BASE + offset);
-                // A freshly allocated probe token must fall in the reserved
-                // health namespace (so the proxy demuxes its readiness back to
-                // the health checker) and must not collide with an in-flight
-                // probe (which would alias two probes onto one socket slot).
-                debug_assert!(
-                    self.owns_token(token),
-                    "allocate_token returned a token outside the health namespace"
-                );
-                debug_assert!(
-                    !self.in_flight.iter().any(|p| p.token == token),
-                    "allocate_token returned a token already in flight"
-                );
-                return Some(token);
-            }
-        }
-        error!(
-            "{} token table full ({} in-flight); refusing new probe slot",
-            log_context!(),
-            in_flight.len()
+        let token = self.tokens.lend();
+        // A freshly allocated probe token must fall in the reserved health
+        // namespace (so the proxy demuxes its readiness back to the health
+        // checker).
+        debug_assert!(
+            token.is_none_or(|token| self.owns_token(token)),
+            "allocate_token returned a token outside the health namespace"
         );
-        None
+        if token.is_none() {
+            error!(
+                "{} token table full ({} in-flight); refusing new probe slot",
+                log_context!(),
+                self.in_flight.len()
+            );
+        }
+        token
     }
 
     /// Whether [`Self::poll`] has nothing to do: no cluster has health
@@ -349,48 +346,50 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         }
         self.initiate(backends, network, now);
         self.progress(backends, network, now);
+        #[cfg(debug_assertions)]
+        self.tokens
+            .check_held(self.in_flight.iter().map(|probe| probe.token));
+    }
+
+    /// Whether a probe can be sent to `backend` now. One is in flight at a time per
+    /// backend incarnation: one still draining for a removed incarnation does not
+    /// delay the first probe of its replacement.
+    fn can_probe(&self, backend: &Rc<RefCell<Backend>>) -> bool {
+        !self
+            .in_flight
+            .iter()
+            .any(|probe| std::ptr::eq(probe.backend.as_ptr(), Rc::as_ptr(backend)))
     }
 
     fn initiate(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
+        for cluster_id in backends.borrow_mut().udp_probed_clusters.take_changed() {
+            self.schedule.wake(&cluster_id);
+        }
         let backend_map = backends.borrow();
 
         // Collect (cluster, settings, [(address, incarnation)]) to probe.
         let mut to_probe: ProbeBatch = Vec::new();
-        for (cluster_id, settings) in &self.settings {
-            let due = match self.last_check.get(cluster_id) {
-                Some(last) => now.duration_since(*last) >= settings.interval,
-                None => true,
-            };
-            if !due {
-                continue;
-            }
-            if let Some(list) = backend_map.backends.get(cluster_id) {
-                // Probes in flight are tracked per backend incarnation: one
-                // still draining for a removed incarnation does not delay
-                // the first probe of its replacement.
+        for cluster_id in self.schedule.take_due(now) {
+            let settings = self.settings.get(&cluster_id);
+            debug_assert!(settings.is_some(), "the schedule holds the probed clusters");
+            if let Some(settings) = settings
+                && let Some(list) = backend_map.backends.get(&cluster_id)
+            {
                 let targets: Vec<ProbeTarget> = list
                     .backends
                     .iter()
-                    .filter(|b| {
-                        !self
-                            .in_flight
-                            .iter()
-                            .any(|p| std::ptr::eq(p.backend.as_ptr(), Rc::as_ptr(b)))
-                    })
+                    .filter(|b| self.can_probe(b))
                     .map(|b| (b.borrow().address, Rc::downgrade(b)))
                     .collect();
                 if !targets.is_empty() {
-                    to_probe.push((cluster_id.to_owned(), settings.clone(), targets));
+                    to_probe.push((cluster_id, settings.clone(), targets));
                 }
             }
         }
         drop(backend_map);
-        // `HashMap` iterates in another order in every process. Launching in
-        // the order of the cluster ids lets a simulation replay a seed.
-        to_probe.sort_unstable_by(|one, other| one.0.cmp(&other.0));
 
         for (cluster_id, settings, targets) in to_probe {
-            self.last_check.insert(cluster_id.to_owned(), now);
+            self.schedule.begin(&cluster_id, now);
             for (address, incarnation) in targets {
                 let spawn = match settings.udp_probe_payload {
                     Some(_) => Self::spawn_udp_probe,
@@ -415,6 +414,26 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             }),
             "a backend has at most one probe in flight"
         );
+        #[cfg(debug_assertions)]
+        self.check_nothing_missed(&backends.borrow(), now);
+    }
+
+    /// The schedule left out no cluster that is due and has a backend to probe. This
+    /// reads every cluster, as each turn did before there was a schedule.
+    #[cfg(debug_assertions)]
+    fn check_nothing_missed(&self, backend_map: &BackendMap, now: Instant) {
+        for (cluster_id, settings) in &self.settings {
+            let is_due = self
+                .schedule
+                .last(cluster_id)
+                .is_none_or(|last| last != now && now.duration_since(last) >= settings.interval);
+            let list = backend_map.backends.get(cluster_id);
+            let mut backends = list.iter().flat_map(|list| &list.backends);
+            debug_assert!(
+                !is_due || !backends.any(|backend| self.can_probe(backend)),
+                "{cluster_id} is due, and it has a backend to probe"
+            );
+        }
     }
 
     /// Spawn one TCP probe (`TCP_PROBE`) toward `tcp_port` (override) or the
@@ -456,6 +475,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             .register(&mut stream, token, Interest::WRITABLE)
             .is_err()
         {
+            self.tokens.give_back(token);
             return record_failure();
         }
         self.in_flight.push(InFlightProbe {
@@ -517,6 +537,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
             return record_failure();
         };
         if network.register_datagram(&mut socket, token).is_err() {
+            self.tokens.give_back(token);
             return record_failure();
         }
         self.in_flight.push(InFlightProbe {
@@ -570,6 +591,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
         for (idx, success) in completed {
             let mut probe = self.in_flight.swap_remove(idx);
             probe.socket.deregister(network);
+            self.tokens.give_back(probe.token);
             Self::record(
                 backends,
                 &probe.cluster_id,
@@ -578,6 +600,7 @@ impl<N: UdpProbeNetwork> UdpHealthChecker<N> {
                 probe.rise,
                 probe.fall,
             );
+            self.schedule.wake(&probe.cluster_id);
         }
     }
 
@@ -966,8 +989,8 @@ mod tests {
 
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
-        checker.last_check.clear();
-        checker.initiate(&backend_map, poll.registry(), Instant::now());
+        let next_cycle = Instant::now() + Duration::from_secs(10);
+        checker.initiate(&backend_map, poll.registry(), next_cycle);
         assert_eq!(
             checker.in_flight.len(),
             2,
@@ -980,5 +1003,53 @@ mod tests {
             ),
             "the new probe targets the replacement incarnation"
         );
+    }
+
+    /// A cluster whose cycle is due waits while it has no backend, and while each of
+    /// its backends has a probe in flight. It is probed on the first turn after that,
+    /// not one interval later.
+    #[test]
+    fn a_cluster_that_is_due_is_probed_as_soon_as_it_can_be() {
+        use crate::backends::{Backend, BackendMap};
+
+        let cluster = "dns";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let backend_map = Rc::new(RefCell::new(BackendMap::new()));
+        let add = |id| {
+            let backend = Backend::new(id, address, None, None, None);
+            backend_map.borrow_mut().add_backend(cluster, backend);
+        };
+        backend_map
+            .borrow_mut()
+            .set_udp_health_prober(cluster, true);
+        let mut checker = UdpHealthChecker::new();
+        let settings = UdpHealthSettings::from_proto(&UdpHealthConfig {
+            probe_interval_seconds: Some(1_000),
+            probe_timeout_seconds: Some(5_000),
+            ..Default::default()
+        });
+        checker.set_cluster(cluster, Some(settings), poll.registry());
+
+        // What a turn leaves in flight: the second at which each probe left. The
+        // checker is never told that a socket is ready, so they end out of time.
+        let start = Instant::now();
+        let mut turn = |second| {
+            let now = start + Duration::from_secs(second);
+            checker.poll(&backend_map, poll.registry(), now);
+            let left = checker.in_flight.iter().map(|probe| probe.started_at);
+            left.map(|left| (left - start).as_secs())
+                .collect::<Vec<_>>()
+        };
+        assert!(turn(0).is_empty(), "there is no backend to probe");
+        assert!(turn(1).is_empty());
+        add("b1");
+        assert_eq!(turn(2), [2]);
+        assert_eq!(turn(1_300), [2], "the cycle is due and `b1` is not free");
+        add("b2");
+        assert_eq!(turn(1_301), [2, 1_301]);
+        assert_eq!(turn(5_003), [1_301], "the probe of `b1` ran out of time");
+        assert_eq!(turn(5_004), [1_301, 5_004]);
     }
 }

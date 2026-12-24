@@ -55,8 +55,10 @@ Nothing in steps 2 to 4 issues a system call per turn unless a socket has work:
 `UdpProxy::health_poll` borrows the worker's `Registry` instead of cloning it,
 which used to cost an `fcntl(F_DUPFD_CLOEXEC)` and a `close(2)` on every turn
 whether or not a UDP cluster existed
-([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). Loop time is observable
-through the `epoll_time` and `event_loop_time` metrics
+([#1553](https://github.com/sozu-proxy/sozu/pull/1553)). The checkers keep the
+clusters that they probe in the order of their dates (`ProbeSchedule`,
+`crates/lib/src/probe_schedule.rs`), so that a turn only looks at those that are due.
+Loop time is observable through the `epoll_time` and `event_loop_time` metrics
 (`names::event_loop`, `crates/lib/src/metrics/names.rs`). Clocks are read through the
 vDSO and cost no system call: the mux samples the clock once per pass
 (`crates/lib/src/protocol/mux/LIFECYCLE.md` §7.5).
@@ -159,7 +161,7 @@ interrupted `read_tls`, and `plain_socket_read`, `plain_socket_write` and
 ### 2.4 Tokens, the SessionManager, and the slab
 
 Every mio registration carries a `Token` (a `usize`). The `SessionManager`
-(`crates/lib/src/server.rs`) owns a `Slab<Rc<RefCell<dyn ProxySession>>>`
+(`crates/lib/src/admission/sessions.rs`) owns a `Slab<Rc<RefCell<dyn ProxySession>>>`
 (`SessionManager::slab`) that maps each token back to the session that owns
 the registration. This slab is also the unit of bookkeeping that enforces
 `max_connections` (`SessionManager::check_limits` /
@@ -173,7 +175,7 @@ Listeners live in the same slab, on a different clock. A listener is given
 one slab slot by `add-listener` and keeps that exact slot — and therefore that
 exact token — until `remove-listener`. A listener accepts connections and is
 not one, so its slot is counted apart (`SessionManager::add_listener_slot` and
-`SessionManager::remove_listener_slot`, `crates/lib/src/server.rs`, reported as
+`SessionManager::remove_listener_slot`, `crates/lib/src/admission/sessions.rs`, reported as
 `slab.listener_entries`): it is charged neither to the accept gate of
 `check_limits` nor to the capacity sized for connections, which the slab
 extends by one slot per listener. A load balancer that routes every add-on as
@@ -224,13 +226,13 @@ stop do. The sessions in flight keep running on their own sockets; only the
 listening socket goes. The UDP proxy already closes its flows on removal.
 
 `remove-listener` also closes the connections the listener accepted that have
-not yet become sessions. `Server::accept_queue` (§3.2) identifies the listener
+not yet become sessions. `Admission::accept_queue` (§3.2) identifies the listener
 of each parked socket by its token alone, and the slab hands the token just
 freed to the next `add-listener`, so a socket left in the queue would be
 resolved against that new listener and served with its configuration and
 routes. `Server::notify_proxys` drops those entries in the same step that
-releases the slot and purges `Server::accept_ready`; their clients see the
-connection close.
+releases the slot and purges `Admission::accept_ready`
+(`Admission::listener_removed`); their clients see the connection close.
 
 A `remove-listener` that matches no listener of the
 proxy (an address it never held, or one a draining worker already emptied) is
@@ -281,7 +283,7 @@ activation (`nodelay_backlog`), which is exactly that backlog
 When a listener becomes readable, the proxy accepts every pending connection in
 one batch — one `accept4(2)` per connection plus the one that answers `EAGAIN`
 and ends the batch — and parks each `TcpStream` on
-`Server::accept_queue`, together with the peer address `accept(2)` returned.
+`Admission::accept_queue`, together with the peer address `accept(2)` returned.
 That address feeds the `client.connect.per_source.*` counter and is handed to
 `create_session`, which seeds the session with it: nothing on the accept path
 calls `getpeername(2)` ([#1586](https://github.com/sozu-proxy/sozu/issues/1586)).
@@ -311,8 +313,9 @@ The batch ends on `EAGAIN`, and a listener is edge-triggered: a connection the
 kernel completed but the batch did not reach raises no further event. An
 `accept4(2)` that fails with anything else (`EMFILE` or `ENFILE` when the
 descriptors run out, `ECONNABORTED`) ends the batch the same way, so
-`Server::accept` leaves the listener in `Server::accept_ready` instead of
-dropping it. `Server::handle_remaining_readiness` visits each token of
+`Admission::accept_failed` (`crates/lib/src/admission/mod.rs`) leaves the listener in
+`Admission::accept_ready` instead of dropping it.
+`Server::handle_remaining_readiness` visits each token of
 `accept_ready` once per turn and tries it again, no sooner than
 `ACCEPT_RETRY_DELAY` (250 ms) after the failure, so a failure that lasts costs
 a few `accept4(2)` calls and error lines per second and does not spin the loop.
@@ -329,9 +332,11 @@ handed back for an upgrade) is not retried: its token leaves `accept_ready`.
 ### 3.3 Backpressure and `max_connections`
 
 Before it creates a session for a queued connection,
-`Server::create_sessions` asks `Server::make_room_for_a_session`
-(`crates/lib/src/server.rs`) whether the worker can take one more. Three caps answer
-(`Server::has_room_for_a_session`, a probe that neither logs nor touches the
+`Server::create_sessions` asks `Admission::next_step`
+(`crates/lib/src/admission/mod.rs`) whether the worker can take one more. The decision
+is made there, from the time, the sessions and the buffers left, and `Server` applies
+it: it owns the sockets, the module owns none. Three caps answer
+(`SessionManager::has_room_for_a_session`, a probe that neither logs nor touches the
 accept gate): `max_connections` and the slab (`SessionManager::check_limits`),
 and the buffer pool, which must have `BUFFERS_PER_SESSION` (two) buffers free.
 The pool is a cap of its own and,
@@ -348,7 +353,7 @@ request opens an HTTP/2 connection to a backend, silent connections accepted
 meanwhile may hold the whole pool. A session is therefore not run at once when
 the next request of its client, sent and not read yet, may take more buffers than
 the pool has left (`ProxySession::buffers_to_serve`, compared in
-`Server::may_lack_buffers`) and silent sessions hold some. It waits until every
+`Admission::may_lack_buffers`) and silent sessions hold some. It waits until every
 event of the poll has been delivered, so that a client whose first bytes came
 with that poll is not taken for a silent one; `Server::run_starved_sessions` then
 closes silent sessions as below, and runs it before any new connection is
@@ -362,7 +367,7 @@ client opens in one segment, those behind the first can still be refused with
 `REFUSED_STREAM`, which the client may send again.
 
 When the worker gives up on a connection for want of room
-(`Server::refuse_a_session`), the accept gate closes
+(`SessionManager::refuse_a_session`), the accept gate closes
 (`SessionManager::can_accept` is `false`): the proxy stops draining the
 listeners into the accept queue and the kernel's listen backlog absorbs the
 surplus. A full pool closes it through `SessionManager::refuse_for_buffer_pool`,
@@ -386,8 +391,9 @@ test of `check_limits` (`10 + 2 * max_connections` entries) counts every slab
 entry but the listener slots, UDP flows included, which take a slot without
 consulting it, and the buffer pool can run dry with no counted session left
 to hand buffers back. Every turn,
-`Server::handle_remaining_readiness` therefore asks
-`SessionManager::reopen_stranded_accept_gate` to reopen a closed gate when no
+`Server::handle_remaining_readiness` therefore calls
+`SessionManager::reopen_accept_gate`, whose first half
+(`SessionManager::reopen_stranded_accept_gate`) reopens a closed gate when no
 session is counted and `check_limits` would admit a connection (room under
 `max_connections` and under the slab gate). It leaves the gate alone while a
 counted session is alive, whose `decr` is still to come, so the backpressure a
@@ -399,9 +405,9 @@ when the pass that ended its streams is over (`Context::release_idle_slots`,
 `crates/lib/src/protocol/mux/mod.rs`; see `crates/lib/src/protocol/mux/LIFECYCLE.md` §6.4).
 A handful of connections with all their streams open can take the whole pool
 and a new connection then closes the gate; when the streams end, no `decr`
-runs and a session is still counted. The same turn therefore calls
-`Server::reopen_accept_gate_with_room`, which reopens a closed gate once
-`Server::has_room_for_a_session` holds again (the cap, the slab and the pool)
+runs and a session is still counted. The second half of
+`SessionManager::reopen_accept_gate` therefore reopens a closed gate once
+`SessionManager::has_room_for_a_session` holds again (the cap, the slab and the pool)
 and the connection count is under the threshold `decr` reopens at
 (`SessionManager::reopen_accept_gate_with_room`), so a gate closed at
 `max_connections` keeps its hysteresis.
@@ -409,19 +415,20 @@ and the connection count is under the threshold `decr` reopens at
 Room can also be made. Eviction, below, runs for a connection of the accept
 queue, and a closed gate keeps that queue empty. While a parked listener has
 connections waiting in the kernel backlog, the same turn therefore asks
-`Server::reopen_accept_gate_to_evict` whether sessions may be closed to serve
-one of them, the question eviction itself asks (`Server::sessions_to_evict`),
+`Admission::look_behind_the_gate` whether sessions may be closed to serve
+one of them, the question eviction itself asks (`SessionManager::sessions_to_evict`),
 and reopens the gate if so. A look that finds nothing to close is repeated after
 `GATE_LOOK_DELAY` (250 ms), since each one walks the slab, and `epoll_wait` is
-bounded by the next look: no event may come to wake the worker up for it.
+bounded by the next look (`Admission::poll_timeout`): no event may come to wake
+the worker up for it.
 Without it, a gate that a refusal or a deferral had closed over silent sessions
 stayed closed until one of them timed out, with every other client waiting. A
 worker full of sessions it may not close keeps the hysteresis above.
 
-A refused connection is not necessarily dropped: `make_room_for_a_session`
+A refused connection is not necessarily dropped: `Admission::make_room_for_a_session`
 first evicts, in rounds of 1% of what the worker can hold (the lower of
 `max_connections` and the sessions the pool backs, at least one:
-`Server::eviction_batch`), until there is room. `Server::sessions_to_evict`
+`SessionManager::eviction_batch`), until there is room. `SessionManager::sessions_to_evict`
 chooses among the sessions that hold what is missing, and chooses none when
 closing them all would not make room: when the pool is dry, a silent TLS
 connection, which holds no buffer (`ProxySession::pool_buffers`), is left alone
@@ -445,7 +452,7 @@ returned (`Server::loop_start`), is never evicted: it has not had a poll to
 show its first bytes, and a burst of legitimate connections accepted in one
 pass would otherwise evict one another. When such sessions are left and no
 older silent one is, the connection goes back to the head of the queue
-(`Admission::Defer`) and is decided on the next turn, still bounded by
+(`Verdict::Defer`) and is decided on the next turn, still bounded by
 `accept_queue_timeout`; an active session is not evicted in their stead, even
 with `evict_on_queue_full`. The worker does not wait for that turn: after a
 deferral its next `epoll_wait` does not block
@@ -1347,7 +1354,8 @@ have arrived while their readable edge was suppressed.
 
 | Concern | Files |
 |---|---|
-| mio loop, slab, accept queue, `max_connections`, soft/hard stop | `crates/lib/src/server.rs` |
+| mio loop, soft/hard stop | `crates/lib/src/server.rs` |
+| Slab, accept queue, `max_connections`, eviction, per-source counters | `crates/lib/src/admission/` |
 | `SO_REUSEPORT`, socket reads (short-read stop, TLS plaintext first), `udp_connect` | `crates/lib/src/socket.rs` |
 | `HttpProxy`, H1 listener, upgrade transitions | `crates/lib/src/http.rs` |
 | `HttpsProxy`, TLS listener, ALPN dispatch, write-only shutdown | `crates/lib/src/https.rs`, `crates/lib/src/tls.rs` |

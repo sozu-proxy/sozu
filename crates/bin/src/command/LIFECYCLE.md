@@ -237,8 +237,10 @@ forced exit when it has no failed worker request in the new attempt.
 
 `CommandHub::finish_stop` schedules one terminal reply per accepted request
 before moving the main to `Stopping`. The active stop holds one request count
-per waiting connection and forgets it when that client disconnects. A stop
-received during the final flush answers that the main is already stopping.
+per waiting connection and forgets it when that client disconnects. The main
+reads no worker once it is `Stopping`, so the clients of the orders that are
+still in flight get a failure at once (`CommandHub::answer_orders_in_flight`). A
+stop received during the final flush answers that the main is already stopping.
 `ClientSession::queue_response` (`crates/bin/src/command/sessions.rs`) queues all
 replies in order, including progress for a retry after an earlier failed
 stop. Writes free space and trigger retries. The deferred queue charges
@@ -481,8 +483,13 @@ address and the eviction is unambiguous.
 (`crates/command/src/state.rs`) pins the mirror; `sozu frontend udp remove --tags`
 carries the tags the identity needs.
 
-Upsert verbs (`AddCluster`, `AddBackend`) and non-add verbs stay deliberately
-uncovered: they keep the best-effort behaviour rather than risk a wrong revert.
+Upsert verbs (`AddCluster`, `AddBackend`) stay deliberately uncovered: they keep
+the best-effort behaviour rather than risk a wrong revert. A file that Sōzu did not
+save can also remove a frontend. That entry is reverted as a live removal is:
+`apply_saved_entry` takes its inverse from `ConfigState::rollback_for`
+(`crates/command/src/state.rs`) while the state still holds the frontend. A listener
+that no worker could open stays active in the state, so the workers that start later
+try again.
 
 An inverse is the exact undo of its order only while that order is the newest
 change to its object: it is captured against the state as it stood when the

@@ -14,6 +14,8 @@
 //!   parser with;
 //! - [`net`] is a network whose sockets and epoll answer like Linux's, for a core
 //!   that holds its connections;
+//! - [`event_loop`] drives whole sessions over that network, as a worker does;
+//! - [`tls`] is the client of a TLS connection, once its handshake is over;
 //! - [`Speech`] is what a peer of such a core says, and knows a wrong byte in what
 //!   another one hears.
 //!
@@ -22,12 +24,14 @@
 //! harness.
 
 mod campaign;
+pub mod event_loop;
 pub mod http1;
 pub mod net;
 mod registry;
 mod socket;
 mod speech;
 mod swarm;
+pub mod tls;
 
 pub use campaign::{Campaign, Run, run_seeds};
 pub use registry::KnownSeed;

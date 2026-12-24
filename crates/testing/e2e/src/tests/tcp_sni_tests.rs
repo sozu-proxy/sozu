@@ -25,7 +25,7 @@
 //! test): `tcp.sni_preread.*`
 //! are process-wide gauges/counters (`crates/lib/src/metrics/names.rs`), queryable
 //! from an e2e test via `QueryMetrics { no_clusters: true, .. }`. The
-//! per-(cluster, source-IP) admission count (`crates/lib/src/server.rs`'s
+//! per-(cluster, source-IP) admission count (`crates/lib/src/admission/sessions.rs`'s
 //! `connections_per_cluster_ip`) is a plain in-memory `HashMap`, never
 //! published as a named metric (deliberately -- a per-IP-keyed gauge would
 //! be a cardinality bomb), so THAT half of the counter-conservation test is

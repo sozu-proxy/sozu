@@ -17,7 +17,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     io,
     net::SocketAddr,
@@ -39,8 +39,11 @@ use crate::metrics::names;
 use crate::{
     Interest, Token,
     backends::{
-        Backend, BackendMap, PassiveTransition, publish_availability, publish_passive_outcome,
+        Backend, BackendMap, BackendStatus, PassiveTransition, publish_availability,
+        publish_passive_outcome,
     },
+    probe_schedule::ProbeSchedule,
+    probe_tokens::ProbeTokens,
     protected_health_check::ProtectedWorker,
     protocol::mux::{
         hpack::Representation,
@@ -78,7 +81,7 @@ macro_rules! log_context {
 const HEALTH_CHECK_TOKEN_BASE: usize = 1 << 24;
 /// Maximum number of concurrent in-flight health-check sockets. The
 /// allocator wraps modulo this capacity and skips slots that are still
-/// in flight (see `HealthChecker::allocate_token`); exceeding it is a
+/// in flight (see [`ProbeTokens::lend`]); exceeding it is a
 /// programmer error and emits an `error!` rather than silently colliding.
 const HEALTH_CHECK_TOKEN_CAPACITY: usize = 1 << 16;
 
@@ -158,8 +161,10 @@ impl<S> std::fmt::Debug for InFlightCheck<S> {
 #[derive(Debug)]
 pub struct HealthChecker<N: Network> {
     in_flight: Vec<InFlightCheck<N::Stream>>,
-    last_check_time: HashMap<ClusterId, Instant>,
-    next_token_id: usize,
+    /// The clusters of `BackendMap::health_check_configs`, as of the last poll.
+    schedule: ProbeSchedule,
+    /// The tokens of `in_flight`.
+    tokens: ProbeTokens,
     ready_tokens: HashSet<Token>,
 }
 
@@ -173,67 +178,35 @@ impl<N: Network> HealthChecker<N> {
     pub fn new() -> Self {
         HealthChecker {
             in_flight: Vec::new(),
-            last_check_time: HashMap::new(),
-            next_token_id: 0,
+            schedule: ProbeSchedule::default(),
+            tokens: ProbeTokens::new(HEALTH_CHECK_TOKEN_BASE, HEALTH_CHECK_TOKEN_CAPACITY),
             ready_tokens: HashSet::new(),
         }
     }
 
-    /// Pick the next free slot offset modulo `HEALTH_CHECK_TOKEN_CAPACITY`,
-    /// skipping offsets that match an in-flight check. Returns `None` when
-    /// the entire capacity is occupied — caller must surface the error
-    /// rather than silently colliding with another in-flight stream's
-    /// readiness events.
+    /// Lend a token to a new probe. Returns `None` when the entire capacity is
+    /// occupied — caller must surface the error rather than silently colliding
+    /// with another in-flight stream's readiness events.
     fn allocate_token(&mut self) -> Option<Token> {
-        let in_flight: HashSet<usize> = self
-            .in_flight
-            .iter()
-            .map(|c| c.token.0 - HEALTH_CHECK_TOKEN_BASE)
-            .collect();
-        // Invariant: every in-flight token sits inside the reserved namespace,
-        // so subtracting the base above never underflows and every offset is a
-        // valid slot index. Mirrors the bound enforced by `owns_token`.
+        let token = self.tokens.lend();
+        // Pair assertions: a lent token is owned by this namespace, and none is
+        // missing while there is room.
         debug_assert!(
-            in_flight.iter().all(|&o| o < HEALTH_CHECK_TOKEN_CAPACITY),
-            "every in-flight token offset must fall within the slot capacity"
+            token.is_none_or(|token| self.owns_token(token)),
+            "allocated token must fall inside the health-check namespace"
         );
         debug_assert!(
-            in_flight.len() <= HEALTH_CHECK_TOKEN_CAPACITY,
-            "cannot have more in-flight checks than the token slot capacity"
-        );
-
-        for _ in 0..HEALTH_CHECK_TOKEN_CAPACITY {
-            let offset = self.next_token_id % HEALTH_CHECK_TOKEN_CAPACITY;
-            self.next_token_id = self.next_token_id.wrapping_add(1);
-            if !in_flight.contains(&offset) {
-                let token = Token(HEALTH_CHECK_TOKEN_BASE + offset);
-                // Post-condition: a freshly allocated token is owned by this
-                // namespace and does not collide with any in-flight stream.
-                debug_assert!(
-                    self.owns_token(token),
-                    "allocated token must fall inside the health-check namespace"
-                );
-                debug_assert!(
-                    !in_flight.contains(&offset),
-                    "allocated offset must not already be in flight"
-                );
-                return Some(token);
-            }
-        }
-        // Exhaustion: the slot table is full. This is graceful (returns None),
-        // never a panic — the caller records the probe as failed. The table is
-        // only full when every slot is occupied.
-        debug_assert_eq!(
-            in_flight.len(),
-            HEALTH_CHECK_TOKEN_CAPACITY,
+            token.is_some() || self.in_flight.len() == HEALTH_CHECK_TOKEN_CAPACITY,
             "allocation only fails when every slot is occupied"
         );
-        error!(
-            "{} token-table full ({} in-flight checks); refusing to allocate a new probe slot",
-            log_context!(),
-            in_flight.len()
-        );
-        None
+        if token.is_none() {
+            error!(
+                "{} token-table full ({} in-flight checks); refusing to allocate a new probe slot",
+                log_context!(),
+                self.in_flight.len()
+            );
+        }
+        token
     }
 
     /// Number of probes in flight, for tests that must prove none started.
@@ -294,30 +267,39 @@ impl<N: Network> HealthChecker<N> {
         }
         self.initiate_checks(backends, network, now);
         self.progress_checks(backends, network, now);
+        #[cfg(debug_assertions)]
+        self.tokens
+            .check_held(self.in_flight.iter().map(|check| check.token));
+    }
+
+    /// Whether a probe can be sent to `backend` now. One is in flight at a time per
+    /// backend incarnation: a probe still draining for a removed incarnation does not
+    /// delay the first probe of its replacement.
+    fn can_probe(&self, backend: &Rc<RefCell<Backend>>) -> bool {
+        backend.borrow().status == BackendStatus::Normal
+            && !self
+                .in_flight
+                .iter()
+                .any(|check| std::ptr::eq(check.backend.as_ptr(), Rc::as_ptr(backend)))
     }
 
     fn initiate_checks(&mut self, backends: &Rc<RefCell<BackendMap>>, network: &N, now: Instant) {
+        let changed = backends.borrow_mut().health_check_configs.take_changed();
         let backend_map = backends.borrow();
+        for cluster_id in changed {
+            if let Some(config) = backend_map.health_check_configs.get(&cluster_id) {
+                let interval = jittered_interval(&cluster_id, config);
+                self.schedule.set_interval(cluster_id, interval);
+            }
+        }
 
         let mut to_check: PendingChecks = Vec::new();
 
-        for (cluster_id, config) in &backend_map.health_check_configs {
-            let interval = Duration::from_secs(u64::from(config.interval));
-
-            // Add jitter based on cluster_id hash to prevent synchronized health check storms
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            cluster_id.hash(&mut hasher);
-            let jitter_ms = hasher.finish() % (interval.as_millis() as u64 / 5).max(1);
-            let jittered_interval = interval + Duration::from_millis(jitter_ms);
-
-            let should_check = match self.last_check_time.get(cluster_id) {
-                Some(last) => now.duration_since(*last) >= jittered_interval,
-                None => true,
-            };
-
-            if !should_check {
+        for cluster_id in self.schedule.take_due(now) {
+            let Some(config) = backend_map.health_check_configs.get(&cluster_id) else {
+                self.schedule.forget(&cluster_id);
                 continue;
-            }
+            };
 
             // A configuration that names headers is probed only with the values
             // it was fingerprinted from. Without them (restored from a saved
@@ -329,12 +311,12 @@ impl<N: Network> HealthChecker<N> {
             } else {
                 match backend_map
                     .protected_health_check_headers
-                    .get(cluster_id)
+                    .get(&cluster_id)
                     .filter(|held| held.satisfies(&config.headers))
                 {
                     Some(held) => held.to_owned(),
                     None => {
-                        self.last_check_time.insert(cluster_id.to_owned(), now);
+                        self.schedule.begin(&cluster_id, now);
                         count!(names::health_check::MISSING_SECRET, 1);
                         debug!(
                             "{} cluster {} names health check headers whose values this worker does not hold: no probe sent",
@@ -346,21 +328,12 @@ impl<N: Network> HealthChecker<N> {
                 }
             };
 
-            if let Some(backend_list) = backend_map.backends.get(cluster_id) {
-                // One probe in flight per backend incarnation: a probe still
-                // draining for a removed incarnation does not delay the
-                // first probe of its replacement.
+            if let Some(backend_list) = backend_map.backends.get(&cluster_id) {
                 let backends_to_check: Vec<(String, SocketAddr, Weak<RefCell<Backend>>)> =
                     backend_list
                         .backends
                         .iter()
-                        .filter(|b| {
-                            b.borrow().status == crate::backends::BackendStatus::Normal
-                                && !self
-                                    .in_flight
-                                    .iter()
-                                    .any(|f| std::ptr::eq(f.backend.as_ptr(), Rc::as_ptr(b)))
-                        })
+                        .filter(|b| self.can_probe(b))
                         .map(|b| {
                             let backend = b.borrow();
                             (
@@ -376,11 +349,11 @@ impl<N: Network> HealthChecker<N> {
                 if !backends_to_check.is_empty() {
                     let h2c = backend_map
                         .cluster_http2
-                        .get(cluster_id)
+                        .get(&cluster_id)
                         .copied()
                         .unwrap_or(false);
                     to_check.push((
-                        cluster_id.to_owned(),
+                        cluster_id,
                         config.to_owned(),
                         headers,
                         h2c,
@@ -391,12 +364,9 @@ impl<N: Network> HealthChecker<N> {
         }
 
         drop(backend_map);
-        // `HashMap` iterates in another order in every process. Launching in
-        // the order of the cluster ids lets a simulation replay a seed.
-        to_check.sort_unstable_by(|one, other| one.0.cmp(&other.0));
 
         for (cluster_id, config, headers, h2c, backends_to_check) in to_check {
-            self.last_check_time.insert(cluster_id.to_owned(), now);
+            self.schedule.begin(&cluster_id, now);
 
             // The URI was validated at the worker `SetHealthCheck`
             // boundary by `sozu_command::config::validate_health_check_config`
@@ -442,6 +412,7 @@ impl<N: Network> HealthChecker<N> {
                             continue;
                         };
                         if let Err(e) = network.register(&mut stream, token, interest) {
+                            self.tokens.give_back(token);
                             debug!(
                                 "{} failed to register socket for {} ({}) in cluster {}: {}",
                                 log_context!(),
@@ -482,6 +453,7 @@ impl<N: Network> HealthChecker<N> {
                                     cluster_id
                                 );
                                 let _ = network.deregister(&mut stream);
+                                self.tokens.give_back(token);
                                 Self::record_check_result(
                                     backends,
                                     &cluster_id,
@@ -540,6 +512,25 @@ impl<N: Network> HealthChecker<N> {
                     }
                 }
             }
+        }
+        #[cfg(debug_assertions)]
+        self.check_nothing_missed(&backends.borrow(), now);
+    }
+
+    /// The schedule left out no cluster that is due and has a backend to probe. This
+    /// reads every cluster, as each turn did before there was a schedule.
+    #[cfg(debug_assertions)]
+    fn check_nothing_missed(&self, backend_map: &BackendMap, now: Instant) {
+        for (cluster_id, config) in backend_map.health_check_configs.iter() {
+            let is_due = self.schedule.last(cluster_id).is_none_or(|last| {
+                last != now && now.duration_since(last) >= jittered_interval(cluster_id, config)
+            });
+            let backend_list = backend_map.backends.get(cluster_id);
+            let mut backends = backend_list.iter().flat_map(|list| &list.backends);
+            debug_assert!(
+                !is_due || !backends.any(|backend| self.can_probe(backend)),
+                "{cluster_id} is due, and it has a backend to probe"
+            );
         }
     }
 
@@ -706,6 +697,7 @@ impl<N: Network> HealthChecker<N> {
                 "swap_remove must drop exactly one in-flight check"
             );
             let _ = network.deregister(&mut check.stream);
+            self.tokens.give_back(check.token);
             Self::record_check_result(
                 backends,
                 &check.cluster_id,
@@ -714,6 +706,7 @@ impl<N: Network> HealthChecker<N> {
                 &check.config,
                 now,
             );
+            self.schedule.wake(&check.cluster_id);
         }
     }
 
@@ -968,16 +961,18 @@ impl<N: Network> HealthChecker<N> {
     /// Drop the probes in flight for `cluster_id`, and forget when it was last
     /// probed.
     pub fn remove_cluster(&mut self, cluster_id: &str) {
-        self.last_check_time.remove(cluster_id);
-        self.in_flight
-            .retain(|check| *check.cluster_id != *cluster_id);
+        self.schedule.restart(cluster_id);
+        let dropped = |check: &mut InFlightCheck<_>| *check.cluster_id == *cluster_id;
+        for check in self.in_flight.extract_if(.., dropped) {
+            self.tokens.give_back(check.token);
+        }
         // Post-condition: no in-flight probe references the removed cluster.
         debug_assert!(
             self.in_flight.iter().all(|c| *c.cluster_id != *cluster_id),
             "remove_cluster must drop every in-flight check for the cluster"
         );
         debug_assert!(
-            !self.last_check_time.contains_key(cluster_id),
+            self.schedule.last(cluster_id).is_none(),
             "remove_cluster must forget the cluster's last-check timestamp"
         );
     }
@@ -1043,6 +1038,17 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// The time from the beginning of a cycle of the cluster to the next one: the interval
+/// of its check, and up to a fifth of it more. What is added depends on the id of the
+/// cluster alone, and keeps the clusters from being probed all at once.
+fn jittered_interval(cluster_id: &ClusterId, config: &HealthCheckConfig) -> Duration {
+    let interval = Duration::from_secs(u64::from(config.interval));
+    let mut hasher = DefaultHasher::new();
+    cluster_id.hash(&mut hasher);
+    let jitter_ms = hasher.finish() % (interval.as_millis() as u64 / 5).max(1);
+    interval + Duration::from_millis(jitter_ms)
 }
 
 /// The address a probe dials: the backend's `address`, with its port
@@ -1899,8 +1905,8 @@ mod tests {
 
         // Make the cluster due again while the removed incarnation's probe
         // is still in flight.
-        checker.last_check_time.clear();
-        checker.initiate_checks(&backends, poll.registry(), Instant::now());
+        let next_cycle = Instant::now() + Duration::from_secs(12);
+        checker.initiate_checks(&backends, poll.registry(), next_cycle);
         assert_eq!(
             checker.in_flight.len(),
             2,
@@ -1912,6 +1918,94 @@ mod tests {
                 Rc::as_ptr(&replacement)
             ),
             "the new probe targets the replacement incarnation"
+        );
+    }
+
+    /// A cluster whose cycle is due waits while it has no backend, and while each of
+    /// its backends has a probe in flight. It is probed on the first turn after that,
+    /// not one interval later. Dropping its probes forgets its last cycle: it is then
+    /// probed at once, like a new one.
+    #[test]
+    fn a_cluster_that_is_due_is_probed_as_soon_as_it_can_be() {
+        const CLUSTER: &str = "due-cluster";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let backends = Rc::new(RefCell::new(BackendMap::new()));
+        let add = |id| {
+            let backend = Backend::new(id, address, None, None, None);
+            backends.borrow_mut().add_backend(CLUSTER, backend);
+        };
+        let config = HealthCheckConfig {
+            interval: 1_000,
+            timeout: 5_000,
+            ..h2c_config(0)
+        };
+        let set = |config| {
+            let mut backends = backends.borrow_mut();
+            backends.set_health_check_config(CLUSTER, config);
+        };
+        set(Some(config.to_owned()));
+
+        // What a turn leaves in flight: the second at which each probe left. The
+        // checker is never told that a socket is ready, so they end out of time.
+        let start = Instant::now();
+        let turn = |checker: &mut HealthChecker, second| {
+            let now = start + Duration::from_secs(second);
+            checker.poll(&backends, poll.registry(), now);
+            let left = checker.in_flight.iter().map(|check| check.started_at);
+            left.map(|left| (left - start).as_secs())
+                .collect::<Vec<_>>()
+        };
+        let mut checker = HealthChecker::new();
+        assert!(
+            turn(&mut checker, 0).is_empty(),
+            "there is no backend to probe"
+        );
+        assert!(turn(&mut checker, 1).is_empty());
+        add("b1");
+        assert_eq!(turn(&mut checker, 2), [2]);
+        assert_eq!(
+            turn(&mut checker, 1_300),
+            [2],
+            "the cycle is due and `b1` is not free"
+        );
+        add("b2");
+        assert_eq!(turn(&mut checker, 1_301), [2, 1_301]);
+        assert_eq!(
+            turn(&mut checker, 5_003),
+            [1_301],
+            "the probe of `b1` ran out of time"
+        );
+        assert_eq!(turn(&mut checker, 5_004), [1_301, 5_004]);
+
+        checker.remove_cluster(CLUSTER);
+        assert_eq!(turn(&mut checker, 5_005), [5_005, 5_005]);
+        checker.remove_cluster(CLUSTER);
+        set(None);
+        assert!(turn(&mut checker, 5_006).is_empty(), "the check is gone");
+        set(Some(config));
+        assert_eq!(turn(&mut checker, 5_007), [5_007, 5_007]);
+    }
+
+    /// A cycle comes one interval after the last one, or up to a fifth of it later.
+    /// How much later depends on the cluster: they do not all go at once.
+    #[test]
+    fn the_clusters_spread_their_cycles_over_a_fifth_of_the_interval() {
+        let config = h2c_config(0);
+        let interval = Duration::from_secs(config.interval.into());
+        let spread = interval / 5;
+        let mut clusters = [0; 10];
+        for index in 0..1_000 {
+            let cluster_id = ClusterId::from(format!("cluster-{index}"));
+            let later = jittered_interval(&cluster_id, &config) - interval;
+            assert!(later < spread, "{cluster_id} waits {later:?} more");
+            clusters[(later.as_millis() * 10 / spread.as_millis()) as usize] += 1;
+        }
+        // Each tenth of the spread gets a share of them.
+        assert!(
+            clusters.iter().all(|count| (50..200).contains(count)),
+            "{clusters:?}"
         );
     }
 
@@ -2580,6 +2674,41 @@ mod tests {
                 .is_none(),
             "one byte over the frame is refused, never truncated"
         );
+    }
+
+    /// A probe whose request does not fit one frame fails without sending anything, and
+    /// leaves its token to the next probe: [`HealthChecker::poll`] checks that no token
+    /// is kept without a probe.
+    #[test]
+    fn an_h2c_probe_too_large_for_one_frame_fails_and_keeps_no_token() {
+        const CLUSTER: &str = "too-large-cluster";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let headers = vec![header("x-pad", &"v".repeat(HEALTH_CHECK_MAX_HPACK_BLOCK))];
+        let config = HealthCheckConfig {
+            headers: metadata(&headers),
+            unhealthy_threshold: 1,
+            ..h2c_config(0)
+        };
+        let mut backend_map = BackendMap::new();
+        backend_map.add_backend(CLUSTER, Backend::new("b", address, None, None, None));
+        backend_map.cluster_http2.insert(CLUSTER.into(), true);
+        backend_map
+            .health_check_configs
+            .insert(CLUSTER.into(), config);
+        backend_map
+            .protected_health_check_headers
+            .insert(CLUSTER.into(), ProtectedHeaderSet::new(headers));
+        let backends = Rc::new(RefCell::new(backend_map));
+        let poll = mio::Poll::new().unwrap();
+        let mut checker = HealthChecker::new();
+
+        checker.poll(&backends, poll.registry(), Instant::now());
+
+        assert_eq!(checker.in_flight_len(), 0, "nothing is sent");
+        let backends = backends.borrow();
+        let backend = backends.backends[CLUSTER].backends[0].borrow();
+        assert!(!backend.health.is_healthy(), "the probe failed");
     }
 
     #[test]
