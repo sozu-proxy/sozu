@@ -1891,6 +1891,46 @@ mod tests {
         assert_eq!(received, expected);
     }
 
+    /// No reader can receive an event over the ceiling of the channel, however fast it
+    /// reads. That event is dropped and counted, and the reader gets the others.
+    ///
+    /// TO SEE THIS RED: in `EventSession::publish`, compare `frame_len` with the ceiling
+    /// after the first write to the channel. That write marks the session for closing.
+    #[test]
+    fn an_event_over_the_ceiling_does_not_disconnect_its_reader() {
+        let (channel, mut peer): (Channel<Response, Request>, Channel<Request, Response>) =
+            Channel::generate_nonblocking(64, 256).expect("could not generate reader channels");
+        let mut reader = super::EventSession::new(
+            channel,
+            7,
+            Token(74),
+            PeerCred::default(),
+            None,
+            None,
+            Arc::from("/run/sozu/events.sock"),
+            16,
+        );
+        let event = |message: &str| Response {
+            message: message.to_owned(),
+            ..Response::default()
+        };
+
+        reader.publish(&event("before"));
+        reader.publish(&event(&"x".repeat(256)));
+        reader.publish(&event("after"));
+        assert_eq!(reader.dropped(), 1);
+        reader.update_readiness(Ready::WRITABLE);
+        assert!(matches!(
+            reader.ready(),
+            super::EventSessionResult::NothingToDo
+        ));
+        peer.handle_events(Ready::READABLE);
+        assert_eq!(
+            extract_messages(&mut peer),
+            [event("before"), event("after")]
+        );
+    }
+
     // -----------------------------------------------------------------
     // oversized declared frame length: the supervisor must drop the peer
     // -----------------------------------------------------------------
@@ -2987,6 +3027,15 @@ impl<S: ChannelStream> EventSession<S> {
             return;
         }
 
+        let frame_len = response.encoded_len() + delimiter_size();
+        if frame_len > self.queue_bytes_max {
+            // One event with an unusually large tag map. Unlike
+            // `ClientSession::queue_response`, whose caller owes a reply and
+            // must therefore fail the session, dropping it here keeps the
+            // stream alive for every other event.
+            return self.count_drop("a frame larger than the channel ceiling");
+        }
+
         // Fast path: nothing queued, so try the channel directly and keep the
         // common case allocation-free.
         if self.queued.is_empty() {
@@ -3011,14 +3060,6 @@ impl<S: ChannelStream> EventSession<S> {
             }
         }
 
-        let frame_len = response.encoded_len() + delimiter_size();
-        if frame_len > self.queue_bytes_max {
-            // One event with an unusually large tag map. Unlike
-            // `ClientSession::queue_response`, whose caller owes a reply and
-            // must therefore fail the session, dropping it here keeps the
-            // stream alive for every other event.
-            return self.count_drop("a frame larger than the channel ceiling");
-        }
         if self.queued.len() >= self.queue_frames_max
             || self.queued_bytes.saturating_add(frame_len) > self.queue_bytes_max
         {
