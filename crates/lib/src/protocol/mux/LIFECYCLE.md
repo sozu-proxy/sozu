@@ -2242,18 +2242,25 @@ Three directions:
   still pending open; the burnt id is closed implicitly by the next HEADERS on
   a higher id (§5.1.1), and a HEADERS block parked unsent is dropped with the
   stream and resets the HPACK encoder's table on the next pass (§9 invariant
-  28). The connection is shared by the concurrent streams of the session's
-  one frontend connection (`Router::plan_connect`; a backend connection
-  belongs to one `Mux` session and is never shared with another client
-  connection), so a RST here used to cost all of them
-  (sozu-proxy/sozu#1631). Pinned by
+  28). A request may also fail inside the converter: its field block outgrows
+  `MAX_HEADER_LIST_SIZE` (`crates/kawa/src/protocol/h2/settings.rs`) with the
+  fields Sōzu adds, which takes a `buffer_size` that lets such a head in.
+  `H2BlockConverter::finalize` writes no RST_STREAM for a request, whose
+  dropped block is most often the one that opens the stream:
+  `ConnectionH2::fail_request` ends it once the pass is over, with a
+  RST_STREAM only if `front.consumed`, and the frontend answers 502. The
+  connection is shared by the concurrent streams of the session's one frontend
+  connection (`Router::plan_connect`; a backend connection belongs to one `Mux`
+  session and is never shared with another client connection), so a RST here
+  used to cost all of them (sozu-proxy/sozu#1631). Pinned by
   `a_backend_stream_ended_before_its_headers_left_is_not_reset`,
   `a_backend_stream_ended_before_the_preface_leaves_the_preface_first`,
   `a_backend_stream_reaped_before_its_headers_left_is_not_reset`,
   `a_backend_stream_ended_with_its_headers_parked_is_not_reset` (`h2.rs`, red
-  on `d5161919`) and
+  on `d5161919`),
   `a_backend_stream_whose_request_failed_before_its_headers_left_is_not_reset`
-  (red on `6eef0ba1`).
+  (red on `6eef0ba1`) and
+  `a_request_too_large_to_be_sent_is_answered_and_spares_its_connection`.
 - **Proxy-initiated, idle cancel** — `cancel_timed_out_streams` (§7.2); the
   per-stream `forcefully_terminate_answer` call in the `Mux::timeout_inner` timeout
   path now arms `Ready::WRITABLE` via `arm_writable()` so the pair with
@@ -2352,7 +2359,7 @@ kept in lock-step:
   pairs `Ready::WRITABLE` interest with the matching event bit so `writable()`
   is scheduled on the next epoll tick.
 
-The four RST push sites retrofit to `enqueue_rst`:
+The five RST push sites retrofit to `enqueue_rst`:
 
 - DATA-on-closed-stream (the closed-stream DATA branch of
   `ConnectionH2::handle_header_state`, `h2.rs` — `H2Error::StreamClosed`).
@@ -2375,6 +2382,8 @@ pool-exhaustion refusals (sozu-proxy/sozu#1815).
 - `reset_stream` (`h2.rs` — per-stream error paths: malformed HEADERS,
   content-length mismatch, WINDOW_UPDATE zero-increment or overflow,
   unauthorised priority updates, self-dependent HEADERS).
+- `fail_request` (`h2.rs` — `H2Error::InternalError`, `RstOrigin::Local`: a
+  request already on its way whose trailers are too large to be encoded).
 
 Serialisation happens in `H2ControlTx::drain_rst_streams_into`
 (`h2_control_tx.rs`), which walks the module's own `pending_rst_streams` and
@@ -3212,10 +3221,10 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
 7. **No duplicate QUEUED RST_STREAM.** Scoped to the queued path, which is
    not every RST_STREAM this proxy emits. `H2BlockConverter` serializes one
    straight into `kawa.out` from its `initialize` chokepoint, from the
-   trailer-error arm, and from the HPACK over-budget abort; `ConnectionH2::end_stream`
-   queues a `Cancel` frame in the ordered output queue directly. Those four sites
-   bypass the queue and this invariant says nothing about them — each carries
-   its own `rst_sent_contains` guard instead.
+   trailer-error arm, and from the HPACK over-budget abort of a response;
+   `ConnectionH2::end_stream` queues a `Cancel` frame in the ordered output
+   queue directly. Those four sites bypass the queue and this invariant says
+   nothing about them — each carries its own `rst_sent_contains` guard instead.
    On the queued path, `H2ControlTx::enqueue_rst` (`h2_control_tx.rs`) is the
    chokepoint: it inserts the id into `rst_sent` and short-circuits when the
    insert reports the id was already present, so the same stream cannot be
@@ -3590,7 +3599,7 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `ConnectionH2::poll_write_target` call
     `ReadyIncrementalCensus::note_ineligible` so later same-urgency peers do
     not read the stale snapshot: the pre-prepare `rst_sent` insert, the
-    post-prepare HPACK over-budget insert, and `H2WritePhase::Flush`'s
+    post-prepare HPACK over-budget abort, and `H2WritePhase::Flush`'s
     `completed_streams.push` path. That method is where the
     non-incremental guard and the `saturating_sub` live, so a fourth site
     cannot get either wrong by copying them.
@@ -4392,11 +4401,11 @@ touches `h2.rs`, `mod.rs`, or `stream.rs`.
     `Position::Client`, until `front.consumed` is set no byte of the
     request has reached the socket, so its HEADERS have not left and the
     stream is idle on the backend. Retiring it (`ConnectionH2::end_stream`,
-    `ConnectionH2::cancel_timed_out_streams`) queues nothing, and a request
-    in error is not handed to the converter (`H2WritePhase::Prepare`): a
-    RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1,
-    §6.4) on a connection the other streams of the same frontend connection
-    share. The client preface is the first thing queued on a backend
+    `ConnectionH2::cancel_timed_out_streams`, `ConnectionH2::fail_request`)
+    queues nothing, and a request in error is not handed to the converter
+    (`H2WritePhase::Prepare`): a RST_STREAM on an idle stream is a connection
+    error (RFC 9113 §5.1, §6.4) on a connection the other streams of the same
+    frontend connection share. The client preface is the first thing queued on a backend
     connection (debug-asserted in the `ClientPreface` arm
     of `ConnectionH2::dispatch_writable_state`), and a write readiness while
     the server's SETTINGS are awaited is withdrawn, never answered with a

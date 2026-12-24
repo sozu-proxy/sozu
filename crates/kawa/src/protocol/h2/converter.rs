@@ -21,7 +21,7 @@ use super::{
     settings::MAX_HEADER_LIST_SIZE,
 };
 use crate::{
-    field::compare_no_case, AsBuffer, Block, BlockConverter, Chunk, Flags, Kawa, Pair,
+    field::compare_no_case, AsBuffer, Block, BlockConverter, Chunk, Flags, Kawa, Kind, Pair,
     ParsingErrorKind, ParsingPhase, StatusLine, Store,
 };
 
@@ -55,7 +55,8 @@ pub enum ConverterEvent {
     /// The window takes no more: `pending` bytes of body wait for it.
     WindowExhausted { window: i32, pending: usize },
     /// The field block reached `len` bytes, more than [`MAX_HEADER_LIST_SIZE`].
-    /// It is dropped, and the message ends with RST_STREAM.
+    /// It is dropped with the rest of the message, which is then in error. A
+    /// response ends with RST_STREAM; the caller ends the stream of a request.
     FieldBlockTooLarge { len: usize },
     /// The message was cut inside a field block, whose fields are dropped.
     FieldBlockCutShort,
@@ -120,8 +121,8 @@ pub struct H2BlockConverter<'a> {
     /// `true` when a field block passed [`MAX_HEADER_LIST_SIZE`]
     /// mid-encoding. Set during `call()`,
     /// committed in `finalize()` which flips `kawa.parsing_phase`
-    /// to `Error{Processing(InternalError)}` (so the next prepare
-    /// cycle's `initialize` synthesises an RST_STREAM frame) and drains
+    /// to `Error{Processing(InternalError)}`, queues the RST_STREAM of a
+    /// response and drains
     /// any remaining `kawa.blocks` so we do not emit HEADERS/DATA frames
     /// after the RST. Defer-then-commit is required: `call()` borrows
     /// `kawa.storage.buffer()` for the whole body, which forecloses the
@@ -179,7 +180,7 @@ impl H2BlockConverter<'_> {
     /// (1) clear the partial block and (2) raise `pending_oversized_abort`,
     /// which `finalize` commits by flipping `kawa.parsing_phase`
     /// to `Error{Processing(InternalError)}` and draining any remaining
-    /// blocks, after queuing the `RST_STREAM(InternalError)` of the stream.
+    /// blocks, after queuing the `RST_STREAM(InternalError)` of a response.
     ///
     /// Defer-then-commit is necessary because `call` already holds an
     /// immutable borrow of `kawa.storage.buffer()` for the duration of
@@ -812,12 +813,19 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter<'_> {
             // and a caller retires a message that is in error and completed.
             // The stream would end with no RST on the wire, and its peer
             // would hang.
-            let mut frame =
-                [0u8; parser::FRAME_HEADER_SIZE + parser::RST_STREAM_PAYLOAD_SIZE as usize];
-            if let Err(e) = gen_rst_stream(&mut frame, self.stream_id, H2Error::InternalError) {
-                self.events.push(ConverterEvent::FrameNotWritten(e));
-            } else {
-                kawa.push_out(Store::from_slice(&frame));
+            //
+            // Only for a response, whose stream the peer opened. That of a
+            // request is opened by its HEADERS, which may be the block that is
+            // dropped here: the peer has then never seen it, and a RST_STREAM
+            // would be a connection error (RFC 9113 §5.1, §6.4). The caller
+            // knows what left, and ends that stream itself.
+            if kawa.kind == Kind::Response {
+                let mut frame =
+                    [0u8; parser::FRAME_HEADER_SIZE + parser::RST_STREAM_PAYLOAD_SIZE as usize];
+                match gen_rst_stream(&mut frame, self.stream_id, H2Error::InternalError) {
+                    Err(e) => self.events.push(ConverterEvent::FrameNotWritten(e)),
+                    Ok(_) => kawa.push_out(Store::from_slice(&frame)),
+                }
             }
             // Preserve the original parsing_phase marker (e.g. Headers vs
             // Body) instead of clobbering it to a synthetic value.
@@ -849,8 +857,8 @@ impl<T: AsBuffer> BlockConverter<T> for H2BlockConverter<'_> {
 mod tests {
     use super::*;
     use crate::{
-        h1, h2::hpack::Decoder, Buffer, ChunkHeader, Kind, OutBlock, ParsingPhaseMarker,
-        SliceBuffer, Version,
+        h1, h2::hpack::Decoder, Buffer, ChunkHeader, OutBlock, ParsingPhaseMarker, SliceBuffer,
+        Version,
     };
 
     /// Create a fresh H2BlockConverter with default settings for testing.
@@ -2358,6 +2366,53 @@ mod tests {
         assert!(!conv.pending_oversized_abort, "abort flag must reset");
     }
 
+    /// The HEADERS of a request open its stream. If they are the block that is
+    /// dropped, the peer never sees that stream, and a RST_STREAM on it is a
+    /// connection error (RFC 9113 §5.1, §6.4). The caller ends it, and that of a
+    /// request whose head is on its way too: it knows what left.
+    ///
+    /// REVERT: in `H2BlockConverter::finalize`, queue the RST_STREAM whatever the
+    /// kind of the message. `left: [3], right: []`.
+    #[test]
+    fn a_request_too_large_leaves_its_stream_to_the_caller() {
+        let mut encoder = Encoder::new();
+        let mut pass = new_pass(16384);
+        for has_head in [false, true] {
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Request);
+            kawa.detached.status_line = StatusLine::Request {
+                version: Version::V20,
+                method: Store::Static(b"GET"),
+                uri: Store::Static(b"/"),
+                authority: Store::Static(b"a"),
+                path: Store::Static(b"/"),
+            };
+            kawa.blocks.push_back(Block::StatusLine);
+            if has_head {
+                queue_header_end(&mut kawa);
+            }
+            kawa.blocks.push_back(Block::Header(Pair {
+                key: Store::Static(b"etag"),
+                val: Store::from_vec(vec![b'v'; MAX_HEADER_LIST_SIZE + 1]),
+            }));
+            queue_header_end(&mut kawa);
+
+            let events = events_of(&mut pass, &mut encoder, &mut kawa, 65535);
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(ConverterEvent::FieldBlockTooLarge { .. })
+                ),
+                "{events:?}"
+            );
+            assert!(kawa.is_error() && kawa.blocks.is_empty());
+            let frames = take_out_frames(&mut kawa);
+            let kinds: Vec<_> = frames.iter().map(|(kind, ..)| *kind).collect();
+            let expected = if has_head { vec![1] } else { vec![] };
+            assert_eq!(kinds, expected, "has_head={has_head}");
+        }
+    }
+
     /// After `finalize` flipped `kawa.parsing_phase` to `Error{Processing}`,
     /// the next prepare cycle's `initialize` must synthesise a single
     /// RST_STREAM(InternalError) frame and push it onto `kawa.out`.
@@ -2519,6 +2574,29 @@ mod tests {
             })
             .expect("the block decodes");
         assert_eq!(fields, [(b"x-good".to_vec(), b"1".to_vec())]);
+    }
+
+    /// A field block may be as long as [`MAX_HEADER_LIST_SIZE`], and no longer.
+    #[test]
+    fn the_longest_field_block_is_sent() {
+        let sent = |value_len| {
+            let mut buf = vec![0u8; 64];
+            let mut kawa = make_kawa(&mut buf, Kind::Response);
+            kawa.blocks.push_back(Block::Header(Pair {
+                key: Store::Static(b"etag"),
+                val: Store::from_vec(vec![b'v'; value_len]),
+            }));
+            queue_header_end(&mut kawa);
+            events_of(&mut new_pass(16384), &mut Encoder::new(), &mut kawa, 65535);
+            let frames = take_out_frames(&mut kawa);
+            let len = frames.iter().map(|(.., payload)| payload.len()).sum();
+            (frames[0].0, len)
+        };
+        // The name and the length of the value take the same place in all three.
+        let shorter = MAX_HEADER_LIST_SIZE - 100;
+        let longest = MAX_HEADER_LIST_SIZE - (sent(shorter).1 - shorter);
+        assert_eq!(sent(longest), (0x1, MAX_HEADER_LIST_SIZE));
+        assert_eq!(sent(longest + 1), (0x3, 4), "RST_STREAM instead");
     }
 
     /// Every way a field block is lost has its own event: too large, cut

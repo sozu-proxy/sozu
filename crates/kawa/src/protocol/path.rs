@@ -890,6 +890,14 @@ mod tests {
         (b"a/../b", None, None),
     ];
 
+    /// A caller keeps an entry for each of them, at its place.
+    #[test]
+    fn each_reading_has_a_place_of_its_own() {
+        assert_eq!(Reading::ALL.map(Reading::index), [0, 1, 2, 3, 4]);
+        assert_eq!(Decoding::ALL.map(Decoding::index), [0, 1, 2, 3]);
+        assert_eq!(Stage::ALL.map(Stage::index), [0, 1]);
+    }
+
     #[test]
     fn table_of_canonical_forms() {
         for &(target, after, before) in TABLE {

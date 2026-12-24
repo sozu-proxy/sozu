@@ -1200,7 +1200,7 @@ impl Proxy {
             let edits = stream.edits.iter();
             let edits = edits.map(|edit| (edit.mode, (&edit.key).into(), (&edit.val).into()));
             cx.record(Event::Edits(stream.id, edits.collect()));
-            if to_http2 && kind == Kind::Response && cx.rng().chance(1, 32) {
+            if to_http2 && cx.rng().chance(1, 32) {
                 stream.edits.push(HeaderEdit {
                     key: b"x-large".to_vec(),
                     val: vec![b'~'; MAX_HEADER_LIST_SIZE],
@@ -1443,12 +1443,14 @@ impl Proxy {
             push_data(kawa, data.payload.clone(), length);
         }
         if stream.answers_head || size == 0 {
-            // Nothing of it is kept, and an empty buffer has all its room.
-            let room = match kawa.storage.is_empty() {
+            // Nothing of it is kept. An empty buffer has all its room, and one
+            // that was full may give back that of what left before, too.
+            let least = match kawa.storage.is_empty() {
                 true => kawa.storage.capacity(),
                 false => room + length,
             };
-            assert_eq!(kawa.storage.available_space(), room, "its room");
+            let room = kawa.storage.available_space();
+            assert!(room >= least, "its room: {room}, and not {least}");
         }
         if data.end_stream {
             end_body(kawa);
@@ -1613,8 +1615,10 @@ impl Proxy {
             let peers = cx.rng().index(3).filter(|_| cx.rng().chance(1, 4));
             outbound.prepare(&mut pass, stream, peers);
             if stream.kawa.is_error() && !is_failed {
-                // The converter gave it up, and said so.
+                // The converter gave it up, and said so of a response. Nothing of
+                // a request left: its head is what is too long.
                 sometimes!(true, TOO_LONG);
+                assert!(self.kind == Kind::Response || !stream.kawa.consumed);
                 cx.record(Event::GivenUp(stream.id, H2Error::InternalError));
                 stream.failure = Some(H2Error::InternalError);
                 stream.is_excused = true;

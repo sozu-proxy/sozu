@@ -2690,6 +2690,12 @@ ALPN list, a `listener update` that turns `h2c_prior_knowledge` on at runtime
 is not checked against `buffer_size`. The previous behaviour (silently accept the typo, then deadlock H2
 mux on full-size frames) is gone.
 
+A larger buffer lets larger request and response heads in. Over HTTP/2, Sōzu
+still writes at most 64 KiB of encoded header fields for a message, the ones it
+adds included, whatever `h2_max_header_list_size` says. Beyond that, a request
+is answered 502 and a response is ended with `RST_STREAM(INTERNAL_ERROR)`; both
+count in `h2.headers.rejected.budget_overrun`.
+
 To run with a smaller buffer, remove `h2` from the listeners' `alpn_protocols`:
 
 ```toml
@@ -6770,6 +6776,7 @@ request-smuggling probes, HPACK fuzzing, and H2-specific protocol abuse.
 | `h2.headers.rejected.invalid_status`             | counter | proxy | Response `:status` was not three ASCII digits, was 101, or was a 1xx that ended its stream       |
 | `h2.headers.rejected.header_list_size`           | counter | proxy | HEADERS/trailer block exceeded `SETTINGS_MAX_HEADER_LIST_SIZE` (name + value + 32 octets/field, RFC 9113 §6.5.2) — the indexed-reference "header bomb" byte budget. Block-level reject (`ENHANCE_YOUR_CALM`) |
 | `h2.headers.rejected.header_fields`              | counter | proxy | HEADERS/trailer block exceeded `h2_max_header_fields` materialized fields (cookie crumbs counted individually, RFC 9113 §8.2.3). Block-level reject (`ENHANCE_YOUR_CALM`) |
+| `h2.headers.rejected.budget_overrun`             | counter | proxy | A message on its way out whose encoded field block passed 64 KiB: a request is answered 502, a response is ended with `RST_STREAM(INTERNAL_ERROR)`. Not part of `h2.headers.rejected.total`, which counts what Sōzu refuses to read |
 
 A regular header or trailer value that starts or ends with a space or a tab,
 malformed per RFC 9113 §8.2.1, is not rejected and not counted here: Sōzu

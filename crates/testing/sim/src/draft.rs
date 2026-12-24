@@ -298,7 +298,8 @@ impl Draft {
                 wire.push(b'\0');
             }
             wire.extend(b"\r\n");
-            largest = largest.max(wire.len() - trailers);
+            // The end of the line before the last chunk is only read with it.
+            largest = largest.max(b"\r\n".len() + wire.len() - trailers);
         }
         if rng.chance(1, 8) {
             wire.truncate(rng.index(wire.len()).unwrap_or_default());

@@ -584,6 +584,16 @@ mod tests {
         assert!(result.is_err(), "should fail with buffer too small");
     }
 
+    /// Nothing is written of a part that does not fit, and the error says how
+    /// many bytes are missing.
+    #[test]
+    fn a_frame_without_room_says_how_much_is_missing() {
+        let mut buf = [0xff; 5];
+        let error = gen_rst_stream(&mut buf, 1, H2Error::Cancel).unwrap_err();
+        assert_eq!(error, GenError::BufferTooSmall(4));
+        assert_eq!(buf, [0xff; 5]);
+    }
+
     #[test]
     fn serialized_bytes_match_expected_layout() {
         // Verify the exact byte layout matches RFC 7540 section 4.1

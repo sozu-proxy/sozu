@@ -2017,6 +2017,15 @@ mod tests {
         assert_eq!(parse_rfc9218_priority(b"i, u=1"), (1, true));
     }
 
+    /// The last `i` is the one that counts (RFC 8941 §3.2), and a parameter that
+    /// is not known says nothing of it.
+    #[test]
+    fn the_last_incremental_of_a_priority_counts() {
+        assert_eq!(parse_rfc9218_priority(b"i, i=?0"), (3, false));
+        assert_eq!(parse_rfc9218_priority(b"i=?0, i"), (3, true));
+        assert_eq!(parse_rfc9218_priority(b"i, x=5"), (3, true));
+    }
+
     // ── is_connection_specific_header ─────────────────────────────────────
 
     #[test]
@@ -3338,6 +3347,16 @@ mod tests {
         assert!(!host_matches_authority(b"example.com.evil", b"example.com"));
     }
 
+    /// An IPv6 address has colons of its own: only what follows its closing
+    /// bracket is a port, however long the address is.
+    #[test]
+    fn the_port_of_an_ipv6_address_is_not_part_of_it() {
+        let address = b"[2001:db8::1]";
+        assert_eq!(strip_port(b"[2001:db8::1]:8443"), address);
+        assert!(host_matches_authority(b"[2001:db8::1]:8443", address));
+        assert!(!host_matches_authority(b"[2001:db8::2]:8443", address));
+    }
+
     #[test]
     fn test_handle_header_host_matches_authority_is_deduplicated() {
         let kawa = decode_request_headers(
@@ -4017,6 +4036,20 @@ mod tests {
         );
     }
 
+    /// A `content-length: 0` ends a request with its head, even though its stream
+    /// goes on. A response waits for the end of its stream.
+    #[test]
+    fn a_request_of_length_zero_is_whole_with_its_head() {
+        const LENGTH: (&[u8], &[u8]) = (b"content-length", b"0");
+        let request: Vec<_> = REQUEST.iter().copied().chain([LENGTH]).collect();
+        let (_, result, kawa) = decode_block(Kind::Request, &request, false);
+        assert_eq!((result, kawa.is_terminated()), (Ok(()), true));
+
+        let response = [(&b":status"[..], &b"200"[..]), LENGTH];
+        let (_, result, kawa) = decode_block(Kind::Response, &response, false);
+        assert_eq!((result, kawa.is_terminated()), (Ok(()), false));
+    }
+
     /// A 1xx or a 204 loses its `content-length`, and the report says so. A 304
     /// keeps its own.
     #[test]
@@ -4094,6 +4127,18 @@ mod tests {
                 (Kind::Request, b"host".to_vec()),
             ]
         );
+    }
+
+    /// The first field that is refused in a trailer section is the one that is
+    /// told. Those behind it are only decoded.
+    #[test]
+    fn a_trailer_section_is_refused_for_one_reason() {
+        let fields: [(&[u8], &[u8]); 2] = [(b":path", b"/"), (b"te", b"gzip")];
+        let mut kawa = kawa_past_headers(Kind::Request);
+        let (verdict, report, kept) = run_trailer(&mut kawa, &fields);
+        assert_eq!(verdict, Err((H2Error::ProtocolError, false)));
+        assert_eq!(report.rejected, [RejectReason::UnknownPseudo]);
+        assert!(kept.is_empty());
     }
 
     /// A `content-length` repeated with one value is stored once, before the
