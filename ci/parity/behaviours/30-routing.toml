@@ -125,6 +125,11 @@ tests = [
 ]
 
 [[behaviour]]
+name = "After any series of orders, a request gets the answer that the rules left in place give"
+tests = []
+gap = "Each test of the initial state plays a few orders. The simulation `router_walk` plays random series of them since, with refusals, restarts and upgrades."
+
+[[behaviour]]
 name = "The tree refuses a malformed host name whatever it holds"
 tests = []
 gap = "The initial state took `./x/.example.com` once it held `/x/.example.com`. `an_empty_label_before_a_regex_segment_names_nothing` came with the fix, and the simulation `router_walk` after it."
