@@ -51,12 +51,12 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
-    fs::{File, OpenOptions, create_dir_all, metadata},
+    fs::{File, OpenOptions, metadata},
     io::{ErrorKind, Read},
     net::{SocketAddr, ToSocketAddrs},
     ops::Range,
     os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -617,7 +617,7 @@ pub enum ConfigError {
     Missing(MissingKind),
     #[error("could not get parent directory for file {0}")]
     NoFileParent(String),
-    #[error("Could not get the path of the saved state")]
+    #[error("Could not use the `saved_state` file: {0}")]
     SaveStatePath(String),
     #[error("Can not determine path to sozu socket: {0}")]
     SocketPathError(String),
@@ -6719,15 +6719,14 @@ fn default_max_connection_attempts() -> u32 {
 }
 
 impl Config {
-    /// Parse a TOML file and build a config out of it
+    /// Parse a TOML file and build a config out of it, for the proxy that runs
+    /// on it: the backend names are resolved, and the `saved_state` file is
+    /// created when it is missing.
     pub fn load_from_path(path: &str) -> Result<Config, ConfigError> {
-        let file_config = FileConfig::load_from_path(path)?;
-
-        let mut config = ConfigBuilder::new(file_config, path).into_config()?;
-
-        // replace saved_state with a verified path
-        config.saved_state = config.saved_state_path()?;
-
+        let config = Config::build_from_path(path, true)?;
+        if let Some(saved_state) = &config.saved_state {
+            create_saved_state(saved_state)?;
+        }
         Ok(config)
     }
 
@@ -6739,17 +6738,39 @@ impl Config {
         collect_warnings(|| Config::load_from_path(path))
     }
 
+    /// Like [`Config::load_from_path_with_warnings`], for `sozu config check`,
+    /// which is not the proxy: it creates nothing, and refuses a `saved_state`
+    /// file that no account can create.
+    pub fn check_from_path(path: &str) -> (Result<Config, ConfigError>, Vec<String>) {
+        collect_warnings(|| {
+            let config = Config::build_from_path(path, true)?;
+            if let Some(saved_state) = &config.saved_state {
+                check_saved_state(saved_state)?;
+            }
+            Ok(config)
+        })
+    }
+
     /// Like [`Config::load_from_path`], but `host:port` backends are not
-    /// resolved: for the control commands, which read the scalar settings and
-    /// must not depend on DNS. The rest of the file is validated as usual.
+    /// resolved and the `saved_state` file is not looked at: for the control
+    /// commands, which read the scalar settings and must not depend on DNS.
+    /// Root types them most of the time, so a command that created the file
+    /// left the proxy one it could not read, or followed a link that the
+    /// account of the proxy had put there. The rest of the file is validated
+    /// as usual.
     pub fn load_from_path_for_control(path: &str) -> Result<Config, ConfigError> {
-        let file_config = FileConfig::load_from_path(path)?;
+        Config::build_from_path(path, false)
+    }
 
-        let mut config = ConfigBuilder::new(file_config, path)
-            .without_backend_resolution()
-            .into_config()?;
+    /// Parse and validate the file at `path`. This touches no other file than
+    /// those it names to be read.
+    fn build_from_path(path: &str, resolve_backends: bool) -> Result<Config, ConfigError> {
+        let mut builder = ConfigBuilder::new(FileConfig::load_from_path(path)?, path);
+        if !resolve_backends {
+            builder = builder.without_backend_resolution();
+        }
+        let mut config = builder.into_config()?;
         config.saved_state = config.saved_state_path()?;
-
         Ok(config)
     }
 
@@ -6944,73 +6965,26 @@ impl Config {
         Ok(command_socket_path)
     }
 
-    /// Get the path of where the state will be saved
+    /// The path of the `saved_state` file: a relative one starts from the
+    /// directory of the configuration file, an absolute one is kept.
     fn saved_state_path(&self) -> Result<Option<String>, ConfigError> {
-        let path = match self.saved_state.as_ref() {
-            Some(path) => path,
-            None => return Ok(None),
+        let Some(path) = &self.saved_state else {
+            return Ok(None);
         };
+        // joined to a directory, it would name that directory
+        if path.is_empty() {
+            return Err(ConfigError::SaveStatePath("the path is empty".to_owned()));
+        }
 
-        debug!("saved_stated path in the config: {}", path);
-        let config_path = PathBuf::from(self.config_path.clone());
-
-        debug!("Config path buffer: {:?}", config_path);
-        let config_dir = config_path
+        let config_dir = Path::new(&self.config_path)
             .parent()
-            .ok_or(ConfigError::SaveStatePath(format!(
-                "Could get parent directory of config file {config_path:?}"
-            )))?;
+            .ok_or_else(|| ConfigError::NoFileParent(self.config_path.to_owned()))?;
+        let saved_state_path = config_dir.join(path);
 
-        debug!("Config folder: {:?}", config_dir);
-        if !config_dir.exists() {
-            create_dir_all(config_dir).map_err(|io_error| {
-                ConfigError::SaveStatePath(format!(
-                    "failed to create state parent directory '{config_dir:?}': {io_error}"
-                ))
-            })?;
-        }
-
-        let mut saved_state_path_raw = config_dir.to_path_buf();
-        saved_state_path_raw.push(path);
-        debug!(
-            "Looking for saved state on the path {:?}",
-            saved_state_path_raw
-        );
-
-        match metadata(path) {
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
-                info!("Create an empty state file at '{}'", path);
-                // `sozu state save` fills this file with TLS private keys:
-                // it is its owner's only, from its first byte.
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .mode(0o600)
-                    .open(path)
-                    .map_err(|io_error| {
-                        ConfigError::SaveStatePath(format!(
-                            "failed to create state file '{path:?}': {io_error}"
-                        ))
-                    })?;
-            }
-            _ => {}
-        }
-
-        saved_state_path_raw.canonicalize().map_err(|io_error| {
-            ConfigError::SaveStatePath(format!(
-                "could not get saved state path from config file input {path:?}: {io_error}"
-            ))
-        })?;
-
-        let stringified_path = saved_state_path_raw
+        saved_state_path
             .to_str()
-            .ok_or(ConfigError::SaveStatePath(format!(
-                "Invalid path {saved_state_path_raw:?}"
-            )))?
-            .to_string();
-
-        Ok(Some(stringified_path))
+            .map(|path| Some(path.to_owned()))
+            .ok_or_else(|| ConfigError::SaveStatePath(format!("invalid path {saved_state_path:?}")))
     }
 
     /// read any file to a string
@@ -7028,6 +7002,58 @@ impl Config {
             io_error,
         })
     }
+}
+
+/// Create the `saved_state` file at `path`, empty, when it is missing.
+fn create_saved_state(path: &str) -> Result<(), ConfigError> {
+    match metadata(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            info!("Create an empty state file at '{}'", path);
+            // `sozu state save` fills this file with TLS private keys:
+            // it is its owner's only, from its first byte.
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map(drop)
+                .map_err(|io_error| {
+                    ConfigError::SaveStatePath(format!(
+                        "failed to create state file {path:?}: {io_error}"
+                    ))
+                })
+        }
+        Err(io_error) => Err(unreachable_saved_state(path, &io_error)),
+    }
+}
+
+/// Tell what can be told of the `saved_state` file at `path` without creating
+/// it: [`create_saved_state`] refuses every path this refuses.
+fn check_saved_state(path: &str) -> Result<(), ConfigError> {
+    let seen = match metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => match Path::new(path).parent() {
+            // a bare file name, created in the working directory
+            Some(directory) if directory.as_os_str().is_empty() => Ok(()),
+            // the proxy creates the file, in a directory that has to exist
+            Some(directory) => metadata(directory).map(drop),
+            None => Err(error),
+        },
+        seen => seen.map(drop),
+    };
+    match seen {
+        // the account that checks may not look there, which says nothing of
+        // the account the proxy runs as
+        Err(error) if error.kind() != ErrorKind::PermissionDenied => {
+            Err(unreachable_saved_state(path, &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unreachable_saved_state(path: &str, io_error: &std::io::Error) -> ConfigError {
+    ConfigError::SaveStatePath(format!("could not reach state file {path:?}: {io_error}"))
 }
 
 impl fmt::Debug for Config {
@@ -13910,5 +13936,114 @@ backends = []
             KEPT_WARNINGS.with_borrow(Option::is_none),
             "a warning written after the load goes to the logger"
         );
+    }
+
+    /// A `saved_state` that no test of another process creates.
+    fn state_file_name(test: &str) -> String {
+        format!("{test}-{}.json", std::process::id())
+    }
+
+    /// A configuration file in `directory` with this `saved_state`.
+    fn file_with_saved_state(directory: &Path, saved_state: &str) -> String {
+        let path = directory.join("config.toml");
+        std::fs::write(&path, format!("saved_state = {saved_state:?}\n")).expect("write config");
+        path.to_str().expect("utf-8 path").to_owned()
+    }
+
+    /// A relative `saved_state` starts from the directory of the
+    /// configuration file, whatever the working directory: the proxy creates
+    /// the file there, for its owner alone. An absolute one is kept.
+    ///
+    /// TO SEE THIS RED: create the path as the file writes it, as releases up
+    /// to 2.3.8. Measured: the load fails with `could not get saved state path
+    /// from config file input`, and the empty file is in the working directory.
+    #[test]
+    fn a_saved_state_starts_from_the_directory_of_the_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let name = state_file_name("beside-the-configuration");
+        let absolute = elsewhere.path().join(&name).display().to_string();
+
+        for (saved_state, expected) in [
+            (format!("./{name}"), dir.path().join(format!("./{name}"))),
+            (absolute.to_owned(), PathBuf::from(&absolute)),
+        ] {
+            let config = file_with_saved_state(dir.path(), &saved_state);
+            let config = Config::load_from_path(&config).expect("the configuration loads");
+            assert_eq!(config.saved_state.as_deref(), expected.to_str());
+            let created = metadata(&expected).expect("the state file is created");
+            assert_eq!(created.permissions().mode() & 0o777, 0o600);
+            assert_eq!(created.len(), 0);
+        }
+        assert!(
+            !Path::new(&name).exists(),
+            "the working directory holds no state file"
+        );
+    }
+
+    /// Only the proxy creates its state file. A control command and the check
+    /// give the same path and leave the directory as it was, a dangling link
+    /// at the path included.
+    ///
+    /// TO SEE THIS RED: create the file in every load, as releases up to 2.3.8.
+    #[test]
+    fn only_the_proxy_creates_its_state_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = state_file_name("not-created");
+        let config = file_with_saved_state(dir.path(), &name);
+        let state_file = dir.path().join(&name);
+
+        let control = Config::load_from_path_for_control(&config).expect("the control load");
+        assert_eq!(control.saved_state.as_deref(), state_file.to_str());
+        assert!(
+            !state_file.exists(),
+            "a control command creates no state file"
+        );
+        let (checked, warnings) = Config::check_from_path(&config);
+        assert_eq!(checked.expect("the check").saved_state, control.saved_state);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!state_file.exists(), "the check creates no state file");
+
+        let target = dir.path().join("target-of-the-link");
+        std::os::unix::fs::symlink(&target, &state_file).expect("plant the link");
+        Config::load_from_path_for_control(&config).expect("the control load");
+        Config::check_from_path(&config).0.expect("the check");
+        assert!(!target.exists(), "neither follows a link to create a file");
+    }
+
+    /// The check refuses the state file that no account can create, and says
+    /// which. A control command, which does not use it, does not mind. An
+    /// empty path names no file for any of them.
+    ///
+    /// TO SEE THIS RED: remove the call to `check_saved_state`, or create the
+    /// file in every load, as releases up to 2.3.8.
+    #[test]
+    fn a_check_refuses_a_state_file_nobody_can_create() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = file_with_saved_state(dir.path(), "missing/state.json");
+
+        let started = Config::load_from_path(&config).expect_err("the start fails");
+        let checked = Config::check_from_path(&config)
+            .0
+            .expect_err("the start fails, so does the check");
+        for error in [started, checked] {
+            let error = error.to_string();
+            assert!(
+                error.contains("missing/state.json") && error.contains("No such file"),
+                "the error names the file and the reason, got: {error}"
+            );
+        }
+        Config::load_from_path_for_control(&config).expect("a control command goes on");
+
+        let config = file_with_saved_state(dir.path(), "");
+        for refused in [
+            Config::load_from_path(&config),
+            Config::load_from_path_for_control(&config),
+            Config::check_from_path(&config).0,
+        ] {
+            assert!(matches!(refused, Err(ConfigError::SaveStatePath(_))));
+        }
     }
 }

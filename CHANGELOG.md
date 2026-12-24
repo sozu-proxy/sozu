@@ -470,6 +470,8 @@
 ### Fixed
 
 - The warnings about the configuration file reach the operator. Sōzu reads the file before it starts its logger, because the file says where to log, so what it had to say about the file was lost: an HSTS policy of less than a day, CA files that `client_auth = "none"` makes useless, an eviction batch larger than documented. `sozu start` now logs them once its logger is up, and `sozu config check` writes them on its standard error, after `warning: `, and still finds the configuration valid.
+- A relative `saved_state` starts from the directory of the configuration file, as the sample file says. Sōzu created the file in its working directory instead, then looked for it beside the configuration: started from another directory without a state file there, as with `saved_state = "./state.json"`, it refused to start and left an empty `state.json` behind. The error now says which file and why.
+- A `sozu` command no longer creates the `saved_state` file of the proxy. Every command that reads the configuration did: typed by root, it left a file that a proxy running under another account could not read, and it followed a symbolic link found at that path. `sozu config check` creates nothing either, and still refuses a state file whose directory does not exist.
 
 <!-- changelog-slot:client-idle-connections -->
 
